@@ -62,7 +62,6 @@ const WATTS_PER_HP: f32 = 746.0;
 const IDLE_RPM: f32 = 1050.0;
 const SHIFT_RPM_FULL_THROTTLE: f32 = 6000.0;
 const SHIFT_RPM_CRUISE: f32 = 3200.0;
-const REDLINE_RPM: f32 = 6500.0;
 const SLOPE_CUTOFF_30DEG: f32 = 7.462_686_5;
 const MAX_OMEGA_RAD_S: f32 = 5.0;
 
@@ -753,6 +752,23 @@ impl InternalDamage {
         [1., 0.85, 0.60, 0.20, 0.][Self::tier(self.engine)]
     }
 
+    // 0x1005fe90..0x1005fff2 scales the service pedal between two
+    // strict tests. The rear handbrake overrides it later at 0x100ccd20.
+    fn service_brake(&self, pedal: f32, powered: bool) -> f32 {
+        let pedal = if powered { pedal } else { 0.75 * pedal };
+        if pedal <= 0.4 {
+            return 0.;
+        }
+        let scaled = pedal * [1., 0.75, 0.5, 0.25, 0.][Self::tier(self.brakes)];
+        if scaled > 0.4 { scaled } else { 0. }
+    }
+
+    fn suspension_clunk(&self, delta: f32) -> bool {
+        // 0x10062c0c skips healthy suspension, including large strokes.
+        let tier = Self::tier(self.suspension);
+        tier != 0 && delta.abs() > [0.30, 0.15, 0.10, 0.05, 0.02][tier]
+    }
+
     fn max_forward_gear(&self) -> i8 {
         [4, 4, 2, 1, 0][Self::tier(self.transmission)]
     }
@@ -766,7 +782,7 @@ impl InternalDamage {
                 2 => &mut self.suspension,
                 _ => &mut self.brakes,
             };
-            if *slot < 0.99 {
+            if Self::tier(*slot) < 4 {
                 *slot = (*slot + 0.25).min(1.0);
                 return;
             }
@@ -918,6 +934,10 @@ pub struct VehicleState {
     pub shield_flash_timers: [f32; 7],
     /// Continuous cutter damage per second from the equipped WDF.
     pub contact_damage_bonus: f32,
+    #[serde(default)]
+    ignition_delay: f32,
+    #[serde(default)]
+    starter_rng: u32,
 }
 
 fn default_carjack() -> bool {
@@ -957,7 +977,7 @@ impl VehicleState {
         if self.spec.locomotion == ChassisLocomotion::Wheeled {
             damage.engine_multiplier() > 0. && damage.max_forward_gear() > 0
         } else {
-            damage.engine < 1.
+            damage.engine_multiplier() > 0.
         }
     }
 
@@ -1143,6 +1163,8 @@ impl VehicleState {
             fire_driver: None,
             shield_flash_timers: [0.0; 7],
             contact_damage_bonus: 0.0,
+            ignition_delay: 0.,
+            starter_rng: id,
         }
     }
 
@@ -1197,8 +1219,9 @@ impl VehicleState {
         // Exact i82sim.dll 0x100793a2: 40 buckets of 2.5% internal HP, 25% roll per bucket crossed
         if self.internal < prev_internal {
             let max_i = self.spec.max_internal.max(1.0);
-            let prev_bucket = ((prev_internal / max_i) * 40.0).floor() as i32;
-            let next_bucket = ((self.internal / max_i) * 40.0).floor() as i32;
+            let bucket = |hp: f32| (f64::from(hp) * 10_000. / f64::from(max_i)) as i32 / 250;
+            let prev_bucket = bucket(prev_internal);
+            let next_bucket = bucket(self.internal);
             for b in next_bucket..prev_bucket {
                 let h = seed
                     .wrapping_mul(1_103_515_245)
@@ -1207,9 +1230,6 @@ impl VehicleState {
                     self.internal_damage.degrade_bucket(h >> 16);
                 }
             }
-        }
-        if self.internal_damage.suspension > 0.72 {
-            self.wheel_blown[(seed as usize) & 3] = true;
         }
         if self.internal <= 0.0 {
             self.destroyed = true;
@@ -1264,6 +1284,7 @@ impl VehicleState {
         self.overturned = self.up().y <= 0.;
         self.respawn_timer = 0.0;
         self.engine_running = self.occupied;
+        self.ignition_delay = 0.;
     }
 
     /// A retail session load constructs a new status pool before importing
@@ -1387,7 +1408,8 @@ pub(crate) struct ContactSample {
     pub wheel_n: f32,
     loads: [f32; 4],
     friction: [f32; 4],
-    brakes: [f32; 4],
+    pub brakes: [f32; 4],
+    pub axle_drive: f32,
     pub roof_n: f32,
     pub uncorrected_depth: f32,
     // Intended pair displacement before snapping either coordinate to f32.
@@ -1410,6 +1432,9 @@ pub struct VehicleStepEvents {
     pub surface_damage: f32,
     pub burned_out: bool,
     pub trans_grind: bool,
+    pub suspension_clunk: bool,
+    /// Retail brake damage cue level, zero when the latch is clear.
+    pub brake_noise: u8,
 }
 
 pub(crate) fn engine_power_watts(
@@ -1535,6 +1560,7 @@ fn step_special_chassis(
     input: VehicleInput,
     world: &SimWorld,
     dt: f32,
+    starting: bool,
     ev: &mut VehicleStepEvents,
 ) {
     let (top_speed, turn_rate, accel) = match v.spec.locomotion {
@@ -1553,15 +1579,25 @@ fn step_special_chassis(
     let powered = !v.destroyed
         && v.engine_running
         && v.threats.stall_timer <= 0.0
-        && v.internal_damage.engine < 1.0;
-    let controlled = powered && v.occupied;
-    let steer = if controlled {
+        && v.internal_damage.engine_multiplier() > 0.;
+    let controlled = powered && v.occupied && !starting;
+    let steer = if controlled || (anchored && v.occupied && v.engine_running && !v.destroyed) {
         input.steer.clamp(-1.0, 1.0)
     } else {
         0.0
     };
     v.steer_axis += (steer - v.steer_axis) * (10.0 * dt).min(1.0);
-    v.angular_velocity = Vec3::Y * (-turn_rate * v.steer_axis);
+    // Bunker_Object 0x10050b3c..0x10050c23: cap normalized slew
+    // after measuring its magnitude. The port exposes yaw only.
+    let slew = if starting || (anchored && !controlled) {
+        0.
+    } else if anchored {
+        let cap = v.internal_damage.engine_multiplier();
+        v.steer_axis.clamp(-cap, cap)
+    } else {
+        v.steer_axis
+    };
+    v.angular_velocity = Vec3::Y * (-turn_rate * slew);
     let yaw = Quat::from_rotation_y(v.yaw + v.angular_velocity.y * dt);
     let forward = yaw * Vec3::Z;
     v.yaw = heading_angle(forward.x, forward.z);
@@ -1631,7 +1667,12 @@ fn step_special_chassis(
     } else {
         1
     };
-    v.rpm = if powered {
+    // 0x1007d2c3..0x1007d31a clears the slew but leaves RPM alone.
+    v.rpm = if starting {
+        v.rpm
+    } else if anchored && v.engine_running && !v.destroyed {
+        IDLE_RPM + 5000. * v.steer_axis.abs()
+    } else if powered {
         IDLE_RPM + 3950.0 * (v.speed_mps / top_speed.max(1.0)).min(1.0)
     } else {
         0.0
@@ -1710,17 +1751,38 @@ fn integrate_vehicle(
         surface_damage: 0.0,
         burned_out: false,
         trans_grind: false,
+        suspension_clunk: false,
+        brake_noise: 0,
     };
 
-    if input.toggle_engine && v.occupied && !v.destroyed {
-        v.engine_running = !v.engine_running;
+    // 0x1005fd6b -> 0x1007d7e0. Use the retail CRT step with a
+    // vehicle-local stream so unrelated actors cannot change a restart.
+    if !v.occupied && v.ignition_delay == 0. {
+        // 0x1007cbcd..0x1007cc02 shuts down a driverless engine.
+        v.engine_running = false;
+    } else if input.toggle_engine && v.occupied && !v.destroyed && v.ignition_delay == 0. {
+        if v.engine_running {
+            v.engine_running = false;
+        } else {
+            v.starter_rng = v.starter_rng.wrapping_mul(214013).wrapping_add(2531011);
+            let roll = (v.starter_rng >> 16) & 3;
+            v.engine_running = roll < 4 - InternalDamage::tier(v.internal_damage.engine) as u32;
+            v.ignition_delay = if v.engine_running { 1. } else { 3. };
+        }
+    }
+    // 0x1007ccba..0x1007cd08 skips the whole update on the expiry tick.
+    let starting = v.ignition_delay > 0.;
+    if starting {
+        v.ignition_delay = (v.ignition_delay - dt).max(0.);
     }
 
     v.threats.oil_slick_timer = (v.threats.oil_slick_timer - dt).max(0.0);
     v.threats.stall_timer = (v.threats.stall_timer - dt).max(0.0);
     v.threats.paint_blind_timer = (v.threats.paint_blind_timer - dt).max(0.0);
     v.threats.magma_beacon_timer = (v.threats.magma_beacon_timer - dt).max(0.0);
-    v.no2_timer = (v.no2_timer - dt).max(0.0);
+    if !starting {
+        v.no2_timer = (v.no2_timer - dt).max(0.0);
+    }
     for t in &mut v.shield_flash_timers {
         *t = (*t - dt).max(0.0);
     }
@@ -1756,7 +1818,7 @@ fn integrate_vehicle(
     }
 
     if v.spec.locomotion != ChassisLocomotion::Wheeled {
-        step_special_chassis(v, input, world, dt, &mut ev);
+        step_special_chassis(v, input, world, dt, starting, &mut ev);
         return ev;
     }
 
@@ -1767,11 +1829,12 @@ fn integrate_vehicle(
     // orientation matrix. No speed term, and exactly-horizontal (up.y == 0.0) counts as flipped.
     v.overturned = up_world.y <= 0.0;
 
-    let can_drive = v.occupied
-        && v.engine_running
-        && !v.destroyed
-        && v.threats.stall_timer <= 0.0
-        && up_world.y > 0.25;
+    // Engine +0x64 (health), +0x61 (disable) and +0x68 (ignition)
+    // gate steering, pedal assist and hold independently of RPM.
+    let engine_health = v.internal_damage.engine_multiplier();
+    let powered =
+        v.engine_running && !v.destroyed && engine_health > 0. && v.threats.stall_timer <= 0.;
+    let can_drive = v.occupied && powered && up_world.y > 0.25;
 
     let raw_steer = if v.occupied && !v.destroyed {
         input.steer.clamp(-1.0, 1.0)
@@ -1804,20 +1867,17 @@ fn integrate_vehicle(
     }
     let v_fwd = v.velocity.dot(fwd_world);
     let speed_steer_scale = (1.0 - v_fwd.abs() * 0.0217).max(0.1);
-    let susp_health = 1.0 - 0.35 * v.internal_damage.suspension;
-    // Blown front tire asymmetric pull toward the flat wheel side
-    let flat_pull = if v_fwd.abs() > 2.5 {
-        let fl = if v.wheel_blown[0] { -0.14 } else { 0.0 };
-        let fr = if v.wheel_blown[1] { 0.14 } else { 0.0 };
-        (fl + fr) * (v_fwd.abs() / 20.0).min(1.0)
-    } else {
-        0.0
-    };
-    // Exact 0x10067e80: steering angle does not shrink with suspension damage
-    v.steer_angle = (std::f32::consts::FRAC_PI_4 * steer_curved * speed_steer_scale + flat_pull)
-        .clamp(-std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_4);
+    // 0x10067ed0..0x10067f10 has no suspension or flat-tire term.
+    v.steer_angle = std::f32::consts::FRAC_PI_4 * steer_curved * speed_steer_scale;
 
-    let throttle = if can_drive {
+    // Ignition alone selects free rev (0x1007cee5). Zero health
+    // removes the resulting torque, not the pedal input.
+    let throttle = if v.occupied
+        && v.engine_running
+        && !v.destroyed
+        && v.threats.stall_timer <= 0.
+        && up_world.y > 0.25
+    {
         input.throttle.clamp(0.0, 1.0)
     } else {
         0.0
@@ -1833,26 +1893,30 @@ fn integrate_vehicle(
     // 0x100ff7bf..0x100ff862: both directions use the same 4 m/s
     // changeover band. With the rear wheels locked, keep the service
     // pedal braking the front axle until the handbrake is released.
-    let reverse_engaged = v_fwd < -4.0
-        || (v_fwd <= 4.0
+    let changeover = if powered { 4. } else { 0. };
+    let reverse_engaged = v_fwd < -changeover
+        || (v_fwd <= changeover
             && can_drive
             && !input.handbrake
             && (brake_in > 0.0 || (throttle == 0.0 && v.gear < 0)));
-    let (eff_throttle, eff_brake) = if reverse_engaged && can_drive {
+    let (eff_throttle, eff_brake) = if reverse_engaged && v.occupied && !v.destroyed {
         (brake_in, throttle)
     } else {
         (throttle, brake_in)
     };
     let was_braking = v.braking;
-    v.braking = eff_brake > 0.05 || input.handbrake || (reverse_engaged && brake_in > 0.05);
+    let service_brake = if v.is_player && v.occupied && !v.destroyed {
+        v.internal_damage.service_brake(eff_brake, powered)
+    } else {
+        // 0x100c19a8 and 0x100c2307 write signed AI controls
+        // directly, bypassing the player controller's pedal thresholds.
+        eff_brake
+    };
+    v.braking = service_brake > 0. || input.handbrake || (reverse_engaged && brake_in > 0.05);
 
-    // Exact i82sim.dll discrete component damage tables:
-    // ENGINE__ (0x1026d5d0): [1.0, 0.85, 0.60, 0.20, 0.0]
-    // BRAKES__ (0x1026d618): [1.0, 0.75, 0.50, 0.25, 0.0]
-    // TRANSMIS (0x1007ce30): health 4,3,2,1,0 -> max gear [4, 4, 2, 1, 0] (0 = neutral, no drive)
-    const BRAKE_TABLE: [f32; 5] = [1.0, 0.75, 0.50, 0.25, 0.0];
-    let engine_health = v.internal_damage.engine_multiplier();
-    let brake_health = BRAKE_TABLE[InternalDamage::tier(v.internal_damage.brakes)];
+    if service_brake > 0. && prev_speed > 0.2 {
+        ev.brake_noise = [0, 40, 60, 80, 100][InternalDamage::tier(v.internal_damage.brakes)];
+    }
     let max_gear = v.internal_damage.max_forward_gear();
     let prev_gear = v.gear;
     let burnout_active = v.is_player && v.spec.burnout;
@@ -1880,9 +1944,13 @@ fn integrate_vehicle(
             })
             .unwrap_or(cap)
     };
-    if v.destroyed || engine_health <= 0.0 {
+    // 0x1007cfbb..0x1007d079 applies ENGINE only after the RPM update.
+    // A dead engine loses drive but does not switch off the ignition.
+    if v.destroyed {
         v.gear = 0;
         v.rpm = 0.0;
+    } else if starting {
+        // Retain the previous gear and RPM while the starter is busy.
     } else if !v.engine_running {
         v.gear = 0;
         v.rpm = approach_rpm(v.rpm, 0., dt);
@@ -1904,8 +1972,7 @@ fn integrate_vehicle(
         v.rpm = approach_rpm(v.rpm, target, dt);
     } else if reverse_engaged {
         v.gear = -1;
-        let target = (IDLE_RPM + wheel_rpm * REVERSE_GEAR_RATIO * v.spec.rear_differential)
-            .clamp(IDLE_RPM, REDLINE_RPM);
+        let target = IDLE_RPM + wheel_rpm * REVERSE_GEAR_RATIO * v.spec.rear_differential;
         v.rpm = approach_rpm(v.rpm, target, dt);
     } else if max_gear == 0 {
         // 0x1007ce62..0x1007ce9a caps to index 1 (neutral)
@@ -1915,8 +1982,7 @@ fn integrate_vehicle(
     } else {
         v.gear = select_forward_gear(max_gear);
         let active_ratio = FORWARD_GEAR_RATIOS[(v.gear - 1) as usize];
-        let target = (IDLE_RPM + wheel_rpm * active_ratio * v.spec.rear_differential)
-            .clamp(IDLE_RPM, REDLINE_RPM);
+        let target = IDLE_RPM + wheel_rpm * active_ratio * v.spec.rear_differential;
         v.rpm = approach_rpm(v.rpm, target, dt);
     }
     // Retail 0x1007d140: play trnsdmg.wav on a gear change when transmission is damaged
@@ -1937,8 +2003,8 @@ fn integrate_vehicle(
         0.0
     };
 
-    let p_watts = if v.engine_running && !v.destroyed {
-        engine_power_watts(&v.spec, v.rpm, v.gear, burnout_active) * engine_health
+    let p_watts = if powered && !starting {
+        engine_power_watts(&v.spec, v.rpm, v.gear, burnout_active)
     } else {
         0.0
     };
@@ -1964,8 +2030,9 @@ fn integrate_vehicle(
     } else {
         1.0
     };
-    let drive_mag = 0.0005 * eff_throttle * gear_mult * p_watts * total_gear_ratio * boost_mul;
-    // Retail DLL 0x1007d730 / 0x1022ddb8 (128451760.0f verified under Wine): retail has zero
+    let available_power = p_watts * boost_mul * engine_health;
+    let drive_mag = 0.0005 * eff_throttle * (available_power * gear_mult) * total_gear_ratio;
+    // Retail DLL 0x1007d730 / 0x1022ddb8 (128450736.0f): retail has zero
     // coasting or redline engine braking; deceleration off-throttle is pure aero + rolling drag.
     let net_rear_drive = if reverse_engaged {
         -drive_mag
@@ -1973,6 +2040,10 @@ fn integrate_vehicle(
         drive_mag
     };
 
+    #[cfg(test)]
+    {
+        v.contact_sample.axle_drive = net_rear_drive;
+    }
     let radii = v.spec.wheel_radii();
     let droops = v.spec.rest_droops();
     let quarter_mass = 0.25 * v.spec.mass_kg;
@@ -2019,6 +2090,7 @@ fn integrate_vehicle(
     }
     let mut grounded_wheels: [Option<GroundedWheel>; 4] = [None; 4];
     let mut bottomed_out_wheels = 0usize;
+    let previous_left = v.prev_wheel_comp[0];
     v.in_water = false;
 
     for (i, gw_slot) in grounded_wheels.iter_mut().enumerate() {
@@ -2115,8 +2187,8 @@ fn integrate_vehicle(
                     v.contact_sample.friction[i] = eff_surface_friction;
                 }
                 let n_eff = f_spring * eff_surface_friction;
-                let f_grip_lat = n_eff * v.spec.tire_friction * susp_health;
-                let f_skid_lat = n_eff * v.spec.tire_skid_friction * susp_health;
+                let f_grip_lat = n_eff * v.spec.tire_friction;
+                let f_skid_lat = n_eff * v.spec.tire_skid_friction;
 
                 let wheel_local_rot = if is_front {
                     front_rotation
@@ -2164,6 +2236,13 @@ fn integrate_vehicle(
             v.unload_wheel(i, rest_droop);
         }
     }
+
+    // Wheel +0x804, before and after pass one. 0x100ccac0 reports
+    // compression divided by full stroke, not metres of travel.
+    let stroke = droops[0] + 0.20 * radii[0];
+    ev.suspension_clunk = v
+        .internal_damage
+        .suspension_clunk(previous_left / stroke - v.prev_wheel_comp[0] / stroke);
 
     let was_grounded = v.grounded;
     // Exact 0x100630d8: vehicle is grounded if ANY wheel is in contact
@@ -2298,8 +2377,9 @@ fn integrate_vehicle(
                         ^ v.position.z.to_bits().wrapping_mul(19349663)
                         ^ (dmg as u32).wrapping_mul(83492791);
                     if hash % 100 < susp_chance {
-                        v.internal_damage.suspension =
-                            (v.internal_damage.suspension + 0.25).min(1.0);
+                        // Named damage also wraps past exhausted components
+                        // (0x1006da9b -> 0x1006d920).
+                        v.internal_damage.degrade_bucket(2);
                     }
                 }
             }
@@ -2335,11 +2415,7 @@ fn integrate_vehicle(
     let vel_body_p2 = rot_mat.transpose() * v.velocity;
     let omega_body_p2 = rot_mat.transpose() * v.angular_velocity;
     // Exact 0x10064780: off-engine/parked hold drag = 0.1 * mass
-    let engine_hold = if !v.engine_running || v.destroyed {
-        0.1 * v.spec.mass_kg
-    } else {
-        0.0
-    };
+    let engine_hold = if !powered { 0.1 * v.spec.mass_kg } else { 0.0 };
     // Wheel surface speed for longitudinal burnout wheelspin skid latch (0x100cbeb0)
     let rear_wheel_omega = if total_gear_ratio > 0.1 && v.engine_running && !v.destroyed {
         ((v.rpm - IDLE_RPM).max(0.0) / total_gear_ratio)
@@ -2361,9 +2437,9 @@ fn integrate_vehicle(
         let mut latched_this_step = gw.hb_wheel || gw.drive_broke_traction;
 
         let mut f_brake_wheel = 0.0_f32;
-        let wheel_brake_in = if gw.hb_wheel { 1.0 } else { eff_brake };
+        let wheel_brake_in = if gw.hb_wheel { 1.0 } else { service_brake };
         if wheel_brake_in > 1e-4 {
-            let brake_force_max = 1000.0 * v.spec.brakes_force * brake_health / radii[i];
+            let brake_force_max = 1000.0 * v.spec.brakes_force / radii[i];
             let req_brake = (-wheel_brake_in * brake_force_max * 0.3 * v_loc_z)
                 .clamp(-brake_force_max, brake_force_max);
             let (force, latched) = saturate_longitudinal(
@@ -2422,7 +2498,8 @@ fn integrate_vehicle(
             v.wheel_skidding[i] = wheel_slip(v.wheel_skidding[i], v_loc_x, v_loc_z, spin);
         }
 
-        // Exact 0x100ccf4d..0x100ccf7a (P3): surface rr < 1e-5 defaults to 1.0; submerged or blown wheel applies 20x (400x total)
+        // 0x100cb455..0x100cb4ef sets +0x1d0 for water alone. Keep
+        // the port's explicit flat-tire drag for imported wheel states.
         let base_rr = if gw.rolling_resistance < 1e-5 {
             1.0
         } else {
@@ -2498,13 +2575,12 @@ fn integrate_vehicle(
     // rear tires planted. Preserve the idle limit and the first tire strike.
     // A yaw-free hold requires both sides of the axle to resist
     // their share of gravity. Use this tick's suspension load and surface
-    // at each tire, capped by the corresponding damaged brake torque.
+    // at each tire, capped by the independent handbrake torque.
     let demand = 0.5 * v.spec.mass_kg * GRAVITY * fwd_world.y.abs();
     let parking = input.handbrake
-        && brake_health > 0.
         && (2..4).all(|i| {
             grounded_wheels[i].is_some_and(|gw| {
-                let brake = 1000.0 * v.spec.brakes_force * brake_health / radii[i];
+                let brake = 1000.0 * v.spec.brakes_force / radii[i];
                 let grip = gw.f_grip_lat * grade_grip(gw.normal_y);
                 brake.min(grip) >= demand
             })
@@ -3359,6 +3435,8 @@ mod tests {
             (true, true),
             (false, true),
         ] {
+            // Let the previous crank finish before another ignition change.
+            sim.vehicles[i].ignition_delay = 0.;
             for material in [Some(0), Some(1), Some(2), Some(3), None, Some(2)] {
                 let tile = &mut sim.world.terrain.tiles[GRID_TILES];
                 tile.grid_dim = if material.is_some() { 2 } else { 0 };
@@ -4643,5 +4721,41 @@ mod tests {
                 assert_eq!(v.armor, armor);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+
+    #[test]
+    fn wave104_component_boundaries() {
+        for (tier, damage) in [0., 0.125, 0.375, 0.625, 0.875].into_iter().enumerate() {
+            let d = InternalDamage {
+                engine: damage,
+                brakes: damage,
+                suspension: damage,
+                ..Default::default()
+            };
+            assert_eq!(d.engine_multiplier(), [1., 0.85, 0.6, 0.2, 0.][tier]);
+            assert_eq!(d.service_brake(1., true), [1., 0.75, 0.5, 0., 0.][tier]);
+            assert_eq!(d.service_brake(1., false), [0.75, 0.5625, 0., 0., 0.][tier]);
+            assert_eq!(d.service_brake(0.4, true), 0.);
+            let cutoff = [0.30, 0.15, 0.1, 0.05, 0.02][tier];
+            assert!(!d.suspension_clunk(cutoff));
+            assert_eq!(d.suspension_clunk(-cutoff.next_up()), tier != 0);
+            if tier != 0 {
+                assert_eq!(InternalDamage::tier(damage.next_down()), tier - 1);
+            }
+        }
+        let mut d = InternalDamage {
+            suspension: 0.875,
+            brakes: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(d.service_brake(0.8, true), 0.);
+        assert!(d.service_brake(0.8_f32.next_up(), true) > 0.);
+        d.degrade_bucket(2);
+        assert_eq!(d.brakes, 0.75);
     }
 }

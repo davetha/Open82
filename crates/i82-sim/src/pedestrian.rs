@@ -1424,6 +1424,96 @@ mod tests {
     }
 
     #[test]
+    fn wave104_oblique_box_crush() {
+        use crate::{
+            mission::wave66::{panel, wall},
+            world::make_mesh_collider,
+        };
+        let start = Vec3::new(2048., 12., 2048.);
+        let spacing = start.x.next_up() - start.x;
+        for half_gap in [0.56, 0.49] {
+            for sign in [-1., 1.] {
+                for boxed in [false, true] {
+                    let mut world = flat_world();
+                    let normal = Vec3::new(sign * 0.6, 0., 0.8);
+                    let span = Vec3::Y.cross(normal);
+                    let face = start + normal * 0.57;
+                    let a = face - span;
+                    let b = a + 2. * span;
+                    let mesh = |a, span| {
+                        make_mesh_collider(
+                            None,
+                            "wall".into(),
+                            false,
+                            vec![],
+                            panel(a, span).into(),
+                        )
+                        .unwrap()
+                    };
+                    world.mesh_colliders.push(mesh(a, 2. * span));
+                    let back = wall(start - Vec3::Z * 0.69, 0.35, 0.05);
+                    if boxed {
+                        world.box_colliders.push(back.clone());
+                    }
+                    let leaves = [-1., 1.].map(|side| {
+                        let old = start + Vec3::X * (side * 0.60);
+                        let new = start + Vec3::X * (sign * 0.12 + side * half_gap);
+                        let i = world.mesh_colliders.len();
+                        world.mesh_colliders.push(mesh(new - Vec3::Z, 2. * Vec3::Z));
+                        world.set_wall_sweep(i, &[(0, old - Vec3::Z), (2, old + Vec3::Z)], 0.);
+                        (old, new)
+                    });
+                    let mut ped = PedestrianState {
+                        position: start,
+                        ..Default::default()
+                    };
+                    let end = ped.separate_swept_edges(&world, start, [0., 1.], spacing);
+                    // All three segments translate without rotating. Independent
+                    // signed distances on fixed axes are affine over the chord.
+                    let axis = (b.as_dvec3() - a.as_dvec3())
+                        .cross(glam::DVec3::Y)
+                        .normalize();
+                    let mut fixed = f64::INFINITY;
+                    let mut moving = f64::INFINITY;
+                    for (i, p) in [start, end].into_iter().enumerate() {
+                        fixed = fixed.min((a.as_dvec3() - p.as_dvec3()).dot(axis));
+                        if boxed {
+                            fixed = fixed.min(
+                                f64::from(p.z)
+                                    - f64::from(back.center.z)
+                                    - f64::from(back.half_extents.z),
+                            );
+                        }
+                        for (j, (old, new)) in leaves.into_iter().enumerate() {
+                            moving = moving
+                                .min((f64::from([old, new][i].x) - f64::from(p.x)) * [-1., 1.][j]);
+                        }
+                    }
+                    println!(
+                        "box crush {half_gap} {sign} {boxed} {fixed} {moving} {}",
+                        ped.swept_passes
+                    );
+                    // At 980 mm the leaves cannot fit a 1100 mm diameter.
+                    // Bound the unavoidable deficit by half the gap plus rounding.
+                    let required = if half_gap >= RADIUS {
+                        RADIUS
+                    } else {
+                        half_gap - 2. * spacing
+                    };
+                    assert!(fixed >= f64::from(RADIUS) && moving >= f64::from(required));
+                    assert!(end.distance(start) <= 0.5 * RADIUS && !ped.swept_exhausted);
+                    assert!((2..=8).contains(&ped.swept_passes));
+                    assert_eq!(
+                        world.clear_wall_slide(start, end, RADIUS, HALF_HEIGHT),
+                        !boxed
+                    );
+                    assert_eq!(ped.swept_passes > 2, boxed && half_gap < RADIUS);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave102_moving_wedge() {
         wedge_cases(true);
     }

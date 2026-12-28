@@ -293,7 +293,8 @@ fn wave71_reverse_brake() {
                     Quat::IDENTITY,
                 );
                 v.wheel_blown[flat] = true;
-                v.internal_damage.brakes = 0.625;
+                // Health 2 is the last tier above the 0.4 service cutoff.
+                v.internal_damage.brakes = 0.375;
                 for _ in 0..320 {
                     step_vehicle(
                         &mut v,

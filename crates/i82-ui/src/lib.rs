@@ -2309,10 +2309,23 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
                 .collect();
             active_teams.sort_unstable();
             active_teams.dedup();
-            for team in &active_teams {
-                let members: Vec<_> = snap.scores.iter().filter(|r| r.team == *team).collect();
+            let mut team_rows: Vec<(i32, Vec<&i82_sim::modes::ScoreRow>, i32)> = active_teams
+                .iter()
+                .map(|&team| {
+                    let mut members: Vec<_> =
+                        snap.scores.iter().filter(|r| r.team == team).collect();
+                    members.sort_by(|a, b| {
+                        b.catches
+                            .cmp(&a.catches)
+                            .then_with(|| b.score.cmp(&a.score))
+                    });
+                    let score_sum: i32 = members.iter().map(|r| r.score).sum();
+                    (team, members, score_sum)
+                })
+                .collect();
+            team_rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            for (team, members, score_sum) in team_rows {
                 let count = members.len();
-                let score_sum: i32 = members.iter().map(|r| r.score).sum();
                 let catch_sum: u32 = members.iter().map(|r| r.catches).sum();
                 let save_sum: u32 = members.iter().map(|r| r.saves).sum();
                 let kill_sum: u32 = members.iter().map(|r| r.kills).sum();
@@ -2320,7 +2333,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
                 let summary_col = format!("{count} Players ({count} Connected)");
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>7}  {:>5}  {:>5}     -\n",
-                    truncate(retail_team_label(*team), 16),
+                    truncate(retail_team_label(team), 16),
                     truncate(&summary_col, 24),
                     score_sum,
                     catch_sum,
@@ -2360,12 +2373,20 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             out.push_str(
                 "-----------------------------------------------------------------------------\n",
             );
-            for r in &snap.scores {
+            // Retail DLL 0x10043e83: Hot Potato ranks by signed (wins - losses).
+            let mut rows: Vec<_> = snap.scores.iter().collect();
+            rows.sort_by(|a, b| {
+                let net_a = (a.wins as i32).wrapping_sub(a.losses as i32);
+                let net_b = (b.wins as i32).wrapping_sub(b.losses as i32);
+                net_b.cmp(&net_a).then_with(|| b.wins.cmp(&a.wins))
+            });
+            for r in rows {
+                let net = (r.wins as i32).wrapping_sub(r.losses as i32);
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>4}  {:>6}  {:>7}  {:>4}\n",
                     truncate(&r.player_name, 16),
                     truncate(scoreboard_vehicle_label(snap, r), 23),
-                    r.score,
+                    net,
                     r.wins,
                     r.losses,
                     r.carries,
@@ -2381,7 +2402,9 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             out.push_str(
                 "------------------------------------------------------------------------\n",
             );
-            for r in &snap.scores {
+            let mut rows: Vec<_> = snap.scores.iter().collect();
+            rows.sort_by(|a, b| b.cash.cmp(&a.cash).then_with(|| b.score.cmp(&a.score)));
+            for r in rows {
                 let cash_str = format!("${:.2}", r.cash as f64);
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>8}  {:>5}  {:>6}  {:>4}\n",
@@ -2397,7 +2420,19 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
         GameMode::Race => {
             out.push_str("Player            Vehicle                   Laps  Last Lap  Ping\n");
             out.push_str("----------------------------------------------------------------\n");
-            for r in &snap.scores {
+            // Retail DLL 0x10043e61: Mode 5 ranks by signed packed score when present.
+            let has_packed = snap.scores.iter().any(|r| r.score != 0);
+            let mut rows: Vec<_> = snap.scores.iter().collect();
+            rows.sort_by(|a, b| {
+                if has_packed {
+                    b.score.cmp(&a.score).then_with(|| b.laps.cmp(&a.laps))
+                } else {
+                    b.laps
+                        .cmp(&a.laps)
+                        .then_with(|| b.next_checkpoint.cmp(&a.next_checkpoint))
+                }
+            });
+            for r in rows {
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>7.1}s  {:>4}\n",
                     truncate(&r.player_name, 16),
@@ -2409,7 +2444,8 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             }
         }
         GameMode::KillFest => {
-            // H3 (retail simtext.txt #87): Kill Fest includes the Time in game column
+            // H3 (retail simtext.txt #87) + DLL 0x10043e59: Kill Fest displays signed net kills
+            // (r.score, which subtracts suicides and friendly kills) and Time in game.
             out.push_str(
                 "Player            Vehicle                  Kills  Deaths    Time  Ping\n",
             );
@@ -2426,17 +2462,28 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             active_teams.dedup();
             let team_grouped = active_teams.len() >= 2;
             if team_grouped {
-                for team in &active_teams {
-                    let members: Vec<_> = snap.scores.iter().filter(|r| r.team == *team).collect();
+                let mut team_rows: Vec<(i32, Vec<&i82_sim::modes::ScoreRow>, i32)> = active_teams
+                    .iter()
+                    .map(|&team| {
+                        let mut members: Vec<_> =
+                            snap.scores.iter().filter(|r| r.team == team).collect();
+                        members.sort_by(|a, b| {
+                            b.score.cmp(&a.score).then_with(|| a.deaths.cmp(&b.deaths))
+                        });
+                        let net_kill_sum: i32 = members.iter().map(|r| r.score).sum();
+                        (team, members, net_kill_sum)
+                    })
+                    .collect();
+                team_rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                for (team, members, net_kill_sum) in team_rows {
                     let count = members.len();
-                    let kill_sum: u32 = members.iter().map(|r| r.kills).sum();
                     let death_sum: u32 = members.iter().map(|r| r.deaths).sum();
                     let summary_col = format!("{count} Players ({count} Connected)");
                     out.push_str(&format!(
                         "{:<17} {:<24} {:>5}  {:>6}       -     -\n",
-                        truncate(retail_team_label(*team), 16),
+                        truncate(retail_team_label(team), 16),
                         truncate(&summary_col, 24),
-                        kill_sum,
+                        net_kill_sum,
                         death_sum
                     ));
                     for r in members {
@@ -2446,7 +2493,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
                             "  {:<15} {:<24} {:>5}  {:>6}  {:>6}  {:>4}\n",
                             truncate(&r.player_name, 14),
                             truncate(scoreboard_vehicle_label(snap, r), 23),
-                            r.kills,
+                            r.score,
                             r.deaths,
                             time_str,
                             r.ping_ms
@@ -2454,18 +2501,20 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
                     }
                 }
             }
-            for r in snap
+            let mut solo_rows: Vec<_> = snap
                 .scores
                 .iter()
                 .filter(|r| !team_grouped || !(1..=4).contains(&r.team))
-            {
+                .collect();
+            solo_rows.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.deaths.cmp(&b.deaths)));
+            for r in solo_rows {
                 let secs = r.time_in_game.max(0.0) as u32;
                 let time_str = format!("{}:{:02}", secs / 60, secs % 60);
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>6}  {:>6}  {:>4}\n",
                     truncate(&r.player_name, 16),
                     truncate(scoreboard_vehicle_label(snap, r), 23),
-                    r.kills,
+                    r.score,
                     r.deaths,
                     time_str,
                     r.ping_ms
@@ -2474,7 +2523,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
         }
     }
     out.push_str(
-        "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit  [R] Respawn",
+        "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [Enter] Exit  [X] Switch  [R] Respawn",
     );
     out
 }
@@ -4523,5 +4572,66 @@ mod tests {
             }
         }
         assert!(saw_map_bg && saw_score_bg);
+    }
+
+    #[test]
+    fn wave104_scoreboard_ranks_signed_killfest_hot_potato_and_packed_race_scores() {
+        let mk_row = |id: u32, name: &str, team: i32, score: i32, kills: u32, wins: u32, losses: u32, laps: u32| {
+            i82_sim::modes::ScoreRow {
+                vehicle_id: id,
+                player_name: name.to_string(),
+                vehicle_name: "Lightning".to_string(),
+                team,
+                score,
+                kills,
+                deaths: 1,
+                catches: 0,
+                saves: 0,
+                cash: score * 100,
+                wins,
+                losses,
+                carries: 0,
+                laps,
+                next_checkpoint: 0,
+                last_lap_secs: 12.0,
+                lap_start_time: 0.0,
+                time_in_game: 65.0,
+                ping_ms: 20,
+            }
+        };
+
+        // Kill Fest: signed net kills (-2) must rank below (+1) even with higher gross kills,
+        // and display signed -2 instead of unsigned 3.
+        let mut snap = test_hud_snapshot();
+        snap.game_mode = GameMode::KillFest;
+        snap.scores = vec![
+            mk_row(1, "SelfKill", 0, -2, 3, 0, 0, 0),
+            mk_row(2, "CleanAce", 0, 1, 1, 0, 0, 0),
+        ];
+        let kf = format_scoreboard(&snap, "SOLO");
+        let idx_clean = kf.find("CleanAce").expect("CleanAce row");
+        let idx_self = kf.find("SelfKill").expect("SelfKill row");
+        assert!(idx_clean < idx_self, "signed +1 must sort above -2:\n{kf}");
+        assert!(kf.contains("   -2"), "signed net kills -2 must display:\n{kf}");
+        assert!(kf.contains("[Enter] Exit  [X] Switch"));
+
+        // Hot Potato: wins - losses (+1 vs -1) ranks Winner above Loser and displays net score.
+        snap.game_mode = GameMode::HotPotato;
+        snap.scores = vec![
+            mk_row(1, "Burnt", 0, 0, 0, 1, 2, 0),
+            mk_row(2, "Survivor", 0, 0, 0, 2, 1, 0),
+        ];
+        let hp = format_scoreboard(&snap, "SOLO");
+        assert!(hp.find("Survivor").unwrap() < hp.find("Burnt").unwrap(), "{hp}");
+        assert!(hp.contains("   -1"), "Hot Potato net -1 must display:\n{hp}");
+
+        // Race: higher packed Mode-5 score ranks faster finisher first despite equal laps.
+        snap.game_mode = GameMode::Race;
+        snap.scores = vec![
+            mk_row(1, "Slower", 0, 12_582_562, 0, 0, 0, 2),
+            mk_row(2, "Faster", 0, 12_582_800, 0, 0, 0, 2),
+        ];
+        let race = format_scoreboard(&snap, "SOLO");
+        assert!(race.find("Faster").unwrap() < race.find("Slower").unwrap(), "{race}");
     }
 }

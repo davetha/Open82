@@ -177,7 +177,7 @@ pub(super) fn deck(world: &mut SimWorld, p: Vec3, rot: Quat) {
     );
 }
 
-pub(super) fn wall(p: Vec3, x: f32, z: f32) -> SolidBoxCollider {
+pub(crate) fn wall(p: Vec3, x: f32, z: f32) -> SolidBoxCollider {
     SolidBoxCollider {
         center: p + Vec3::Y,
         half_extents: Vec3::new(x, 1., z),
@@ -250,7 +250,7 @@ fn wave66_hill_hold_brake_tiers_and_reverse() {
                 step_vehicle(&mut car, hold, &sim.world, FIXED_DT);
             }
 
-            if grade < 16. && damage < 0.875 {
+            if grade < 16. {
                 assert!(car.position.distance(p) < 0.2 && car.speed_mps < 0.01);
                 assert_eq!(car.gear, 1);
                 step_vehicle(
@@ -268,8 +268,8 @@ fn wave66_hill_hold_brake_tiers_and_reverse() {
             }
         }
     }
-    // The weakest brake package can hold this car at full health but
-    // cannot balance gravity on the same slope at 25% torque.
+    // The rear handbrake bypasses the service pedal even on the
+    // weakest package with exhausted service brakes.
     let slope = Quat::from_rotation_x(0.27);
     sim.world.mesh_colliders.clear();
     deck(&mut sim.world, p, slope);
@@ -277,12 +277,12 @@ fn wave66_hill_hold_brake_tiers_and_reverse() {
     for damaged in [false, true] {
         car.reset_at(p, slope);
         if damaged {
-            car.internal_damage.brakes = 0.625;
+            car.internal_damage.brakes = 1.;
         }
         for _ in 0..80 {
             step_vehicle(&mut car, hold, &sim.world, FIXED_DT);
         }
-        assert_eq!(car.position.z > p.z + 0.2, damaged);
+        assert!(car.position.distance(p) < 0.2 && car.speed_mps < 0.01);
     }
     car.spec.brakes_force = 12.;
     car.reset_at(p, slope);
@@ -342,7 +342,7 @@ fn wave66_half_cell_gap_and_deep_pocket() {
     }
 }
 
-pub(super) fn panel(p: Vec3, span: Vec3) -> [MeshTri; 2] {
+pub(crate) fn panel(p: Vec3, span: Vec3) -> [MeshTri; 2] {
     let top = p + Vec3::Y * 4.;
     [
         triangle(p, top, top + span),

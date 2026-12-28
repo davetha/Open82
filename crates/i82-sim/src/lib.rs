@@ -211,6 +211,7 @@ pub struct SimSession {
     pub match_condition_limit: u32,
     pub match_team_count: u8,
     pub mode_runtime: ModeRuntime,
+    solo_cash: modes::SoloCash,
     pub player_control: ControlMode,
     pub pedestrian: PedestrianState,
     pub selected_weapon: usize,
@@ -581,6 +582,10 @@ impl SimSession {
             PedestrianState::default()
         };
         let player_vid = p_veh.id;
+        let mut solo_cash = modes::SoloCash::new(msa.user.as_ref());
+        if let Some(i) = parked {
+            solo_cash.place(player_vid, &msa.objects[i]);
+        }
         vehicles.push(p_veh);
         vehicle_weapons.push(p_wpns);
         vehicle_specials.push(p_specs);
@@ -657,6 +662,7 @@ impl SimSession {
                 pos,
                 rot,
             );
+            solo_cash.place(next_vid, obj);
             veh.mission_driver = obj.driver_id.clone();
             veh.contact_damage_bonus = contact;
             let g = world.sample_ground(veh.position);
@@ -748,6 +754,7 @@ impl SimSession {
             match_condition_limit: 0,
             match_team_count: 0,
             mode_runtime,
+            solo_cash,
             player_control: if parked.is_some() {
                 ControlMode::OnFoot
             } else {
@@ -840,6 +847,7 @@ impl SimSession {
             }
         }
         self.mode_runtime = ModeRuntime::new(effective, &self.world, &self.vehicles);
+        self.solo_cash.reset_score();
         // M2: re-apply persisted match options so mode changes never drop time/potato/condition limits
         self.apply_persisted_match_options();
         if self.mission_runtime.is_none() {
@@ -1015,6 +1023,7 @@ impl SimSession {
             let remove_count = current_bots.len() - target;
             for &idx in current_bots.iter().rev().take(remove_count) {
                 let vid = self.vehicles[idx].id;
+                self.solo_cash.forget(vid);
                 self.vehicles.remove(idx);
                 self.vehicle_weapons.remove(idx);
                 self.vehicle_specials.remove(idx);
@@ -1286,6 +1295,8 @@ impl SimSession {
             if v.is_player || self.remote_vehicle_ids.contains(&v.id) {
                 keep_indices.push(i);
                 kept_ids.push(v.id);
+            } else {
+                self.solo_cash.forget(v.id);
             }
         }
         if keep_indices.len() == self.vehicles.len() {
@@ -2119,6 +2130,9 @@ impl SimSession {
                 .map_or("Driver", |v| v.driver_name.as_str());
             self.events
                 .push(SimEvent::FeedMessage(format!("{name} self-destructed!")));
+        }
+        if let Some(killer) = attacker {
+            self.score_solo_cash(victim, killer, &teams);
         }
         self.mode_runtime.record_kill_for_team(
             victim,
@@ -3535,6 +3549,7 @@ impl SimSession {
                     *target_id,
                     *attacker_id,
                     modes::KillTeams {
+                        on_foot: foot_death == Some(i),
                         mission: self.mission_runtime.is_some(),
                         firing: self
                             .mission_runtime
@@ -4634,6 +4649,23 @@ mod tests {
         Some(SimSession::from_arena_with_mode(
             &msa_name, &msa, mrm, &vfs, None, mode, bots,
         ))
+    }
+
+    #[test]
+    fn wave104_t17_driver_cash() {
+        let Some(mut sim) = load_test_session_mode("t17", GameMode::Scored, true) else {
+            return;
+        };
+        let id = sim
+            .vehicles
+            .iter()
+            .find(|v| v.mission_driver.as_deref() == Some("ALEXUFO"))
+            .unwrap()
+            .id;
+        for _ in 0..2 {
+            sim.record_kill(id, Some(1));
+            assert_eq!(sim.mode_runtime.scores[0].cash, 1000);
+        }
     }
 
     #[test]
@@ -6252,7 +6284,10 @@ mod tests {
                     &sim.world,
                     FIXED_DT,
                 );
-                assert_ne!(car.tire_audio, silence);
+                // A second toggle during the one-second crank is ignored.
+                assert!(car.engine_running);
+                assert_eq!(car.tire_audio.skid, skid);
+                assert_eq!(car.tire_audio.road_noise, None);
                 assert!(car.apply_damage(car.armor + car.internal + 1., 4));
                 assert_eq!(car.tire_audio, silence);
                 step_vehicle(car, slide, &sim.world, FIXED_DT);

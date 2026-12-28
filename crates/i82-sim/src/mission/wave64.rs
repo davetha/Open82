@@ -208,7 +208,9 @@ fn wave64_on_foot_starts_drivetrain_and_evade_audit() {
     let mut other = car.clone();
     other.internal_damage.engine = 0.875;
     step_vehicle(&mut other, VehicleInput::default(), &sim.world, FIXED_DT);
-    assert_eq!((other.gear, other.rpm), (0, 0.));
+    let mut running = car.clone();
+    step_vehicle(&mut running, VehicleInput::default(), &sim.world, FIXED_DT);
+    assert_eq!((other.gear, other.rpm), (running.gear, running.rpm));
     assert!(!MissionRuntime::drivable(&other));
     other.occupied = false;
     other.reset_at(car.position, Quat::from_rotation_z(std::f32::consts::PI));

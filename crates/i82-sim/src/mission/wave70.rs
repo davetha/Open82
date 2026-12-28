@@ -374,7 +374,8 @@ fn wave70_heavy_reverse_flat_and_service_brake() {
                         base.rotation,
                     );
                     v.velocity = v.forward() * 5.;
-                    v.internal_damage.brakes = 0.625;
+                    // Health 2 is the last tier above the 0.4 service cutoff.
+                    v.internal_damage.brakes = 0.375;
                     v.wheel_blown[flat] = true;
                     step_vehicle(&mut v, VehicleInput::default(), &world, FIXED_DT);
                     traverse(&mut v, &world, false);

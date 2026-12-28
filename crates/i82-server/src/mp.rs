@@ -190,11 +190,15 @@ pub struct ModeScoreEntry {
     #[serde(default)]
     pub kills: u32,
     #[serde(default)]
+    pub net_kills: Option<i32>,
+    #[serde(default)]
     pub deaths: u32,
     #[serde(default)]
     pub catches: u32,
     #[serde(default)]
     pub saves: u32,
+    #[serde(default)]
+    pub net_saves: Option<i32>,
     #[serde(default)]
     pub laps: u32,
     #[serde(default)]
@@ -321,6 +325,10 @@ pub enum ClientPacket {
         banner: String,
         #[serde(default)]
         match_over: bool,
+        #[serde(default)]
+        match_exit_due: Option<bool>,
+        #[serde(default)]
+        match_exit_remaining_sec: Option<f64>,
         #[serde(default)]
         match_time: Option<f32>,
         #[serde(default)]
@@ -487,6 +495,10 @@ pub enum ServerPacket {
         banner: String,
         #[serde(default)]
         match_over: bool,
+        #[serde(default)]
+        match_exit_due: Option<bool>,
+        #[serde(default)]
+        match_exit_remaining_sec: Option<f64>,
         #[serde(default)]
         match_time: Option<f32>,
         #[serde(default)]
@@ -2232,6 +2244,8 @@ impl MpHub {
                             team_count,
                             banner,
                             match_over,
+                            match_exit_due,
+                            match_exit_remaining_sec,
                             match_time,
                             trouts,
                             potato,
@@ -2253,6 +2267,8 @@ impl MpHub {
                                         },
                                         banner,
                                         match_over,
+                                        match_exit_due,
+                                        match_exit_remaining_sec,
                                         match_time,
                                         trouts,
                                         potato,
@@ -2795,9 +2811,11 @@ mod tests {
             team: 3,
             score: 4200,
             kills: 5,
+            net_kills: Some(-1),
             deaths: 1,
             catches: 2,
             saves: 3,
+            net_saves: Some(-2),
             laps: 3,
             next_checkpoint: 4,
             last_lap_secs: 41.25,
@@ -2813,6 +2831,8 @@ mod tests {
             team_count: 0,
             banner: "MATCH OVER | Stubbs wins!".to_string(),
             match_over: true,
+            match_exit_due: Some(false),
+            match_exit_remaining_sec: Some(14.5),
             match_time: Some(123.5),
             trouts: serde_json::json!([]),
             potato: serde_json::Value::Null,
@@ -2828,6 +2848,8 @@ mod tests {
                 team_scores,
                 banner,
                 match_over,
+                match_exit_due,
+                match_exit_remaining_sec,
                 scores,
                 ..
             } => {
@@ -2835,6 +2857,8 @@ mod tests {
                 assert_eq!(team_scores, [0, 2, 1, 3, 0]);
                 assert_eq!(banner, "MATCH OVER | Stubbs wins!");
                 assert!(match_over);
+                assert_eq!(match_exit_due, Some(false));
+                assert_eq!(match_exit_remaining_sec, Some(14.5));
                 assert_eq!(scores, vec![extended_entry.clone()]);
             }
             other => panic!("unexpected packet: {other:?}"),
@@ -2848,6 +2872,8 @@ mod tests {
             team_count: 0,
             banner: "MATCH OVER".to_string(),
             match_over: true,
+            match_exit_due: Some(true),
+            match_exit_remaining_sec: Some(0.0),
             match_time: Some(240.0),
             trouts: serde_json::Value::Null,
             potato: serde_json::Value::Null,
@@ -2860,11 +2886,15 @@ mod tests {
             ServerPacket::ModeSync {
                 from_peer_id,
                 match_over,
+                match_exit_due,
+                match_exit_remaining_sec,
                 scores,
                 ..
             } => {
                 assert_eq!(from_peer_id, 100);
                 assert!(match_over);
+                assert_eq!(match_exit_due, Some(true));
+                assert_eq!(match_exit_remaining_sec, Some(0.0));
                 assert_eq!(scores, vec![extended_entry]);
             }
             other => panic!("unexpected packet: {other:?}"),
@@ -4289,6 +4319,8 @@ Vehicle_Data {
             team_count: 0,
             banner: String::new(),
             match_over: false,
+            match_exit_due: None,
+            match_exit_remaining_sec: None,
             match_time: None,
             trouts: serde_json::Value::Null,
             potato: serde_json::Value::Null,

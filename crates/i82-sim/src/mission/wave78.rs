@@ -3543,3 +3543,289 @@ fn wave103_transmission() {
         );
     }
 }
+
+#[test]
+fn wave104_solo_cash() {
+    use crate::{SimSession, modes::GameMode};
+    use i82_formats::ascii::{MsaLevel, ObjectPlacement};
+    use i82_vfs::MemoryOverlayProvider;
+    let placement = |id, team, cash: &str, driver: &str| ObjectPlacement {
+        file: "test.vdf".into(),
+        transform: glam::Mat3::IDENTITY.to_cols_array_2d(),
+        position: [100. + 10. * id as f32, 0., 100.],
+        driver: Some("driver.stf".into()),
+        driver_id: Some(format!("D{id}")),
+        name: format!("car{id}"),
+        team,
+        extra_fields: vec![
+            ("Cash".into(), cash.into()),
+            ("driver_cash".into(), driver.into()),
+        ],
+    };
+    let mut msa = MsaLevel {
+        user: Some(placement(1, 1, "0", "0")),
+        objects: vec![
+            placement(2, 2, "500", "500"),
+            placement(3, 1, "50", "0"),
+            placement(4, 0, "200.375", "0"),
+            placement(5, 2, "0.75", "0"),
+            placement(6, 2, "-1", "0"),
+            placement(7, 0, "12000", "0"),
+            placement(8, 2, "100", "0"),
+            placement(9, 2, "0", "0"),
+        ],
+        ..Default::default()
+    };
+    msa.world.instant_action = true;
+    let mut sim = SimSession::from_arena_with_mode(
+        "arena.msa",
+        &msa,
+        crate::tests::flat_terrain(),
+        &MemoryOverlayProvider::new(),
+        None,
+        GameMode::Scored,
+        true,
+    );
+    for (victim, killer, peer, expected) in [
+        (2, Some(1), true, 0), // network kills cannot consume either value
+        (2, None, false, 0),
+        (2, Some(3), false, 1000), // ally pays USER
+        (2, Some(1), false, 1000),
+        (3, Some(1), false, 1000),
+        (4, Some(1), false, 799),
+        (5, Some(1), false, 800), // fraction retained in the accumulator
+        (6, Some(1), false, 900),
+        (8, Some(2), false, 900), // consumed before beneficiary check
+        (8, Some(1), false, 900),
+        (9, Some(1), false, 900),
+        (7, Some(1), false, -10000),
+    ] {
+        sim.local_peer_id = peer.then_some(42);
+        sim.record_kill(victim, killer);
+        let row = &sim.mode_runtime.scores[0];
+        assert_eq!((row.cash, row.score), (expected, expected));
+        assert!(sim.mode_runtime.scores[1..].iter().all(|r| r.cash == 0));
+        println!(
+            "MISSION solo-cash {victim} {killer:?} {peer} {} {}",
+            row.cash, row.score
+        );
+    }
+}
+
+#[test]
+fn wave104_damage_controls() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let mut world = parked_session().world;
+    let mut base = wave103_roster().remove(0);
+    deck(&mut world, base.position, Quat::IDENTITY);
+    base.reset_at(base.position, Quat::IDENTITY);
+    let mut ai = base.clone();
+    ai.is_player = false;
+    ai.velocity.z = 8.;
+    ai.internal_damage.brakes = 1.;
+    step_vehicle(
+        &mut ai,
+        VehicleInput {
+            brake: 0.3,
+            ..Default::default()
+        },
+        &world,
+        FIXED_DT,
+    );
+    assert!(ai.contact_sample.brakes[0] < 0.);
+    let mut stalled = base.clone();
+    stalled.threats.stall_timer = 1.;
+    stalled.velocity.z = -8.;
+    step_vehicle(
+        &mut stalled,
+        VehicleInput {
+            brake: 1.,
+            ..Default::default()
+        },
+        &world,
+        FIXED_DT,
+    );
+    assert_eq!(stalled.contact_sample.axle_drive, 0.);
+    let mut rev = base.clone();
+    rev.grounded = true;
+    rev.velocity.z = 60.;
+    rev.internal_damage.transmission = 0.75;
+    rev.rpm = 6500.;
+    step_vehicle(&mut rev, VehicleInput::default(), &world, FIXED_DT);
+    assert!(rev.rpm > 6500.);
+    rev.occupied = false;
+    step_vehicle(&mut rev, VehicleInput::default(), &world, FIXED_DT);
+    assert!(!rev.engine_running);
+    println!(
+        "DAMAGE bypass {:08x} {:08x} {:08x}",
+        ai.contact_sample.brakes[0].to_bits(),
+        stalled.contact_sample.axle_drive.to_bits(),
+        rev.rpm.to_bits()
+    );
+    for (tier, damage) in [0., 0.125, 0.375, 0.625, 0.875].into_iter().enumerate() {
+        let mut car = base.clone();
+        car.velocity.z = 8.;
+        car.internal_damage.brakes = damage;
+        let input = VehicleInput {
+            brake: 1.,
+            handbrake: true,
+            ..Default::default()
+        };
+        let events = step_vehicle(&mut car, input, &world, FIXED_DT);
+        let [front, _, rear, _] = car.contact_sample.brakes;
+        assert_eq!(front < 0., tier < 3);
+        assert!(rear < 0.);
+        assert_eq!(events.brake_noise, [0, 40, 60, 0, 0][tier]);
+        println!(
+            "DAMAGE service {tier} {:08x} {:08x} {}",
+            front.to_bits(),
+            rear.to_bits(),
+            events.brake_noise
+        );
+        for (ground, skid) in [(true, false), (true, true), (false, false)] {
+            let mut car = base.clone();
+            car.grounded = ground;
+            car.skidding = skid;
+            car.internal_damage.engine = damage;
+            let input = VehicleInput {
+                throttle: 1.,
+                steer: 1.,
+                steer_is_analog: true,
+                ..Default::default()
+            };
+            step_vehicle(&mut car, input, &world, FIXED_DT);
+            assert_eq!(car.rpm, if ground && !skid { 1050. } else { 1247.5 });
+            assert_eq!(car.gear, 1);
+            assert_eq!(
+                car.steer_angle,
+                std::f32::consts::FRAC_PI_4 * if tier == 4 { 0.2 } else { 1. }
+            );
+            assert_eq!(car.contact_sample.axle_drive > 0., tier != 4);
+            println!(
+                "DAMAGE engine {tier} {ground} {skid} {:08x} {:08x} {:08x}",
+                car.rpm.to_bits(),
+                car.steer_angle.to_bits(),
+                car.contact_sample.axle_drive.to_bits()
+            );
+        }
+        let mut car = base.clone();
+        car.internal_damage.suspension = damage;
+        car.apply_damage(1., 0);
+        assert_eq!(car.wheel_blown, [false; 4]);
+        car.velocity = Vec3::new(3., 0., 10.);
+        car.prev_wheel_comp[0] = 0.;
+        let mut control = car.clone();
+        control.internal_damage.suspension = 0.;
+        let ev = step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+        step_vehicle(&mut control, VehicleInput::default(), &world, FIXED_DT);
+        assert_eq!(
+            (car.velocity, car.angular_velocity),
+            (control.velocity, control.angular_velocity)
+        );
+        assert_eq!(ev.suspension_clunk, tier != 0);
+        println!(
+            "DAMAGE spring {tier} {} {:08x} {:08x}",
+            ev.suspension_clunk,
+            car.velocity.x.to_bits(),
+            car.velocity.z.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave104_starter() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let world = parked_session().world;
+    let toggle = VehicleInput {
+        toggle_engine: true,
+        throttle: 1.,
+        ..Default::default()
+    };
+    // CRT seed 1 starts with 41, so health 1 fails and health 2 succeeds.
+    for (damage, starts, ticks) in [(0.5, true, 80), (0.75, false, 240), (1., false, 240)] {
+        let mut car = wave103_roster().remove(0);
+        car.internal_damage.engine = damage;
+        car.engine_running = false;
+        car.rpm = 0.;
+        for t in 0..ticks {
+            step_vehicle(
+                &mut car,
+                VehicleInput {
+                    toggle_engine: t < 2,
+                    ..toggle
+                },
+                &world,
+                FIXED_DT,
+            );
+            assert_eq!(car.engine_running, starts);
+            assert_eq!((car.rpm, car.contact_sample.axle_drive), (0., 0.));
+        }
+        for _ in 0..2 {
+            step_vehicle(
+                &mut car,
+                VehicleInput {
+                    toggle_engine: false,
+                    ..toggle
+                },
+                &world,
+                FIXED_DT,
+            );
+        }
+        assert_eq!(car.rpm > 0., starts);
+        println!(
+            "DAMAGE crank {damage} {starts} {ticks} {:08x}",
+            car.rpm.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave104_bunker_and_flat() {
+    use crate::vehicle::{ChassisLocomotion, VehicleInput, step_vehicle};
+    let world = parked_session().world;
+    let mut car = wave103_roster().remove(0);
+    car.velocity.z = 20.;
+    car.wheel_blown[0] = true;
+    step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+    assert_eq!(car.steer_angle, 0.);
+    car.spec.locomotion = ChassisLocomotion::TurretBunker;
+    car.steer_axis = 1.;
+    for (damage, cap) in [(0., 1.), (0.25, 0.85), (0.5, 0.6), (0.75, 0.2), (1., 0.)] {
+        car.internal_damage.engine = damage;
+        step_vehicle(
+            &mut car,
+            VehicleInput {
+                steer: 1.,
+                ..Default::default()
+            },
+            &world,
+            FIXED_DT,
+        );
+        assert_eq!(car.angular_velocity.y, -1.8 * cap);
+        assert_eq!(car.rpm, 6050.);
+        println!(
+            "DAMAGE bunker {damage} {:08x} {:08x}",
+            car.angular_velocity.y.to_bits(),
+            car.rpm.to_bits()
+        );
+    }
+    car.internal_damage.engine = 0.;
+    car.engine_running = false;
+    car.rpm = 0.;
+    step_vehicle(
+        &mut car,
+        VehicleInput {
+            steer: 1.,
+            toggle_engine: true,
+            ..Default::default()
+        },
+        &world,
+        FIXED_DT,
+    );
+    assert!(car.engine_running);
+    assert_eq!((car.rpm, car.angular_velocity.y), (0., 0.));
+    println!(
+        "DAMAGE bunker-start {:?} {:?}",
+        car.rpm, car.angular_velocity.y
+    );
+}

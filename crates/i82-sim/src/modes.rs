@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
+
 use glam::Vec3;
-use i82_formats::ascii::SimTextTable;
+use i82_formats::ascii::{ObjectPlacement, SimTextTable};
 use serde::{Deserialize, Serialize};
 
 const HOT_POTATO_MIN_SPIN_RAD_S: f32 = std::f32::consts::TAU / 5.0;
@@ -183,8 +185,135 @@ pub struct ModeRuntime {
     pub status_banner: String,
 }
 
+// Object rewards belong to a loaded arena, not to a network score row.
+// The local record stays attached to USER even after changing vehicles.
+#[derive(Clone, Default)]
+pub(crate) struct SoloCash {
+    chassis: BTreeMap<u32, (i32, f32)>,
+    drivers: BTreeMap<String, f32>,
+    user_team: i32,
+    balance: f32,
+}
+
+impl SoloCash {
+    pub(crate) fn new(user: Option<&ObjectPlacement>) -> Self {
+        Self {
+            user_team: user.map_or(0, |o| o.team),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn place(&mut self, id: u32, obj: &ObjectPlacement) {
+        let field = |key: &str| {
+            obj.extra_fields
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .and_then(|(_, v)| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v != -1.)
+        };
+        // 0x100bd1a5 is the vehicle default. 0x100dadbe..0x100dae03
+        // only overrides it (or the driver's zero) for non-sentinel values.
+        self.chassis
+            .insert(id, (obj.team, field("Cash").unwrap_or(100.)));
+        if let Some(cash) = field("Driver_Cash")
+            && obj.driver.is_some()
+        {
+            self.drivers.insert(
+                obj.driver_id.clone().unwrap_or_else(|| format!("@{id}")),
+                cash,
+            );
+        }
+    }
+
+    pub(crate) fn reset_score(&mut self) {
+        self.balance = 0.;
+    }
+
+    pub(crate) fn forget(&mut self, id: u32) {
+        self.chassis.remove(&id);
+        self.drivers.remove(&format!("@{id}"));
+    }
+
+    fn team(&self, car: &VehicleState) -> i32 {
+        if car.team != 0 {
+            car.team
+        } else if car.is_player {
+            self.user_team
+        } else {
+            self.chassis.get(&car.id).map_or(0, |&(team, _)| team)
+        }
+    }
+}
+
+impl crate::SimSession {
+    pub(crate) fn score_solo_cash(&mut self, victim: u32, attacker: u32, teams: &KillTeams) {
+        if self.mode_runtime.mode != GameMode::Scored
+            || self.local_peer_id.is_some()
+            || !self.remote_vehicle_ids.is_empty()
+            || teams.on_foot
+        {
+            return;
+        }
+        let Some(car) = self.vehicles.iter().find(|v| v.id == victim) else {
+            return;
+        };
+        let cash = &mut self.solo_cash;
+        let victim_team = teams.victim.unwrap_or_else(|| cash.team(car));
+        // 0x10042099..0x100420c8 and 0x1007eeef. Consume both values
+        // before testing the beneficiary, even if nobody will be paid.
+        let (_, value) = cash.chassis.entry(victim).or_insert((car.team, 100.));
+        let mut delta = std::mem::take(value);
+        if car.occupied && !car.is_player && !cash.drivers.is_empty() {
+            let driver = car
+                .mission_driver
+                .clone()
+                .unwrap_or_else(|| format!("@{victim}"));
+            delta += cash.drivers.remove(&driver).unwrap_or_default();
+        }
+        let Some(killer) = self.vehicles.iter().find(|v| v.id == attacker) else {
+            return;
+        };
+        let user = self.vehicles.iter().find(|v| v.is_player);
+        let user_team = user.map_or(cash.user_team, |v| cash.team(v));
+        let user_kill = killer.is_player || (user.is_none() && attacker == 1);
+        let killer_team = teams.firing.unwrap_or_else(|| {
+            if user_kill {
+                user_team
+            } else if killer.occupied {
+                cash.team(killer)
+            } else {
+                killer.team
+            }
+        });
+        // 0x10042138..0x10042180 selects the single local record. An
+        // allied kill pays USER, never the allied vehicle's score row.
+        if !user_kill && killer_team != user_team {
+            return;
+        }
+        if victim_team == killer_team {
+            delta = 0.;
+        } else if victim_team == 0 {
+            delta = -delta;
+        }
+        if let Some(row) = self
+            .mode_runtime
+            .scores
+            .iter_mut()
+            .find(|r| r.vehicle_id == 1)
+        {
+            if cash.balance as i64 as i32 != row.cash {
+                cash.balance = row.cash as f32;
+            }
+            cash.balance = (cash.balance + delta).max(-10_000.);
+            row.set_retail_cash(cash.balance);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KillTeams {
+    pub on_foot: bool,
     pub firing: Option<i32>,
     pub victim: Option<i32>,
     pub mission: bool,

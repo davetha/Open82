@@ -1935,9 +1935,10 @@ function showMatchResult(payload = {}) {
               element("td", lapSec > 0 ? `${lapSec.toFixed(1)}s` : "--"),
             );
           } else if (mode === "scored") {
+            const kVal = s.net_kills ?? s.kills ?? 0;
             cells.push(
               element("td", `$${Number(s.cash || 0).toFixed(2)}`),
-              element("td", `${s.kills || 0} / ${s.deaths || 0}`),
+              element("td", `${kVal} / ${s.deaths || 0}`),
             );
           } else if (mode === "potato") {
             cells.push(
@@ -1946,15 +1947,18 @@ function showMatchResult(payload = {}) {
               element("td", String(s.carries || 0)),
             );
           } else if (mode === "ctt") {
+            const kVal = s.net_kills ?? s.kills ?? 0;
+            const svVal = s.net_saves ?? s.saves ?? 0;
             cells.push(
               element("td", String(s.score || 0)),
-              element("td", `${s.catches || 0} / ${s.saves || 0}`),
-              element("td", `${s.kills || 0} / ${s.deaths || 0}`),
+              element("td", `${s.catches || 0} / ${svVal}`),
+              element("td", `${kVal} / ${s.deaths || 0}`),
             );
           } else {
+            const kVal = s.net_kills ?? s.score ?? s.kills ?? 0;
             cells.push(
               element("td", String(s.score || 0)),
-              element("td", `${s.kills || 0} / ${s.deaths || 0}`),
+              element("td", `${kVal} / ${s.deaths || 0}`),
             );
           }
           tr.replaceChildren(...cells);

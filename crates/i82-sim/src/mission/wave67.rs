@@ -129,9 +129,10 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
         for i in 1..sim.vehicles.len() {
             let v = &sim.vehicles[i];
             if !v.destroyed
-                && v.mission_driver
-                    .as_deref()
-                    .is_some_and(|n| matches!(n, "SSS2" | "SSS3" | "SSS4" | "SSS5" | "SSS6"))
+                && v.mission_driver.as_deref().is_some_and(|n| {
+                    matches!(n, "SSS2" | "SSS3" | "SSS4" | "SSS5" | "SSS6")
+                        || (n == "SSS7" && ejected.is_some())
+                })
                 && v.position.distance(sim.vehicles[0].position) < 260.
             {
                 lethal_hit(&mut sim, i);

@@ -8727,6 +8727,7 @@ pub(crate) fn build_match_result_json(session: &SimSession) -> String {
                 .is_none_or(|v| v.occupied)
         })
         .map(|s| {
+            let (net_kills, net_saves) = mr.net_kills_and_saves(s);
             serde_json::json!({
                 "vid": session.to_wire_vid(s.vehicle_id),
                 "player_name": s.player_name,
@@ -8734,9 +8735,11 @@ pub(crate) fn build_match_result_json(session: &SimSession) -> String {
                 "team": s.team,
                 "score": s.score,
                 "kills": s.kills,
+                "net_kills": net_kills,
                 "deaths": s.deaths,
                 "catches": s.catches,
                 "saves": s.saves,
+                "net_saves": net_saves,
                 "laps": s.laps,
                 "next_checkpoint": s.next_checkpoint,
                 "last_lap_secs": s.last_lap_secs,
@@ -10194,13 +10197,16 @@ mod wasm_entry {
                 .scores
                 .iter()
                 .map(|s| {
+                    let (net_kills, net_saves) = mr.net_kills_and_saves(s);
                     serde_json::json!({
                         "vid": sim.session.to_wire_vid(s.vehicle_id),
                         "score": s.score,
                         "kills": s.kills,
+                        "net_kills": net_kills,
                         "deaths": s.deaths,
                         "catches": s.catches,
                         "saves": s.saves,
+                        "net_saves": net_saves,
                         "laps": s.laps,
                         "next_checkpoint": s.next_checkpoint,
                         "cash": s.cash,
@@ -14234,5 +14240,9 @@ Vehicle_Data {
             serde_json::from_str(&build_match_result_json(&session)).expect("valid json");
         assert_eq!(past["match_exit_due"].as_bool(), Some(true));
         assert_eq!(past["match_exit_remaining_sec"].as_f64(), Some(0.0));
+        // Wave 104B: verify signed net_kills / net_saves fields are emitted on every result row.
+        let first_row = &past["scores"][0];
+        assert!(first_row["net_kills"].is_i64(), "net_kills must be present");
+        assert!(first_row["net_saves"].is_i64(), "net_saves must be present");
     }
 }
