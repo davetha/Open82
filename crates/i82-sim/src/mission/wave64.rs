@@ -194,9 +194,16 @@ fn wave64_on_foot_starts_drivetrain_and_evade_audit() {
         let mut test = car.clone();
         test.velocity = test.forward() * 60.;
         test.internal_damage.transmission = damage;
-        step_vehicle(&mut test, VehicleInput::default(), &sim.world, FIXED_DT);
-        assert_eq!(test.gear, gear);
-        assert_eq!(MissionRuntime::drivable(&test), gear != 0);
+        // A just-entered car can still have the all-air flag. Only
+        // the gripped path applies the transmission cap (0x1007cdc3).
+        for grounded in [true, false] {
+            let mut sample = test.clone();
+            sample.grounded = grounded;
+            sample.skidding = false;
+            step_vehicle(&mut sample, VehicleInput::default(), &sim.world, FIXED_DT);
+            assert_eq!(sample.gear, if grounded { gear } else { 4 });
+            assert_eq!(MissionRuntime::drivable(&sample), gear != 0);
+        }
     }
     let mut other = car.clone();
     other.internal_damage.engine = 0.875;

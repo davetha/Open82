@@ -1095,7 +1095,7 @@ impl PedestrianState {
                 }
                 let slide = (at.as_dvec3() + tangent * 0_f64.clamp(lo, hi)).as_vec3();
                 if slide.as_dvec3().distance_squared(at.as_dvec3()) <= limit * limit
-                    && world.clear_wall_slide(at, slide, normal, RADIUS, HALF_HEIGHT)
+                    && world.clear_wall_slide(at, slide, RADIUS, HALF_HEIGHT)
                 {
                     return slide;
                 }
@@ -1121,6 +1121,7 @@ impl PedestrianState {
             self.swept_passes = 0;
             self.swept_exhausted = false;
         }
+        let mut padded_plane = None;
         // Use the same iteration cap as resolve_walls.
         for _ in 0..8 {
             #[cfg(test)]
@@ -1164,9 +1165,14 @@ impl PedestrianState {
                 }
                 Some(push)
             };
+            let mut try_tight = false;
             let push = if let Some(push) = solve(0.) {
                 push
             } else {
+                // Try a tighter fixed tangent only when the moving
+                // planes alone are already infeasible.
+                // A fixed wedge retains its ordinary padding and escape.
+                try_tight = constraints.len() == moving;
                 // Find the smallest uniform deficit on the moving planes
                 // to one storage spacing. Fixed obstacles stay hard.
                 let (mut lo, mut hi) = (0., f64::from(RADIUS));
@@ -1192,6 +1198,20 @@ impl PedestrianState {
             let count = (delta.length() / f64::from(RADIUS * spacing).sqrt())
                 .ceil()
                 .clamp(1., 128.) as u32;
+            if let Some(plane) = padded_plane.take() {
+                if delta.length_squared() <= f64::from(RADIUS * 0.5).powi(2)
+                    && world.clear_wall_slide(
+                        self.position.with_y(end.y),
+                        candidate,
+                        RADIUS,
+                        HALF_HEIGHT,
+                    )
+                {
+                    return candidate;
+                }
+                constraints[moving] = plane;
+                continue;
+            }
             let violation = (1..=count)
                 .filter_map(|i| {
                     let t = f64::from(i) / f64::from(count);
@@ -1199,13 +1219,19 @@ impl PedestrianState {
                     let hit = world.static_wall_hit(at, RADIUS + 1.8 * spacing, HALF_HEIGHT)?;
                     let normal = hit.normal.as_dvec3().normalize_or_zero();
                     let depth = (at.as_dvec3() + hit.push_out.as_dvec3() - start).dot(normal);
-                    Some((
-                        normal,
-                        (depth + f64::from(spacing)) / t - (end.as_dvec3() - start).dot(normal),
-                    ))
+                    let offset = (end.as_dvec3() - start).dot(normal);
+                    let padded = (depth + f64::from(spacing)) / t - offset;
+                    // Remove the detection margin at the sample. Only
+                    // endpoint rounding (half the cell diagonal) remains.
+                    let tight = (depth - 1.8 * f64::from(spacing)) / t - offset
+                        + f64::from(spacing) * std::f64::consts::FRAC_1_SQRT_2;
+                    Some((normal, padded, tight))
                 })
-                .max_by(|(n, a), (m, b)| (a - push.dot(*n)).total_cmp(&(b - push.dot(*m))));
-            let Some(plane) = violation else {
+                .max_by(|&(n, a, x), &(m, b, y)| {
+                    let (a, b) = if try_tight { (x, y) } else { (a, b) };
+                    (a - push.dot(n)).total_cmp(&(b - push.dot(m)))
+                });
+            let Some((normal, padded, tight)) = violation else {
                 // The joint correction can itself run along a shallow
                 // wedge much farther than the original wall pass.
                 if delta.length_squared() > f64::from(RADIUS * 0.5).powi(2) {
@@ -1213,7 +1239,12 @@ impl PedestrianState {
                 }
                 return candidate;
             };
-            constraints.push(plane);
+            if try_tight {
+                padded_plane = Some((normal, padded));
+                constraints.push((normal, tight));
+            } else {
+                constraints.push((normal, padded));
+            }
         }
         #[cfg(test)]
         {
@@ -1353,6 +1384,43 @@ mod tests {
     #[test]
     fn wave101_swept_fallbacks() {
         wedge_cases(false);
+    }
+
+    #[test]
+    fn wave103_fixed_chord_certificate() {
+        use crate::{mission::wave66::triangle, world::make_mesh_collider};
+        let mut world = flat_world();
+        let center = Vec3::new(2048., 12., 2048.);
+        let along = Vec3::new(0.8, 0., 0.6);
+        let normal = Vec3::Y.cross(along);
+        let tip = center + normal * 0.545;
+        let ends = [center - along * 0.12, center + along * 0.12];
+        world.mesh_colliders.push(
+            make_mesh_collider(
+                None,
+                "tip".into(),
+                false,
+                vec![],
+                vec![triangle(tip, tip + Vec3::Y * 4., tip + normal)],
+            )
+            .unwrap(),
+        );
+        let clear = |world: &SimWorld, a, b| world.clear_wall_slide(a, b, RADIUS, HALF_HEIGHT);
+        // Both ends clear the tip. The middle of this chord clips it.
+        for p in ends {
+            assert!(clear(&world, p, p));
+        }
+        assert!(!clear(&world, ends[0], ends[1]));
+        let [a, b] = ends.map(|p| p - normal * 0.01);
+        assert!(clear(&world, a, b));
+        world.box_colliders.push(SolidBoxCollider {
+            center: center + Vec3::Y,
+            half_extents: Vec3::new(0.1, 1., 0.1),
+            rotation: Quat::IDENTITY,
+            inv_rotation: Quat::IDENTITY,
+            bounding_radius_xz: 0.15,
+        });
+        assert!(!clear(&world, a, b));
     }
 
     #[test]

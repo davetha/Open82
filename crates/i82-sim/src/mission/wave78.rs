@@ -2874,13 +2874,11 @@ fn crush_release(offsets: std::ops::RangeInclusive<i32>, rear_offset: Option<f32
                         })
                         .fold(0., f64::max);
                     swept -= (speed + d.length()) / 2048.;
-                    let floor = if tight && !oracle {
-                        if sign < 0. { 0.475 } else { 0.507 }
-                    } else {
-                        0.5185
-                    };
+                    // Require the same continuous bound on both paths.
+                    let floor = if tight { 0.5196 } else { 0.5185 };
                     let limit = if gap < 1.1 { floor } else { 0.55 };
                     if tight {
+                        assert!(p.swept_passes <= 3);
                         println!(
                             "tight {sign} {leg} {oracle} {:?} {fixed} {swept} {} {}",
                             b - base.as_dvec3(),
@@ -3223,6 +3221,7 @@ fn wave102_match_conditions() {
 
     let mut potato = ModeRuntime::new(GameMode::HotPotato, world, cars);
     potato.condition_limit = 2;
+    potato.scores[0].wins = 2;
     potato.scores[0].score = 2;
     potato.step(FIXED_DT, world, cars, &mut events);
     assert!(potato.match_over);
@@ -3250,6 +3249,8 @@ fn wave102_match_conditions() {
         let mut ctt = ModeRuntime::new(GameMode::CaptureTheTrout, world, cars);
         ctt.condition_limit = limit;
         ctt.team_scores[1] = 5;
+        ctt.scores[0].catches = 5;
+        ctt.scores[0].score = 5;
         ctt.trouts[1].carrier_vehicle_id = Some(cars[0].id);
         ctt.step(FIXED_DT, world, cars, &mut events);
         assert_eq!(ctt.team_scores[1], 6);
@@ -3306,6 +3307,239 @@ fn wave102_retail_burn_reload() {
             "DAMAGE reload {patch} {:?} {:08x}",
             car.threats.fire_owner,
             (armor - car.armor).to_bits()
+        );
+    }
+}
+
+fn wave103_roster() -> Vec<VehicleState> {
+    use crate::vehicle::VehiclePhysicsSpec;
+    [(1, 1, "Blue"), (2, 2, "Red"), (3, 1, "Sky"), (4, 2, "Rose")]
+        .map(|(id, team, name)| {
+            VehicleState::spawn(
+                id,
+                team,
+                name,
+                true,
+                id == 1,
+                VehiclePhysicsSpec::fallback_muscle(),
+                Vec3::new(100., 12., 100.),
+                Quat::IDENTITY,
+            )
+        })
+        .into()
+}
+
+#[test]
+fn wave103_kill_ledger() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut events = Vec::new();
+    for teams in [0, 2] {
+        let mut mode = ModeRuntime::new(GameMode::KillFest, &world, &cars);
+        mode.team_count = teams;
+        mode.condition_limit = 2;
+        // Equal vehicle team values are incidental in FFA.
+        for (victim, attacker) in [
+            (1, None),
+            (1, Some(1)),
+            (2, Some(1)),
+            (3, Some(1)),
+            (2, Some(99)),
+            (99, Some(1)),
+        ] {
+            mode.record_kill(victim, attacker, &cars, None, &mut events);
+        }
+        let r = &mode.scores[0];
+        assert_eq!(
+            (r.score, r.kills, r.deaths),
+            if teams == 0 { (0, 2, 2) } else { (-2, 1, 2) }
+        );
+        assert_eq!(mode.scores[1].deaths, 2);
+        assert_eq!(mode.scores[1].score, 0);
+        assert_eq!(mode.team_scores[1], if teams == 0 { 0 } else { -2 });
+        println!(
+            "MISSION ledger {teams} {} {} {} {:?}",
+            r.score, r.kills, r.deaths, mode.team_scores
+        );
+        mode.step(FIXED_DT, &world, &mut cars, &mut events);
+        assert!(!mode.match_over);
+    }
+    let mut mode = ModeRuntime::new(GameMode::Scored, &world, &cars);
+    mode.team_count = 2;
+    mode.scores[0].set_retail_cash(1599.875);
+    for (victim, attacker, net) in [
+        (2, Some(1), 1),
+        (3, Some(1), 0),
+        (1, None, -1),
+        (1, Some(1), -2),
+    ] {
+        mode.record_kill(victim, attacker, &cars, None, &mut events);
+        let row = &mode.scores[0];
+        assert_eq!(mode.net_kills_and_saves(row), (net, 0));
+        assert_eq!((row.score, row.cash), (1599, 1599));
+        println!(
+            "MISSION ledger scored {victim} {net} {} {}",
+            row.cash, row.deaths
+        );
+    }
+    for (cash, expected) in [
+        (-1.875, -1),
+        (-0.75, 0),
+        (2147483648., i32::MIN),
+        (4294967296., 0),
+    ] {
+        mode.scores[0].set_retail_cash(cash);
+        assert_eq!(mode.scores[0].cash, expected);
+    }
+    let mut mode = ModeRuntime::new(GameMode::CaptureTheTrout, &world, &cars);
+    for (victim, attacker, team, expected) in
+        [(3, Some(1), 2, -1), (2, Some(1), 1, 0), (1, None, 2, -1)]
+    {
+        mode.trouts = vec![crate::modes::TroutState {
+            team,
+            home_pos: Vec3::ZERO,
+            position: Vec3::ZERO,
+            carrier_vehicle_id: Some(victim),
+            at_home: false,
+            dropped_timer: 0.,
+        }];
+        mode.record_kill(victim, attacker, &cars, None, &mut events);
+        assert_eq!(mode.net_kills_and_saves(&mode.scores[0]), (0, expected));
+        assert_eq!(mode.trouts[0].carrier_vehicle_id, None);
+        println!("MISSION ledger trout {victim} {expected}");
+    }
+}
+
+#[test]
+fn wave103_ranking() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let world = parked_session().world;
+    let mut cars = wave103_roster();
+    // Condition compares every qualifier, timeout only running leaders.
+    // A later row of the same team can clear the previous tie.
+    for (teams, timed, values, expected) in [
+        (0, false, [3, 2, 0, 0], "DRAW"),
+        (0, true, [3, 2, 0, 0], "Blue"),
+        (0, true, [-3, -2, -2, -4], "DRAW"),
+        (2, false, [1, 1, 1, 0], "Blue team has won! (Blue leads)"),
+        (2, false, [1, 2, 1, 0], "DRAW"),
+        (2, false, [2, 2, 0, 0], "DRAW"),
+        (2, false, [2, 1, 3, 0], "Blue team has won! (Sky leads)"),
+        (2, true, [3, 2, -3, 0], "Blue team has won! (Blue leads)"),
+        (2, true, [1, 2, 1, -1], "DRAW"),
+        (2, true, [2, 2, -1, 0], "Red team has won! (Red leads)"),
+    ] {
+        let mut mode = ModeRuntime::new(GameMode::KillFest, &world, &cars);
+        mode.team_count = teams;
+        mode.condition_limit = 2;
+        if timed {
+            mode.time_limit_sec = FIXED_DT;
+        }
+        for (row, value) in mode.scores.iter_mut().zip(values) {
+            row.score = value;
+        }
+        let mut events = Vec::new();
+        mode.step(2. * FIXED_DT, &world, &mut cars, &mut events);
+        assert!(
+            mode.match_over && mode.status_banner.contains(expected),
+            "{}",
+            mode.status_banner
+        );
+        assert_eq!(events.len(), 1);
+        println!(
+            "MISSION rank {teams} {timed} {values:?} {}",
+            mode.status_banner
+        );
+    }
+    for mode in [
+        GameMode::Scored,
+        GameMode::HotPotato,
+        GameMode::CaptureTheTrout,
+    ] {
+        for timed in [true, false] {
+            let mut run = ModeRuntime::new(mode, &world, &cars[..2]);
+            run.condition_limit = 2;
+            if timed {
+                run.time_limit_sec = FIXED_DT;
+            }
+            for (i, row) in run.scores.iter_mut().enumerate() {
+                row.set_retail_cash(1600.125 + i as f32 * 0.75);
+                row.kills = i as u32;
+                row.wins = 3 + i as u32;
+                row.losses = 1 + i as u32;
+                row.catches = 2;
+                row.score = 10 + i as i32;
+            }
+            run.step(2. * FIXED_DT, &world, &mut cars[..2], &mut vec![]);
+            assert!(run.match_over && run.status_banner.starts_with("DRAW"));
+            println!("MISSION rank {mode:?} {timed} {}", run.status_banner);
+        }
+    }
+}
+
+#[test]
+fn wave103_potato() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut mode = ModeRuntime::new(GameMode::HotPotato, &world, &cars);
+    let mut events = Vec::new();
+    mode.handle_vehicle_collision(1, 2, &cars, &mut events);
+    let stats = |m: &ModeRuntime| {
+        m.scores
+            .iter()
+            .map(|r| (r.carries, r.wins, r.losses, r.score))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        stats(&mode),
+        [(1, 0, 0, 0), (1, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)]
+    );
+    mode.record_kill(3, Some(1), &cars, None, &mut events);
+    assert_eq!(mode.scores[2].losses, 0);
+    mode.record_kill(3, Some(3), &cars, None, &mut events);
+    mode.record_kill(3, None, &cars, None, &mut events);
+    assert_eq!(mode.scores[2].score, -2);
+    cars[3].destroyed = true;
+    mode.potato.as_mut().unwrap().timer = FIXED_DT;
+    mode.step(FIXED_DT, &world, &mut cars, &mut events);
+    assert!(cars[1].destroyed);
+    assert_eq!(
+        stats(&mode),
+        [(1, 1, 0, 1), (1, 0, 1, -1), (1, 1, 2, -1), (0, 0, 0, 0)]
+    );
+    println!("MISSION potato {:?}", stats(&mode));
+}
+
+#[test]
+fn wave103_transmission() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let world = parked_session().world;
+    for (grounded, skid, speed, gear, rpm, grind) in [
+        (true, false, 0., 0, 1050., true),
+        (true, true, 0., 1, 1247.5, false),
+        (false, false, 0., 1, 1247.5, false),
+        (false, false, -40., -1, 1322.5, false),
+    ] {
+        let mut car = wave103_roster().remove(0);
+        car.internal_damage.transmission = 1.;
+        car.gear = 1;
+        car.grounded = grounded;
+        car.skidding = skid;
+        car.velocity = Vec3::Z * speed;
+        let input = VehicleInput {
+            throttle: 1.,
+            brake: if speed < 0. { 1. } else { 0. },
+            ..Default::default()
+        };
+        let ev = step_vehicle(&mut car, input, &world, FIXED_DT);
+        assert_eq!((car.gear, car.rpm, ev.trans_grind), (gear, rpm, grind));
+        println!(
+            "DAMAGE transmission {grounded} {skid} {speed} {} {:08x} {}",
+            car.gear,
+            car.rpm.to_bits(),
+            ev.trans_grind
         );
     }
 }

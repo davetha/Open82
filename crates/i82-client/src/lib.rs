@@ -5174,6 +5174,18 @@ pub fn step_simulation_system(
 
     let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
     let mut snap = sim_res.session.hud_snapshot();
+    // Wave 103B: during the retail 20.0 s post-match celebration window (DLL 0x100d8768..0x100d9881),
+    // show the countdown until result.ldl opens and hint that [Enter] skips straight to results.
+    let mr = &sim_res.session.mode_runtime;
+    if mr.match_over && !mr.match_exit_due() {
+        let rem = mr
+            .match_exit_deadline
+            .map(|d| (d - f64::from(mr.match_time)).ceil().max(1.0) as u32)
+            .unwrap_or(0);
+        if rem > 0 {
+            snap.mode_banner = format!("{} | Results in {}s [Enter]", snap.mode_banner, rem);
+        }
+    }
     apply_on_foot_scoreboard_labels(
         &mut snap,
         &sim_res.session.remote_pedestrians,
@@ -8695,6 +8707,63 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
     app.run();
 }
 
+/// Wave 103B: Build a JSON snapshot of the active match results (for both solo Instant Action
+/// and Multiplayer) exposing retail DLL `ModeRuntime::match_exit_due()` (20.0 s celebration delay
+/// at `0x100d8768..0x100d9881`) and excluding unoccupied parked cars.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn build_match_result_json(session: &SimSession) -> String {
+    let mr = &session.mode_runtime;
+    let remaining_sec = mr
+        .match_exit_deadline
+        .map(|d| (d - f64::from(mr.match_time)).max(0.0));
+    let scores_json: Vec<serde_json::Value> = mr
+        .scores
+        .iter()
+        .filter(|s| {
+            session
+                .vehicles
+                .iter()
+                .find(|v| v.id == s.vehicle_id)
+                .is_none_or(|v| v.occupied)
+        })
+        .map(|s| {
+            serde_json::json!({
+                "vid": session.to_wire_vid(s.vehicle_id),
+                "player_name": s.player_name,
+                "vehicle_name": s.vehicle_name,
+                "team": s.team,
+                "score": s.score,
+                "kills": s.kills,
+                "deaths": s.deaths,
+                "catches": s.catches,
+                "saves": s.saves,
+                "laps": s.laps,
+                "next_checkpoint": s.next_checkpoint,
+                "last_lap_secs": s.last_lap_secs,
+                "cash": s.cash,
+                "wins": s.wins,
+                "losses": s.losses,
+                "carries": s.carries,
+                "time_in_game": s.time_in_game,
+                "ping_ms": s.ping_ms,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "mode": mr.mode.slug(),
+        "banner": mr.status_banner,
+        "match_over": mr.match_over,
+        "match_exit_due": mr.match_exit_due(),
+        "match_exit_remaining_sec": remaining_sec,
+        "match_time": mr.match_time,
+        "team_count": mr.team_count,
+        "condition_limit": mr.condition_limit,
+        "team_scores": mr.team_scores,
+        "scores": scores_json,
+    })
+    .to_string()
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_entry {
     use super::*;
@@ -8838,6 +8907,7 @@ mod wasm_entry {
     static WASM_REQUESTED_MODE: OnceLock<Mutex<Option<GameMode>>> = OnceLock::new();
     static WASM_BRIDGE_QUEUE: OnceLock<Mutex<Vec<WasmBridgeCmd>>> = OnceLock::new();
     static WASM_PLAYER_POSE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
+    static WASM_MATCH_RESULT_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_OUTBOUND_MP: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_AUDIO_STATE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_AUDIO_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -10140,18 +10210,32 @@ mod wasm_entry {
                     })
                 })
                 .collect();
+            let remaining_sec = mr
+                .match_exit_deadline
+                .map(|d| (d - f64::from(mr.match_time)).max(0.0));
             let sync_pkt = serde_json::json!({
                 "type": "mode_sync",
                 "mode": mr.mode.slug(),
+                "team_count": mr.team_count,
                 "team_scores": mr.team_scores,
                 "banner": mr.status_banner,
                 "match_over": mr.match_over,
+                "match_exit_due": mr.match_exit_due(),
+                "match_exit_remaining_sec": remaining_sec,
                 "match_time": mr.match_time,
                 "trouts": trouts_json,
                 "potato": potato_json,
                 "scores": scores_json,
             });
             queue_outbound_mp_json(sync_pkt.to_string());
+        }
+
+        if let Some(sim) = active_sim.as_deref()
+            && let Some(res_lock) = WASM_MATCH_RESULT_JSON.get()
+            && (sim.session.mode_runtime.match_over
+                || ((sim.session.sim_time * 60.0) as u64).is_multiple_of(15))
+        {
+            *res_lock.lock().unwrap() = super::build_match_result_json(&sim.session);
         }
 
         if let Some(sim) = active_sim.as_deref()
@@ -10785,6 +10869,14 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn get_match_result_json() -> String {
+        WASM_MATCH_RESULT_JSON
+            .get()
+            .map(|l| l.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    #[wasm_bindgen]
     pub fn drain_mp_events_json() -> String {
         let items = WASM_OUTBOUND_MP
             .get()
@@ -11199,6 +11291,7 @@ mod wasm_entry {
         let _ = WASM_NEXT_LEVEL.set(Mutex::new(None));
         let _ = WASM_BRIDGE_QUEUE.set(Mutex::new(Vec::new()));
         let _ = WASM_PLAYER_POSE_JSON.set(Mutex::new(String::new()));
+        let _ = WASM_MATCH_RESULT_JSON.set(Mutex::new(String::new()));
         let _ = WASM_OUTBOUND_MP.set(Mutex::new(Vec::new()));
         let _ = WASM_AUDIO_STATE_JSON.set(Mutex::new(String::new()));
         let _ = WASM_AUDIO_EVENTS.set(Mutex::new(Vec::new()));
@@ -14083,5 +14176,63 @@ Vehicle_Data {
                 .is_some(),
             "electric_mat must bind retail electric.tga"
         );
+    }
+
+    #[test]
+    fn wave103_match_result_json_tracks_retail_20s_exit_deadline_and_excludes_parked_cars() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let msa_bytes = vfs.read_bytes("m10.msa").expect("read m10.msa");
+        let msa = parse_msa(&decode_i82_text(&msa_bytes)).expect("parse m10.msa");
+        let mrm_bytes = vfs.read_bytes(&msa.terrain_file).expect("read m10 mrm");
+        let mrm = MrmTerrain::parse(&mrm_bytes).expect("parse m10 mrm");
+        let mut session = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            Some("litstock.vdf"),
+            GameMode::HotPotato,
+            true,
+        );
+        assert!(!session.vehicles.is_empty());
+        // Mark the second vehicle as an unoccupied parked car to verify scoreboard/result exclusion.
+        if session.vehicles.len() >= 2 {
+            session.vehicles[1].occupied = false;
+        }
+        let parked_id = session.vehicles.get(1).map(|v| v.id);
+
+        // Latch match_over at t = 10.0 s with retail 20.0 s exit deadline (30.0 s).
+        session.mode_runtime.match_over = true;
+        session.mode_runtime.match_time = 30.0;
+        session.mode_runtime.match_exit_deadline = Some(30.0);
+        session.mode_runtime.status_banner = "VICTORY!".to_string();
+
+        // At exact equality (30.0 == 30.0), retail 0x100d9829 requires strictly greater -> not due yet.
+        let at_eq: serde_json::Value =
+            serde_json::from_str(&build_match_result_json(&session)).expect("valid json");
+        assert_eq!(at_eq["match_over"].as_bool(), Some(true));
+        assert_eq!(at_eq["match_exit_due"].as_bool(), Some(false));
+        assert_eq!(at_eq["mode"].as_str(), Some("potato"));
+        let scores = at_eq["scores"].as_array().expect("scores array");
+        assert!(!scores.is_empty());
+        if let Some(pid) = parked_id {
+            let wire_pid = session.to_wire_vid(pid);
+            assert!(
+                scores
+                    .iter()
+                    .all(|row| row["vid"].as_u64() != Some(u64::from(wire_pid))),
+                "unoccupied parked car vid={wire_pid} must be excluded from match results"
+            );
+        }
+
+        // One step past the 20.0 s deadline -> match_exit_due flips to true.
+        session.mode_runtime.match_time = 30.025;
+        let past: serde_json::Value =
+            serde_json::from_str(&build_match_result_json(&session)).expect("valid json");
+        assert_eq!(past["match_exit_due"].as_bool(), Some(true));
+        assert_eq!(past["match_exit_remaining_sec"].as_f64(), Some(0.0));
     }
 }

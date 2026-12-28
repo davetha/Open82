@@ -50,6 +50,8 @@ const shell = {
   mpTimer: null,
   soloEventTimer: null,
   matchOverShown: false,
+  pendingMatchResult: null,
+  matchOverAtMs: 0,
 };
 
 const webAudio = {
@@ -1721,7 +1723,31 @@ function hideMatchResult() {
   if (dom.ddMatchResult) dom.ddMatchResult.hidden = true;
   syncTouchControlsVisibility();
   shell.matchOverShown = false;
+  shell.pendingMatchResult = null;
+  shell.matchOverAtMs = 0;
   if (dom.ddResultStatus) dom.ddResultStatus.textContent = "";
+}
+
+// Retail DLL 0x100d8768..0x100d9881 waits strictly past a 20.0 s post-match celebration
+// window (`match_exit_due`) before transitioning to result.ldl; players may also press
+// Enter/Space in-world to jump straight to results.
+function handleMatchOverPayload(payload = {}, forceOpen = false) {
+  if (!payload || !payload.match_over) return;
+  shell.pendingMatchResult = payload;
+  if (shell.matchOverShown) return;
+  if (forceOpen || payload.match_exit_due === true) {
+    showMatchResult(payload);
+    return;
+  }
+  if (payload.match_exit_due === false) {
+    return;
+  }
+  // Remote snapshot without a host exit deadline: apply local 20.0 s retail fallback window.
+  const now = performance.now();
+  if (!shell.matchOverAtMs) shell.matchOverAtMs = now;
+  if (now - shell.matchOverAtMs >= 20000) {
+    showMatchResult(payload);
+  }
 }
 
 function resolveResultDriverName(entry) {
@@ -1748,16 +1774,22 @@ function showMatchResult(payload = {}) {
   const arena = String(payload.arena || currentArenaId()).toUpperCase();
   const teamScores = Array.isArray(payload.team_scores) ? payload.team_scores : [0, 0, 0, 0, 0];
   const rawScores = Array.isArray(payload.scores) ? payload.scores : [];
+  const hasPackedRaceScore = mode === "race" && rawScores.some((s) => Number(s.score || 0) !== 0);
 
   const sortedScores = [...rawScores].sort((a, b) => {
     if (mode === "race") {
+      if (hasPackedRaceScore) {
+        return Number(b.score || 0) - Number(a.score || 0) || (b.laps || 0) - (a.laps || 0);
+      }
       return (b.laps || 0) - (a.laps || 0) || (b.next_checkpoint || 0) - (a.next_checkpoint || 0) || (b.score || 0) - (a.score || 0);
     }
     if (mode === "scored") {
-      return (b.cash || 0) - (a.cash || 0) || (b.score || 0) - (a.score || 0);
+      return Math.trunc(Number(b.cash || 0)) - Math.trunc(Number(a.cash || 0)) || (b.score || 0) - (a.score || 0);
     }
     if (mode === "potato") {
-      return (b.wins || 0) - (a.wins || 0) || (a.losses || 0) - (b.losses || 0) || (b.score || 0) - (a.score || 0);
+      const netA = Number(a.wins || 0) - Number(a.losses || 0);
+      const netB = Number(b.wins || 0) - Number(b.losses || 0);
+      return netB - netA || (b.wins || 0) - (a.wins || 0) || (b.score || 0) - (a.score || 0);
     }
     return (b.score || 0) - (a.score || 0) || (b.kills || 0) - (a.kills || 0);
   });
@@ -1776,14 +1808,18 @@ function showMatchResult(payload = {}) {
   }
 
   let winnerText = "";
+  const isTeamMode =
+    mode === "ctt" ||
+    (mode === "killfest" && (Number(payload.team_count || 0) >= 2 || shell.mpTeamCount >= 2));
   if (payload.winner_name) {
     winnerText = `Winner: ${payload.winner_name}`;
   } else if (Number(payload.winner_team) >= 1 && Number(payload.winner_team) <= 4) {
     winnerText = `Winner: ${teamMeta(payload.winner_team).label} Team`;
-  } else if (mode === "ctt") {
-    let bestScore = -1;
+  } else if (isTeamMode) {
+    const maxTeam = Math.max(2, Math.min(4, Number(payload.team_count || shell.mpTeamCount || 4)));
+    let bestScore = -2147483647;
     let bestTeams = [];
-    for (let t = 1; t <= 4; t += 1) {
+    for (let t = 1; t <= maxTeam; t += 1) {
       const sc = Number(teamScores[t] || 0);
       if (sc > bestScore) {
         bestScore = sc;
@@ -1802,17 +1838,21 @@ function showMatchResult(payload = {}) {
   } else if (sortedScores.length) {
     const metric = (s) =>
       mode === "race"
-        ? (s.laps || 0) * 1000 + (s.next_checkpoint || 0)
+        ? hasPackedRaceScore
+          ? Number(s.score || 0)
+          : (s.laps || 0) * 1000 + (s.next_checkpoint || 0)
         : mode === "scored"
-          ? s.cash || 0
+          ? Math.trunc(Number(s.cash || 0))
           : mode === "potato"
-            ? s.wins || 0
-            : s.score || 0;
+            ? Number(s.wins || 0) - Number(s.losses || 0)
+            : Number(s.score || 0);
     const topVal = metric(sortedScores[0]);
     const secondVal = sortedScores.length > 1 ? metric(sortedScores[1]) : null;
     if (secondVal !== null && topVal === secondVal) {
-      winnerText = topVal > 0 ? "It's a tie game!!" : "There was no winner";
-    } else if (topVal > 0 || sortedScores.length === 1) {
+      winnerText = topVal > 0 || (mode === "race" && hasPackedRaceScore && topVal !== 0)
+        ? "It's a tie game!!"
+        : "There was no winner";
+    } else if (topVal > 0 || (mode === "race" && hasPackedRaceScore && topVal !== 0) || sortedScores.length === 1) {
       winnerText = `Winner: ${resolveResultDriverName(sortedScores[0])}`;
     } else {
       winnerText = "There was no winner";
@@ -2341,7 +2381,7 @@ function toggleMultiplayer(opts = null) {
               appendLobbyChat("System", msg);
             } else if (ev.type === "mode_sync") {
               if (ev.match_over && !shell.matchOverShown) {
-                showMatchResult(ev);
+                handleMatchOverPayload(ev);
               }
               if (shell.mpPeerId && shell.mpPeerId === shell.mpHostPeerId) {
                 ws.send(JSON.stringify(ev));
@@ -2349,7 +2389,7 @@ function toggleMultiplayer(opts = null) {
             } else if (ev.type === "mission_result") {
               handleMissionResult(ev);
             } else if (ev.type === "match_over" || ev.type === "match_ended") {
-              if (!shell.matchOverShown) showMatchResult(ev);
+              if (!shell.matchOverShown) handleMatchOverPayload(ev, true);
             } else if (
               ev.type === "fire" ||
               ev.type === "decoy" ||
@@ -2669,7 +2709,7 @@ function toggleMultiplayer(opts = null) {
         shell.wasm?.apply_mode_sync_json?.(JSON.stringify(msg));
       }
       if (msg.match_over && !shell.matchOverShown) {
-        showMatchResult(msg);
+        handleMatchOverPayload(msg);
       }
     } else if (msg.type === "peer_damaged") {
       if (msg.target_peer_id === shell.mpPeerId) {
@@ -2908,9 +2948,9 @@ function startSoloEventPoll() {
           } else if (ev.type === "mission_result") {
             handleMissionResult(ev);
           } else if (ev.type === "mode_sync" && ev.match_over && !shell.matchOverShown) {
-            showMatchResult(ev);
+            handleMatchOverPayload(ev);
           } else if ((ev.type === "match_over" || ev.type === "match_ended") && !shell.matchOverShown) {
-            showMatchResult(ev);
+            handleMatchOverPayload(ev, true);
           }
         }
       } catch {}
@@ -2920,7 +2960,12 @@ function startSoloEventPoll() {
         const resRaw = shell.wasm.get_match_result_json();
         if (resRaw) {
           const parsed = JSON.parse(resRaw);
-          if (parsed?.match_over) showMatchResult(parsed);
+          if (parsed?.match_over) {
+            handleMatchOverPayload(parsed);
+          } else if (shell.pendingMatchResult) {
+            shell.pendingMatchResult = null;
+            shell.matchOverAtMs = 0;
+          }
         }
       } catch {}
     }
@@ -4371,6 +4416,17 @@ function wireUi() {
     if (!dom.ddOverlay.hidden) return;
     if (dom.ddMatchResult && !dom.ddMatchResult.hidden) return;
     if (dom.ingameChatBar && !dom.ingameChatBar.hidden) return;
+    // During the retail 20.0 s post-match celebration window, Enter skips straight to result.ldl.
+    if (
+      event.code === "Enter" &&
+      shell.pendingMatchResult &&
+      !shell.matchOverShown &&
+      document.activeElement === dom.canvas
+    ) {
+      event.preventDefault();
+      showMatchResult(shell.pendingMatchResult);
+      return;
+    }
     // Retail bindings.def: PgDn = Chat Input ("To:All>"), End = Team Chat Input ("To:<Team> team>");
     // keep Enter as a convenient modern alias for All chat.
     if (

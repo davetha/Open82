@@ -1867,68 +1867,61 @@ fn integrate_vehicle(
         .dot(fwd_world.with_y(0.0).normalize_or(Vec3::Z))
         .abs();
     let wheel_rpm = (road_speed / (std::f32::consts::TAU * v.spec.wheel_radius.max(0.25))) * 60.0;
+    let select_forward_gear = |cap: i8| {
+        let shift_rpm = if eff_throttle > 0.8 {
+            SHIFT_RPM_FULL_THROTTLE
+        } else {
+            SHIFT_RPM_CRUISE
+        };
+        (1..cap)
+            .find(|&g| {
+                let ratio = FORWARD_GEAR_RATIOS[(g - 1) as usize];
+                IDLE_RPM + wheel_rpm * ratio * v.spec.rear_differential < shift_rpm
+            })
+            .unwrap_or(cap)
+    };
     if v.destroyed || engine_health <= 0.0 {
         v.gear = 0;
         v.rpm = 0.0;
     } else if !v.engine_running {
         v.gear = 0;
         v.rpm = approach_rpm(v.rpm, 0., dt);
+    } else if free_rev_mode {
+        // 0x1007ceb7..0x1007cf46 bypasses the damage cap and
+        // uses the same wheel speed split in both directions.
+        v.gear = if reverse_engaged {
+            -1
+        } else {
+            select_forward_gear(4)
+        };
+        let target = if eff_throttle < 0.002 {
+            IDLE_RPM
+        } else if wheel_rpm < 550. {
+            IDLE_RPM + 3950. * eff_throttle
+        } else {
+            IDLE_RPM + 5450. * eff_throttle
+        };
+        v.rpm = approach_rpm(v.rpm, target, dt);
     } else if reverse_engaged {
         v.gear = -1;
-        let target_rpm = if free_rev_mode {
-            if eff_throttle < 0.002 {
-                IDLE_RPM
-            } else {
-                IDLE_RPM + 3950.0 * eff_throttle
-            }
-        } else {
-            (IDLE_RPM + wheel_rpm * REVERSE_GEAR_RATIO * v.spec.rear_differential)
-                .clamp(IDLE_RPM, REDLINE_RPM)
-        };
-        v.rpm = approach_rpm(v.rpm, target_rpm, dt);
-    } else if max_gear <= 0 {
-        // Retail 0x1007ce6f: TRANSMIS health 0 (tier 4) locks forward drive in neutral (gear 0, no torque)
+        let target = (IDLE_RPM + wheel_rpm * REVERSE_GEAR_RATIO * v.spec.rear_differential)
+            .clamp(IDLE_RPM, REDLINE_RPM);
+        v.rpm = approach_rpm(v.rpm, target, dt);
+    } else if max_gear == 0 {
+        // 0x1007ce62..0x1007ce9a caps to index 1 (neutral)
+        // and loads 1050 RPM even with the pedal down.
         v.gear = 0;
-        let target_rpm = if eff_throttle < 0.002 {
-            IDLE_RPM
-        } else {
-            IDLE_RPM + 3950.0 * eff_throttle
-        }
-        .clamp(IDLE_RPM, REDLINE_RPM);
-        v.rpm = approach_rpm(v.rpm, target_rpm, dt);
+        v.rpm = approach_rpm(v.rpm, IDLE_RPM, dt);
     } else {
-        let shift_rpm = if eff_throttle > 0.8 {
-            SHIFT_RPM_FULL_THROTTLE
-        } else {
-            SHIFT_RPM_CRUISE
-        };
-        let mut chosen_gear = max_gear;
-        for g in 1..=max_gear {
-            let ratio = FORWARD_GEAR_RATIOS[(g - 1) as usize];
-            let g_rpm = IDLE_RPM + wheel_rpm * ratio * v.spec.rear_differential;
-            if g_rpm < shift_rpm {
-                chosen_gear = g;
-                break;
-            }
-        }
-        v.gear = chosen_gear;
-        let active_ratio = FORWARD_GEAR_RATIOS[(v.gear.clamp(1, 4) - 1) as usize];
-        let target_rpm = if free_rev_mode {
-            if eff_throttle < 0.002 {
-                IDLE_RPM
-            } else if wheel_rpm < 550.0 {
-                IDLE_RPM + 3950.0 * eff_throttle
-            } else {
-                IDLE_RPM + 5450.0 * eff_throttle
-            }
-        } else {
-            IDLE_RPM + wheel_rpm * active_ratio * v.spec.rear_differential
-        }
-        .clamp(IDLE_RPM, REDLINE_RPM);
-        v.rpm = approach_rpm(v.rpm, target_rpm, dt);
+        v.gear = select_forward_gear(max_gear);
+        let active_ratio = FORWARD_GEAR_RATIOS[(v.gear - 1) as usize];
+        let target = (IDLE_RPM + wheel_rpm * active_ratio * v.spec.rear_differential)
+            .clamp(IDLE_RPM, REDLINE_RPM);
+        v.rpm = approach_rpm(v.rpm, target, dt);
     }
     // Retail 0x1007d140: play trnsdmg.wav on a gear change when transmission is damaged
-    if v.gear != prev_gear
+    if !free_rev_mode
+        && v.gear != prev_gear
         && InternalDamage::tier(v.internal_damage.transmission) > 0
         && v.engine_running
         && !v.destroyed

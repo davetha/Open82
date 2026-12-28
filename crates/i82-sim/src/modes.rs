@@ -120,6 +120,27 @@ pub struct ScoreRow {
 }
 
 impl ScoreRow {
+    /// Import the first word of a retail Scored record. The x87 helper
+    /// truncates to i64 and returns its low word (0x10043e4d).
+    pub fn set_retail_cash(&mut self, cash: f32) {
+        self.cash = if cash.abs() < i64::MAX as f32 {
+            cash as i64 as i32
+        } else {
+            // FISTP integer indefinite also has a zero low word.
+            0
+        };
+        self.score = self.cash;
+    }
+
+    fn points(&self, mode: GameMode) -> i32 {
+        match mode {
+            GameMode::KillFest | GameMode::Race => self.score,
+            GameMode::Scored => self.cash,
+            GameMode::HotPotato => self.wins.wrapping_sub(self.losses) as i32,
+            GameMode::CaptureTheTrout => self.catches as i32,
+        }
+    }
+
     fn has_result(&self) -> bool {
         self.score != 0
             || self.kills != 0
@@ -143,6 +164,10 @@ pub struct ModeRuntime {
     pub race: Option<RaceState>,
     pub team_scores: [i32; 5],
     pub scores: Vec<ScoreRow>,
+    /// Negative balances that the unsigned kill/save fields cannot
+    /// represent in Scored and CTT. Kill Fest uses score for net kills.
+    #[serde(default)]
+    pub penalties: std::collections::BTreeMap<u32, [u32; 2]>,
     pub match_time: f32,
     pub time_limit_sec: f32,
     #[serde(default)]
@@ -162,6 +187,7 @@ pub struct ModeRuntime {
 pub(crate) struct KillTeams {
     pub firing: Option<i32>,
     pub victim: Option<i32>,
+    pub mission: bool,
 }
 
 // Mode 5 (0x1004163d..67, 0x10043e61..7f). Accumulate completed
@@ -327,6 +353,7 @@ impl ModeRuntime {
             race,
             team_scores: [0; 5],
             scores,
+            penalties: Default::default(),
             match_time: 0.0,
             time_limit_sec: 0.0,
             condition_limit: 0,
@@ -351,7 +378,7 @@ impl ModeRuntime {
         for v in vehicles.iter().filter(|v| v.ambient) {
             if v.occupied || v.is_player {
                 self.ensure_score_row(v);
-            } else {
+            } else if self.penalties.get(&v.id).is_none_or(|p| *p == [0; 2]) {
                 self.scores
                     .retain(|r| r.vehicle_id != v.id || r.has_result());
             }
@@ -366,6 +393,7 @@ impl ModeRuntime {
 
     pub(crate) fn insert_score_row(&mut self, v: &VehicleState) {
         if !self.scores.iter().any(|r| r.vehicle_id == v.id) {
+            self.penalties.remove(&v.id);
             self.scores.push(ScoreRow {
                 vehicle_id: v.id,
                 player_name: v.driver_name.clone(),
@@ -388,6 +416,22 @@ impl ModeRuntime {
                 ping_ms: if v.is_player { 0 } else { 22 },
             });
         }
+    }
+
+    /// Signed retail kill/save counters without changing the wire
+    /// representation of the unsigned fields on ScoreRow.
+    pub fn net_kills_and_saves(&self, row: &ScoreRow) -> (i32, i32) {
+        let [kills, saves] = self
+            .penalties
+            .get(&row.vehicle_id)
+            .copied()
+            .unwrap_or_default();
+        let net = if self.mode == GameMode::KillFest {
+            row.score
+        } else {
+            row.kills.wrapping_sub(kills) as i32
+        };
+        (net, row.saves.wrapping_sub(saves) as i32)
     }
 
     pub fn record_kill(
@@ -443,90 +487,79 @@ impl ModeRuntime {
                 .map(|v| v.team)
                 .unwrap_or(0)
         });
-        let victim_salvage = vehicles
-            .iter()
-            .find(|v| v.id == victim_id)
-            .map(|v| (((v.spec.max_armor + v.spec.max_internal) * 0.14) as i32).clamp(1500, 9500))
-            .unwrap_or(2500);
         let attacker_team = attacker_id.and_then(|aid| {
             teams
                 .firing
                 .or_else(|| vehicles.iter().find(|v| v.id == aid).map(|v| v.team))
         });
-        let is_friendly_kill = attacker_team.is_some_and(|at| at != 0 && at == victim_team);
-
-        let victim_carried_trout_team = self
+        let team_play = self.mode == GameMode::CaptureTheTrout || self.team_count >= 2;
+        let is_friendly_kill = attacker_team
+            .is_some_and(|at| at == victim_team && (team_play || teams.mission && at != 0));
+        let trout = self
             .trouts
             .iter()
             .find(|t| t.carrier_vehicle_id == Some(victim_id))
             .map(|t| t.team);
-
-        if let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == victim_id) {
-            row.deaths += 1;
-            if attacker_id.is_none() || attacker_id == Some(victim_id) {
-                if self.mode == GameMode::KillFest {
-                    row.score -= 1;
-                    if self.team_count >= 2 && (1..=4).contains(&victim_team) {
-                        self.team_scores[victim_team as usize] -= 1;
-                    }
-                } else if self.mode == GameMode::CaptureTheTrout
-                    && victim_carried_trout_team.is_some()
-                {
-                    row.saves = row.saves.saturating_sub(1);
-                }
-            }
-        }
-        if let Some(aid) = attacker_id
-            && aid != victim_id
-            && let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == aid)
-        {
-            if is_friendly_kill {
-                if self.mode == GameMode::CaptureTheTrout && victim_carried_trout_team.is_some() {
-                    row.saves = row.saves.saturating_sub(1);
-                } else if self.mode == GameMode::Scored {
-                    row.cash = (row.cash - 2500).max(0);
-                    row.score -= 2500;
-                } else if self.mode == GameMode::KillFest {
-                    row.score -= 1;
-                    if self.team_count >= 2
-                        && let Some(at) = attacker_team
-                        && (1..=4).contains(&at)
-                    {
-                        self.team_scores[at as usize] -= 1;
-                    }
-                }
-            } else if self.mode == GameMode::CaptureTheTrout
-                && victim_carried_trout_team.is_some()
-                && victim_carried_trout_team == attacker_team
-            {
-                // Exact DLL 0x100421a0: killing an enemy carrying YOUR team's trout awards a save instead of a kill
-                row.saves += 1;
-            } else if self.mode != GameMode::HotPotato {
-                row.kills += 1;
-                if self.mode == GameMode::Scored {
-                    row.cash += victim_salvage;
-                    row.score += victim_salvage;
-                } else if self.mode == GameMode::KillFest {
-                    row.score += 1;
-                    if self.team_count >= 2
-                        && let Some(at) = attacker_team
-                        && (1..=4).contains(&at)
-                    {
-                        self.team_scores[at as usize] += 1;
-                    }
-                }
+        let suicide = attacker_id.is_none() || attacker_id == Some(victim_id);
+        let victim = self.scores.iter_mut().find(|r| r.vehicle_id == victim_id);
+        let tracked = victim.is_some();
+        if let Some(row) = victim {
+            row.deaths = row.deaths.wrapping_add(1);
+            // Ordinary suicide / environment loss, independent of the
+            // detonation loop in step_hot_potato (0x100424ae..0x10042550).
+            if self.mode == GameMode::HotPotato && suicide {
+                row.losses = row.losses.wrapping_add(1);
+                row.score = row.points(self.mode);
             }
         }
 
-        if let Some(aname) = attacker_name {
+        // 0x1004232d..0x1004249e. A missing victim record (e.g. a
+        // parked prop) cannot supply a kill. A distinct unknown attacker
+        // is not the null attacker used for environmental deaths.
+        let credited = attacker_id.unwrap_or(victim_id);
+        if tracked && let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == credited) {
+            let penalty = suicide || is_friendly_kill;
+            match self.mode {
+                GameMode::KillFest => {
+                    let delta = if penalty { -1 } else { 1 };
+                    if !penalty {
+                        row.kills = row.kills.wrapping_add(1);
+                    }
+                    row.score = row.score.wrapping_add(delta);
+                    let team = if suicide {
+                        Some(victim_team)
+                    } else {
+                        attacker_team
+                    };
+                    if team_play && let Some(t @ 1..=4) = team {
+                        self.team_scores[t as usize] =
+                            self.team_scores[t as usize].wrapping_add(delta);
+                    }
+                }
+                GameMode::Scored | GameMode::CaptureTheTrout => {
+                    // 0x100426bd..0x100428ca. A friendly carrier costs
+                    // a save. Only recovering our own trout earns one.
+                    let save = trout.is_some() && (penalty || trout == attacker_team);
+                    let counter = if save { &mut row.saves } else { &mut row.kills };
+                    let debt = &mut self.penalties.entry(credited).or_default()[usize::from(save)];
+                    let net = counter.wrapping_sub(*debt) as i32;
+                    let next = net.wrapping_add(if penalty { -1 } else { 1 });
+                    *counter = next.max(0) as u32;
+                    *debt = next.min(0).unsigned_abs();
+                    // 0x10042092 skips the cash writer in multiplayer.
+                    row.score = row.points(self.mode);
+                }
+                GameMode::HotPotato | GameMode::Race => {}
+            }
+        }
+
+        if let Some(aname) = attacker_name.filter(|_| !suicide) {
             let verb = simtext
                 .and_then(|s| s.entries.get(&24))
                 .map(|s| s.as_str())
                 .unwrap_or("roasted");
             let msg = if is_friendly_kill {
                 format!("BAD FORM! {aname} destroyed teammate {victim_name}!")
-            } else if self.mode == GameMode::Scored {
-                format!("{aname} {verb} {victim_name}! +${victim_salvage} SALVAGE")
             } else {
                 format!("{aname} {verb} {victim_name} in a burning wreck!")
             };
@@ -603,6 +636,74 @@ impl ModeRuntime {
         }
     }
 
+    // 0x10044436..0x10044542 and 0x1004457a..0x10044642.
+    // Compare each running team sum, retaining the first strictly
+    // highest individual as that team's representative.
+    fn ordinary_result(&self, limit: i32) -> Option<String> {
+        let timed = self.time_expired();
+        if !timed && limit == 0 {
+            return None;
+        }
+        let teams = self.mode == GameMode::CaptureTheTrout || self.team_count >= 2;
+        let mut totals = [0i32; 5];
+        let mut leaders: [Option<&ScoreRow>; 5] = [None; 5];
+        let mut best = -i32::MAX;
+        let mut winner: Option<&ScoreRow> = None;
+        let mut tied = false;
+        for row in &self.scores {
+            let value = row.points(self.mode);
+            let (points, leader) = if teams {
+                let team = row.team as usize;
+                if !(1..=4).contains(&team) {
+                    continue;
+                }
+                totals[team] = totals[team].wrapping_add(value);
+                if value > leaders[team].map_or(-i32::MAX, |r| r.points(self.mode)) {
+                    leaders[team] = Some(row);
+                }
+                (totals[team], leaders[team])
+            } else {
+                (value, Some(row))
+            };
+            // Condition compares only to the limit. Timeout compares
+            // to the previous best. Each accepted row replaces the tie bit.
+            let threshold = if timed { best } else { limit };
+            if points < threshold {
+                continue;
+            }
+            tied = (!timed || points == best)
+                && winner.is_some_and(|prev| !teams || prev.team != row.team);
+            best = best.max(points);
+            winner = leader;
+        }
+        let winner = winner?;
+        Some(if tied {
+            format!("DRAW - {} tied!", self.mode.label())
+        } else if teams {
+            format!(
+                "VICTORY - {} has won! ({} leads)",
+                Self::team_name(winner.team),
+                winner.player_name
+            )
+        } else if timed {
+            format!("TIME UP! Match Winner: {}", winner.player_name)
+        } else {
+            match self.mode {
+                GameMode::KillFest => {
+                    format!("VICTORY - {} reached {limit} kills!", winner.player_name)
+                }
+                GameMode::Scored => {
+                    format!("VICTORY - {} reached ${}!", winner.player_name, winner.cash)
+                }
+                _ => format!(
+                    "VICTORY - {} wins {}!",
+                    winner.player_name,
+                    self.mode.label()
+                ),
+            }
+        })
+    }
+
     pub fn step(
         &mut self,
         dt: f32,
@@ -626,122 +727,58 @@ impl ModeRuntime {
             r.time_in_game += dt;
         }
         match self.mode {
-            GameMode::CaptureTheTrout => self.step_ctt(dt, world, vehicles, events, limit),
-            GameMode::HotPotato => {
-                self.step_hot_potato(dt, vehicles, events);
-                if limit > 0
-                    && let Some(row) = self.scores.iter().max_by_key(|r| r.score)
-                    && row.score >= limit
-                {
-                    self.match_over = true;
-                    self.status_banner = format!("VICTORY - {} wins Hot Potato!", row.player_name);
-                    events.push(SimEvent::FeedMessage(self.status_banner.clone()));
-                }
-            }
+            GameMode::CaptureTheTrout => self.step_ctt(dt, world, vehicles, events),
+            GameMode::HotPotato => self.step_hot_potato(dt, vehicles, events),
             GameMode::Race => self.step_race(vehicles, events, limit),
-            GameMode::KillFest => {
-                if self.team_count >= 2 {
-                    let tc = (self.team_count as usize).clamp(2, 4);
-                    if limit > 0 {
-                        for t in 1..=tc {
-                            if self.team_scores[t] >= limit {
-                                self.match_over = true;
-                                self.status_banner =
-                                    format!("VICTORY - {} has won!", Self::team_name(t as i32));
-                                events.push(SimEvent::FeedMessage(self.status_banner.clone()));
-                                break;
-                            }
-                        }
-                    }
-                    if !self.match_over {
-                        let summary = match tc {
-                            2 => format!(
-                                "Blue {} - Red {}",
-                                self.team_scores[1], self.team_scores[2]
-                            ),
-                            3 => format!(
-                                "Blue {} - Red {} - Gold {}",
-                                self.team_scores[1], self.team_scores[2], self.team_scores[3]
-                            ),
-                            _ => format!(
-                                "Blue {} - Red {} - Gold {} - Grey {}",
-                                self.team_scores[1],
-                                self.team_scores[2],
-                                self.team_scores[3],
-                                self.team_scores[4]
-                            ),
-                        };
-                        self.status_banner = if self.condition_limit > 0 {
-                            format!("Team Kill Fest (to {}) | {summary}", self.condition_limit)
-                        } else {
-                            format!("Team Kill Fest | {summary}")
-                        };
-                    }
+            GameMode::KillFest if self.team_count >= 2 => {
+                let tc = usize::from(self.team_count.min(4));
+                let summary = (1..=tc)
+                    .map(|t| {
+                        let name = ["", "Blue", "Red", "Gold", "Grey"][t];
+                        format!("{name} {}", self.team_scores[t])
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" - ");
+                self.status_banner = if limit > 0 {
+                    format!("Team Kill Fest (to {limit}) | {summary}")
                 } else {
-                    let top = self.scores.iter().max_by_key(|r| r.kills);
-                    if limit > 0
-                        && let Some(r) = top
-                        && r.kills >= self.condition_limit
-                    {
-                        self.match_over = true;
-                        let msg = format!(
-                            "VICTORY - {} reached {} kills!",
-                            r.player_name, self.condition_limit
-                        );
-                        self.status_banner.clone_from(&msg);
-                        events.push(SimEvent::FeedMessage(msg));
-                    }
-                    let leader = top
-                        .map(|r| format!("{} ({} kills)", r.player_name, r.kills))
-                        .unwrap_or_else(|| "None".to_string());
-                    if !self.match_over {
-                        self.status_banner = if self.condition_limit > 0 {
-                            format!("Kill Fest (to {}) | Leader: {leader}", self.condition_limit)
-                        } else {
-                            format!("Kill Fest | Leader: {leader}")
-                        };
-                    }
-                }
+                    format!("Team Kill Fest | {summary}")
+                };
+            }
+            GameMode::KillFest => {
+                let leader = self
+                    .scores
+                    .iter()
+                    .max_by_key(|r| r.score)
+                    .map(|r| format!("{} ({} kills)", r.player_name, r.score))
+                    .unwrap_or_else(|| "None".into());
+                self.status_banner = if limit > 0 {
+                    format!("Kill Fest (to {limit}) | Leader: {leader}")
+                } else {
+                    format!("Kill Fest | Leader: {leader}")
+                };
             }
             GameMode::Scored => {
-                let top = self.scores.iter().max_by_key(|r| r.cash);
-                if limit > 0
-                    && let Some(r) = top
-                    && r.cash >= limit
-                {
-                    self.match_over = true;
-                    let msg = format!("VICTORY - {} reached ${}!", r.player_name, r.cash);
-                    self.status_banner.clone_from(&msg);
-                    events.push(SimEvent::FeedMessage(msg));
-                } else {
-                    let leader = top
-                        .map(|r| format!("{} (${})", r.player_name, r.cash))
-                        .unwrap_or_else(|| "None".to_string());
-                    self.status_banner = format!("Scored Salvage | Leader: {leader}");
-                }
+                let leader = self
+                    .scores
+                    .iter()
+                    .max_by_key(|r| r.cash)
+                    .map(|r| format!("{} (${})", r.player_name, r.cash))
+                    .unwrap_or_else(|| "None".into());
+                self.status_banner = format!("Scored Salvage | Leader: {leader}");
             }
         }
-        if self.time_limit_sec > 0.0 {
-            let rem = (self.time_limit_sec - self.match_time).max(0.0);
-            if self.time_expired() {
-                if !self.match_over {
-                    self.match_over = true;
-                    let winner = self
-                        .scores
-                        .iter()
-                        .max_by_key(|r| (r.score, r.kills))
-                        .map(|r| r.player_name.clone())
-                        .unwrap_or_else(|| "Draw".to_string());
-                    events.push(SimEvent::FeedMessage(format!(
-                        "TIME UP! Match Winner: {winner}"
-                    )));
-                    self.status_banner = format!("MATCH OVER | {winner}");
-                }
-            } else {
-                let mins = (rem as u32) / 60;
-                let secs = (rem as u32) % 60;
-                self.status_banner = format!("[{mins:02}:{secs:02}] {}", self.status_banner);
-            }
+        if self.mode != GameMode::Race
+            && let Some(result) = self.ordinary_result(limit)
+        {
+            self.match_over = true;
+            self.status_banner = result;
+            events.push(SimEvent::FeedMessage(self.status_banner.clone()));
+        }
+        if self.time_limit_sec > 0. && !self.time_expired() {
+            let rem = (self.time_limit_sec - self.match_time) as u32;
+            self.status_banner =
+                format!("[{:02}:{:02}] {}", rem / 60, rem % 60, self.status_banner);
         }
         if self.match_over {
             self.match_exit_deadline = Some(f64::from(self.match_time) + 20.);
@@ -754,7 +791,6 @@ impl ModeRuntime {
         world: &SimWorld,
         vehicles: &mut [VehicleState],
         events: &mut Vec<SimEvent>,
-        limit: i32,
     ) {
         let mut carried_by_team: Vec<(u32, usize)> = Vec::new();
         for (ti, trout) in self.trouts.iter_mut().enumerate() {
@@ -865,12 +901,6 @@ impl ModeRuntime {
                         carrier.driver_name,
                         Self::team_name(scored_team)
                     )));
-                    if limit > 0 && self.team_scores[idx] >= limit && !self.match_over {
-                        self.match_over = true;
-                        self.status_banner =
-                            format!("VICTORY - {} has won!", Self::team_name(carrier.team));
-                        events.push(SimEvent::FeedMessage(self.status_banner.clone()));
-                    }
                 }
             }
         }
@@ -980,7 +1010,7 @@ impl ModeRuntime {
                         row.wins += 1;
                     }
                     // Exact DLL 0x10043e30: Hot Potato score = wins - losses
-                    row.score = row.wins as i32 - row.losses as i32;
+                    row.score = row.points(self.mode);
                 }
             }
             potato.timer = potato.max_timer;

@@ -1567,7 +1567,6 @@ impl SimWorld {
         &self,
         from: Vec3,
         to: Vec3,
-        normal: glam::DVec3,
         radius: f32,
         half_height: f32,
     ) -> bool {
@@ -1581,7 +1580,7 @@ impl SimWorld {
         }) {
             return false;
         }
-        let bound = from.as_dvec3().dot(normal).min(to.as_dvec3().dot(normal)) - f64::from(radius);
+        let travel = (to.as_dvec3() - from.as_dvec3()).with_y(0.);
         self.fixed_meshes().filter(|m| m.active).all(|m| {
             m.wall_tris.iter().all(|tri| {
                 tri.max_y <= from.y + 0.35
@@ -1590,9 +1589,30 @@ impl SimWorld {
                     || tri.min_x > hi.x
                     || tri.max_z < lo.z
                     || tri.min_z > hi.z
-                    || [tri.a, tri.b, tri.c]
-                        .iter()
-                        .all(|p| p.as_dvec3().dot(normal) <= bound)
+                    || {
+                        // A closest pair involves an edge normal or two
+                        // vertices. Test each axis against the entire
+                        // triangle and both stored ends of the chord.
+                        let points = [tri.a, tri.b, tri.c]
+                            .map(|p| (p.as_dvec3() - from.as_dvec3()).with_y(0.));
+                        let separates = |axis: glam::DVec3| {
+                            let n = axis.normalize_or_zero();
+                            let d = travel.dot(n);
+                            points
+                                .iter()
+                                .all(|p| p.dot(n) >= d.max(0.) + f64::from(radius))
+                                || points
+                                    .iter()
+                                    .all(|p| p.dot(n) <= d.min(0.) - f64::from(radius))
+                        };
+                        separates(glam::DVec3::Y.cross(travel))
+                            || (0..3).any(|i| {
+                                let p = points[i];
+                                separates(glam::DVec3::Y.cross(points[(i + 1) % 3] - p))
+                                    || separates(p)
+                                    || separates(p - travel)
+                            })
+                    }
             })
         })
     }

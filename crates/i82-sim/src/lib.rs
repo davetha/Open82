@@ -1019,6 +1019,7 @@ impl SimSession {
                 self.vehicle_weapons.remove(idx);
                 self.vehicle_specials.remove(idx);
                 self.mode_runtime.scores.retain(|r| r.vehicle_id != vid);
+                self.mode_runtime.penalties.remove(&vid);
             }
             return;
         }
@@ -1304,6 +1305,9 @@ impl SimSession {
         self.mode_runtime
             .scores
             .retain(|r| kept_ids.contains(&r.vehicle_id));
+        self.mode_runtime
+            .penalties
+            .retain(|id, _| kept_ids.contains(id));
         if let Some(tid) = self.target_lock.targeted_vehicle_id
             && !kept_ids.contains(&tid)
         {
@@ -1672,6 +1676,16 @@ impl SimSession {
                 .iter_mut()
                 .find(|r| r.vehicle_id == vid)
             {
+                // A wire record replaces local estimates. A positive
+                // unsigned count supersedes any earlier negative balance.
+                if let Some([kill_debt, save_debt]) = self.mode_runtime.penalties.get_mut(&vid) {
+                    if kills > 0 {
+                        *kill_debt = 0;
+                    }
+                    if saves > 0 {
+                        *save_debt = 0;
+                    }
+                }
                 r.score = score;
                 r.kills = kills;
                 r.deaths = deaths;
@@ -2236,6 +2250,7 @@ impl SimSession {
         self.mode_runtime
             .scores
             .retain(|r| r.vehicle_id != vehicle_id);
+        self.mode_runtime.penalties.remove(&vehicle_id);
 
         // Wave 42A: drop any Trout carried by disconnecting peer & reassign Hot Potato immediately
         let mut dropped_trout_msg: Option<String> = None;
@@ -3520,6 +3535,7 @@ impl SimSession {
                     *target_id,
                     *attacker_id,
                     modes::KillTeams {
+                        mission: self.mission_runtime.is_some(),
                         firing: self
                             .mission_runtime
                             .as_ref()
@@ -7052,6 +7068,7 @@ mod tests {
         // M1: 5-kill condition limit ends KillFest match cleanly
         sim.set_condition_limit(5);
         sim.mode_runtime.scores[0].kills = 5;
+        sim.mode_runtime.scores[0].score = 5;
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert!(
             sim.mode_runtime.match_over,
