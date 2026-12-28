@@ -2040,21 +2040,23 @@ body.touch-hud-active .ingame-chat {
           <div class="dd-mp-grid">
             <div class="dd-bay">
               <button class="dd-pushbtn" data-dd-action="toggle-audio">Soundtrack &amp; SFX Audio <small id="dd-audio-pill">ON</small></button>
-              <div class="dd-form-row" style="margin-top:6px;">
-                <label for="opt-difficulty">Difficulty (Trip / Solo)</label>
-                <select id="opt-difficulty">
-                  <option value="0">Easy</option>
-                  <option value="1" selected>Medium (1999 Default)</option>
-                  <option value="2">Hard</option>
-                </select>
-              </div>
-              <div class="dd-form-row" style="margin-top:6px;">
-                <label for="opt-touch-mode">Mobile / Tablet Touch Controls</label>
-                <select id="opt-touch-mode">
-                  <option value="auto">Auto (Touch Devices)</option>
-                  <option value="on">Always On</option>
-                  <option value="off">Off</option>
-                </select>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px;">
+                <div class="dd-form-row" style="margin:0;">
+                  <label for="opt-difficulty">Difficulty (Trip / Solo)</label>
+                  <select id="opt-difficulty">
+                    <option value="0">Easy</option>
+                    <option value="1" selected>Medium (1999 Default)</option>
+                    <option value="2">Hard</option>
+                  </select>
+                </div>
+                <div class="dd-form-row" style="margin:0;">
+                  <label for="opt-touch-mode">Touch Controls</label>
+                  <select id="opt-touch-mode">
+                    <option value="auto">Auto (Touch Devices)</option>
+                    <option value="on">Always On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </div>
               </div>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:6px;"><input id="opt-rear-view-mirror" type="checkbox" checked> Rear-View Mirror [N] &mdash; Cockpit &amp; Chase</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-subtitles" type="checkbox" checked> Subtitles (optional <code>subtitle.txt</code> VO captions)</label>
@@ -2101,7 +2103,7 @@ body.touch-hud-active .ingame-chat {
                 <span style="color:var(--amber);font-weight:700;">KEY CONFIGURATION (I82.LDL)</span>
                 <button id="opt-kb-reset" class="dd-mp-stage-btn" type="button" style="height:22px;font-size:10px;">Reset 1999 Defaults</button>
               </div>
-              <div id="opt-kb-status" style="font-size:10.5px;color:#9ce6b0;">Click any binding to remap. 1&ndash;6 Weapons, 7&ndash;0/&minus; Specials, PgDn/End Chat, Arrow keys &amp; F1&ndash;F7 stay active.</div>
+              <div id="opt-kb-status" style="font-size:10.5px;color:#9ce6b0;">Click any binding to remap. 1&ndash;6 Weapons, 7&ndash;0/&minus; Specials, X Exit/Switch, PgDn/End Chat, Arrow keys &amp; F1&ndash;F7 stay active.</div>
               <div id="opt-kb-list" style="flex:1;overflow-y:auto;display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;min-height:0;"></div>
             </div>
           </div>

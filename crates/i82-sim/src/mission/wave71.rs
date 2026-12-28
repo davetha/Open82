@@ -396,8 +396,8 @@ fn wave71_same_tick_boarding_during_camera_wait() {
                 .push(wall(pos + Vec3::X * (side * 1.3), 0.04, 2.));
         }
     }
-    assert!(PedestrianState::exit_car(car, &sim.world).is_none());
-    assert!(PedestrianState::exit_car(&truck, &sim.world).is_none());
+    assert!(PedestrianState::exit_car(car, &sim.world, false).is_none());
+    assert!(PedestrianState::exit_car(&truck, &sim.world, false).is_none());
     sim.vehicles.push(truck);
     sim.vehicle_weapons.push(vec![]);
     sim.vehicle_specials.push(vec![]);

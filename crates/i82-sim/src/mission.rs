@@ -637,14 +637,43 @@ impl MissionRuntime {
         })
     }
 
-    pub(crate) fn unseat_driver(&mut self, v: &mut VehicleState, world: &SimWorld) -> bool {
+    // PEDO +0x88 leaves a dead actor for isDead, without running either
+    // door animation or destroying the chassis.
+    pub(crate) fn kill_driver(&mut self, car: &mut VehicleState) {
+        if let Some(name) = car.mission_driver.take()
+            && let Some(id) = self.object_id(&name)
+        {
+            self.pending_exits.remove(&id);
+            self.controlled_drivers.remove(&id);
+            self.driver_teams.insert(id, car.team);
+            self.pedestrians.insert(
+                id,
+                PedestrianState {
+                    position: car.position,
+                    health: 0.,
+                    ..Default::default()
+                },
+            );
+            self.actor_orders.remove(&name);
+        }
+        car.occupied = false;
+        car.script_controlled = false;
+        self.assign_team(car, 0);
+    }
+
+    pub(crate) fn unseat_driver(
+        &mut self,
+        v: &mut VehicleState,
+        world: &SimWorld,
+        forced: bool,
+    ) -> bool {
         if !v.occupied {
             return true;
         }
         if let Some(name) = v.mission_driver.as_deref()
             && let Some(id) = self.object_id(name)
         {
-            let Some(mut ped) = PedestrianState::exit_car(v, world) else {
+            let Some(mut ped) = PedestrianState::exit_car(v, world, forced) else {
                 return false;
             };
             self.pending_exits.remove(&id);
@@ -687,7 +716,7 @@ impl MissionRuntime {
             return;
         }
         if car.is_player {
-            let Some(ped) = view.pedestrian.dismount(car, view.world) else {
+            let Some(ped) = view.pedestrian.dismount(car, view.world, false) else {
                 if let Some(user) = self.object_id("USER") {
                     self.pending_exits.insert(user, car.id);
                 }
@@ -698,7 +727,7 @@ impl MissionRuntime {
             car.is_player = false;
             self.release_user(car);
         }
-        if !self.unseat_driver(car, view.world)
+        if !self.unseat_driver(car, view.world, false)
             && let Some(driver) = car
                 .mission_driver
                 .as_deref()

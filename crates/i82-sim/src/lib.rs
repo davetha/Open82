@@ -2326,10 +2326,20 @@ impl SimSession {
     }
 
     pub fn force_exit_to_pedestrian(&mut self) -> bool {
+        self.exit_to_pedestrian(true)
+    }
+
+    fn exit_to_pedestrian(&mut self, forced: bool) -> bool {
         let Some(idx) = self.player_vehicle_index() else {
             return false;
         };
-        let Some(ped) = self.pedestrian.dismount(&self.vehicles[idx], &self.world) else {
+        if self.vehicles[idx].destroyed || !self.vehicles[idx].occupied {
+            return false;
+        }
+        let Some(ped) = self
+            .pedestrian
+            .dismount(&self.vehicles[idx], &self.world, forced)
+        else {
             return false;
         };
         self.vehicles[idx].occupied = false;
@@ -2539,7 +2549,7 @@ impl SimSession {
                         if let Some(idx) = self.vehicles.iter().position(|v| v.id == vid) {
                             // 0x10060767..0x1006078a tests speed strictly below 10.
                             if self.vehicles[idx].velocity.length_squared() < 100. {
-                                self.force_exit_to_pedestrian();
+                                self.exit_to_pedestrian(false);
                             } else {
                                 self.push_feed("Slow down before exiting vehicle!".to_string());
                             }
@@ -2556,7 +2566,7 @@ impl SimSession {
                             self.push_feed(format!("Pushed {name}"));
                         } else if let Some(vi) = self.entry_target()
                             && self.mission_runtime.as_mut().is_none_or(|rt| {
-                                rt.unseat_driver(&mut self.vehicles[vi], &self.world)
+                                rt.unseat_driver(&mut self.vehicles[vi], &self.world, false)
                             })
                         {
                             if let Some(rt) = &mut self.mission_runtime {
@@ -2776,20 +2786,8 @@ impl SimSession {
                 let origin = pv.position + pv.up() * 1.45 + lateral_offset;
                 let id = self.next_id;
                 self.next_id += 1;
-                self.projectiles.push(Projectile {
-                    id,
-                    owner_vehicle_id: pv.id,
-                    class: WeaponClass::Slug,
-                    position: origin,
-                    velocity: aim_dir * 130.0 + pv.velocity * 0.5,
-                    max_speed: 130.0,
-                    damage: 10.0,
-                    splash_radius: 0.0,
-                    remaining_life: 0.8,
-                    target_vehicle_id: None,
-                    cosmetic: false,
-                    from_handgun: true,
-                });
+                self.projectiles
+                    .push(Projectile::handgun(id, pv.id, origin, aim_dir));
                 self.events.push(SimEvent::WeaponFired {
                     vehicle_id: pv.id,
                     class: WeaponClass::Slug,
@@ -2820,21 +2818,8 @@ impl SimSession {
                 let id = self.next_id;
                 self.next_id += 1;
                 let shooter_vid = self.vehicles.first().map(|v| v.id).unwrap_or(1);
-                self.projectiles.push(Projectile {
-                    id,
-                    owner_vehicle_id: shooter_vid,
-                    class: WeaponClass::Slug,
-                    position: origin,
-                    velocity: dir * 130.0,
-                    max_speed: 130.0,
-                    // Exact DLL 0x1019f570 (P2): .45 handgun damage = 10
-                    damage: 10.0,
-                    splash_radius: 0.0,
-                    remaining_life: 0.8,
-                    target_vehicle_id: None,
-                    cosmetic: false,
-                    from_handgun: true,
-                });
+                self.projectiles
+                    .push(Projectile::handgun(id, shooter_vid, origin, dir));
                 self.events.push(SimEvent::WeaponFired {
                     vehicle_id: shooter_vid,
                     class: WeaponClass::Slug,
@@ -3225,6 +3210,13 @@ impl SimSession {
                     ));
                 }
             }
+            if ev.chip_ejection && !veh.destroyed {
+                if !veh.is_player && self.mission_runtime.is_none() {
+                    veh.occupied = false;
+                }
+                self.events
+                    .push(SimEvent::DriverEjected { vehicle_id: veh.id });
+            }
             if ev.brake_noise > 0 {
                 self.events.push(SimEvent::BrakeDamageCue {
                     vehicle_id: veh.id,
@@ -3514,9 +3506,24 @@ impl SimSession {
             }
 
             for v in &mut self.vehicles {
-                if let Some(damage) = self.pedestrian.car_impact(v) {
-                    self.events
-                        .push(SimEvent::PedestrianRammed { position: ped_pos });
+                let cuts = self.pedestrian.cut_by(v);
+                if cuts > 0 {
+                    ped_dmg += ped_hit(v.contact_damage_bonus * dt) * f32::from(cuts);
+                    attacker_for_ped = Some(v.id);
+                    self.events.push(SimEvent::GateSound {
+                        sound: "wcarbcut.wav".into(),
+                        position: ped_pos,
+                    });
+                }
+                if let Some((damage, bumper)) = self.pedestrian.car_impact(v) {
+                    self.events.push(if bumper {
+                        SimEvent::GateSound {
+                            sound: "structo.wav".into(),
+                            position: ped_pos,
+                        }
+                    } else {
+                        SimEvent::PedestrianRammed { position: ped_pos }
+                    });
                     if damage > 0. {
                         ped_dmg += damage;
                         attacker_for_ped = Some(v.id);
@@ -3590,6 +3597,51 @@ impl SimSession {
             self.record_kill_for_team(tid, aid, team);
         }
 
+        // Driver deaths score against the occupied vehicle, but do not
+        // create a wreck, a blast or a live pedestrian. A simultaneous
+        // chassis death has already scored above.
+        for i in 0..self.vehicles.len() {
+            let car = &mut self.vehicles[i];
+            let Some(index) = car.headshot_hit.take() else {
+                continue;
+            };
+            let Some(SimEvent::VehicleHit {
+                target_id,
+                attacker_id,
+                ..
+            }) = self.events.get(index)
+            else {
+                continue;
+            };
+            if car.destroyed || *target_id != car.id || self.remote_vehicle_ids.contains(&car.id) {
+                continue;
+            }
+            let (id, attacker) = (car.id, *attacker_id);
+            self.events.push(SimEvent::FeedMessage(format!(
+                ".45 headshot killed {}!",
+                car.driver_name
+            )));
+            self.record_kill_for_team(
+                id,
+                Some(attacker),
+                modes::KillTeams {
+                    mission: self.mission_runtime.is_some(),
+                    firing: self
+                        .mission_runtime
+                        .as_ref()
+                        .and_then(|rt| rt.firing_team(index)),
+                    ..Default::default()
+                },
+            );
+            if Some(id) == p_vid {
+                self.respawn_player_vehicle();
+            } else if let Some(rt) = &mut self.mission_runtime {
+                rt.kill_driver(&mut self.vehicles[i]);
+            } else {
+                self.vehicles[i].occupied = false;
+            }
+        }
+
         // The wreck retains its pre-boarding team. A pedestrian death uses USER’s team.
         if respawn_on_foot {
             self.pedestrian.health = self.pedestrian.max_health;
@@ -3623,7 +3675,11 @@ impl SimSession {
         for m in new_msgs {
             self.push_feed(m);
         }
-        if eject_player {
+        if eject_player
+            && self
+                .player_vehicle_index()
+                .is_some_and(|i| Some(self.vehicles[i].id) == p_vid && !self.vehicles[i].destroyed)
+        {
             self.force_exit_to_pedestrian();
         }
 
@@ -4156,9 +4212,9 @@ impl SimSession {
                 if let SimEvent::DriverEjected { vehicle_id } = event
                     && let Some(car) = self.vehicles.iter_mut().find(|v| v.id == *vehicle_id)
                     && !car.is_player
-                    && car.mission_driver.is_some()
+                    && !car.destroyed
                 {
-                    rt.unseat_driver(car, &self.world);
+                    rt.unseat_driver(car, &self.world, true);
                 }
             }
         }
@@ -7422,7 +7478,7 @@ mod tests {
             "W3: m02 must still spawn roster AI bots when placed cars are unoccupied, got {driven_bots}"
         );
 
-        // H1 / P2: .45 headshot chance is 0% at full armor, <= ~3% with armor, and 10..25% once unarmored
+        // Headshot chance is 0% at full armor and 10..25% once unarmored.
         let mut target = sim.vehicles[0].clone();
         target.armor = target.spec.max_armor;
         target.internal = target.spec.max_internal;
@@ -10374,11 +10430,13 @@ Springs = 0
                     &mut sim.active_laser_beams,
                     &mut sim.events,
                 );
-                assert!(
-                    sim.events
-                        .iter()
-                        .any(|ev| matches!(ev, SimEvent::DriverEjected { vehicle_id: 500 }))
-                );
+                assert!(sim.events.iter().any(|ev| matches!(
+                    ev,
+                    SimEvent::KarpoonHit {
+                        class: WeaponClass::KarpoonChip,
+                        ..
+                    }
+                )));
             }
         }
     }

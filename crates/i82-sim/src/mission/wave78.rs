@@ -2015,7 +2015,7 @@ fn wave97_driver_damage_stream() {
             assert_eq!(sim.entry_target(), Some(0));
         }
         let feet = if toggle && hits != 0 {
-            PedestrianState::exit_car(&sim.vehicles[0], &sim.world)
+            PedestrianState::exit_car(&sim.vehicles[0], &sim.world, false)
                 .unwrap()
                 .position
         } else {
@@ -4136,7 +4136,7 @@ fn wave105_pedestrian() {
         ped.position = car.position + Vec3::Z * 3.;
         ped.velocity = Vec3::Z * walk;
         ped.grounded = walk == 0.;
-        assert_eq!(ped.car_impact(&mut car), cue);
+        assert_eq!(ped.car_impact(&mut car), cue.map(|d| (d, false)));
         assert!(ped.velocity.z > walk);
     }
     for (speed, damage) in [(10., 0.), (15., 480.), (50., 12000.)] {
@@ -4145,7 +4145,7 @@ fn wave105_pedestrian() {
         car.velocity.z = speed;
         ped.position = car.position + Vec3::Z * 3.;
         ped.velocity = Vec3::ZERO;
-        assert_eq!(ped.car_impact(&mut car), Some(damage));
+        assert_eq!(ped.car_impact(&mut car), Some((damage, false)));
         assert_eq!(ped.car_impact(&mut car), None);
         assert!(ped.velocity.z > speed);
         println!(
@@ -4180,5 +4180,374 @@ fn wave105_pedestrian() {
         sim.step(FIXED_DT, &cmd);
         assert_eq!(sim.player_control == ControlMode::OnFoot, exits);
         println!("MISSION dismount {speed} {exits}");
+    }
+}
+
+#[test]
+fn wave106_attachments() {
+    use crate::{WeaponClass::*, weapons::apply_weapon_status_effect as attach};
+    let mut car = wave103_roster().remove(1);
+    let mut events = Vec::new();
+    for kind in [KarpoonChip, KarpoonChip, KarpoonHavik, KarpoonMagma] {
+        attach(kind, false, &mut car, &mut events);
+    }
+    assert_eq!(car.chip_ages.len(), 2);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, SimEvent::DriverEjected { .. }))
+    );
+    assert_eq!(
+        (car.threats.stall_timer, car.threats.magma_beacon_timer),
+        (8., 8.)
+    );
+    assert!(!car.tick_chip(1.));
+    attach(KarpoonChip, false, &mut car, &mut events);
+    assert!(!car.tick_chip(1.5));
+    assert!(car.tick_chip(FIXED_DT));
+    car.occupied = false;
+    assert!(!car.tick_chip(0.5));
+    car.occupied = true;
+    assert!(car.tick_chip(0.5));
+    assert!(!car.tick_chip(4.5 - FIXED_DT));
+    assert_eq!(car.chip_ages.len(), 3);
+    assert!(!car.tick_chip(FIXED_DT));
+    assert_eq!(car.chip_ages.len(), 1);
+    assert!(!car.tick_chip(1.));
+    assert!(car.chip_ages.is_empty());
+
+    // The latest equal-duration HaVIK and MaGMA deadlines implement
+    // count > 0 even after the first two attachments have expired.
+    let world = parked_session().world;
+    car.script_controlled = true;
+    for tick in 1..=801 {
+        crate::step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+        if tick == 80 {
+            attach(KarpoonHavik, false, &mut car, &mut events);
+        }
+        if tick == 160 {
+            attach(KarpoonMagma, false, &mut car, &mut events);
+        }
+        if [641, 721, 801].contains(&tick) {
+            assert_eq!(car.engine_running, tick >= 721);
+            assert_eq!(car.threats.magma_beacon_timer > 0., tick < 801);
+            println!(
+                "DAMAGE overlap {tick} {} {:08x}",
+                car.engine_running,
+                car.threats.magma_beacon_timer.to_bits()
+            );
+        }
+    }
+
+    for (occupied, allowed, destroyed) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut target = wave103_roster().remove(1);
+        target.occupied = occupied;
+        attach(KarpoonChip, false, &mut target, &mut events);
+        target.carjack_allowed = allowed;
+        target.destroyed = destroyed;
+        assert!(!target.tick_chip(2.5));
+        assert!(!target.tick_chip(FIXED_DT));
+        target.occupied = true;
+        target.carjack_allowed = true;
+        target.destroyed = false;
+        assert!(!target.tick_chip(FIXED_DT));
+        println!(
+            "DAMAGE chip {occupied} {allowed} {destroyed} {:08x}",
+            target.chip_ages[0].to_bits()
+        );
+    }
+    let mut sim = parked_session();
+    sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            toggle_exit_enter: true,
+            ..Default::default()
+        },
+    );
+    let car = &mut sim.vehicles[0];
+    car.velocity = Vec3::Z * 12.;
+    for _ in 0..2 {
+        attach(KarpoonChip, false, car, &mut events);
+    }
+    for tick in 1..=200 {
+        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        let exits = events
+            .iter()
+            .filter(|event| matches!(event, SimEvent::DriverEjected { .. }))
+            .count();
+        assert_eq!(exits, usize::from(tick == 200));
+    }
+    assert_eq!(sim.player_control, ControlMode::OnFoot);
+    assert_eq!(sim.pedestrian.velocity, Vec3::ZERO);
+    println!(
+        "MISSION chip {} {:08x}",
+        sim.vehicles[0].occupied,
+        sim.vehicles[0].chip_ages[0].to_bits()
+    );
+}
+
+#[test]
+fn wave106_paint() {
+    let mut car = wave103_roster().remove(0);
+    let hit = |car: &mut VehicleState| {
+        crate::weapons::apply_weapon_status_effect(
+            crate::WeaponClass::DropperPaint,
+            false,
+            car,
+            &mut Vec::new(),
+        )
+    };
+    hit(&mut car);
+    assert_eq!(
+        (
+            car.threats.paint_blind_timer,
+            car.threats.paint_control_timer
+        ),
+        (10., 8.)
+    );
+    for n in 1..=800 {
+        car.tick_paint(FIXED_DT);
+        if [1, 400, 402, 641, 799, 800].contains(&n) {
+            let units = (car.threats.paint_blind_timer * 51.2).round() as i32;
+            assert_eq!(units, 512 - n * 16 / 25);
+            println!(
+                "DAMAGE splat {n} {units} {:08x}",
+                car.threats.paint_control_timer.to_bits()
+            );
+        }
+    }
+    assert_eq!(car.threats.paint_blind_timer, 0.);
+    hit(&mut car);
+    car.tick_paint(FIXED_DT);
+    hit(&mut car);
+    car.tick_paint(FIXED_DT);
+    assert_eq!(car.threats.paint_blind_timer, 511. / 51.2);
+    car.is_player = false;
+    car.tick_paint(9.);
+    assert_eq!(
+        (
+            car.threats.paint_blind_timer,
+            car.threats.paint_control_timer
+        ),
+        (511. / 51.2, 0.)
+    );
+    car.reset_at(car.position, car.rotation);
+    hit(&mut car);
+    assert_eq!(
+        (
+            car.threats.paint_blind_timer,
+            car.threats.paint_control_timer
+        ),
+        (0., 8.)
+    );
+}
+
+#[test]
+fn wave106_exit() {
+    use super::wave66::wall;
+    let mut sim = parked_session();
+    let car = &mut sim.vehicles[0];
+    let center = car.position.with_y(0.);
+    car.position = center;
+    car.spec.ped_door_local = Vec3::X * 2.;
+    let world = &mut sim.world;
+    // A thin barrier beyond the actual door intersects the extended ray.
+    let mut barrier = wall(center + Vec3::X * 2.9, 0.01, 0.5);
+    barrier.center.y = 0.1;
+    barrier.half_extents.y = 0.1;
+    world.box_colliders.push(barrier);
+    let exit = |world: &SimWorld, forced| {
+        PedestrianState::exit_car(car, world, forced).map(|ped| ped.position)
+    };
+    assert_eq!(exit(world, false), Some(center + Vec3::X * 2.));
+    world.box_colliders[0].half_extents.y = 0.16;
+    assert_eq!(exit(world, false), Some(center - Vec3::X * 2.));
+    world.box_colliders.push(wall(center - Vec3::X, 0.1, 1.));
+    assert_eq!(exit(world, false), None);
+    assert_eq!(exit(world, true), Some(center + Vec3::X * 2.));
+    println!("MISSION forced-door {}", exit(world, true).unwrap().x);
+    world.box_colliders.clear();
+    car.spec.ped_door_local = Vec3::X;
+    let exit = |world: &SimWorld| {
+        PedestrianState::exit_car(car, world, false)
+            .unwrap()
+            .position
+    };
+    for (rise, first) in [(0.75, true), (0.8, false)] {
+        let a = center + Vec3::new(1.25, rise, -1.);
+        let b = a + Vec3::Z * 2.;
+        let c = a + Vec3::X;
+        world.mesh_colliders.clear();
+        world.mesh_colliders.push(
+            make_mesh_collider(None, "rise".into(), true, vec![triangle(a, b, c)], vec![]).unwrap(),
+        );
+        world
+            .box_colliders
+            .push(wall(center + Vec3::X * 1.2, 0.01, 1.));
+        world.box_colliders[0].center.y = 0.25;
+        world.box_colliders[0].half_extents.y = 0.1;
+        let pos = exit(world);
+        assert_eq!(pos.x > center.x, first);
+        println!("MISSION rise {rise} {}", pos.x);
+        world.box_colliders.clear();
+    }
+}
+
+#[test]
+fn wave106_handgun() {
+    use crate::{Projectile, weapons};
+    let mut sim = parked_session();
+    let ped = &mut sim.pedestrian;
+    ped.yaw = 0.;
+    let mut cmd = PlayerCommand::default();
+    cmd.pedestrian.fire_handgun = true;
+    sim.step(FIXED_DT, &cmd);
+    let bullet = sim.projectiles.iter().find(|p| p.from_handgun).unwrap();
+    assert_eq!(bullet.velocity, Vec3::Z * 100.);
+    assert_eq!(bullet.remaining_life, 1.5 - FIXED_DT);
+    let mut sim = parked_session();
+    sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            toggle_exit_enter: true,
+            ..Default::default()
+        },
+    );
+    sim.vehicles[0].velocity = Vec3::Z * 14.;
+    sim.vehicles[0].rotation = Quat::IDENTITY;
+    sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            fire_in_car_handgun: true,
+            in_car_handgun_yaw: std::f32::consts::FRAC_PI_2,
+            ..Default::default()
+        },
+    );
+    let bullet = sim.projectiles.iter().find(|p| p.from_handgun).unwrap();
+    assert!(bullet.velocity.distance(Vec3::X * 100.) < 0.001);
+    assert_eq!(bullet.damage, 10.);
+    println!(
+        "DAMAGE handgun {} {:08x}",
+        bullet.max_speed,
+        bullet.remaining_life.to_bits()
+    );
+
+    let mut car = wave103_roster().remove(1);
+    car.spec.max_armor = 10000.;
+    car.spec.max_internal = 2000.;
+    car.armor = 5000.;
+    assert!((weapons::handgun_headshot_chance(&car) - 0.0125).abs() < 1e-6);
+    car.armor = 40.;
+    car.internal = 200.;
+    let mut events = vec![];
+    for id in 1..=4 {
+        let shot = Projectile::handgun(id, 1, car.position, Vec3::Z);
+        weapons::apply_projectile_hit(
+            &shot,
+            car.position,
+            Some(0),
+            std::slice::from_mut(&mut car),
+            &mut events,
+            &mut vec![],
+        );
+        assert_eq!(car.headshot_hit.is_some(), id == 4);
+    }
+    assert_eq!(car.armor, 0.);
+    assert!(
+        !car.destroyed
+            && !events
+                .iter()
+                .any(|e| matches!(e, SimEvent::DriverEjected { .. }))
+    );
+    println!(
+        "DAMAGE headshot {:?} {:08x}",
+        car.headshot_hit,
+        weapons::handgun_headshot_chance(&car).to_bits()
+    );
+
+    let mut sim = parked_session();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    let guard = rt.script.objects.len() as i32;
+    rt.script.objects.push("Guard".into());
+    let car = &mut sim.vehicles[0];
+    car.seat_driver(false, Some("Guard".into()));
+    car.armor = 0.;
+    car.internal = car.spec.max_internal * 0.1;
+    for id in 1..=5 {
+        sim.projectiles.push(Projectile::handgun(
+            id,
+            99,
+            car.position + Vec3::Y * 0.9 - Vec3::Z,
+            Vec3::Z,
+        ));
+    }
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    assert!(!sim.vehicles[0].occupied && !sim.vehicles[0].destroyed);
+    assert_eq!(rt.pedestrians[&guard].health, 0.);
+    assert!(!sim.events.iter().any(|e| matches!(
+        e,
+        SimEvent::DriverEjected { .. } | SimEvent::VehicleDestroyed { .. }
+    )));
+    println!(
+        "MISSION headshot {} {}",
+        sim.vehicles[0].occupied, rt.pedestrians[&guard].health
+    );
+}
+
+#[test]
+fn wave106_ram() {
+    let mut car = wave103_roster().remove(1);
+    let mut ped = PedestrianState {
+        position: car.position + Vec3::Z * 3.,
+        ..Default::default()
+    };
+    car.velocity.z = 15.;
+    let mut plain = car.clone();
+    let mut walker = ped.clone();
+    assert_eq!(walker.car_impact(&mut plain), Some((480., false)));
+    car.spec.has_front_bumper = true;
+    assert_eq!(ped.car_impact(&mut car), Some((1440., true)));
+    assert_eq!(
+        (car.velocity, ped.velocity),
+        (plain.velocity, walker.velocity)
+    );
+    println!(
+        "DAMAGE structo {:08x} {:08x}",
+        car.velocity.z.to_bits(),
+        ped.velocity.z.to_bits()
+    );
+    let mut other = car.clone();
+    other.id = 3;
+    other.rotation = Quat::from_xyzw(0., 1., 0., 0.);
+    other.position.z += 5.;
+    other.velocity = Vec3::ZERO;
+    car.velocity.z = 25.;
+    let (_, a, b) = crate::vehicle::resolve_vehicle_pair(&mut car, &mut other).unwrap();
+    assert!((a - 1200.).abs() < 0.01 && (b - 1200.).abs() < 0.01);
+    println!("DAMAGE dual-bumper {a} {b}");
+    car.spec.has_carbide_cutters = true;
+    car.contact_damage_bonus = 10400.;
+    car.velocity = Vec3::ZERO;
+    ped.position = car.position + Vec3::new(0.56, 0., 3.);
+    assert_eq!(ped.cut_by(&car), 1);
+    assert_eq!(ped.car_impact(&mut car), None);
+    ped.position.z -= 6.;
+    assert_eq!(ped.cut_by(&car), 0);
+
+    for (mount, x, expected) in [("h_bumpl", 0.56, 130.), ("h_bumpr", -0.56, 260.)] {
+        car.spec
+            .weapon_hardpoints
+            .push((mount.into(), Vec3::new(x, 0.6, 2.5)));
+        let mut target = wave103_roster().remove(2);
+        target.position = car.position + Vec3::Z * 5.;
+        let result = crate::vehicle::resolve_vehicle_pair(&mut car, &mut target).unwrap();
+        assert_eq!(result, (0., 0., expected));
+        assert_eq!((car.velocity, target.velocity), (Vec3::ZERO, Vec3::ZERO));
+        println!("DAMAGE blades {mount} {}", result.2);
     }
 }

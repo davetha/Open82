@@ -188,8 +188,13 @@ impl PedestrianState {
         Some(ped)
     }
 
-    pub(crate) fn dismount(&self, car: &VehicleState, world: &SimWorld) -> Option<Self> {
-        let mut ped = Self::exit_car(car, world)?;
+    pub(crate) fn dismount(
+        &self,
+        car: &VehicleState,
+        world: &SimWorld,
+        forced: bool,
+    ) -> Option<Self> {
+        let mut ped = Self::exit_car(car, world, forced)?;
         ped.health = self.health;
         ped.max_health = self.max_health;
         ped.driver_team = Some(car.team);
@@ -198,22 +203,69 @@ impl PedestrianState {
         Some(ped)
     }
 
-    pub(crate) fn exit_car(car: &VehicleState, world: &SimWorld) -> Option<Self> {
-        Self::exit_at(car.position, car.rotation, car.spec.ped_door_local, world)
+    pub(crate) fn exit_car(car: &VehicleState, world: &SimWorld, forced: bool) -> Option<Self> {
+        Self::door_exit(
+            car.position,
+            car.rotation,
+            car.spec.ped_door_local,
+            world,
+            forced,
+        )
+    }
+
+    fn door_exit(
+        center: Vec3,
+        rotation: Quat,
+        local: Vec3,
+        world: &SimWorld,
+        forced: bool,
+    ) -> Option<Self> {
+        let first = center + rotation * local;
+        let second = center + rotation * local.with_x(-local.x);
+        // 0x10069bc2 retries the first door unconditionally for a forced
+        // exit. State 14/15 copies the door transform and zeros velocity.
+        let position = [first, second]
+            .into_iter()
+            .find(|&door| {
+                (32. ..=4064.).contains(&door.x)
+                    && (32. ..=4064.).contains(&door.z)
+                    && Self::door_clear(center, door, world)
+            })
+            .or_else(|| forced.then_some(first))?;
+        let forward = rotation * Vec3::Z;
+        Some(Self {
+            position,
+            yaw: forward.x.atan2(forward.z),
+            grounded: position.y <= world.sample_ground(position).height + STEP_HEIGHT,
+            ..Self::default()
+        })
+    }
+
+    fn door_clear(center: Vec3, door: Vec3, world: &SimWorld) -> bool {
+        // 0x100bef94..0x100bf1fb. The rise denominator is the original
+        // 3D door offset. A steep rise leaves the endpoint unadjusted.
+        let offset = door - center;
+        let mut end = center + 1.5 * offset;
+        let rise = world.sample_ground(end).height - end.y;
+        if rise > 0. && rise < 0.8 * offset.length() {
+            end.y += rise;
+        }
+        let lift = Vec3::Y * 0.25;
+        !world.exit_ray_blocked(center + lift, end + lift)
     }
 
     pub fn try_exit_vehicle(center: Vec3, door: Vec3, yaw: f32, world: &SimWorld) -> Option<Self> {
         let rotation = Quat::from_rotation_y(yaw);
-        Self::exit_at(
+        Self::door_exit(
             center,
             rotation,
             rotation.inverse() * (door - center),
             world,
+            false,
         )
     }
 
-    // Mirror in chassis space so the uphill and downhill doors retain their
-    // different elevations. Reject the terrain far below an elevated deck.
+    // A parked start needs space for the whole standing pedestrian.
     fn exit_at(center: Vec3, rotation: Quat, local: Vec3, world: &SimWorld) -> Option<Self> {
         let forward = rotation * Vec3::Z;
         let door = center + rotation * local;
@@ -331,7 +383,7 @@ impl PedestrianState {
 
     // 0x100932c9 supplies a 100 kg PEDO body. Use the same contact
     // impulse as a moving vehicle pair, with the walker as a point mass.
-    pub(crate) fn car_impact(&mut self, car: &mut VehicleState) -> Option<f32> {
+    pub(crate) fn car_impact(&mut self, car: &mut VehicleState) -> Option<(f32, bool)> {
         if !car.is_active() {
             return None;
         }
@@ -377,18 +429,22 @@ impl PedestrianState {
             return None;
         }
         if !moving {
-            return Some(0.);
+            return Some((0., false));
         }
         let mut damage = 5. * speed * (speed - 20.).max(0.);
-        if car.spec.has_front_bumper
-            && (point - car.position)
-                .normalize_or_zero()
-                .dot(car.forward())
-                > 0.832
-        {
+        let bumper = speed > 20. && car.bumper_hit(point);
+        if bumper {
             damage *= 3.;
         }
-        Some(crate::difficulty::pedestrian_damage(damage, 1.))
+        Some((crate::difficulty::pedestrian_damage(damage, 1.), bumper))
+    }
+
+    pub(crate) fn cut_by(&self, car: &VehicleState) -> u8 {
+        let center = self.position + Vec3::Y * HALF_HEIGHT;
+        car.cutter_hits(|from, delta| {
+            let t = ((center - from).dot(delta) / delta.length_squared()).clamp(0., 1.);
+            (from + delta * t).distance_squared(center) <= RADIUS * RADIUS
+        })
     }
 
     // Search only after a blocked approach. A short four-connected grid can

@@ -409,7 +409,7 @@ fn wave75_gate_reversal() {
 }
 
 use super::{
-    wave67::{actor, shot},
+    wave67::actor,
     wave73::command,
     wave74::{death_objective, query, rocket},
 };
@@ -554,14 +554,9 @@ fn wave75_delayed_splash() {
     sim.vehicles[player].armor = 1.;
     sim.vehicles[player].internal = 1.;
     let pos = sim.vehicles[launcher].position;
-    let mut chip = shot(
-        pos + Vec3::Y * 0.9,
-        Vec3::Z * 10.,
-        crate::WeaponClass::KarpoonChip,
-        1.,
-    );
-    chip.owner_vehicle_id = sim.vehicles[player].id;
-    sim.projectiles.push(chip);
+    // The attribution window begins at ejection. Stage a CHIP dart
+    // already at its strict 2.5 s deadline so the rocket stays in flight.
+    sim.vehicles[launcher].chip_ages.push(2.5);
     sim.step(FIXED_DT, &PlayerCommand::default());
     assert!(sim.events.iter().any(|event| matches!(
         event, SimEvent::DriverEjected { vehicle_id } if *vehicle_id == sim.vehicles[launcher].id

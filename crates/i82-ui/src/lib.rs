@@ -2523,7 +2523,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
         }
     }
     out.push_str(
-        "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [Enter] Exit  [X] Switch  [R] Respawn",
+        "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit/Switch  [R] Respawn",
     );
     out
 }
@@ -4613,7 +4613,7 @@ mod tests {
         let idx_self = kf.find("SelfKill").expect("SelfKill row");
         assert!(idx_clean < idx_self, "signed +1 must sort above -2:\n{kf}");
         assert!(kf.contains("   -2"), "signed net kills -2 must display:\n{kf}");
-        assert!(kf.contains("[Enter] Exit  [X] Switch"));
+        assert!(kf.contains("[X] Exit/Switch"));
 
         // Hot Potato: wins - losses (+1 vs -1) ranks Winner above Loser and displays net score.
         snap.game_mode = GameMode::HotPotato;

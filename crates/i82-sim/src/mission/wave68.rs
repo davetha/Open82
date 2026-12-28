@@ -55,7 +55,7 @@ fn wave68_t11_interrogation() {
                 barrier.inv_rotation = rot.inverse();
                 sim.world.box_colliders.push(barrier);
             }
-            assert!(PedestrianState::exit_car(car, &sim.world).is_none());
+            assert!(PedestrianState::exit_car(car, &sim.world, false).is_none());
         }
         let vulnerable = others.map(|i| {
             let v = &sim.vehicles[i];

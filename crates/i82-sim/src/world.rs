@@ -66,7 +66,7 @@ pub(crate) fn bunker_id(placement: usize) -> u32 {
 }
 
 // Parametric interval of a line inside local box bounds.
-fn box_interval(origin: Vec3, direction: Vec3, half: Vec3) -> Option<(f32, f32)> {
+pub(crate) fn box_interval(origin: Vec3, direction: Vec3, half: Vec3) -> Option<(f32, f32)> {
     let mut lo = f32::NEG_INFINITY;
     let mut hi = f32::INFINITY;
     for i in 0..3 {
@@ -1471,6 +1471,48 @@ impl SimWorld {
             }
         }
         (drop, floor)
+    }
+
+    // Door clearance uses a finite, two-sided segment, including the
+    // part beyond H_PED. A raised ray can pass over a low obstacle.
+    pub(crate) fn exit_ray_blocked(&self, from: Vec3, to: Vec3) -> bool {
+        let delta = to - from;
+        if self.solid_boxes().any(|b| {
+            box_interval(
+                b.inv_rotation * (from - b.center),
+                b.inv_rotation * delta,
+                b.half_extents,
+            )
+            .is_some_and(|(lo, hi)| lo <= 1. && hi >= 0.)
+        }) {
+            return true;
+        }
+        let lo = from.min(to);
+        let hi = from.max(to);
+        self.mesh_colliders.iter().any(|mesh| {
+            if !mesh.active
+                || hi.x < mesh.min_x
+                || lo.x > mesh.max_x
+                || hi.y < mesh.min_y
+                || lo.y > mesh.max_y
+                || hi.z < mesh.min_z
+                || lo.z > mesh.max_z
+            {
+                return false;
+            }
+            mesh.wall_tris.iter().chain(&mesh.floor_tris).any(|tri| {
+                let denom = delta.dot(tri.normal);
+                if denom.abs() < 1e-6 {
+                    return false;
+                }
+                let t = (tri.a - from).dot(tri.normal) / denom;
+                if !(0. ..=1.).contains(&t) {
+                    return false;
+                }
+                let point = from + delta * t;
+                point.distance_squared(closest_point_on_triangle(point, tri.a, tri.b, tri.c)) < 1e-6
+            })
+        })
     }
 
     // A roof approaching a polygon from below must meet its underside. Keep

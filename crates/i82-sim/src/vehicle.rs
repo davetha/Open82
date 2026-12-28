@@ -823,7 +823,12 @@ pub struct ThreatFlags {
     pub radar_lock: bool,
     pub ir_lock: bool,
     pub stall_timer: f32,
+    /// Seconds represented by the local windshield's remaining 0..512 units.
     pub paint_blind_timer: f32,
+    #[serde(default)]
+    pub paint_control_timer: f32,
+    #[serde(default)]
+    paint_fraction: f32,
     pub magma_beacon_timer: f32,
 }
 
@@ -938,6 +943,17 @@ pub struct VehicleState {
     ignition_delay: f32,
     #[serde(default)]
     starter_rng: u32,
+    #[serde(default)]
+    pub(crate) chip_ages: Vec<f32>,
+    #[serde(default = "handgun_seed")]
+    handgun_rng: u32,
+    /// VehicleHit index for this step's fatal driver shot.
+    #[serde(skip)]
+    pub(crate) headshot_hit: Option<usize>,
+}
+
+fn handgun_seed() -> u32 {
+    0xacdc_3494 // 0x10274e50
 }
 
 fn default_carjack() -> bool {
@@ -1160,6 +1176,9 @@ impl VehicleState {
             respawn_timer: 0.0,
             internal_damage: InternalDamage::default(),
             threats: ThreatFlags::default(),
+            chip_ages: Vec::new(),
+            handgun_rng: handgun_seed(),
+            headshot_hit: None,
             fire_driver: None,
             shield_flash_timers: [0.0; 7],
             contact_damage_bonus: 0.0,
@@ -1184,6 +1203,120 @@ impl VehicleState {
 
     pub fn up(&self) -> Vec3 {
         (self.rotation * Vec3::Y).normalize_or(Vec3::Y)
+    }
+
+    // 0x1013b6b0 advances 16 bits per draw. Keep a local stream as
+    // with the starter, so unrelated actors cannot change a hit.
+    pub(crate) fn handgun_roll(&mut self) -> f32 {
+        for _ in 0..16 {
+            let s = self.handgun_rng;
+            self.handgun_rng = (s << 1) | (((s >> 30) ^ (s >> 29)) & 1);
+        }
+        (self.handgun_rng & 0x7fff) as f32 / 32767.
+    }
+
+    // 0x101a3393 compares elapsed + dt before the shared attachment
+    // update. A locked or empty vehicle consumes that dart's one attempt.
+    pub(crate) fn tick_chip(&mut self, dt: f32) -> bool {
+        let mut crossed = false;
+        self.chip_ages.retain_mut(|age| {
+            let before = *age;
+            *age += dt;
+            crossed |= before <= 2.5 && *age > 2.5;
+            *age <= 8.
+        });
+        crossed && self.occupied && !self.destroyed && self.carjack_allowed
+    }
+
+    pub(crate) fn paint_hit(&mut self) {
+        // AFXP +0x1ac sets +0x388 on every vehicle. Only the local
+        // windshield gets splat1.tga and a fresh 512 units (0x1018cc72).
+        self.threats.paint_control_timer = 8.;
+        if self.is_player {
+            self.threats.paint_blind_timer = 10.;
+        }
+    }
+
+    pub(crate) fn tick_paint(&mut self, dt: f32) {
+        let t = &mut self.threats;
+        t.paint_control_timer = (t.paint_control_timer - dt).max(0.);
+        if self.is_player && t.paint_blind_timer > 0. {
+            // 0x100bdfda..0x100be0ad truncates whole units, retaining
+            // the fractional accumulator across splats.
+            const RATE: f32 = 51.2;
+            t.paint_fraction += dt * RATE;
+            let units = t.paint_fraction.trunc();
+            t.paint_fraction -= units;
+            let remaining = (t.paint_blind_timer * RATE).round();
+            t.paint_blind_timer = (remaining - units).max(0.) / RATE;
+        }
+    }
+
+    // The bumper flag is only set in the >20 damage branch. It changes
+    // the damage split and sound, never the contact impulse.
+    pub(crate) fn bumper_hit(&self, point: Vec3) -> bool {
+        self.spec.has_front_bumper
+            && (point - self.position)
+                .normalize_or_zero()
+                .dot(self.forward())
+                > 0.832
+    }
+
+    // 0x1005c700..0x1005c81a installs a separate weapon on each bumper
+    // dummy. Each tries the upward ray first, then the outward ray on
+    // a miss (0x101a0fa2..0x101a133c), so each can deal damage once.
+    pub(crate) fn cutter_hits(&self, mut hit: impl FnMut(Vec3, Vec3) -> bool) -> u8 {
+        if !self.spec.has_carbide_cutters || !self.is_active() {
+            return 0;
+        }
+        let forward = self.forward();
+        let mut probe = |mount: Vec3, sign: f32| {
+            let origin = self.position + self.rotation * mount - forward * 0.2;
+            hit(origin, forward * 1.2 + self.up() * 0.7)
+                || hit(
+                    origin,
+                    forward * 1.2 + self.rotation * Vec3::X * (sign * 0.75),
+                )
+        };
+        let mut mounted = false;
+        let mut hits = 0;
+        for (name, sign) in [("bumpl", 1.), ("bumpr", -1.)] {
+            if let Some((_, mount)) = self
+                .spec
+                .weapon_hardpoints
+                .iter()
+                .find(|(n, _)| n.contains(name))
+            {
+                mounted = true;
+                hits += u8::from(probe(*mount, sign));
+            }
+        }
+        if mounted {
+            return hits;
+        }
+        // Model-free chassis have only a single synthetic contact weapon.
+        u8::from([1., -1.].into_iter().any(|sign| {
+            probe(
+                Vec3::new(
+                    sign * self.spec.half_width * 0.5,
+                    self.spec.bbox_center.y,
+                    self.spec.bbox_max.z,
+                ),
+                sign,
+            )
+        }))
+    }
+
+    fn cuts_vehicle(&self, target: &Self) -> u8 {
+        self.cutter_hits(|from, delta| {
+            let inv = target.rotation.inverse();
+            crate::world::box_interval(
+                inv * (from - target.position) - target.spec.bbox_center,
+                inv * delta,
+                (target.spec.bbox_max - target.spec.bbox_min) * 0.5,
+            )
+            .is_some_and(|(lo, hi)| lo <= 1. && hi >= 0.)
+        })
     }
 
     pub(crate) fn attach_havik(&mut self) {
@@ -1288,6 +1421,8 @@ impl VehicleState {
         self.internal = self.spec.max_internal;
         self.internal_damage = InternalDamage::default();
         self.threats = ThreatFlags::default();
+        self.chip_ages.clear();
+        self.headshot_hit = None;
         self.fire_driver = None;
         self.destroyed = false;
         self.overturned = self.up().y <= 0.;
@@ -1440,6 +1575,7 @@ pub struct VehicleStepEvents {
     pub wall_impact_speed: f32,
     pub surface_damage: f32,
     pub burned_out: bool,
+    pub chip_ejection: bool,
     pub trans_grind: bool,
     pub suspension_clunk: bool,
     /// Retail brake damage cue level, zero when the latch is clear.
@@ -1774,6 +1910,7 @@ fn integrate_vehicle(
         wall_impact_speed: 0.0,
         surface_damage: 0.0,
         burned_out: false,
+        chip_ejection: v.tick_chip(dt),
         trans_grind: false,
         suspension_clunk: false,
         brake_noise: 0,
@@ -1809,7 +1946,7 @@ fn integrate_vehicle(
     }
 
     v.threats.oil_slick_timer = (v.threats.oil_slick_timer - dt).max(0.0);
-    v.threats.paint_blind_timer = (v.threats.paint_blind_timer - dt).max(0.0);
+    v.tick_paint(dt);
     tick_strict(&mut v.threats.magma_beacon_timer, dt);
     if !starting {
         v.no2_timer = (v.no2_timer - dt).max(0.0);
@@ -3129,18 +3266,11 @@ pub(crate) fn resolve_vehicle_contact(
     let r_vec_a = collision_arm(a, p_contact);
     let r_vec_b = collision_arm(b, p_contact);
 
-    // 0x101d0294..0x101d0387 tests the direction to the hit, not the
-    // separating axis. A side swipe near the rear mustn't trigger a ram.
-    let front = |v: &VehicleState| {
-        (p_contact - v.position)
-            .normalize_or_zero()
-            .dot(v.forward())
-            > 0.832
+    let (cuts_a, cuts_b) = if pass == 0 {
+        (b.cuts_vehicle(a), a.cuts_vehicle(b))
+    } else {
+        (0, 0)
     };
-    let a_front_ram = front(a);
-    let b_front_ram = front(b);
-    let cuts_a = pass == 0 && b_front_ram && b.spec.has_carbide_cutters && !b.destroyed;
-    let cuts_b = pass == 0 && a_front_ram && a.spec.has_carbide_cutters && !a.destroyed;
 
     let vel_a_pt = a.velocity + a.angular_velocity.cross(r_vec_a);
     let vel_b_pt = b.velocity + b.angular_velocity.cross(r_vec_b);
@@ -3179,11 +3309,11 @@ pub(crate) fn resolve_vehicle_contact(
                 let mut mul_a = inv_a / inv_sum;
                 let mut mul_b = inv_b / inv_sum;
 
-                if a.spec.has_front_bumper && a_front_ram {
+                if a.bumper_hit(p_contact) {
                     mul_a *= 0.2;
                     mul_b *= 3.0;
                 }
-                if b.spec.has_front_bumper && b_front_ram {
+                if b.bumper_hit(p_contact) {
                     mul_b *= 0.2;
                     mul_a *= 3.0;
                 }
@@ -3196,11 +3326,11 @@ pub(crate) fn resolve_vehicle_contact(
 
     // 0x101a13b4..0x101a13ea: cutter damage = WDF Damages * dt.
     // This contact weapon works even below the ram threshold.
-    if cuts_a {
-        dmg_to_a += b.contact_damage_bonus * dt * a.damage_scale;
+    if cuts_a > 0 {
+        dmg_to_a += b.contact_damage_bonus * dt * a.damage_scale * f32::from(cuts_a);
     }
-    if cuts_b {
-        dmg_to_b += a.contact_damage_bonus * dt * b.damage_scale;
+    if cuts_b > 0 {
+        dmg_to_b += a.contact_damage_bonus * dt * b.damage_scale * f32::from(cuts_b);
     }
     a.apply_damage(dmg_to_a, a.id ^ b.id);
     b.apply_damage(dmg_to_b, b.id ^ (a.id << 1));
@@ -3216,7 +3346,7 @@ pub(crate) fn resolve_vehicle_contact(
         }
     }
 
-    Some((impact, dmg_to_a, dmg_to_b, cuts_a || cuts_b))
+    Some((impact, dmg_to_a, dmg_to_b, cuts_a + cuts_b > 0))
 }
 
 #[cfg(test)]

@@ -121,10 +121,10 @@ fn wave66_t11_replacement_walk_from_front() {
         let pos = car.position + car.rotation * door;
         sim.world.box_colliders.push(wall(pos, 0.8, 0.8));
     }
-    assert!(!rt.unseat_driver(&mut sim.vehicles[old], &sim.world));
+    assert!(!rt.unseat_driver(&mut sim.vehicles[old], &sim.world, false));
     assert!(sim.vehicles[old].occupied && !rt.pedestrians.contains_key(&2));
     sim.world.box_colliders.truncate(count);
-    assert!(rt.unseat_driver(&mut sim.vehicles[old], &sim.world));
+    assert!(rt.unseat_driver(&mut sim.vehicles[old], &sim.world, false));
     sim.vehicles[old].destroyed = true;
     let start = rt.pedestrians[&2].position;
     let place = start - Vec3::Z * 13.;
@@ -201,10 +201,11 @@ fn check_banked_deck(mut sim: SimSession) {
     deck(&mut sim.world, p, rot);
     let car = &mut sim.vehicles[0];
     car.reset_at(p, rot);
-    // Block the downhill door, where the old height cap forced the walker.
+    // Extend the barrier below the tilted deck so the downhill
+    // clearance ray cannot pass underneath it.
     sim.world
         .box_colliders
-        .push(wall(p - Vec3::X * 1.2, 0.1, 3.));
+        .push(wall(p - Vec3::X * 1.2 - Vec3::Y * 0.6, 0.1, 3.));
     sim.pedestrian = PedestrianState::start_at_parked_car(car, &sim.world).unwrap();
     assert!(sim.pedestrian.position.y > p.y + 0.35);
     assert_eq!(sim.entry_target(), Some(0));

@@ -574,6 +574,25 @@ pub struct Projectile {
 }
 
 impl Projectile {
+    // Both POF paths call 0x1019f230, replacing inherited velocity
+    // with the transformed (0, 0, 100) and setting lifetime and damage.
+    pub(crate) fn handgun(id: u64, owner_vehicle_id: u32, position: Vec3, dir: Vec3) -> Self {
+        Self {
+            id,
+            owner_vehicle_id,
+            class: WeaponClass::Slug,
+            position,
+            velocity: dir * 100.,
+            max_speed: 100.,
+            damage: 10.,
+            splash_radius: 0.,
+            remaining_life: 1.5,
+            target_vehicle_id: None,
+            cosmetic: false,
+            from_handgun: true,
+        }
+    }
+
     pub(crate) fn position_after(&self, dt: f32) -> Vec3 {
         if self.class == WeaponClass::Mortar {
             let t = dt.min(self.remaining_life.max(0.0));
@@ -2078,16 +2097,15 @@ pub(crate) fn death_blast(
     }
 }
 
-/// Exact DLL 0x1019f570 / 0x1019f590 (P2): `.45` handgun per-hit headshot ejection chance.
-/// Uses retail's exact crossed maxima (`armor / max_internal` while armoured -> <= ~3%,
-/// `internal / max_armor` once armour is stripped -> 10%..25%).
+/// 0x1006db00 / 0x1006dbd0 pair current and maximum armor, then
+/// current and maximum internal HP. The roll follows ordinary damage.
 pub fn handgun_headshot_chance(veh: &VehicleState) -> f32 {
     if veh.armor > 0.0 {
-        let ratio = veh.armor / veh.spec.max_internal.max(1.0);
-        ((1.0 - ratio) * 0.035 - 0.005).clamp(0.0, 0.035)
+        let ratio = veh.armor / veh.spec.max_armor.max(1.0);
+        ((1.0 - ratio) * 0.035 - 0.005).max(0.)
     } else {
-        let ratio = veh.internal / veh.spec.max_armor.max(1.0);
-        ((1.0 - ratio) * 0.15 + 0.10).clamp(0.10, 0.25)
+        let ratio = veh.internal / veh.spec.max_internal.max(1.0);
+        (1.0 - ratio) * 0.15 + 0.10
     }
 }
 
@@ -2097,22 +2115,18 @@ pub fn apply_weapon_status_effect(
     veh: &mut VehicleState,
     events: &mut Vec<SimEvent>,
 ) {
-    if from_handgun && class == WeaponClass::Slug && veh.occupied {
-        let p = handgun_headshot_chance(veh);
-        if p > 0.0 {
-            let h = veh.id.wrapping_mul(2_654_435_761)
-                ^ (veh.armor.to_bits().wrapping_mul(224_682_251))
-                ^ (veh.internal.to_bits().wrapping_mul(326_648_991))
-                ^ (veh.position.x.to_bits());
-            let roll = (h & 0x7FFF) as f32 / 32767.0;
-            if roll <= p {
-                events.push(SimEvent::DriverEjected { vehicle_id: veh.id });
-                events.push(SimEvent::FeedMessage(format!(
-                    ".45 headshot waxed {} out of their ride!",
-                    veh.driver_name
-                )));
-                return;
-            }
+    if from_handgun
+        && class == WeaponClass::Slug
+        && veh.occupied
+        && !veh.destroyed
+        && !veh.mission_invincible
+        && veh.headshot_hit.is_none()
+    {
+        let roll = veh.handgun_roll();
+        let chance = handgun_headshot_chance(veh);
+        if chance > 0. && roll <= chance {
+            // PEDO +0x88 kills the driver, never a live dismount.
+            veh.headshot_hit = Some(events.len());
         }
     }
     match class {
@@ -2145,18 +2159,18 @@ pub fn apply_weapon_status_effect(
             }
         }
         WeaponClass::KarpoonChip => {
-            if !veh.spec.shields.air_freshener && veh.occupied {
+            if !veh.spec.shields.air_freshener {
+                veh.chip_ages.push(0.);
                 events.push(SimEvent::KarpoonHit {
                     class: WeaponClass::KarpoonChip,
                     position: veh.position,
                 });
-                events.push(SimEvent::DriverEjected { vehicle_id: veh.id });
-            } else if veh.spec.shields.air_freshener {
+            } else {
                 deflect(veh, 2, events);
             }
         }
         WeaponClass::DropperPaint => {
-            veh.threats.paint_blind_timer = 5.0;
+            veh.paint_hit();
             events.push(SimEvent::PaintSplat {
                 position: veh.position,
             });
@@ -2232,11 +2246,11 @@ pub(crate) fn apply_projectile_hit(
             deflect(veh, index, events);
             return;
         }
-        if !radial {
+        if !radial && !proj.from_handgun {
             if proj.class == WeaponClass::Flame {
                 ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
             } else {
-                apply_weapon_status_effect(proj.class, proj.from_handgun, veh, events);
+                apply_weapon_status_effect(proj.class, false, veh, events);
             }
         }
         let damage = if radial && owner_scripted && veh.script_controlled {
@@ -2254,6 +2268,10 @@ pub(crate) fn apply_projectile_hit(
         } else {
             veh.apply_actor_damage(damage, proj.id as u32)
         };
+        if !radial && proj.from_handgun {
+            // 0x1019f639 precedes the driver check at 0x1019f6f4.
+            apply_weapon_status_effect(proj.class, true, veh, events);
+        }
         if radial {
             // 0x10079ef0 uses the unscaled falloff product, even for scripted actors.
             apply_explosion_knockback(veh, hit_pos, raw);
