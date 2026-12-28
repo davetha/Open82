@@ -447,6 +447,7 @@ mod native {
                 world.insert_resource(HudState {
                     snapshot: snap,
                     cam_mode: active_sim.cam_mode,
+                    look_yaw_offset: active_sim.look_yaw_offset,
                     fog_1999: render_cfg.authentic_1999_fog,
                     muted: false,
                     visible: !matches!(mode, CliMode::Fly) || launch_cfg.camera_override.is_none(),

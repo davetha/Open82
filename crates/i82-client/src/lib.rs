@@ -1698,6 +1698,7 @@ pub fn setup_initial_scene(
         commands.insert_resource(HudState {
             snapshot: hud_snap,
             cam_mode: active_sim.cam_mode,
+            look_yaw_offset: active_sim.look_yaw_offset,
             fog_1999: render_cfg.authentic_1999_fog,
             muted: false,
             visible: true,
@@ -1880,14 +1881,21 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
                 pos + rot * Vec3::new(0.0, v.spec.pov_local.y + 0.28, v.spec.half_length * 0.28),
                 pos + fwd * 30.0 + Vec3::Y * 1.25,
             ),
-            CameraMode::Interior => (
-                // K3: exact cvpitdef.sbx H_camera Position & Interest transformed through H_VPITHANDLE*
-                pos + rot * v.spec.cockpit_eye,
-                pos + rot
-                    * (v.spec.cockpit_eye
-                        + Quat::from_rotation_y(sim_res.look_yaw_offset)
-                            * (v.spec.cockpit_look - v.spec.cockpit_eye)),
-            ),
+            CameraMode::Interior => {
+                // K3: exact cvpitdef.sbx H_camera Position & Interest transformed through H_VPITHANDLE*.
+                // Level the side/rear look vector (|look_yaw| >= 0.05 rad) so side-window views look
+                // cleanly out the window instead of tilting upward into the dark roof headliner.
+                let mut look_dir = v.spec.cockpit_look - v.spec.cockpit_eye;
+                if sim_res.look_yaw_offset.abs() >= 0.05 {
+                    look_dir.y = 0.0;
+                }
+                (
+                    pos + rot * v.spec.cockpit_eye,
+                    pos + rot
+                        * (v.spec.cockpit_eye
+                            + Quat::from_rotation_y(sim_res.look_yaw_offset) * look_dir),
+                )
+            }
             CameraMode::Target => {
                 // Retail F3 Target View: camera sits behind/above player framing both player & locked target
                 let tgt_pos = sim
@@ -3718,6 +3726,7 @@ pub fn step_simulation_system(
         hud.cam_mode = sim_res.cam_mode;
         hud.fog_1999 = render_cfg.authentic_1999_fog;
         hud.muted = muted;
+        hud.look_yaw_offset = sim_res.look_yaw_offset;
         hud.visible = true;
         hud.show_scoreboard = sim_res.show_scoreboard;
         hud.show_wireframe_map = sim_res.show_wireframe_map;
@@ -3726,6 +3735,7 @@ pub fn step_simulation_system(
         commands.insert_resource(HudState {
             snapshot: snap,
             cam_mode: sim_res.cam_mode,
+            look_yaw_offset: sim_res.look_yaw_offset,
             fog_1999: render_cfg.authentic_1999_fog,
             muted,
             visible: true,
@@ -6647,6 +6657,7 @@ pub fn process_pending_reload(
             commands.insert_resource(HudState {
                 snapshot: snap,
                 cam_mode: new_sim.cam_mode,
+                look_yaw_offset: new_sim.look_yaw_offset,
                 fog_1999: render_cfg.authentic_1999_fog,
                 muted: false,
                 visible: true,

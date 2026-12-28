@@ -1,28 +1,89 @@
+<div align="center">
+
 # Open82
 
-**Open82** is a clean-room, open-source Rust + WebAssembly engine reimplementation for Activision's 1999 vehicular combat classic *Interstate '82*.
+**Clean-room Rust + WebAssembly engine reimplementation for *Interstate '82* (1999)**
 
-Run the original 1999 assets natively on modern **Linux / Windows / macOS** (Vulkan / DX12 / Metal) or directly in any modern **WebGL2 browser** (desktop, tablet, or phone) — with modern WebSocket multiplayer, all classic game modes, custom map/paint/variant support, and optional runtime graphics enhancements.
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
+[![WebAssembly / WebGL2](https://img.shields.io/badge/target-Native%20%2B%20WASM%20WebGL2-brightgreen.svg)](scripts/build-web.sh)
+[![Bring Your Own Game Files](https://img.shields.io/badge/assets-BYO%20Retail%20Copy-amber.svg)](#supplying-your-game-files)
 
-> **No copyrighted game files are included in this repository.**
-> You must supply your own legally owned copy of *Interstate '82* (for example, the GOG Classic release). Open82 loads textures, models, terrain, UI sprites, audio, and music directly from your original retail archives without recreating or shipping any Activision assets.
+<img src="docs/screenshots/vegas_night.jpg" alt="Open82 — Las Vegas Night Arena (m05) with Rear-View Mirror and 1999 HUD" width="100%" />
+
+*Las Vegas at night (`m05`) running in a modern WebGL2 browser using the original 1999 retail assets — live reflected Rear-View Mirror, 4-corner target lock, authentic HUD sprites, and optional Enhanced Graphics.*
+
+</div>
 
 ---
 
-## Highlights
+> **Legal Notice — No Copyrighted Game Files Included**
+> Open82 contains **zero** Activision / *Interstate '82* textures, models, maps, audio, or binaries.
+> You must supply your own legally owned copy of *Interstate '82* (such as the GOG Classic release). Open82 loads every texture, 3D `.sbx` model, `.mrm` terrain, `.rim` UI sprite, `.wav` effect, and music track directly from your original retail archives.
 
-- **1:1 Original Asset Pipeline (`i82-vfs` + `i82-formats`)**: Reads retail `ZFS3`/`ZFSF` archives, `LZB`-compressed `.mr~` terrains, `.mrm` heightmaps & roads, `.msa` arenas, `.cdf`/`.vdf`/`.wdf` vehicle & weapon definitions, `.sbx`/`.six` hierarchical models & animations, `.aim` 3D navmeshes, `RIMF` UI sprites, `.tga`/`.bmp` textures, `font.met`, and IMA ADPCM `.wav` / `.ogg` audio directly from your game directory.
-- **80 Hz Vehicle & Pedestrian Simulation (`i82-sim`)**: RK2 vehicle physics tuned against the retail simulation (per-surface `terr_sq.def` rolling resistance, suspension & ramp launches, 42 weapons & specials, turret slew, NO2 curve, mortar ballistics, oil/fire/mine droppers, shields & countermeasures, regen pads, destructible props/glass, doors/gates/switches, on-foot pedestrian combat & car-jacking, and `.aim` navmesh AI).
-- **All Original Multiplayer Modes + Host AI Bots (`i82-server`)**:
-  - *Capture the Trout* (2–4 teams), *Hot Potato*, *Kill Fest* (FFA & 2–4 Team Kill Fest), *Scored*, and *Race*
-  - Custom player-hosted rooms (auto-close at 0 players), Ready/Launch staging, password protection, `editgame.ldl` + `.msa` `No_*` weapon/cost/weight rules, host-managed AI bot slots (`0–7` bots with Easy/Med/Hard skill + host handoff), and live custom map/mod sharing.
-- **Authentic 1999 Cockpit, HUD & DynaDyne 8200 Shell (`i82-render`, `i82-ui`, `web/`)**:
-  - Live 3D `cvpitdef.sbx` dashboard (speedometer, tachometer, live radar, weapons panel, warning lamps), reflected Rear-View Mirror (`[N]`), and authentic in-car `.45` side-window shooting arms (`l_vshtta.sbx` / `r_vshtta.sbx`).
-  - Full DynaDyne 8200 menu suite, 33-chassis picker (239 stock variants), drag-and-drop Tetris Garage, Repaint bay, and tactile mobile/tablet touch controls (`SLIDE TO STEER` thumb-slider).
-- **Optional Modes (Classic 1999 1:1 is Default)**:
-  - **Enhanced Graphics**: Opt-in runtime 4x detail-synthesizing world texture remastering, full GPU mipmaps + 16x anisotropic filtering, Sobel normal maps, dynamic sun shadows, and HDR bloom.
-  - **Lost Features Mod (1999 Disc Vault)**: Optional showcase unlocking unused/hidden retail disc chassis (UFO, Attack Helicopter, `'82rina` Giant Robot, Drill Rig, Armored Turret Bunkers) and cut disc arenas.
-- **Native Custom Maps, Paints & Variants**: Drop legacy Terraformer maps (`.msa`, `.mrm`/`.mr~`, `.stf`, `.sbx`), custom `.tga` paintjobs, or `.vdf` builds into your local folder or straight onto the browser window.
+---
+
+## Screenshots
+
+### Authentic 3D Cockpit, Rear-View Mirror & In-Car `.45` Side-Window Shooting
+
+| 3D `cvpitdef.sbx` Cockpit & Live Radar / Mirror | In-Car `.45` Side-Window Shooting (`r_vshtta.sbx`) |
+| :---: | :---: |
+| ![3D Cockpit View](docs/screenshots/cockpit_3d.jpg) | ![In-Car .45 Side-Window Shooting](docs/screenshots/side_window_45.jpg) |
+| Live 3D dashboard, circular 1:1 reticle, radar sweep, warning lamps, and reflected Rear-View Mirror (`[N]`) | Retail `l_vshtta.sbx` / `r_vshtta.sbx` arm rigs firing out the side windows (`[K]` + Look Left/Right) |
+
+### Classic 1999 1:1 (Default) vs. Optional Enhanced Graphics v3
+
+| Classic 1999 (Default 1:1 Parity) | Optional Enhanced Graphics v3 (Runtime) |
+| :---: | :---: |
+| ![Classic 1999 m10](docs/screenshots/m10_classic.jpg) | ![Enhanced Graphics v3 m10](docs/screenshots/m10_enhanced.jpg) |
+| Exact original 1999 nearest/bilinear look, fog, and lighting | On-the-fly 4× detail-synthesizing upscaler, full GPU mipmaps + 16× AF, Sobel normal maps, dynamic sun shadows & HDR bloom |
+
+### DynaDyne 8200 Shell, Multiplayer AI Bots & Lost Features Vault
+
+| DynaDyne 8200 Tetris Garage | Multiplayer Lobby + Host AI Bots |
+| :---: | :---: |
+| ![DynaDyne 8200 Tetris Garage](docs/screenshots/dynadyne_garage.jpg) | ![Multiplayer Lobby with Host AI Bots](docs/screenshots/mp_lobby_bots.jpg) |
+| 33 stock chassis (239 variants), drag-and-drop grid, live weight/cost/restriction validation, custom `.vdf` export & Repaint bay | Player-hosted rooms (auto-close at 0 players), Ready/Launch staging, `editgame.ldl` + `.msa` rules, and `0–7` host-managed AI bots |
+
+<details>
+<summary><b>Optional "Lost Features" Mod (1999 Disc Vault) — Operable Hidden Chassis</b></summary>
+
+<br/>
+
+![Lost Features Vault UFO](docs/screenshots/lost_vault_ufo.jpg)
+
+Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliufo`), **Attack Helicopter** (`chelicop1`), **`'82rina` Giant Robot** (`crobot`), **Rank's Drill Rig**, and **Armored Turret Bunkers** — inside an optional showcase toggle while keeping normal gameplay strictly 1:1 stock.
+
+</details>
+
+---
+
+## Key Features
+
+- **1:1 Original Asset Pipeline (`i82-vfs` + `i82-formats`)**: Reads retail `ZFS3`/`ZFSF` archives, `LZB`-compressed `.mr~` terrains, `.mrm` heightmaps & roads, `.msa` arenas, `.cdf`/`.vdf`/`.wdf` vehicle & weapon specs, `.sbx`/`.six` hierarchical models & skeletal animations, `.aim` 3D navmeshes, `RIMF` UI art, `.tga`/`.bmp` textures, `font.met`, and IMA ADPCM `.wav` / `.ogg` audio directly from your game files.
+- **80 Hz Vehicle & Pedestrian Simulation (`i82-sim`)**: RK2 vehicle physics with retail `terr_sq.def` per-surface rolling resistance, suspension & ramp launches, 42 weapons & specials, turret slew, NO2 boost curve, 44.4° mortar ballistics, continuous oil/fire/mine droppers, shields & flare/chaff countermeasures, all 14 regen-pad arenas, destructible props/glass, animated doors/gates/switches, on-foot pedestrian combat & car-jacking, and `.aim` navmesh bot AI.
+- **Modern WebSocket Multiplayer (`i82-server`)**:
+  - All classic modes: **Capture the Trout** (2–4 teams), **Hot Potato**, **Kill Fest** (FFA & 2–4 Team Kill Fest), **Scored**, and **Race**.
+  - Custom player-hosted rooms (auto-closing at 0 players), password protection, Ready/Launch staging, `editgame.ldl` + `.msa` `No_*` restrictions, host-managed AI bot slots (`0–7` bots with host migration), and live custom map/mod sharing.
+- **Cross-Platform Desktop, Web & Mobile**:
+  - Native Vulkan / DX12 / Metal desktop binary (`i82-client`) + WebAssembly WebGL2 browser build (`web/`).
+  - Responsive mobile/tablet DynaDyne menus and multi-touch driving overlay with a tactile `SLIDE TO STEER` analog thumb-slider, plus Gamepad API support.
+- **Native Custom Maps, Paints & Variants**: Drop legacy Terraformer maps (`.msa`, `.mrm`/`.mr~`, `.stf`, `.sbx`), custom `.tga` skins, or `.vdf` variants into `addon/` / `paint/` / `variant/` or drag-and-drop them straight into the browser.
+
+---
+
+## Controls Quick Reference
+
+| Action | Keys |
+| --- | --- |
+| Drive / Steer / Handbrake | `W A S D` or Arrow Keys · `Space` (Handbrake / Hover Climb) |
+| Fire Weapon / In-Car `.45` | `Ctrl` / `LMB` (Active Weapon) · `K` (In-Car `.45` Side-Window Handgun) |
+| Cycle Weapon / Group Weapons | `Tab` (Next Weapon) · `1–6` (Direct Slot) · `G` (Group All) |
+| Specials & Countermeasures | `E` / `Right Alt` (Activate) · `Q` (Next Special) · `7–0` (Direct Slot) |
+| Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) |
+| Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `F5` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back |
+| Exit / Enter Car & Interact | `Enter` (Exit/Enter Car) · `X` (Use Switch) · `P` (Taurus Poetry VO) · `H` (Horn) · `M` (Wireframe Map) · `Esc` (DynaDyne 8200 Menu) |
 
 ---
 
@@ -30,15 +91,17 @@ Run the original 1999 assets natively on modern **Linux / Windows / macOS** (Vul
 
 Provide your own extracted *Interstate '82* installation directory (containing `i82.zfs`, `mrm.zfs`, `bmp.zfs`, `tga.zfs`, `wav.zfs`, `Data/Shell/ui565.zfs`, `MUSIC/`, etc.):
 
-1. **Browser Local Folder Mode (zero asset hosting)**: Launch the web shell and click **Load Custom Local Dir** (or drag-and-drop your extracted *Interstate '82* directory directly into the browser).
-2. **Self-Hosted Server Mode**: Point `i82-server` at your local game directory to stream assets via HTTP Range requests and host WebSocket multiplayer rooms:
+1. **Browser Local Folder Mode (zero asset hosting):**
+   Open the web client and click **Load Custom Local Dir** (or drag-and-drop your extracted *Interstate '82* folder straight onto the browser window). All assets stay local in your browser.
+2. **Self-Hosted Server Mode (HTTP Range streaming + WebSocket Multiplayer):**
    ```bash
    cargo run --release -p i82-server -- \
      --game-dir /path/to/interstate82 \
      --bind 0.0.0.0:8080 \
      --web-dir ./web
    ```
-3. **Native Desktop Client**:
+   Then open `http://localhost:8080` in any WebGL2 browser.
+3. **Native Desktop Client:**
    ```bash
    cargo run --release -p i82-client -- --game-dir /path/to/interstate82 --level m10
    ```
@@ -48,23 +111,23 @@ Provide your own extracted *Interstate '82* installation directory (containing `
 ## Building from Source
 
 ### Prerequisites
-- Rust toolchain (Edition 2024; see `docker/Dockerfile.builder` for the exact container environment)
-- For WebAssembly builds: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli`
+- Rust toolchain (**Edition 2024**; see `docker/Dockerfile.builder` for the exact Linux/WASM container environment)
+- For WebAssembly browser builds: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli`
 
-### Native Build & Tests
+### Native Build, Lint & Tests
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### WebAssembly Client Build
+### WebAssembly Browser Build
 ```bash
 ./scripts/build-web.sh
 ```
-This writes `web/pkg/i82_client.js` and `web/pkg/i82_client_bg.wasm`, ready to be served by `i82-server`.
+Writes `web/pkg/i82_client.js` and `web/pkg/i82_client_bg.wasm`, ready to serve via `i82-server`.
 
 ### Asset Verification CLI
-Verify 100% parse coverage against your extracted game directory:
+Verify 100% parse coverage against your own extracted *Interstate '82* directory:
 ```bash
 cargo run -p i82-inspect -- verify /path/to/interstate82
 ```
@@ -86,7 +149,7 @@ cargo run -p i82-inspect -- verify /path/to/interstate82
 | `crates/i82-inspect` | CLI asset corpus verifier and inspector |
 | `web/` | DynaDyne 8200 web shell, Tetris Garage, multiplayer lobby, mobile touch controls, and WebAudio engine |
 
-See `docs/ARCHITECTURE.md` and `docs/ENGINE_NOTES.md` for architecture and format documentation.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/ENGINE_NOTES.md`](docs/ENGINE_NOTES.md) for architecture and format documentation.
 
 ---
 

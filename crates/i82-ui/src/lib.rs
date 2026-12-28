@@ -380,6 +380,7 @@ impl HudArtwork {
 pub struct HudState {
     pub snapshot: HudSnapshot,
     pub cam_mode: CameraMode,
+    pub look_yaw_offset: f32,
     pub fog_1999: bool,
     pub muted: bool,
     pub visible: bool,
@@ -665,20 +666,19 @@ struct TimerBadgePanel;
 #[derive(Component)]
 struct RpmCaptionContainer;
 
-pub fn should_show_reticle(cam_mode: CameraMode, snap: &HudSnapshot) -> bool {
-    let selected_turreted = if snap.weapons_grouped {
-        snap.weapons.iter().any(|w| w.turreted)
-    } else {
-        snap.weapons
-            .get(snap.selected_weapon)
-            .is_some_and(|w| w.turreted)
-    };
-    let suppress_chase = cam_mode == CameraMode::Chase
-        && snap.control_mode != ControlMode::OnFoot
-        && !selected_turreted
-        && !snap.lock_state.locked
-        && snap.lock_state.lock_progress <= 0.01;
-    !suppress_chase
+/// Retail `i82sim.dll` (`0x10154088` & `0x10154105`, `ds:0x10231990 = 0.05` rad):
+/// - On foot: show reticle in First-Person and Chase third-person aiming.
+/// - In a vehicle: show `reticle.tga` ONLY in First-Person (`Interior` / `Hood`) when looking
+///   straight ahead (`|look_yaw_offset| < 0.05` rad). Looking left/right/back or using Chase
+///   camera hides `reticle.tga` (Chase still draws the 4-corner `t_rect3.tga` target bracket).
+pub fn should_show_reticle(cam_mode: CameraMode, look_yaw_offset: f32, snap: &HudSnapshot) -> bool {
+    if snap.control_mode == ControlMode::OnFoot {
+        return matches!(
+            cam_mode,
+            CameraMode::Interior | CameraMode::Hood | CameraMode::Chase
+        );
+    }
+    matches!(cam_mode, CameraMode::Interior | CameraMode::Hood) && look_yaw_offset.abs() < 0.05
 }
 
 /// H7 (DLL `PHYSICS_RE.md` §11.3): project `[M]` map UV `(u, v)` into the framed 288x288
@@ -1560,20 +1560,33 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         },
     ));
 
+    let reticle_wrap = commands
+        .spawn((
+            ChildOf(root),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+
     commands.spawn((
-        ChildOf(root),
+        ChildOf(reticle_wrap),
         HudImageRole::Reticle,
         ImageNode {
             color: Color::srgba(1.0, 1.0, 0.72, 0.72),
             ..default()
         },
         Node {
-            position_type: PositionType::Absolute,
-            // H6 (DLL PHYSICS_RE.md §11.2): exact retail reticle normalized rect (0.469, 0.4585, 0.062W, 0.083H)
-            left: Val::Percent(46.9),
-            top: Val::Percent(45.85),
-            width: Val::Percent(6.2),
-            height: Val::Percent(8.3),
+            // Retail 640x480 reticle (40x40 px = 8.333% height), locked 1:1 square so 16:9 widescreen never stretches it
+            height: Val::Percent(8.333),
+            aspect_ratio: Some(1.0),
             ..default()
         },
     ));
@@ -2867,7 +2880,7 @@ fn update_driving_hud_images_and_radar(
                 if let Some(h) = &art.reticle {
                     img_node.image = h.clone();
                 }
-                node.display = if should_show_reticle(state.cam_mode, snap) {
+                node.display = if should_show_reticle(state.cam_mode, state.look_yaw_offset, snap) {
                     Display::Flex
                 } else {
                     Display::None
@@ -3404,26 +3417,42 @@ mod tests {
             firing_sound: "wlmgun.wav".to_string(),
         });
 
-        // Chase + InVehicle + fixed weapon + not locking -> suppressed
-        assert!(!should_show_reticle(CameraMode::Chase, &snap));
+        // Retail DLL 0x10154088: Chase camera hides reticle.tga for vehicles even with turrets/lock
+        assert!(!should_show_reticle(CameraMode::Chase, 0.0, &snap));
 
-        // Hood / Interior -> shown
-        assert!(should_show_reticle(CameraMode::Hood, &snap));
-        assert!(should_show_reticle(CameraMode::Interior, &snap));
+        // Hood / Interior looking straight ahead -> shown
+        assert!(should_show_reticle(CameraMode::Hood, 0.0, &snap));
+        assert!(should_show_reticle(CameraMode::Interior, 0.0, &snap));
 
-        // Chase + turreted weapon -> shown
+        // Retail DLL 0x10154105 (ds:0x10231990 = 0.05 rad): looking left/right/back hides reticle
+        assert!(!should_show_reticle(
+            CameraMode::Interior,
+            std::f32::consts::FRAC_PI_2,
+            &snap
+        ));
+        assert!(!should_show_reticle(
+            CameraMode::Interior,
+            -std::f32::consts::FRAC_PI_2,
+            &snap
+        ));
+        assert!(!should_show_reticle(
+            CameraMode::Interior,
+            std::f32::consts::PI,
+            &snap
+        ));
+        assert!(!should_show_reticle(CameraMode::Hood, 0.06, &snap));
+
+        // Chase + turreted / locking in vehicle still suppressed (4-corner target bracket handles lock)
         snap.selected_weapon = 1;
-        assert!(should_show_reticle(CameraMode::Chase, &snap));
-
-        // Chase + fixed weapon + locking -> shown
+        assert!(!should_show_reticle(CameraMode::Chase, 0.0, &snap));
         snap.selected_weapon = 0;
         snap.lock_state.lock_progress = 0.25;
-        assert!(should_show_reticle(CameraMode::Chase, &snap));
+        assert!(!should_show_reticle(CameraMode::Chase, 0.0, &snap));
 
         // Chase + OnFoot -> shown
         snap.lock_state.lock_progress = 0.0;
         snap.control_mode = ControlMode::OnFoot;
-        assert!(should_show_reticle(CameraMode::Chase, &snap));
+        assert!(should_show_reticle(CameraMode::Chase, 0.0, &snap));
     }
 
     #[test]
@@ -3435,6 +3464,7 @@ mod tests {
         app.insert_resource(HudState {
             snapshot: test_hud_snapshot(),
             cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
             fog_1999: false,
             muted: false,
             visible: true,
@@ -3553,6 +3583,7 @@ mod tests {
         app.insert_resource(HudState {
             snapshot: snap,
             cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
             fog_1999: false,
             muted: false,
             visible: true,
@@ -3677,6 +3708,7 @@ mod tests {
                 }],
             },
             cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
             fog_1999: true,
             muted: false,
             visible: true,
