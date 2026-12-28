@@ -1,0 +1,2959 @@
+use std::collections::BTreeMap;
+
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use i82_formats::ascii::{
+    ChassisDef, ObjectDef, VehicleDef, WeaponDef, decode_i82_text, parse_wdf,
+};
+use i82_formats::image_fmt::{decode_bmp, decode_tga};
+use i82_formats::sbx::{
+    MAT_FLAG_ADDITIVE, MAT_FLAG_ALPHA_TEST, MAT_FLAG_ENV_MAP, MAT_FLAG_TWO_SIDED, MAT_FLAG_UNLIT,
+    SbxFace, SbxMaterial, SbxMesh, SbxModel, SbxNodeAnim,
+};
+use i82_vfs::VfsProvider;
+
+use crate::texture::{TextureCache, TextureRole};
+use crate::{
+    AmbientPropAnimNode, CockpitGaugeKind, CockpitLampKind, GateAnimNode, HandgunSide, RenderError,
+    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, VehicleBrakeLight, VehicleCockpitGauge,
+    VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
+    VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight,
+    VehiclePovHandgunRig, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelLod {
+    Lod1,
+    Lod2,
+    Lod3,
+    Hulk,
+    VpitHood,
+    Dead,
+    All,
+    WeaponInternal,
+    WeaponTop,
+    WeaponTurret,
+    Wheel { left: bool },
+}
+
+fn ancestor_names(model: &SbxModel, mut idx: usize) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut guard = 0;
+    while guard <= model.nodes.len() {
+        let node = &model.nodes[idx];
+        names.push(node.name.as_str());
+        match node.parent {
+            Some(p) if p < model.nodes.len() && p != idx => idx = p,
+            _ => break,
+        }
+        guard += 1;
+    }
+    names
+}
+
+pub fn find_vpit_handle(model: &SbxModel) -> Option<usize> {
+    model
+        .nodes
+        .iter()
+        .position(|n| n.name.to_ascii_lowercase().starts_with("h_vpithandle"))
+}
+
+/// Pure CPU compositor for `cvpitdef.sbx` `G_weapons` (128x128 `zsoctwea.bmp` base).
+/// Blits weapon icons (`wpnicon1/2.bmp` 64x16 cells), selected cyan lamp, green ammo bars,
+/// and special icons (`shldicon.bmp` 64x24 cells) into exact retail texel rectangles.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_cockpit_weapons_panel(
+    dst: &mut [u8],
+    base_128: &[u8],
+    weapon_icons: &std::collections::HashMap<u8, (Vec<u8>, usize, usize)>,
+    special_icons: &std::collections::HashMap<u8, (Vec<u8>, usize, usize)>,
+    weapons: &[(u8, bool, f32)],
+    specials: &[(u8, bool, f32)],
+) {
+    const W: usize = 128;
+    const H: usize = 128;
+    if dst.len() < W * H * 4 {
+        return;
+    }
+    if base_128.len() >= W * H * 4 {
+        dst[..W * H * 4].copy_from_slice(&base_128[..W * H * 4]);
+    } else {
+        for px in dst[..W * H * 4].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[24, 24, 28, 255]);
+        }
+    }
+
+    let put_px = |buf: &mut [u8], x: usize, y: usize, rgb: [u8; 3]| {
+        if x < W && y < H {
+            let i = (y * W + x) * 4;
+            buf[i] = rgb[0];
+            buf[i + 1] = rgb[1];
+            buf[i + 2] = rgb[2];
+            buf[i + 3] = 255;
+        }
+    };
+
+    const WPN_ROWS: [(usize, usize); 6] =
+        [(6, 21), (24, 39), (42, 57), (60, 75), (88, 103), (106, 121)];
+    for (row_idx, &(icon_key, selected, ammo_frac)) in weapons.iter().take(6).enumerate() {
+        let (y0, y1) = WPN_ROWS[row_idx];
+        let y_mid = (y0 + y1) / 2;
+        // Cyan selection lamp at x=13, row middle
+        let lamp_rgb = if selected {
+            [32, 245, 255]
+        } else {
+            [18, 52, 62]
+        };
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                if dx * dx + dy * dy <= 5 {
+                    let lx = (13i32 + dx).max(0) as usize;
+                    let ly = (y_mid as i32 + dy).max(0) as usize;
+                    put_px(dst, lx, ly, lamp_rgb);
+                }
+            }
+        }
+        // Weapon icon window x=19..68
+        let bg_rgb = if selected {
+            [168, 24, 22]
+        } else {
+            [102, 16, 16]
+        };
+        for y in y0..=y1 {
+            for x in 19..=68 {
+                put_px(dst, x, y, bg_rgb);
+            }
+        }
+        if let Some((icon_rgba, iw, ih)) = weapon_icons.get(&icon_key) {
+            let dw = 50usize;
+            let dh = (y1 - y0 + 1).max(1);
+            for dy in 0..dh {
+                let sy = (dy * *ih) / dh;
+                for dx in 0..dw {
+                    let sx = (dx * *iw) / dw;
+                    let si = (sy * *iw + sx) * 4;
+                    if si + 3 < icon_rgba.len() {
+                        let a = icon_rgba[si + 3] as f32 / 255.0;
+                        if a > 0.25 {
+                            let lum = (icon_rgba[si] as f32 * 0.35
+                                + icon_rgba[si + 1] as f32 * 0.45
+                                + icon_rgba[si + 2] as f32 * 0.20)
+                                / 255.0;
+                            let boost = if selected { 1.25 } else { 0.92 };
+                            let r = (255.0 * (0.45 + 0.55 * lum) * boost).min(255.0) as u8;
+                            let g = (72.0 * lum * boost).min(255.0) as u8;
+                            let b = (56.0 * lum * boost).min(255.0) as u8;
+                            put_px(dst, 19 + dx, y0 + dy, [r, g, b]);
+                        }
+                    }
+                }
+            }
+        }
+        // Green ammo box x=72..82
+        let fill_h = ((y1 - y0 + 1) as f32 * ammo_frac.clamp(0.0, 1.0)).round() as usize;
+        let fill_top = y1.saturating_sub(fill_h.saturating_sub(1));
+        for y in y0..=y1 {
+            let rgb = if fill_h > 0 && y >= fill_top {
+                if ammo_frac > 0.25 {
+                    [58, 224, 72]
+                } else {
+                    [235, 64, 48]
+                }
+            } else {
+                [18, 34, 22]
+            };
+            for x in 72..=82 {
+                put_px(dst, x, y, rgb);
+            }
+        }
+    }
+
+    const SPEC_ROWS: [(usize, usize); 6] =
+        [(10, 20), (24, 34), (38, 48), (52, 62), (66, 76), (80, 90)];
+    for (row_idx, &(spec_key, selected, ammo_frac)) in specials.iter().take(6).enumerate() {
+        let (y0, y1) = SPEC_ROWS[row_idx];
+        let bg_rgb = if selected {
+            [218, 122, 24]
+        } else {
+            [132, 64, 16]
+        };
+        for y in y0..=y1 {
+            for x in 103..=119 {
+                put_px(dst, x, y, bg_rgb);
+            }
+        }
+        if let Some((icon_rgba, iw, ih)) = special_icons.get(&spec_key) {
+            let dw = 17usize;
+            let dh = (y1 - y0 + 1).max(1);
+            for dy in 0..dh {
+                let sy = (dy * *ih) / dh;
+                for dx in 0..dw {
+                    let sx = (dx * *iw) / dw;
+                    let si = (sy * *iw + sx) * 4;
+                    if si + 3 < icon_rgba.len() && icon_rgba[si + 3] > 64 {
+                        let boost = if selected { 1.2 } else { 0.88 };
+                        put_px(
+                            dst,
+                            103 + dx,
+                            y0 + dy,
+                            [
+                                (icon_rgba[si] as f32 * boost).min(255.0) as u8,
+                                (icon_rgba[si + 1] as f32 * boost).min(255.0) as u8,
+                                (icon_rgba[si + 2] as f32 * boost).min(255.0) as u8,
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+        // Special ammo sliver x=121..124
+        let fill_h = ((y1 - y0 + 1) as f32 * ammo_frac.clamp(0.0, 1.0)).round() as usize;
+        let fill_top = y1.saturating_sub(fill_h.saturating_sub(1));
+        for y in y0..=y1 {
+            let rgb = if fill_h > 0 && y >= fill_top {
+                [80, 232, 88]
+            } else {
+                [24, 38, 24]
+            };
+            for x in 121..=124 {
+                put_px(dst, x, y, rgb);
+            }
+        }
+    }
+}
+
+/// Pure CPU compositor for `cvpitdef.sbx` `G_Radar` (64x64 `zr8dt001.tga` base + rotating sweep + blips).
+/// Horizontally mirrors blips because `G_Radar` UVs run `u=1` at model `+x` (screen-left).
+pub fn composite_cockpit_radar_panel(
+    dst: &mut [u8],
+    base_64: &[u8],
+    sweep_angle: f32,
+    blips: &[(f32, f32, [u8; 3], bool)],
+) {
+    const W: usize = 64;
+    const H: usize = 64;
+    if dst.len() < W * H * 4 {
+        return;
+    }
+    // Dark green CRT scope base blended with zr8dt001.tga ring artwork
+    for y in 0..H {
+        for x in 0..W {
+            let i = (y * W + x) * 4;
+            let mut r = 6.0_f32;
+            let mut g = 18.0_f32;
+            let mut b = 8.0_f32;
+            if i + 3 < base_64.len() {
+                let a = base_64[i + 3] as f32 / 255.0;
+                r = r * (1.0 - a) + base_64[i] as f32 * a;
+                g = g * (1.0 - a) + base_64[i + 1] as f32 * a;
+                b = b * (1.0 - a) + base_64[i + 2] as f32 * a;
+            }
+            // Rotating radar sweep wedge (DLL 0x1014dc2a / 0x1014dd29)
+            let dx = (W as f32 * 0.5) - (x as f32 + 0.5); // flipped u=1 at screen-left
+            let dy = (H as f32 * 0.5) - (y as f32 + 0.5);
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 29.0 && dist > 1.5 {
+                let ang = dx.atan2(dy);
+                let mut diff = (sweep_angle - ang).rem_euclid(std::f32::consts::TAU);
+                if diff < 0.0 {
+                    diff += std::f32::consts::TAU;
+                }
+                if diff < 0.78 {
+                    let glow = (1.0 - diff / 0.78).powi(2) * 0.65;
+                    g = (g + glow * 170.0).min(255.0);
+                    r = (r + glow * 40.0).min(255.0);
+                }
+            }
+            dst[i] = r.clamp(0.0, 255.0) as u8;
+            dst[i + 1] = g.clamp(0.0, 255.0) as u8;
+            dst[i + 2] = b.clamp(0.0, 255.0) as u8;
+            dst[i + 3] = 255;
+        }
+    }
+
+    let put_px = |buf: &mut [u8], x: i32, y: i32, rgb: [u8; 3]| {
+        if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
+            let i = (y as usize * W + x as usize) * 4;
+            buf[i] = rgb[0];
+            buf[i + 1] = rgb[1];
+            buf[i + 2] = rgb[2];
+            buf[i + 3] = 255;
+        }
+    };
+
+    // Player center chevron
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            put_px(dst, 32 + dx, 32 + dy, [190, 255, 200]);
+        }
+    }
+
+    // Heading-up contacts (rel_x right -> u decreases because u=1 is screen-left)
+    for &(rel_x, rel_z, rgb, targeted) in blips {
+        let px = (32.0 - rel_x * 26.0).round() as i32;
+        let py = (32.0 - rel_z * 26.0).round() as i32;
+        if targeted {
+            for d in -2..=2 {
+                put_px(dst, px + d, py - 2, [255, 238, 45]);
+                put_px(dst, px + d, py + 2, [255, 238, 45]);
+                put_px(dst, px - 2, py + d, [255, 238, 45]);
+                put_px(dst, px + 2, py + d, [255, 238, 45]);
+            }
+        }
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                put_px(dst, px + dx, py + dy, rgb);
+            }
+        }
+    }
+}
+
+pub fn update_cockpit_gauge_mesh(mesh: &mut Mesh, x_left: f32, x_right: f32, frac: f32) {
+    let f = frac.clamp(0.0, 1.0);
+    let mid_x = 0.5 * (x_left + x_right);
+    let target_x = x_left + (x_right - x_left) * f;
+    let moving_indices: Vec<usize> = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+        Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) => pos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| if p[0] < mid_x { Some(i) } else { None })
+            .collect(),
+        _ => return,
+    };
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        for &i in &moving_indices {
+            if let Some(p) = pos.get_mut(i) {
+                p[0] = target_x;
+            }
+        }
+    }
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+    {
+        for &i in &moving_indices {
+            if let Some(uv) = uvs.get_mut(i) {
+                uv[0] = f;
+            }
+        }
+    }
+}
+
+pub fn should_render_node(model: &SbxModel, node_idx: usize, lod: ModelLod) -> bool {
+    if model.nodes[node_idx].mesh.is_none() {
+        return false;
+    }
+    if lod == ModelLod::All {
+        return true;
+    }
+
+    let ancestors = ancestor_names(model, node_idx);
+    let has_anc = |target: &str| ancestors.iter().any(|n| n.eq_ignore_ascii_case(target));
+    let has_lod1 = model.find_node("H_LOD1").is_some();
+
+    match lod {
+        ModelLod::Wheel { left } => {
+            // The wheel SBX contains both mirrored variants at the same origin.
+            let other = if left { "H_RIGHT" } else { "H_LEFT" };
+            !has_anc(other) && should_render_node(model, node_idx, ModelLod::Lod1)
+        }
+        ModelLod::Lod1 => {
+            if has_anc("H_HULK")
+                || has_anc("H_CHUNK")
+                || has_anc("H_DAMAGE")
+                || has_anc("H_ANIM")
+                || has_anc("H_VPIT")
+                || has_anc("H_POV")
+                || has_anc("H_LIGHTS")
+                || has_anc("H_COLL")
+                || has_anc("H_LGTC")
+            {
+                return false;
+            }
+            if has_lod1 && (has_anc("H_LOD2") || has_anc("H_LOD3")) {
+                return false;
+            }
+            true
+        }
+        ModelLod::Lod2 => {
+            if model.find_node("H_LOD2").is_some() {
+                has_anc("H_LOD2")
+            } else {
+                should_render_node(model, node_idx, ModelLod::Lod1)
+            }
+        }
+        ModelLod::Lod3 => {
+            if model.find_node("H_LOD3").is_some() {
+                has_anc("H_LOD3")
+            } else {
+                should_render_node(model, node_idx, ModelLod::Lod1)
+            }
+        }
+        ModelLod::Hulk => {
+            if model.find_node("H_HULK").is_some() {
+                has_anc("H_HULK")
+            } else {
+                true
+            }
+        }
+        ModelLod::VpitHood => (has_anc("H_VPIT") || has_anc("H_POV")) && !has_anc("H_COLL"),
+        ModelLod::Dead => has_anc("H_DEAD"),
+        ModelLod::All => !has_anc("H_COLL") && !has_anc("H_LIGHTS") && !has_anc("H_LGTC"),
+        ModelLod::WeaponInternal => {
+            if has_anc("H_COLL") || has_anc("H_LIGHTS") || has_anc("H_LGTC") {
+                return false;
+            }
+            let has_internal = model
+                .nodes
+                .iter()
+                .any(|n| n.name.eq_ignore_ascii_case("H_INTERNAL"));
+            if has_internal {
+                has_anc("H_INTERNAL")
+            } else {
+                !has_anc("H_TURRET")
+                    && !has_anc("H_TURRETED")
+                    && !has_anc("H_SIDE")
+                    && !has_anc("H_TOP")
+            }
+        }
+        ModelLod::WeaponTop => {
+            if has_anc("H_COLL") || has_anc("H_LIGHTS") || has_anc("H_LGTC") {
+                return false;
+            }
+            let has_top = model
+                .nodes
+                .iter()
+                .any(|n| n.name.eq_ignore_ascii_case("H_TOP"));
+            if has_top {
+                has_anc("H_TOP")
+            } else {
+                !has_anc("H_TURRET") && !has_anc("H_TURRETED") && !has_anc("H_SIDE")
+            }
+        }
+        ModelLod::WeaponTurret => {
+            if has_anc("H_COLL") || has_anc("H_LIGHTS") || has_anc("H_LGTC") {
+                return false;
+            }
+            let has_tur = model.nodes.iter().any(|n| {
+                n.name.eq_ignore_ascii_case("H_TURRET") || n.name.eq_ignore_ascii_case("H_TURRETED")
+            });
+            if has_tur {
+                has_anc("H_TURRET") || has_anc("H_TURRETED")
+            } else {
+                !has_anc("H_SIDE") && !has_anc("H_INTERNAL")
+            }
+        }
+    }
+}
+
+pub fn safe_transform_from_mat4(mat: Mat4) -> Transform {
+    let mut x = mat.x_axis.truncate();
+    let mut y = mat.y_axis.truncate();
+    let mut z = mat.z_axis.truncate();
+    let t = mat.w_axis.truncate();
+
+    let sx = x.length();
+    let sy = y.length();
+    let sz = z.length();
+
+    if !t.is_finite()
+        || sx < 1e-5
+        || sy < 1e-5
+        || sz < 1e-5
+        || !sx.is_finite()
+        || !sy.is_finite()
+        || !sz.is_finite()
+    {
+        return Transform::from_translation(if t.is_finite() { t } else { Vec3::ZERO });
+    }
+
+    x /= sx;
+    y = (y - x * y.dot(x)).normalize_or(Vec3::Y);
+    let cross = x.cross(y);
+    let handed = if cross.dot(z) < 0.0 { -1.0 } else { 1.0 };
+    z = cross.normalize_or(Vec3::Z);
+
+    let rot = Quat::from_mat3(&Mat3::from_cols(x, y, z));
+    let scale = Vec3::new(sx, sy, sz * handed);
+    Transform {
+        translation: t,
+        rotation: if rot.is_finite() { rot } else { Quat::IDENTITY },
+        scale,
+    }
+}
+
+fn build_submesh_with_usage(
+    mesh: &SbxMesh,
+    faces: &[(usize, &SbxFace)],
+    usage: RenderAssetUsages,
+) -> Option<Mesh> {
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(faces.len() * 3);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(faces.len() * 3);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(faces.len() * 3);
+    let use_colors = !mesh.vertex_colors.is_empty();
+    let mut colors: Vec<[f32; 4]> = if use_colors {
+        Vec::with_capacity(faces.len() * 3)
+    } else {
+        Vec::new()
+    };
+
+    for &(_, face) in faces {
+        for corner in 0..3 {
+            let vi = face.vertex_indices[corner] as usize;
+            let ni = face.normal_indices[corner] as usize;
+            let uvi = face.uv_indices[corner] as usize;
+            let Some(&pos) = mesh.vertices.get(vi) else {
+                continue;
+            };
+            let norm = mesh
+                .normals
+                .get(ni)
+                .copied()
+                .map(|n| Vec3::from_array(n).normalize_or(Vec3::Y).to_array())
+                .unwrap_or([0.0, 1.0, 0.0]);
+            let uv = mesh.uvs.get(uvi).copied().unwrap_or([0.0, 0.0]);
+            positions.push(pos);
+            normals.push(norm);
+            uvs.push(uv);
+            if use_colors {
+                let c = mesh
+                    .vertex_colors
+                    .get(vi)
+                    .copied()
+                    .unwrap_or([255, 255, 255]);
+                colors.push([
+                    c[0] as f32 / 255.0,
+                    c[1] as f32 / 255.0,
+                    c[2] as f32 / 255.0,
+                    1.0,
+                ]);
+            }
+        }
+    }
+
+    if positions.len() < 3 {
+        return None;
+    }
+
+    let mut tangents: Vec<[f32; 4]> = vec![[1.0, 0.0, 0.0, 1.0]; positions.len()];
+    for tri in (0..positions.len()).step_by(3) {
+        if tri + 2 >= positions.len() {
+            break;
+        }
+        let p0 = Vec3::from_array(positions[tri]);
+        let p1 = Vec3::from_array(positions[tri + 1]);
+        let p2 = Vec3::from_array(positions[tri + 2]);
+        let uv0 = Vec2::from_array(uvs[tri]);
+        let uv1 = Vec2::from_array(uvs[tri + 1]);
+        let uv2 = Vec2::from_array(uvs[tri + 2]);
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let duv1 = uv1 - uv0;
+        let duv2 = uv2 - uv0;
+        let det = duv1.x * duv2.y - duv1.y * duv2.x;
+        let raw_t = if det.abs() > 1e-6 {
+            (e1 * duv2.y - e2 * duv1.y) / det
+        } else {
+            Vec3::X
+        };
+        let raw_b = if det.abs() > 1e-6 {
+            (e2 * duv1.x - e1 * duv2.x) / det
+        } else {
+            Vec3::Z
+        };
+        for k in 0..3 {
+            let n = Vec3::from_array(normals[tri + k]).normalize_or(Vec3::Y);
+            let t = (raw_t - n * n.dot(raw_t)).normalize_or_zero();
+            let t = if t.length_squared() > 0.25 {
+                t
+            } else {
+                let fb = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+                (fb - n * n.dot(fb)).normalize_or(Vec3::X)
+            };
+            let w = if n.cross(t).dot(raw_b) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            tangents[tri + k] = [t.x, t.y, t.z, w];
+        }
+    }
+
+    let indices: Vec<u32> = (0..positions.len() as u32).collect();
+    let mut out = Mesh::new(PrimitiveTopology::TriangleList, usage)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
+        .with_inserted_indices(Indices::U32(indices));
+
+    if use_colors && colors.len() == out.count_vertices() {
+        out.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
+    Some(out)
+}
+
+fn build_submesh(mesh: &SbxMesh, faces: &[(usize, &SbxFace)]) -> Option<Mesh> {
+    build_submesh_with_usage(mesh, faces, RenderAssetUsages::RENDER_WORLD)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_model(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    paint_override: Option<&str>,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    spawn_sbx_model_opts(
+        commands,
+        parent,
+        transform,
+        model,
+        lod,
+        paint_override,
+        false,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )
+}
+
+// Several Vegas signs animate back to their starting UV, including long holds.
+// Keep the authored time series even when the net displacement is zero.
+fn uv_offsets(mat: &SbxMaterial) -> Option<Vec<(f32, Vec2)>> {
+    let keys = &mat
+        .uv_animations
+        .iter()
+        .find(|a| a.keyframes.len() > 1)?
+        .keyframes;
+    Some(
+        keys.iter()
+            .map(|k| (k.time, Vec2::new(k.value[0], k.value[1])))
+            .collect(),
+    )
+}
+
+pub fn sample_uv_offsets(keys: &[(f32, Vec2)], time: f32) -> Vec2 {
+    let Some(&(start, first)) = keys.first() else {
+        return Vec2::ZERO;
+    };
+    let duration = keys[keys.len() - 1].0 - start;
+    if duration <= 1e-5 {
+        return first;
+    }
+    let t = start + time.rem_euclid(duration);
+    for pair in keys.windows(2) {
+        let (t0, a) = pair[0];
+        let (t1, b) = pair[1];
+        if t <= t1 {
+            return a.lerp(b, ((t - t0) / (t1 - t0).max(1e-5)).clamp(0.0, 1.0));
+        }
+    }
+    first
+}
+
+// Preserve the original SBX distinction between diffuse masonry and
+// specular panels without assigning every prop a metallic coating.
+fn prop_roughness(mat: &SbxMaterial) -> f32 {
+    let highlight = mat
+        .specular
+        .into_iter()
+        .fold(0.0_f32, f32::max)
+        .clamp(0.0, 1.0);
+    let gloss =
+        (highlight * (mat.power / 32.0).clamp(0.0, 1.0)).max(mat.reflectivity.clamp(0.0, 1.0));
+    0.82 - gloss * 0.36
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_model_opts(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    paint_override: Option<&str>,
+    is_window: bool,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    let root = match parent {
+        Some(p) => commands
+            .spawn((transform, Visibility::default(), ChildOf(p)))
+            .id(),
+        None => commands.spawn((transform, Visibility::default())).id(),
+    };
+
+    let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
+    let mut mat_uv = Vec::with_capacity(model.materials.len());
+    for (mat_idx, mat) in model.materials.iter().enumerate() {
+        let is_vehicle_paint = paint_override.is_some()
+            && (mat_idx == 0
+                || mat
+                    .texture_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".tga")));
+        let is_windshield = mat
+            .texture_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("wndsh"));
+        let is_glass_mat = (is_window || is_windshield) && !is_vehicle_paint;
+        let is_env_gloss = !is_glass_mat
+            && (mat.flags & MAT_FLAG_ENV_MAP) != 0
+            && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
+        let is_gloss_surface = is_vehicle_paint || is_env_gloss;
+        // In SBX materials, bit 0x100 (MAT_FLAG_ADDITIVE) marks self-illuminated / fullbright
+        // neon signs, lamps, and Trout Zone arrows rather than translucent additive blending.
+        let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+
+        let (tex_handle, has_alpha, normal_tex) = if is_vehicle_paint {
+            let paint_name = paint_override.unwrap();
+            let (h, a) = textures
+                .load(paint_name, TextureRole::VehiclePaint, vfs, images)
+                .map(|(h, a)| (Some(h), a))
+                .unwrap_or((None, false));
+            let nm = if !is_self_lit {
+                textures.load_normal_map(paint_name, TextureRole::VehiclePaint, 0.85, vfs, images)
+            } else {
+                None
+            };
+            (h, a, nm)
+        } else if let Some(tex_name) = &mat.texture_name {
+            let role = if is_env_gloss {
+                TextureRole::VehiclePaint
+            } else {
+                TextureRole::Prop
+            };
+            let (h, a) = textures
+                .load(tex_name, role, vfs, images)
+                .map(|(h, a)| (Some(h), a))
+                .unwrap_or((None, false));
+            let nm = if !is_self_lit && !is_glass_mat {
+                let strength = if is_gloss_surface { 0.85 } else { 1.85 };
+                textures.load_normal_map(tex_name, role, strength, vfs, images)
+            } else {
+                None
+            };
+            (h, a, nm)
+        } else {
+            (None, false, None)
+        };
+
+        let diffuse_sum = mat.diffuse[0] + mat.diffuse[1] + mat.diffuse[2];
+        let base_color = if tex_handle.is_some() && diffuse_sum < 0.05 {
+            Color::WHITE
+        } else if diffuse_sum < 0.05 {
+            Color::srgb(0.6, 0.6, 0.6)
+        } else {
+            Color::srgb(
+                mat.diffuse[0].clamp(0.0, 1.0),
+                mat.diffuse[1].clamp(0.0, 1.0),
+                mat.diffuse[2].clamp(0.0, 1.0),
+            )
+        };
+
+        let alpha_mode = if is_glass_mat && has_alpha {
+            AlphaMode::Blend
+        } else if !is_gloss_surface && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
+            AlphaMode::Mask(0.45)
+        } else {
+            AlphaMode::Opaque
+        };
+
+        let double_sided = is_glass_mat || (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
+        let enhanced = textures.enhanced_lighting;
+        let std_mat = StandardMaterial {
+            base_color,
+            base_color_texture: tex_handle,
+            normal_map_texture: normal_tex,
+            perceptual_roughness: if is_glass_mat {
+                if enhanced { 0.10 } else { 0.18 }
+            } else if is_gloss_surface {
+                if enhanced { 0.20 } else { 0.34 }
+            } else if enhanced {
+                prop_roughness(mat)
+            } else {
+                0.78
+            },
+            metallic: if is_glass_mat {
+                if enhanced { 0.22 } else { 0.15 }
+            } else if is_gloss_surface {
+                if enhanced { 0.42 } else { 0.22 }
+            } else if enhanced {
+                0.0
+            } else {
+                0.05
+            },
+            reflectance: if enhanced && (is_gloss_surface || is_glass_mat) {
+                0.70
+            } else {
+                0.50
+            },
+            unlit: is_self_lit,
+            alpha_mode,
+            double_sided,
+            cull_mode: if double_sided {
+                None
+            } else {
+                Some(bevy::render::render_resource::Face::Back)
+            },
+            ..default()
+        };
+        mat_handles.push(materials.add(std_mat));
+        mat_uv.push(uv_offsets(mat));
+    }
+
+    let fallback_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.7, 0.7, 0.7),
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+
+    let mut rotor_pivots: BTreeMap<usize, (Entity, Mat4)> = BTreeMap::new();
+    let mut robot_limb_pivots: BTreeMap<usize, (Entity, Mat4)> = BTreeMap::new();
+
+    for (node_idx, node) in model.nodes.iter().enumerate() {
+        if !should_render_node(model, node_idx, lod) {
+            continue;
+        }
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
+        let node_world = model.world_transform(node_idx);
+        let mut submesh_parent = root;
+        let mut node_tf = safe_transform_from_mat4(node_world);
+
+        if lod == ModelLod::Lod1 {
+            // Tandem rotors on hidden disc aircraft (aavhrcg1.sbx UFO & aavhrcg2.sbx Helicopter)
+            let mut cur = Some(node_idx);
+            let mut guard = 0usize;
+            let mut rotor_anc = None;
+            let mut robot_anc: Option<(usize, bool, bool)> = None;
+            while let Some(ci) = cur {
+                if guard > model.nodes.len() {
+                    break;
+                }
+                guard += 1;
+                let cname = model.nodes[ci].name.to_ascii_lowercase();
+                if rotor_anc.is_none() && (cname == "blade1" || cname == "blade2") {
+                    rotor_anc = Some(ci);
+                }
+                if robot_anc.is_none() {
+                    match cname.as_str() {
+                        "l_leg11" => robot_anc = Some((ci, true, false)),
+                        "r_leg11" => robot_anc = Some((ci, false, false)),
+                        "l_arm11" => robot_anc = Some((ci, true, true)),
+                        "r_arm11" => robot_anc = Some((ci, false, true)),
+                        _ => {}
+                    }
+                }
+                cur = model.nodes[ci]
+                    .parent
+                    .filter(|&p| p < model.nodes.len() && p != ci);
+            }
+
+            if let Some(blade_idx) = rotor_anc {
+                let (piv_ent, piv_mat) = *rotor_pivots.entry(blade_idx).or_insert_with(|| {
+                    let pmat = model.world_transform(blade_idx);
+                    let ptf = safe_transform_from_mat4(pmat);
+                    let ent = commands
+                        .spawn((
+                            ptf,
+                            Visibility::default(),
+                            VehicleRotorBlade {
+                                speed: rotor_speed(&model.nodes[blade_idx].animations),
+                                base_rotation: ptf.rotation,
+                            },
+                            ChildOf(root),
+                        ))
+                        .id();
+                    (ent, pmat)
+                });
+                submesh_parent = piv_ent;
+                node_tf = safe_transform_from_mat4(piv_mat.inverse() * node_world);
+            } else if let Some((limb_idx, is_left, is_arm)) = robot_anc {
+                let (piv_ent, piv_mat) = *robot_limb_pivots.entry(limb_idx).or_insert_with(|| {
+                    let joint_name = match (is_left, is_arm) {
+                        (true, false) => "leftthigh11",
+                        (false, false) => "rightthigh11",
+                        (true, true) => "leftshoulder11",
+                        (false, true) => "rightshoulder11",
+                    };
+                    let joint_pos = model
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, n)| n.name.eq_ignore_ascii_case(joint_name))
+                        .map(|(ji, joint)| {
+                            let world = model.world_transform(ji);
+                            let mut pivot = world.transform_point3(Vec3::ZERO);
+                            // Shoulder origins are joints, thigh origins are mesh
+                            // centers. The hip is at the upper end of the thigh.
+                            if !is_arm && let Some(mesh) = &joint.mesh {
+                                for &point in &mesh.vertices {
+                                    pivot.y = pivot
+                                        .y
+                                        .max(world.transform_point3(Vec3::from_array(point)).y);
+                                }
+                            }
+                            pivot
+                        })
+                        .unwrap_or_else(|| {
+                            model.world_transform(limb_idx).transform_point3(Vec3::ZERO)
+                        });
+                    let pmat = Mat4::from_translation(joint_pos);
+                    let ptf = Transform::from_translation(joint_pos);
+                    let ent = commands
+                        .spawn((
+                            ptf,
+                            Visibility::default(),
+                            VehicleRobotLimb {
+                                phase: 0.0,
+                                is_left,
+                                is_arm,
+                                base_rotation: Quat::IDENTITY,
+                            },
+                            ChildOf(root),
+                        ))
+                        .id();
+                    (ent, pmat)
+                });
+                submesh_parent = piv_ent;
+                node_tf = safe_transform_from_mat4(piv_mat.inverse() * node_world);
+                if !is_arm && node.name.to_ascii_lowercase().ends_with("foot11") {
+                    // Keep the broad sole level by counter-rotating at the knee.
+                    let joint = if is_left { "LeftKnee11" } else { "RightKnee11" };
+                    if let Some(knee) = model.find_node(joint) {
+                        let pivot = model.world_transform(knee).transform_point3(Vec3::ZERO);
+                        let local = piv_mat.inverse().transform_point3(pivot);
+                        submesh_parent = commands
+                            .spawn((
+                                crate::VehicleRobotFoot,
+                                Transform::from_translation(local),
+                                Visibility::default(),
+                                ChildOf(piv_ent),
+                            ))
+                            .id();
+                        node_tf.translation -= local;
+                    }
+                }
+            }
+        }
+
+        let mut by_mat: BTreeMap<u16, Vec<(usize, &SbxFace)>> = BTreeMap::new();
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            by_mat
+                .entry(face.material_index)
+                .or_default()
+                .push((fi, face));
+        }
+
+        let node_low = node.name.to_ascii_lowercase();
+        let lamp_kind = match node_low.as_str() {
+            "g_alacid" => Some(CockpitLampKind::Acid),
+            "g_alfire" => Some(CockpitLampKind::Fire),
+            "g_alheat" => Some(CockpitLampKind::Heat),
+            "g_alradar" => Some(CockpitLampKind::Radar),
+            "g_dabrake" => Some(CockpitLampKind::Brake),
+            "g_daengine" => Some(CockpitLampKind::Engine),
+            "g_dasusp" => Some(CockpitLampKind::Suspension),
+            "g_datrans" => Some(CockpitLampKind::Transmission),
+            _ => None,
+        };
+        let gauge_kind = match node_low.as_str() {
+            "g_dammeter" => Some(CockpitGaugeKind::Damage),
+            "g_speed" => Some(CockpitGaugeKind::Speed),
+            "g_tachometer" => Some(CockpitGaugeKind::Tachometer),
+            _ => None,
+        };
+        let is_cockpit_weapons = node_low == "g_weapons";
+        let is_cockpit_radar = node_low == "g_radar";
+
+        for (mat_idx, faces) in by_mat {
+            let usage = if gauge_kind.is_some() {
+                RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD
+            } else {
+                RenderAssetUsages::RENDER_WORLD
+            };
+            let Some(bevy_mesh) = build_submesh_with_usage(mesh, &faces, usage) else {
+                continue;
+            };
+            // K2 / H1: dedicated dynamic textures for G_dammeter, G_weapons, and G_Radar
+            let mut cockpit_wpn_img: Option<Handle<Image>> = None;
+            let mut cockpit_rdr_img: Option<Handle<Image>> = None;
+            let mat_handle = if gauge_kind == Some(CockpitGaugeKind::Damage) {
+                let bar_tex = textures
+                    .load("life_bar.bmp", TextureRole::Prop, vfs, images)
+                    .map(|(h, _)| h);
+                materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: bar_tex,
+                    unlit: true,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                })
+            } else if is_cockpit_weapons {
+                let rgba = vfs
+                    .read_bytes("zsoctwea.bmp")
+                    .ok()
+                    .and_then(|b| decode_bmp(&b).ok())
+                    .filter(|d| d.width == 128 && d.height == 128)
+                    .map(|d| d.rgba8)
+                    .unwrap_or_else(|| vec![28u8; 128 * 128 * 4]);
+                let img = Image::new(
+                    Extent3d {
+                        width: 128,
+                        height: 128,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+                );
+                let h = images.add(img);
+                cockpit_wpn_img = Some(h.clone());
+                materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(h),
+                    unlit: true,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                })
+            } else if is_cockpit_radar {
+                let mut rgba = vec![0u8; 64 * 64 * 4];
+                let base = vfs
+                    .read_bytes("zr8dt001.tga")
+                    .ok()
+                    .and_then(|b| decode_tga(&b).ok())
+                    .filter(|d| d.width == 64 && d.height == 64)
+                    .map(|d| d.rgba8)
+                    .unwrap_or_default();
+                composite_cockpit_radar_panel(&mut rgba, &base, 0.0, &[]);
+                let img = Image::new(
+                    Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+                );
+                let h = images.add(img);
+                cockpit_rdr_img = Some(h.clone());
+                materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(h),
+                    unlit: true,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                })
+            } else {
+                mat_handles
+                    .get(mat_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_mat.clone())
+            };
+            let mut submesh = commands.spawn((
+                Mesh3d(meshes.add(bevy_mesh)),
+                MeshMaterial3d(mat_handle.clone()),
+                node_tf,
+                ChildOf(submesh_parent),
+            ));
+            if let Some(kind) = lamp_kind {
+                submesh.insert((VehicleCockpitLamp { kind }, Visibility::Hidden));
+            }
+            if let Some(img) = cockpit_wpn_img {
+                submesh.insert(VehicleCockpitWeaponPanel {
+                    image: img,
+                    last_sig: u64::MAX,
+                });
+            }
+            if let Some(img) = cockpit_rdr_img {
+                submesh.insert(VehicleCockpitRadarPanel { image: img });
+            }
+            if let Some(kind) = gauge_kind {
+                let mut x_left = f32::NEG_INFINITY;
+                let mut x_right = f32::INFINITY;
+                for &(_, face) in &faces {
+                    for &vi in &face.vertex_indices {
+                        if let Some(p) = mesh.vertices.get(vi as usize) {
+                            x_left = x_left.max(p[0]);
+                            x_right = x_right.min(p[0]);
+                        }
+                    }
+                }
+                if x_left.is_finite() && x_right.is_finite() && (x_left - x_right).abs() > 1e-4 {
+                    submesh.insert(VehicleCockpitGauge {
+                        kind,
+                        x_left,
+                        x_right,
+                        last_quant: -1,
+                    });
+                }
+            }
+            if let Some(offsets) = mat_uv.get_mut(mat_idx as usize).and_then(Option::take) {
+                submesh.insert(SbxUvAnim {
+                    offsets,
+                    material_handle: mat_handle,
+                });
+            }
+        }
+    }
+
+    Ok(root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_damage_shards(
+    commands: &mut Commands,
+    parent: Entity,
+    prop_transform: Transform,
+    model: &SbxModel,
+    is_window: bool,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Vec<(Entity, Vec3)>> {
+    let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
+    for mat in &model.materials {
+        let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
+            textures
+                .load(tex_name, TextureRole::Prop, vfs, images)
+                .map(|(h, a)| (Some(h), a))
+                .unwrap_or((None, false))
+        } else {
+            (None, false)
+        };
+        let alpha_mode = if is_window && has_alpha {
+            AlphaMode::Blend
+        } else if has_alpha || (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 {
+            AlphaMode::Mask(0.45)
+        } else {
+            AlphaMode::Opaque
+        };
+        let std_mat = StandardMaterial {
+            base_color: if is_window {
+                Color::srgba(0.88, 0.95, 1.0, 0.78)
+            } else {
+                Color::WHITE
+            },
+            base_color_texture: tex_handle,
+            perceptual_roughness: if is_window { 0.14 } else { 0.75 },
+            metallic: if is_window { 0.2 } else { 0.05 },
+            alpha_mode,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        };
+        mat_handles.push(materials.add(std_mat));
+    }
+
+    let fallback_mat = materials.add(StandardMaterial {
+        base_color: if is_window {
+            Color::srgba(0.82, 0.92, 1.0, 0.72)
+        } else {
+            Color::srgb(0.7, 0.7, 0.7)
+        },
+        alpha_mode: if is_window {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        },
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+
+    let prop_mat = prop_transform.to_matrix();
+    let mut shards = Vec::new();
+
+    for (node_idx, node) in model.nodes.iter().enumerate() {
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
+        let ancestors = ancestor_names(model, node_idx);
+        let in_damage = ancestors
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("H_DAMAGE") || n.eq_ignore_ascii_case("H_ANIM"));
+        if !in_damage {
+            continue;
+        }
+
+        let world_tf = safe_transform_from_mat4(prop_mat * model.world_transform(node_idx));
+        let mut by_mat: BTreeMap<u16, Vec<(usize, &SbxFace)>> = BTreeMap::new();
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            by_mat
+                .entry(face.material_index)
+                .or_default()
+                .push((fi, face));
+        }
+
+        let shard_root = commands
+            .spawn((world_tf, Visibility::default(), ChildOf(parent)))
+            .id();
+        for (mat_idx, faces) in by_mat {
+            let Some(bevy_mesh) = build_submesh(mesh, &faces) else {
+                continue;
+            };
+            let mat_handle = mat_handles
+                .get(mat_idx as usize)
+                .cloned()
+                .unwrap_or_else(|| fallback_mat.clone());
+            commands.spawn((
+                Mesh3d(meshes.add(bevy_mesh)),
+                MeshMaterial3d(mat_handle),
+                Transform::IDENTITY,
+                ChildOf(shard_root),
+            ));
+        }
+        shards.push((shard_root, world_tf.translation));
+    }
+
+    Ok(shards)
+}
+
+// Both hubs turn the same way. Read their first angular interval to
+// preserve constant speed across the UFO clip's uneven closing key.
+fn rotor_speed(animations: &[SbxNodeAnim]) -> f32 {
+    if let Some(SbxNodeAnim::Transform { rotations, .. }) = animations.first()
+        && let [a, b, ..] = rotations.as_slice()
+        && b.time > a.time
+    {
+        let delta =
+            sbx_rotation(a.value, Quat::IDENTITY).inverse() * sbx_rotation(b.value, Quat::IDENTITY);
+        let facing = delta * Vec3::Z;
+        return facing.x.atan2(facing.z) / (b.time - a.time);
+    }
+    18.0
+}
+
+fn mat4_from_d3d_rows(rows: &[[f32; 4]; 4]) -> Mat4 {
+    Mat4::from_cols(
+        Vec4::new(rows[0][0], rows[0][1], rows[0][2], rows[0][3]),
+        Vec4::new(rows[1][0], rows[1][1], rows[1][2], rows[1][3]),
+        Vec4::new(rows[2][0], rows[2][1], rows[2][2], rows[2][3]),
+        Vec4::new(rows[3][0], rows[3][1], rows[3][2], rows[3][3]),
+    )
+}
+
+/// Sample an SBX animation clip clamped to `[0.0, 1.0]` progress (no wrap-around at `1.0`),
+/// used by `Gate_Object` doors (`t = 0` closed -> `t = duration` fully open).
+pub fn sample_sbx_clip_clamped(clip: &SbxAnimClip, progress: f32, base: Transform) -> Transform {
+    sample_sbx_at(clip, progress.clamp(0.0, 1.0) * clip_duration(clip), base)
+}
+
+// Use one clock for every channel, including tracks ending before the last key.
+fn clip_duration(clip: &SbxAnimClip) -> f32 {
+    clip.duration
+        .max(clip.rotations.last().map_or(0.0, |k| k.0))
+        .max(clip.positions.last().map_or(0.0, |k| k.0))
+        .max(clip.scales.last().map_or(0.0, |k| k.0))
+}
+
+/// True when any node in `model` has a multi-keyframe animation (real moving door/gate/prop).
+pub fn sbx_has_moving_animation(model: &SbxModel) -> bool {
+    model.nodes.iter().any(|n| {
+        n.animations.iter().any(|a| match a {
+            SbxNodeAnim::Transform {
+                rotations,
+                positions,
+                scales,
+                ..
+            } => rotations.len() > 1 || positions.len() > 1 || scales.len() > 1,
+            SbxNodeAnim::VertexMorph { frames, .. } => frames.len() > 1,
+        })
+    })
+}
+
+pub fn sample_sbx_clip(clip: &SbxAnimClip, time: f32, base: Transform) -> Transform {
+    let duration = clip_duration(clip);
+    let t = if duration > 1e-5 {
+        time.rem_euclid(duration)
+    } else {
+        0.0
+    };
+    sample_sbx_at(clip, t, base)
+}
+
+fn sample_sbx_at(clip: &SbxAnimClip, t: f32, mut tf: Transform) -> Transform {
+    if !clip.rotations.is_empty() {
+        tf.rotation = sample_quat_keys(&clip.rotations, t);
+    }
+    if !clip.positions.is_empty() {
+        tf.translation = sample_vec3_keys(&clip.positions, t);
+    }
+    if !clip.scales.is_empty() {
+        let s = sample_vec3_keys(&clip.scales, t);
+        if s.is_finite() && s.abs().min_element() > 1e-3 {
+            tf.scale = s;
+        }
+    }
+    tf
+}
+
+// SBX quaternions encode the inverse of the basis obtained by loading the
+// D3D rows as glam columns. Compare e.g. Taurus jnt32, clip 0, key 0.
+fn sbx_rotation(value: [f32; 4], fallback: Quat) -> Quat {
+    let [x, y, z, w] = value;
+    let q = Quat::from_xyzw(x, y, z, w);
+    if q.length_squared() > 1e-10 {
+        q.normalize().conjugate()
+    } else {
+        fallback
+    }
+}
+
+fn sample_quat_keys(keys: &[(f32, Quat)], t: f32) -> Quat {
+    if keys.len() == 1 || t <= keys[0].0 {
+        return keys[0].1;
+    }
+    for win in keys.windows(2) {
+        let (t0, q0) = win[0];
+        let (t1, q1) = win[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1e-5);
+            let alpha = ((t - t0) / span).clamp(0.0, 1.0);
+            let q1_aligned = if q0.dot(q1) < 0.0 { -q1 } else { q1 };
+            return q0.slerp(q1_aligned, alpha).normalize();
+        }
+    }
+    keys.last().map(|k| k.1).unwrap_or(Quat::IDENTITY)
+}
+
+fn sample_vec3_keys(keys: &[(f32, Vec3)], t: f32) -> Vec3 {
+    if keys.len() == 1 || t <= keys[0].0 {
+        return keys[0].1;
+    }
+    for win in keys.windows(2) {
+        let (t0, v0) = win[0];
+        let (t1, v1) = win[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1e-5);
+            let alpha = ((t - t0) / span).clamp(0.0, 1.0);
+            return v0.lerp(v1, alpha);
+        }
+    }
+    keys.last().map(|k| k.1).unwrap_or(Vec3::ZERO)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_animated_rig(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    spawn_sbx_animated_rig_inner(
+        commands, parent, transform, model, lod, false, None, vfs, textures, meshes, materials,
+        images,
+    )
+    .map(|(root, _)| root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_ambient_prop(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    spawn_sbx_animated_rig_inner(
+        commands, parent, transform, model, lod, true, None, vfs, textures, meshes, materials,
+        images,
+    )
+    .map(|(root, _)| root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_gate_prop(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    prop_id: u32,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    spawn_sbx_animated_rig_inner(
+        commands,
+        parent,
+        transform,
+        model,
+        lod,
+        true,
+        Some(prop_id),
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )
+    .map(|(root, _)| root)
+}
+
+/// Mount one retail arm under the local car. Return the animated POF entity
+/// so a flash inherits the gun, hand and arm transforms even during recoil.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle_pov_handgun(
+    commands: &mut Commands,
+    vehicle: Entity,
+    eye: Vec3,
+    side: HandgunSide,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    let file = match side {
+        HandgunSide::Left => "l_vshtta.sbx",
+        HandgunSide::Right => "r_vshtta.sbx",
+    };
+    let mut model = SbxModel::parse(&vfs.read_bytes(file)?)?;
+    let muzzle = model
+        .find_node("POF")
+        .ok_or_else(|| RenderError::MissingAsset(format!("{file} POF")))?;
+    // The v8 rig omits the hold between frames 19 and 22. Its hand
+    // track even starts mid-kick. Restore the arm and wrist at frame 21
+    // from their final rest keys to prevent recoil bleeding into the draw.
+    if side == HandgunSide::Right {
+        for name in ["arm", "hand"] {
+            if let Some(index) = model.find_node(name)
+                && let Some(SbxNodeAnim::Transform { rotations, .. }) =
+                    model.nodes[index].animations.first_mut()
+                && let Some(mut rest) = rotations.last().cloned()
+            {
+                rest.time = 0.7;
+                let hold = rotations.partition_point(|key| key.time < rest.time);
+                rotations.insert(hold, rest);
+            }
+        }
+    }
+    let (root, nodes) = spawn_sbx_animated_rig_inner(
+        commands,
+        Some(vehicle),
+        Transform::from_translation(eye),
+        &model,
+        ModelLod::Lod1,
+        false,
+        None,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )?;
+    commands
+        .entity(root)
+        .insert((VehiclePovHandgunRig { side }, Visibility::Hidden));
+    Ok(nodes[muzzle])
+}
+
+/// The DLL holds both arms at 0x3f2aaab0 seconds (0x1007ae09), then
+/// plays the remainder of each clip on a shot. Their durations differ.
+pub const HANDGUN_READY: f32 = 2.0 / 3.0;
+
+pub fn sample_vehicle_handgun(node: &SbxAnimatedNode, draw: f32, recoil: f32) -> Transform {
+    let Some(clip) = node.clips.first() else {
+        return node.base_transform;
+    };
+    let t = HANDGUN_READY * draw + (clip.duration - HANDGUN_READY) * recoil;
+    sample_sbx_at(clip, t, node.base_transform)
+}
+
+fn rig_parents(model: &SbxModel) -> Vec<Option<usize>> {
+    let mut parents = vec![None; model.nodes.len()];
+    for (i, node) in model.nodes.iter().enumerate() {
+        let mut child = node.first_child;
+        while let Some(j) = child {
+            if parents[j].is_some() {
+                break;
+            }
+            parents[j] = Some(i);
+            child = model.nodes[j].next_sibling;
+        }
+    }
+    for (i, node) in model.nodes.iter().enumerate() {
+        parents[i] = parents[i].or(node.parent);
+    }
+    // Do not install a cyclic ChildOf relationship from a malformed asset.
+    for i in 0..parents.len() {
+        let mut current = parents[i];
+        for _ in 0..parents.len() {
+            let Some(j) = current else { break };
+            if i == j {
+                parents[i] = None;
+                break;
+            }
+            current = parents[j];
+        }
+    }
+    parents
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_sbx_animated_rig_inner(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    tag_ambient_prop: bool,
+    gate_prop_id: Option<u32>,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<(Entity, Vec<Entity>)> {
+    let root = match parent {
+        Some(p) => commands
+            .spawn((transform, Visibility::default(), ChildOf(p)))
+            .id(),
+        None => commands.spawn((transform, Visibility::default())).id(),
+    };
+
+    let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
+    let mut mat_uv = Vec::with_capacity(model.materials.len());
+    for mat in &model.materials {
+        let std_mat = if tag_ambient_prop {
+            let is_env_gloss =
+                (mat.flags & MAT_FLAG_ENV_MAP) != 0 && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
+            let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+            let role = if is_env_gloss {
+                TextureRole::VehiclePaint
+            } else {
+                TextureRole::Prop
+            };
+            let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
+                textures
+                    .load(tex_name, role, vfs, images)
+                    .map(|(h, a)| (Some(h), a))
+                    .unwrap_or((None, false))
+            } else {
+                (None, false)
+            };
+            let enhanced = textures.enhanced_lighting && !is_self_lit;
+            let normal_map_texture = if enhanced && tex_handle.is_some() {
+                let strength = if is_env_gloss { 0.85 } else { 1.85 };
+                mat.texture_name
+                    .as_deref()
+                    .and_then(|name| textures.load_normal_map(name, role, strength, vfs, images))
+            } else {
+                None
+            };
+            let diffuse_sum = mat.diffuse[0] + mat.diffuse[1] + mat.diffuse[2];
+            let base_color = if tex_handle.is_some() && diffuse_sum < 0.05 {
+                Color::WHITE
+            } else if diffuse_sum < 0.05 {
+                Color::srgb(0.6, 0.6, 0.6)
+            } else {
+                Color::srgb(
+                    mat.diffuse[0].clamp(0.0, 1.0),
+                    mat.diffuse[1].clamp(0.0, 1.0),
+                    mat.diffuse[2].clamp(0.0, 1.0),
+                )
+            };
+            let alpha_mode =
+                if !is_env_gloss && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
+                    AlphaMode::Mask(0.45)
+                } else {
+                    AlphaMode::Opaque
+                };
+            let double_sided = (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
+            StandardMaterial {
+                base_color,
+                base_color_texture: tex_handle,
+                normal_map_texture,
+                perceptual_roughness: match (is_env_gloss, enhanced) {
+                    (true, true) => 0.20,
+                    (true, false) => 0.34,
+                    (false, true) => prop_roughness(mat),
+                    (false, false) => 0.78,
+                },
+                metallic: match (is_env_gloss, enhanced) {
+                    (true, true) => 0.42,
+                    (true, false) => 0.22,
+                    (false, true) => 0.0,
+                    (false, false) => 0.05,
+                },
+                unlit: is_self_lit,
+                alpha_mode,
+                double_sided,
+                cull_mode: if double_sided {
+                    None
+                } else {
+                    Some(bevy::render::render_resource::Face::Back)
+                },
+                ..default()
+            }
+        } else {
+            let wants_alpha_test = (mat.flags & MAT_FLAG_ALPHA_TEST) != 0;
+            let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
+                let role = if wants_alpha_test {
+                    TextureRole::Prop
+                } else {
+                    TextureRole::VehiclePaint
+                };
+                textures
+                    .load(tex_name, role, vfs, images)
+                    .map(|(h, a)| (Some(h), a))
+                    .unwrap_or((None, false))
+            } else {
+                (None, false)
+            };
+            let alpha_mode = if wants_alpha_test && has_alpha {
+                AlphaMode::Mask(0.45)
+            } else {
+                AlphaMode::Opaque
+            };
+            StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: tex_handle,
+                perceptual_roughness: 0.72,
+                metallic: 0.05,
+                alpha_mode,
+                double_sided: (mat.flags & MAT_FLAG_TWO_SIDED) != 0,
+                ..default()
+            }
+        };
+        mat_handles.push(materials.add(std_mat));
+        mat_uv.push(uv_offsets(mat));
+    }
+    let fallback_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.7, 0.7, 0.7),
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+
+    // An SBX child may precede its parent. In all four pedestrian rigs the
+    // final Old_Lod_Object cancels skel_total's lateral and backward travel.
+    let parents = rig_parents(model);
+    let node_entities: Vec<_> = model
+        .nodes
+        .iter()
+        .map(|_| commands.spawn_empty().id())
+        .collect();
+    for (idx, node) in model.nodes.iter().enumerate() {
+        let local_tf = safe_transform_from_mat4(mat4_from_d3d_rows(&node.local_transform));
+        let clips: Vec<SbxAnimClip> = node
+            .animations
+            .iter()
+            .filter_map(|anim| match anim {
+                SbxNodeAnim::Transform {
+                    duration,
+                    rotations,
+                    positions,
+                    scales,
+                    ..
+                } => Some(SbxAnimClip {
+                    duration: *duration,
+                    rotations: rotations
+                        .iter()
+                        .map(|k| (k.time, sbx_rotation(k.value, local_tf.rotation)))
+                        .collect(),
+                    positions: positions
+                        .iter()
+                        .map(|k| (k.time, Vec3::from_array(k.value)))
+                        .collect(),
+                    scales: scales
+                        .iter()
+                        .map(|k| (k.time, Vec3::from_array(k.value)))
+                        .collect(),
+                }),
+                SbxNodeAnim::VertexMorph { .. } => None,
+            })
+            .collect();
+
+        let parent_ent = parents[idx].map_or(root, |i| node_entities[i]);
+        let ent = node_entities[idx];
+        let mut ec = commands.entity(ent);
+        ec.insert((local_tf, Visibility::default(), ChildOf(parent_ent)));
+        if node.name.to_ascii_lowercase().contains("steering") {
+            ec.insert(VehicleSteeringWheel {
+                base_rotation: local_tf.rotation,
+            });
+        }
+        if !clips.is_empty() {
+            ec.insert(SbxAnimatedNode {
+                rig_root: root,
+                handgun_joint: matches!(node.name.as_str(), "jnt18" | "jnt182" | "jnt28"),
+                clips,
+                base_transform: local_tf,
+            });
+            if let Some(prop_id) = gate_prop_id {
+                ec.insert(GateAnimNode { prop_id });
+            } else if tag_ambient_prop {
+                ec.insert(AmbientPropAnimNode);
+            }
+        }
+
+        if should_render_node(model, idx, lod)
+            && let Some(mesh) = &node.mesh
+        {
+            let mut by_mat: BTreeMap<u16, Vec<(usize, &SbxFace)>> = BTreeMap::new();
+            for (fi, face) in mesh.faces.iter().enumerate() {
+                by_mat
+                    .entry(face.material_index)
+                    .or_default()
+                    .push((fi, face));
+            }
+            for (mat_idx, faces) in by_mat {
+                let Some(bevy_mesh) = build_submesh(mesh, &faces) else {
+                    continue;
+                };
+                let mat_handle = mat_handles
+                    .get(mat_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_mat.clone());
+                let mut submesh = commands.spawn((
+                    Mesh3d(meshes.add(bevy_mesh)),
+                    MeshMaterial3d(mat_handle.clone()),
+                    Transform::IDENTITY,
+                    ChildOf(ent),
+                ));
+                if let Some(offsets) = mat_uv.get_mut(mat_idx as usize).and_then(Option::take) {
+                    submesh.insert(SbxUvAnim {
+                        offsets,
+                        material_handle: mat_handle,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok((root, node_entities))
+}
+
+pub fn resolve_sbx_bytes(geom_name: &str, vfs: &dyn VfsProvider) -> RenderResult<Vec<u8>> {
+    let low = geom_name.trim().to_ascii_lowercase();
+    let sbx_name = if let Some(stem) = low.strip_suffix(".six") {
+        format!("{stem}.sbx")
+    } else if low.ends_with(".sbx") {
+        low.clone()
+    } else {
+        format!("{low}.sbx")
+    };
+    if let Ok(bytes) = vfs.read_bytes(&sbx_name) {
+        return Ok(bytes);
+    }
+    if let Ok(bytes) = vfs.read_bytes(&low) {
+        return Ok(bytes);
+    }
+    Err(RenderError::MissingAsset(sbx_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_stf_object(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    stf: &ObjectDef,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Option<Entity>> {
+    let Some(first_geom) = stf.entity.geometry_files.first() else {
+        return Ok(None);
+    };
+    if first_geom.eq_ignore_ascii_case("a_spawn.six")
+        || first_geom.eq_ignore_ascii_case("a_spawn.sbx")
+    {
+        return Ok(None);
+    }
+    let bytes = resolve_sbx_bytes(first_geom, vfs)?;
+    let model = SbxModel::parse(&bytes)?;
+    let entity = spawn_sbx_model(
+        commands,
+        parent,
+        transform,
+        &model,
+        ModelLod::Lod1,
+        None,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )?;
+    Ok(Some(entity))
+}
+
+fn find_weapon_def(weapon_name: &str, vfs: &dyn VfsProvider) -> Option<WeaponDef> {
+    let target = weapon_name.trim();
+    for file in vfs.list_by_ext("wdf") {
+        if let Ok(bytes) = vfs.read_bytes(&file)
+            && let Ok(wdf) = parse_wdf(&decode_i82_text(&bytes))
+            && (wdf.id.eq_ignore_ascii_case(target) || wdf.name.eq_ignore_ascii_case(target))
+        {
+            return Some(wdf);
+        }
+    }
+    None
+}
+
+fn hardpoint_prefix(mount: &str) -> &'static str {
+    let low = mount.to_ascii_lowercase();
+    if low.contains("front") {
+        "gnf"
+    } else if low.contains("top") || low.contains("turret") || low.contains("roof") {
+        "gnt"
+    } else if low.contains("back") || low.contains("rear") {
+        "gnr"
+    } else if low.contains("drop") {
+        "gnd"
+    } else if low.contains("bump") {
+        "bump"
+    } else {
+        "gnt"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    vdf: &VehicleDef,
+    cdf: &ChassisDef,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    spawn_vehicle_with_lod(
+        commands,
+        parent,
+        transform,
+        vdf,
+        cdf,
+        ModelLod::Lod1,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle_with_lod(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    vdf: &VehicleDef,
+    cdf: &ChassisDef,
+    lod: ModelLod,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    let default_weapons: Vec<(String, String)> = vdf
+        .weapons
+        .iter()
+        .map(|w| (w.mount.clone(), w.name.clone()))
+        .collect();
+    spawn_vehicle_with_opts(
+        commands,
+        parent,
+        transform,
+        vdf,
+        cdf,
+        lod,
+        None,
+        &default_weapons,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle_with_opts(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    vdf: &VehicleDef,
+    cdf: &ChassisDef,
+    lod: ModelLod,
+    paint_override: Option<&str>,
+    active_weapons: &[(String, String)],
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    let body_geom = cdf
+        .entity
+        .geometry_files
+        .first()
+        .ok_or_else(|| RenderError::MissingAsset(format!("{} geometry", cdf.chassis.name)))?;
+    let body_bytes = resolve_sbx_bytes(body_geom, vfs)?;
+    let body_model = SbxModel::parse(&body_bytes)?;
+
+    let paint = if lod == ModelLod::Hulk {
+        None
+    } else {
+        paint_override
+            .or(vdf.paint.as_deref())
+            .or_else(|| cdf.chassis.stock_paint.as_ref().map(|p| p.file.as_str()))
+    };
+
+    let mut root_cmd = commands.spawn((transform, Visibility::default()));
+    if let Some(p) = parent {
+        root_cmd.insert(ChildOf(p));
+    }
+    let car_root = root_cmd.id();
+
+    let body_ent = spawn_sbx_model(
+        commands,
+        Some(car_root),
+        Transform::IDENTITY,
+        &body_model,
+        lod,
+        paint,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )?;
+    commands.entity(body_ent).insert(VehicleExteriorBody);
+
+    if lod == ModelLod::Hulk {
+        return Ok(car_root);
+    }
+
+    if (body_model.find_node("H_VPIT").is_some() || body_model.find_node("H_POV").is_some())
+        && let Ok(vpit_hood_ent) = spawn_sbx_model(
+            commands,
+            Some(car_root),
+            Transform::IDENTITY,
+            &body_model,
+            ModelLod::VpitHood,
+            paint,
+            vfs,
+            textures,
+            meshes,
+            materials,
+            images,
+        )
+    {
+        commands
+            .entity(vpit_hood_ent)
+            .insert((VehicleCockpitVpit, Visibility::Hidden));
+    }
+
+    if let Some(vpit_geom) = cdf.entity.geometry_files.get(1)
+        && let Ok(vpit_bytes) = resolve_sbx_bytes(vpit_geom, vfs)
+        && let Ok(vpit_model) = SbxModel::parse(&vpit_bytes)
+    {
+        let vpit_tf = find_vpit_handle(&body_model)
+            .map(|i| safe_transform_from_mat4(body_model.world_transform(i)))
+            .unwrap_or_default();
+        if let Ok(vpit_ent) = spawn_sbx_model(
+            commands,
+            Some(car_root),
+            vpit_tf,
+            &vpit_model,
+            ModelLod::All,
+            None,
+            vfs,
+            textures,
+            meshes,
+            materials,
+            images,
+        ) {
+            commands
+                .entity(vpit_ent)
+                .insert((VehicleCockpitVpit, Visibility::Hidden));
+            // cvpitdef.sbx supplies an empty mount under H_MOUNTS. The
+            // flattened cockpit path otherwise never spawns a steering wheel.
+            if let Some(i) = vpit_model.find_node("steeringwheel")
+                && vpit_model.nodes[i].mesh.is_none()
+            {
+                let mount = safe_transform_from_mat4(vpit_model.world_transform(i));
+                let wheel = commands
+                    .spawn((
+                        VehicleSteeringWheel {
+                            base_rotation: mount.rotation,
+                        },
+                        mount,
+                        Visibility::default(),
+                        ChildOf(vpit_ent),
+                    ))
+                    .id();
+                let rim = materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.085, 0.075, 0.07),
+                    perceptual_roughness: 0.65,
+                    ..default()
+                });
+                commands.spawn((
+                    Mesh3d(meshes.add(Torus::new(0.155, 0.185))),
+                    MeshMaterial3d(rim.clone()),
+                    Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                    ChildOf(wheel),
+                ));
+                let spoke = meshes.add(Cuboid::new(0.026, 0.17, 0.023));
+                for angle in [0.0, 2.0, -2.0] {
+                    let rotation = Quat::from_rotation_z(angle);
+                    commands.spawn((
+                        Mesh3d(spoke.clone()),
+                        MeshMaterial3d(rim.clone()),
+                        Transform::from_translation(rotation * Vec3::NEG_Y * 0.085)
+                            .with_rotation(rotation),
+                        ChildOf(wheel),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let (Some(wheel_geom), Some(wheels_group)) =
+        (cdf.chassis.wheels.first(), body_model.find_node("H_WHEELS"))
+        && let Ok(wheel_bytes) = resolve_sbx_bytes(wheel_geom, vfs)
+        && let Ok(wheel_model) = SbxModel::parse(&wheel_bytes)
+    {
+        for dummy_idx in body_model.children(wheels_group) {
+            let dummy_tf = safe_transform_from_mat4(body_model.world_transform(dummy_idx));
+            let is_front = dummy_tf.translation.z > 0.0;
+            let is_left = dummy_tf.translation.x >= 0.0;
+            let wheel_index = match (is_front, is_left) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+            if let Ok(wheel_entity) = spawn_sbx_model(
+                commands,
+                Some(car_root),
+                dummy_tf,
+                &wheel_model,
+                ModelLod::Wheel { left: is_left },
+                None,
+                vfs,
+                textures,
+                meshes,
+                materials,
+                images,
+            ) {
+                commands.entity(wheel_entity).insert(VehicleWheel {
+                    is_front,
+                    wheel_index,
+                    base_pos: dummy_tf.translation,
+                    base_rotation: dummy_tf.rotation,
+                });
+            }
+        }
+    }
+
+    if !active_weapons.is_empty()
+        && let Some(weapons_group) = body_model.find_node("H_WEAPONS")
+    {
+        let dummies: Vec<(String, Transform)> = body_model
+            .children(weapons_group)
+            .into_iter()
+            .map(|idx| {
+                (
+                    body_model.nodes[idx].name.to_ascii_lowercase(),
+                    safe_transform_from_mat4(body_model.world_transform(idx)),
+                )
+            })
+            .collect();
+        let mut used = vec![false; dummies.len()];
+
+        for (slot_index, (mount, wname)) in active_weapons.iter().enumerate() {
+            let Some(wdf) = find_weapon_def(wname, vfs) else {
+                continue;
+            };
+            let mount_low = mount.to_ascii_lowercase();
+            let prefix = hardpoint_prefix(mount);
+
+            // Wave 42B: center front bumpers (gbumper.sbx / gcarbide.sbx) cleanly across BUMPL/BUMPR
+            // instead of skewing both halves onto the left bumper dummy, and mount real 3D dropper
+            // models (gdoil/gdfire/gdmine/gdpspray.sbx) at GND1/GND2 hardpoints.
+            let (slot_idx, mount_tf) = if prefix == "bump" {
+                let left_i = dummies.iter().position(|(n, _)| n.contains("bumpl"));
+                let right_i = dummies.iter().position(|(n, _)| n.contains("bumpr"));
+                match (left_i, right_i) {
+                    (Some(li), Some(ri)) if !used[li] => {
+                        let mut tf = dummies[li].1;
+                        tf.translation =
+                            (dummies[li].1.translation + dummies[ri].1.translation) * 0.5;
+                        used[ri] = true;
+                        (Some(li), Some(tf))
+                    }
+                    _ => {
+                        let idx = dummies
+                            .iter()
+                            .enumerate()
+                            .find(|(i, (name, _))| !used[*i] && name.contains("bump"))
+                            .map(|(i, _)| i);
+                        (idx, idx.map(|i| dummies[i].1))
+                    }
+                }
+            } else {
+                let numbered = mount_low
+                    .chars()
+                    .find(char::is_ascii_digit)
+                    .map(|digit| format!("{prefix}{digit}"));
+                let idx = dummies
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, (name, _))| !used[*i] && name.contains(prefix))
+                    .min_by_key(|(_, (name, _))| {
+                        numbered.as_ref().is_some_and(|n| !name.contains(n))
+                    })
+                    .or_else(|| dummies.iter().enumerate().find(|(i, _)| !used[*i]))
+                    .map(|(i, _)| i);
+                (idx, idx.map(|i| dummies[i].1))
+            };
+
+            if let Some(si) = slot_idx
+                && let Some(tf) = mount_tf
+                && let Some(wgeom) = wdf.geometry_files.first()
+            {
+                let is_turret = wdf.yaw_rate.is_some() || mount_low.contains("turret");
+                let w_lod = if is_turret {
+                    ModelLod::WeaponTurret
+                } else if prefix == "gnt" {
+                    ModelLod::WeaponTop
+                } else {
+                    ModelLod::WeaponInternal
+                };
+                // All shipped Mortar loadouts use Top. The longer v8 clip
+                // contains only H_TOP. The WDF's v9 model also has H_INTERNAL
+                // and supplies both animations if the separate rig is missing.
+                let mortar = wdf.id.eq_ignore_ascii_case("Mortar");
+                let load = |name: &str| SbxModel::parse(&resolve_sbx_bytes(name, vfs).ok()?).ok();
+                let roof_rig = (mortar && w_lod == ModelLod::WeaponTop)
+                    .then(|| load("anim-gmortar.sbx"))
+                    .flatten()
+                    .filter(|model| model.find_node("GMOP11GN").is_some());
+                let Some(wmodel) = roof_rig.or_else(|| load(wgeom)) else {
+                    continue;
+                };
+                used[si] = true;
+                if mortar {
+                    let rig = spawn_sbx_animated_rig(
+                        commands,
+                        Some(car_root),
+                        tf,
+                        &wmodel,
+                        w_lod,
+                        vfs,
+                        textures,
+                        meshes,
+                        materials,
+                        images,
+                    )?;
+                    commands.entity(rig).insert(VehicleMortar { slot_index });
+                    continue;
+                }
+                if let Ok(went) = spawn_sbx_model(
+                    commands,
+                    Some(car_root),
+                    tf,
+                    &wmodel,
+                    w_lod,
+                    None,
+                    vfs,
+                    textures,
+                    meshes,
+                    materials,
+                    images,
+                ) && is_turret
+                {
+                    commands.entity(went).insert(VehicleWeaponTurret {
+                        slot_index,
+                        base_rotation: tf.rotation,
+                    });
+                }
+            }
+        }
+    }
+
+    // Real .sbx H_LOD1 / H_LIGHTS hardpoints:
+    // *BLGTL/*BLGTR -> lfhbrake.tga, *TLGTL/*TLGTR -> lfhtail.tga, *HLGTL/*HLGTR -> lfhhead.tga
+    let mut light_nodes: Vec<usize> = Vec::new();
+    for group_name in ["H_LOD1", "H_LIGHTS"] {
+        if let Some(grp) = body_model.find_node(group_name) {
+            for ci in body_model.children(grp) {
+                let nl = body_model.nodes[ci].name.to_ascii_lowercase();
+                if nl.contains("blgt")
+                    || nl.contains("tlgt")
+                    || nl.contains("hlgt")
+                    || nl.contains("clgt")
+                {
+                    light_nodes.push(ci);
+                }
+            }
+        }
+    }
+    if !light_nodes.is_empty() {
+        let brake_tex = textures
+            .load("lfhbrake.tga", TextureRole::Prop, vfs, images)
+            .map(|(h, _)| h);
+        let tail_tex = textures
+            .load("lfhtail.tga", TextureRole::Prop, vfs, images)
+            .map(|(h, _)| h);
+        let head_tex = textures
+            .load("lfhhead.tga", TextureRole::Prop, vfs, images)
+            .map(|(h, _)| h);
+        let red_flare_tex = textures
+            .load("lffred.tga", TextureRole::Prop, vfs, images)
+            .map(|(h, _)| h)
+            .or_else(|| head_tex.clone());
+        let white_flare_tex = textures
+            .load("lffwhite.tga", TextureRole::Prop, vfs, images)
+            .map(|(h, _)| h)
+            .or_else(|| head_tex.clone());
+
+        let brake_quad = meshes.add(Rectangle::new(0.46, 0.46));
+        let tail_quad = meshes.add(Rectangle::new(0.32, 0.32));
+        let head_quad = meshes.add(Rectangle::new(0.54, 0.54));
+
+        let brake_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.85, 0.75, 0.95),
+            base_color_texture: brake_tex,
+            emissive: LinearRgba::rgb(3.2, 0.45, 0.15),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let tail_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(0.95, 0.35, 0.30, 0.55),
+            base_color_texture: tail_tex,
+            emissive: LinearRgba::rgb(0.85, 0.08, 0.05),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let beam_tex = textures
+            .load("litebeam.tga", TextureRole::Prop, vfs, images)
+            .map(|(h, _)| h);
+        // Retail DLL 0x10057a7e / 0x101136c0 (V1): litebeam.tga headlight light-cone texture.
+        // Exact retail cone dimensions/blend are NR; this crossed-quad frustum approximates the cone.
+        let beam_mesh = meshes.add(build_headlight_beam_mesh());
+        let beam_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.96, 0.84, 0.42),
+            base_color_texture: beam_tex,
+            emissive: LinearRgba::rgb(1.4, 1.32, 1.05),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let head_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.98, 0.90, 0.95),
+            base_color_texture: head_tex.clone(),
+            emissive: LinearRgba::rgb(3.5, 3.3, 2.8),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let cop_red_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.22, 0.18, 0.96),
+            base_color_texture: red_flare_tex,
+            emissive: LinearRgba::rgb(8.0, 0.6, 0.4),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let cop_blue_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(0.18, 0.45, 1.0, 0.96),
+            base_color_texture: white_flare_tex,
+            emissive: LinearRgba::rgb(0.5, 2.2, 8.5),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+
+        for child_idx in light_nodes {
+            let name_low = body_model.nodes[child_idx].name.to_ascii_lowercase();
+            let pos = body_model.world_transform(child_idx).w_axis.truncate();
+            if !pos.is_finite() {
+                continue;
+            }
+            if name_low.contains("blgt") {
+                commands.spawn((
+                    VehicleBrakeLight,
+                    Mesh3d(brake_quad.clone()),
+                    MeshMaterial3d(brake_mat.clone()),
+                    Transform::from_translation(pos - Vec3::Z * 0.05),
+                    Visibility::Hidden,
+                    ChildOf(car_root),
+                ));
+            } else if name_low.contains("tlgt") {
+                commands.spawn((
+                    Mesh3d(tail_quad.clone()),
+                    MeshMaterial3d(tail_mat.clone()),
+                    Transform::from_translation(pos - Vec3::Z * 0.04),
+                    ChildOf(car_root),
+                ));
+            } else if name_low.contains("hlgt") {
+                commands.spawn((
+                    VehicleHeadlightFlare,
+                    Mesh3d(head_quad.clone()),
+                    MeshMaterial3d(head_mat.clone()),
+                    Transform::from_translation(pos + Vec3::Z * 0.05),
+                    Visibility::Hidden,
+                    ChildOf(car_root),
+                ));
+                commands.spawn((
+                    VehicleHeadlightFlare,
+                    Mesh3d(beam_mesh.clone()),
+                    MeshMaterial3d(beam_mat.clone()),
+                    Transform::from_translation(pos + Vec3::Z * 0.08)
+                        .with_rotation(Quat::from_rotation_x(0.06)),
+                    Visibility::Hidden,
+                    ChildOf(car_root),
+                ));
+            } else if name_low.contains("clgt") {
+                let is_red = name_low.ends_with('r');
+                commands.spawn((
+                    VehiclePoliceLight { is_red },
+                    Mesh3d(head_quad.clone()),
+                    MeshMaterial3d(if is_red {
+                        cop_red_mat.clone()
+                    } else {
+                        cop_blue_mat.clone()
+                    }),
+                    Transform::from_translation(pos + Vec3::Y * 0.08),
+                    Visibility::Hidden,
+                    ChildOf(car_root),
+                ));
+            }
+        }
+    }
+
+    // Real 1999 ground contact drop-shadow from shadowmp.tga
+    if let Some((shadow_tex, _)) = textures.load("shadowmp.tga", TextureRole::Prop, vfs, images) {
+        let mut smin = Vec3::splat(f32::INFINITY);
+        let mut smax = Vec3::splat(f32::NEG_INFINITY);
+        for (ni, node) in body_model.nodes.iter().enumerate() {
+            if !should_render_node(&body_model, ni, ModelLod::Lod1) {
+                continue;
+            }
+            let Some(mesh) = &node.mesh else {
+                continue;
+            };
+            let m = body_model.world_transform(ni);
+            for &v in &mesh.vertices {
+                let p = m.transform_point3(Vec3::from_array(v));
+                if p.is_finite() {
+                    smin = smin.min(p);
+                    smax = smax.max(p);
+                }
+            }
+        }
+        if smin.is_finite() && smax.is_finite() {
+            let sw = ((smax.x - smin.x) * 1.18).clamp(1.6, 4.5);
+            let sl = ((smax.z - smin.z) * 1.12).clamp(2.4, 11.5);
+            let shadow_mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(0.0, 0.0, 0.0, 0.55),
+                base_color_texture: Some(shadow_tex),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            commands.spawn((
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(sw, sl))),
+                MeshMaterial3d(shadow_mat),
+                Transform::from_xyz(0.0, 0.04, (smin.z + smax.z) * 0.5),
+                ChildOf(car_root),
+            ));
+        }
+    }
+
+    Ok(car_root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle_chunks(
+    commands: &mut Commands,
+    parent: Entity,
+    car_transform: Transform,
+    cdf: &ChassisDef,
+    paint_override: Option<&str>,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Vec<(Entity, Vec3)>> {
+    let body_geom = cdf
+        .entity
+        .geometry_files
+        .first()
+        .ok_or_else(|| RenderError::MissingAsset(format!("{} geometry", cdf.chassis.name)))?;
+    let body_bytes = resolve_sbx_bytes(body_geom, vfs)?;
+    let model = SbxModel::parse(&body_bytes)?;
+
+    let paint =
+        paint_override.or_else(|| cdf.chassis.stock_paint.as_ref().map(|p| p.file.as_str()));
+    let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
+    for (mat_idx, mat) in model.materials.iter().enumerate() {
+        let is_paint = paint.is_some()
+            && (mat_idx == 0
+                || mat
+                    .texture_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".tga")));
+        let tex = if is_paint {
+            textures
+                .load(paint.unwrap(), TextureRole::VehiclePaint, vfs, images)
+                .map(|(h, _)| h)
+        } else if let Some(tn) = &mat.texture_name {
+            textures
+                .load(tn, TextureRole::VehiclePaint, vfs, images)
+                .map(|(h, _)| h)
+        } else {
+            None
+        };
+        mat_handles.push(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.45, 0.42, 0.40),
+            base_color_texture: tex,
+            perceptual_roughness: 0.78,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        }));
+    }
+    let fallback_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.25, 0.22, 0.20),
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+
+    let car_mat = car_transform.to_matrix();
+    let mut chunks = Vec::new();
+    for (node_idx, node) in model.nodes.iter().enumerate() {
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
+        let ancestors = ancestor_names(&model, node_idx);
+        if !ancestors.iter().any(|n| n.eq_ignore_ascii_case("H_CHUNK")) {
+            continue;
+        }
+        let world_tf = safe_transform_from_mat4(car_mat * model.world_transform(node_idx));
+        let mut by_mat: BTreeMap<u16, Vec<(usize, &SbxFace)>> = BTreeMap::new();
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            by_mat
+                .entry(face.material_index)
+                .or_default()
+                .push((fi, face));
+        }
+        let chunk_root = commands
+            .spawn((world_tf, Visibility::default(), ChildOf(parent)))
+            .id();
+        for (mat_idx, faces) in by_mat {
+            let Some(bevy_mesh) = build_submesh(mesh, &faces) else {
+                continue;
+            };
+            let mh = mat_handles
+                .get(mat_idx as usize)
+                .cloned()
+                .unwrap_or_else(|| fallback_mat.clone());
+            commands.spawn((
+                Mesh3d(meshes.add(bevy_mesh)),
+                MeshMaterial3d(mh),
+                Transform::IDENTITY,
+                ChildOf(chunk_root),
+            ));
+        }
+        chunks.push((chunk_root, world_tf.translation));
+    }
+    Ok(chunks)
+}
+
+/// Crossed-quad forward light cone extending along +Z for retail `litebeam.tga` headlights (V1).
+/// `litebeam.tga` is bright across the vertical midline and tapers toward u=1; vertex colors fade
+/// cleanly to black at the far end so additive blending shows no hard cutoff.
+fn build_headlight_beam_mesh() -> Mesh {
+    let z0 = 0.0_f32;
+    let z1 = 11.5_f32;
+    let w0 = 0.16_f32;
+    let w1 = 1.45_f32;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(8);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(8);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(8);
+    let mut indices: Vec<u32> = Vec::with_capacity(12);
+
+    // Horizontal fan quad
+    positions.extend_from_slice(&[[-w0, 0.0, z0], [w0, 0.0, z0], [w1, 0.0, z1], [-w1, 0.0, z1]]);
+    normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 4]);
+    uvs.extend_from_slice(&[[0.05, 0.0], [0.05, 1.0], [0.95, 1.0], [0.95, 0.0]]);
+    colors.extend_from_slice(&[
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]);
+    indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+
+    // Vertical fan quad
+    positions.extend_from_slice(&[
+        [0.0, -w0, z0],
+        [0.0, w0, z0],
+        [0.0, w1 * 0.72, z1],
+        [0.0, -w1 * 0.72, z1],
+    ]);
+    normals.extend_from_slice(&[[1.0, 0.0, 0.0]; 4]);
+    uvs.extend_from_slice(&[[0.05, 0.0], [0.05, 1.0], [0.95, 1.0], [0.95, 0.0]]);
+    colors.extend_from_slice(&[
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]);
+    indices.extend_from_slice(&[4, 5, 6, 4, 6, 7]);
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i82_vfs::LocalDirProvider;
+    use std::path::Path;
+
+    #[test]
+    fn channels_share_a_clock_and_missing_channels_keep_the_bind_pose() {
+        let base = Transform::from_xyz(3.0, 1.0, 2.0).with_scale(Vec3::splat(2.0));
+        let end = Quat::from_rotation_y(1.0);
+        let mut clip = SbxAnimClip {
+            duration: 1.0,
+            rotations: vec![(0.0, Quat::IDENTITY), (1.0, -end)],
+            positions: vec![],
+            scales: vec![],
+        };
+        let open = sample_sbx_clip_clamped(&clip, 1.0, base);
+        assert!(open.rotation.dot(end).abs() > 0.9999);
+        assert_eq!(open.translation, base.translation);
+        assert_eq!(open.scale, base.scale);
+        assert_eq!(sample_sbx_clip(&clip, 1.0, base).rotation, Quat::IDENTITY);
+        clip.positions = vec![(0.0, Vec3::ZERO), (2.0, Vec3::X)];
+        let midway = sample_sbx_clip(&clip, 1.0, base);
+        assert!(midway.rotation.dot(end).abs() > 0.9999);
+        assert_eq!(midway.translation, Vec3::X * 0.5);
+        clip.rotations.clear();
+        assert_eq!(
+            sample_sbx_clip_clamped(&clip, 2.0, open).rotation,
+            open.rotation
+        );
+    }
+
+    #[test]
+    fn flashing_uv_keys_keep_holds_and_return_to_the_first_frame() {
+        let keys = [
+            (0.0, Vec2::ZERO),
+            (0.25, Vec2::ZERO),
+            (0.5, Vec2::Y),
+            (1.0, Vec2::ZERO),
+        ];
+        assert_eq!(sample_uv_offsets(&keys, 0.125), Vec2::ZERO);
+        assert_eq!(sample_uv_offsets(&keys, 1.5), Vec2::Y);
+        assert_eq!(sample_uv_offsets(&keys, 2.0), Vec2::ZERO);
+    }
+
+    #[test]
+    fn retail_vehicle_handguns_mount_under_the_car_and_kick_at_the_muzzle() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut world = World::new();
+        let car = world.spawn_empty().id();
+        let eye = Vec3::new(0.35, 1.45, -0.21);
+        let mut textures = TextureCache::new();
+        let mut meshes = Assets::default();
+        let mut materials = Assets::default();
+        let mut images = Assets::default();
+        for (side, sign) in [(HandgunSide::Left, 1.0), (HandgunSide::Right, -1.0)] {
+            let muzzle = spawn_vehicle_pov_handgun(
+                &mut world.commands(),
+                car,
+                eye,
+                side,
+                &vfs,
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .unwrap();
+            world.flush();
+            let root = world.get::<SbxAnimatedNode>(muzzle).unwrap().rig_root;
+            assert_eq!(world.get::<ChildOf>(root).unwrap().parent(), car);
+            assert_eq!(world.get::<Transform>(root).unwrap().translation, eye);
+            assert_eq!(world.get::<VehiclePovHandgunRig>(root).unwrap().side, side);
+            assert_eq!(world.get::<Visibility>(root), Some(&Visibility::Hidden));
+
+            let point = |draw, recoil| {
+                let mut p = Vec3::ZERO;
+                let mut entity = muzzle;
+                while entity != root {
+                    let tf = if let Some(node) = world.get::<SbxAnimatedNode>(entity) {
+                        assert!(!node.clips.is_empty());
+                        sample_vehicle_handgun(node, draw, recoil)
+                    } else {
+                        *world.get::<Transform>(entity).unwrap()
+                    };
+                    p = tf.transform_point(p);
+                    entity = world.get::<ChildOf>(entity).unwrap().parent();
+                }
+                p
+            };
+            let ready = point(1.0, 0.0);
+            assert!(point(0.0, 0.0).y < -0.5);
+            assert!(ready.x * sign > 0.4, "{side:?}: {ready:?}");
+            assert!(point(1.0, 0.4).y > ready.y + 0.15);
+            assert!(point(1.0, 1.0).distance(ready) < 0.001);
+        }
+        assert!(!meshes.is_empty());
+        assert!(textures.missing.is_empty());
+    }
+
+    #[test]
+    fn retail_rigs_keep_the_late_parent_and_match_d3d_bind_rotation() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        for file in ["taurus.sbx", "skye.sbx", "dickie.sbx", "sheriff.sbx"] {
+            let model = SbxModel::parse(&vfs.read_bytes(file).unwrap()).unwrap();
+            let parents = rig_parents(&model);
+            let skeleton = model.find_node("skel_total").unwrap();
+            let correction = model.find_node("Old_Lod_Object").unwrap();
+            assert_eq!(parents[skeleton], Some(correction));
+            let thigh = &model.nodes[model.find_node("jnt32").unwrap()];
+            let bind = safe_transform_from_mat4(mat4_from_d3d_rows(&thigh.local_transform));
+            // Clip 0 starts in each character's own bind pose. Forward clip 6
+            // shares Taurus's thigh keys even on rigs with a different bind.
+            let SbxNodeAnim::Transform { rotations, .. } = &thigh.animations[0] else {
+                panic!()
+            };
+            let bind_key = sbx_rotation(rotations[0].value, Quat::IDENTITY);
+            assert!(bind_key.dot(bind.rotation).abs() > 0.9999, "{file}");
+
+            let SbxNodeAnim::Transform { rotations, .. } = &thigh.animations[6] else {
+                panic!()
+            };
+            let start = sbx_rotation(rotations[0].value, Quat::IDENTITY);
+            assert!(
+                rotations
+                    .iter()
+                    .any(|k| start.dot(sbx_rotation(k.value, start)).abs() < 0.95),
+                "{file} clip 6 should move the thigh"
+            );
+            for clip in [4, 5, 7] {
+                let travel = |index: usize| {
+                    let SbxNodeAnim::Transform { positions, .. } =
+                        &model.nodes[index].animations[clip]
+                    else {
+                        panic!()
+                    };
+                    Vec3::from_array(positions.last().unwrap().value)
+                        - Vec3::from_array(positions[0].value)
+                };
+                assert!(
+                    (travel(skeleton) + travel(correction)).length() < 0.05,
+                    "{file} clip {clip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn colightn_lod1_skips_lod2_lod3_hulk_chunk_vpit() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("colightn.sbx").unwrap()).unwrap();
+        let kept: Vec<&str> = (0..model.nodes.len())
+            .filter(|&i| should_render_node(&model, i, ModelLod::Lod1))
+            .map(|i| model.nodes[i].name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["COL11_BDY"]);
+    }
+
+    #[test]
+    fn colightn_vpit_hood_renders_only_h_vpit_hood() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("colightn.sbx").unwrap()).unwrap();
+        let kept: Vec<&str> = (0..model.nodes.len())
+            .filter(|&i| should_render_node(&model, i, ModelLod::VpitHood))
+            .map(|i| model.nodes[i].name.as_str())
+            .collect();
+        assert_eq!(kept, vec!["Hood"]);
+
+        // Also verify spawn_vehicle_with_opts spawns a hidden painted VpitHood child.
+        let vdf = i82_formats::ascii::parse_vdf(&decode_i82_text(
+            &vfs.read_bytes("litstock.vdf").unwrap(),
+        ))
+        .unwrap();
+        let cdf = i82_formats::ascii::parse_cdf(&decode_i82_text(
+            &vfs.read_bytes("colightn.cdf").unwrap(),
+        ))
+        .unwrap();
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        let mut textures = TextureCache::new();
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                    let mut commands = world.commands();
+                    spawn_vehicle_with_opts(
+                        &mut commands,
+                        None,
+                        Transform::IDENTITY,
+                        &vdf,
+                        &cdf,
+                        ModelLod::Lod1,
+                        None,
+                        &[],
+                        &vfs,
+                        &mut textures,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    )
+                    .expect("spawn_vehicle_with_opts should succeed");
+                });
+            });
+        });
+        world.flush();
+
+        let vpit_hidden_count = world
+            .query::<(&VehicleCockpitVpit, &Visibility)>()
+            .iter(&world)
+            .filter(|(_, vis)| **vis == Visibility::Hidden)
+            .count();
+        assert!(
+            vpit_hidden_count >= 2,
+            "expected both H_VPIT/Hood and cvpitdef.sbx tagged (VehicleCockpitVpit, Visibility::Hidden), got {vpit_hidden_count}"
+        );
+    }
+
+    #[test]
+    fn aaeptwr1_dead_lod_renders_h_dead_ruins() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("aaeptwr1.sbx").unwrap()).unwrap();
+        let kept: Vec<&str> = (0..model.nodes.len())
+            .filter(|&i| should_render_node(&model, i, ModelLod::Dead))
+            .map(|i| model.nodes[i].name.as_str())
+            .collect();
+        assert!(
+            !kept.is_empty(),
+            "aaeptwr1.sbx should render H_DEAD ruin meshes"
+        );
+        assert!(
+            kept.iter().any(|n| n.eq_ignore_ascii_case("DTowerBase1")),
+            "expected DTowerBase1 in H_DEAD ruins, got {kept:?}"
+        );
+        assert!(
+            !kept.iter().any(|n| n.eq_ignore_ascii_case("TowerBase")),
+            "H_DEAD should exclude intact H_LOD1 TowerBase, got {kept:?}"
+        );
+    }
+
+    #[test]
+    fn cockpit_gauge_mesh_crops_width_and_u_accurately() {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.372, 0.016, 0.0],
+                [-0.372, 0.016, 0.0],
+                [-0.372, -0.016, 0.0],
+                [0.372, -0.016, 0.0],
+            ],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        );
+
+        update_cockpit_gauge_mesh(&mut mesh, 0.372, -0.372, 0.5);
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing positions");
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing uvs");
+        };
+        assert!((pos[0][0] - 0.372).abs() < 1e-5);
+        assert!(
+            pos[1][0].abs() < 1e-5,
+            "half width expected 0.0, got {}",
+            pos[1][0]
+        );
+        assert!(
+            (uvs[1][0] - 0.5).abs() < 1e-5,
+            "u expected 0.5, got {}",
+            uvs[1][0]
+        );
+        assert!((uvs[0][0] - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn lisbon_camera_vpit_handle_prefix_and_csx420xn_hood() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        for name in ["calisbon.sbx", "cccameon.sbx"] {
+            let model = SbxModel::parse(&vfs.read_bytes(name).unwrap()).unwrap();
+            let idx = find_vpit_handle(&model)
+                .unwrap_or_else(|| panic!("{name} should match H_VPITHANDLE* prefix"));
+            let tf = safe_transform_from_mat4(model.world_transform(idx));
+            assert!(
+                tf.scale.x < 0.85,
+                "{name} H_VPITHANDLE* should have cockpit scale < 0.85, got {:?}",
+                tf.scale
+            );
+        }
+        let sx = SbxModel::parse(&vfs.read_bytes("csx420xn.sbx").unwrap()).unwrap();
+        let vpit_kept: Vec<&str> = (0..sx.nodes.len())
+            .filter(|&i| should_render_node(&sx, i, ModelLod::VpitHood))
+            .map(|i| sx.nodes[i].name.as_str())
+            .collect();
+        assert!(
+            !vpit_kept.is_empty(),
+            "csx420xn.sbx should render Hood under H_POV in ModelLod::VpitHood"
+        );
+    }
+
+    #[test]
+    fn cockpit_panel_compositors_draw_selected_lamp_ammo_and_mirrored_radar_blip() {
+        let mut wpn_dst = vec![0u8; 128 * 128 * 4];
+        let base_wpn = vec![20u8; 128 * 128 * 4];
+        let icons = std::collections::HashMap::new();
+        composite_cockpit_weapons_panel(
+            &mut wpn_dst,
+            &base_wpn,
+            &icons,
+            &icons,
+            &[(0, true, 1.0)],
+            &[(2, true, 0.5)],
+        );
+        // Row 0 selected cyan lamp at (13, 13)
+        let li = (13 * 128 + 13) * 4;
+        assert!(
+            wpn_dst[li + 1] > 200 && wpn_dst[li + 2] > 200,
+            "cyan lamp should be lit"
+        );
+        // Row 0 green ammo box at (77, 13)
+        let ai = (13 * 128 + 77) * 4;
+        assert!(wpn_dst[ai + 1] > 180, "green ammo box should be filled");
+
+        // Radar blip at rel_x = +0.5 (right) maps to x = 32 - 13 = 19 (u=1 is screen-left)
+        let mut rdr_dst = vec![0u8; 64 * 64 * 4];
+        let base_rdr = vec![0u8; 64 * 64 * 4];
+        composite_cockpit_radar_panel(
+            &mut rdr_dst,
+            &base_rdr,
+            0.0,
+            &[(0.5, 0.0, [255, 40, 40], true)],
+        );
+        let bi = (32 * 64 + 19) * 4;
+        assert_eq!(
+            [rdr_dst[bi], rdr_dst[bi + 1], rdr_dst[bi + 2]],
+            [255, 40, 40]
+        );
+    }
+}

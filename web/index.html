@@ -1,0 +1,1984 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Interstate '82 — DynaDyne 8200</title>
+<style>
+:root {
+  --bg: #07090e;
+  --panel: rgba(14, 18, 28, 0.96);
+  --line: #2b3a4f;
+  --text: #ece9df;
+  --muted: #8d94aa;
+  --amber: #ffb347;
+  --orange: #ff6a1a;
+  --cyan: #4fd8e8;
+  --ok: #5be87f;
+  --bad: #ff6b6b;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --display: "Bahnschrift", "DIN Alternate", "Avenir Next Condensed", "Roboto Condensed", "Arial Narrow", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.35 var(--display);
+}
+[hidden] { display: none !important; }
+
+.topbar {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 5px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--orange);
+  box-shadow: 0 0 18px rgba(255, 106, 26, 0.22), 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+#bar-body { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; }
+body.bar-collapsed #bar-body { display: none; }
+.brand {
+  margin: 0 4px 0 2px;
+  font-size: 14px;
+  font-weight: 700;
+  font-style: italic;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  background: linear-gradient(180deg, #fff3c4 0%, var(--amber) 45%, var(--orange) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.field { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; min-width: 0; }
+.field-label { color: var(--muted); font: 600 10px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
+button, select {
+  height: 25px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #121824;
+  color: var(--text);
+  font: 12px var(--display);
+  letter-spacing: 0.04em;
+}
+.topbar select { width: 126px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#team-select { width: 92px; }
+button { cursor: pointer; text-transform: uppercase; white-space: nowrap; }
+button:hover, select:hover { border-color: var(--amber); }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+#bar-toggle { width: 26px; padding: 0; color: var(--amber); }
+#bar-toggle::before {
+  content: "";
+  display: block;
+  width: 13px;
+  height: 2px;
+  margin: 0 auto;
+  background: currentColor;
+  box-shadow: 0 -4px 0 currentColor, 0 4px 0 currentColor;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 135px;
+  height: 25px;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #121824;
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+.chip::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.chip[data-state="hosted"]::before { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.chip[data-state="local"]::before { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+.chip[data-state="offline"]::before { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+.push { flex: 1; }
+#overlay-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--amber); font: 11px var(--mono); }
+
+.legend { position: relative; z-index: 2; padding: 10px 16px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.legend dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 5px 20px; margin: 0; }
+.legend dl div { display: flex; gap: 10px; align-items: baseline; }
+.legend dt { min-width: 96px; color: var(--amber); font: 600 11px var(--mono); text-transform: uppercase; }
+.legend dd { margin: 0; color: var(--muted); font-size: 12px; }
+
+.viewport { position: relative; flex: 1; min-height: 0; background: #000; }
+#i82-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+.card {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: linear-gradient(rgba(10, 11, 16, 0.92), rgba(10, 11, 16, 0.98)), #0a0b10;
+}
+.card > div { max-width: 540px; padding: 22px 26px 24px; background: var(--panel); border: 1px solid var(--line); border-top: 2px solid var(--orange); }
+.card h2 { margin: 0 0 10px; font-size: 18px; font-style: italic; letter-spacing: 0.14em; text-transform: uppercase; color: var(--amber); }
+.card p { margin: 0 0 10px; color: var(--muted); }
+.card pre { max-height: 180px; margin: 0 0 12px; padding: 10px; overflow: auto; background: #0a0c12; border: 1px solid var(--line); color: var(--bad); font: 11px/1.5 var(--mono); white-space: pre-wrap; }
+.card .actions { display: flex; gap: 10px; margin-top: 14px; }
+#fatal > div { border-top-color: var(--bad); }
+#fatal h2 { color: var(--bad); }
+.drop-veil {
+  position: absolute;
+  inset: 10px;
+  z-index: 8;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border: 2px dashed var(--cyan);
+  background: rgba(79, 216, 232, 0.1);
+  color: var(--cyan);
+  font: 700 15px var(--display);
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+
+.dd-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  padding: 10px;
+  background: radial-gradient(circle at center, rgba(10, 18, 28, 0.90), rgba(3, 6, 10, 0.97));
+  cursor: var(--dd-cursor, auto);
+}
+.dd-console {
+  position: relative;
+  width: min(960px, 98vw);
+  height: min(690px, calc(100vh - 58px));
+  border: 3px solid #3c658c;
+  border-radius: 6px;
+  background-color: #132537;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.9), inset 0 0 0 1px rgba(155, 210, 255, 0.25);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  cursor: var(--dd-cursor, auto);
+}
+.dd-overlay button,
+.dd-overlay select,
+.dd-overlay .dd-table tbody tr,
+.dd-overlay .dd-check-pill,
+.dd-overlay .tg-placed,
+.dd-result-overlay button {
+  cursor: var(--dd-cursor, pointer);
+}
+.dd-overlay .tg-part-item {
+  cursor: var(--dd-cursor, grab);
+}
+.dd-screen {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px 12px;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  min-height: 0;
+}
+.dd-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  padding: 5px 12px;
+  background: rgba(6, 12, 18, 0.88);
+  border: 1px solid #3f6e96;
+  color: #f6d574;
+  font: 700 14px var(--display);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.dd-header small { color: #6ce890; font: 600 11px var(--mono); letter-spacing: 0.08em; }
+.dd-bay {
+  background: rgba(6, 11, 17, 0.88);
+  border: 2px solid #2b4a66;
+  border-radius: 4px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.dd-pushbtn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  padding: 8px 10px;
+  background-color: #131922;
+  background-image: var(--dd-pushbtn-bg, linear-gradient(180deg, #1d2531 0%, #0d121a 100%));
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #3f5369;
+  border-radius: 3px;
+  color: #edf2f7;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  font: 700 12.5px var(--display);
+  letter-spacing: 0.06em;
+  text-align: left;
+  min-width: 0;
+}
+.dd-pushbtn::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #3d1414;
+  border: 1px solid #8a2c2c;
+  flex: none;
+}
+.dd-pushbtn:hover, .dd-pushbtn.active {
+  border-color: var(--amber);
+  color: #fff6cf;
+  background-image: var(--dd-pushbtn-hover, linear-gradient(180deg, #273242 0%, #111824 100%));
+}
+.dd-pushbtn:active {
+  background-image: var(--dd-pushbtn-active, linear-gradient(180deg, #141a23 0%, #090d13 100%));
+}
+.dd-pushbtn:hover::before, .dd-pushbtn.active::before { background: #ff3828; box-shadow: 0 0 10px #ff3828; }
+.dd-pushbtn small { margin-left: auto; color: var(--muted); font: 500 9.5px var(--mono); white-space: nowrap; }
+
+.dd-keys {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-top: 10px;
+  padding: 0 36px;
+}
+.dd-key {
+  height: 40px;
+  border-radius: 4px;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  font: 700 13px var(--display);
+  letter-spacing: 0.12em;
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+}
+.dd-key:hover { filter: brightness(1.07); }
+.dd-key:active { transform: translateY(1px); }
+.dd-key-red { background-color: #a61e1c; background-image: var(--dd-key-red-bg, none); border-color: #e2534d; }
+.dd-key-red:hover { background-image: var(--dd-key-red-hover, var(--dd-key-red-bg, none)); }
+.dd-key-red:active { background-image: var(--dd-key-red-active, var(--dd-key-red-bg, none)); }
+.dd-key-orange { background-color: #c45f12; background-image: var(--dd-key-orange-bg, none); border-color: #f39a3e; }
+.dd-key-orange:hover { background-image: var(--dd-key-orange-hover, var(--dd-key-orange-bg, none)); }
+.dd-key-orange:active { background-image: var(--dd-key-orange-active, var(--dd-key-orange-bg, none)); }
+.dd-key-blue { background-color: #195b9c; background-image: var(--dd-key-blue-bg, none); border-color: #4ea5f2; }
+.dd-key-blue:hover { background-image: var(--dd-key-blue-hover, var(--dd-key-blue-bg, none)); }
+.dd-key-blue:active { background-image: var(--dd-key-blue-active, var(--dd-key-blue-bg, none)); }
+.dd-key-green { background-color: #1d7f36; background-image: var(--dd-key-green-bg, none); border-color: #4be270; }
+.dd-key-green:hover { background-image: var(--dd-key-green-hover, var(--dd-key-green-bg, none)); }
+.dd-key-green:active { background-image: var(--dd-key-green-active, var(--dd-key-green-bg, none)); }
+
+.dd-main-grid { flex: 1; display: grid; grid-template-columns: 356px 1fr; gap: 14px; min-height: 0; }
+.dd-splash-col { background-size: 100% 100%; background-repeat: no-repeat; padding: 14px; }
+.dd-main-right { display: grid; grid-template-rows: 1fr auto; gap: 10px; min-height: 0; }
+.dd-hero-art {
+  position: relative;
+  border: 2px solid #2b4a66;
+  border-radius: 4px;
+  background-color: rgba(5, 10, 16, 0.78);
+  background-position: right center;
+  background-size: contain;
+  background-repeat: no-repeat;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 0;
+}
+.dd-hero-card {
+  width: 240px;
+  background: rgba(6, 12, 18, 0.86);
+  border: 1px solid #3f6e96;
+  border-radius: 4px;
+  padding: 8px;
+}
+
+.dd-table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+.dd-table th, .dd-table td { padding: 5px 6px; border-bottom: 1px solid rgba(70, 110, 145, 0.35); text-align: left; }
+.dd-table th { color: var(--amber); font-size: 10px; text-transform: uppercase; }
+.dd-table tr.selected { background: rgba(75, 226, 112, 0.22); }
+.dd-table tbody tr { cursor: pointer; }
+
+.dd-form-row { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; min-width: 0; }
+.dd-form-row label { color: var(--amber); font: 600 10px var(--mono); text-transform: uppercase; }
+.dd-form-row input, .dd-form-row select {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  background: #0b1118;
+  border: 1px solid #385773;
+  color: #eef5ff;
+  font: 12px var(--mono);
+}
+.dd-restrict-box {
+  margin-top: 2px;
+  padding: 7px 8px;
+  background: rgba(7, 13, 20, 0.9);
+  border: 1px solid #2b4a66;
+  border-radius: 3px;
+}
+.dd-check-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 5px;
+}
+.dd-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  background: #0e1722;
+  border: 1px solid #35526d;
+  border-radius: 3px;
+  color: #d6e4f0;
+  font: 600 10.5px var(--mono);
+  text-transform: uppercase;
+  cursor: pointer;
+  user-select: none;
+}
+.dd-check-pill:hover { border-color: var(--amber); color: #fff5cc; }
+.dd-check-pill:has(input[type="checkbox"]:checked) { border-color: var(--amber); color: #fff5cc; }
+.dd-check-pill input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #4d7091;
+  border-radius: 2px;
+  background-color: #081018;
+  background-image: var(--dd-check-unchecked-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  cursor: inherit;
+}
+.dd-check-pill:hover input[type="checkbox"] {
+  background-image: var(--dd-check-unchecked-hover, var(--dd-check-unchecked-bg, none));
+}
+.dd-check-pill:active input[type="checkbox"] {
+  background-image: var(--dd-check-unchecked-active, var(--dd-check-unchecked-bg, none));
+}
+.dd-check-pill input[type="checkbox"]:checked {
+  border-color: var(--amber);
+  background-color: #1c3a1f;
+  background-image: var(--dd-check-checked-bg, linear-gradient(135deg, #5be87f 0%, #1d7f36 100%));
+}
+.dd-check-pill:hover input[type="checkbox"]:checked {
+  background-image: var(--dd-check-checked-hover, var(--dd-check-checked-bg, linear-gradient(135deg, #5be87f 0%, #1d7f36 100%)));
+}
+.dd-check-pill:active input[type="checkbox"]:checked {
+  background-image: var(--dd-check-checked-active, var(--dd-check-checked-bg, linear-gradient(135deg, #5be87f 0%, #1d7f36 100%)));
+}
+.dd-ai-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.dd-ai-badge {
+  display: inline-block;
+  padding: 2px 5px;
+  border: 1px solid #466852;
+  background: #102419;
+  color: #9ce6b0;
+  font: 700 10px var(--mono);
+  white-space: nowrap;
+}
+.dd-mp-grid { flex: 1; display: grid; grid-template-columns: 1.35fr 1fr; gap: 12px; min-height: 0; }
+.dd-mp-games-box {
+  padding: 4px;
+  background-color: rgba(6, 11, 17, 0.78);
+  background-image: linear-gradient(rgba(6, 11, 17, 0.74), rgba(6, 11, 17, 0.80)), var(--dd-mp-games-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #2b445c;
+  border-radius: 3px;
+}
+.dd-mp-info-box {
+  font: 11.5px/1.45 var(--mono);
+  color: #b7d7c2;
+  padding: 7px;
+  background-color: #070d14;
+  background-image: linear-gradient(rgba(6, 11, 17, 0.72), rgba(6, 11, 17, 0.80)), var(--dd-mp-info-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #264159;
+  border-radius: 3px;
+  min-height: 90px;
+}
+.dd-mp-status-icon {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 4px;
+  vertical-align: -2px;
+  image-rendering: pixelated;
+}
+.dd-chat-log {
+  flex: 1;
+  min-height: 64px;
+  max-height: 126px;
+  overflow: auto;
+  padding: 6px;
+  background-color: #060a0f;
+  background-image: linear-gradient(rgba(5, 9, 14, 0.76), rgba(5, 9, 14, 0.82)), var(--dd-mp-chat-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #2b445c;
+  font: 11px/1.4 var(--mono);
+  color: #9ce6b0;
+}
+.dd-chat-bar { display: flex; gap: 6px; margin-top: 6px; }
+.dd-chat-bar input {
+  flex: 1;
+  height: 26px;
+  background-color: #0b1118;
+  background-image: linear-gradient(rgba(8, 13, 20, 0.72), rgba(8, 13, 20, 0.78)), var(--dd-mp-chat-input-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #385773;
+  color: #fff;
+  padding: 0 8px;
+  font: 12px var(--mono);
+}
+.dd-roster-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px;
+  background-color: rgba(6, 11, 17, 0.78);
+  background-image: linear-gradient(rgba(6, 11, 17, 0.72), rgba(6, 11, 17, 0.80)), var(--dd-mp-roster-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #2b445c;
+  border-radius: 3px;
+  font: 11px/1.4 var(--mono);
+  color: #cde8d8;
+  min-height: 50px;
+  max-height: 116px;
+  overflow-y: auto;
+}
+.dd-roster-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 5px;
+  background: rgba(11, 18, 28, 0.78);
+  border: 1px solid rgba(56, 87, 115, 0.45);
+  border-radius: 3px;
+}
+.dd-roster-row.is-self { border-color: rgba(108, 232, 144, 0.65); }
+.dd-roster-name { color: #eef5ff; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-roster-host { color: var(--amber); font-size: 9.5px; letter-spacing: 0.06em; }
+.dd-roster-ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #6ce890;
+  font: 700 9.5px var(--mono);
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.dd-roster-ready::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  background-image: var(--dd-mp-launched-icon, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+}
+.dd-roster-veh { margin-left: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.dd-mp-stage-btn {
+  height: 21px;
+  padding: 0 7px;
+  font: 700 10px var(--mono);
+  letter-spacing: 0.04em;
+  border: 1px solid #3f6e96;
+  background: #102030;
+  color: #dcebf8;
+}
+.dd-mp-stage-btn.is-ready {
+  border-color: #4be270;
+  background: rgba(29, 127, 54, 0.85);
+  color: #f0fff4;
+}
+.dd-mp-launch-btn {
+  border-color: #f39a3e;
+  background: rgba(196, 95, 18, 0.85);
+  color: #fff6e6;
+}
+.dd-mp-stage-btn:disabled {
+  opacity: 0.48;
+  border-color: #2f4357;
+  background: #0d141d;
+  color: #7c8da0;
+}
+.team-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: 1px solid #64748b;
+  background: rgba(100, 116, 139, 0.28);
+  color: #e2e8f0;
+  font: 700 9.5px/1.3 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  flex: none;
+}
+.team-badge.team-1 { background: rgba(59, 130, 246, 0.28); border-color: #3b82f6; color: #bfdbfe; }
+.team-badge.team-2 { background: rgba(239, 68, 68, 0.28); border-color: #ef4444; color: #fecaca; }
+.team-badge.team-3 { background: rgba(234, 179, 8, 0.28); border-color: #eab308; color: #fef08a; }
+.team-badge.team-4 { background: rgba(156, 163, 175, 0.28); border-color: #9ca3af; color: #f3f4f6; }
+
+.dd-result-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: radial-gradient(circle at center, rgba(10, 18, 28, 0.86), rgba(3, 6, 10, 0.96));
+  cursor: var(--dd-cursor, auto);
+}
+.dd-result-console {
+  width: min(740px, 96vw);
+  max-height: min(600px, calc(100vh - 64px));
+  padding: 16px 20px 16px;
+  border: 3px solid #3c658c;
+  border-radius: 6px;
+  background:
+    linear-gradient(180deg, rgba(14, 28, 42, 0.74) 0%, rgba(7, 14, 22, 0.88) 100%),
+    var(--dd-result-bg, none) center / 100% 100% no-repeat;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.92), inset 0 0 0 1px rgba(155, 210, 255, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dd-vol-led {
+  height: 16px;
+  width: 96px;
+  object-fit: contain;
+  image-rendering: pixelated;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+.dd-result-banner {
+  padding: 10px 14px;
+  text-align: center;
+  background: linear-gradient(180deg, rgba(255, 179, 71, 0.22) 0%, rgba(166, 30, 28, 0.16) 100%);
+  border: 1px solid var(--amber);
+  border-radius: 4px;
+  color: #fff3c4;
+  font: 700 20px/1.2 var(--display);
+  font-style: italic;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
+}
+.dd-result-teams {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.dd-result-team-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  background: rgba(6, 12, 18, 0.86);
+  border: 1px solid #2b4a66;
+  border-radius: 3px;
+  font: 700 12px var(--mono);
+  color: #eef5ff;
+}
+.dd-result-standings { flex: 1; min-height: 120px; max-height: 290px; }
+.dd-result-status {
+  min-height: 16px;
+  text-align: center;
+  font: 600 11px var(--mono);
+  color: #7be89a;
+}
+.dd-result-keys {
+  grid-template-columns: repeat(3, 1fr);
+  margin-top: 2px;
+  padding: 0 24px;
+}
+
+.dd-polaroid {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: #070a0f;
+  border: 2px solid #d9d6c8;
+  border-radius: 2px;
+  object-fit: cover;
+  display: block;
+}
+.dd-car-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  height: auto;
+  text-align: left;
+  font: 600 12px var(--display);
+  background: #0e1620;
+  border: 1px solid #2b455e;
+  width: 100%;
+}
+.dd-car-item small { color: var(--muted); font: 10px var(--mono); }
+.dd-car-item.selected { background: rgba(75, 226, 112, 0.22); border-color: #4be270; color: #fff; }
+.pc-custom-row { display: flex; gap: 4px; align-items: stretch; }
+
+.tg-layout { flex: 1; display: grid; grid-template-columns: 315px 226px 1fr; gap: 10px; min-height: 0; }
+.tg-left { display: grid; grid-template-columns: 92px 1fr; gap: 6px; min-height: 0; }
+.tg-tabs { display: flex; flex-direction: column; gap: 6px; }
+.tg-tab-btn {
+  height: 54px;
+  padding: 6px;
+  font: 700 11px var(--display);
+  letter-spacing: 0.08em;
+  background-color: #121c28;
+  background-image: var(--dd-tab-bg, linear-gradient(180deg, #1b2838 0%, #0d1520 100%));
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: 1px solid #3b5875;
+  color: #cfe0f2;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  white-space: normal;
+  line-height: 1.2;
+}
+.tg-tab-btn:hover {
+  border-color: var(--amber);
+  background-image: var(--dd-tab-hover, linear-gradient(180deg, #27394f 0%, #13202f 100%));
+}
+.tg-tab-btn.active, .tg-tab-btn:active {
+  border-color: var(--amber);
+  background-image: var(--dd-tab-active, linear-gradient(180deg, #324a62 0%, #172736 100%));
+  color: #fff5cc;
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+.tg-parts-scroll { overflow: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px; }
+.tg-part-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 6px;
+  background: #0d1520;
+  border: 1px solid #28425c;
+  border-radius: 3px;
+  cursor: grab;
+  user-select: none;
+}
+.tg-part-item:hover { border-color: var(--amber); }
+.tg-part-item.selected { border-color: #4be270; background: rgba(45, 165, 80, 0.24); }
+.tg-part-item.restricted { border-color: rgba(255, 107, 107, 0.72); background: rgba(110, 22, 22, 0.34); opacity: 0.78; }
+.tg-part-ban {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: rgba(190, 32, 32, 0.85);
+  color: #ffe3e3;
+  font: 700 9px var(--mono);
+  letter-spacing: 0.05em;
+}
+.tg-rules-strip {
+  margin: -4px 0 8px;
+  padding: 4px 10px;
+  background: rgba(10, 24, 34, 0.92);
+  border: 1px solid #3b7ea3;
+  border-left: 3px solid #6ce890;
+  color: #9ce6b0;
+  font: 700 10.5px/1.35 var(--mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.tg-rules-strip.violation {
+  background: rgba(54, 14, 14, 0.94);
+  border-color: #d94e4e;
+  border-left-color: #ff6b6b;
+  color: #ffd3c4;
+}
+.tg-rule-warning {
+  margin: 4px 0;
+  padding: 6px 8px;
+  background: rgba(74, 14, 14, 0.94);
+  border: 1px solid #ff6b6b;
+  border-left: 3px solid var(--amber);
+  border-radius: 2px;
+  color: #ffe0cc;
+  font: 700 10px/1.35 var(--mono);
+  letter-spacing: 0.03em;
+}
+.tg-part-thumb { width: 38px; height: 38px; object-fit: contain; background: #050a0e; border: 1px solid #1f3950; flex: none; image-rendering: pixelated; }
+.tg-part-meta { min-width: 0; flex: 1; }
+.tg-part-name { font: 700 11.5px var(--display); color: #eef5ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tg-part-sub { font: 10px var(--mono); color: #8da6bf; }
+.tg-part-sub span { color: var(--amber); }
+
+.tg-up-note { font: 10.5px var(--mono); color: #9ce6b0; margin-bottom: 4px; }
+.tg-up-group { border: 1px solid #28425c; border-radius: 3px; padding: 6px; margin-bottom: 6px; background: #0b121b; }
+.tg-up-head { display: flex; justify-content: space-between; font-size: 11px; margin-bottom: 4px; color: var(--amber); }
+.tg-up-head small { color: #7be89a; font: 10px var(--mono); }
+.tg-up-tiers { display: flex; flex-direction: column; gap: 3px; }
+.tg-tier-btn { display: flex; justify-content: space-between; align-items: center; height: 22px; padding: 0 7px; font: 11px var(--mono); text-transform: none; background: #101924; }
+.tg-tier-btn.active { border-color: #4be270; background: rgba(45, 165, 80, 0.28); color: #fff; }
+
+.tg-board-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: rgba(5, 11, 16, 0.90);
+  border: 2px solid #2e5370;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.tg-board {
+  position: relative;
+  width: 214px;
+  height: 426px;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+}
+.tg-space {
+  position: absolute;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+}
+.tg-space-label {
+  position: absolute;
+  top: -13px;
+  left: 0;
+  font: 700 8.5px var(--mono);
+  color: #7ee89d;
+  text-shadow: 0 1px 2px #000;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.tg-cell {
+  position: absolute;
+  border: 1px solid rgba(56, 220, 108, 0.45);
+  background: rgba(14, 72, 32, 0.48);
+  transition: background 0.08s;
+}
+.tg-space.has-rim-plate .tg-cell-open {
+  border-color: rgba(86, 232, 134, 0.22);
+  background: rgba(14, 72, 32, 0.14);
+}
+.tg-cell-void { background: transparent; border-color: transparent; pointer-events: auto; }
+.tg-cell-turret-key { border-color: rgba(79, 216, 232, 0.85); background: rgba(24, 105, 130, 0.56); }
+.tg-space.has-rim-plate .tg-cell-turret-key { border-color: rgba(79, 216, 232, 0.72); background: rgba(24, 105, 130, 0.24); }
+.tg-cell-locked {
+  border-color: rgba(255, 154, 48, 0.85);
+  background: rgba(168, 72, 16, 0.72);
+  color: #ffe3ad;
+  font: 700 7.5px/18px var(--mono);
+  text-align: center;
+}
+.tg-space.has-rim-plate .tg-cell-locked { background: rgba(168, 72, 16, 0.62); }
+.tg-cell.tg-ok { background: rgba(65, 245, 110, 0.72) !important; border-color: #b7ffca !important; }
+.tg-cell.tg-blocked { background: rgba(245, 175, 45, 0.68) !important; border-color: #ffe69e !important; }
+.tg-cell.tg-bad { background: rgba(240, 55, 55, 0.72) !important; border-color: #ffb0b0 !important; }
+.tg-placed {
+  position: absolute;
+  z-index: 3;
+  cursor: pointer;
+  border: 1px solid rgba(255, 226, 120, 0.8);
+  background: rgba(8, 16, 12, 0.42);
+}
+.tg-placed:hover { border-color: #ff5555; box-shadow: 0 0 8px rgba(255, 70, 70, 0.8); }
+.tg-placed.tg-placed-violation { border-color: #ff5555; background: rgba(170, 24, 24, 0.52); box-shadow: 0 0 10px rgba(255, 75, 75, 0.85); }
+.tg-placed img { display: block; width: 100%; height: 100%; object-fit: fill; image-rendering: pixelated; }
+
+.tg-right { display: flex; flex-direction: column; gap: 7px; min-height: 0; overflow: hidden; }
+#tg-snap { height: 132px; aspect-ratio: auto; object-fit: cover; }
+.tg-info-title { font: 700 13px var(--display); color: var(--amber); letter-spacing: 0.06em; margin-bottom: 3px; }
+.tg-info-kv { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 8px; font: 11px var(--mono); color: #9fc2da; margin-bottom: 4px; }
+.tg-info-kv b { color: #eef5ff; }
+.tg-info-desc { font: 11px/1.35 var(--display); color: #c7d4e2; }
+.tg-cash { font: 11px/1.5 var(--mono); color: #a7c5d8; }
+.tg-cash div { display: flex; justify-content: space-between; }
+.tg-cash strong { color: var(--amber); }
+.tg-mini-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.tg-mini-actions button { height: 24px; font-size: 10.5px; padding: 0 4px; }
+
+.pc-grid { flex: 1; display: grid; grid-template-columns: 140px 1.15fr 0.95fr 228px; gap: 10px; min-height: 0; }
+.rp-grid { flex: 1; display: grid; grid-template-columns: 230px 1fr; gap: 14px; min-height: 0; }
+.rp-preview-img { width: 256px; height: 256px; object-fit: contain; border: 2px solid #4d789f; background: #070b10; margin: 0 auto; display: block; }
+.ingame-chat {
+  position: absolute;
+  left: 14px;
+  bottom: 84px;
+  width: 360px;
+  max-width: calc(100vw - 28px);
+  z-index: 12;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ingame-chat-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font: 600 12px/1.35 var(--mono);
+  color: #f3f7ef;
+  text-shadow: 0 1px 3px #000, 0 0 6px #000;
+}
+.ingame-chat-line {
+  background: rgba(6, 12, 18, 0.45);
+  padding: 2px 7px;
+  border-left: 2px solid #6ce890;
+  width: fit-content;
+  max-width: 100%;
+  word-break: break-word;
+}
+.ingame-chat-bar {
+  pointer-events: auto;
+  display: flex;
+  gap: 5px;
+  margin-top: 3px;
+}
+.ingame-chat-bar[hidden] { display: none; }
+.ingame-chat-bar input {
+  flex: 1;
+  height: 26px;
+  padding: 0 8px;
+  background: rgba(6, 12, 18, 0.88);
+  border: 1px solid #6ce890;
+  color: #fff;
+  font: 12px var(--mono);
+  border-radius: 3px;
+}
+
+/* Wave 44: Mobile & Tablet Ergonomic Multi-Touch Controls + Responsive DynaDyne 8200 Layout */
+.touch-controls {
+  position: absolute;
+  inset: 0;
+  z-index: 16;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+.touch-controls[hidden] { display: none !important; }
+
+.tc-top-strip {
+  position: absolute;
+  top: max(6px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(7, 12, 20, 0.56);
+  border: 1px solid rgba(120, 175, 220, 0.28);
+  backdrop-filter: blur(4px);
+  pointer-events: auto;
+  max-width: calc(100vw - 260px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tc-top-strip::-webkit-scrollbar { display: none; }
+
+.tc-chip {
+  flex: 0 0 auto;
+  min-width: 44px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(164, 210, 245, 0.36);
+  background: rgba(16, 26, 40, 0.72);
+  color: #e6f2ff;
+  font: 700 11px/1 var(--display);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  touch-action: none;
+}
+.tc-chip.tc-chip-menu {
+  border-color: rgba(255, 179, 71, 0.62);
+  color: #ffe39c;
+  background: rgba(46, 30, 12, 0.78);
+}
+.tc-chip.tc-pressed, .tc-chip:active {
+  background: rgba(79, 216, 232, 0.34);
+  border-color: #7df2ff;
+  transform: scale(0.95);
+}
+
+.tc-left-zone {
+  position: absolute;
+  left: max(14px, env(safe-area-inset-left));
+  bottom: max(54px, calc(env(safe-area-inset-bottom) + 46px));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  pointer-events: none;
+}
+.tc-left-top {
+  display: flex;
+  gap: 8px;
+  pointer-events: auto;
+}
+.tc-steer-pad {
+  position: relative;
+  width: 236px;
+  height: 82px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(10, 18, 28, 0.70) 0%, rgba(5, 10, 18, 0.84) 100%);
+  border: 2px solid rgba(110, 180, 230, 0.44);
+  box-shadow: inset 0 4px 18px rgba(0, 0, 0, 0.68), 0 4px 18px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.tc-steer-pad.tc-active {
+  border-color: rgba(79, 216, 232, 0.90);
+  box-shadow: inset 0 0 22px rgba(79, 216, 232, 0.24), 0 4px 20px rgba(0, 0, 0, 0.55);
+}
+.tc-steer-rail {
+  position: absolute;
+  left: 22px;
+  right: 22px;
+  top: 50%;
+  height: 12px;
+  margin-top: -6px;
+  border-radius: 999px;
+  background: rgba(6, 12, 20, 0.85);
+  border: 1px solid rgba(125, 200, 245, 0.26);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.75);
+  pointer-events: none;
+}
+.tc-steer-fill {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 10px;
+  margin-top: -5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(79, 216, 232, 0.55), rgba(140, 245, 255, 0.92));
+  box-shadow: 0 0 12px rgba(79, 216, 232, 0.72);
+  pointer-events: none;
+}
+.tc-steer-notch {
+  position: absolute;
+  left: 50%;
+  top: 22%;
+  bottom: 22%;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 2px;
+  background: rgba(160, 215, 248, 0.36);
+  pointer-events: none;
+}
+.tc-steer-label {
+  position: absolute;
+  bottom: 6px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font: 700 9px/1 var(--display);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(185, 224, 248, 0.45);
+  pointer-events: none;
+}
+.tc-steer-thumb {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 58px;
+  height: 58px;
+  margin-left: -29px;
+  margin-top: -29px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 50% 50%, rgba(165, 246, 255, 0.92) 0 8px, rgba(45, 130, 175, 0.85) 9px 18px, rgba(16, 44, 68, 0.92) 19px 100%);
+  border: 2.5px solid rgba(155, 238, 255, 0.88);
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.65), inset 0 0 10px rgba(130, 240, 255, 0.35);
+  pointer-events: none;
+  will-change: transform;
+}
+.tc-steer-pad.tc-active .tc-steer-thumb {
+  border-color: #9bf6ff;
+  box-shadow: 0 0 18px rgba(79, 216, 232, 0.75), 0 3px 14px rgba(0, 0, 0, 0.65);
+}
+
+.tc-right-zone {
+  position: absolute;
+  right: max(14px, env(safe-area-inset-right));
+  bottom: max(54px, calc(env(safe-area-inset-bottom) + 46px));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+.tc-right-aux {
+  display: flex;
+  gap: 7px;
+  pointer-events: auto;
+}
+.tc-right-main {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: auto;
+}
+.tc-combat-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tc-pedals {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.tc-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: 16px;
+  border: 2px solid rgba(164, 210, 245, 0.42);
+  background: rgba(12, 22, 34, 0.66);
+  color: #eef6ff;
+  font: 800 13px/1 var(--display);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+  touch-action: none;
+  padding: 0 10px;
+}
+.tc-btn small {
+  font: 700 8.5px/1 var(--mono);
+  opacity: 0.80;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.tc-btn.tc-pressed, .tc-btn:active {
+  transform: scale(0.94);
+  filter: brightness(1.22);
+}
+
+.tc-btn-drift {
+  height: 44px;
+  min-width: 102px;
+  border-color: rgba(255, 195, 78, 0.56);
+  background: rgba(52, 34, 10, 0.68);
+  color: #ffe399;
+}
+.tc-btn-aux {
+  height: 36px;
+  min-width: 58px;
+  border-radius: 12px;
+  font-size: 11px;
+}
+.tc-btn-fire {
+  width: 82px;
+  height: 70px;
+  border-radius: 50%;
+  border-color: rgba(255, 100, 90, 0.78);
+  background: radial-gradient(circle at 35% 30%, rgba(235, 56, 44, 0.82), rgba(124, 18, 16, 0.78));
+  color: #fff3f0;
+  font-size: 14px;
+}
+.tc-btn-special {
+  width: 82px;
+  height: 52px;
+  border-radius: 16px;
+  border-color: rgba(255, 184, 64, 0.76);
+  background: linear-gradient(180deg, rgba(190, 106, 18, 0.76), rgba(110, 52, 8, 0.78));
+  color: #fff2cc;
+  font-size: 12px;
+  padding: 0 6px;
+}
+.tc-btn-brake {
+  width: 64px;
+  height: 92px;
+  border-color: rgba(255, 128, 86, 0.68);
+  background: linear-gradient(180deg, rgba(154, 42, 26, 0.72), rgba(84, 18, 14, 0.78));
+  color: #ffdcd4;
+}
+.tc-btn-gas {
+  width: 72px;
+  height: 128px;
+  border-color: rgba(96, 236, 134, 0.76);
+  background: linear-gradient(180deg, rgba(32, 148, 66, 0.74), rgba(14, 78, 34, 0.82));
+  color: #e4ffea;
+  font-size: 15px;
+}
+
+body.touch-hud-active .topbar {
+  display: none;
+}
+body.touch-hud-active .ingame-chat {
+  bottom: 196px;
+}
+
+/* Tablet responsive shell (<= 1024px) */
+@media (max-width: 1024px) {
+  .dd-overlay { padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
+  .dd-console { width: 100%; height: 100%; max-height: none; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .dd-screen { height: auto; min-height: 100%; overflow: visible; }
+  .dd-main-grid { grid-template-columns: 270px 1fr; gap: 10px; }
+  .tg-layout { grid-template-columns: 1fr 1fr; }
+  .tg-layout > :nth-child(3) { grid-column: 1 / -1; min-height: 300px; }
+  .pc-grid { grid-template-columns: 1fr 1fr; }
+  .rp-grid { grid-template-columns: 200px 1fr; gap: 10px; }
+  .topbar #bar-body { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .topbar #bar-body::-webkit-scrollbar { display: none; }
+}
+
+/* Phone responsive shell (<= 760px) */
+@media (max-width: 760px) {
+  .dd-console { padding: 8px; }
+  .dd-screen { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
+  .dd-main-grid,
+  .dd-mp-grid,
+  .tg-layout,
+  .pc-grid,
+  .rp-grid { flex: 0 0 auto; grid-template-columns: 1fr; gap: 8px; }
+  .dd-main-right { display: flex; flex-direction: column; gap: 8px; }
+  .dd-bay { overflow: visible; flex: 0 0 auto; }
+  .dd-splash-col { padding: 8px; }
+  .dd-hero-art { gap: 8px; background-size: cover; background-position: center; }
+  .dd-hero-card { width: 100%; }
+  .dd-pushbtn { height: auto; min-height: 42px; padding: 6px 10px; gap: 6px; font-size: 12.5px; }
+  .dd-pushbtn small { font-size: 8.5px; }
+  .dd-keys { grid-template-columns: repeat(2, 1fr); gap: 6px; padding: 0; margin-top: 4px; }
+  .dd-key { height: auto; min-height: 42px; padding: 6px 8px; font-size: 11.5px; letter-spacing: 0.06em; }
+  .dd-result-keys { grid-template-columns: 1fr; padding: 0; }
+  .rp-preview-img { width: 180px; height: 180px; }
+  .tc-top-strip { max-width: calc(100vw - 140px); }
+  .tc-steer-pad { width: 204px; height: 74px; }
+  .tc-steer-thumb { width: 52px; height: 52px; margin-left: -26px; margin-top: -26px; }
+  .tc-btn-fire { width: 68px; height: 60px; font-size: 13px; }
+  .tc-btn-special { width: 70px; height: 46px; font-size: 11px; }
+  .tc-btn-brake { width: 56px; height: 80px; font-size: 11px; }
+  .tc-btn-gas { width: 62px; height: 112px; font-size: 13px; }
+}
+
+/* Narrow portrait phone layout: keep top chips below mirror & prevent SLIDE TO STEER from overlapping FIRE/SPECIAL */
+@media (max-width: 560px) and (orientation: portrait) {
+  .tc-top-strip {
+    top: max(68px, calc(env(safe-area-inset-top) + 64px));
+    max-width: calc(100vw - 16px);
+    padding: 3px 5px;
+    gap: 4px;
+  }
+  .tc-chip { height: 24px; padding: 0 7px; font-size: 9.5px; }
+  .tc-left-zone { left: max(6px, env(safe-area-inset-left)); bottom: max(56px, calc(env(safe-area-inset-bottom) + 48px)); gap: 5px; }
+  .tc-right-zone { right: max(6px, env(safe-area-inset-right)); bottom: max(56px, calc(env(safe-area-inset-bottom) + 48px)); gap: 5px; }
+  .tc-steer-pad { width: 156px; height: 64px; }
+  .tc-steer-thumb { width: 44px; height: 44px; margin-left: -22px; margin-top: -22px; }
+  .tc-steer-label { font-size: 8px; }
+  .tc-btn-drift { height: 36px; min-width: 82px; font-size: 10.5px; }
+  .tc-btn-aux { height: 30px; min-width: 44px; font-size: 9.5px; padding: 0 6px; }
+  .tc-btn-fire { width: 54px; height: 52px; font-size: 11.5px; }
+  .tc-btn-special { width: 58px; height: 40px; font-size: 9.5px; padding: 0 3px; }
+  .tc-btn-brake { width: 46px; height: 72px; font-size: 10px; }
+  .tc-btn-gas { width: 52px; height: 102px; font-size: 11.5px; }
+}
+
+/* Compact landscape phone screens (e.g. 844x390 iPhone / Pixel landscape) */
+@media (max-height: 480px) {
+  .tc-left-zone,
+  .tc-right-zone { bottom: max(36px, calc(env(safe-area-inset-bottom) + 30px)); gap: 6px; }
+  .tc-steer-pad { width: 208px; height: 68px; }
+  .tc-steer-thumb { width: 48px; height: 48px; margin-left: -24px; margin-top: -24px; }
+  .tc-btn-drift { height: 34px; min-width: 90px; font-size: 11px; }
+  .tc-btn-aux { height: 30px; min-width: 48px; font-size: 10px; }
+  .tc-btn-fire { width: 66px; height: 56px; font-size: 12px; }
+  .tc-btn-special { width: 68px; height: 42px; font-size: 10px; padding: 0 4px; }
+  .tc-btn-brake { width: 54px; height: 72px; font-size: 11px; }
+  .tc-btn-gas { width: 60px; height: 104px; font-size: 13px; }
+  .tc-chip { height: 26px; font-size: 10px; padding: 0 7px; }
+}
+</style>
+</head>
+<body>
+  <header id="topbar" class="topbar">
+    <button id="bar-toggle" type="button" aria-label="Collapse or expand the bar" aria-controls="bar-body" aria-expanded="true"></button>
+    <div id="bar-body">
+      <h1 class="brand">Interstate '82</h1>
+      <button id="menu-toggle" type="button" title="Open DynaDyne 8200 Console (ESC)">8200 Menu</button>
+      <label class="field">
+        <span class="field-label">Arena</span>
+        <select id="arena-select" aria-label="Arena"></select>
+      </label>
+      <label class="field">
+        <span class="field-label">Mode</span>
+        <select id="mode-select" aria-label="Game Mode">
+          <option value="ctt">Capture the Trout</option>
+          <option value="potato">Hot Potato</option>
+          <option value="killfest">Kill Fest</option>
+          <option value="scored">Scored</option>
+          <option value="race">Race</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Ride</span>
+        <select id="vehicle-select" aria-label="Vehicle"></select>
+      </label>
+      <label class="field">
+        <span class="field-label">Team</span>
+        <select id="team-select" aria-label="Team">
+          <option value="1">Blue (1)</option>
+          <option value="2">Red (2)</option>
+          <option value="3">Gold (3)</option>
+          <option value="4">Grey (4)</option>
+        </select>
+      </label>
+      <button id="music-toggle" type="button">Music: On</button>
+      <button id="mp-toggle" type="button">Join MP</button>
+      <div class="field">
+        <span class="field-label">Assets</span>
+        <span id="asset-source" class="chip" data-state="checking" role="status">checking...</span>
+      </div>
+      <button id="pick-folder" type="button">Local folder...</button>
+      <span class="push"></span>
+      <span id="overlay-status" aria-live="polite"></span>
+      <button id="legend-toggle" type="button" aria-controls="legend" aria-expanded="false">Controls</button>
+    </div>
+  </header>
+
+  <section id="legend" class="legend" hidden aria-label="Driving and combat controls">
+    <dl>
+      <div><dt>W A S D / Arrows</dt><dd>drive / walk</dd></div>
+      <div><dt>Shift</dt><dd>handbrake drift / sprint</dd></div>
+      <div><dt>Space / LMB / 1-6</dt><dd>fire selected / hardpoint 1-6</dd></div>
+      <div><dt>Tab / G</dt><dd>cycle / group weapons</dd></div>
+      <div><dt>E / Q / 7-0</dt><dd>use / cycle special (on foot: dodge roll)</dd></div>
+      <div><dt>T</dt><dd>cycle target lock</dd></div>
+      <div><dt>X / R</dt><dd>exit / enter / flip / respawn car</dd></div>
+      <div><dt>C / M</dt><dd>camera (incl. H_VPIT cockpit) / map</dd></div>
+      <div><dt>V / N</dt><dd>hold to look back / toggle rear-view mirror</dd></div>
+      <div><dt>L / P</dt><dd>headlights / Taurus poetry</dd></div>
+      <div><dt>F5 / B / Del / F6</dt><dd>scoreboard / cycle game mode</dd></div>
+      <div><dt>H / F / U / I</dt><dd>horn / fog / mute audio / ignition</dd></div>
+      <div><dt>ESC</dt><dd>DynaDyne 8200 menu / lobby / garage</dd></div>
+      <div><dt>Drop files</dt><dd>overlay &amp; auto-sync custom maps/skins</dd></div>
+    </dl>
+  </section>
+
+  <main id="viewport" class="viewport">
+    <canvas id="i82-canvas" tabindex="0"></canvas>
+
+    <div id="dynadyne-overlay" class="dd-overlay">
+      <div id="dd-console" class="dd-console">
+
+        <section id="dd-screen-main" class="dd-screen">
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Interstate '82 Main Menu</span>
+            <small id="dd-main-status">BOOTING ARENA...</small>
+          </div>
+          <div class="dd-main-grid">
+            <div id="dd-splash-bay" class="dd-bay dd-splash-col">
+              <button class="dd-pushbtn active" data-dd-nav="instant">Instant Action <small>7 PRESETS + 34 MAPS</small></button>
+              <button class="dd-pushbtn" data-dd-nav="mp">Multiplayer (V-Net) <small>ROOMS + CHAT</small></button>
+              <button class="dd-pushbtn" data-dd-nav="garage">Customize Car <small>TETRIS GRID</small></button>
+              <button class="dd-pushbtn" data-dd-nav="chassis">Purchase Chassis <small>33 CARS / 239 VARIANTS</small></button>
+              <button class="dd-pushbtn" data-dd-nav="lost" style="border-color:rgba(255,190,59,0.55);color:#ffe299;">Lost Features Mod <small>UFO / ROBOT / CUT DISC</small></button>
+              <button class="dd-pushbtn" data-dd-nav="options">Options &amp; Controls <small>AUDIO / KEYS</small></button>
+              <button class="dd-pushbtn" data-dd-action="pick-folder">Load Custom Local Dir <small>MODS</small></button>
+              <button class="dd-pushbtn" data-dd-action="resume">Return To Arena <small>ESC</small></button>
+            </div>
+            <div class="dd-main-right">
+              <div id="dd-hero-art" class="dd-hero-art">
+                <div class="dd-hero-card">
+                  <div style="color:var(--amber);font:700 11px var(--mono);margin-bottom:5px;">ACTIVE VEHICLE</div>
+                  <img id="dd-main-snap" class="dd-polaroid" alt="Selected vehicle Polaroid">
+                  <div id="dd-main-car-caption" style="font:700 12px var(--display);color:#eef5ff;margin-top:5px;"></div>
+                  <div id="dd-main-car-sub" style="font:10.5px var(--mono);color:#7be89a;"></div>
+                </div>
+                <div style="font:11px var(--mono);color:#a7d3ee;background:rgba(6,12,18,0.82);padding:6px 8px;border:1px solid #2b4a66;border-radius:3px;max-width:340px;">
+                  Drop legacy <code>.msa/.mrm</code> maps or <code>.tga</code> paintjobs anywhere onto this window.
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-action="resume">Drive Now [ESC]</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="mp">Multiplayer</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-green" data-dd-nav="instant">Instant Action</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-instant" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Instant Action Setup</span>
+            <small>SINGLE PLAYER + AI BOTS</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div class="dd-bay">
+              <div style="color:var(--amber);font:600 11px var(--mono);">OFFICIAL INSTANT ACTION GAMES (IGAMES.CFG)</div>
+              <table class="dd-table">
+                <thead><tr><th>Game Name</th><th>Arena</th><th>Mode</th></tr></thead>
+                <tbody id="ia-presets-body"></tbody>
+              </table>
+              <div id="ia-preset-desc" style="font:12px/1.4 var(--display);color:#b7d7c2;padding:6px 8px;background:#070d14;border:1px solid #264159;min-height:46px;"></div>
+            </div>
+            <div class="dd-bay">
+              <div class="dd-form-row">
+                <label for="dd-quick-arena">Arena Locale (All 34 + Custom)</label>
+                <select id="dd-quick-arena"></select>
+              </div>
+              <div class="dd-form-row">
+                <label for="dd-quick-mode">Game Type</label>
+                <select id="dd-quick-mode">
+                  <option value="ctt">Capture the Trout</option>
+                  <option value="potato">Hot Potato</option>
+                  <option value="killfest">Kill Fest (FFA)</option>
+                  <option value="team_killfest">Team Kill Fest (2 Teams)</option>
+                  <option value="scored">Scored</option>
+                  <option value="race">Race</option>
+                </select>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="dd-form-row">
+                  <label for="dd-quick-bots">AI Drivers</label>
+                  <select id="dd-quick-bots">
+                    <option value="0">0 (Practice)</option>
+                    <option value="2">2 Bots</option>
+                    <option value="3" selected>3 Bots</option>
+                    <option value="5">5 Bots</option>
+                    <option value="7">7 Bots</option>
+                  </select>
+                </div>
+                <div class="dd-form-row">
+                  <label for="dd-quick-skill">AI Difficulty</label>
+                  <select id="dd-quick-skill">
+                    <option value="0">Easy</option>
+                    <option value="1" selected>Medium</option>
+                    <option value="2">Hard</option>
+                  </select>
+                </div>
+              </div>
+              <img id="ia-snap" class="dd-polaroid" alt="Active vehicle Polaroid">
+              <div id="ia-car-label" style="font:600 11.5px var(--mono);color:#7be89a;text-align:center;"></div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="chassis">Change Car</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-green" data-dd-action="launch-quick">Launch Game</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-mp" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Multiplayer Lobby (V-Net)</span>
+            <small id="dd-mp-conn">OFFLINE</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div class="dd-bay">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="color:var(--amber);font:600 11px var(--mono);">ACTIVE GAMES (OFFICIAL + PLAYER-HOSTED)</span>
+                <button id="dd-mp-refresh" type="button">Refresh</button>
+              </div>
+              <div class="dd-mp-games-box">
+                <table class="dd-table">
+                  <thead><tr><th>Game Name</th><th>Arena</th><th>Mode</th><th>Players</th><th>Type</th></tr></thead>
+                  <tbody id="dd-rooms-body"></tbody>
+                </table>
+              </div>
+              <div style="color:var(--amber);font:600 11px var(--mono);margin-top:4px;">LOBBY CHAT</div>
+              <div id="dd-chat-log" class="dd-chat-log"></div>
+              <div class="dd-chat-bar">
+                <input id="dd-chat-input" type="text" placeholder="Type chat &amp; press Enter...">
+                <button id="dd-chat-send" type="button">Send</button>
+              </div>
+            </div>
+            <div class="dd-bay">
+              <div style="display:grid;grid-template-columns:1.35fr 1fr;gap:8px;">
+                <div class="dd-form-row"><label for="dd-mp-name">Player Callsign</label><input id="dd-mp-name" type="text"></div>
+                <div class="dd-form-row">
+                  <label for="dd-mp-team">Team</label>
+                  <select id="dd-mp-team" aria-label="Multiplayer Team">
+                    <option value="1">Blue (1)</option>
+                    <option value="2">Red (2)</option>
+                    <option value="3">Gold (3)</option>
+                    <option value="4">Grey (4)</option>
+                  </select>
+                </div>
+              </div>
+              <div style="color:var(--amber);font:600 10.5px var(--mono);">SELECTED GAME INFO</div>
+              <div id="dd-mp-game-info" class="dd-mp-info-box">Select a game from the list or click Create Game.</div>
+              <div id="dd-mp-pw-wrap" class="dd-form-row" hidden>
+                <label for="dd-mp-join-pw">Room Password</label>
+                <input id="dd-mp-join-pw" type="password" placeholder="Enter password to join...">
+              </div>
+              <div id="dd-mp-err" style="font:600 11px var(--mono);color:#ff6b6b;"></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
+                <span style="color:var(--amber);font:600 10.5px var(--mono);">PLAYERS IN YOUR ROOM</span>
+                <div style="display:flex;gap:4px;align-items:center;">
+                  <button id="dd-mp-ready" type="button" class="dd-mp-stage-btn" hidden>Ready</button>
+                  <button id="dd-mp-launch" type="button" class="dd-mp-stage-btn dd-mp-launch-btn" hidden>Launch Match</button>
+                  <button id="dd-mp-leave" type="button" style="height:21px;font-size:10px;">Leave</button>
+                </div>
+              </div>
+              <div class="dd-ai-controls" id="dd-mp-ai-controls" hidden>
+                <div class="dd-form-row">
+                  <label for="dd-mp-ai-bots">AI Bots</label>
+                  <select id="dd-mp-ai-bots">
+                    <option>0</option><option>1</option><option>2</option><option>3</option>
+                    <option>4</option><option>5</option><option>6</option><option>7</option>
+                  </select>
+                </div>
+                <div class="dd-form-row">
+                  <label for="dd-mp-ai-diff">AI Skill</label>
+                  <select id="dd-mp-ai-diff">
+                    <option value="0">Easy</option><option value="1" selected>Med</option><option value="2">Hard</option>
+                  </select>
+                </div>
+              </div>
+              <div id="dd-mp-roster" class="dd-roster-list">Not connected</div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="host">Create Game</button>
+            <button class="dd-key dd-key-green" id="dd-mp-join-go">Join Game</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-host" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Create Multiplayer Game</span>
+            <small>CLOSES AUTOMATICALLY AT 0 PLAYERS</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div class="dd-bay">
+              <div class="dd-form-row"><label for="host-name">Game Name</label><input id="host-name" type="text" placeholder="e.g. Dave's Desert Showdown"></div>
+              <div class="dd-form-row"><label for="host-desc">Game Description (Optional)</label><input id="host-desc" type="text" placeholder="Rules, custom maps, etc."></div>
+              <div class="dd-form-row"><label for="host-password">Password (Leave blank for open game)</label><input id="host-password" type="password" placeholder="Optional password"></div>
+              <div class="dd-form-row"><label for="host-callsign">Host Callsign</label><input id="host-callsign" type="text"></div>
+              <div class="dd-restrict-box">
+                <div style="color:var(--amber);font:600 10px var(--mono);letter-spacing:0.06em;margin-bottom:5px;">VEHICLE RESTRICTIONS (EDITGAME.LDL)</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                  <div class="dd-form-row" style="margin-bottom:4px;">
+                    <label for="host-max-value">Max Cost ($)</label>
+                    <select id="host-max-value">
+                      <option value="0" selected>Unlimited</option>
+                      <option value="6000">$6,000</option>
+                      <option value="10000">$10,000</option>
+                      <option value="18000">$18,000</option>
+                    </select>
+                  </div>
+                  <div class="dd-form-row" style="margin-bottom:4px;">
+                    <label for="host-max-weight">Max Weight Class</label>
+                    <select id="host-max-weight">
+                      <option value="any" selected>Any</option>
+                      <option value="light">Light</option>
+                      <option value="medium">Medium</option>
+                      <option value="heavy">Heavy</option>
+                      <option value="bus">Super Heavy / Bus</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="dd-check-row" role="group" aria-label="Weapon Restrictions">
+                  <label class="dd-check-pill"><input id="host-no-weapons" type="checkbox" value="no_weapons"><span>No Weapons</span></label>
+                  <label class="dd-check-pill"><input id="host-no-specials" type="checkbox" value="no_specials"><span>No Specials</span></label>
+                  <label class="dd-check-pill"><input id="host-no-armor" type="checkbox" value="no_armor"><span>No Armor</span></label>
+                  <label class="dd-check-pill"><input id="host-no-shields" type="checkbox" value="no_shields"><span>No Shields</span></label>
+                  <label class="dd-check-pill"><input id="host-no-slug" type="checkbox" value="no_slug"><span>No Slug</span></label>
+                  <label class="dd-check-pill"><input id="host-no-flame-mortar" type="checkbox" value="no_flame_mortar"><span>No Flame/Mortar</span></label>
+                  <label class="dd-check-pill"><input id="host-no-lasers" type="checkbox" value="no_lasers"><span>No Energy/LARS</span></label>
+                  <label class="dd-check-pill"><input id="host-no-missiles" type="checkbox" value="no_missiles"><span>No Missiles</span></label>
+                  <label class="dd-check-pill"><input id="host-no-bumpers" type="checkbox" value="no_bumpers"><span>No Bumpers</span></label>
+                  <label class="dd-check-pill"><input id="host-no-droppers" type="checkbox" value="no_droppers"><span>No Droppers</span></label>
+                </div>
+              </div>
+            </div>
+            <div class="dd-bay">
+              <div class="dd-form-row"><label for="dd-mp-arena">Arena Locale</label><select id="dd-mp-arena"></select></div>
+              <div class="dd-form-row">
+                <label for="dd-mp-mode">Game Type</label>
+                <select id="dd-mp-mode">
+                  <option value="ctt">Capture the Trout</option>
+                  <option value="potato">Hot Potato</option>
+                  <option value="killfest">Kill Fest (FFA)</option>
+                  <option value="team_killfest_2">Team Kill Fest (2 Teams)</option>
+                  <option value="team_killfest_4">Team Kill Fest (4 Teams)</option>
+                  <option value="scored">Scored</option>
+                  <option value="race">Race</option>
+                </select>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="dd-form-row">
+                  <label for="host-max-players">Max Players</label>
+                  <select id="host-max-players">
+                    <option value="2">2 Players</option>
+                    <option value="4">4 Players</option>
+                    <option value="6">6 Players</option>
+                    <option value="8" selected>8 Players</option>
+                  </select>
+                </div>
+                <div class="dd-form-row">
+                  <label for="host-time-limit">Time Limit</label>
+                  <select id="host-time-limit">
+                    <option value="0" selected>Unlimited</option>
+                    <option value="5">5 Minutes</option>
+                    <option value="10">10 Minutes</option>
+                    <option value="15">15 Minutes</option>
+                    <option value="30">30 Minutes</option>
+                  </select>
+                </div>
+              </div>
+              <div class="dd-ai-controls">
+                <div class="dd-form-row">
+                  <label for="dd-host-ai-bots">AI Bots</label>
+                  <select id="dd-host-ai-bots">
+                    <option>0</option><option>1</option><option>2</option><option>3</option>
+                    <option>4</option><option>5</option><option>6</option><option>7</option>
+                  </select>
+                </div>
+                <div class="dd-form-row">
+                  <label for="dd-host-ai-diff">AI Skill</label>
+                  <select id="dd-host-ai-diff">
+                    <option value="0">Easy</option><option value="1" selected>Med</option><option value="2">Hard</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="dd-form-row">
+                  <label for="host-condition-limit">Condition Limit (Kills / Laps)</label>
+                  <input id="host-condition-limit" type="number" min="0" max="999" value="0" placeholder="0 = Default">
+                </div>
+                <div class="dd-form-row">
+                  <label for="host-potato-timer">Hot Potato Timer (Sec)</label>
+                  <input id="host-potato-timer" type="number" min="15" max="300" value="60">
+                </div>
+              </div>
+              <div style="font:11px/1.45 var(--mono);color:#9ce6b0;padding:6px 8px;background:#070d14;border:1px solid #264159;">
+                AI bots take player slots. Remove bots in the lobby to make room for friends. The game closes when the last human leaves.
+              </div>
+              <div id="host-err" style="font:600 11px var(--mono);color:#ff6b6b;"></div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="mp">Back to Lobby</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="chassis">Change Car</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-green" id="host-launch-btn">Create &amp; Launch</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-garage" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span id="tg-title">VEHICLE CUSTOMIZATION</span>
+            <small id="tg-header-rules">DRAG OR CLICK PARTS ONTO CHASSIS GRID</small>
+          </div>
+          <div id="tg-rules-strip" class="tg-rules-strip" hidden></div>
+          <div class="tg-layout">
+            <div class="dd-bay tg-left" style="padding:7px;">
+              <div class="tg-tabs">
+                <button type="button" class="tg-tab-btn active" data-tg-tab="weapons">Weapons</button>
+                <button type="button" class="tg-tab-btn" data-tg-tab="specials">Specials</button>
+                <button type="button" class="tg-tab-btn" data-tg-tab="shields">Shielding</button>
+                <button type="button" class="tg-tab-btn" data-tg-tab="internal">Internal Comp</button>
+              </div>
+              <div id="tg-parts-body" class="tg-parts-scroll"></div>
+            </div>
+
+            <div class="tg-board-wrap">
+              <div id="tg-board" class="tg-board"></div>
+            </div>
+
+            <div class="tg-right">
+              <div class="dd-bay" style="padding:7px;">
+                <img id="tg-snap" class="dd-polaroid" alt="Vehicle Polaroid">
+              </div>
+              <div id="tg-info-box" class="dd-bay" style="flex:1;padding:8px;"></div>
+              <div class="dd-bay" style="padding:8px;">
+                <div id="tg-cash-box" class="tg-cash"></div>
+                <div id="tg-rule-warning" class="tg-rule-warning" hidden role="alert"></div>
+                <div class="dd-form-row" style="margin:4px 0;">
+                  <label for="tg-variant-name">Variant Name</label>
+                  <input id="tg-variant-name" type="text" value="Preconfig A">
+                </div>
+                <div class="tg-mini-actions">
+                  <button id="tg-btn-save" type="button">Save</button>
+                  <button id="tg-btn-undo" type="button">Undo</button>
+                  <button id="tg-btn-clear" type="button">Clear</button>
+                  <button id="tg-btn-export" type="button">.VDF</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Cancel</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="repaint">Repaint</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="chassis">New Chassis</button>
+            <button class="dd-key dd-key-green" id="tg-key-accept">Accept &amp; Drive</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-chassis" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Purchase Chassis &amp; Variants</span>
+            <small id="dd-garage-count">33 MODELS</small>
+          </div>
+          <div id="pc-rules-strip" class="tg-rules-strip" hidden></div>
+          <div class="pc-grid">
+            <div class="dd-bay" style="padding:7px;gap:5px;">
+              <button class="dd-pushbtn active" data-pc-class="All">All</button>
+              <button class="dd-pushbtn" data-pc-class="Small">Compact</button>
+              <button class="dd-pushbtn" data-pc-class="Medium">Mid-Size</button>
+              <button class="dd-pushbtn" data-pc-class="Large">Full-Size</button>
+              <button class="dd-pushbtn" data-pc-class="Other">Truck/Other</button>
+            <button class="dd-pushbtn" data-pc-class="Lost" style="display:none;color:#ffb85c;">Lost Vault</button>
+            </div>
+            <div class="dd-bay" style="padding:7px;">
+              <div style="color:var(--amber);font:600 10px var(--mono);">CHASSIS MODELS</div>
+              <div id="pc-car-list" style="display:flex;flex-direction:column;gap:4px;overflow:auto;"></div>
+            </div>
+            <div class="dd-bay" style="padding:7px;">
+              <div style="color:var(--amber);font:600 10px var(--mono);">VARIANTS (SHIPPED &amp; SAVED)</div>
+              <div id="pc-variant-list" style="display:flex;flex-direction:column;gap:4px;overflow:auto;"></div>
+            </div>
+            <div class="dd-bay" style="padding:8px;">
+              <img id="pc-snap" class="dd-polaroid" alt="Chassis Polaroid">
+              <div id="pc-info"></div>
+              <div id="pc-rule-warning" class="tg-rule-warning" hidden role="alert"></div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="repaint">Repaint</button>
+            <button class="dd-key dd-key-blue" id="pc-key-customize">Customize Grid</button>
+            <button class="dd-key dd-key-green" id="pc-key-drive">Drive Selected</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-repaint" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Repaint Shop</span>
+            <small>STOCK, ALT &amp; CUSTOM .TGA PAINTS</small>
+          </div>
+          <div class="rp-grid">
+            <div class="dd-bay">
+              <div style="color:var(--amber);font:600 10.5px var(--mono);">AVAILABLE PAINTJOBS</div>
+              <div id="rp-paint-list" style="display:flex;flex-direction:column;gap:6px;overflow:auto;"></div>
+              <div style="margin-top:auto;font:11px/1.4 var(--mono);color:#90b5cf;">
+                Drop any custom <code>.tga</code> paint onto this page to add it here and auto-sync it in MP.
+              </div>
+            </div>
+            <div class="dd-bay" style="justify-content:center;align-items:center;gap:12px;">
+              <img id="rp-preview" class="rp-preview-img" alt="Paintjob texture preview">
+              <div id="rp-caption" style="font:700 13px var(--mono);color:var(--amber);"></div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="garage">Back to Garage</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="chassis">Chassis</button>
+            <button class="dd-key dd-key-blue" data-dd-action="pick-folder">Import Local Dir</button>
+            <button class="dd-key dd-key-green" id="rp-key-accept">Apply Paint</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-lost" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Lost Features Mod (1999 Disc Vault)</span>
+            <small>UNRELEASED &amp; HIDDEN RETAIL ARTIFACTS</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div class="dd-bay">
+              <div style="color:var(--amber);font:700 11px var(--mono);margin-bottom:4px;">SHOWCASE INSTANT ACTION LAUNCHER</div>
+              <div class="dd-form-row">
+                <label for="lost-vehicle">Hidden / Boss / Easter-Egg Ride (Original i82.zfs)</label>
+                <select id="lost-vehicle">
+                  <option value="ufogen01.vdf">UFO (cheliufo.cdf / aavhrcg1.sbx + original eufo.wav)</option>
+                  <option value="rbtgen01.vdf">'82rina Giant Boss Robot (crobot.cdf &mdash; 300,000 Armor!)</option>
+                  <option value="helgen01.vdf">Attack Helicopter (chelicop1.cdf / aavhrcg2.sbx &mdash; 120k Armor)</option>
+                  <option value="t07rank.vdf">Rank's Rig ('80 Drill King MoleMaster Boss &mdash; cxmindr2.cdf)</option>
+                  <option value="bnkgen01.vdf">Area 49 Armored Turret Bunker (aaebnkr1.cdf)</option>
+                  <option value="t24bnkr.vdf">Police Armored Turret Bunker (aaepbkr1.cdf)</option>
+                  <option value="16groov2.vdf">Campaign Hero Ride: Groove's Custom (16groov2.vdf)</option>
+                  <option value="creep1.vdf">Campaign Boss: Creeper (creep1.vdf)</option>
+                  <option value="egg1.vdf">Easter Egg #1 (egg1.vdf &mdash; Structo Bumper + Turret HMG)</option>
+                  <option value="egg2.vdf">Easter Egg #2 "spaz1" (egg2.vdf &mdash; Flame + HMG + Cannon)</option>
+                  <option value="egg3.vdf">Easter Egg #3 (egg3.vdf &mdash; Cutters + Rockets + Turret Flame)</option>
+                  <option value="egg4.vdf">Easter Egg #4 (egg4.vdf &mdash; Dual Rocket Manta)</option>
+                  <option value="egg5.vdf">Easter Egg #5 (egg5.vdf &mdash; LMG + HaVIK Karpoon)</option>
+                </select>
+              </div>
+              <div class="dd-form-row">
+                <label for="lost-arena">Lost Terrain / Hidden Campaign Arena</label>
+                <select id="lost-arena">
+                  <option value="m07a">m07a.mrm &mdash; Orphaned 35th Terrain (Unlinked Construction Site Alt!)</option>
+                  <option value="t25">t25.msa &mdash; "Shoot dat Robot" (Giant Boss Arena)</option>
+                  <option value="t17">t17.msa &mdash; "Area 49 : Kill Solarzano" (Campaign Finale)</option>
+                  <option value="t16">t16.msa &mdash; "Area 49" (Campaign Surface &amp; Tunnels)</option>
+                  <option value="t14">t14.msa &mdash; "Trench Run" (Campaign Canyon)</option>
+                  <option value="t21">t21.msa &mdash; "Brimstone" (Campaign Arena)</option>
+                  <option value="t23">t23.msa &mdash; "Septic Journey" (Campaign Underground)</option>
+                  <option value="t24">t24.msa &mdash; "SSS Duck Party" (Campaign Arena)</option>
+                  <option value="t05">t05.msa &mdash; "Shopping Spree" (Campaign Mall)</option>
+                  <option value="t01">t01.msa &mdash; "Zircon Lounge" (Opening Campaign Level)</option>
+                  <option value="m10">m10.msa &mdash; "Circle of Death" (Classic Ramp &amp; Regen Showcase)</option>
+                </select>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="dd-form-row">
+                  <label for="lost-mode">Instant Action Mode</label>
+                  <select id="lost-mode">
+                    <option value="killfest" selected>Kill Fest (Showcase)</option>
+                    <option value="ctt">Capture the Trout</option>
+                    <option value="potato">Hot Potato</option>
+                    <option value="scored">Scored</option>
+                  </select>
+                </div>
+                <div class="dd-form-row">
+                  <label for="lost-bots">AI Bots</label>
+                  <select id="lost-bots">
+                    <option value="0">0 (Free Roam)</option>
+                    <option value="3" selected>3 Bots</option>
+                    <option value="5">5 Bots</option>
+                  </select>
+                </div>
+              </div>
+              <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="lost-opt-unlock" type="checkbox"> Unlock Lost Features rides (UFO, Helicopter, '82rina Robot, Rank's Rig, Bunkers, Egg 1&ndash;5) in Ride picker &amp; Garage</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="lost-opt-audio" type="checkbox" checked> Restore 11 unshipped DLL WAV slots (trnsdmg/engndmg/regen/ppushcar) + orphan <code>wfx_burn.tga</code> scorch decals</label>
+              </div>
+              <div id="lost-status" style="font:11.5px/1.4 var(--mono);color:#9ce6b0;margin-top:6px;">
+                All rides &amp; terrains load 100% original 1999 disc files directly from i82.zfs / mrm.zfs. Normal play keeps cut audio off.
+              </div>
+            </div>
+            <div class="dd-bay" style="font:11px/1.55 var(--mono);color:#c7d8e8;overflow:auto;">
+              <div style="color:var(--amber);font-weight:700;margin-bottom:4px;">UNEARTHED 1999 DISC &amp; DLL DISCOVERIES</div>
+              <div>&bull; <b>6 Non-Playable Chassis:</b> UFO (<code>cheliufo</code> + <code>eufo.wav</code>), Attack Heli (<code>chelicop1</code>), <code>'82rina</code> Boss Robot (<code>crobot</code>), Rank's Drill Rig (<code>cxmindr2</code>), &amp; 2 Turret Bunkers</div>
+              <div>&bull; <b>5 Easter-Egg VDFs:</b> <code>egg1.vdf</code> &ndash; <code>egg5.vdf</code> (incl. <code>spaz1</code>) hidden outside <code>carlist.def</code></div>
+              <div>&bull; <b>Orphan 35th Terrain:</b> <code>m07a.mrm</code> sits in <code>mrm.zfs</code> referenced by zero shipped <code>.msa</code> files</div>
+              <div>&bull; <b>11 Missing DLL WAVs:</b> <code>engndmg</code>, <code>trnsdmg</code>, <code>suspdmg</code>, <code>brakdmg</code>, <code>regencar</code>, <code>regenped</code>, <code>ppushcar</code>, <code>pmetwalk</code>, <code>picewalk</code>, <code>whmgun</code>, <code>wvulcan</code> (silent in stock mode)</div>
+              <div>&bull; <b>Orphan VFX &amp; Models:</b> <code>wfx_burn.tga</code>, <code>anim-gmortar.sbx</code>, <code>ped_arm1.sbx</code>, <code>l/r_vshtta.sbx</code></div>
+              <div>&bull; <b>Cut Bike Tetris Grids &amp; Chassis:</b> <code>cftbik01/02.rim</code> (2&times;3 &amp; 2&times;2 motorcycle weapon grids) &amp; commented <code>cdelirim.cdf</code> ("Delirium")</div>
+              <div style="display:flex;gap:8px;margin:6px 0;align-items:center;">
+                <img id="lost-bike-art-1" alt="Cut motorcycle UI cftbik01.rim" style="height:54px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
+                <img id="lost-bike-art-2" alt="Cut motorcycle UI cftbik02.rim" style="height:54px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
+              </div>
+              <div>&bull; <b>Unused DLL Systems:</b> 30 stubbed FSM opcodes, unused <code>isFlipped</code>/<code>Water_Tidal_Rate</code>/<code>Fire_Deviation</code>, &amp; debug codes <code>NUKEME</code>/<code>MRFREEZE</code></div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="instant">Standard Instant Action</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="options">Options</button>
+            <button class="dd-key dd-key-green" data-dd-action="launch-lost">Launch Lost Features!</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-options" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Options &amp; Controls</span>
+            <small>INTERSTATE '82 RUST / WASM REVIVAL</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div class="dd-bay">
+              <button class="dd-pushbtn" data-dd-action="toggle-audio">Soundtrack &amp; SFX Audio <small id="dd-audio-pill">ON</small></button>
+              <div class="dd-form-row" style="margin-top:6px;">
+                <label for="opt-touch-mode">Mobile / Tablet Touch Controls</label>
+                <select id="opt-touch-mode">
+                  <option value="auto">Auto (Touch Devices)</option>
+                  <option value="on">Always On</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:6px;"><input id="opt-rear-view-mirror" type="checkbox" checked> Rear-View Mirror [N] &mdash; Cockpit &amp; Chase</label>
+              <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
+                <div style="color:var(--amber);font:700 10.5px var(--mono);margin-bottom:2px;">GRAPHICS ENHANCEMENTS (100% ORIGINAL ASSETS)</div>
+                <div class="dd-form-row">
+                  <label for="opt-gfx-preset">Graphics Preset</label>
+                  <select id="opt-gfx-preset">
+                    <option value="classic">Classic 1999 (1:1 Default)</option>
+                    <option value="enhanced">Enhanced v3 (4x World Remaster + Mipmaps + 16x AF + Normals + Shadows + Bloom)</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </div>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-upscale" type="checkbox"> 4&times; World Texture Remastering &amp; 2&times; Edge-Preserving Upscaling</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-aniso" type="checkbox"> Full GPU Mipmaps &amp; 16&times; Anisotropic Texture Filtering</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-lighting" type="checkbox"> Multi-Scale Normal Maps, Dynamic Sun Shadows, Sky Fill &amp; HDR Bloom</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-extfog" type="checkbox" checked> Extended Draw Distance (Modern Fog)</label>
+              </div>
+              <div class="dd-restrict-box" style="margin-top:6px;">
+                <div class="dd-form-row"><label for="opt-vol-sfx">Sound Effects Volume <span id="opt-vol-sfx-lbl">100%</span><img id="opt-vol-sfx-led" class="dd-vol-led" alt=""></label><input id="opt-vol-sfx" type="range" min="0" max="100" value="100"></div>
+                <div class="dd-form-row"><label for="opt-vol-music">Music Volume <span id="opt-vol-music-lbl">50%</span><img id="opt-vol-music-led" class="dd-vol-led" alt=""></label><input id="opt-vol-music" type="range" min="0" max="100" value="50"></div>
+                <div class="dd-form-row" style="margin-bottom:0;"><label for="opt-vol-vo">Speech / CB Radio Volume <span id="opt-vol-vo-lbl">85%</span><img id="opt-vol-vo-led" class="dd-vol-led" alt=""></label><input id="opt-vol-vo" type="range" min="0" max="100" value="85"></div>
+              </div>
+              <button class="dd-pushbtn" data-dd-action="pick-folder">Select Local Interstate '82 Folder <small>DIRECT VFS</small></button>
+              <button class="dd-pushbtn" data-dd-action="play-poetry">Test Taurus Poetry Clip [P] <small>DATA/VO</small></button>
+              <div style="font:11.5px/1.5 var(--mono);color:#9ce6b0;margin-top:8px;">
+                <div>&bull; Exact i82sim.dll 6-DOF 4-wheel + 8-bumper-spring physics</div>
+                <div>&bull; Exact cft*.def 32-bit Tetris weapon/upgrade/shield grid</div>
+                <div>&bull; Real 3D H_ANIM glass shards &amp; animated 28-clip Taurus rig</div>
+                <div>&bull; Full WebSocket MP (cars, peds, breakables, room mod auto-sync)</div>
+              </div>
+            </div>
+            <div class="dd-bay" style="font:11.5px/1.6 var(--mono);color:#c7d8e8;">
+              <div style="color:var(--amber);font-weight:700;">KEYBINDINGS</div>
+              <div><b>W A S D / Arrows</b> &mdash; Drive / Walk</div>
+              <div><b>Shift</b> &mdash; Handbrake Drift / Sprint</div>
+              <div><b>Space / LMB</b> &mdash; Fire Weapon / Jump on foot</div>
+              <div><b>Tab / G</b> &mdash; Cycle / Group Weapons</div>
+              <div><b>E / Q</b> &mdash; Use / Cycle Special (On foot: Dodge Roll)</div>
+              <div><b>T</b> &mdash; Cycle Target Lock</div>
+              <div><b>X / R</b> &mdash; Exit / Enter / Flip / Respawn Car</div>
+              <div><b>C / M</b> &mdash; Camera (Chase/Hood/Cockpit/Free) / Map</div>
+              <div><b>V / N</b> &mdash; Hold to Look Back / Toggle Rear-View Mirror</div>
+              <div><b>L / P / H</b> &mdash; Headlights / Taurus Poetry / Horn</div>
+              <div><b>F5 / F6 / U</b> &mdash; Scoreboard / Cycle Mode / Mute Audio</div>
+              <div><b>ESC</b> &mdash; Open / Close DynaDyne 8200 Console</div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="mp">Multiplayer</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-green" data-dd-action="resume">Return To Game</button>
+          </div>
+        </section>
+
+      </div>
+    </div>
+
+    <div id="dd-match-result" class="dd-result-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="dd-result-winner">
+      <div class="dd-result-console">
+        <div class="dd-header">
+          <span>DynaDyne 8200 &mdash; Post-Match Results</span>
+          <small id="dd-result-meta">MATCH COMPLETE</small>
+        </div>
+        <div id="dd-result-winner" class="dd-result-banner">MATCH OVER</div>
+        <div id="dd-result-teams" class="dd-result-teams" hidden></div>
+        <div class="dd-bay dd-result-standings">
+          <table class="dd-table">
+            <thead id="dd-result-head">
+              <tr><th>#</th><th>Driver</th><th>Team</th><th>Score</th><th>K / D</th></tr>
+            </thead>
+            <tbody id="dd-result-body"></tbody>
+          </table>
+        </div>
+        <div id="dd-result-status" class="dd-result-status"></div>
+        <div class="dd-keys dd-result-keys">
+          <button id="dd-result-close" class="dd-key dd-key-red" type="button">Dismiss</button>
+          <button id="dd-result-lobby" class="dd-key dd-key-blue" type="button">Change Arena</button>
+          <button id="dd-result-rematch" class="dd-key dd-key-green" type="button">Rematch</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="boot" class="card" hidden>
+      <div>
+        <h2 id="boot-title"></h2>
+        <p id="boot-message"></p>
+        <div class="actions">
+          <button id="boot-pick" type="button">Pick local folder...</button>
+          <button id="boot-retry" type="button">Retry</button>
+        </div>
+      </div>
+    </div>
+    <div id="fatal" class="card" hidden></div>
+    <div id="drop-veil" class="drop-veil" hidden>Drop to overlay custom maps &amp; skins</div>
+    <div id="ingame-chat" class="ingame-chat">
+      <div id="ingame-chat-lines" class="ingame-chat-lines"></div>
+      <div id="ingame-chat-bar" class="ingame-chat-bar" hidden>
+        <input id="ingame-chat-input" type="text" maxlength="140" placeholder="Say to room (Enter to send, Esc to cancel)...">
+      </div>
+    </div>
+
+    <div id="touch-controls" class="touch-controls" hidden aria-label="Mobile and tablet driving controls">
+      <div class="tc-top-strip">
+        <button type="button" class="tc-chip" data-tc-action="cycle_camera">Cam</button>
+        <button type="button" class="tc-chip" data-tc-action="toggle_mirror">Mirror</button>
+        <button type="button" class="tc-chip" data-tc-action="target_enemy">Target</button>
+        <button type="button" class="tc-chip" data-tc-action="exit_enter">Car/Foot</button>
+        <button type="button" class="tc-chip" data-tc-action="headlights">Lights</button>
+        <button type="button" class="tc-chip" data-tc-action="map">Map</button>
+        <button type="button" class="tc-chip" data-tc-action="scoreboard">Scores</button>
+        <button type="button" class="tc-chip" data-tc-action="respawn">Respawn</button>
+        <button type="button" class="tc-chip tc-chip-menu" data-tc-action="open_menu">Menu</button>
+      </div>
+
+      <div class="tc-left-zone">
+        <div class="tc-left-top">
+          <button type="button" class="tc-btn tc-btn-drift" data-tc-hold="handbrake">Drift<small>Sprint</small></button>
+        </div>
+        <div id="tc-steer-pad" class="tc-steer-pad" role="slider" aria-label="Steering thumb slider" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0">
+          <span class="tc-steer-rail"></span>
+          <span id="tc-steer-fill" class="tc-steer-fill"></span>
+          <span class="tc-steer-notch"></span>
+          <span id="tc-steer-thumb" class="tc-steer-thumb"></span>
+          <span class="tc-steer-label">SLIDE TO STEER</span>
+        </div>
+      </div>
+
+      <div class="tc-right-zone">
+        <div class="tc-right-aux">
+          <button type="button" class="tc-btn tc-btn-aux" data-tc-action="cycle_weapon">Wpn &#8635;</button>
+          <button type="button" class="tc-btn tc-btn-aux" data-tc-action="cycle_special">Spc &#8635;</button>
+          <button type="button" class="tc-btn tc-btn-aux" data-tc-action="horn">Horn</button>
+        </div>
+        <div class="tc-right-main">
+          <div class="tc-combat-col">
+            <button type="button" class="tc-btn tc-btn-fire" data-tc-hold="fire">Fire</button>
+            <button type="button" class="tc-btn tc-btn-special" data-tc-hold="special">Special<small>NO2 / Jump</small></button>
+          </div>
+          <div class="tc-pedals">
+            <button type="button" class="tc-btn tc-btn-brake" data-tc-hold="brake">Brk<small>Rev</small></button>
+            <button type="button" class="tc-btn tc-btn-gas" data-tc-hold="throttle">Gas</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

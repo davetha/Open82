@@ -1,0 +1,32 @@
+[package]
+name = "i82-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "i82_client"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "i82-client"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+i82-audio = { path = "../i82-audio" }
+i82-formats = { path = "../i82-formats" }
+i82-render = { path = "../i82-render" }
+i82-sim = { path = "../i82-sim" }
+i82-ui = { path = "../i82-ui" }
+i82-vfs = { path = "../i82-vfs" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook.workspace = true
+ehttp.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+web-sys.workspace = true

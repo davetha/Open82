@@ -1,0 +1,12 @@
+[package]
+name = "i82-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+i82-formats = { path = "../i82-formats" }
+i82-vfs = { path = "../i82-vfs" }
+serde.workspace = true
+serde_json.workspace = true

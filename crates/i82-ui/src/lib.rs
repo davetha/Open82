@@ -1,0 +1,3715 @@
+use std::collections::HashMap;
+
+use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use i82_formats::font::BitmapFontMetrics;
+use i82_formats::image_fmt::{decode_bmp, decode_tga};
+use i82_sim::modes::GameMode;
+use i82_sim::pedestrian::ControlMode;
+use i82_sim::weapons::WeaponClass;
+use i82_sim::{CameraMode, HudSnapshot, RadarBlipKind};
+use i82_vfs::VfsProvider;
+
+const MAX_RADAR_BLIPS: usize = 20;
+const MAP_OVERLAY_PX: f32 = 256.0;
+const MAP_FRAME_PX: f32 = 16.0;
+const MAP_MARGIN_COMPRESSION_PX: f32 = 13.0;
+const MAX_WEAPON_ROWS: usize = 8;
+const MAX_SPECIAL_ROWS: usize = 4;
+const MAX_SHIELD_SLOTS: usize = 6;
+
+#[derive(Resource, Default, Clone)]
+pub struct HudArtwork {
+    pub loaded_level: String,
+    pub radar_map: Option<Handle<Image>>,
+    pub radar_ring: Option<Handle<Image>>,
+    pub radar_sweep: Option<Handle<Image>>,
+    pub user_blip: Option<Handle<Image>>,
+    pub reticle: Option<Handle<Image>>,
+    pub lock_graf: Option<Handle<Image>>,
+    pub target_rect: Option<Handle<Image>>,
+    pub target_arrow: Option<Handle<Image>>,
+    pub target_shield: Option<Handle<Image>>,
+    pub life_bar: Option<Handle<Image>>,
+    pub gauge_dial: Option<Handle<Image>>,
+    pub speed_gauge_dial: Option<Handle<Image>>,
+    pub mph_caption: Option<Handle<Image>>,
+    pub rpm_caption: Option<Handle<Image>>,
+    pub x100_caption: Option<Handle<Image>>,
+    pub paint_splat: Option<Handle<Image>>,
+    pub trout_icon: Option<Handle<Image>>,
+    pub bitmap_font_image: Option<Handle<Image>>,
+    pub bitmap_font_metrics: Option<BitmapFontMetrics>,
+    pub digits: [Option<Handle<Image>>; 10],
+    pub internal_icons: [Option<Handle<Image>>; 4],
+    pub threat_icons: [Option<Handle<Image>>; 4],
+    pub weapon_icons: HashMap<u8, Handle<Image>>,
+    pub special_icons: HashMap<u8, Handle<Image>>,
+    /// Retail DLL 0x10275788: 7 yellow shield icons from left columns of `shldicon.bmp` (32x32 inset 1px).
+    pub shield_icons: HashMap<u8, Handle<Image>>,
+}
+
+fn load_radar_sweep_centered(
+    name: &str,
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let bytes = vfs.read_bytes(name).ok()?;
+    let decoded = decode_tga(&bytes).ok()?;
+    let sw = decoded.width as usize;
+    let sh = decoded.height as usize;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let cw = sw * 2;
+    let ch = sh * 2;
+    let cx = sw as f32;
+    let cy = sh as f32;
+    let max_r = (sw.min(sh) as f32) * 0.94;
+    let mut canvas = vec![0u8; cw * ch * 4];
+    for y in 0..sh {
+        for x in 0..sw {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy > max_r * max_r {
+                continue;
+            }
+            let src = (y * sw + x) * 4;
+            let r = decoded.rgba8[src];
+            let g = decoded.rgba8[src + 1];
+            let b = decoded.rgba8[src + 2];
+            let luma = r.max(g).max(b);
+            if luma < 12 {
+                continue;
+            }
+            let dst = (y * cw + x) * 4;
+            canvas[dst] = r;
+            canvas[dst + 1] = g;
+            canvas[dst + 2] = b;
+            canvas[dst + 3] = ((luma as u16 * 220) / 255).min(230) as u8;
+        }
+    }
+    let img = Image::new(
+        Extent3d {
+            width: cw as u32,
+            height: ch as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        canvas,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    Some(images.add(img))
+}
+
+fn slice_bmp_icon(
+    rgba: &[u8],
+    sheet_dims: (usize, usize),
+    rect: [usize; 4],
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let (sheet_w, sheet_h) = sheet_dims;
+    let [x0, y0, w, h] = rect;
+    if x0 + w > sheet_w || y0 + h > sheet_h {
+        return None;
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let s = ((y0 + y) * sheet_w + (x0 + x)) * 4;
+            let d = (y * w + x) * 4;
+            let r = rgba[s];
+            let g = rgba[s + 1];
+            let b = rgba[s + 2];
+            let luma = r.max(g).max(b);
+            out[d] = r;
+            out[d + 1] = g;
+            out[d + 2] = b;
+            out[d + 3] = if luma < 14 { 0 } else { 255 };
+        }
+    }
+    let img = Image::new(
+        Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        out,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    Some(images.add(img))
+}
+
+fn weapon_icon_key(class: WeaponClass) -> u8 {
+    match class {
+        WeaponClass::Slug => 0,
+        WeaponClass::Cannon => 1,
+        WeaponClass::Rocket => 2,
+        WeaponClass::IrMissile => 3,
+        WeaponClass::RadarMissile => 4,
+        WeaponClass::Flame => 5,
+        WeaponClass::DropperOil => 6,
+        WeaponClass::DropperFire => 7,
+        WeaponClass::DropperMine => 8,
+        WeaponClass::DropperPaint => 9,
+        WeaponClass::Mortar => 10,
+        WeaponClass::Laser => 11,
+        WeaponClass::OrbitalUplink => 12,
+        WeaponClass::KarpoonChip => 13,
+        WeaponClass::KarpoonHavik => 14,
+        WeaponClass::KarpoonMagma => 15,
+        WeaponClass::ContactBumper | WeaponClass::ContactCutters => 16,
+        _ => 0,
+    }
+}
+
+fn special_icon_key(class: WeaponClass) -> u8 {
+    // Exact shldicon.bmp right-column row order (top to bottom): SuCCLeR, Chaff, Flare, Fire-X, N2O
+    match class {
+        WeaponClass::SpecialSuccler => 0,
+        WeaponClass::SpecialChaff => 1,
+        WeaponClass::SpecialFlare => 2,
+        WeaponClass::SpecialExtinguisher => 3,
+        WeaponClass::SpecialNo2 => 4,
+        _ => 4,
+    }
+}
+
+pub fn flip_rgba_horizontal(rgba: &mut [u8], width: usize, height: usize) {
+    if width <= 1 || height == 0 || rgba.len() < width * height * 4 {
+        return;
+    }
+    for y in 0..height {
+        let row_start = y * width * 4;
+        for x in 0..(width / 2) {
+            let left = row_start + x * 4;
+            let right = row_start + (width - 1 - x) * 4;
+            for c in 0..4 {
+                rgba.swap(left + c, right + c);
+            }
+        }
+    }
+}
+
+fn load_ui_image(
+    name: &str,
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+    force_opaque: bool,
+) -> Option<Handle<Image>> {
+    let bytes = vfs.read_bytes(name).ok()?;
+    let low = name.to_ascii_lowercase();
+    let decoded = if low.ends_with(".tga") {
+        decode_tga(&bytes).ok()?
+    } else if low.ends_with(".bmp") {
+        decode_bmp(&bytes).ok()?
+    } else {
+        return None;
+    };
+    let mut rgba = decoded.rgba8;
+    if force_opaque {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    let img = Image::new(
+        Extent3d {
+            width: decoded.width,
+            height: decoded.height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    Some(images.add(img))
+}
+
+impl HudArtwork {
+    pub fn load_for_level(
+        level_name: &str,
+        vfs: &dyn VfsProvider,
+        images: &mut Assets<Image>,
+    ) -> Self {
+        let stem = level_name
+            .trim_end_matches(".msa")
+            .trim_end_matches(".MSA")
+            .to_ascii_lowercase();
+        let radar_map = load_ui_image(&format!("{stem}.tga"), vfs, images, true)
+            .or_else(|| load_ui_image("no_map.tga", vfs, images, true));
+
+        let digits =
+            std::array::from_fn(|d| load_ui_image(&format!("zlogtfn{d}.tga"), vfs, images, false));
+
+        let mut weapon_icons = HashMap::new();
+        if let Ok(b1) = vfs.read_bytes("wpnicon1.bmp")
+            && let Ok(d1) = decode_bmp(&b1)
+        {
+            let sw = d1.width as usize;
+            let sh = d1.height as usize;
+            // Audit-verified wpnicon1.bmp 2x8 layout (64x16 cells)
+            let slots1: &[(u8, usize, usize)] = &[
+                (0, 0, 16),   // Light/Heavy MG (row 1 left)
+                (1, 0, 32),   // Cannon (row 2 left)
+                (2, 0, 80),   // Fire-Rite Rocket (row 5 left)
+                (3, 64, 0),   // AIM-nein IR Missile (row 0 right)
+                (4, 64, 16),  // Dr. Radar Missile (row 1 right)
+                (5, 64, 32),  // Flame Thrower (row 2 right)
+                (6, 64, 80),  // Oil Dropper (row 5 right)
+                (7, 64, 96),  // Fire Dropper (row 6 right)
+                (8, 64, 112), // Mine Dropper (row 7 right)
+                (10, 0, 64),  // 82mm Mortar (row 4 left)
+                (11, 0, 48),  // Cutting Laser (row 3 left)
+                (16, 0, 96),  // Bumper / Cutters (row 6 left)
+            ];
+            for &(key, x0, y0) in slots1 {
+                if let Some(h) = slice_bmp_icon(&d1.rgba8, (sw, sh), [x0, y0, 64, 16], images) {
+                    weapon_icons.insert(key, h);
+                }
+            }
+        }
+        let mut mph_caption = None;
+        let mut rpm_caption = None;
+        let mut x100_caption = None;
+        if let Ok(b2) = vfs.read_bytes("wpnicon2.bmp")
+            && let Ok(d2) = decode_bmp(&b2)
+        {
+            let sw = d2.width as usize;
+            let sh = d2.height as usize;
+            // Audit-verified wpnicon2.bmp 2x8 layout (Paint, LARS, Karpoons)
+            let slots2: &[(u8, usize, usize)] = &[
+                (9, 0, 0),   // Paint Sprayer
+                (12, 0, 16), // L.A.R.S. Up-link
+                (13, 0, 32), // CHIP Karpoon
+                (14, 0, 48), // HaVIK Karpoon
+                (15, 0, 64), // Magma Karpoon
+            ];
+            for &(key, x0, y0) in slots2 {
+                if let Some(h) = slice_bmp_icon(&d2.rgba8, (sw, sh), [x0, y0, 64, 16], images) {
+                    weapon_icons.insert(key, h);
+                }
+            }
+            // Audit-verified 0x10152e70 retail gauge caption rects in 128x128 wpnicon2.bmp
+            mph_caption = slice_bmp_icon(&d2.rgba8, (sw, sh), [65, 101, 28, 11], images);
+            rpm_caption = slice_bmp_icon(&d2.rgba8, (sw, sh), [65, 116, 23, 10], images);
+            x100_caption = slice_bmp_icon(&d2.rgba8, (sw, sh), [91, 116, 25, 10], images);
+        }
+        let mut special_icons = HashMap::new();
+        let mut shield_icons = HashMap::new();
+        if let Ok(bs) = vfs.read_bytes("shldicon.bmp")
+            && let Ok(ds) = decode_bmp(&bs)
+        {
+            let sw = ds.width as usize;
+            let sh = ds.height as usize;
+            // Right column of shldicon.bmp holds the 5 orange special icons (~64x24 each)
+            for idx in 0..5u8 {
+                let y0 = (idx as usize) * 25;
+                if let Some(h) = slice_bmp_icon(&ds.rgba8, (sw, sh), [64, y0, 64, 24], images) {
+                    special_icons.insert(idx, h);
+                }
+            }
+            // S1 (DLL 0x10157138 / 0x10275788): left two 32x32 columns (inset 1px -> 30x30) hold 7 yellow shield icons
+            for idx in 0..7u8 {
+                let col = (idx & 1) as usize;
+                let row = (idx >> 1) as usize;
+                let x0 = col * 32 + 1;
+                let y0 = row * 32 + 1;
+                if let Some(h) = slice_bmp_icon(&ds.rgba8, (sw, sh), [x0, y0, 30, 30], images) {
+                    shield_icons.insert(idx, h);
+                }
+            }
+        }
+
+        let gauge_dial = load_ui_image("zlogtmtr.tga", vfs, images, false);
+
+        Self {
+            loaded_level: stem,
+            radar_map,
+            radar_ring: load_ui_image("zr8dt001.tga", vfs, images, false),
+            radar_sweep: load_radar_sweep_centered("zr8dt002.tga", vfs, images),
+            user_blip: load_ui_image("userblip.tga", vfs, images, false),
+            reticle: load_ui_image("reticle.tga", vfs, images, false),
+            lock_graf: load_ui_image("lockgraf.tga", vfs, images, false),
+            // 4-corner lock bracket sprite (t_rect3.tga is the L-bracket; target_t.tga is a full square)
+            target_rect: load_ui_image("t_rect3.tga", vfs, images, false)
+                .or_else(|| load_ui_image("target_t.tga", vfs, images, false)),
+            target_arrow: load_ui_image("t_arrow.tga", vfs, images, false),
+            target_shield: load_ui_image("targshld.tga", vfs, images, false),
+            life_bar: load_ui_image("life_bar.bmp", vfs, images, true),
+            speed_gauge_dial: gauge_dial.clone(),
+            gauge_dial,
+            mph_caption,
+            rpm_caption,
+            x100_caption,
+            paint_splat: load_ui_image("paintdmg.tga", vfs, images, false)
+                .or_else(|| load_ui_image("splat1.tga", vfs, images, false)),
+            trout_icon: load_ui_image("trout.tga", vfs, images, false),
+            bitmap_font_image: load_ui_image("font.tga", vfs, images, false),
+            bitmap_font_metrics: vfs
+                .read_bytes("font.met")
+                .ok()
+                .and_then(|b| BitmapFontMetrics::parse(&b).ok()),
+            digits,
+            internal_icons: [
+                load_ui_image("pvpgdtrs.bmp", vfs, images, true),
+                load_ui_image("pvpgdngn.bmp", vfs, images, true),
+                load_ui_image("pvpgdsps.bmp", vfs, images, true),
+                load_ui_image("pvpgdbrk.bmp", vfs, images, true),
+            ],
+            // H5 (DLL PHYSICS_RE.md §11.2): retail right-side threat lamp order left-to-right is
+            // acid (501), fire (535), radar (569), heat (603)
+            threat_icons: [
+                load_ui_image("pvpgacid.bmp", vfs, images, true),
+                load_ui_image("pvpgafir.bmp", vfs, images, true),
+                load_ui_image("pvpgrdr.bmp", vfs, images, true),
+                load_ui_image("pvpgheat.bmp", vfs, images, true),
+            ],
+            weapon_icons,
+            special_icons,
+            shield_icons,
+        }
+    }
+}
+
+#[derive(Resource, Clone)]
+pub struct HudState {
+    pub snapshot: HudSnapshot,
+    pub cam_mode: CameraMode,
+    pub fog_1999: bool,
+    pub muted: bool,
+    pub visible: bool,
+    pub show_scoreboard: bool,
+    pub show_wireframe_map: bool,
+    pub mp_status: String,
+    pub target_screen_norm: Option<[f32; 2]>,
+    pub target_offscreen_dir: Option<[f32; 2]>,
+    pub target_internal_frac: f32,
+    pub target_armor_frac: f32,
+}
+
+pub struct DrivingHudPlugin;
+
+impl Plugin for DrivingHudPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<HudArtwork>()
+            .add_systems(Startup, setup_driving_hud_system)
+            .add_systems(
+                PostUpdate,
+                (
+                    update_driving_hud_panels_and_bars,
+                    update_driving_hud_images_and_radar,
+                    sync_cockpit_duplicate_visibility,
+                    sync_shield_hud_icons_system,
+                    sync_compact_hud_scale_system,
+                    sync_mirror_hud
+                        .after(sync_compact_hud_scale_system)
+                        .after(bevy::camera::CameraUpdateSystems)
+                        .before(bevy::ui::UiSystems::Prepare),
+                ),
+            );
+    }
+}
+
+/// Proportionally scale the 2D HUD on compact mobile/landscape phone viewports (`< 960x640`)
+/// so weapon lists, tach/speed dials, and feed banners never crowd the mobile touch controls.
+/// Desktop/tablet viewports `>= 960x640` stay at exact `1.0`.
+fn sync_compact_hud_scale_system(
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut ui_scale: Option<ResMut<UiScale>>,
+) {
+    let Some(ui_scale) = ui_scale.as_deref_mut() else {
+        return;
+    };
+    let Ok(win) = windows.single() else {
+        return;
+    };
+    let sx = win.width() / 960.0;
+    let sy = win.height() / 640.0;
+    let target = sx.min(sy).clamp(0.38, 1.0);
+    if (ui_scale.0 - target).abs() > 0.01 {
+        ui_scale.0 = target;
+    }
+}
+
+/// The HUD reads the actual viewport after Bevy applies window and DPI changes.
+#[derive(Component)]
+pub struct RearViewMirrorCamera;
+
+#[derive(Component)]
+enum MirrorHud {
+    Bezel,
+    Feed,
+    Shields,
+    Loadout,
+    Scoreboard,
+}
+
+fn sync_mirror_hud(
+    cameras: Query<&Camera, With<RearViewMirrorCamera>>,
+    ui_scale: Option<Res<UiScale>>,
+    mut panels: Query<(&MirrorHud, &mut Node)>,
+) {
+    let scale = ui_scale.as_deref().map_or(1.0, |s| s.0);
+    let rect = cameras
+        .single()
+        .ok()
+        .filter(|cam| cam.is_active && cam.viewport.is_some())
+        .and_then(Camera::logical_viewport_rect)
+        .map(|r| Rect {
+            min: r.min / scale,
+            max: r.max / scale,
+        });
+    let below = rect.map_or(0.0, |r| r.max.y + 10.0);
+    for (part, mut node) in &mut panels {
+        match part {
+            MirrorHud::Bezel => {
+                let Some(r) = rect else {
+                    node.display = Display::None;
+                    continue;
+                };
+                // The later camera blits over the dark backing, leaving a rubber
+                // lip inside the bevel even when UI layout rounds to whole pixels.
+                let rim = r.min.y.min(5.0);
+                node.display = Display::Flex;
+                node.left = Val::Px(r.min.x - rim);
+                node.top = Val::Px(r.min.y - rim);
+                node.width = Val::Px(r.width() + 2.0 * rim);
+                node.height = Val::Px(r.height() + 2.0 * rim);
+            }
+            MirrorHud::Feed => node.top = Val::Px(below.max(10.0)),
+            MirrorHud::Scoreboard => node.top = Val::Px(below.max(74.0)),
+            MirrorHud::Shields => {
+                node.max_width = rect.map_or(Val::Auto, |_| Val::Percent(14.0));
+                node.flex_wrap = if rect.is_some() {
+                    FlexWrap::Wrap
+                } else {
+                    FlexWrap::NoWrap
+                };
+            }
+            MirrorHud::Loadout => {
+                // On narrow portrait windows the two weapon columns reach into the inset.
+                node.top = Val::Px(if rect.is_some_and(|r| r.min.x < 280.0) {
+                    below
+                } else {
+                    12.0
+                });
+            }
+        }
+    }
+}
+
+#[derive(Component)]
+struct HudCockpitDuplicate;
+
+#[derive(Component)]
+struct ShieldHudSlot(usize);
+
+#[derive(Component)]
+struct ShieldHudIcon(usize);
+
+fn sync_shield_hud_icons_system(
+    state: Option<Res<HudState>>,
+    art: Res<HudArtwork>,
+    mut slot_q: Query<(&ShieldHudSlot, &mut Node, &mut BorderColor), Without<ShieldHudIcon>>,
+    mut icon_q: Query<(&ShieldHudIcon, &mut ImageNode), Without<ShieldHudSlot>>,
+) {
+    let Some(state) = state else {
+        return;
+    };
+    let snap = &state.snapshot;
+    let show_shields =
+        snap.control_mode != ControlMode::OnFoot && !snap.equipped_shields.is_empty();
+    for (slot, mut node, mut border) in &mut slot_q {
+        if show_shields && let Some(&(_, flash_h)) = snap.equipped_shields.get(slot.0) {
+            node.display = Display::Flex;
+            let h = flash_h.clamp(0.0, 1.0);
+            let frame_a = (0x20 as f32 + (0x90 - 0x20) as f32 * h) / 255.0;
+            *border = BorderColor::all(Color::srgba(0.0, 0.0, 0.0, frame_a));
+        } else {
+            node.display = Display::None;
+        }
+    }
+    for (icon, mut img_node) in &mut icon_q {
+        if show_shields && let Some(&(sidx, flash_h)) = snap.equipped_shields.get(icon.0) {
+            if let Some(h_img) = art.shield_icons.get(&sidx) {
+                img_node.image = h_img.clone();
+            }
+            let h = flash_h.clamp(0.0, 1.0);
+            let a = 0.25 + 0.75 * h;
+            img_node.color = Color::srgba(1.0, 1.0, 1.0, a);
+        }
+    }
+}
+
+fn sync_cockpit_duplicate_visibility(
+    state: Option<Res<HudState>>,
+    mut dup_q: Query<&mut Node, With<HudCockpitDuplicate>>,
+) {
+    let hide = state.as_ref().is_some_and(|s| {
+        s.cam_mode == CameraMode::Interior && s.snapshot.control_mode != ControlMode::OnFoot
+    });
+    let target = if hide { Display::None } else { Display::Flex };
+    for mut node in &mut dup_q {
+        if node.display != target {
+            node.display = target;
+        }
+    }
+}
+
+fn setup_driving_hud_system(mut commands: Commands) {
+    spawn_driving_hud(&mut commands);
+}
+
+#[derive(Component)]
+pub struct I82HudRoot;
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HudTextRole {
+    FeedTop,
+    ModeSub,
+    TimerBadge,
+    RpmCaption,
+    GearGlyph,
+    SpeedCaption,
+    ReticleStatus,
+    PromptBanner,
+    ScoreboardBody,
+    WeaponLabel(usize),
+    WeaponAmmoCount(usize),
+    SpecialLabel(usize),
+    SpecialAmmoCount(usize),
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HudBarRole {
+    TachArcClip,
+    SpeedArcClip,
+    InternalCondFill,
+    ArmorCondFill,
+    WeaponAmmo(usize),
+    WeaponReload(usize),
+    SpecialAmmo(usize),
+    TargetInternalBar,
+    TargetArmorBar,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HudImageRole {
+    RadarRing,
+    RadarSweep,
+    RadarPlayerBlip,
+    MapOverlayBg,
+    MapPlayerBlip,
+    Reticle,
+    LockCorner(usize),
+    TachDialBackdrop,
+    TachDial,
+    SpeedDialBackdrop,
+    SpeedDial,
+    RpmCaptionSprite,
+    X100CaptionSprite,
+    MphCaptionSprite,
+    PaintSplatter,
+    TroutBadge,
+    TargetBracket,
+    TargetShield,
+    TargetEdgeArrow,
+    LifeBarInternal,
+    LifeBarArmor,
+    TachDigit(usize),
+    SpeedDigit(usize),
+    InternalIcon(usize),
+    ThreatIcon(usize),
+    WeaponIcon(usize),
+    SpecialIcon(usize),
+}
+
+#[derive(Component)]
+struct WeaponDot(usize);
+
+#[derive(Component)]
+struct WeaponRowContainer(usize);
+
+#[derive(Component)]
+struct SpecialDot(usize);
+
+#[derive(Component)]
+struct SpecialRowContainer(usize);
+
+#[derive(Component)]
+struct RadarBlipNode(usize);
+
+#[derive(Component)]
+struct MapBlipNode(usize);
+
+#[derive(Component)]
+struct ScoreboardPanel;
+
+#[derive(Component)]
+struct MapOverlayPanel;
+
+#[derive(Component)]
+struct TargetOverheadBox;
+
+#[derive(Component)]
+struct LockOnContainer;
+
+#[derive(Component)]
+struct TimerBadgePanel;
+
+#[derive(Component)]
+struct RpmCaptionContainer;
+
+pub fn should_show_reticle(cam_mode: CameraMode, snap: &HudSnapshot) -> bool {
+    let selected_turreted = if snap.weapons_grouped {
+        snap.weapons.iter().any(|w| w.turreted)
+    } else {
+        snap.weapons
+            .get(snap.selected_weapon)
+            .is_some_and(|w| w.turreted)
+    };
+    let suppress_chase = cam_mode == CameraMode::Chase
+        && snap.control_mode != ControlMode::OnFoot
+        && !selected_turreted
+        && !snap.lock_state.locked
+        && snap.lock_state.lock_progress <= 0.01;
+    !suppress_chase
+}
+
+/// H7 (DLL `PHYSICS_RE.md` §11.3): project `[M]` map UV `(u, v)` into the framed 288x288
+/// map panel (`MAP_FRAME_PX` 16 px border around `256x256` map). Inside `[0, 1]` maps linearly;
+/// outside `[0, 1]` compresses distance `d` asymptotically into the 13 px margin band via
+/// `m * d / (d + m)` while shrinking blip scale from `7.0` down to `4.0` px.
+pub fn map_overlay_blip_pos(u: f32, v: f32) -> (f32, f32, f32) {
+    let compress = |raw_px: f32| -> (f32, f32) {
+        if raw_px < 0.0 {
+            let d = -raw_px;
+            let c = MAP_MARGIN_COMPRESSION_PX * d / (d + MAP_MARGIN_COMPRESSION_PX);
+            (MAP_FRAME_PX - c, d)
+        } else if raw_px > MAP_OVERLAY_PX {
+            let d = raw_px - MAP_OVERLAY_PX;
+            let c = MAP_MARGIN_COMPRESSION_PX * d / (d + MAP_MARGIN_COMPRESSION_PX);
+            (MAP_FRAME_PX + MAP_OVERLAY_PX + c, d)
+        } else {
+            (MAP_FRAME_PX + raw_px, 0.0)
+        }
+    };
+    let (cx, dx) = compress(u * MAP_OVERLAY_PX);
+    let (cy, dy) = compress(v * MAP_OVERLAY_PX);
+    let excess = dx.hypot(dy);
+    let scale = if excess > 0.0 {
+        MAP_MARGIN_COMPRESSION_PX / (excess + MAP_MARGIN_COMPRESSION_PX)
+    } else {
+        1.0
+    };
+    let size = (4.0 + 3.0 * scale).clamp(4.0, 7.0);
+    (cx, cy, size)
+}
+
+pub fn format_gear_glyph(gear: i8) -> &'static str {
+    match gear {
+        ..=-1 => "R",
+        0 => "N",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        _ => "5",
+    }
+}
+
+pub fn lock_box_size_px(lock_progress: f32) -> f32 {
+    140.0 - lock_progress.clamp(0.0, 1.0) * (140.0 - 48.0)
+}
+
+/// Exact retail DLL `0x100888ab` Hot Potato countdown color:
+/// green >= 20s, yellow 10..20s, flashing red < 10s.
+pub fn hot_potato_timer_color(secs: f32, time_secs: f32) -> Color {
+    if secs >= 20.0 {
+        Color::srgb(0.22, 1.0, 0.28)
+    } else if secs >= 10.0 {
+        Color::srgb(1.0, 0.92, 0.16)
+    } else if ((time_secs * 5.0) as u32).is_multiple_of(2) {
+        Color::srgb(1.0, 0.14, 0.12)
+    } else {
+        Color::srgb(0.50, 0.08, 0.08)
+    }
+}
+
+pub fn extract_timer_badge(mode_banner: &str) -> Option<String> {
+    fn trim_token(raw: &str) -> &str {
+        raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '.')
+    }
+    for raw in mode_banner.split_whitespace() {
+        let tok = trim_token(raw);
+        let parts: Vec<&str> = tok.split(':').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()))
+            && parts.last().is_some_and(|s| s.len() == 2)
+        {
+            return Some(tok.to_string());
+        }
+    }
+    for raw in mode_banner.split_whitespace() {
+        let tok = trim_token(raw);
+        if let Some(num) = tok.strip_suffix('s').or_else(|| tok.strip_suffix('S'))
+            && !num.is_empty()
+            && num.bytes().any(|b| b.is_ascii_digit())
+            && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && num.matches('.').count() <= 1
+        {
+            return Some(format!("{num}s"));
+        }
+    }
+    None
+}
+
+pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
+    let cream_text = Color::srgb(0.95, 0.95, 0.90);
+    let label_silver = Color::srgba(0.84, 0.88, 0.84, 0.82);
+
+    let root = commands
+        .spawn((
+            I82HudRoot,
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                position_type: PositionType::Absolute,
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(root),
+        HudImageRole::PaintSplatter,
+        ImageNode {
+            color: Color::srgba(1.0, 1.0, 1.0, 0.85),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+
+    let radar_panel = commands
+        .spawn((
+            ChildOf(root),
+            HudCockpitDuplicate,
+            BackgroundColor(Color::srgba(0.02, 0.14, 0.05, 0.44)),
+            Node {
+                position_type: PositionType::Absolute,
+                // H1 (DLL PHYSICS_RE.md §11.2): retail radar rect (5, 3, 104x104) @ 640x480
+                // = (0.78%W, 0.625%H, 21.67%H x 21.67%H) scaled proportionally to viewport
+                top: Val::Percent(0.625),
+                left: Val::Percent(0.78),
+                width: Val::VMin(21.67),
+                height: Val::VMin(21.67),
+                border_radius: BorderRadius::MAX,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(radar_panel),
+        HudImageRole::RadarRing,
+        ImageNode {
+            color: Color::srgba(0.42, 0.96, 0.52, 0.72),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(radar_panel),
+        HudImageRole::RadarSweep,
+        ImageNode {
+            color: Color::srgba(0.35, 1.0, 0.45, 0.68),
+            ..default()
+        },
+        UiTransform::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+
+    for idx in 0..MAX_RADAR_BLIPS {
+        commands.spawn((
+            ChildOf(radar_panel),
+            RadarBlipNode(idx),
+            BackgroundColor(Color::srgb(0.95, 0.18, 0.14)),
+            BorderColor::all(Color::NONE),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(-100.0),
+                top: Val::Px(-100.0),
+                width: Val::Px(7.0),
+                height: Val::Px(7.0),
+                border: UiRect::all(Val::Px(1.5)),
+                display: Display::None,
+                ..default()
+            },
+        ));
+    }
+
+    commands.spawn((
+        ChildOf(radar_panel),
+        HudImageRole::RadarPlayerBlip,
+        ImageNode {
+            color: Color::srgba(0.85, 1.0, 0.85, 0.85),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(47.0),
+            top: Val::Percent(47.0),
+            width: Val::Percent(6.0),
+            height: Val::Percent(6.0),
+            ..default()
+        },
+    ));
+
+    let map_total_px = MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0;
+    let map_panel = commands
+        .spawn((
+            ChildOf(root),
+            MapOverlayPanel,
+            BackgroundColor(Color::srgba(0.01, 0.05, 0.02, 0.86)),
+            BorderColor::all(Color::srgba(0.28, 0.94, 0.48, 0.85)),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(10.0),
+                left: Val::Px(172.0),
+                width: Val::Px(map_total_px),
+                height: Val::Px(map_total_px),
+                border: UiRect::all(Val::Px(1.5)),
+                overflow: Overflow::clip(),
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(map_panel),
+        HudImageRole::MapOverlayBg,
+        ImageNode::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(MAP_FRAME_PX),
+            top: Val::Px(MAP_FRAME_PX),
+            width: Val::Px(MAP_OVERLAY_PX),
+            height: Val::Px(MAP_OVERLAY_PX),
+            ..default()
+        },
+    ));
+
+    for idx in 0..MAX_RADAR_BLIPS {
+        commands.spawn((
+            ChildOf(map_panel),
+            MapBlipNode(idx),
+            BackgroundColor(Color::srgb(0.95, 0.25, 0.2)),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(-100.0),
+                top: Val::Px(-100.0),
+                width: Val::Px(7.0),
+                height: Val::Px(7.0),
+                display: Display::None,
+                ..default()
+            },
+        ));
+    }
+
+    commands.spawn((
+        ChildOf(map_panel),
+        HudImageRole::MapPlayerBlip,
+        ImageNode::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(MAP_OVERLAY_PX * 0.5 - 6.0),
+            top: Val::Px(MAP_OVERLAY_PX * 0.5 - 6.0),
+            width: Val::Px(12.0),
+            height: Val::Px(12.0),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(root),
+        MirrorHud::Bezel,
+        BackgroundColor(Color::srgb(0.045, 0.05, 0.055)),
+        BorderColor {
+            top: Color::srgb(0.69, 0.69, 0.62),
+            left: Color::srgb(0.44, 0.45, 0.42),
+            bottom: Color::srgb(0.12, 0.13, 0.14),
+            right: Color::srgb(0.24, 0.25, 0.24),
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            display: Display::None,
+            border: UiRect::all(Val::Px(2.0)),
+            border_radius: BorderRadius::px(6.0, 6.0, 8.0, 8.0),
+            ..default()
+        },
+    ));
+
+    let top_center = commands
+        .spawn((
+            ChildOf(root),
+            MirrorHud::Feed,
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(10.0),
+                left: Val::Percent(22.0),
+                right: Val::Percent(34.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(3.0),
+                ..default()
+            },
+            children![
+                (
+                    HudTextRole::FeedTop,
+                    Text::new(""),
+                    TextFont {
+                        font_size: FontSize::Px(15.0),
+                        ..default()
+                    },
+                    TextColor(Color::WHITE),
+                    TextShadow {
+                        offset: Vec2::new(1.5, 1.5),
+                        color: Color::srgba(0.0, 0.0, 0.0, 0.92),
+                    },
+                ),
+                (
+                    HudTextRole::ModeSub,
+                    Text::new(""),
+                    TextFont {
+                        font_size: FontSize::Px(11.5),
+                        ..default()
+                    },
+                    TextColor(Color::srgba(0.75, 0.98, 0.80, 0.88)),
+                    TextShadow {
+                        offset: Vec2::new(1.0, 1.0),
+                        color: Color::srgba(0.0, 0.0, 0.0, 0.88),
+                    },
+                ),
+            ],
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(top_center),
+        TimerBadgePanel,
+        BackgroundColor(Color::srgba(0.06, 0.05, 0.02, 0.78)),
+        BorderColor::all(Color::srgba(0.98, 0.74, 0.20, 0.88)),
+        Node {
+            padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
+            border: UiRect::all(Val::Px(1.0)),
+            display: Display::None,
+            ..default()
+        },
+        children![(
+            HudTextRole::TimerBadge,
+            Text::new(""),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextLayout::no_wrap(),
+            TextColor(Color::srgb(1.0, 0.90, 0.36)),
+            TextShadow {
+                offset: Vec2::new(1.0, 1.0),
+                color: Color::srgba(0.0, 0.0, 0.0, 0.90),
+            },
+        )],
+    ));
+
+    let top_right = commands
+        .spawn((
+            ChildOf(root),
+            MirrorHud::Loadout,
+            HudCockpitDuplicate,
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(12.0),
+                right: Val::Px(14.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::FlexStart,
+                column_gap: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    // S1 (DLL 0x10157138): horizontal row of equipped yellow shield icons at (115/640=18%, 19/480=4%)
+    let shield_row = commands
+        .spawn((
+            ChildOf(root),
+            MirrorHud::Shields,
+            HudCockpitDuplicate,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(18.0),
+                top: Val::Percent(4.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(14.0),
+                ..default()
+            },
+        ))
+        .id();
+    for idx in 0..MAX_SHIELD_SLOTS {
+        let frame = commands
+            .spawn((
+                ChildOf(shield_row),
+                ShieldHudSlot(idx),
+                BorderColor::all(Color::srgba(0.0, 0.0, 0.0, 0.125)),
+                Node {
+                    width: Val::Px(36.0),
+                    height: Val::Px(36.0),
+                    border: UiRect::all(Val::Px(2.0)),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    display: Display::None,
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(frame),
+            ShieldHudIcon(idx),
+            ImageNode {
+                color: Color::srgba(1.0, 1.0, 1.0, 0.25),
+                ..default()
+            },
+            Node {
+                width: Val::Px(32.0),
+                height: Val::Px(32.0),
+                ..default()
+            },
+        ));
+    }
+
+    let wpn_col = commands
+        .spawn((
+            ChildOf(top_right),
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    for idx in 0..MAX_WEAPON_ROWS {
+        let row = commands
+            .spawn((
+                ChildOf(wpn_col),
+                WeaponRowContainer(idx),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    display: Display::None,
+                    ..default()
+                },
+            ))
+            .id();
+
+        let top_line = commands
+            .spawn((
+                ChildOf(row),
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(5.0),
+                    ..default()
+                },
+            ))
+            .id();
+
+        commands.spawn((
+            ChildOf(top_line),
+            WeaponDot(idx),
+            BackgroundColor(Color::srgba(0.10, 0.96, 1.0, 0.95)),
+            Node {
+                width: Val::Px(14.0),
+                height: Val::Px(14.0),
+                border_radius: BorderRadius::MAX,
+                ..default()
+            },
+        ));
+
+        let bar_box = commands
+            .spawn((
+                ChildOf(top_line),
+                BackgroundColor(Color::srgba(0.68, 0.09, 0.09, 0.58)),
+                BorderColor::all(Color::srgba(0.95, 0.24, 0.18, 0.55)),
+                Node {
+                    width: Val::Px(96.0),
+                    height: Val::Px(22.0),
+                    border: UiRect::all(Val::Px(1.0)),
+                    padding: UiRect::horizontal(Val::Px(4.0)),
+                    column_gap: Val::Px(4.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(bar_box),
+            HudImageRole::WeaponIcon(idx),
+            ImageNode::default(),
+            Node {
+                width: Val::Px(78.0),
+                height: Val::Px(18.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ));
+        commands.spawn((
+            ChildOf(bar_box),
+            HudTextRole::WeaponLabel(idx),
+            Text::new(""),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextLayout::no_wrap(),
+            TextColor(Color::srgba(1.0, 0.78, 0.70, 0.95)),
+            TextShadow {
+                offset: Vec2::new(1.0, 1.0),
+                color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+            },
+            Node {
+                min_width: Val::Px(0.0),
+                flex_shrink: 1.0,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ));
+
+        let ammo_track = commands
+            .spawn((
+                ChildOf(top_line),
+                BackgroundColor(Color::srgba(0.08, 0.18, 0.10, 0.42)),
+                Node {
+                    width: Val::Px(36.0),
+                    height: Val::Px(18.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(ammo_track),
+            HudBarRole::WeaponAmmo(idx),
+            BackgroundColor(Color::srgba(0.22, 0.88, 0.30, 0.62)),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+        ));
+        commands.spawn((
+            ChildOf(ammo_track),
+            HudTextRole::WeaponAmmoCount(idx),
+            Text::new(""),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextLayout::no_wrap(),
+            TextColor(Color::srgba(0.95, 1.0, 0.94, 0.96)),
+            TextShadow {
+                offset: Vec2::new(1.0, 1.0),
+                color: Color::srgba(0.0, 0.0, 0.0, 0.92),
+            },
+        ));
+
+        let reload_track = commands
+            .spawn((
+                ChildOf(row),
+                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
+                Node {
+                    margin: UiRect::left(Val::Px(19.0)),
+                    width: Val::Px(188.0),
+                    height: Val::Px(3.0),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(reload_track),
+            HudBarRole::WeaponReload(idx),
+            BackgroundColor(Color::srgba(0.98, 0.86, 0.25, 0.85)),
+            Node {
+                width: Val::Percent(0.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+        ));
+    }
+
+    let spec_col = commands
+        .spawn((
+            ChildOf(top_right),
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    for idx in 0..MAX_SPECIAL_ROWS {
+        let row = commands
+            .spawn((
+                ChildOf(spec_col),
+                SpecialRowContainer(idx),
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(5.0),
+                    display: Display::None,
+                    ..default()
+                },
+            ))
+            .id();
+
+        commands.spawn((
+            ChildOf(row),
+            SpecialDot(idx),
+            BackgroundColor(Color::srgba(1.0, 0.90, 0.14, 0.95)),
+            Node {
+                width: Val::Px(14.0),
+                height: Val::Px(14.0),
+                border_radius: BorderRadius::MAX,
+                ..default()
+            },
+        ));
+
+        let sbox = commands
+            .spawn((
+                ChildOf(row),
+                BackgroundColor(Color::srgba(0.76, 0.36, 0.06, 0.58)),
+                BorderColor::all(Color::srgba(0.98, 0.62, 0.18, 0.55)),
+                Node {
+                    width: Val::Px(58.0),
+                    height: Val::Px(22.0),
+                    border: UiRect::all(Val::Px(1.0)),
+                    padding: UiRect::horizontal(Val::Px(4.0)),
+                    column_gap: Val::Px(3.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(sbox),
+            HudImageRole::SpecialIcon(idx),
+            ImageNode::default(),
+            Node {
+                width: Val::Px(48.0),
+                height: Val::Px(18.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ));
+        commands.spawn((
+            ChildOf(sbox),
+            HudTextRole::SpecialLabel(idx),
+            Text::new(""),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextLayout::no_wrap(),
+            TextColor(Color::srgba(1.0, 0.92, 0.58, 0.96)),
+            TextShadow {
+                offset: Vec2::new(1.0, 1.0),
+                color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+            },
+            Node {
+                min_width: Val::Px(0.0),
+                flex_shrink: 1.0,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ));
+
+        let sammo = commands
+            .spawn((
+                ChildOf(row),
+                BackgroundColor(Color::srgba(0.08, 0.18, 0.10, 0.42)),
+                Node {
+                    width: Val::Px(30.0),
+                    height: Val::Px(18.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(sammo),
+            HudBarRole::SpecialAmmo(idx),
+            BackgroundColor(Color::srgba(0.22, 0.88, 0.30, 0.62)),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+        ));
+        commands.spawn((
+            ChildOf(sammo),
+            HudTextRole::SpecialAmmoCount(idx),
+            Text::new(""),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextLayout::no_wrap(),
+            TextColor(Color::srgba(1.0, 0.96, 0.82, 0.96)),
+            TextShadow {
+                offset: Vec2::new(1.0, 1.0),
+                color: Color::srgba(0.0, 0.0, 0.0, 0.92),
+            },
+        ));
+    }
+
+    commands.spawn((
+        ChildOf(root),
+        HudImageRole::TroutBadge,
+        ImageNode::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(184.0),
+            right: Val::Px(16.0),
+            width: Val::Px(64.0),
+            height: Val::Px(64.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+
+    let overhead = commands
+        .spawn((
+            ChildOf(root),
+            TargetOverheadBox,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                top: Val::Percent(40.0),
+                margin: UiRect::left(Val::Px(-50.0)),
+                width: Val::Px(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(4.0),
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .id();
+
+    let oh_row = commands
+        .spawn((
+            ChildOf(overhead),
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    let oh_bar = commands
+        .spawn((
+            ChildOf(oh_row),
+            BackgroundColor(Color::srgba(0.08, 0.08, 0.08, 0.65)),
+            BorderColor::all(Color::srgba(0.25, 0.25, 0.25, 0.85)),
+            Node {
+                width: Val::Px(76.0),
+                height: Val::Px(9.0),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Row,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(oh_bar),
+        HudBarRole::TargetInternalBar,
+        HudImageRole::LifeBarInternal,
+        ImageNode {
+            color: Color::srgba(0.95, 0.90, 0.16, 0.94),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.92, 0.88, 0.14, 0.28)),
+        Node {
+            width: Val::Percent(30.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(oh_bar),
+        HudBarRole::TargetArmorBar,
+        HudImageRole::LifeBarArmor,
+        ImageNode {
+            color: Color::srgba(0.16, 0.96, 0.26, 0.94),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.12, 0.88, 0.22, 0.28)),
+        Node {
+            width: Val::Percent(70.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(oh_row),
+        HudImageRole::TargetShield,
+        ImageNode {
+            color: Color::srgba(0.85, 0.96, 1.0, 0.94),
+            ..default()
+        },
+        Node {
+            width: Val::Px(14.0),
+            height: Val::Px(14.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(overhead),
+        HudImageRole::TargetBracket,
+        ImageNode {
+            color: Color::srgba(1.0, 0.25, 0.18, 0.85),
+            ..default()
+        },
+        Node {
+            width: Val::Px(42.0),
+            height: Val::Px(32.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(root),
+        HudImageRole::TargetEdgeArrow,
+        ImageNode {
+            color: Color::srgba(0.20, 0.65, 1.0, 0.92),
+            ..default()
+        },
+        UiTransform::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(14.0),
+            top: Val::Percent(48.0),
+            width: Val::Px(26.0),
+            height: Val::Px(26.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(root),
+        HudImageRole::Reticle,
+        ImageNode {
+            color: Color::srgba(1.0, 1.0, 0.72, 0.72),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            // H6 (DLL PHYSICS_RE.md §11.2): exact retail reticle normalized rect (0.469, 0.4585, 0.062W, 0.083H)
+            left: Val::Percent(46.9),
+            top: Val::Percent(45.85),
+            width: Val::Percent(6.2),
+            height: Val::Percent(8.3),
+            ..default()
+        },
+    ));
+
+    let lock_container = commands
+        .spawn((
+            ChildOf(root),
+            LockOnContainer,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                top: Val::Percent(50.0),
+                margin: UiRect {
+                    left: Val::Px(-70.0),
+                    top: Val::Px(-70.0),
+                    ..default()
+                },
+                width: Val::Px(140.0),
+                height: Val::Px(140.0),
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .id();
+
+    for corner_idx in 0..4usize {
+        let mut corner_node = Node {
+            position_type: PositionType::Absolute,
+            width: Val::Px(22.0),
+            height: Val::Px(22.0),
+            ..default()
+        };
+        match corner_idx {
+            0 => {
+                corner_node.left = Val::Px(0.0);
+                corner_node.top = Val::Px(0.0);
+            }
+            1 => {
+                corner_node.right = Val::Px(0.0);
+                corner_node.top = Val::Px(0.0);
+            }
+            2 => {
+                corner_node.right = Val::Px(0.0);
+                corner_node.bottom = Val::Px(0.0);
+            }
+            _ => {
+                corner_node.left = Val::Px(0.0);
+                corner_node.bottom = Val::Px(0.0);
+            }
+        }
+        commands.spawn((
+            ChildOf(lock_container),
+            HudImageRole::LockCorner(corner_idx),
+            ImageNode {
+                color: Color::srgba(1.0, 0.85, 0.16, 0.85),
+                ..default()
+            },
+            UiTransform {
+                rotation: Rot2::radians(corner_idx as f32 * std::f32::consts::FRAC_PI_2),
+                ..default()
+            },
+            corner_node,
+        ));
+    }
+
+    commands.spawn((
+        ChildOf(root),
+        HudTextRole::ReticleStatus,
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(14.0),
+            ..default()
+        },
+        TextColor(Color::srgb(1.0, 0.30, 0.18)),
+        TextShadow {
+            offset: Vec2::new(1.5, 1.5),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.9),
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Percent(54.5),
+            margin: UiRect::left(Val::Px(-75.0)),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(root),
+        HudTextRole::PromptBanner,
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(15.0),
+            ..default()
+        },
+        TextColor(Color::srgb(1.0, 0.94, 0.48)),
+        TextShadow {
+            offset: Vec2::new(1.5, 1.5),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.9),
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            bottom: Val::Percent(18.0),
+            margin: UiRect::left(Val::Px(-135.0)),
+            ..default()
+        },
+    ));
+
+    let internal_row = commands
+        .spawn((
+            ChildOf(root),
+            HudCockpitDuplicate,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(1.2),
+                bottom: Val::Percent(6.2),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    for idx in 0..4 {
+        commands.spawn((
+            ChildOf(internal_row),
+            HudImageRole::InternalIcon(idx),
+            ImageNode {
+                color: Color::srgba(0.45, 0.22, 0.18, 0.44),
+                ..default()
+            },
+            Node {
+                width: Val::Px(46.0),
+                height: Val::Px(46.0),
+                ..default()
+            },
+        ));
+    }
+
+    let tach_box = commands
+        .spawn((
+            ChildOf(root),
+            HudCockpitDuplicate,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(22.8),
+                bottom: Val::Percent(5.8),
+                width: Val::Px(168.0),
+                height: Val::Px(64.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::FlexEnd,
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(tach_box),
+        HudImageRole::TachDialBackdrop,
+        ImageNode {
+            color: Color::srgba(0.345, 0.345, 0.345, 0.72),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            width: Val::Px(168.0),
+            height: Val::Px(54.0),
+            ..default()
+        },
+    ));
+
+    let tach_arc_clip = commands
+        .spawn((
+            ChildOf(tach_box),
+            HudBarRole::TachArcClip,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                width: Val::Percent(30.0),
+                height: Val::Px(54.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(tach_arc_clip),
+        HudImageRole::TachDial,
+        ImageNode {
+            color: Color::srgba(1.0, 0.90, 0.72, 0.84),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            width: Val::Px(168.0),
+            height: Val::Px(54.0),
+            ..default()
+        },
+    ));
+
+    let tach_top = commands
+        .spawn((
+            ChildOf(tach_box),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(18.0),
+                top: Val::Px(4.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(5.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(tach_top),
+        HudTextRole::RpmCaption,
+        Text::new("RPM\nx100"),
+        TextFont {
+            font_size: FontSize::Px(10.5),
+            ..default()
+        },
+        TextColor(label_silver),
+        TextShadow {
+            offset: Vec2::new(1.0, 1.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+        },
+    ));
+
+    let rpm_caption_box = commands
+        .spawn((
+            ChildOf(tach_top),
+            RpmCaptionContainer,
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexEnd,
+                row_gap: Val::Px(1.0),
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(rpm_caption_box),
+        HudImageRole::RpmCaptionSprite,
+        ImageNode {
+            color: Color::srgba(0.96, 0.96, 0.96, 0.92),
+            ..default()
+        },
+        Node {
+            width: Val::Px(27.6),
+            height: Val::Px(12.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(rpm_caption_box),
+        HudImageRole::X100CaptionSprite,
+        ImageNode {
+            color: Color::srgba(0.96, 0.96, 0.96, 0.92),
+            ..default()
+        },
+        Node {
+            width: Val::Px(30.0),
+            height: Val::Px(12.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
+
+    // H2 (DLL PHYSICS_RE.md §11.2): retail gear glyph on the tach dial (R / N / 1..5)
+    commands.spawn((
+        ChildOf(tach_top),
+        HudTextRole::GearGlyph,
+        Text::new("1"),
+        TextFont {
+            font_size: FontSize::Px(15.0),
+            ..default()
+        },
+        TextColor(Color::srgb(1.0, 0.86, 0.24)),
+        TextShadow {
+            offset: Vec2::new(1.0, 1.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.92),
+        },
+        Node {
+            margin: UiRect::right(Val::Px(3.0)),
+            ..default()
+        },
+    ));
+
+    let tach_digits = commands
+        .spawn((
+            ChildOf(tach_top),
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(2.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    for i in 0..2 {
+        commands.spawn((
+            ChildOf(tach_digits),
+            HudImageRole::TachDigit(i),
+            ImageNode::default(),
+            Node {
+                width: Val::Px(20.0),
+                height: Val::Px(24.0),
+                ..default()
+            },
+        ));
+    }
+
+    let speed_box = commands
+        .spawn((
+            ChildOf(root),
+            HudCockpitDuplicate,
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Percent(22.8),
+                bottom: Val::Percent(5.8),
+                width: Val::Px(168.0),
+                height: Val::Px(64.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(speed_box),
+        HudImageRole::SpeedDialBackdrop,
+        ImageNode {
+            color: Color::srgba(0.345, 0.345, 0.345, 0.72),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            width: Val::Px(168.0),
+            height: Val::Px(54.0),
+            ..default()
+        },
+    ));
+
+    let speed_arc_clip = commands
+        .spawn((
+            ChildOf(speed_box),
+            HudBarRole::SpeedArcClip,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                width: Val::Percent(10.0),
+                height: Val::Px(54.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(speed_arc_clip),
+        HudImageRole::SpeedDial,
+        ImageNode {
+            color: Color::srgba(1.0, 0.90, 0.72, 0.84),
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            width: Val::Px(168.0),
+            height: Val::Px(54.0),
+            ..default()
+        },
+    ));
+
+    let speed_top = commands
+        .spawn((
+            ChildOf(speed_box),
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Px(12.0),
+                top: Val::Px(4.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(5.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    let speed_digits = commands
+        .spawn((
+            ChildOf(speed_top),
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(2.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    for i in 0..3 {
+        commands.spawn((
+            ChildOf(speed_digits),
+            HudImageRole::SpeedDigit(i),
+            ImageNode::default(),
+            Node {
+                width: Val::Px(20.0),
+                height: Val::Px(24.0),
+                ..default()
+            },
+        ));
+    }
+
+    commands.spawn((
+        ChildOf(speed_top),
+        HudTextRole::SpeedCaption,
+        Text::new("MPH"),
+        TextFont {
+            font_size: FontSize::Px(11.5),
+            ..default()
+        },
+        TextColor(label_silver),
+        TextShadow {
+            offset: Vec2::new(1.0, 1.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(speed_top),
+        HudImageRole::MphCaptionSprite,
+        ImageNode {
+            color: Color::srgba(0.96, 0.96, 0.96, 0.92),
+            ..default()
+        },
+        Node {
+            width: Val::Px(33.6),
+            height: Val::Px(13.2),
+            display: Display::None,
+            ..default()
+        },
+    ));
+
+    let threat_row = commands
+        .spawn((
+            ChildOf(root),
+            HudCockpitDuplicate,
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Percent(1.2),
+                bottom: Val::Percent(6.2),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    for idx in 0..4 {
+        commands.spawn((
+            ChildOf(threat_row),
+            HudImageRole::ThreatIcon(idx),
+            ImageNode {
+                color: Color::srgba(0.45, 0.45, 0.25, 0.44),
+                ..default()
+            },
+            Node {
+                width: Val::Px(46.0),
+                height: Val::Px(46.0),
+                ..default()
+            },
+        ));
+    }
+
+    let cond_frame = commands
+        .spawn((
+            ChildOf(root),
+            HudCockpitDuplicate,
+            BackgroundColor(Color::srgba(0.14, 0.14, 0.14, 0.56)),
+            BorderColor::all(Color::srgba(0.08, 0.08, 0.08, 0.72)),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(11.56),
+                bottom: Val::Percent(1.2),
+                width: Val::Percent(76.88),
+                height: Val::Percent(3.6),
+                border: UiRect::all(Val::Px(1.5)),
+                flex_direction: FlexDirection::Row,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(cond_frame),
+        HudBarRole::InternalCondFill,
+        HudImageRole::LifeBarInternal,
+        ImageNode {
+            color: Color::srgba(0.96, 0.92, 0.18, 0.92),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.86, 0.84, 0.12, 0.25)),
+        Node {
+            width: Val::Percent(30.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(cond_frame),
+        HudBarRole::ArmorCondFill,
+        HudImageRole::LifeBarArmor,
+        ImageNode {
+            color: Color::srgba(0.14, 0.96, 0.26, 0.92),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.06, 0.86, 0.18, 0.25)),
+        Node {
+            width: Val::Percent(70.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+
+    commands.spawn((
+        ChildOf(root),
+        MirrorHud::Scoreboard,
+        ScoreboardPanel,
+        BackgroundColor(Color::srgba(0.03, 0.04, 0.06, 0.90)),
+        BorderColor::all(Color::srgba(0.98, 0.72, 0.22, 0.92)),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(16.0),
+            right: Val::Percent(16.0),
+            top: Val::Px(74.0),
+            padding: UiRect::all(Val::Px(14.0)),
+            border: UiRect::all(Val::Px(2.0)),
+            display: Display::None,
+            ..default()
+        },
+        children![(
+            HudTextRole::ScoreboardBody,
+            Text::new("SCOREBOARD"),
+            TextFont {
+                font_size: FontSize::Px(13.0),
+                ..default()
+            },
+            TextColor(cream_text),
+        )],
+    ));
+
+    root
+}
+
+fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
+    let mut out = format!(
+        "INTERSTATE '82 SCOREBOARD - {} ({}) [{}]\n\n",
+        snap.game_mode.label(),
+        snap.level_name,
+        mp_status
+    );
+    match snap.game_mode {
+        GameMode::CaptureTheTrout => {
+            out.push_str(
+                "Player            Vehicle                  Score  Catches  Saves  Kills  Ping\n",
+            );
+            out.push_str(
+                "----------------------------------------------------------------------------\n",
+            );
+            for r in &snap.scores {
+                out.push_str(&format!(
+                    "{:<17} {:<24} {:>5}  {:>7}  {:>5}  {:>5}  {:>4}\n",
+                    truncate(&r.player_name, 16),
+                    truncate(&r.vehicle_name, 23),
+                    r.score,
+                    r.catches,
+                    r.saves,
+                    r.kills,
+                    r.ping_ms
+                ));
+            }
+        }
+        GameMode::HotPotato => {
+            out.push_str(
+                "Player            Vehicle                  Score  Wins  Losses  Carries  Ping\n",
+            );
+            out.push_str(
+                "-----------------------------------------------------------------------------\n",
+            );
+            for r in &snap.scores {
+                out.push_str(&format!(
+                    "{:<17} {:<24} {:>5}  {:>4}  {:>6}  {:>7}  {:>4}\n",
+                    truncate(&r.player_name, 16),
+                    truncate(&r.vehicle_name, 23),
+                    r.score,
+                    r.wins,
+                    r.losses,
+                    r.carries,
+                    r.ping_ms
+                ));
+            }
+        }
+        GameMode::Scored => {
+            out.push_str("Player            Vehicle                   Cash  Kills  Deaths  Ping\n");
+            out.push_str("---------------------------------------------------------------------\n");
+            for r in &snap.scores {
+                out.push_str(&format!(
+                    "{:<17} {:<24} ${:>5}  {:>5}  {:>6}  {:>4}\n",
+                    truncate(&r.player_name, 16),
+                    truncate(&r.vehicle_name, 23),
+                    r.cash,
+                    r.kills,
+                    r.deaths,
+                    r.ping_ms
+                ));
+            }
+        }
+        GameMode::Race => {
+            out.push_str("Player            Vehicle                   Laps  Last Lap  Ping\n");
+            out.push_str("----------------------------------------------------------------\n");
+            for r in &snap.scores {
+                out.push_str(&format!(
+                    "{:<17} {:<24} {:>5}  {:>7.1}s  {:>4}\n",
+                    truncate(&r.player_name, 16),
+                    truncate(&r.vehicle_name, 23),
+                    r.laps,
+                    r.last_lap_secs,
+                    r.ping_ms
+                ));
+            }
+        }
+        GameMode::KillFest => {
+            // H3 (retail simtext.txt #87): Kill Fest includes the Time in game column
+            out.push_str(
+                "Player            Vehicle                  Kills  Deaths    Time  Ping\n",
+            );
+            out.push_str(
+                "----------------------------------------------------------------------\n",
+            );
+            for r in &snap.scores {
+                let secs = r.time_in_game.max(0.0) as u32;
+                let time_str = format!("{}:{:02}", secs / 60, secs % 60);
+                out.push_str(&format!(
+                    "{:<17} {:<24} {:>5}  {:>6}  {:>6}  {:>4}\n",
+                    truncate(&r.player_name, 16),
+                    truncate(&r.vehicle_name, 23),
+                    r.kills,
+                    r.deaths,
+                    time_str,
+                    r.ping_ms
+                ));
+            }
+        }
+    }
+    out.push_str(
+        "\n[F1-F4/C] Cam  [F5/B] Scores  [F6] Mode  [Z] E-Brake  [V] Rear View  [M] Map  [L] Lights  [P] Poetry  [X] Exit  [R] Respawn",
+    );
+    out
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_driving_hud_panels_and_bars(
+    time: Res<Time>,
+    state: Option<Res<HudState>>,
+    art: Res<HudArtwork>,
+    mut root_q: Query<&mut Visibility, With<I82HudRoot>>,
+    mut text_q: Query<
+        (&HudTextRole, &mut Text, &mut Node, &mut TextColor),
+        (
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut bar_q: Query<
+        (&HudBarRole, &mut Node),
+        (
+            Without<HudTextRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut wpn_row_q: Query<
+        (&WeaponRowContainer, &mut Node),
+        (
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut wpn_dot_q: Query<(&WeaponDot, &mut BackgroundColor), Without<SpecialDot>>,
+    mut spec_row_q: Query<
+        (&SpecialRowContainer, &mut Node),
+        (
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut spec_dot_q: Query<(&SpecialDot, &mut BackgroundColor), Without<WeaponDot>>,
+    mut score_panel_q: Query<
+        &mut Node,
+        (
+            With<ScoreboardPanel>,
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut map_panel_q: Query<
+        &mut Node,
+        (
+            With<MapOverlayPanel>,
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut overhead_q: Query<
+        &mut Node,
+        (
+            With<TargetOverheadBox>,
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut lock_box_q: Query<
+        &mut Node,
+        (
+            With<LockOnContainer>,
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<TimerBadgePanel>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut timer_badge_q: Query<
+        &mut Node,
+        (
+            With<TimerBadgePanel>,
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<RpmCaptionContainer>,
+        ),
+    >,
+    mut rpm_caption_box_q: Query<
+        &mut Node,
+        (
+            With<RpmCaptionContainer>,
+            Without<HudTextRole>,
+            Without<HudBarRole>,
+            Without<ScoreboardPanel>,
+            Without<MapOverlayPanel>,
+            Without<WeaponRowContainer>,
+            Without<SpecialRowContainer>,
+            Without<TargetOverheadBox>,
+            Without<LockOnContainer>,
+            Without<TimerBadgePanel>,
+        ),
+    >,
+) {
+    let Some(state) = state else {
+        if let Ok(mut vis) = root_q.single_mut() {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    };
+
+    if let Ok(mut vis) = root_q.single_mut() {
+        *vis = if state.visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+
+    let snap = &state.snapshot;
+    let timer_badge_text = extract_timer_badge(&snap.mode_banner);
+    let show_rpm_bitmap = art.rpm_caption.is_some()
+        && art.x100_caption.is_some()
+        && (snap.engine_running || snap.control_mode == ControlMode::OnFoot);
+    let show_mph_bitmap = art.mph_caption.is_some() && !snap.skidding;
+
+    if let Ok(mut snode) = score_panel_q.single_mut() {
+        snode.display = if state.show_scoreboard {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok(mut mnode) = map_panel_q.single_mut() {
+        mnode.display = if state.show_wireframe_map {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok(mut tnode) = timer_badge_q.single_mut() {
+        tnode.display = if timer_badge_text.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok(mut rnode) = rpm_caption_box_q.single_mut() {
+        rnode.display = if show_rpm_bitmap {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok(mut onode) = overhead_q.single_mut() {
+        if let Some([sx, sy]) = state.target_screen_norm {
+            onode.display = Display::Flex;
+            onode.left = Val::Percent((sx * 100.0).clamp(4.0, 96.0));
+            onode.top = Val::Percent(((sy * 100.0) - 5.0).clamp(4.0, 86.0));
+        } else {
+            onode.display = Display::None;
+        }
+    }
+    if let Ok(mut lnode) = lock_box_q.single_mut() {
+        let show_lock = snap.lock_state.lock_progress > 0.02
+            || snap.lock_state.locked
+            || state.target_screen_norm.is_some();
+        if show_lock {
+            let box_px = if snap.lock_state.lock_progress > 0.02 || snap.lock_state.locked {
+                lock_box_size_px(snap.lock_state.lock_progress)
+            } else {
+                64.0
+            };
+            let [sx, sy] = state.target_screen_norm.unwrap_or([0.5, 0.5]);
+            lnode.display = Display::Flex;
+            lnode.left = Val::Percent((sx * 100.0).clamp(4.0, 96.0));
+            lnode.top = Val::Percent((sy * 100.0).clamp(4.0, 96.0));
+            lnode.width = Val::Px(box_px);
+            lnode.height = Val::Px(box_px);
+            lnode.margin = UiRect {
+                left: Val::Px(-box_px * 0.5),
+                top: Val::Px(-box_px * 0.5),
+                ..default()
+            };
+        } else {
+            lnode.display = Display::None;
+        }
+    }
+
+    for (row, mut node) in &mut wpn_row_q {
+        let idx = row.0;
+        node.display = if snap.control_mode == ControlMode::OnFoot {
+            if idx == 0 {
+                Display::Flex
+            } else {
+                Display::None
+            }
+        } else if idx < snap.weapons.len() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+
+    // H8 (DLL PHYSICS_RE.md §11.2): active weapon lamp blinks at 0.10s period with 1 - exp(-10t) fade
+    let blink_phase = time.elapsed_secs().rem_euclid(0.10);
+    let active_blink = 0.68 + 0.32 * (1.0 - (-10.0 * blink_phase).exp());
+    for (dot, mut bg) in &mut wpn_dot_q {
+        let active = snap.control_mode == ControlMode::OnFoot && dot.0 == 0
+            || snap.weapons_grouped
+            || dot.0 == snap.selected_weapon;
+        *bg = if active {
+            BackgroundColor(Color::srgba(0.12, 0.96, 1.0, active_blink))
+        } else {
+            BackgroundColor(Color::srgba(0.12, 0.45, 0.55, 0.25))
+        };
+    }
+
+    for (row, mut node) in &mut spec_row_q {
+        let idx = row.0;
+        node.display = if snap.control_mode != ControlMode::OnFoot && idx < snap.specials.len() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+
+    for (dot, mut bg) in &mut spec_dot_q {
+        let active = dot.0 == snap.selected_special;
+        *bg = if active {
+            BackgroundColor(Color::srgba(1.0, 0.92, 0.16, 0.96))
+        } else {
+            BackgroundColor(Color::srgba(0.55, 0.48, 0.12, 0.25))
+        };
+    }
+
+    for (role, mut text, mut text_node, mut text_color) in &mut text_q {
+        match *role {
+            HudTextRole::FeedTop => {
+                **text = snap.feed.last().cloned().unwrap_or_default();
+            }
+            HudTextRole::ModeSub => {
+                let mut line = snap.mode_banner.clone();
+                if let Some(t) = snap.potato_timer
+                    && snap.has_hot_potato
+                {
+                    line.push_str(&format!(" | HOT POTATO ({t:.1}s)! RAM SOMEONE!"));
+                } else if snap.carrying_trout {
+                    line.push_str(" | CARRYING TROUT - RETURN TO BASE!");
+                }
+                if state.muted {
+                    line.push_str(" | [MUTED]");
+                }
+                **text = line;
+            }
+            HudTextRole::TimerBadge => {
+                **text = timer_badge_text
+                    .as_deref()
+                    .map(|t| format!("TIME {t}"))
+                    .unwrap_or_default();
+                if let Some(secs) = timer_badge_text
+                    .as_deref()
+                    .and_then(|t| t.strip_suffix('s'))
+                    .and_then(|n| n.parse::<f32>().ok())
+                {
+                    text_color.0 = hot_potato_timer_color(secs, time.elapsed_secs());
+                } else {
+                    text_color.0 = Color::srgb(1.0, 0.90, 0.28);
+                }
+            }
+            HudTextRole::RpmCaption => {
+                text_node.display = if show_rpm_bitmap {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+                **text = if !snap.engine_running && snap.control_mode != ControlMode::OnFoot {
+                    "ENG\nOFF".to_string()
+                } else {
+                    "RPM\nx100".to_string()
+                };
+            }
+            HudTextRole::GearGlyph => {
+                text_node.display = if snap.control_mode == ControlMode::OnFoot {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+                **text = format_gear_glyph(snap.gear).to_string();
+            }
+            HudTextRole::SpeedCaption => {
+                text_node.display = if show_mph_bitmap {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+                **text = if snap.skidding {
+                    "SKID".to_string()
+                } else {
+                    "MPH".to_string()
+                };
+            }
+            HudTextRole::WeaponLabel(idx) => {
+                if snap.control_mode == ControlMode::OnFoot {
+                    text_node.display = Display::Flex;
+                    **text = if idx == 0 {
+                        ".45".to_string()
+                    } else {
+                        String::new()
+                    };
+                } else if let Some(slot) = snap.weapons.get(idx) {
+                    // H2: retail 2D weapon rows show icons only (no truncated prose names) when icons exist
+                    if !art.weapon_icons.is_empty() {
+                        text_node.display = Display::None;
+                        **text = String::new();
+                    } else {
+                        text_node.display = Display::Flex;
+                        **text = truncate(&slot.display_name, 10);
+                    }
+                } else {
+                    text_node.display = Display::None;
+                    **text = String::new();
+                }
+            }
+            HudTextRole::WeaponAmmoCount(idx) => {
+                if snap.control_mode == ControlMode::OnFoot {
+                    text_node.display = Display::None;
+                    **text = String::new();
+                } else if let Some(slot) = snap.weapons.get(idx)
+                    && slot.max_ammo > 0
+                {
+                    text_node.display = Display::Flex;
+                    **text = slot.ammo.to_string();
+                } else {
+                    text_node.display = Display::None;
+                    **text = String::new();
+                }
+            }
+            HudTextRole::SpecialLabel(idx) => {
+                if let Some(slot) = snap.specials.get(idx) {
+                    if !art.special_icons.is_empty() {
+                        text_node.display = Display::None;
+                        **text = String::new();
+                    } else {
+                        text_node.display = Display::Flex;
+                        **text = truncate(&slot.display_name, 8);
+                    }
+                } else {
+                    text_node.display = Display::None;
+                    **text = String::new();
+                }
+            }
+            HudTextRole::SpecialAmmoCount(idx) => {
+                if snap.control_mode == ControlMode::OnFoot {
+                    text_node.display = Display::None;
+                    **text = String::new();
+                } else if let Some(slot) = snap.specials.get(idx)
+                    && slot.max_ammo > 0
+                {
+                    text_node.display = Display::Flex;
+                    **text = slot.ammo.to_string();
+                } else {
+                    text_node.display = Display::None;
+                    **text = String::new();
+                }
+            }
+            HudTextRole::ReticleStatus => {
+                **text = if snap.destroyed {
+                    "WRECKED - [R] RESPAWN".to_string()
+                } else if snap.lock_state.locked {
+                    "LOCKED".to_string()
+                } else if snap.lock_state.lock_progress > 0.05 {
+                    format!("LOCKING {:>3.0}%", snap.lock_state.lock_progress * 100.0)
+                } else {
+                    String::new()
+                };
+            }
+            HudTextRole::PromptBanner => {
+                **text = snap.nearby_car_prompt.clone().unwrap_or_default();
+            }
+            HudTextRole::ScoreboardBody => {
+                if state.show_scoreboard {
+                    **text = format_scoreboard(snap, &state.mp_status);
+                }
+            }
+        }
+    }
+
+    for (role, mut node) in &mut bar_q {
+        match *role {
+            HudBarRole::TachArcClip => {
+                let frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
+                node.width = Val::Percent(frac * 100.0);
+            }
+            HudBarRole::SpeedArcClip => {
+                let frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
+                node.width = Val::Percent(frac * 100.0);
+            }
+            HudBarRole::InternalCondFill => {
+                node.width = Val::Percent(snap.internal_frac.clamp(0.0, 1.0) * 30.0);
+            }
+            HudBarRole::ArmorCondFill => {
+                node.width = Val::Percent(snap.armor_frac.clamp(0.0, 1.0) * 70.0);
+            }
+            HudBarRole::WeaponAmmo(idx) => {
+                let frac = if snap.control_mode == ControlMode::OnFoot {
+                    1.0
+                } else {
+                    snap.weapons
+                        .get(idx)
+                        .map(|w| {
+                            if w.max_ammo == 0 {
+                                1.0
+                            } else {
+                                (w.ammo as f32 / w.max_ammo as f32).clamp(0.0, 1.0)
+                            }
+                        })
+                        .unwrap_or(0.0)
+                };
+                node.width = Val::Percent(frac * 100.0);
+            }
+            HudBarRole::WeaponReload(idx) => {
+                let frac = snap
+                    .weapons
+                    .get(idx)
+                    .map(|w| {
+                        if w.cooldown <= 0.02 {
+                            0.0
+                        } else {
+                            (1.0 - w.cooldown / 0.8).clamp(0.05, 1.0)
+                        }
+                    })
+                    .unwrap_or(0.0);
+                node.width = Val::Percent(frac * 100.0);
+            }
+            HudBarRole::SpecialAmmo(idx) => {
+                let frac = snap
+                    .specials
+                    .get(idx)
+                    .map(|s| {
+                        if s.max_ammo == 0 {
+                            1.0
+                        } else {
+                            (s.ammo as f32 / s.max_ammo as f32).clamp(0.0, 1.0)
+                        }
+                    })
+                    .unwrap_or(0.0);
+                node.width = Val::Percent(frac * 100.0);
+            }
+            HudBarRole::TargetInternalBar => {
+                node.width = Val::Percent(state.target_internal_frac.clamp(0.0, 1.0) * 30.0);
+            }
+            HudBarRole::TargetArmorBar => {
+                node.width = Val::Percent(state.target_armor_frac.clamp(0.0, 1.0) * 70.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_driving_hud_images_and_radar(
+    time: Res<Time>,
+    state: Option<Res<HudState>>,
+    art: Res<HudArtwork>,
+    mut img_q: Query<
+        (
+            &HudImageRole,
+            &mut ImageNode,
+            &mut Node,
+            Option<&mut UiTransform>,
+        ),
+        (Without<RadarBlipNode>, Without<MapBlipNode>),
+    >,
+    mut blip_q: Query<
+        (
+            &RadarBlipNode,
+            &mut Node,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        (Without<MapBlipNode>, Without<HudImageRole>),
+    >,
+    mut map_blip_q: Query<
+        (&MapBlipNode, &mut Node, &mut BackgroundColor),
+        (Without<RadarBlipNode>, Without<HudImageRole>),
+    >,
+) {
+    let Some(state) = state else {
+        return;
+    };
+    let snap = &state.snapshot;
+    let t_now = time.elapsed_secs();
+
+    let speed_int = (snap.speed_mph.round().clamp(0.0, 999.0)) as usize;
+    let speed_digits = [
+        (speed_int / 100) % 10,
+        (speed_int / 10) % 10,
+        speed_int % 10,
+    ];
+    let rpm_hundreds = ((snap.rpm / 100.0).round().clamp(0.0, 99.0)) as usize;
+    let tach_digits = [(rpm_hundreds / 10) % 10, rpm_hundreds % 10];
+
+    let dmg = [
+        snap.internal_damage.transmission,
+        snap.internal_damage.engine,
+        snap.internal_damage.suspension,
+        snap.internal_damage.brakes,
+    ];
+    // H5: retail left-to-right threat order [acid, fire, radar, heat]
+    let threats = [
+        snap.threats.oil_slick_timer > 0.0,
+        snap.threats.fire_timer > 0.0,
+        snap.threats.radar_lock,
+        snap.threats.ir_lock,
+    ];
+
+    for (role, mut img_node, mut node, maybe_tf) in &mut img_q {
+        match *role {
+            HudImageRole::RadarRing => {
+                if let Some(h) = &art.radar_ring {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::RadarSweep => {
+                if let Some(h) = &art.radar_sweep {
+                    img_node.image = h.clone();
+                }
+                if let Some(mut tf) = maybe_tf {
+                    // H1 (DLL PHYSICS_RE.md §11.2): retail radar sweep is 5.0 s/rev (TAU / 5 rad/s)
+                    tf.rotation = Rot2::radians(
+                        (t_now * (std::f32::consts::TAU / 5.0)) % std::f32::consts::TAU,
+                    );
+                }
+            }
+            HudImageRole::RadarPlayerBlip => {
+                if let Some(h) = &art.user_blip {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::MapOverlayBg => {
+                if let Some(h) = &art.radar_map {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::MapPlayerBlip => {
+                if let Some(h) = &art.user_blip {
+                    img_node.image = h.clone();
+                }
+                if let Some([u, v]) = snap.player_radar_uv {
+                    let (cx, cy, _) = map_overlay_blip_pos(u, v);
+                    node.left = Val::Px(cx - 6.0);
+                    node.top = Val::Px(cy - 6.0);
+                }
+            }
+            HudImageRole::Reticle => {
+                if let Some(h) = &art.reticle {
+                    img_node.image = h.clone();
+                }
+                node.display = if should_show_reticle(state.cam_mode, snap) {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                img_node.color = if snap.lock_state.locked {
+                    let pulse = (t_now * 14.0).sin() * 0.5 + 0.5;
+                    Color::srgba(1.0, 0.16 + 0.16 * pulse, 0.12, 0.80 + 0.20 * pulse)
+                } else {
+                    Color::srgba(1.0, 1.0, 0.72, 0.72)
+                };
+            }
+            HudImageRole::LockCorner(idx) => {
+                // Retail DLL 0x10153650: 4 rotated red L-brackets from t_rect3.tga (not lockgraf.tga full squares)
+                if let Some(h) = art.target_rect.as_ref().or(art.lock_graf.as_ref()) {
+                    img_node.image = h.clone();
+                }
+                if let Some(mut tf) = maybe_tf {
+                    tf.rotation = Rot2::radians(idx as f32 * std::f32::consts::FRAC_PI_2);
+                }
+                img_node.color = if snap.lock_state.locked {
+                    if snap.lock_state.shielded {
+                        Color::srgba(1.0, 0.90, 0.14, 0.95)
+                    } else {
+                        Color::srgba(0.18, 1.0, 0.24, 0.96)
+                    }
+                } else if snap.lock_state.lock_progress > 0.01 {
+                    Color::srgba(1.0, 0.92, 0.16, 0.92)
+                } else {
+                    Color::srgba(1.0, 0.22, 0.16, 0.88)
+                };
+            }
+            HudImageRole::TachDialBackdrop
+            | HudImageRole::TachDial
+            | HudImageRole::SpeedDialBackdrop
+            | HudImageRole::SpeedDial => {
+                if let Some(h) = &art.gauge_dial {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::RpmCaptionSprite => {
+                if let Some(h) = &art.rpm_caption
+                    && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::X100CaptionSprite => {
+                if let Some(h) = &art.x100_caption
+                    && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::MphCaptionSprite => {
+                if let Some(h) = &art.mph_caption
+                    && !snap.skidding
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::PaintSplatter => {
+                if snap.threats.paint_blind_timer > 0.01 {
+                    node.display = Display::Flex;
+                    let alpha = (snap.threats.paint_blind_timer / 5.0).clamp(0.35, 0.92);
+                    if let Some(h) = &art.paint_splat {
+                        img_node.image = h.clone();
+                        img_node.color = Color::srgba(1.0, 1.0, 1.0, alpha);
+                    } else {
+                        img_node.color = Color::srgba(0.95, 0.16, 0.62, alpha * 0.65);
+                    }
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::LifeBarInternal | HudImageRole::LifeBarArmor => {
+                if let Some(h) = &art.life_bar {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::TargetBracket => {
+                if let Some(h) = &art.target_rect {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::TargetShield => {
+                if let Some(h) = &art.target_shield {
+                    img_node.image = h.clone();
+                    // Exact DLL 0x10154251: show struck-through targshld.tga only when locked onto a shielded target
+                    node.display = if snap.lock_state.locked && snap.lock_state.shielded {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    };
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::TargetEdgeArrow => {
+                if let Some(h) = &art.target_arrow {
+                    img_node.image = h.clone();
+                }
+                if let Some([dx, dy]) = state.target_offscreen_dir {
+                    node.display = Display::Flex;
+                    let ang = dy.atan2(dx);
+                    let edge_x = (50.0 + dx * 46.0).clamp(3.0, 95.0);
+                    let edge_y = (50.0 + dy * 42.0).clamp(8.0, 88.0);
+                    node.left = Val::Percent(edge_x);
+                    node.top = Val::Percent(edge_y);
+                    node.right = Val::Auto;
+                    if let Some(mut tf) = maybe_tf {
+                        tf.rotation = Rot2::radians(ang);
+                    }
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::TachDigit(i) => {
+                let d = tach_digits[i.min(1)];
+                if let Some(h) = &art.digits[d] {
+                    img_node.image = h.clone();
+                }
+                node.display = if i == 0 && rpm_hundreds < 10 {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            HudImageRole::SpeedDigit(i) => {
+                let d = speed_digits[i.min(2)];
+                if let Some(h) = &art.digits[d] {
+                    img_node.image = h.clone();
+                }
+                node.display = if (i == 0 && speed_int < 100) || (i == 1 && speed_int < 10) {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            HudImageRole::TroutBadge => {
+                if let Some(h) = &art.trout_icon {
+                    img_node.image = h.clone();
+                }
+                node.display = if snap.carrying_trout {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+            }
+            HudImageRole::InternalIcon(idx) => {
+                if let Some(h) = art.internal_icons.get(idx).and_then(|o| o.as_ref()) {
+                    img_node.image = h.clone();
+                }
+                let d = dmg[idx.min(3)];
+                let pulse = (t_now * (4.0 + d * 12.0)).sin() * 0.5 + 0.5;
+                img_node.color = if d > 0.55 {
+                    Color::srgba(1.0, 0.20, 0.16, 0.65 + 0.35 * pulse)
+                } else if d > 0.12 {
+                    Color::srgba(0.98, 0.62, 0.18, 0.60 + 0.30 * pulse)
+                } else {
+                    Color::srgba(0.45, 0.22, 0.18, 0.42)
+                };
+            }
+            HudImageRole::WeaponIcon(idx) => {
+                if let Some(slot) = snap.weapons.get(idx)
+                    && let Some(h) = art.weapon_icons.get(&weapon_icon_key(slot.class))
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::SpecialIcon(idx) => {
+                if let Some(slot) = snap.specials.get(idx)
+                    && let Some(h) = art.special_icons.get(&special_icon_key(slot.class))
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::ThreatIcon(idx) => {
+                if let Some(h) = art.threat_icons.get(idx).and_then(|o| o.as_ref()) {
+                    img_node.image = h.clone();
+                }
+                let active = threats[idx.min(3)];
+                let pulse = (t_now * 10.0).sin() * 0.5 + 0.5;
+                img_node.color = if active {
+                    Color::srgba(1.0, 0.32, 0.14, 0.72 + 0.28 * pulse)
+                } else {
+                    Color::srgba(0.45, 0.45, 0.25, 0.42)
+                };
+            }
+        }
+    }
+
+    // H1: percentage-relative radar blips inside viewport-scaled circular radar panel (retail 4-5px dots)
+    const MAX_RADAR_RADIUS_PCT: f32 = 42.0;
+
+    for (blip_node, mut node, mut bg, mut border) in &mut blip_q {
+        if let Some(blip) = snap.radar_blips.get(blip_node.0) {
+            let mut px = blip.rel_x * MAX_RADAR_RADIUS_PCT;
+            let mut py = -blip.rel_z * MAX_RADAR_RADIUS_PCT;
+            let dist = (px * px + py * py).sqrt();
+            if dist > MAX_RADAR_RADIUS_PCT {
+                px = px / dist * MAX_RADAR_RADIUS_PCT;
+                py = py / dist * MAX_RADAR_RADIUS_PCT;
+            }
+            node.display = Display::Flex;
+            let sz_px = if blip.targeted { 8.0 } else { 5.0 };
+            let half_pct = if blip.targeted { 2.8 } else { 1.8 };
+            node.width = Val::Px(sz_px);
+            node.height = Val::Px(sz_px);
+            node.left = Val::Percent(50.0 + px - half_pct);
+            node.top = Val::Percent(50.0 + py - half_pct);
+            *bg = blip_color(blip.kind);
+            *border = if blip.targeted {
+                BorderColor::all(Color::srgb(1.0, 0.96, 0.16))
+            } else {
+                BorderColor::all(Color::NONE)
+            };
+        } else {
+            node.display = Display::None;
+        }
+    }
+
+    for (blip_node, mut node, mut bg) in &mut map_blip_q {
+        if let Some(blip) = snap.radar_blips.get(blip_node.0)
+            && let Some([u, v]) = blip.map_uv
+        {
+            let (cx, cy, sz) = map_overlay_blip_pos(u, v);
+            node.display = Display::Flex;
+            node.width = Val::Px(sz);
+            node.height = Val::Px(sz);
+            node.left = Val::Px(cx - sz * 0.5);
+            node.top = Val::Px(cy - sz * 0.5);
+            *bg = blip_color(blip.kind);
+        } else {
+            node.display = Display::None;
+        }
+    }
+}
+
+fn blip_color(kind: RadarBlipKind) -> BackgroundColor {
+    match kind {
+        RadarBlipKind::Enemy => BackgroundColor(Color::srgb(0.98, 0.20, 0.16)),
+        RadarBlipKind::Ally => BackgroundColor(Color::srgb(0.20, 0.62, 1.0)),
+        // Retail manual: neutral/empty cars appear green on radar
+        RadarBlipKind::EmptyCar => BackgroundColor(Color::srgb(0.24, 0.90, 0.36)),
+        RadarBlipKind::TroutBlue => BackgroundColor(Color::srgb(0.20, 0.78, 1.0)),
+        RadarBlipKind::TroutRed => BackgroundColor(Color::srgb(1.0, 0.25, 0.25)),
+        RadarBlipKind::TroutGold => BackgroundColor(Color::srgb(1.0, 0.82, 0.14)),
+        RadarBlipKind::TroutGrey => BackgroundColor(Color::srgb(0.75, 0.78, 0.82)),
+        RadarBlipKind::HotPotato => BackgroundColor(Color::srgb(1.0, 0.85, 0.12)),
+        RadarBlipKind::RaceCheckpoint => BackgroundColor(Color::srgb(1.0, 0.96, 0.25)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn mirror_bezel_tracks_dpi_and_hud_scale_and_hides_with_camera() {
+        let mut app = App::new();
+        app.insert_resource(UiScale(0.75))
+            .add_systems(Update, sync_mirror_hud);
+        let mut camera = Camera {
+            viewport: Some(bevy::camera::Viewport {
+                physical_position: UVec2::new(600, 30),
+                physical_size: UVec2::new(600, 150),
+                ..default()
+            }),
+            ..default()
+        };
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1800, 1200),
+            scale_factor: 2.0,
+        });
+        let cam = app.world_mut().spawn((RearViewMirrorCamera, camera)).id();
+        let bezel = app
+            .world_mut()
+            .spawn((MirrorHud::Bezel, Node::default()))
+            .id();
+        app.update();
+        let node = app.world().get::<Node>(bezel).unwrap();
+        assert_eq!(node.left, Val::Px(395.0));
+        assert_eq!(node.top, Val::Px(15.0));
+        assert_eq!(node.width, Val::Px(410.0));
+        assert_eq!(node.height, Val::Px(110.0));
+
+        app.world_mut().get_mut::<Camera>(cam).unwrap().is_active = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(bezel).unwrap().display,
+            Display::None
+        );
+    }
+
+    #[test]
+    fn hud_slot_caps_match_keybindings() {
+        assert_eq!(MAX_WEAPON_ROWS, 8);
+        assert_eq!(MAX_SPECIAL_ROWS, 4);
+    }
+
+    #[test]
+    fn wave41_map_asymptotic_blip_compression_and_numeric_ammo() {
+        // H7: interior UV maps linearly inside 16..272 with full 7px size
+        let (cx, cy, sz) = map_overlay_blip_pos(0.5, 0.25);
+        assert!((cx - (16.0 + 128.0)).abs() < 0.01);
+        assert!((cy - (16.0 + 64.0)).abs() < 0.01);
+        assert!((sz - 7.0).abs() < 0.01);
+
+        // H7: off-map UV compresses asymptotically into the 13px margin and shrinks blip size
+        let (ox_near, _, sz_near) = map_overlay_blip_pos(1.1, 0.5);
+        let (ox_far, _, sz_far) = map_overlay_blip_pos(4.0, 0.5);
+        assert!(ox_near > 272.0 && ox_near < 285.0);
+        assert!(ox_far > ox_near && ox_far < 285.0);
+        assert!(sz_far < sz_near && sz_far >= 4.0);
+    }
+
+    #[test]
+    fn flip_rgba_horizontal_mirrors_each_row() {
+        // 3x2 RGBA image
+        let mut px: Vec<u8> = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, // row 0: A, B, C
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, // row 1: D, E, F
+        ];
+        flip_rgba_horizontal(&mut px, 3, 2);
+        assert_eq!(
+            px,
+            vec![
+                9, 10, 11, 12, 5, 6, 7, 8, 1, 2, 3, 4, // row 0: C, B, A
+                21, 22, 23, 24, 17, 18, 19, 20, 13, 14, 15, 16, // row 1: F, E, D
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_timer_badge_detects_mmss_and_countdowns() {
+        assert_eq!(
+            extract_timer_badge("Capture the Trout | Blue 1 - Red 0 | 04:32").as_deref(),
+            Some("04:32")
+        );
+        assert_eq!(
+            extract_timer_badge("Match Time [12:05]").as_deref(),
+            Some("12:05")
+        );
+        assert_eq!(
+            extract_timer_badge("Hot Potato | Holder: Taurus | BOOM in 18.4s").as_deref(),
+            Some("18.4s")
+        );
+        assert_eq!(
+            extract_timer_badge("Capture the Trout | Blue 1 - Red 0"),
+            None
+        );
+        assert_eq!(
+            extract_timer_badge("Kill Fest | Leader: Taurus (3 kills)"),
+            None
+        );
+    }
+
+    #[test]
+    fn lock_box_size_converges_from_140_to_48_px() {
+        assert!((lock_box_size_px(0.0) - 140.0).abs() < 1e-4);
+        assert!((lock_box_size_px(0.5) - 94.0).abs() < 1e-4);
+        assert!((lock_box_size_px(1.0) - 48.0).abs() < 1e-4);
+        assert!((lock_box_size_px(-0.2) - 140.0).abs() < 1e-4);
+        assert!((lock_box_size_px(1.5) - 48.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hud_artwork_loads_unflipped_dial_lockgraf_paint_splat_and_target_shield_from_vfs() {
+        let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).expect("open game data VFS");
+        let mut images = Assets::<Image>::default();
+        let art = HudArtwork::load_for_level("m01.msa", &vfs, &mut images);
+
+        let tach_handle = art.gauge_dial.as_ref().expect("zlogtmtr.tga loaded");
+        let speed_handle = art
+            .speed_gauge_dial
+            .as_ref()
+            .expect("unflipped zlogtmtr.tga loaded");
+        assert_eq!(
+            tach_handle, speed_handle,
+            "right MPH dial must use the unflipped zlogtmtr.tga matching og_05.jpg"
+        );
+        let tach_img = images.get(tach_handle).expect("tach image");
+        let speed_img = images.get(speed_handle).expect("speed image");
+        assert_eq!(tach_img.data, speed_img.data);
+
+        assert!(art.lock_graf.is_some(), "lockgraf.tga loaded");
+        assert!(art.target_rect.is_some(), "t_rect3.tga loaded");
+        assert!(
+            art.paint_splat.is_some(),
+            "paintdmg.tga / splat1.tga loaded"
+        );
+        assert!(art.target_shield.is_some(), "targshld.tga loaded");
+
+        let mph_img = images
+            .get(art.mph_caption.as_ref().expect("wpnicon2.bmp MPH caption"))
+            .expect("mph caption image");
+        assert_eq!(mph_img.width(), 28);
+        assert_eq!(mph_img.height(), 11);
+        let mph_bytes = mph_img.data.as_ref().expect("mph pixels");
+        assert!(
+            mph_bytes.as_chunks::<4>().0.iter().any(|px| px[3] == 255),
+            "MPH caption should contain opaque glyph pixels"
+        );
+        assert!(
+            mph_bytes.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
+            "MPH caption should use black-key alpha transparency"
+        );
+
+        let rpm_img = images
+            .get(art.rpm_caption.as_ref().expect("wpnicon2.bmp RPM caption"))
+            .expect("rpm caption image");
+        assert_eq!(rpm_img.width(), 23);
+        assert_eq!(rpm_img.height(), 10);
+
+        let x100_img = images
+            .get(
+                art.x100_caption
+                    .as_ref()
+                    .expect("wpnicon2.bmp x100 caption"),
+            )
+            .expect("x100 caption image");
+        assert_eq!(x100_img.width(), 25);
+        assert_eq!(x100_img.height(), 10);
+        assert_eq!(
+            art.shield_icons.len(),
+            7,
+            "S1: all 7 left-column yellow shield icons must load from shldicon.bmp"
+        );
+    }
+
+    fn test_hud_snapshot() -> HudSnapshot {
+        HudSnapshot {
+            level_name: "m01".to_string(),
+            description: "Area 49 Brawl".to_string(),
+            control_mode: ControlMode::InVehicle(0),
+            vehicle_name: "Lightning".to_string(),
+            speed_mph: 71.0,
+            rpm: 5400.0,
+            gear: 3,
+            engine_running: true,
+            skidding: false,
+            armor_frac: 1.0,
+            internal_frac: 1.0,
+            condition_frac: 1.0,
+            destroyed: false,
+            internal_damage: Default::default(),
+            threats: Default::default(),
+            weapons: Vec::new(),
+            selected_weapon: 0,
+            weapons_grouped: false,
+            specials: Vec::new(),
+            selected_special: 0,
+            equipped_shields: Vec::new(),
+            lock_state: i82_sim::weapons::TargetLockState::default(),
+            target_name: None,
+            target_distance: None,
+            nearby_car_prompt: None,
+            player_radar_uv: None,
+            player_yaw: 0.0,
+            radar_blips: Vec::new(),
+            feed: Vec::new(),
+            game_mode: GameMode::KillFest,
+            mode_banner: String::new(),
+            carrying_trout: false,
+            has_hot_potato: false,
+            potato_timer: None,
+            scores: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn chase_camera_suppresses_reticle_unless_on_foot_turreted_or_locking() {
+        let mut snap = test_hud_snapshot();
+        snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            id: "glmg".to_string(),
+            display_name: "Light MG".to_string(),
+            mount: "Front".to_string(),
+            turreted: false,
+            yaw_rate: 1.0,
+            pitch_rate: 1.0,
+            turret_yaw: 0.0,
+            turret_pitch: 0.0,
+            class: WeaponClass::Slug,
+            ammo: 200,
+            max_ammo: 200,
+            bullet_velocity: 400.0,
+            max_range: 300.0,
+            fire_rate: 10.0,
+            damage: 50.0,
+            deviation: 0.01,
+            cooldown: 0.0,
+            recharge_accum: 0.0,
+            firing_sound: "wlmgun.wav".to_string(),
+        });
+        snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            id: "gmgtr".to_string(),
+            display_name: "Turret MG".to_string(),
+            mount: "Top".to_string(),
+            turreted: true,
+            yaw_rate: 2.0,
+            pitch_rate: 2.0,
+            turret_yaw: 0.0,
+            turret_pitch: 0.0,
+            class: WeaponClass::Slug,
+            ammo: 200,
+            max_ammo: 200,
+            bullet_velocity: 400.0,
+            max_range: 300.0,
+            fire_rate: 10.0,
+            damage: 50.0,
+            deviation: 0.01,
+            cooldown: 0.0,
+            recharge_accum: 0.0,
+            firing_sound: "wlmgun.wav".to_string(),
+        });
+
+        // Chase + InVehicle + fixed weapon + not locking -> suppressed
+        assert!(!should_show_reticle(CameraMode::Chase, &snap));
+
+        // Hood / Interior -> shown
+        assert!(should_show_reticle(CameraMode::Hood, &snap));
+        assert!(should_show_reticle(CameraMode::Interior, &snap));
+
+        // Chase + turreted weapon -> shown
+        snap.selected_weapon = 1;
+        assert!(should_show_reticle(CameraMode::Chase, &snap));
+
+        // Chase + fixed weapon + locking -> shown
+        snap.selected_weapon = 0;
+        snap.lock_state.lock_progress = 0.25;
+        assert!(should_show_reticle(CameraMode::Chase, &snap));
+
+        // Chase + OnFoot -> shown
+        snap.lock_state.lock_progress = 0.0;
+        snap.control_mode = ControlMode::OnFoot;
+        assert!(should_show_reticle(CameraMode::Chase, &snap));
+    }
+
+    #[test]
+    fn hud_renders_bitmap_captions_when_loaded_and_falls_back_to_text() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(Assets::<Image>::default());
+        app.add_plugins(DrivingHudPlugin);
+        app.insert_resource(HudState {
+            snapshot: test_hud_snapshot(),
+            cam_mode: CameraMode::Chase,
+            fog_1999: false,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: String::new(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+        });
+
+        // Without artwork: fallback text shown, bitmap captions hidden, chase reticle hidden
+        app.update();
+        {
+            let world = app.world_mut();
+            let mut img_q = world.query::<(&HudImageRole, &Node)>();
+            for (role, node) in img_q.iter(world) {
+                match role {
+                    HudImageRole::Reticle
+                    | HudImageRole::MphCaptionSprite
+                    | HudImageRole::RpmCaptionSprite
+                    | HudImageRole::X100CaptionSprite => {
+                        assert_eq!(node.display, Display::None);
+                    }
+                    _ => {}
+                }
+            }
+            let mut txt_q = world.query::<(&HudTextRole, &Node)>();
+            for (role, node) in txt_q.iter(world) {
+                if matches!(role, HudTextRole::RpmCaption | HudTextRole::SpeedCaption) {
+                    assert_eq!(node.display, Display::Flex);
+                }
+            }
+        }
+
+        // Load artwork handles: bitmap captions shown, fallback text hidden
+        {
+            let world = app.world_mut();
+            let dummy = world.resource_mut::<Assets<Image>>().add(Image::default());
+            let mut art = world.resource_mut::<HudArtwork>();
+            art.mph_caption = Some(dummy.clone());
+            art.rpm_caption = Some(dummy.clone());
+            art.x100_caption = Some(dummy);
+        }
+        app.update();
+        {
+            let world = app.world_mut();
+            let mut img_q = world.query::<(&HudImageRole, &Node)>();
+            for (role, node) in img_q.iter(world) {
+                match role {
+                    HudImageRole::MphCaptionSprite
+                    | HudImageRole::RpmCaptionSprite
+                    | HudImageRole::X100CaptionSprite => {
+                        assert_eq!(node.display, Display::Flex);
+                    }
+                    _ => {}
+                }
+            }
+            let mut txt_q = world.query::<(&HudTextRole, &Node)>();
+            for (role, node) in txt_q.iter(world) {
+                if matches!(role, HudTextRole::RpmCaption | HudTextRole::SpeedCaption) {
+                    assert_eq!(node.display, Display::None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn driving_hud_spawns_backdrops_and_4_lock_corners_without_query_conflict() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+        let snap = HudSnapshot {
+            level_name: "m01".to_string(),
+            description: "Area 49 Brawl".to_string(),
+            control_mode: ControlMode::InVehicle(0),
+            vehicle_name: "Lightning".to_string(),
+            speed_mph: 71.0,
+            rpm: 5400.0,
+            gear: 3,
+            engine_running: true,
+            skidding: false,
+            armor_frac: 1.0,
+            internal_frac: 1.0,
+            condition_frac: 1.0,
+            destroyed: false,
+            internal_damage: Default::default(),
+            threats: Default::default(),
+            weapons: Vec::new(),
+            selected_weapon: 0,
+            weapons_grouped: false,
+            specials: Vec::new(),
+            selected_special: 0,
+            equipped_shields: vec![(4, 1.0)],
+            lock_state: i82_sim::weapons::TargetLockState {
+                targeted_vehicle_id: Some(1),
+                lock_progress: 0.5,
+                locked: false,
+                shielded: false,
+            },
+            target_name: None,
+            target_distance: None,
+            nearby_car_prompt: None,
+            player_radar_uv: None,
+            player_yaw: 0.0,
+            radar_blips: Vec::new(),
+            feed: Vec::new(),
+            game_mode: GameMode::KillFest,
+            mode_banner: String::new(),
+            carrying_trout: false,
+            has_hot_potato: false,
+            potato_timer: None,
+            scores: Vec::new(),
+        };
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            fog_1999: false,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: String::new(),
+            target_screen_norm: Some([0.5, 0.5]),
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+        });
+        app.update();
+
+        let world = app.world_mut();
+        let mut backdrop_count = 0usize;
+        let mut corner_count = 0usize;
+        let mut role_q = world.query::<&HudImageRole>();
+        for role in role_q.iter(world) {
+            match role {
+                HudImageRole::TachDialBackdrop | HudImageRole::SpeedDialBackdrop => {
+                    backdrop_count += 1;
+                }
+                HudImageRole::LockCorner(_) => corner_count += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(backdrop_count, 2);
+        assert_eq!(corner_count, 4);
+
+        let mut lock_q = world.query_filtered::<&Node, With<LockOnContainer>>();
+        let lock_node = lock_q.single(world).expect("LockOnContainer present");
+        assert_eq!(lock_node.display, Display::Flex);
+        assert_eq!(lock_node.width, Val::Px(94.0));
+        assert_eq!(lock_node.height, Val::Px(94.0));
+
+        // Wave 33A: Interior 3D cockpit view hides every HudCockpitDuplicate 2D bar (radar, weapons, tach, speed, armor/internal, threats)
+        app.world_mut().resource_mut::<HudState>().cam_mode = CameraMode::Interior;
+        app.update();
+        let world = app.world_mut();
+        let mut dup_q = world.query_filtered::<&Node, With<HudCockpitDuplicate>>();
+        let mut dup_count = 0usize;
+        for node in dup_q.iter(world) {
+            dup_count += 1;
+            assert_eq!(
+                node.display,
+                Display::None,
+                "Wave 33A: HudCockpitDuplicate element must hide in 3D Interior cockpit view"
+            );
+        }
+        assert!(
+            dup_count >= 7,
+            "Wave 33A: expected >= 7 HudCockpitDuplicate 2D HUD panels (radar/weapons/internal/tach/speed/threats/cond), got {dup_count}"
+        );
+    }
+
+    #[test]
+    fn wave39_gear_glyph_and_killfest_time_scoreboard() {
+        assert_eq!(format_gear_glyph(-1), "R");
+        assert_eq!(format_gear_glyph(0), "N");
+        assert_eq!(format_gear_glyph(1), "1");
+        assert_eq!(format_gear_glyph(4), "4");
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+        app.insert_resource(HudState {
+            snapshot: HudSnapshot {
+                level_name: "m10.msa".to_string(),
+                description: "Circle of Death".to_string(),
+                control_mode: ControlMode::InVehicle(0),
+                vehicle_name: "Lightning".to_string(),
+                speed_mph: 64.0,
+                rpm: 4100.0,
+                gear: 3,
+                engine_running: true,
+                skidding: false,
+                armor_frac: 1.0,
+                internal_frac: 1.0,
+                condition_frac: 1.0,
+                destroyed: false,
+                internal_damage: Default::default(),
+                threats: Default::default(),
+                weapons: Vec::new(),
+                selected_weapon: 0,
+                weapons_grouped: false,
+                specials: Vec::new(),
+                selected_special: 0,
+                equipped_shields: Vec::new(),
+                lock_state: Default::default(),
+                target_name: None,
+                target_distance: None,
+                nearby_car_prompt: None,
+                player_radar_uv: None,
+                player_yaw: 0.0,
+                radar_blips: Vec::new(),
+                feed: Vec::new(),
+                game_mode: GameMode::KillFest,
+                mode_banner: "Kill Fest".to_string(),
+                carrying_trout: false,
+                has_hot_potato: false,
+                potato_timer: None,
+                scores: vec![i82_sim::modes::ScoreRow {
+                    vehicle_id: 1,
+                    player_name: "Taurus".to_string(),
+                    vehicle_name: "Lightning".to_string(),
+                    team: 0,
+                    score: 3,
+                    kills: 3,
+                    deaths: 1,
+                    catches: 0,
+                    saves: 0,
+                    cash: 0,
+                    wins: 0,
+                    losses: 0,
+                    carries: 0,
+                    laps: 0,
+                    next_checkpoint: 0,
+                    last_lap_secs: 0.0,
+                    lap_start_time: 0.0,
+                    time_in_game: 125.0,
+                    ping_ms: 12,
+                }],
+            },
+            cam_mode: CameraMode::Chase,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: true,
+            show_wireframe_map: false,
+            mp_status: "OFFLINE".to_string(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+        });
+
+        app.update();
+        let world = app.world_mut();
+        let mut gear_text = None;
+        let mut board_text = None;
+        let mut q = world.query::<(&HudTextRole, &Text)>();
+        for (role, txt) in q.iter(world) {
+            match *role {
+                HudTextRole::GearGlyph => gear_text = Some(txt.0.clone()),
+                HudTextRole::ScoreboardBody => board_text = Some(txt.0.clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(gear_text.as_deref(), Some("3"));
+        let board = board_text.expect("Kill Fest scoreboard rendered");
+        assert!(
+            board.contains("Time"),
+            "H3: Kill Fest board must include Time header: {board}"
+        );
+        assert!(
+            board.contains("2:05"),
+            "H3: Kill Fest board must render formatted time_in_game (2:05): {board}"
+        );
+    }
+}

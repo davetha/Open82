@@ -1,0 +1,308 @@
+pub mod model;
+pub mod scene;
+pub mod sky;
+pub mod terrain;
+pub mod texture;
+
+use bevy::prelude::*;
+use serde::Serialize;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("VFS error: {0}")]
+    Vfs(#[from] i82_vfs::VfsError),
+    #[error("format error: {0}")]
+    Format(#[from] i82_formats::FormatError),
+    #[error("missing asset: {0}")]
+    MissingAsset(String),
+}
+
+pub type RenderResult<T> = std::result::Result<T, RenderError>;
+
+#[derive(Debug, Clone, Resource)]
+pub struct I82RenderConfig {
+    pub fog_scale: f32,
+    pub clip_scale: f32,
+    pub authentic_1999_fog: bool,
+    pub show_markers: bool,
+    pub terrain_chunk_tiles: usize,
+    pub spawn_static_vehicles: bool,
+    /// Optional Enhanced Graphics: runtime 2x EPX edge-preserving upscaling + detail sharpening
+    /// applied to original 1999 textures at load time (default `false` = strict Classic 1999).
+    pub texture_upscale_2x: bool,
+    /// Optional Enhanced Graphics: 16x anisotropic texture filtering on terrain/roads/props/cars
+    /// (default `false` = Classic 1999 bilinear).
+    pub anisotropic_filtering: bool,
+    /// Optional Enhanced Graphics: directional sun shadow maps, glossy metallic car clearcoat,
+    /// and subtle HDR bloom on flames/headlights/lasers/explosions (default `false` = Classic 1999).
+    pub enhanced_lighting: bool,
+}
+
+impl Default for I82RenderConfig {
+    fn default() -> Self {
+        Self {
+            fog_scale: 2.5,
+            clip_scale: 3.5,
+            authentic_1999_fog: false,
+            show_markers: false,
+            terrain_chunk_tiles: 16,
+            spawn_static_vehicles: true,
+            texture_upscale_2x: false,
+            anisotropic_filtering: false,
+            enhanced_lighting: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Resource, Serialize)]
+pub struct LoadedArenaSummary {
+    pub level_name: String,
+    pub description: String,
+    pub terrain_file: String,
+    pub terrain_chunks: usize,
+    pub terrain_triangles: usize,
+    pub road_meshes: usize,
+    pub static_objects_spawned: usize,
+    pub vehicles_spawned: usize,
+    pub lights_spawned: usize,
+    pub spawn_points: usize,
+    pub ctf_bases: usize,
+    pub regen_pads: usize,
+    pub missing_assets: Vec<String>,
+    pub default_camera_pos: [f32; 3],
+    pub default_camera_target: [f32; 3],
+}
+
+#[derive(Component)]
+pub struct ArenaRoot;
+
+#[derive(Component)]
+pub struct ArenaFogTag;
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SkyFollowCamera {
+    pub y_offset: f32,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleWheel {
+    pub is_front: bool,
+    pub wheel_index: usize,
+    pub base_pos: Vec3,
+    pub base_rotation: Quat,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleBrakeLight;
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleHeadlightFlare;
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehiclePoliceLight {
+    pub is_red: bool,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleCockpitVpit;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CockpitLampKind {
+    Acid,
+    Fire,
+    Heat,
+    Radar,
+    Brake,
+    Engine,
+    Suspension,
+    Transmission,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleCockpitLamp {
+    pub kind: CockpitLampKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CockpitGaugeKind {
+    Damage,
+    Speed,
+    Tachometer,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleCockpitGauge {
+    pub kind: CockpitGaugeKind,
+    pub x_left: f32,
+    pub x_right: f32,
+    pub last_quant: i16,
+}
+
+#[derive(Component, Debug, Clone)]
+pub struct VehicleCockpitWeaponPanel {
+    pub image: Handle<Image>,
+    pub last_sig: u64,
+}
+
+#[derive(Component, Debug, Clone)]
+pub struct VehicleCockpitRadarPanel {
+    pub image: Handle<Image>,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleExteriorBody;
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleSteeringWheel {
+    pub base_rotation: Quat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandgunSide {
+    Left,
+    Right,
+}
+
+/// Root of one of the two vehicle POV .45 rigs, separate from the exterior body.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehiclePovHandgunRig {
+    pub side: HandgunSide,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct FirstPersonPedArm;
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleWeaponTurret {
+    pub slot_index: usize,
+    pub base_rotation: Quat,
+}
+
+/// Root of a mortar SBX rig, parented to the firing vehicle.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleMortar {
+    pub slot_index: usize,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleRotorBlade {
+    pub speed: f32,
+    pub base_rotation: Quat,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleRobotFoot;
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleRobotLimb {
+    pub phase: f32,
+    pub is_left: bool,
+    pub is_arm: bool,
+    pub base_rotation: Quat,
+}
+
+#[derive(Component, Debug, Clone)]
+pub struct BreakablePropVisual {
+    pub prop_id: u32,
+    pub is_window: bool,
+    pub geom_file: String,
+    pub initial_transform: Transform,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct GatePropVisual {
+    pub prop_id: u32,
+    pub base_y: f32,
+    pub lift_height: f32,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct GateAnimNode {
+    pub prop_id: u32,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TrafficLightVisual {
+    pub phase_offset: f32,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TrafficLightLens {
+    pub phase_offset: f32,
+    pub signal_state: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct SbxAnimClip {
+    pub duration: f32,
+    pub rotations: Vec<(f32, Quat)>,
+    pub positions: Vec<(f32, Vec3)>,
+    pub scales: Vec<(f32, Vec3)>,
+}
+
+#[derive(Component, Debug, Clone)]
+pub struct SbxAnimatedNode {
+    pub rig_root: Entity,
+    pub handgun_joint: bool,
+    pub clips: Vec<SbxAnimClip>,
+    pub base_transform: Transform,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct AmbientPropAnimNode;
+
+#[derive(Component, Debug, Clone)]
+pub struct SbxUvAnim {
+    pub offsets: Vec<(f32, Vec2)>,
+    pub material_handle: Handle<StandardMaterial>,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct AnimatedWater {
+    pub base_y: f32,
+    pub anim_rate: f32,
+    pub tidal_rate: f32,
+    pub enhanced: bool,
+}
+
+impl AnimatedWater {
+    // 0x100d3b48 retains level. Both rate parsers use the same scratch float
+    // (0x100d3b85, 0x100d3ba2). The four objects at 0x100564e8 are wheels.
+    // Enhanced-only interpretation: drift in m/s, tide in radians/s with
+    // the old 6 cm displacement limit. All retail maps have zero tide.
+    pub fn sample(&self, seconds: f32) -> (f32, Vec2) {
+        if !self.enhanced {
+            return (self.base_y, Vec2::ZERO);
+        }
+        let y = self.base_y + 0.06 * (seconds * self.tidal_rate).sin();
+        let drift = seconds * self.anim_rate / Self::SPAN * self.repeats();
+        (y, Vec2::new(drift.rem_euclid(1.0), 0.0))
+    }
+
+    const SPAN: f32 = 4096.0;
+
+    fn repeats(&self) -> f32 {
+        if self.enhanced { 96.0 } else { 64.0 }
+    }
+}
+
+pub fn effective_fog_range(
+    world: &i82_formats::ascii::WorldData,
+    cfg: &I82RenderConfig,
+) -> (f32, f32, f32) {
+    let fog = &world.fog;
+    let base_clip = world.clipping_plane.max(150.0);
+    let base_min = fog.min.max(10.0);
+    let base_max = fog.max.max(base_min + 20.0);
+
+    if cfg.authentic_1999_fog {
+        (base_min, base_max, base_clip)
+    } else {
+        (
+            base_min * cfg.fog_scale,
+            base_max * cfg.fog_scale,
+            base_clip * cfg.clip_scale,
+        )
+    }
+}

@@ -1,0 +1,941 @@
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+use i82_formats::ascii::{
+    ObjectClass, ObjectDef, ObjectPlacement, decode_i82_text, parse_cdf, parse_msa, parse_stf,
+    parse_vdf,
+};
+use i82_formats::mrm::MrmTerrain;
+use i82_formats::sbx::SbxModel;
+use i82_vfs::VfsProvider;
+
+use crate::model::{
+    ModelLod, resolve_sbx_bytes, safe_transform_from_mat4, sbx_has_moving_animation,
+    spawn_sbx_ambient_prop, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
+    spawn_vehicle,
+};
+use crate::sky::{build_distance_fog, spawn_sky_and_lighting};
+use crate::terrain::spawn_terrain_and_roads;
+use crate::texture::{TextureCache, TextureRole};
+use crate::{
+    AnimatedWater, ArenaRoot, BreakablePropVisual, GatePropVisual, I82RenderConfig,
+    LoadedArenaSummary, RenderResult, TrafficLightLens, TrafficLightVisual,
+};
+
+struct TrafficLightLensAssets {
+    quad: Handle<Mesh>,
+    green: Handle<StandardMaterial>,
+    yellow: Handle<StandardMaterial>,
+    red: Handle<StandardMaterial>,
+}
+
+const TRAFFIC_LIGHT_LENS_SPECS: [(&str, &str, u8, Vec3); 6] = [
+    ("null1", "cube5", 2, Vec3::new(-8.43, 13.52, 0.21)),
+    ("null1", "cube5_2", 1, Vec3::new(-8.43, 12.70, 0.21)),
+    ("null1", "cube5_1", 0, Vec3::new(-8.43, 11.90, 0.21)),
+    ("null2", "cube5_3", 2, Vec3::new(-12.70, 13.50, 0.21)),
+    ("null2", "cube5_6", 1, Vec3::new(-12.70, 12.69, 0.21)),
+    ("null2", "cube5_4", 0, Vec3::new(-12.70, 11.89, 0.21)),
+];
+
+fn traffic_light_lens_position(
+    model: &SbxModel,
+    head_name: &str,
+    lens_name: &str,
+    fallback: Vec3,
+) -> Vec3 {
+    let found_idx = model
+        .find_node(head_name)
+        .and_then(|head_idx| {
+            model
+                .children(head_idx)
+                .into_iter()
+                .find(|&ci| model.nodes[ci].name.eq_ignore_ascii_case(lens_name))
+        })
+        .or_else(|| model.find_node(lens_name));
+
+    if let Some(idx) = found_idx {
+        let pos = model.world_transform(idx).w_axis.truncate();
+        if pos.is_finite() {
+            return pos;
+        }
+    }
+    fallback
+}
+
+fn ctf_base_team(file_low: &str, placement_team: i32) -> u8 {
+    // Retail A1: trust explicit placement_team (1..=4) first (fixes m12.msa where ctfba1 is Team 2 and ctfba2 is Team 1)
+    if (1..=4).contains(&placement_team) {
+        placement_team as u8
+    } else if file_low.contains("ctfba2") {
+        2
+    } else if file_low.contains("ctfba3") {
+        3
+    } else if file_low.contains("ctfba4") {
+        4
+    } else {
+        1
+    }
+}
+
+fn tint_sbx_model(model: &mut SbxModel, rgb: [f32; 3]) {
+    for mat in &mut model.materials {
+        mat.diffuse = rgb;
+    }
+    for node in &mut model.nodes {
+        if let Some(mesh) = &mut node.mesh
+            && !mesh.vertex_colors.is_empty()
+        {
+            mesh.vertex_colors.fill([255, 255, 255]);
+        }
+    }
+}
+
+pub fn placement_to_transform(placement: &ObjectPlacement) -> Transform {
+    let r0 = Vec3::from_array(placement.transform[0]);
+    let r1 = Vec3::from_array(placement.transform[1]);
+    let r2 = Vec3::from_array(placement.transform[2]);
+    let pos = Vec3::from_array(placement.position);
+    let mat = Mat4::from_cols(
+        r0.extend(0.0),
+        r1.extend(0.0),
+        r2.extend(0.0),
+        pos.extend(1.0),
+    );
+    safe_transform_from_mat4(mat)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_arena(
+    commands: &mut Commands,
+    level_name: &str,
+    vfs: &dyn VfsProvider,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    cfg: &I82RenderConfig,
+) -> RenderResult<(Entity, LoadedArenaSummary, DistanceFog)> {
+    let msa_name = if level_name.to_ascii_lowercase().ends_with(".msa") {
+        level_name.to_string()
+    } else {
+        format!("{level_name}.msa")
+    };
+    let msa_bytes = vfs.read_bytes(&msa_name)?;
+    let msa = parse_msa(&decode_i82_text(&msa_bytes))?;
+
+    let mrm_bytes = vfs.read_bytes(&msa.terrain_file)?;
+    let mrm = MrmTerrain::parse(&mrm_bytes)?;
+
+    let root = commands
+        .spawn((ArenaRoot, Transform::default(), Visibility::default()))
+        .id();
+
+    let mut textures = TextureCache::from_config(cfg);
+
+    let terrain_stats = spawn_terrain_and_roads(
+        commands,
+        root,
+        &msa,
+        &mrm,
+        vfs,
+        &mut textures,
+        meshes,
+        materials,
+        images,
+        cfg,
+    )?;
+
+    spawn_sky_and_lighting(
+        commands,
+        root,
+        &msa,
+        vfs,
+        &mut textures,
+        meshes,
+        materials,
+        images,
+        cfg,
+    )?;
+
+    let fog = build_distance_fog(&msa, cfg);
+
+    // Retail A1 (PARITY_AUDIT_WAVE34.md): spawn `.msa` `Light_Object_Header` point lights
+    // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap at
+    // 64 unshadowed lights so WebGL2 clustered forward stays fast while dark sewer tunnels glow.
+    const MAX_ARENA_POINT_LIGHTS: usize = 64;
+    let mut placed_lights: Vec<Vec3> = Vec::with_capacity(MAX_ARENA_POINT_LIGHTS);
+    for light in &msa.lights {
+        if placed_lights.len() >= MAX_ARENA_POINT_LIGHTS {
+            break;
+        }
+        let pos = Vec3::from_array(light.position);
+        if !pos.is_finite() || light.color_rgb == [0, 0, 0] {
+            continue;
+        }
+        let range = light.radius.max(light.distance).clamp(8.0, 90.0);
+        if placed_lights
+            .iter()
+            .any(|p| p.distance_squared(pos) < 8.0 * 8.0)
+        {
+            continue;
+        }
+        placed_lights.push(pos);
+        let [r, g, b] = light.color_rgb;
+        let max_c = (r.max(g).max(b) as f32).max(1.0);
+        let color = Color::srgb(r as f32 / max_c, g as f32 / max_c, b as f32 / max_c);
+        let brightness = ((r as f32 + g as f32 + b as f32) / (3.0 * 255.0)).clamp(0.25, 1.0);
+        let intensity = brightness * 55_000.0 * (range / 25.0).clamp(0.6, 2.5);
+        commands.spawn((
+            PointLight {
+                color,
+                intensity,
+                range,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(pos),
+            ChildOf(root),
+        ));
+    }
+
+    let mut summary = LoadedArenaSummary {
+        level_name: msa_name,
+        description: msa.world.mission_description.clone(),
+        terrain_file: msa.terrain_file.clone(),
+        terrain_chunks: terrain_stats.chunk_count,
+        terrain_triangles: terrain_stats.triangle_count,
+        road_meshes: terrain_stats.road_count,
+        ..default()
+    };
+
+    let mut stf_cache: HashMap<String, Option<ObjectDef>> = HashMap::new();
+    let mut sbx_cache: HashMap<String, Option<SbxModel>> = HashMap::new();
+    let mut traffic_lens_assets: Option<TrafficLightLensAssets> = None;
+
+    let mut get_sbx = |geom: &str| -> Option<SbxModel> {
+        let key = geom.trim().to_ascii_lowercase();
+        if let Some(cached) = sbx_cache.get(&key) {
+            return cached.clone();
+        }
+        let parsed = resolve_sbx_bytes(&key, vfs)
+            .ok()
+            .and_then(|b| SbxModel::parse(&b).ok());
+        sbx_cache.insert(key, parsed.clone());
+        parsed
+    };
+
+    let mut ctf_positions: Vec<Vec3> = Vec::new();
+    let mut obj_positions: Vec<Vec3> = Vec::new();
+
+    for (placement_idx, placement) in msa.objects.iter().enumerate() {
+        let file_low = placement.file.trim().to_ascii_lowercase();
+        let tf = placement_to_transform(placement);
+
+        if file_low.contains("spawn") {
+            summary.spawn_points += 1;
+            if !cfg.show_markers {
+                continue;
+            }
+        }
+        if file_low.contains("ctfba") {
+            summary.ctf_bases += 1;
+            ctf_positions.push(tf.translation);
+        }
+        if file_low.contains("gyrpt") {
+            summary.regen_pads += 1;
+        }
+
+        if file_low.ends_with(".stf") {
+            let stf = if let Some(cached) = stf_cache.get(&file_low) {
+                cached.clone()
+            } else {
+                let parsed = vfs
+                    .read_bytes(&file_low)
+                    .ok()
+                    .and_then(|b| parse_stf(&decode_i82_text(&b)).ok());
+                stf_cache.insert(file_low.clone(), parsed.clone());
+                parsed
+            };
+
+            if let Some(stf_def) = stf
+                && let Some(geom) = stf_def.entity.geometry_files.first()
+                && let Some(model) = get_sbx(geom)
+            {
+                let is_animated_gate = stf_def.class == ObjectClass::Gate
+                    && !stf_def.window
+                    && sbx_has_moving_animation(&model);
+                let is_node_animated_prop = !stf_def.window
+                    && !is_animated_gate
+                    && (model.header_flags & i82_formats::sbx::HEADER_FLAG_NODE_ANIM) != 0
+                    && model.nodes.iter().any(|n| !n.animations.is_empty());
+                let spawn_res = if is_animated_gate {
+                    spawn_sbx_gate_prop(
+                        commands,
+                        Some(root),
+                        tf,
+                        &model,
+                        ModelLod::Lod1,
+                        placement_idx as u32,
+                        vfs,
+                        &mut textures,
+                        meshes,
+                        materials,
+                        images,
+                    )
+                } else if is_node_animated_prop {
+                    spawn_sbx_ambient_prop(
+                        commands,
+                        Some(root),
+                        tf,
+                        &model,
+                        ModelLod::Lod1,
+                        vfs,
+                        &mut textures,
+                        meshes,
+                        materials,
+                        images,
+                    )
+                } else {
+                    spawn_sbx_model_opts(
+                        commands,
+                        Some(root),
+                        tf,
+                        &model,
+                        ModelLod::Lod1,
+                        None,
+                        stf_def.window,
+                        vfs,
+                        &mut textures,
+                        meshes,
+                        materials,
+                        images,
+                    )
+                };
+                if let Ok(ent) = spawn_res {
+                    if stf_def.window
+                        || stf_def.breakaway
+                        || stf_def.destructible
+                        || stf_def.explodes
+                    {
+                        commands.entity(ent).insert(BreakablePropVisual {
+                            prop_id: placement_idx as u32,
+                            is_window: stf_def.window,
+                            geom_file: geom.clone(),
+                            initial_transform: tf,
+                        });
+                    }
+                    if stf_def.class == ObjectClass::Gate
+                        && !stf_def.driveable
+                        && !is_animated_gate
+                        && !file_low.contains("mldpt")
+                    {
+                        commands.entity(ent).insert(GatePropVisual {
+                            prop_id: placement_idx as u32,
+                            base_y: tf.translation.y,
+                            lift_height: 5.5,
+                        });
+                    }
+                    if stf_def.class == ObjectClass::TrafficLight {
+                        let fwd = tf.rotation * Vec3::Z;
+                        let phase_offset = if fwd.z.abs() >= fwd.x.abs() {
+                            0.0
+                        } else {
+                            18.0
+                        };
+                        commands.spawn((
+                            PointLight {
+                                color: Color::srgb(0.15, 1.0, 0.25),
+                                intensity: 180_000.0,
+                                range: 22.0,
+                                shadow_maps_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_xyz(0.0, 5.2, 0.0),
+                            TrafficLightVisual { phase_offset },
+                            ChildOf(ent),
+                        ));
+
+                        let lens_assets = traffic_lens_assets.get_or_insert_with(|| {
+                            let flare_tex = textures
+                                .load("lffwhite.tga", TextureRole::Prop, vfs, images)
+                                .or_else(|| {
+                                    textures.load("lfhhead.tga", TextureRole::Prop, vfs, images)
+                                })
+                                .map(|(h, _)| h);
+                            let red_flare_tex = textures
+                                .load("lffred.tga", TextureRole::Prop, vfs, images)
+                                .map(|(h, _)| h)
+                                .or_else(|| flare_tex.clone());
+                            let quad = meshes.add(Rectangle::new(0.95, 0.95));
+                            let make_mat =
+                                |base: Color, emissive: LinearRgba, tex: Option<Handle<Image>>| {
+                                    StandardMaterial {
+                                        base_color: base,
+                                        base_color_texture: tex,
+                                        emissive,
+                                        alpha_mode: AlphaMode::Add,
+                                        unlit: true,
+                                        double_sided: true,
+                                        cull_mode: None,
+                                        ..default()
+                                    }
+                                };
+                            TrafficLightLensAssets {
+                                quad,
+                                green: materials.add(make_mat(
+                                    Color::srgba(0.15, 1.0, 0.28, 0.95),
+                                    LinearRgba::rgb(0.45, 3.0, 0.85),
+                                    flare_tex.clone(),
+                                )),
+                                yellow: materials.add(make_mat(
+                                    Color::srgba(1.0, 0.85, 0.15, 0.95),
+                                    LinearRgba::rgb(3.0, 2.55, 0.45),
+                                    flare_tex,
+                                )),
+                                red: materials.add(make_mat(
+                                    Color::srgba(1.0, 0.24, 0.20, 0.96),
+                                    LinearRgba::rgb(3.2, 0.55, 0.45),
+                                    red_flare_tex,
+                                )),
+                            }
+                        });
+
+                        let initial_active = if phase_offset < 15.0 {
+                            0
+                        } else if phase_offset < 18.0 {
+                            1
+                        } else {
+                            2
+                        };
+
+                        for &(head_name, lens_name, signal_state, fallback) in
+                            &TRAFFIC_LIGHT_LENS_SPECS
+                        {
+                            let pos =
+                                traffic_light_lens_position(&model, head_name, lens_name, fallback);
+                            let mat = match signal_state {
+                                0 => lens_assets.green.clone(),
+                                1 => lens_assets.yellow.clone(),
+                                _ => lens_assets.red.clone(),
+                            };
+                            let vis = if signal_state == initial_active {
+                                Visibility::Inherited
+                            } else {
+                                Visibility::Hidden
+                            };
+                            commands.spawn((
+                                TrafficLightLens {
+                                    phase_offset,
+                                    signal_state,
+                                },
+                                Mesh3d(lens_assets.quad.clone()),
+                                MeshMaterial3d(mat),
+                                Transform::from_translation(pos + Vec3::Z * 0.08),
+                                vis,
+                                ChildOf(ent),
+                            ));
+                        }
+                    }
+                    summary.static_objects_spawned += 1;
+                    obj_positions.push(tf.translation);
+                }
+
+                if file_low.contains("ctfba") {
+                    let team = ctf_base_team(&file_low, placement.team);
+                    let (trout_geom, tint_rgb) = match team {
+                        2 => ("a_cptflr.sbx", None),
+                        3 => ("a_cptflb.sbx", Some([1.0, 0.85, 0.18])),
+                        4 => ("a_cptflb.sbx", Some([0.75, 0.78, 0.82])),
+                        _ => ("a_cptflb.sbx", None),
+                    };
+                    if let Some(mut trout_model) = get_sbx(trout_geom) {
+                        if let Some(rgb) = tint_rgb {
+                            tint_sbx_model(&mut trout_model, rgb);
+                        }
+                        let mut trout_tf = tf;
+                        trout_tf.translation.y += 2.6;
+                        let _ = spawn_sbx_model(
+                            commands,
+                            Some(root),
+                            trout_tf,
+                            &trout_model,
+                            ModelLod::Lod1,
+                            None,
+                            vfs,
+                            &mut textures,
+                            meshes,
+                            materials,
+                            images,
+                        );
+                    }
+                }
+            }
+        } else if file_low.ends_with(".vdf") && cfg.spawn_static_vehicles {
+            let actual_vdf = if file_low == "user.vdf" {
+                "litstock.vdf"
+            } else {
+                file_low.as_str()
+            };
+            if let Ok(vdf_bytes) = vfs.read_bytes(actual_vdf)
+                && let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
+            {
+                let cdf_name = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                    vdf.chassis.clone()
+                } else {
+                    format!("{}.cdf", vdf.chassis)
+                };
+                if let Ok(cdf_bytes) = vfs.read_bytes(&cdf_name)
+                    && let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes))
+                    && spawn_vehicle(
+                        commands,
+                        Some(root),
+                        tf,
+                        &vdf,
+                        &cdf,
+                        vfs,
+                        &mut textures,
+                        meshes,
+                        materials,
+                        images,
+                    )
+                    .is_ok()
+                {
+                    summary.vehicles_spawned += 1;
+                    obj_positions.push(tf.translation);
+                }
+            }
+        }
+    }
+
+    let mut hero_focus: Option<(Vec3, Vec3)> = None;
+    if let Some(user) = &msa.user {
+        let tf = placement_to_transform(user);
+        if cfg.spawn_static_vehicles {
+            let actual_vdf = if user.file.eq_ignore_ascii_case("user.vdf") {
+                "litstock.vdf"
+            } else {
+                user.file.as_str()
+            };
+            if let Ok(vdf_bytes) = vfs.read_bytes(actual_vdf)
+                && let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
+            {
+                let cdf_name = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                    vdf.chassis.clone()
+                } else {
+                    format!("{}.cdf", vdf.chassis)
+                };
+                if let Ok(cdf_bytes) = vfs.read_bytes(&cdf_name)
+                    && let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes))
+                    && spawn_vehicle(
+                        commands,
+                        Some(root),
+                        tf,
+                        &vdf,
+                        &cdf,
+                        vfs,
+                        &mut textures,
+                        meshes,
+                        materials,
+                        images,
+                    )
+                    .is_ok()
+                {
+                    summary.vehicles_spawned += 1;
+                }
+            }
+        }
+        let fwd = (tf.rotation * Vec3::Z).normalize_or(Vec3::Z);
+        hero_focus = Some((tf.translation, fwd));
+    }
+
+    if msa.water.level > 0.01 {
+        let motion = AnimatedWater {
+            base_y: msa.water.level,
+            anim_rate: msa.water.anim_rate,
+            tidal_rate: msa.water.tidal_rate,
+            enhanced: cfg.enhanced_lighting,
+        };
+        let water_tex_name = msa
+            .water
+            .texture
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(if msa.world.reflection_map.is_empty() {
+                None
+            } else {
+                Some(msa.world.reflection_map.as_str())
+            });
+        let water_role = if textures.world_filtering() {
+            TextureRole::Water
+        } else {
+            TextureRole::Terrain
+        };
+        let water_tex =
+            water_tex_name.and_then(|t| textures.load(t, water_role, vfs, images).map(|(h, _)| h));
+        let water_normal =
+            water_tex_name.and_then(|t| textures.load_normal_map(t, water_role, 1.15, vfs, images));
+        let alpha = f32::from(msa.water.alpha) / 255.0;
+        let water_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(0.28, 0.46, 0.56, alpha),
+            base_color_texture: water_tex,
+            normal_map_texture: water_normal,
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(motion.repeats())),
+            perceptual_roughness: if cfg.enhanced_lighting { 0.16 } else { 0.08 },
+            metallic: if cfg.enhanced_lighting { 0.0 } else { 0.72 },
+            reflectance: if cfg.enhanced_lighting { 0.48 } else { 0.9 },
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let span = AnimatedWater::SPAN;
+        let mut water_mesh = Mesh::from(Plane3d::default().mesh().size(span, span));
+        let vcount = water_mesh.count_vertices();
+        // Plane3d maps V to +Z, while +Y cross +X is -Z.
+        let handedness = if cfg.enhanced_lighting { -1.0 } else { 1.0 };
+        water_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_TANGENT,
+            vec![[1.0f32, 0.0, 0.0, handedness]; vcount],
+        );
+        let mut water = commands.spawn((
+            motion,
+            Mesh3d(meshes.add(water_mesh)),
+            MeshMaterial3d(water_mat),
+            Transform::from_xyz(span * 0.5, motion.base_y, span * 0.5),
+            ChildOf(root),
+        ));
+        if cfg.enhanced_lighting {
+            water.insert(bevy::light::NotShadowCaster);
+        }
+    }
+
+    for light in &msa.lights {
+        let range = light.radius.max(light.distance).max(25.0);
+        commands.spawn((
+            PointLight {
+                color: Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]),
+                intensity: 140_000.0,
+                range,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(Vec3::from_array(light.position)),
+            ChildOf(root),
+        ));
+        summary.lights_spawned += 1;
+    }
+
+    let centroid = if !obj_positions.is_empty() {
+        obj_positions.iter().copied().sum::<Vec3>() / obj_positions.len() as f32
+    } else if !ctf_positions.is_empty() {
+        ctf_positions.iter().copied().sum::<Vec3>() / ctf_positions.len() as f32
+    } else {
+        let h = mrm.sample_height(2048.0, 2048.0).unwrap_or(10.0);
+        Vec3::new(2048.0, h, 2048.0)
+    };
+
+    let (cam_pos, cam_target) = if let Some((hero_pos, _)) = hero_focus {
+        let to_center = Vec3::new(centroid.x - hero_pos.x, 0.0, centroid.z - hero_pos.z);
+        let view_dir = if to_center.length_squared() > 4.0 {
+            to_center.normalize()
+        } else {
+            Vec3::new(0.7, 0.0, 0.7).normalize()
+        };
+        let target = hero_pos.lerp(centroid, 0.35) + Vec3::new(0.0, 4.0, 0.0);
+        let pos = hero_pos - view_dir * 34.0 + Vec3::new(0.0, 20.0, 0.0);
+        let min_y = mrm.sample_height(pos.x, pos.z).unwrap_or(pos.y) + 6.0;
+        (Vec3::new(pos.x, pos.y.max(min_y), pos.z), target)
+    } else {
+        let pos = centroid + Vec3::new(45.0, 32.0, 45.0);
+        let min_y = mrm.sample_height(pos.x, pos.z).unwrap_or(pos.y) + 12.0;
+        (
+            Vec3::new(pos.x, pos.y.max(min_y), pos.z),
+            centroid + Vec3::Y * 4.0,
+        )
+    };
+
+    summary.default_camera_pos = cam_pos.to_array();
+    summary.default_camera_target = cam_target.to_array();
+    summary.missing_assets = textures.missing;
+
+    Ok((root, summary, fog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i82_vfs::LocalDirProvider;
+    use std::path::Path;
+
+    #[test]
+    fn water_keeps_retail_level_and_scales_enhanced_drift_by_map_rate() {
+        let mut water = AnimatedWater {
+            base_y: 0.5,
+            anim_rate: 2.0,
+            tidal_rate: 0.0,
+            enhanced: false,
+        };
+        assert_eq!(water.sample(13.5), (0.5, Vec2::ZERO));
+        water.enhanced = true;
+        for rate in [0.2, 0.3, 2.0] {
+            water.anim_rate = rate;
+            let (y, uv) = water.sample(4.0);
+            assert_eq!(y, 0.5);
+            assert!((uv.x - 4.0 * rate * 96.0 / 4096.0).abs() < 1e-6);
+            assert!(
+                (water.sample(1000.0).1.x - (1000.0 * rate * 96.0 / 4096.0).fract()).abs() < 1e-5
+            );
+        }
+        water.anim_rate = 0.0;
+        water.tidal_rate = std::f32::consts::FRAC_PI_2;
+        let (y, uv) = water.sample(1.0);
+        assert!((y - 0.56).abs() < 1e-6);
+        assert_eq!(uv, Vec2::ZERO);
+    }
+
+    #[test]
+    fn mortar_rigs_attach_to_their_slots_and_reload_once() {
+        use crate::model::{sample_sbx_clip_clamped, spawn_vehicle_with_opts};
+        use crate::{SbxAnimatedNode, VehicleMortar};
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let vdf = parse_vdf(&decode_i82_text(&vfs.read_bytes("t03card2.vdf").unwrap())).unwrap();
+        let cdf = parse_cdf(&decode_i82_text(&vfs.read_bytes("cpreliab.cdf").unwrap())).unwrap();
+        let body = SbxModel::parse(&vfs.read_bytes("cpreliab.sbx").unwrap()).unwrap();
+        let mut world = World::new();
+        let car = spawn_vehicle_with_opts(
+            &mut world.commands(),
+            None,
+            Transform::IDENTITY,
+            &vdf,
+            &cdf,
+            ModelLod::Lod1,
+            None,
+            &[
+                ("Front2".into(), "Mortar".into()),
+                ("Top".into(), "Mortar".into()),
+            ],
+            &vfs,
+            &mut TextureCache::new(),
+            &mut Assets::default(),
+            &mut Assets::default(),
+            &mut Assets::default(),
+        )
+        .unwrap();
+        world.flush();
+        let mut seen = [false; 2];
+        let mut mounts = world.query::<(Entity, &VehicleMortar, &ChildOf, &Transform)>();
+        let mut mesh_parents = world.query_filtered::<&ChildOf, With<Mesh3d>>();
+        for (root, mount, parent, tf) in mounts.iter(&world) {
+            assert_eq!(parent.parent(), car);
+            let (hardpoint, keys) = [("CPR_GNF2", 35), ("CPR_GNT1", 70)][mount.slot_index];
+            let expected = body.world_transform(body.find_node(hardpoint).unwrap());
+            assert!(tf.translation.distance(expected.w_axis.truncate()) < 1e-5);
+            // The v9 file contains both tubes. Inspect the rendered branch.
+            let tube = mesh_parents
+                .iter(&world)
+                .filter_map(|p| world.get::<SbxAnimatedNode>(p.parent()))
+                .find(|node| node.rig_root == root && node.clips[0].positions.len() == keys)
+                .unwrap();
+            let pose = |t| sample_sbx_clip_clamped(&tube.clips[0], t, tube.base_transform);
+            assert!(pose(0.5).translation.z < pose(1.0).translation.z - 0.2);
+            assert_eq!(pose(1.5).translation, pose(1.0).translation);
+            seen[mount.slot_index] = true;
+        }
+        assert_eq!(seen, [true, true]);
+    }
+
+    #[test]
+    fn spawn_arena_m10_and_m01_headless() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let cfg = I82RenderConfig::default();
+
+        for level in ["m10", "m01"] {
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            world.insert_resource(Assets::<StandardMaterial>::default());
+            world.insert_resource(Assets::<Image>::default());
+
+            let mut summary_out = None;
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                    world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                        let mut commands = world.commands();
+                        let (_, summary, _) = spawn_arena(
+                            &mut commands,
+                            level,
+                            &vfs,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &cfg,
+                        )
+                        .expect("spawn_arena should succeed");
+                        summary_out = Some(summary);
+                    });
+                });
+            });
+            world.flush();
+            let sum = summary_out.unwrap();
+            assert!(sum.terrain_chunks > 0);
+            assert!(sum.terrain_triangles > 10_000);
+            assert!(sum.static_objects_spawned > 0);
+            assert!(sum.ctf_bases >= 2);
+            let ambient_nodes = world
+                .query::<(&crate::SbxAnimatedNode, &crate::AmbientPropAnimNode)>()
+                .iter(&world)
+                .count();
+            assert!(
+                ambient_nodes > 0,
+                "{level}: expected node-animated arena props to carry AmbientPropAnimNode"
+            );
+            let uv_anims = world.query::<&crate::SbxUvAnim>().iter(&world).count();
+            assert!(
+                uv_anims > 0,
+                "{level}: expected UV-animated arena submeshes to carry SbxUvAnim"
+            );
+            let ug_cfg = world
+                .get_resource::<crate::sky::UndergroundLightingConfig>()
+                .expect("spawn_arena should insert UndergroundLightingConfig resource")
+                .clone();
+            if level == "m01" {
+                let water_planes = world.query::<&AnimatedWater>().iter(&world).count();
+                assert_eq!(water_planes, 1, "m01 should spawn an AnimatedWater plane");
+                assert!(ug_cfg.enabled, "m01 should enable underground lighting");
+                assert!((ug_cfg.ceiling_y - 120.0).abs() < 0.01);
+            } else {
+                assert_eq!(world.query::<&AnimatedWater>().iter(&world).count(), 0);
+                assert!(
+                    !ug_cfg.enabled,
+                    "{level} should not enable underground lighting"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_arena_m05_tags_traffic_lights_and_m02_tints_four_ctf_bases() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let cfg = I82RenderConfig::default();
+
+        // m05 Vegas: 29 TrafficLightVisual entities split across N/S (0.0) and E/W (18.0)
+        {
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            world.insert_resource(Assets::<StandardMaterial>::default());
+            world.insert_resource(Assets::<Image>::default());
+
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                    world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                        let mut commands = world.commands();
+                        spawn_arena(
+                            &mut commands,
+                            "m05",
+                            &vfs,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &cfg,
+                        )
+                        .expect("spawn_arena m05 should succeed");
+                    });
+                });
+            });
+            world.flush();
+
+            let lights: Vec<f32> = world
+                .query::<&TrafficLightVisual>()
+                .iter(&world)
+                .map(|t| t.phase_offset)
+                .collect();
+            assert_eq!(
+                lights.len(),
+                29,
+                "m05.msa has 29 aastplt1.stf traffic lights"
+            );
+            assert!(lights.iter().any(|&p| (p - 0.0).abs() < 1e-4));
+            assert!(lights.iter().any(|&p| (p - 18.0).abs() < 1e-4));
+
+            let lenses: Vec<TrafficLightLens> = world
+                .query::<&TrafficLightLens>()
+                .iter(&world)
+                .copied()
+                .collect();
+            assert_eq!(
+                lenses.len(),
+                29 * 6,
+                "m05.msa should spawn 29 * 6 = 174 TrafficLightLens flare entities"
+            );
+            assert_eq!(lenses.iter().filter(|l| l.signal_state == 0).count(), 58);
+            assert_eq!(lenses.iter().filter(|l| l.signal_state == 1).count(), 58);
+            assert_eq!(lenses.iter().filter(|l| l.signal_state == 2).count(), 58);
+            assert!(lenses.iter().any(|l| (l.phase_offset - 0.0).abs() < 1e-4));
+            assert!(lenses.iter().any(|l| (l.phase_offset - 18.0).abs() < 1e-4));
+        }
+
+        // m02 4-Team CTF: 4 bases including distinct Gold and Grey tinted trout materials
+        {
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            world.insert_resource(Assets::<StandardMaterial>::default());
+            world.insert_resource(Assets::<Image>::default());
+
+            let mut summary_out = None;
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                    world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                        let mut commands = world.commands();
+                        let (_, summary, _) = spawn_arena(
+                            &mut commands,
+                            "m02",
+                            &vfs,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &cfg,
+                        )
+                        .expect("spawn_arena m02 should succeed");
+                        summary_out = Some(summary);
+                    });
+                });
+            });
+            world.flush();
+            assert_eq!(summary_out.unwrap().ctf_bases, 4);
+
+            let mats = world.resource::<Assets<StandardMaterial>>();
+            let has_gold = mats.iter().any(|(_, m)| {
+                let s = m.base_color.to_srgba();
+                (s.red - 1.0).abs() < 0.02
+                    && (s.green - 0.85).abs() < 0.02
+                    && (s.blue - 0.18).abs() < 0.02
+            });
+            let has_grey = mats.iter().any(|(_, m)| {
+                let s = m.base_color.to_srgba();
+                (s.red - 0.75).abs() < 0.02
+                    && (s.green - 0.78).abs() < 0.02
+                    && (s.blue - 0.82).abs() < 0.02
+            });
+            assert!(
+                has_gold,
+                "m02 should spawn Gold-tinted trout base for a_ctfba3"
+            );
+            assert!(
+                has_grey,
+                "m02 should spawn Grey-tinted trout base for a_ctfba4"
+            );
+        }
+    }
+}
