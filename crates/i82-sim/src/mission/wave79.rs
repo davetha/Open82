@@ -155,9 +155,9 @@ fn wave79_t17_shared_victim() {
     // of the immediate respawn that restores 100 HP on the lethal path.
     sim.pedestrian.position = sim.vehicles[0].position + Vec3::X * 1.5;
     let mut control = sim.clone();
-    control.pedestrian.health = 300.;
+    control.pedestrian.health = 6000.;
     control.step(FIXED_DT, &PlayerCommand::default());
-    let damage = 300. - control.pedestrian.health;
+    let damage = 6000. - control.pedestrian.health;
     assert!(damage > sim.pedestrian.health);
     assert!(control.vehicles[0].destroyed);
     assert_eq!(control.player_control, ControlMode::OnFoot);

@@ -218,34 +218,32 @@ impl PedestrianState {
         let forward = rotation * Vec3::Z;
         let door = center + rotation * local;
         let opposite = center + rotation * local.with_x(-local.x);
-        for offset in [0.0, -1.1, 1.1] {
-            for mut pos in [door, opposite] {
-                pos += forward * offset;
-                if !(32.0..=4064.0).contains(&pos.x) || !(32.0..=4064.0).contains(&pos.z) {
-                    continue;
-                }
-                let ground = world.sample_ground_below(pos, pos.y.max(center.y) + STEP_HEIGHT);
-                let swim = swim_height(world, ground.height);
-                pos.y = swim.unwrap_or(ground.height);
-                if center.y - pos.y >= 2.6
-                    || pos.y > center.y + 1.5
-                    || (swim.is_none() && ground.normal.y < MIN_UP)
-                {
-                    continue;
-                }
-                // Check the path as well as the destination. An otherwise
-                // clear door point can be just beyond a thin wall.
-                if !Self::passage_clear(center, pos, world) {
-                    continue;
-                }
-                return Some(Self {
-                    position: pos,
-                    yaw: forward.x.atan2(forward.z),
-                    swimming: swim.is_some(),
-                    grounded: swim.is_none(),
-                    ..Self::default()
-                });
+        // 0x10069b93 and 0x10069bad probe these two doors only.
+        for mut pos in [door, opposite] {
+            if !(32.0..=4064.0).contains(&pos.x) || !(32.0..=4064.0).contains(&pos.z) {
+                continue;
             }
+            let ground = world.sample_ground_below(pos, pos.y.max(center.y) + STEP_HEIGHT);
+            let swim = swim_height(world, ground.height);
+            pos.y = swim.unwrap_or(ground.height);
+            if center.y - pos.y >= 2.6
+                || pos.y > center.y + 1.5
+                || (swim.is_none() && ground.normal.y < MIN_UP)
+            {
+                continue;
+            }
+            // Check the path as well as the destination. An otherwise
+            // clear door point can be just beyond a thin wall.
+            if !Self::passage_clear(center, pos, world) {
+                continue;
+            }
+            return Some(Self {
+                position: pos,
+                yaw: forward.x.atan2(forward.z),
+                swimming: swim.is_some(),
+                grounded: swim.is_none(),
+                ..Self::default()
+            });
         }
         None
     }
@@ -277,32 +275,120 @@ impl PedestrianState {
             })
     }
 
+    // 0x1009dd40 checks speed and horizontal range before either
+    // interaction. The script flag bypasses door distance and facing
+    // within 5.5 m, after enterVehicle's tighter 4.5 m gate.
+    pub(crate) fn scripted_entry(&self, car: &VehicleState, world: &SimWorld) -> bool {
+        self.health > 0.
+            && car.velocity.length_squared() <= 25.
+            && self
+                .approach_door(car, world)
+                .is_some_and(|door| Self::passage_clear(self.position, door, world))
+    }
+
     pub(crate) fn entry_distance(&self, car: &VehicleState, world: &SimWorld) -> Option<f32> {
+        let to_car = car.position - self.position;
         if self.health <= 0.
-            || car.speed_mps.abs() > 5.
-            || car.overturned
-            || (self.position.y - car.position.y).abs() >= 2.6
+            || car.velocity.length_squared() > 25.
+            || to_car.with_y(0.).length_squared() > 100.
         {
             return None;
         }
+        // 0x1009e01b / 0x1009e08d: weight only the door's vertical
+        // offset. Facing always uses the full vector to the chassis.
         let fwd = Vec3::new(self.yaw.sin(), 0., self.yaw.cos());
-        let to_car = (car.position - self.position).with_y(0.);
+        if fwd.dot(to_car.normalize_or_zero()) <= 0.3 {
+            return None;
+        }
         let local = car.spec.ped_door_local;
         [local, local.with_x(-local.x)]
             .into_iter()
             .filter_map(|offset| {
                 let door = car.position + car.rotation * offset;
-                let to_door = (door - self.position).with_y(0.);
-                let dist = to_door.length();
-                // At H_PED itself the direction to the door is undefined.
-                let facing = if dist < 0.35 { to_car } else { to_door };
-                (dist <= 1.8
-                    && fwd.dot(facing.normalize_or_zero()) > 0.3
+                let delta = door - self.position;
+                let d2 = delta.with_y(delta.y * 0.1).length_squared();
+                (d2 < 1.8_f32 * 1.8
                     && Self::passage_clear(self.position, door, world)
                     && Self::passage_clear(door, car.position, world))
-                .then_some(dist)
+                .then_some(d2)
             })
             .min_by(f32::total_cmp)
+            .map(f32::sqrt)
+    }
+
+    // PEDO +0x758 is the push sound. The preceding +0xc4 dispatch
+    // replaces both velocities, preserving the car transform (0x1009dbf0).
+    pub(crate) fn push_car(&self, car: &mut VehicleState) {
+        let side = car.rotation * Vec3::X;
+        let sign = if (car.position - self.position).dot(side) > 0. {
+            -1.
+        } else {
+            1.
+        };
+        car.velocity = side * (2. * sign) - car.up() * 4.5;
+        car.angular_velocity = Vec3::Z * (3. * sign);
+    }
+
+    // 0x100932c9 supplies a 100 kg PEDO body. Use the same contact
+    // impulse as a moving vehicle pair, with the walker as a point mass.
+    pub(crate) fn car_impact(&mut self, car: &mut VehicleState) -> Option<f32> {
+        if !car.is_active() {
+            return None;
+        }
+        // Grounded walking and door spawns can overlap parked chassis
+        // in the port. Leave those to the pedestrian movement solver.
+        let moving = car.velocity.length_squared() >= 1.;
+        if !moving && self.grounded {
+            return None;
+        }
+        let center = self.position + Vec3::Y * HALF_HEIGHT;
+        let local = car.rotation.inverse() * (center - car.position);
+        let closest = local.clamp(car.spec.bbox_min, car.spec.bbox_max);
+        let delta = local - closest;
+        if delta.length_squared() > RADIUS * RADIUS {
+            return None;
+        }
+        let point = car.position + car.rotation * closest;
+        let n = (car.rotation * delta).normalize_or(
+            (center - car.position)
+                .with_y(0.)
+                .normalize_or(car.forward()),
+        );
+        let arm = crate::vehicle::collision_arm(car, point);
+        let closing = (car.velocity + car.angular_velocity.cross(arm) - self.velocity).dot(n);
+        if closing <= 0. {
+            return None;
+        }
+        let dw = crate::vehicle::angular_response(car, arm, n);
+        let inv_car = 1. / car.spec.mass_kg.max(1.);
+        let inv_ped = 1. / 100.;
+        let inv_sum = inv_car + inv_ped;
+        let impulse = 1.6 * closing / (inv_sum + arm.cross(n).dot(dw));
+        self.velocity += n * (impulse * inv_ped);
+        self.grounded &= self.velocity.y <= 0.;
+        car.velocity -= n * (impulse * inv_car);
+        car.angular_velocity -= dw * impulse;
+        // 0x101cffa1..0x101d0007, CAR vs non-CAR +0x21. The
+        // pedestrian receives the full share without difficulty scaling.
+        let speed = (impulse * inv_sum).min(60.);
+        // The audio gate is independent of damage. 0x101d0698
+        // requires effective speed > 5 before looking up Collision.
+        if speed <= 5. {
+            return None;
+        }
+        if !moving {
+            return Some(0.);
+        }
+        let mut damage = 5. * speed * (speed - 20.).max(0.);
+        if car.spec.has_front_bumper
+            && (point - car.position)
+                .normalize_or_zero()
+                .dot(car.forward())
+                > 0.832
+        {
+            damage *= 3.;
+        }
+        Some(crate::difficulty::pedestrian_damage(damage, 1.))
     }
 
     // Search only after a blocked approach. A short four-connected grid can

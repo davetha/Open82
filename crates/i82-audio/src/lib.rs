@@ -702,6 +702,23 @@ pub fn event_audio_cue_with_pos_opts(
                 )
             })
         }
+        SimEvent::BrakeDamageCue { volume_pct, .. } => {
+            // Unshipped DLL cue `brakdmg.wav` (0x10065528 / 0x1026c870, volume [0,40,60,80,100]%):
+            // silent in stock 1999 mode, restored with shipped counterpart in Lost Features mod.
+            (lost_features_audio && *volume_pct > 0).then(|| {
+                (
+                    component_damage_wav(3).to_string(),
+                    (f32::from(*volume_pct) / 100.0).clamp(0.25, 0.85),
+                    0.35,
+                    None,
+                )
+            })
+        }
+        SimEvent::SuspensionClunk { .. } => {
+            // Unshipped DLL cue `suspdmg.wav` (0x100654b4 / 0x1026c880):
+            // silent in stock 1999 mode, restored with shipped counterpart in Lost Features mod.
+            lost_features_audio.then(|| (component_damage_wav(2).to_string(), 0.65, 0.30, None))
+        }
         SimEvent::WeaponEmptyClick { .. } => {
             Some((empty_weapon_click_wav().to_string(), 0.58, 0.25, None))
         }
@@ -2488,5 +2505,34 @@ mod tests {
             1,
             "switching music tracks before AudioSink attaches must despawn the old entity"
         );
+    }
+
+    #[test]
+    fn wave105_brake_and_suspension_damage_cues_respect_lost_features_audio_gate() {
+        let brake_ev = SimEvent::BrakeDamageCue {
+            vehicle_id: 1,
+            volume_pct: 60,
+        };
+        let brake_zero = SimEvent::BrakeDamageCue {
+            vehicle_id: 1,
+            volume_pct: 0,
+        };
+        let susp_ev = SimEvent::SuspensionClunk { vehicle_id: 1 };
+
+        // Stock 1:1 1999 play: unshipped DLL cues stay silent (zero 404s).
+        assert_eq!(event_audio_cue_with_pos_opts(&brake_ev, false), None);
+        assert_eq!(event_audio_cue_with_pos_opts(&susp_ev, false), None);
+
+        // Lost Features mod: play shipped wav.zfs counterparts with DLL volume scaling.
+        assert_eq!(event_audio_cue_with_pos_opts(&brake_zero, true), None);
+        let (b_wav, b_vol, _, _) = event_audio_cue_with_pos_opts(&brake_ev, true)
+            .expect("brake cue in lost features mode");
+        assert_eq!(b_wav, "brakesnd.wav");
+        assert!((b_vol - 0.60).abs() < 1e-4);
+
+        let (s_wav, s_vol, _, _) = event_audio_cue_with_pos_opts(&susp_ev, true)
+            .expect("suspension cue in lost features mode");
+        assert_eq!(s_wav, "vcrashlt.wav");
+        assert!((s_vol - 0.65).abs() < 1e-4);
     }
 }

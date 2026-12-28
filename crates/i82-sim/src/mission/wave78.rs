@@ -1336,6 +1336,7 @@ fn wave78_t17_blast_transfer() {
                 // would replace USERcar before we can inspect the wreck.
                 if !driver && !aboard {
                     sim.pedestrian.position = sim.vehicles[victim].position - Vec3::X * 5.;
+                    sim.pedestrian.health = 3000.;
                 }
                 for (i, hp) in [(0, 100.), (victim, 4000.), (other, 100.)] {
                     sim.vehicles[i].armor = hp;
@@ -1349,7 +1350,7 @@ fn wave78_t17_blast_transfer() {
                 survivor.vehicles[victim].armor = 6000.;
                 survivor.step(FIXED_DT, &PlayerCommand::default());
                 let v = &survivor.vehicles[victim];
-                assert_eq!(v.armor, 6000.0_f32 - 1571.0566 - 1752.8893 - 2600.);
+                assert_eq!(v.armor, 6000.0_f32 - 1524.4714 - 1788.8889 - 2600.);
                 assert_eq!(v.internal, 100.);
                 assert!(!v.destroyed);
                 assert_eq!(score(&survivor, launcher), (0, 1, 2));
@@ -1429,9 +1430,9 @@ fn wave78_t17_blast_transfer() {
             hits,
             [
                 guard_hit(wreck, 2600.),
-                guard_hit(car, 1571.0566),
-                guard_hit(car, 1752.8893),
-                guard_hit(nearby, 451.68713),
+                guard_hit(car, 1524.4714),
+                guard_hit(car, 1788.8889),
+                guard_hit(nearby, 201.29538),
                 (car, 2600., Some("Groove"), Some(1)),
             ]
         );
@@ -1470,7 +1471,7 @@ fn wave78_t17_blast_transfer() {
         assert_eq!(sim.player_vehicle_index(), aboard.then_some(victim));
         assert_eq!(
             sim.pedestrian.health,
-            if !driver && !aboard { 61. } else { 100. }
+            if !driver && !aboard { 2134. } else { 100. }
         );
         println!(
             "driver {driver} aboard {aboard} health {} hits {hits:?} deaths {deaths:?}",
@@ -3828,4 +3829,356 @@ fn wave104_bunker_and_flat() {
         "DAMAGE bunker-start {:?} {:?}",
         car.rpm, car.angular_velocity.y
     );
+}
+
+#[test]
+fn wave105_step_cues() {
+    for (damage, volume) in [(0., 0), (0.25, 40), (0.5, 60), (1., 0)] {
+        let mut sim = parked_session();
+        let mut car = wave103_roster().remove(0);
+        deck(&mut sim.world, car.position, Quat::IDENTITY);
+        car.reset_at(car.position, Quat::IDENTITY);
+        car.velocity.z = 8.;
+        car.internal_damage.brakes = damage;
+        car.internal_damage.suspension = damage;
+        car.prev_wheel_comp[0] = 0.;
+        sim.vehicles[0] = car;
+        sim.player_control = ControlMode::InVehicle(1);
+        sim.mission_runtime = None;
+        let cmd = PlayerCommand {
+            vehicle: crate::VehicleInput {
+                brake: 1.,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut cues = Vec::new();
+        for event in sim.step(FIXED_DT, &cmd) {
+            match event {
+                SimEvent::BrakeDamageCue {
+                    vehicle_id,
+                    volume_pct,
+                } => cues.push((vehicle_id, volume_pct)),
+                SimEvent::SuspensionClunk { vehicle_id } => cues.push((vehicle_id, 0)),
+                _ => {}
+            }
+        }
+        let mut expected = Vec::new();
+        if volume > 0 {
+            expected.push((1, volume));
+        }
+        if damage > 0. {
+            expected.push((1, 0));
+        }
+        assert_eq!(cues, expected);
+        println!("DAMAGE cues {damage} {cues:?}");
+        assert!(
+            !sim.step(FIXED_DT, &Default::default())
+                .iter()
+                .any(|ev| matches!(ev, SimEvent::BrakeDamageCue { .. }))
+        );
+    }
+}
+
+#[test]
+fn wave105_damage_order() {
+    use super::wave67::shot;
+    use crate::{WeaponClass::*, weapons};
+    let mut cars = wave103_roster();
+    let origin = cars[0].position;
+    let mut events = Vec::new();
+    let mut blasts = Vec::new();
+    for axis in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+        cars[0].armor = 100.;
+        cars[0].internal = 1000.;
+        for damage in [100., 1.] {
+            let hit = origin + axis;
+            let proj = shot(hit, -axis, Slug, damage);
+            weapons::apply_projectile_hit(&proj, hit, Some(0), &mut cars, &mut events, &mut blasts);
+            assert_eq!(cars[0].armor, 0.);
+            assert_eq!(cars[0].internal, if damage == 100. { 1000. } else { 999. });
+        }
+    }
+    for class in [Mortar, Rocket, RadarMissile, IrMissile] {
+        cars = wave103_roster();
+        cars[0].position.x += 50.;
+        cars[0].script_controlled = true;
+        cars[1].position.z += 5.;
+        cars[1].script_controlled = true;
+        cars[2].position.y += 5.;
+        cars[3].position.x += 11.;
+        events.clear();
+        let mut proj = shot(origin, -Vec3::Y, class, 1000.);
+        proj.splash_radius = 10.;
+        weapons::apply_projectile_hit(&proj, origin, Some(2), &mut cars, &mut events, &mut blasts);
+        let hits: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SimEvent::VehicleHit {
+                    target_id, damage, ..
+                } => Some((*target_id, *damage)),
+                _ => None,
+            })
+            .collect();
+        let mut expected = vec![(3, 1000.), (2, 300.)];
+        if class == IrMissile {
+            expected.push((3, 750.));
+        }
+        assert_eq!(hits, expected);
+        let dv = cars[1].velocity;
+        let dz = 4. * 750. * 5. / (5.0_f32.hypot(1.3) * cars[1].spec.mass_kg);
+        assert!((dv.z - dz).abs() < 1e-5);
+        assert_eq!(cars[2].velocity != Vec3::ZERO, class == IrMissile);
+        println!("DAMAGE blast {class:?} {hits:?} {:08x}", dv.z.to_bits());
+    }
+    let mut beam = shot(origin, -Vec3::Y, OrbitalUplink, 12000.);
+    beam.splash_radius = 64.;
+    for (distance, expected) in [
+        (8., 12000.),
+        (16., 400.),
+        (24., 300.),
+        (48., 0.),
+        (60., -150.),
+        (64., -200.),
+        (65., 0.),
+    ] {
+        let mut car = wave103_roster().remove(1);
+        car.position.x += distance;
+        let armor = car.armor;
+        weapons::apply_projectile_hit(
+            &beam,
+            origin,
+            None,
+            std::slice::from_mut(&mut car),
+            &mut events,
+            &mut blasts,
+        );
+        assert!((armor - car.armor - expected).abs() < 0.01);
+        println!("DAMAGE lars {distance} {:08x}", car.armor.to_bits());
+    }
+}
+
+#[test]
+fn wave105_shields() {
+    use super::wave67::shot;
+    use crate::{WeaponClass::*, weapons};
+    let mut car = wave103_roster().remove(1);
+    car.spec.shields.fire_shield = true;
+    car.spec.shields.reflect_shield = true;
+    car.spec.shields.surge_shield = true;
+    car.spec.shields.air_freshener = true;
+    let armor = car.armor;
+    let pos = car.position;
+    let mut events = Vec::new();
+    for (class, index) in [
+        (Laser, 6),
+        (OrbitalUplink, 6),
+        (KarpoonChip, 2),
+        (KarpoonHavik, 5),
+        (Flame, 4),
+    ] {
+        let mut proj = shot(pos, Vec3::Z, class, 500.);
+        let direct = (class != OrbitalUplink).then_some(0);
+        if direct.is_none() {
+            proj.splash_radius = 64.;
+        }
+        for (timer, audible) in [
+            (0., true),
+            (2.5, false),
+            (2.0_f32.next_up(), false),
+            (2., true),
+        ] {
+            events.clear();
+            car.shield_flash_timers[index] = timer;
+            weapons::apply_projectile_hit(
+                &proj,
+                pos,
+                direct,
+                std::slice::from_mut(&mut car),
+                &mut events,
+                &mut Vec::new(),
+            );
+            assert_eq!(events.len(), usize::from(audible));
+            if audible {
+                assert!(matches!(
+                    events[0],
+                    SimEvent::ShieldDeflect { vehicle_id: 2, .. }
+                ));
+            }
+            assert_eq!(car.shield_flash_timers[index], 2.5);
+            assert_eq!(car.armor, armor);
+        }
+        println!("DAMAGE shield {class:?} {index} {}", car.armor);
+    }
+    assert_eq!(car.threats.fire_timer, 0.);
+    assert_eq!(car.threats.stall_timer, 0.);
+    car.spec.shields.heat_shield = true;
+    car.spec.shields.radar_shield = true;
+    for (class, index) in [(RadarMissile, 0), (IrMissile, 1)] {
+        let mut missile = shot(pos - 20. * Vec3::Z, Vec3::Z, class, 500.);
+        missile.target_vehicle_id = Some(car.id);
+        car.threats.magma_beacon_timer = 0.;
+        weapons::guide_missile(
+            &mut missile,
+            FIXED_DT,
+            std::slice::from_mut(&mut car),
+            &[],
+            &mut events,
+        );
+        assert_eq!(missile.target_vehicle_id, None);
+        assert_eq!(car.shield_flash_timers[index], 2.5);
+        weapons::apply_weapon_status_effect(KarpoonMagma, false, &mut car, &mut events);
+        assert_eq!(car.threats.magma_beacon_timer, 8.);
+        weapons::guide_missile(
+            &mut missile,
+            FIXED_DT,
+            std::slice::from_mut(&mut car),
+            &[],
+            &mut events,
+        );
+        assert_eq!(missile.target_vehicle_id, Some(car.id));
+    }
+    car.spec.shields.surge_shield = false;
+    car.engine_running = true;
+    weapons::apply_weapon_status_effect(KarpoonHavik, false, &mut car, &mut events);
+    assert_eq!(car.threats.stall_timer, 8.);
+    assert!(!car.engine_running);
+    for scripted in [false, true] {
+        let mut victim = car.clone();
+        victim.occupied = true;
+        victim.script_controlled = scripted;
+        victim.threats.stall_timer = FIXED_DT;
+        victim.threats.magma_beacon_timer = FIXED_DT;
+        let world = parked_session().world;
+        crate::step_vehicle(&mut victim, Default::default(), &world, FIXED_DT);
+        assert!(!victim.engine_running && victim.threats.magma_beacon_timer > 0.);
+        crate::step_vehicle(&mut victim, Default::default(), &world, FIXED_DT);
+        assert_eq!(victim.threats.magma_beacon_timer, 0.);
+        assert_eq!(victim.engine_running, scripted);
+        println!("DAMAGE havik {scripted} {}", victim.engine_running);
+    }
+    car.spec.shields.fire_shield = false;
+    weapons::ignite_vehicle(&mut car, false, false, &mut events);
+    car.threats.fire_x_timer = FIXED_DT;
+    let world = parked_session().world;
+    crate::step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+    assert!(car.threats.fire_timer > 0.);
+    crate::step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+    assert_eq!(car.threats.fire_timer, 0.);
+    println!("DAMAGE fire-x {:08x}", car.armor.to_bits());
+
+    let mut paint = crate::WeaponSlot::from_wdf(
+        &i82_formats::ascii::WeaponDef {
+            id: "gdpspray".into(),
+            max_ammo: 14,
+            ..Default::default()
+        },
+        "Dropper1",
+    );
+    assert_eq!(paint.class, DropperPaint);
+    assert_eq!(paint.max_ammo, 280);
+    car.velocity = Vec3::new(4., 2., 10.);
+    let mut shots = Vec::new();
+    let mut next = 1;
+    for step in 0..80 {
+        let fired = weapons::fire_weapon_slot(
+            &mut paint,
+            &car,
+            None,
+            false,
+            &world,
+            &mut next,
+            &mut shots,
+            &mut Vec::new(),
+            &mut events,
+        );
+        assert_eq!(fired, step % 4 == 0);
+        paint.step_cooldown(FIXED_DT);
+    }
+    assert_eq!(shots.len(), 20);
+    assert_eq!(paint.ammo, 260);
+    assert_eq!(shots[0].velocity, car.velocity - car.forward() * 8.);
+    assert_eq!((shots[0].damage, shots[0].splash_radius), (0., 0.));
+    println!("DAMAGE paint {} {}", shots.len(), paint.ammo);
+}
+
+#[test]
+fn wave105_pedestrian() {
+    let mut sim = parked_session();
+    let car = &mut sim.vehicles[0];
+    let ped = &mut sim.pedestrian;
+    let door = car.position + car.rotation * car.spec.ped_door_local;
+    ped.position = door + Vec3::X * 1.7;
+    ped.yaw = -std::f32::consts::FRAC_PI_2;
+    assert!(ped.entry_distance(car, &sim.world).is_some());
+    ped.position.y += 6.;
+    assert!(ped.entry_distance(car, &sim.world).is_none());
+    ped.position = door + Vec3::Z;
+    ped.yaw = std::f32::consts::PI;
+    assert!(ped.entry_distance(car, &sim.world).is_some());
+    ped.yaw = 0.;
+    assert!(ped.entry_distance(car, &sim.world).is_none());
+    assert!(ped.scripted_entry(car, &sim.world));
+    for side in [-1., 1.] {
+        car.rotation = Quat::from_xyzw(0., 0., 1., 0.);
+        ped.position = car.position + Vec3::X * side;
+        let before = car.position;
+        ped.push_car(car);
+        assert_eq!(car.position, before);
+        assert_eq!(car.velocity, Vec3::new(2. * side, 4.5, 0.));
+        assert_eq!(car.angular_velocity, Vec3::Z * (-3. * side));
+    }
+    // Light contact still transfers momentum below the sound threshold.
+    // A walker thrown into a parked car makes a sound but takes no damage.
+    for (speed, walk, cue) in [(3., 0., None), (3.25, 0., Some(0.)), (0., -20., Some(0.))] {
+        let mut car = wave103_roster().remove(1);
+        car.velocity.z = speed;
+        ped.position = car.position + Vec3::Z * 3.;
+        ped.velocity = Vec3::Z * walk;
+        ped.grounded = walk == 0.;
+        assert_eq!(ped.car_impact(&mut car), cue);
+        assert!(ped.velocity.z > walk);
+    }
+    for (speed, damage) in [(10., 0.), (15., 480.), (50., 12000.)] {
+        let mut car = wave103_roster().remove(1);
+        car.speed_mps = speed;
+        car.velocity.z = speed;
+        ped.position = car.position + Vec3::Z * 3.;
+        ped.velocity = Vec3::ZERO;
+        assert_eq!(ped.car_impact(&mut car), Some(damage));
+        assert_eq!(ped.car_impact(&mut car), None);
+        assert!(ped.velocity.z > speed);
+        println!(
+            "DAMAGE ram {speed} {damage} {:08x}",
+            ped.velocity.z.to_bits()
+        );
+    }
+    let mut inverted = parked_session();
+    inverted.vehicles[0].rotation = Quat::from_xyzw(0., 0., 1., 0.);
+    let cmd = PlayerCommand {
+        toggle_exit_enter: true,
+        ..Default::default()
+    };
+    assert_eq!(inverted.push_target(), Some(0));
+    assert!(
+        inverted
+            .step(FIXED_DT, &cmd)
+            .iter()
+            .any(|ev| matches!(ev, SimEvent::VehiclePushed { .. }))
+    );
+    assert_eq!(inverted.player_control, ControlMode::OnFoot);
+    assert!(inverted.vehicles[0].up().y < 0.);
+    for (speed, exits) in [(9.99, true), (10., false)] {
+        let mut sim = parked_session();
+        let cmd = PlayerCommand {
+            toggle_exit_enter: true,
+            ..Default::default()
+        };
+        sim.step(FIXED_DT, &cmd);
+        assert_eq!(sim.player_vehicle_index(), Some(0));
+        sim.vehicles[0].velocity = Vec3::Y * speed;
+        sim.step(FIXED_DT, &cmd);
+        assert_eq!(sim.player_control == ControlMode::OnFoot, exits);
+        println!("MISSION dismount {speed} {exits}");
+    }
 }

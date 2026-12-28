@@ -1186,6 +1186,15 @@ impl VehicleState {
         (self.rotation * Vec3::Y).normalize_or(Vec3::Y)
     }
 
+    pub(crate) fn attach_havik(&mut self) {
+        // 0x100bf6ab calls the ordinary ignition toggle only if running.
+        // Its starter delay gate at 0x1007d7e7 still applies.
+        self.threats.stall_timer = 8.;
+        if self.ignition_delay == 0. {
+            self.engine_running = false;
+        }
+    }
+
     pub fn speed_mph(&self) -> f32 {
         self.speed_mps * 2.236_936_3
     }
@@ -1739,6 +1748,21 @@ pub fn step_vehicle(
     ev
 }
 
+// Attached Karpoons and Fire-X expire strictly after their deadline.
+// Represent an exact zero as still pending without adding a save field.
+fn tick_strict(timer: &mut f32, dt: f32) -> bool {
+    if *timer <= 0. {
+        return false;
+    }
+    let remaining = *timer - dt;
+    *timer = if remaining == 0. {
+        f32::MIN_POSITIVE
+    } else {
+        remaining.max(0.)
+    };
+    remaining < 0.
+}
+
 fn integrate_vehicle(
     v: &mut VehicleState,
     input: VehicleInput,
@@ -1755,12 +1779,20 @@ fn integrate_vehicle(
         brake_noise: 0,
     };
 
+    // 0x1005f550 restarts only a script-controlled car when the
+    // last HaVIK detaches. Use the same starter roll as manual ignition.
+    let restart =
+        tick_strict(&mut v.threats.stall_timer, dt) && v.script_controlled && !v.engine_running;
     // 0x1005fd6b -> 0x1007d7e0. Use the retail CRT step with a
     // vehicle-local stream so unrelated actors cannot change a restart.
     if !v.occupied && v.ignition_delay == 0. {
         // 0x1007cbcd..0x1007cc02 shuts down a driverless engine.
         v.engine_running = false;
-    } else if input.toggle_engine && v.occupied && !v.destroyed && v.ignition_delay == 0. {
+    } else if (input.toggle_engine || restart)
+        && v.occupied
+        && !v.destroyed
+        && v.ignition_delay == 0.
+    {
         if v.engine_running {
             v.engine_running = false;
         } else {
@@ -1777,9 +1809,8 @@ fn integrate_vehicle(
     }
 
     v.threats.oil_slick_timer = (v.threats.oil_slick_timer - dt).max(0.0);
-    v.threats.stall_timer = (v.threats.stall_timer - dt).max(0.0);
     v.threats.paint_blind_timer = (v.threats.paint_blind_timer - dt).max(0.0);
-    v.threats.magma_beacon_timer = (v.threats.magma_beacon_timer - dt).max(0.0);
+    tick_strict(&mut v.threats.magma_beacon_timer, dt);
     if !starting {
         v.no2_timer = (v.no2_timer - dt).max(0.0);
     }
@@ -1787,12 +1818,9 @@ fn integrate_vehicle(
         *t = (*t - dt).max(0.0);
     }
 
-    if v.threats.fire_x_timer > 0.0 {
-        v.threats.fire_x_timer = (v.threats.fire_x_timer - dt).max(0.0);
-        // Exact DLL 0x10186c60 (S3): Fire-X clears burn status when its 0.5 s timer expires (no immunity).
-        if v.threats.fire_x_timer <= 0.0 {
-            v.clear_burn();
-        }
+    // 0x10186f77..0x10186fb2 removes the active type-4 burn.
+    if tick_strict(&mut v.threats.fire_x_timer, dt) {
+        v.clear_burn();
     }
 
     if v.threats.fire_timer > 0.0 {
@@ -2754,12 +2782,12 @@ pub fn resolve_vehicle_pair_with_iter(
 
 // 0x10102941..0x10102a35: remove the vertical arm in body space,
 // normalize to 1.48 m, then use the rotated collision inertia.
-fn collision_arm(v: &VehicleState, point: Vec3) -> Vec3 {
+pub(crate) fn collision_arm(v: &VehicleState, point: Vec3) -> Vec3 {
     let local = v.rotation.inverse() * (point - v.position) - v.spec.cg_local;
     v.rotation * local.with_y(0.0).normalize_or_zero() * 1.48
 }
 
-fn angular_response(v: &VehicleState, arm: Vec3, normal: Vec3) -> Vec3 {
+pub(crate) fn angular_response(v: &VehicleState, arm: Vec3, normal: Vec3) -> Vec3 {
     if v.spec.locomotion == ChassisLocomotion::TurretBunker {
         return Vec3::ZERO;
     }
@@ -3579,6 +3607,8 @@ mod tests {
         use crate::{PlayerCommand, world::SpawnPoint};
         use i82_formats::mrm::GRID_TILES;
         let mut sim = tire_session();
+        // Keep both real doors inside the world (local z = -0.31).
+        sim.vehicles[0].position.z = 33.;
         let silence = TireAudio::default();
         let i = sim.player_vehicle_index().unwrap();
         let mut other = sim.vehicles[i].clone();
@@ -3677,6 +3707,8 @@ mod tests {
         use crate::{PlayerCommand, world::SpawnPoint};
         use i82_formats::mrm::GRID_TILES;
         let mut sim = tire_session();
+        // Keep both real doors inside the world (local z = -0.31).
+        sim.vehicles[0].position.z = 33.;
         let first = sim.player_vehicle_index().unwrap();
         let silence = TireAudio::default();
         let switch = PlayerCommand {
@@ -3704,7 +3736,7 @@ mod tests {
             target.id = id;
             target.team = 1;
             target.seat_driver(false, None);
-            target.reset_at(Vec3::new(x, 0., 32.), Quat::IDENTITY);
+            target.reset_at(Vec3::new(x, 0., 33.), Quat::IDENTITY);
             target.engine_running = false;
             target.velocity = Vec3::Z * 4.5;
             sim.world.terrain.tiles[GRID_TILES + 1]

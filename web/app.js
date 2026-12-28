@@ -659,17 +659,26 @@ function setRetailLoadScreen(visible, pct = 0, label = "") {
     return;
   }
   if (shell.hosted || shell.local) {
-    if (dom.loadLogo1 && !dom.loadLogo1.dataset.bound) {
-      dom.loadLogo1.src = uiAssetUrl("logload1.bmp");
-      dom.loadLogo1.dataset.bound = "1";
+    if (dom.loadLogo1) {
+      const u1 = uiAssetUrl("logload1.bmp");
+      if (dom.loadLogo1.dataset.boundUrl !== u1) {
+        dom.loadLogo1.src = u1;
+        dom.loadLogo1.dataset.boundUrl = u1;
+      }
     }
-    if (dom.loadLogo2 && !dom.loadLogo2.dataset.bound) {
-      dom.loadLogo2.src = uiAssetUrl("logload2.bmp");
-      dom.loadLogo2.dataset.bound = "1";
+    if (dom.loadLogo2) {
+      const u2 = uiAssetUrl("logload2.bmp");
+      if (dom.loadLogo2.dataset.boundUrl !== u2) {
+        dom.loadLogo2.src = u2;
+        dom.loadLogo2.dataset.boundUrl = u2;
+      }
     }
-    if (dom.loadBarFill && !dom.loadBarFill.dataset.bound) {
-      dom.loadBarFill.style.backgroundImage = `url("${uiAssetUrl("redbar.tga")}")`;
-      dom.loadBarFill.dataset.bound = "1";
+    if (dom.loadBarFill) {
+      const uBar = uiAssetUrl("redbar.tga");
+      if (dom.loadBarFill.dataset.boundUrl !== uBar) {
+        dom.loadBarFill.style.backgroundImage = `url("${uBar}")`;
+        dom.loadBarFill.dataset.boundUrl = uBar;
+      }
     }
   }
   if (dom.loadBarFill) {
@@ -925,6 +934,7 @@ async function prewarmLocalUiAssets() {
     if (
       k.endsWith(".rim") ||
       k === "spointr0.tga" ||
+      k === "socredit.tga" ||
       k === "redbar.tga" ||
       k === "logload1.bmp" ||
       k === "logload2.bmp"
@@ -1187,8 +1197,20 @@ function applyDynaDyneSkins() {
     dom.ddScreenLost.style.backgroundImage = `url("${uiAssetUrl("smplbybg.rim")}")`;
     const b1 = document.getElementById("lost-bike-art-1");
     const b2 = document.getElementById("lost-bike-art-2");
-    if (b1 && !b1.src) b1.src = uiAssetUrl("cftbik01.rim");
-    if (b2 && !b2.src) b2.src = uiAssetUrl("cftbik02.rim");
+    if (b1) {
+      const u1 = uiAssetUrl("cftbik01.rim");
+      if (b1.dataset.boundUrl !== u1) {
+        b1.src = u1;
+        b1.dataset.boundUrl = u1;
+      }
+    }
+    if (b2) {
+      const u2 = uiAssetUrl("cftbik02.rim");
+      if (b2.dataset.boundUrl !== u2) {
+        b2.src = u2;
+        b2.dataset.boundUrl = u2;
+      }
+    }
   }
   if (dom.ddScreenTrip) {
     dom.ddScreenTrip.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.82)), url("${uiAssetUrl("sls2bx11.rim")}")`;
@@ -1349,7 +1371,7 @@ function stopCreditsScreen() {
 
 async function openCreditsScreen() {
   if (dom.creditsStage) {
-    const bgUrl = `${assetBaseUrl()}/assets/ui/socredit.tga`;
+    const bgUrl = uiAssetUrl("socredit.tga");
     dom.creditsStage.style.backgroundImage = `url("${bgUrl}")`;
   }
   if (!creditsState.loaded && dom.creditsRoll) {

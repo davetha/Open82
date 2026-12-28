@@ -26,7 +26,7 @@ use crate::vehicle::{
 };
 use crate::weapons::{
     ActiveLaserBeam, Hazard, HazardKind, Projectile, SimEvent, TargetLockState, WeaponCatalog,
-    WeaponClass, WeaponSlot, trigger_vehicle_death_blast,
+    WeaponClass, WeaponSlot,
 };
 use crate::world::{SimWorld, placement_rotation};
 
@@ -2347,19 +2347,6 @@ impl SimSession {
         true
     }
 
-    fn flip_target(&self) -> Option<usize> {
-        self.vehicles
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| {
-                v.is_active() && v.overturned && !self.remote_vehicle_ids.contains(&v.id)
-            })
-            .map(|(i, v)| (i, v.position.distance_squared(self.pedestrian.position)))
-            .filter(|(_, d)| *d <= 5.5 * 5.5)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
-    }
-
     fn sync_driver_teams(&mut self) {
         if let Some(rt) = &mut self.mission_runtime {
             for (id, team) in std::mem::take(&mut rt.team_updates) {
@@ -2386,12 +2373,21 @@ impl SimSession {
         }
     }
 
+    fn push_target(&self) -> Option<usize> {
+        self.interaction_target(true)
+    }
+
     fn entry_target(&self) -> Option<usize> {
+        self.interaction_target(false)
+    }
+
+    fn interaction_target(&self, push: bool) -> Option<usize> {
         self.vehicles
             .iter()
             .enumerate()
             .filter(|(_, v)| {
                 v.is_active()
+                    && (v.up().y < 0.) == push
                     && v.carjack_allowed
                     && !self.remote_vehicle_ids.contains(&v.id)
                     && (!v.occupied || v.team == 1 || self.mission_runtime.is_some())
@@ -2541,10 +2537,8 @@ impl SimSession {
                 match self.player_control {
                     ControlMode::InVehicle(vid) => {
                         if let Some(idx) = self.vehicles.iter().position(|v| v.id == vid) {
-                            if self.vehicles[idx].speed_mps < 9.0
-                                || self.vehicles[idx].destroyed
-                                || self.vehicles[idx].overturned
-                            {
+                            // 0x10060767..0x1006078a tests speed strictly below 10.
+                            if self.vehicles[idx].velocity.length_squared() < 100. {
                                 self.force_exit_to_pedestrian();
                             } else {
                                 self.push_feed("Slow down before exiting vehicle!".to_string());
@@ -2552,14 +2546,14 @@ impl SimSession {
                         }
                     }
                     ControlMode::OnFoot => {
-                        if let Some(vi) = self.flip_target() {
-                            self.vehicles[vi].flip_upright();
-                            let pos = self.vehicles[vi].position;
-                            self.events.push(SimEvent::VehiclePushed { position: pos });
-                            self.push_feed(format!(
-                                "Flipped {} upright!",
-                                self.vehicles[vi].spec.name
-                            ));
+                        if let Some(vi) = self.push_target() {
+                            let car = &mut self.vehicles[vi];
+                            self.pedestrian.push_car(car);
+                            self.events.push(SimEvent::VehiclePushed {
+                                position: car.position,
+                            });
+                            let name = car.spec.name.clone();
+                            self.push_feed(format!("Pushed {name}"));
                         } else if let Some(vi) = self.entry_target()
                             && self.mission_runtime.as_mut().is_none_or(|rt| {
                                 rt.unseat_driver(&mut self.vehicles[vi], &self.world)
@@ -3231,6 +3225,16 @@ impl SimSession {
                     ));
                 }
             }
+            if ev.brake_noise > 0 {
+                self.events.push(SimEvent::BrakeDamageCue {
+                    vehicle_id: veh.id,
+                    volume_pct: ev.brake_noise,
+                });
+            }
+            if ev.suspension_clunk {
+                self.events
+                    .push(SimEvent::SuspensionClunk { vehicle_id: veh.id });
+            }
             if ev.trans_grind {
                 self.events.push(SimEvent::TransmissionGrind {
                     vehicle_id: veh.id,
@@ -3258,8 +3262,15 @@ impl SimSession {
                 }
             }
         }
+        let mut blasts = Vec::new();
         for bpos in burned_out_positions {
-            trigger_vehicle_death_blast(bpos, None, &mut self.vehicles, &mut self.events);
+            weapons::death_blast(
+                bpos,
+                None,
+                &mut self.vehicles,
+                &mut self.events,
+                &mut blasts,
+            );
         }
 
         // W2: only include pedestrian position in gate actor list when player is actually on foot
@@ -3343,7 +3354,6 @@ impl SimSession {
         let local_vid_for_ped = self.vehicles.first().map(|v| v.id).unwrap_or(1);
         // Sweep pedestrians before world contact for each shot, preserving
         // projectile order even for a blast that hits a pedestrian first.
-        let mut mine_hits = Vec::new();
         let pedestrian_hit =
             |shot: &Projectile, beam_end: Option<Vec3>, events: &mut Vec<SimEvent>| {
                 if shot.class == WeaponClass::OrbitalUplink {
@@ -3421,7 +3431,7 @@ impl SimSession {
             &mut self.events,
             pedestrian_hit,
             &mut visual_explosions,
-            &mut mine_hits,
+            &mut blasts,
         );
         for blast_pos in exploded_props {
             let blast_r = 18.0_f32;
@@ -3435,7 +3445,7 @@ impl SimSession {
                 }
                 let d = veh.position.distance(blast_pos);
                 if d < blast_r {
-                    let frac = 1.0 - (d / blast_r);
+                    let frac = weapons::quadratic_splash_falloff(d, blast_r);
                     veh.apply_actor_damage(1800.0 * frac, 1);
                 }
             }
@@ -3458,22 +3468,34 @@ impl SimSession {
                 else {
                     continue;
                 };
-                let mine = mine_hits.iter().find(|(i, ..)| *i == index);
-                let (center, damage) = if let Some(&(_, _, damage, scripted)) = mine {
-                    // 0x10079af9 / 0x10079e1e gate the same reduction for PEDO.
-                    let both = self.pedestrian.script_controlled && scripted;
-                    (ped_pos, if both { damage * 0.4 } else { damage })
+                let source = blasts.iter().find(|b| b.event == index);
+                let distance = ped_pos.distance(epos);
+                if distance > erad {
+                    continue;
+                }
+                let (raw, scripted) = if let Some(b) = source {
+                    (
+                        b.damage * weapons::splash_falloff(b.class, distance, erad),
+                        b.scripted,
+                    )
                 } else {
-                    (ped_pos + Vec3::Y * 0.95, 110.)
+                    // Unattributed scenery and destruction effects.
+                    (
+                        110. * weapons::quadratic_splash_falloff(distance, erad),
+                        false,
+                    )
                 };
-                let falloff = weapons::quadratic_splash_falloff(center.distance(epos), erad);
-                if falloff > 0.0 {
-                    ped_dmg += ped_hit(damage * falloff);
-                    if let Some(&(_, owner, ..)) = mine {
-                        attacker_for_ped = Some(owner);
+                if raw != 0. {
+                    let both = self.pedestrian.script_controlled && scripted;
+                    ped_dmg += ped_hit(if both { raw * 0.4 } else { raw });
+                    if let Some(b) = source {
+                        attacker_for_ped = b.owner;
                     }
+                    // PEDO +0x364 accumulates the unscaled blast kick (0x1007a039).
                     let push = (ped_pos - epos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
-                    self.pedestrian.velocity += push * (12.0 * falloff);
+                    self.pedestrian.velocity +=
+                        push * ((raw + 5000.).min(15000.) / 600.) + Vec3::Y * 2.;
+                    self.pedestrian.position.y += 0.2;
                     self.pedestrian.grounded = false;
                 }
             }
@@ -3491,19 +3513,13 @@ impl SimSession {
                 }
             }
 
-            for v in &self.vehicles {
-                if v.is_active() && v.speed_mps > 6.5 {
-                    let dx = ped_pos.x - v.position.x;
-                    let dz = ped_pos.z - v.position.z;
-                    let hit_r = v.spec.half_width + 0.85;
-                    if dx * dx + dz * dz < hit_r * hit_r && (ped_pos.y - v.position.y).abs() < 2.2 {
-                        ped_dmg += difficulty::pedestrian_damage(v.speed_mps * 4.5, 1.);
+            for v in &mut self.vehicles {
+                if let Some(damage) = self.pedestrian.car_impact(v) {
+                    self.events
+                        .push(SimEvent::PedestrianRammed { position: ped_pos });
+                    if damage > 0. {
+                        ped_dmg += damage;
                         attacker_for_ped = Some(v.id);
-                        self.pedestrian.velocity =
-                            v.velocity.normalize_or(Vec3::Z) * 10.0 + Vec3::Y * 5.5;
-                        self.pedestrian.grounded = false;
-                        self.events
-                            .push(SimEvent::PedestrianRammed { position: ped_pos });
                         self.events.push(SimEvent::FeedMessage(format!(
                             "Run over by {}!",
                             v.driver_name
@@ -3511,7 +3527,7 @@ impl SimSession {
                     }
                 }
             }
-            if ped_dmg > 0.0 && !self.user_invincible() {
+            if ped_dmg != 0.0 && !self.user_invincible() {
                 self.pedestrian.health = (self.pedestrian.health - ped_dmg).max(0.0);
                 if self.pedestrian.health <= 0.0 {
                     // USER and the parked chassis share one score row. A
@@ -3947,8 +3963,8 @@ impl SimSession {
             .unwrap_or((None, None));
 
         let nearby_car_prompt = if self.player_control == ControlMode::OnFoot {
-            self.flip_target()
-                .map(|i| format!("[X] Flip {}", self.vehicles[i].spec.name))
+            self.push_target()
+                .map(|i| format!("[X] Push {}", self.vehicles[i].spec.name))
                 .or_else(|| {
                     self.entry_target()
                         .map(|i| format!("[X] Enter {}", self.vehicles[i].spec.name))
@@ -5743,9 +5759,9 @@ mod tests {
             return;
         };
         sim.bots_enabled = false;
-        // Banded L.A.R.S. falloff (64m blast -> e=8m): full <8m, 2.5% at 16m, 0 at 48m
+        // Banded L.A.R.S. falloff (64m blast -> e=8m): full <8m, 3⅓% at 16m, 0 at 48m
         assert!((weapons::lars_banded_falloff(7.9, 64.0) - 1.0).abs() < 1e-4);
-        assert!((weapons::lars_banded_falloff(16.0, 64.0) - 0.025).abs() < 1e-3);
+        assert!((weapons::lars_banded_falloff(16.0, 64.0) - 1. / 30.).abs() < 1e-3);
         assert_eq!(weapons::lars_banded_falloff(48.0, 64.0), 0.0);
         assert!((weapons::quadratic_splash_falloff(0.0, 20.0) - 1.0).abs() < 1e-4);
         assert!((weapons::quadratic_splash_falloff(10.0, 20.0) - 0.75).abs() < 1e-4);
@@ -7854,7 +7870,7 @@ mod tests {
         sim.vehicles[n_idx].destroyed = false;
         let n_armor_pre_death = sim.vehicles[n_idx].armor;
         evs.clear();
-        trigger_vehicle_death_blast(
+        weapons::trigger_vehicle_death_blast(
             sim.vehicles[n_idx].position + Vec3::new(3.0, 0.0, 0.0),
             Some(1),
             &mut sim.vehicles,
@@ -7911,7 +7927,7 @@ mod tests {
             &mut evs,
         );
         assert!(
-            sim.vehicles[0].threats.magma_beacon_timer > 10.0,
+            sim.vehicles[0].threats.magma_beacon_timer == 8.0,
             "S1: Surge Shield must NOT block MaGMA beacon attachment"
         );
 
@@ -9367,38 +9383,16 @@ mod tests {
             "F1: bot self-right must fire at the 4.5 s port-policy timer, got {secs:.2} s"
         );
 
-        // F1 consumer: the ped [X] push-flip accepts a car sitting exactly on that boundary.
-        let pidx = sim
-            .player_vehicle_index()
-            .expect("m01 must start the player in a car");
+        // The push predicate is stricter than isFlipped. A car with
+        // up.y == 0 takes the regular entry branch (0x1009e0de).
         sim.force_exit_to_pedestrian();
-        {
-            let car = &mut sim.vehicles[pidx];
-            car.rotation = boundary;
-            car.velocity = Vec3::ZERO;
-            let _ = step_vehicle(car, VehicleInput::default(), &sim.world, FIXED_DT);
-            assert!(car.overturned, "F1: boundary pose must latch overturned");
-        }
-        let press_x = PlayerCommand {
-            toggle_exit_enter: true,
-            ..Default::default()
-        };
-        sim.step(FIXED_DT, &press_x);
-        assert_eq!(
-            sim.player_control,
-            ControlMode::OnFoot,
-            "F1: [X] beside a boundary-flipped car must flip it, not enter it"
-        );
-        assert!(
-            sim.vehicles[pidx].up().y > 0.99,
-            "F1: ped [X] must flip the boundary car upright, got up.y = {}",
-            sim.vehicles[pidx].up().y
-        );
-        assert!(
-            sim.feed.iter().any(|m| m.starts_with("Flipped ")),
-            "F1: ped flip must be reported in the feed, got {:?}",
-            sim.feed
-        );
+        let car = &mut sim.vehicles[0];
+        car.rotation = boundary;
+        car.velocity = Vec3::ZERO;
+        car.speed_mps = 0.;
+        car.overturned = true;
+        assert_eq!(car.up().y, 0.);
+        assert_eq!(sim.push_target(), None);
     }
 
     #[test]

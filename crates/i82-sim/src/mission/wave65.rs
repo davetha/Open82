@@ -264,9 +264,9 @@ fn wave65_pedestrian_corner_detour_and_entry_limits() {
     sim.pedestrian.yaw *= -1.;
     assert_eq!(sim.entry_target(), None);
     sim.pedestrian.yaw *= -1.;
-    sim.vehicles[0].speed_mps = 5.01;
+    sim.vehicles[0].velocity = Vec3::Z * 5.01;
     assert_eq!(sim.entry_target(), None);
-    sim.vehicles[0].speed_mps = 5.;
+    sim.vehicles[0].velocity = Vec3::Z * 5.;
     assert!(sim.hud_snapshot().nearby_car_prompt.is_some());
     sim.step(FIXED_DT, &interact);
     assert_eq!(sim.player_vehicle_index(), Some(0));
@@ -386,6 +386,7 @@ fn wave65_suspension_hill_hold_splash_and_turret_slew() {
         Some(0),
         &mut cars,
         &mut events,
+        &mut Vec::new(),
     );
     let hits: Vec<_> = events
         .iter()
@@ -396,11 +397,11 @@ fn wave65_suspension_hill_hold_splash_and_turret_slew() {
             _ => None,
         })
         .collect();
-    assert_eq!(hits, [(1, 200.), (2, 150.)]);
+    assert_eq!(hits, [(1, 200.), (2, 148.38)]);
     for (distance, cosmetic, expected) in [
         (0., false, 50.),
         (0., true, 100.),
-        (2., false, 18.),
+        (2., false, 65.),
         (4., false, 100.),
         (2., true, 100.),
     ] {

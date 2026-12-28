@@ -623,8 +623,8 @@ fn wave75_delayed_splash() {
             hits,
             [
                 (sim.vehicles[0].id, 2600.),
-                (sim.vehicles[player].id, 1572.0283),
-                (sim.vehicles[0].id, 1752.8893)
+                (sim.vehicles[player].id, 1525.44),
+                (sim.vehicles[0].id, 1788.8889)
             ]
         );
         assert_eq!(score(&sim, launcher), (1, 1, 0));

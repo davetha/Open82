@@ -283,7 +283,7 @@ fn wave77_t17_three_shooters() {
                 hits,
                 order.map(|i| (
                     sources[i],
-                    [2600., 1571.0566, 2600.][i],
+                    [2600., 1524.4714, 2600.][i],
                     Some(names[i]),
                     Some(teams[i])
                 ))

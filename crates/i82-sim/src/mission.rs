@@ -731,8 +731,12 @@ impl MissionRuntime {
             || !Self::drivable(car)
             || !car.carjack_allowed
             || ped.position.distance_squared(car.position) >= 20.25
-            || ped.entry_distance(car, view.world).is_none()
+            || !ped.scripted_entry(car, view.world)
         {
+            return false;
+        }
+        if car.up().y < 0. {
+            ped.push_car(car);
             return false;
         }
         if user {

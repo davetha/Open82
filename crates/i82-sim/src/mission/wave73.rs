@@ -476,6 +476,7 @@ fn wave73_t17_displaced_driver() {
                 Some(dst),
                 &mut sim.vehicles,
                 &mut sim.events,
+                &mut Vec::new(),
             );
         }
         let attacks = sim.recent_mission_attacks();

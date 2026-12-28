@@ -209,7 +209,9 @@ impl WeaponSlot {
         } else if class == WeaponClass::Laser {
             (wdf.max_ammo.max(5) as u32) * 80
         } else if class == WeaponClass::DropperPaint {
-            (wdf.max_ammo.max(14) as u32) * 10
+            // 0x101bb955 drains 40 units/s. Each 0.05 s emission
+            // consumes two retail units, stored here as one shot.
+            (wdf.max_ammo.max(14) as u32) * 20
         } else if class == WeaponClass::DropperOil {
             // Exact DLL 0x101b3ca0 (D1): 14 s continuous oil tank (10 ticks/s -> 140 units)
             (wdf.max_ammo.max(14) as u32) * 10
@@ -223,12 +225,11 @@ impl WeaponSlot {
         };
         let fire_rate = if class == WeaponClass::Laser {
             80.
+        } else if class == WeaponClass::DropperPaint {
+            20.
         } else if matches!(
             class,
-            WeaponClass::Flame
-                | WeaponClass::DropperPaint
-                | WeaponClass::DropperOil
-                | WeaponClass::DropperFire
+            WeaponClass::Flame | WeaponClass::DropperOil | WeaponClass::DropperFire
         ) {
             10.0
         } else if wdf.fire_rate > 0.0 {
@@ -761,6 +762,13 @@ pub enum SimEvent {
         quip: Option<String>,
     },
     FeedMessage(String),
+    BrakeDamageCue {
+        vehicle_id: u32,
+        volume_pct: u8,
+    },
+    SuspensionClunk {
+        vehicle_id: u32,
+    },
 }
 
 /// Retail DLL 0x10089780 / 0x101c8417: slew turret yaw/pitch at `.wdf` `Yaw_Rate`/`Pitch_Rate` (rad/s),
@@ -1050,10 +1058,12 @@ pub(crate) fn fire_weapon_slot_aimed(
                 owner_vehicle_id: shooter.id,
                 class: slot.class,
                 position: shooter.position - fwd * 2.8 + Vec3::Y * 0.85,
-                velocity: -fwd * 22.0 + shooter.velocity * 0.25,
-                max_speed: 22.0,
+                // 0x101bb874..0x101bb8d6 adds the full carrier
+                // velocity to the sprayer axis scaled by eight.
+                velocity: shooter.velocity - fwd * 8.,
+                max_speed: 8.,
                 damage: 0.0,
-                splash_radius: 5.5,
+                splash_radius: 0.,
                 remaining_life: 1.2,
                 target_vehicle_id: None,
                 cosmetic: false,
@@ -1069,7 +1079,7 @@ pub(crate) fn fire_weapon_slot_aimed(
             let vel = aim_dir * (slot.bullet_velocity * 0.25) + shooter.velocity;
             let dmg = slot.damage.max(7000.0);
             // Exact DLL 0x10083a40 (X1): shared explosion radius = 0.0025 * damage (7000 -> 17.5 m)
-            let splash = (dmg * 0.0025).max(6.0);
+            let splash = dmg * 0.0025;
             projectiles.push(Projectile {
                 id,
                 owner_vehicle_id: shooter.id,
@@ -1142,6 +1152,11 @@ pub(crate) fn fire_weapon_slot_aimed(
             *next_id += 1;
             spawned_proj_id = Some(id);
             let dmg = match slot.class {
+                // The three Karpoon callbacks attach an effect without
+                // dispatching contact damage (0x101a3c13 / 0x101af303 / 0x101b5c40).
+                WeaponClass::KarpoonChip
+                | WeaponClass::KarpoonHavik
+                | WeaponClass::KarpoonMagma => 0.,
                 WeaponClass::Flame => slot.damage.max(1200.0) / 10.0,
                 _ => slot.damage,
             };
@@ -1150,10 +1165,8 @@ pub(crate) fn fire_weapon_slot_aimed(
             // Radar 10000 -> 25m). Cannon (0x1019efb0) calls damage directly with NO splash!
             let splash = match slot.class {
                 WeaponClass::IrMissile | WeaponClass::RadarMissile | WeaponClass::Rocket => {
-                    (dmg * 0.0025).max(6.0)
+                    dmg * 0.0025
                 }
-                WeaponClass::Cannon => 0.0,
-                WeaponClass::Flame => 2.4,
                 _ => 0.0,
             };
             let max_speed = match slot.class {
@@ -1381,11 +1394,7 @@ pub(crate) fn guide_missile(
                     && v.threats.magma_beacon_timer <= 0.0
                 {
                     shot.target_vehicle_id = None;
-                    v.trigger_shield_flash(index);
-                    events.push(SimEvent::ShieldDeflect {
-                        vehicle_id: v.id,
-                        position: v.position,
-                    });
+                    deflect(v, index, events);
                     None
                 } else {
                     Some(v.position + Vec3::Y * 0.9)
@@ -1503,6 +1512,30 @@ impl ProjectileWorld<'_> {
     }
 }
 
+// Keep source and damage beside the event index. Cosmetic explosions
+// never enter this list, and the serialized Explosion stays unchanged.
+pub(crate) struct BlastSource {
+    pub event: usize,
+    pub owner: Option<u32>,
+    pub damage: f32,
+    pub scripted: bool,
+    pub class: WeaponClass,
+}
+
+impl BlastSource {
+    fn shot(event: usize, shot: &Projectile, vehicles: &[VehicleState]) -> Self {
+        Self {
+            event,
+            owner: Some(shot.owner_vehicle_id),
+            damage: shot.damage,
+            scripted: vehicles
+                .iter()
+                .any(|v| v.id == shot.owner_vehicle_id && v.script_controlled),
+            class: shot.class,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_with_decoys(
     dt: f32,
@@ -1519,7 +1552,7 @@ pub(crate) fn step_with_decoys(
         &mut Vec<SimEvent>,
     ) -> Option<(Vec3, bool)>,
     visual_explosions: &mut Vec<SimEvent>,
-    mine_hits: &mut Vec<(usize, u32, f32, bool)>,
+    blasts: &mut Vec<BlastSource>,
 ) {
     for beam in active_laser_beams.iter_mut() {
         beam.remaining_life -= dt;
@@ -1545,12 +1578,13 @@ pub(crate) fn step_with_decoys(
                     position,
                     radius: proj.splash_radius,
                 };
-                if local {
+                if proj.cosmetic || (local && proj.class != WeaponClass::IrMissile) {
                     visual_explosions.push(explosion);
                 } else {
+                    blasts.push(BlastSource::shot(events.len(), proj, vehicles));
                     events.push(explosion);
                 }
-                apply_projectile_hit(proj, position, None, vehicles, events);
+                apply_projectile_hit(proj, position, None, vehicles, events, blasts);
             }
             environment.finish_shot(
                 proj,
@@ -1677,7 +1711,7 @@ pub(crate) fn step_with_decoys(
             if ped.is_some() {
                 environment.finish_shot(proj, None, events, first);
             } else if hit_something {
-                apply_projectile_hit(proj, end_point, hit_target_idx, vehicles, events);
+                apply_projectile_hit(proj, end_point, hit_target_idx, vehicles, events, blasts);
                 environment.finish_shot(proj, Some(end_point), events, first);
             }
             return false;
@@ -1701,6 +1735,7 @@ pub(crate) fn step_with_decoys(
                     let sink = if proj.cosmetic {
                         &mut *visual_explosions
                     } else {
+                        blasts.push(BlastSource::shot(events.len(), proj, vehicles));
                         &mut *events
                     };
                     sink.push(SimEvent::Explosion {
@@ -1708,7 +1743,7 @@ pub(crate) fn step_with_decoys(
                         radius: proj.splash_radius,
                     });
                 }
-                apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events);
+                apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events, blasts);
             }
             environment.finish_shot(proj, impact.map(|(pos, _)| pos), events, first);
             false
@@ -1795,7 +1830,13 @@ pub(crate) fn step_with_decoys(
             }
             if consumed && hkind == HazardKind::ProximityMine {
                 if !hcosmetic {
-                    mine_hits.push((events.len(), howner, hdmg, owner_scripted));
+                    blasts.push(BlastSource {
+                        event: events.len(),
+                        owner: Some(howner),
+                        damage: hdmg,
+                        scripted: owner_scripted,
+                        class: WeaponClass::DropperMine,
+                    });
                 }
                 let sink = if hcosmetic {
                     &mut *visual_explosions
@@ -1825,7 +1866,7 @@ pub(crate) fn step_with_decoys(
                         };
                         let dmg = hdmg * falloff * mult;
                         let killed = v_splash.apply_actor_damage(dmg, v_splash.id ^ 7);
-                        apply_explosion_knockback(v_splash, hpos, dmg);
+                        apply_explosion_knockback(v_splash, hpos, hdmg * falloff);
                         events.push(SimEvent::VehicleHit {
                             target_id: v_splash.id,
                             attacker_id: howner,
@@ -1848,7 +1889,7 @@ pub(crate) fn step_with_decoys(
                     }
                 }
                 for (bpos, battacker) in death_blasts {
-                    trigger_vehicle_death_blast(bpos, battacker, vehicles, events);
+                    death_blast(bpos, battacker, vehicles, events, blasts);
                 }
             }
         }
@@ -1907,6 +1948,18 @@ fn ignite_from(
     }
 }
 
+// 0x101cb0c0 always refreshes the flash but only restarts the cue
+// when the previous timer is at or below 2 s. The shield stays equipped.
+fn deflect(veh: &mut VehicleState, index: usize, events: &mut Vec<SimEvent>) {
+    if veh.shield_flash_timers[index] <= 2. {
+        events.push(SimEvent::ShieldDeflect {
+            vehicle_id: veh.id,
+            position: veh.position,
+        });
+    }
+    veh.trigger_shield_flash(index);
+}
+
 /// Type 4 fire burns at 900/s for 7 s. Refresh preserves the first source.
 pub fn ignite_vehicle(
     veh: &mut VehicleState,
@@ -1924,25 +1977,25 @@ pub fn ignite_vehicle(
         }
         veh.threats.fire_timer = 7.0;
     } else {
-        veh.trigger_shield_flash(4);
-        events.push(SimEvent::ShieldDeflect {
-            vehicle_id: veh.id,
-            position: veh.position,
-        });
+        deflect(veh, 4, events);
     }
 }
 
 /// Retail DLL 0x10079e8d..0x10079f56 (X4): explosions push nearby vehicles along
 /// `normalize(veh.pos - blast_pos + (0, 1.3, 0))` scaled by dealt damage (capped at 15000).
-/// Exact retail impulse unit scaling is inferred; tuned here for crisp, controllable blast knockback.
+/// VHCL +0x184 (0x10069880) adds 2F/m, doubling Z, plus the
+/// body-up cross product weighted by the incidence cosine.
 pub fn apply_explosion_knockback(veh: &mut VehicleState, blast_pos: Vec3, dealt_damage: f32) {
-    if dealt_damage <= 0.0 || !veh.is_active() {
+    if dealt_damage == 0.0 || !veh.is_active() {
         return;
     }
     let dir = (veh.position - blast_pos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
-    let capped = dealt_damage.min(15_000.0);
-    let dv = ((capped / veh.spec.mass_kg.max(500.0)) * 0.65).min(18.0);
-    veh.velocity += dir * dv;
+    let impulse = dir * dealt_damage.min(15_000.0);
+    let scale = 2. / veh.spec.mass_kg.max(1.);
+    let dv = impulse * scale;
+    veh.velocity += dv.with_z(2. * dv.z);
+    let up = veh.up();
+    veh.angular_velocity += up.cross(impulse) * (up.dot(impulse.normalize_or_zero()) * scale);
 }
 
 /// Exact DLL 0x1006846f..0x10068489 (X3): a destroyed vehicle explodes with radius 7.5 m and
@@ -1954,6 +2007,16 @@ pub fn trigger_vehicle_death_blast(
     vehicles: &mut [VehicleState],
     events: &mut Vec<SimEvent>,
 ) {
+    death_blast(origin, attacker_id, vehicles, events, &mut Vec::new());
+}
+
+pub(crate) fn death_blast(
+    origin: Vec3,
+    attacker_id: Option<u32>,
+    vehicles: &mut [VehicleState],
+    events: &mut Vec<SimEvent>,
+    blasts: &mut Vec<BlastSource>,
+) {
     const DEATH_BLAST_RADIUS: f32 = 7.5;
     const DEATH_BLAST_DAMAGE: f32 = 2500.0;
 
@@ -1962,6 +2025,16 @@ pub fn trigger_vehicle_death_blast(
     while head < queue.len() && head < 16 {
         let (blast_pos, att) = queue[head];
         head += 1;
+        let scripted = vehicles
+            .iter()
+            .any(|v| Some(v.id) == att && v.script_controlled);
+        blasts.push(BlastSource {
+            event: events.len(),
+            owner: att,
+            damage: DEATH_BLAST_DAMAGE,
+            scripted,
+            class: WeaponClass::Rocket,
+        });
         events.push(SimEvent::Explosion {
             position: blast_pos,
             radius: DEATH_BLAST_RADIUS,
@@ -1970,12 +2043,17 @@ pub fn trigger_vehicle_death_blast(
             if !veh.is_active() {
                 continue;
             }
-            let dist = (veh.position + Vec3::Y * 0.9).distance(blast_pos);
+            let dist = veh.position.distance(blast_pos);
             let falloff = quadratic_splash_falloff(dist, DEATH_BLAST_RADIUS);
             if falloff > 0.0 {
-                let dmg = DEATH_BLAST_DAMAGE * falloff;
+                let raw = DEATH_BLAST_DAMAGE * falloff;
+                let dmg = if scripted && veh.script_controlled {
+                    raw * 0.4
+                } else {
+                    raw
+                };
                 let killed = veh.apply_actor_damage(dmg, veh.id ^ 0xDEAD);
-                apply_explosion_knockback(veh, blast_pos, dmg);
+                apply_explosion_knockback(veh, blast_pos, raw);
                 events.push(SimEvent::VehicleHit {
                     target_id: veh.id,
                     attacker_id: att.unwrap_or(0),
@@ -2043,8 +2121,8 @@ pub fn apply_weapon_status_effect(
         }
         WeaponClass::KarpoonMagma => {
             // Exact DLL 0x1018b2f2 / 0x101af303 (S1): Surge Shield (bit 0x20) blocks ONLY HaVIK,
-            // never MaGMA Karpoon — MaGMA always attaches its 15 s magnetic missile attractor beacon.
-            veh.threats.magma_beacon_timer = veh.threats.magma_beacon_timer.max(15.0);
+            // never MaGMA Karpoon — MaGMA attaches a magnetic missile attractor beacon.
+            veh.threats.magma_beacon_timer = 8.0;
             events.push(SimEvent::KarpoonHit {
                 class: WeaponClass::KarpoonMagma,
                 position: veh.position,
@@ -2056,17 +2134,14 @@ pub fn apply_weapon_status_effect(
         }
         WeaponClass::KarpoonHavik => {
             if !veh.spec.shields.surge_shield {
-                veh.threats.stall_timer = 4.5;
+                // 0x101b092a, 0x101b0c14: common attached lifetime.
+                veh.attach_havik();
                 events.push(SimEvent::KarpoonHit {
                     class: WeaponClass::KarpoonHavik,
                     position: veh.position,
                 });
             } else {
-                veh.trigger_shield_flash(5);
-                events.push(SimEvent::ShieldDeflect {
-                    vehicle_id: veh.id,
-                    position: veh.position,
-                });
+                deflect(veh, 5, events);
             }
         }
         WeaponClass::KarpoonChip => {
@@ -2077,11 +2152,7 @@ pub fn apply_weapon_status_effect(
                 });
                 events.push(SimEvent::DriverEjected { vehicle_id: veh.id });
             } else if veh.spec.shields.air_freshener {
-                veh.trigger_shield_flash(2);
-                events.push(SimEvent::ShieldDeflect {
-                    vehicle_id: veh.id,
-                    position: veh.position,
-                });
+                deflect(veh, 2, events);
             }
         }
         WeaponClass::DropperPaint => {
@@ -2104,8 +2175,10 @@ pub fn lars_banded_falloff(dist: f32, blast_radius: f32) -> f32 {
         1.0
     } else if dist < 2.0 * e {
         (1.0 - 0.975 * (dist - e) / e).max(0.0)
-    } else if dist < 6.0 * e {
-        (0.025 * (1.0 - (dist - 3.0 * e).max(0.0) / (3.0 * e))).max(0.0)
+    } else if dist <= blast_radius {
+        // 0x10079d8d uses 3e as the origin even between 2e and 3e.
+        // Signed values beyond 6e reach the armor subtractor unchanged.
+        0.025 * (1.0 - (dist - 3.0 * e) / (3.0 * e))
     } else {
         0.0
     }
@@ -2120,119 +2193,117 @@ pub fn quadratic_splash_falloff(dist: f32, radius: f32) -> f32 {
     ((r2 - dist * dist) / r2).clamp(0.0, 1.0)
 }
 
+pub(crate) fn splash_falloff(class: WeaponClass, distance: f32, radius: f32) -> f32 {
+    if class == WeaponClass::OrbitalUplink {
+        lars_banded_falloff(distance, radius)
+    } else {
+        quadratic_splash_falloff(distance, radius)
+    }
+}
+
 pub(crate) fn apply_projectile_hit(
     proj: &Projectile,
     hit_pos: Vec3,
     direct_idx: Option<usize>,
     vehicles: &mut [VehicleState],
     events: &mut Vec<SimEvent>,
+    blasts: &mut Vec<BlastSource>,
 ) {
     // MP-2: cosmetic remote replays produce explosions/VFX only; shooter authority sends the damage packet
     if proj.cosmetic {
         return;
     }
 
-    let scale_dmg = |veh: &mut VehicleState, raw: f32, events: &mut Vec<SimEvent>| -> f32 {
-        // Exact DLL 0x10079cda / 0x101b3943 / 0x10185ae2: Reflect-o blocks L.A.R.S./Laser 100%; Flame Shield blocks Flame 100%
-        let blocked_idx = if veh.spec.shields.reflect_shield
-            && matches!(proj.class, WeaponClass::Laser | WeaponClass::OrbitalUplink)
-        {
-            Some(6)
-        } else if veh.spec.shields.fire_shield && proj.class == WeaponClass::Flame {
-            Some(4)
-        } else {
-            None
-        };
-        if let Some(sidx) = blocked_idx {
-            veh.trigger_shield_flash(sidx);
-            events.push(SimEvent::ShieldDeflect {
-                vehicle_id: veh.id,
-                position: veh.position,
-            });
-            0.0
-        } else {
-            raw
-        }
-    };
-
     let owner_scripted = vehicles
         .iter()
-        .find(|v| v.id == proj.owner_vehicle_id)
-        .is_some_and(|v| v.script_controlled);
-    let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
-
-    if proj.splash_radius > 0.0 {
-        for (vi, veh) in vehicles.iter_mut().enumerate() {
-            if !veh.is_active() {
-                continue;
+        .any(|v| v.id == proj.owner_vehicle_id && v.script_controlled);
+    let mut death_blasts = Vec::new();
+    let mut hit = |veh: &mut VehicleState, raw: f32, radial: bool| {
+        let block = match proj.class {
+            WeaponClass::Flame if veh.spec.shields.fire_shield => Some(4),
+            WeaponClass::Laser | WeaponClass::OrbitalUplink if veh.spec.shields.reflect_shield => {
+                Some(6)
             }
-            let dist = (veh.position + Vec3::Y * 0.9).distance(hit_pos);
-            // Exact DLL 0x10079c14..0x10079dcd (X1): centre-to-centre falloff (direct hit = 1.0)
-            let falloff = if direct_idx == Some(vi) {
-                1.0
-            } else if proj.class == WeaponClass::OrbitalUplink {
-                lars_banded_falloff(dist, proj.splash_radius)
-            } else {
-                quadratic_splash_falloff(dist, proj.splash_radius)
-            };
-            if falloff > 0.0 {
-                let dmg = scale_dmg(veh, proj.damage * falloff, events);
-                if proj.class == WeaponClass::Flame {
-                    ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
-                } else {
-                    apply_weapon_status_effect(proj.class, proj.from_handgun, veh, events);
-                }
-                let killed = veh.apply_actor_damage(dmg, proj.id as u32);
-                if proj.class != WeaponClass::Flame {
-                    apply_explosion_knockback(veh, hit_pos, dmg);
-                }
-                events.push(SimEvent::VehicleHit {
-                    target_id: veh.id,
-                    attacker_id: proj.owner_vehicle_id,
-                    damage: dmg,
-                    position: hit_pos,
-                    weapon_class: proj.class,
-                });
-                if killed {
-                    death_blasts.push((veh.position, Some(proj.owner_vehicle_id)));
-                    events.push(SimEvent::VehicleDestroyed {
-                        target_id: veh.id,
-                        attacker_id: Some(proj.owner_vehicle_id),
-                        position: veh.position,
-                        message: format!("{} roasted in a burning wreck!", veh.driver_name),
-                    });
-                }
-            }
+            WeaponClass::KarpoonChip if veh.spec.shields.air_freshener => Some(2),
+            WeaponClass::KarpoonHavik if veh.spec.shields.surge_shield => Some(5),
+            _ => None,
+        };
+        if let Some(index) = block {
+            deflect(veh, index, events);
+            return;
         }
-    } else if let Some(vi) = direct_idx {
-        let veh = &mut vehicles[vi];
-        if veh.is_active() {
-            let dmg = scale_dmg(veh, proj.damage, events);
+        if !radial {
             if proj.class == WeaponClass::Flame {
                 ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
             } else {
                 apply_weapon_status_effect(proj.class, proj.from_handgun, veh, events);
             }
-            let killed = veh.apply_actor_damage(dmg, proj.id as u32);
-            events.push(SimEvent::VehicleHit {
+        }
+        let damage = if radial && owner_scripted && veh.script_controlled {
+            raw * 0.4
+        } else {
+            raw
+        };
+        // Only the signed outer L.A.R.S. band reaches 0x1006dab0
+        // with negative damage. Ordinary and network hits stay positive.
+        let killed = if radial && proj.class == WeaponClass::OrbitalUplink && damage < 0. {
+            if !veh.mission_invincible {
+                veh.armor -= damage * veh.damage_scale;
+            }
+            false
+        } else {
+            veh.apply_actor_damage(damage, proj.id as u32)
+        };
+        if radial {
+            // 0x10079ef0 uses the unscaled falloff product, even for scripted actors.
+            apply_explosion_knockback(veh, hit_pos, raw);
+        }
+        events.push(SimEvent::VehicleHit {
+            target_id: veh.id,
+            attacker_id: proj.owner_vehicle_id,
+            damage,
+            position: hit_pos,
+            weapon_class: proj.class,
+        });
+        if killed {
+            death_blasts.push(veh.position);
+            events.push(SimEvent::VehicleDestroyed {
                 target_id: veh.id,
-                attacker_id: proj.owner_vehicle_id,
-                damage: dmg,
-                position: hit_pos,
-                weapon_class: proj.class,
+                attacker_id: Some(proj.owner_vehicle_id),
+                position: veh.position,
+                message: format!("{} roasted in a burning wreck!", veh.driver_name),
             });
-            if killed {
-                death_blasts.push((veh.position, Some(proj.owner_vehicle_id)));
-                events.push(SimEvent::VehicleDestroyed {
-                    target_id: veh.id,
-                    attacker_id: Some(proj.owner_vehicle_id),
-                    position: veh.position,
-                    message: format!("{} roasted in a burning wreck!", veh.driver_name),
-                });
+        }
+    };
+
+    // The impact callback runs first. Mortar, rocket and RDMS pass the
+    // direct victim as the explosion exclusion, IRMS pushes NULL instead
+    // (0x101b7893, 0x101c4137, 0x101c39c7, 0x101b04b7).
+    if let Some(vi) = direct_idx
+        && vehicles[vi].is_active()
+    {
+        hit(&mut vehicles[vi], proj.damage, false);
+    }
+    if proj.splash_radius > 0.
+        && !matches!(proj.class, WeaponClass::Flame | WeaponClass::DropperPaint)
+    {
+        for (vi, veh) in vehicles.iter_mut().enumerate() {
+            if !veh.is_active() || (Some(vi) == direct_idx && proj.class != WeaponClass::IrMissile)
+            {
+                continue;
+            }
+            let distance = veh.position.distance(hit_pos);
+            if distance <= proj.splash_radius {
+                let falloff = splash_falloff(proj.class, distance, proj.splash_radius);
+                if falloff != 0.
+                    || (proj.class == WeaponClass::OrbitalUplink && veh.spec.shields.reflect_shield)
+                {
+                    hit(veh, proj.damage * falloff, true);
+                }
             }
         }
     }
-    for (bpos, battacker) in death_blasts {
-        trigger_vehicle_death_blast(bpos, battacker, vehicles, events);
+    for pos in death_blasts {
+        death_blast(pos, Some(proj.owner_vehicle_id), vehicles, events, blasts);
     }
 }
