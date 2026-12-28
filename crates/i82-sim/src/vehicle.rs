@@ -7,6 +7,55 @@ use crate::world::SimWorld;
 
 pub const GRAVITY: f32 = 19.6;
 
+// Different atan2f implementations round the same steering sample a ULP
+// apart. Evaluate in double precision before rounding back to simulation
+// precision, including the yaw fed back into the next AI tick.
+pub(crate) fn heading_angle(y: f32, x: f32) -> f32 {
+    f64::from(y).atan2(f64::from(x)) as f32
+}
+
+// Match the pairwise sums and component division of the x86 SIMD path
+// on scalar targets too. A single ULP here feeds back into both tire passes.
+fn integrate_rotation(q: Quat, omega: Vec3, dt: f32) -> Quat {
+    let [x, y, z, w] = q.to_array();
+    let [a, b, c] = omega.to_array();
+    let rate = Quat::from_xyzw(
+        a * w + (b * z - c * y),
+        -a * z + (b * w + c * x),
+        a * y + (c * w - b * x),
+        -a * x - (b * y + c * z),
+    );
+    let [x, y, z, w] = (q + rate * (0.5 * dt)).to_array();
+    let len = ((x * x + z * z) + (y * y + w * w)).sqrt();
+    Quat::from_xyzw(x / len, y / len, z / len, w / len)
+}
+
+fn vehicle_angles(rotation: Quat) -> (f32, f32, f32) {
+    // Intrinsic YXZ, retaining the f32 singularity threshold used by glam.
+    let m = Mat3::from_quat(rotation);
+    let cy = (m.y_axis.y * m.y_axis.y + m.x_axis.y * m.x_axis.y).sqrt();
+    let pitch = heading_angle(-m.z_axis.y, cy);
+    if cy <= 16. * f32::EPSILON {
+        (heading_angle(-m.x_axis.z, m.x_axis.x), pitch, 0.)
+    } else if cy < f32::EPSILON.sqrt() {
+        // Close to vertical, subtracting nearly equal f32 products in two
+        // independent columns corrupts the coupled yaw and roll. Evaluate
+        // those columns together in f64. The common scale cancels in atan2.
+        let [x, y, z, w] = rotation.to_array().map(f64::from);
+        (
+            (2. * (x * z + w * y)).atan2(w * w + z * z - x * x - y * y) as f32,
+            pitch,
+            (2. * (x * y + w * z)).atan2(w * w + y * y - x * x - z * z) as f32,
+        )
+    } else {
+        (
+            heading_angle(m.z_axis.x, m.z_axis.z),
+            pitch,
+            heading_angle(m.x_axis.y, m.y_axis.y),
+        )
+    }
+}
+
 const REVERSE_GEAR_RATIO: f32 = 2.60;
 const FORWARD_GEAR_RATIOS: [f32; 4] = [2.52, 1.88, 1.46, 1.00];
 const WATTS_PER_HP: f32 = 746.0;
@@ -696,6 +745,18 @@ pub struct InternalDamage {
 }
 
 impl InternalDamage {
+    fn tier(damage: f32) -> usize {
+        (damage * 4.).round().clamp(0., 4.) as usize
+    }
+
+    fn engine_multiplier(&self) -> f32 {
+        [1., 0.85, 0.60, 0.20, 0.][Self::tier(self.engine)]
+    }
+
+    fn max_forward_gear(&self) -> i8 {
+        [4, 4, 2, 1, 0][Self::tier(self.transmission)]
+    }
+
     pub fn degrade_bucket(&mut self, seed: u32) {
         let mut idx = (seed as usize) & 3;
         for _ in 0..4 {
@@ -735,9 +796,11 @@ impl InternalDamage {
 pub struct ThreatFlags {
     pub oil_slick_timer: f32,
     pub fire_timer: f32,
-    /// Exact DLL 0x10078f66 (F1): burn damage multiplier (0.2 self, 0.4 PvP, 1.0 vs AI).
+    /// Current type-4 multiplier, evaluated from the two ACTR controllers.
     #[serde(default)]
     pub fire_rate_mult: f32,
+    #[serde(default)]
+    pub fire_owner: Option<u32>,
     /// Exact DLL 0x10186c60 (S3): Fire-X 0.5 s countdown before extinguishing fire.
     #[serde(default)]
     pub fire_x_timer: f32,
@@ -748,11 +811,41 @@ pub struct ThreatFlags {
     pub magma_beacon_timer: f32,
 }
 
+/// Eligible loop materials for this physics step. Both cues can be
+/// active at once. A missing right-front tile silences both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TireAudio {
+    pub skid: Option<u8>,
+    pub road_noise: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VehicleState {
     pub id: u32,
     pub team: i32,
     pub driver_name: String,
+    #[serde(skip)]
+    pub mission_driver: Option<String>,
+    /// Immutable Trip chassis identity, independent of the current driver.
+    #[serde(skip)]
+    pub mission_car: Option<String>,
+    #[serde(default)]
+    pub siren_on: bool,
+    #[serde(default = "default_carjack")]
+    pub carjack_allowed: bool,
+    #[serde(skip)]
+    pub mission_hidden: bool,
+    #[serde(skip)]
+    pub(crate) mission_invincible: bool,
+    /// ACTR+0x2dc -> +0x138, cleared by the constructor at 0x10025fb4.
+    // Controller save/restore at 0x10027461 / 0x100276d0.
+    #[serde(default)]
+    pub(crate) script_controlled: bool,
+    #[serde(skip, default = "unit_damage_scale")]
+    pub(crate) damage_scale: f32,
+    // A placed chassis without a driver has no permanent participant slot.
+    #[serde(default)]
+    pub(crate) ambient: bool,
     pub occupied: bool,
     pub is_player: bool,
     pub spec: VehiclePhysicsSpec,
@@ -770,12 +863,23 @@ pub struct VehicleState {
     pub prev_wheel_comp: [f32; 4],
     pub prev_wheel_on_prop: [bool; 4],
     pub prev_bumper_pen: [f32; 8],
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) contact_sample: ContactSample,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) pair_steps: Option<Vec<PairStep>>,
     pub wheel_skidding: [bool; 4],
     pub wheel_blown: [bool; 4],
     #[serde(default)]
     pub on_regen_pad: bool,
     pub grounded: bool,
     pub in_water: bool,
+    /// Per-wheel wake points on the water plane, valid for one physics tick.
+    #[serde(skip)]
+    pub wheel_wakes: [Option<Vec3>; 4],
+    #[serde(skip)]
+    wake_origins: [Option<Vec3>; 4],
     pub air_peak_y: f32,
     pub bot_stuck_timer: f32,
     pub bot_reverse_timer: f32,
@@ -797,6 +901,8 @@ pub struct VehicleState {
     pub headlights_on: bool,
     pub no2_timer: f32,
     pub skidding: bool,
+    #[serde(skip)]
+    pub tire_audio: TireAudio,
     pub surface_index: u8,
     pub armor: f32,
     pub internal: f32,
@@ -804,6 +910,9 @@ pub struct VehicleState {
     pub respawn_timer: f32,
     pub internal_damage: InternalDamage,
     pub threats: ThreatFlags,
+    // Driver retained by a fire patch, distinct from the firing chassis.
+    #[serde(default)]
+    pub(crate) fire_driver: Option<String>,
     /// Retail DLL 0x101cb0c0 / 0x101cb310: 2.5s per-shield HUD flash countdowns (indexed 0..7).
     #[serde(default)]
     pub shield_flash_timers: [f32; 7],
@@ -811,7 +920,144 @@ pub struct VehicleState {
     pub contact_damage_bonus: f32,
 }
 
+fn default_carjack() -> bool {
+    true // 0x100bd4e7
+}
+
+fn unit_damage_scale() -> f32 {
+    1.
+}
+
 impl VehicleState {
+    /// A hidden mission actor can still be queried by the VM, but cannot
+    /// drive, acquire targets or take part in combat.
+    pub fn is_active(&self) -> bool {
+        !self.destroyed && !self.mission_hidden
+    }
+
+    // A replacement driver inherits the chassis, not the previous driver's
+    // cached route, recovery maneuver or missile lock.
+    pub(crate) fn seat_driver(&mut self, player: bool, mission_driver: Option<String>) {
+        self.occupied = true;
+        self.engine_running = true;
+        self.tire_audio.road_noise = None;
+        self.is_player = player;
+        self.mission_driver = mission_driver;
+        self.bot_path.clear();
+        self.bot_path_timer = 0.;
+        self.bot_stuck_timer = 0.;
+        self.bot_reverse_timer = 0.;
+        self.bot_overturned_timer = 0.;
+        self.bot_lock_target = None;
+        self.bot_lock_progress = 0.;
+    }
+
+    pub(crate) fn has_forward_drive(&self) -> bool {
+        let damage = &self.internal_damage;
+        if self.spec.locomotion == ChassisLocomotion::Wheeled {
+            damage.engine_multiplier() > 0. && damage.max_forward_gear() > 0
+        } else {
+            damage.engine < 1.
+        }
+    }
+
+    fn update_tire_audio(&mut self, surface: Option<u8>) {
+        // 0x10067d74..0x10067e40 tests the stored 3D speed after
+        // pass two. Low speed suppresses the aggregate, not the latches.
+        let speed = self.velocity.length();
+        self.skidding = speed >= 1. && self.wheel_skidding.iter().filter(|&&s| s).count() >= 2;
+        // 0x100652ca..0x100654aa. +0x41c is engine +0x68.
+        // RoadNoise has no slip test. Retain the last known surface
+        // for other consumers, but never play a stale cue on a null tile.
+        let surface = surface.filter(|_| self.is_active());
+        self.tire_audio = TireAudio {
+            skid: surface.filter(|_| self.skidding),
+            road_noise: surface.filter(|_| !self.engine_running && speed > 3. && self.grounded),
+        };
+    }
+
+    fn unload_wheel(&mut self, i: usize, droop: f32) {
+        self.wheel_travel[i] = -droop;
+        self.prev_wheel_comp[i] = 0.;
+        self.prev_wheel_on_prop[i] = false;
+        self.wheel_skidding[i] = false;
+    }
+
+    // Prop impacts can happen after integration or between ticks. Drop
+    // stale spring history now, without integrating the chassis twice.
+    pub(crate) fn refresh_prop_support(&mut self, world: &SimWorld) {
+        if !self.prev_wheel_on_prop.contains(&true) {
+            return;
+        }
+        let up = self.up();
+        let droops = self.spec.rest_droops();
+        for (i, radius) in self.spec.wheel_radii().into_iter().enumerate() {
+            if !self.prev_wheel_on_prop[i] {
+                continue;
+            }
+            let hub = self.position + self.rotation * self.spec.wheel_offsets[i];
+            let probe = hub - up * (radius + droops[i]);
+            let contact = world.wheel_contact(hub - up * (0.8 * radius), probe);
+            if contact.height <= probe.y || up.y <= 0.15 {
+                self.unload_wheel(i, droops[i]);
+            } else {
+                self.prev_wheel_on_prop[i] = contact.on_driveable_prop;
+            }
+        }
+        if self.prev_wheel_comp == [0.; 4] {
+            self.grounded = false;
+            self.air_peak_y = self.position.y;
+        }
+        self.skidding &= self.wheel_skidding.iter().filter(|&&s| s).count() >= 2;
+        if !self.skidding {
+            self.tire_audio.skid = None;
+        }
+        if !self.grounded {
+            self.tire_audio.road_noise = None;
+        }
+    }
+
+    pub(crate) fn reset_wakes(&mut self) {
+        self.wheel_wakes = [None; 4];
+        self.wake_origins = [None; 4];
+    }
+
+    // Player fire is reported as the firing car, NPC fire as its driver.
+    pub(crate) fn mission_attack_source(&self) -> &str {
+        if self.is_player {
+            self.mission_car.as_deref().unwrap_or("USER")
+        } else {
+            self.mission_actor()
+        }
+    }
+
+    pub(crate) fn mission_actor(&self) -> &str {
+        if self.is_player {
+            "USER"
+        } else {
+            self.mission_driver
+                .as_deref()
+                .or(self.mission_car.as_deref())
+                .unwrap_or(&self.driver_name)
+        }
+    }
+
+    pub(crate) fn matches_actor(&self, name: &str) -> bool {
+        self.driver_name.eq_ignore_ascii_case(name)
+            || self
+                .mission_car
+                .as_deref()
+                .is_some_and(|car| car.eq_ignore_ascii_case(name))
+            || self
+                .mission_driver
+                .as_ref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(name))
+            || (self.is_player && name.eq_ignore_ascii_case("USER"))
+            || (self.is_player
+                && self.mission_car.is_none()
+                && name.eq_ignore_ascii_case("USERcar"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: u32,
@@ -823,7 +1069,7 @@ impl VehicleState {
         position: Vec3,
         rotation: Quat,
     ) -> Self {
-        let (yaw, pitch, roll) = rotation.to_euler(glam::EulerRot::YXZ);
+        let (yaw, pitch, roll) = vehicle_angles(rotation);
         let armor = spec.max_armor;
         let internal = spec.max_internal;
         let rest_droop = spec.rest_droops();
@@ -832,6 +1078,15 @@ impl VehicleState {
             id,
             team,
             driver_name: driver_name.into(),
+            mission_driver: None,
+            mission_car: None,
+            siren_on: false,
+            carjack_allowed: true,
+            mission_hidden: false,
+            mission_invincible: false,
+            script_controlled: false,
+            damage_scale: 1.,
+            ambient: !occupied && !is_player,
             occupied,
             is_player,
             spec,
@@ -849,11 +1104,17 @@ impl VehicleState {
             prev_wheel_comp: rest_droop,
             prev_wheel_on_prop: [false; 4],
             prev_bumper_pen: [0.0; 8],
+            #[cfg(test)]
+            contact_sample: ContactSample::default(),
+            #[cfg(test)]
+            pair_steps: None,
             wheel_skidding: [false; 4],
             wheel_blown: [false; 4],
             on_regen_pad: false,
             grounded,
             in_water: false,
+            wheel_wakes: [None; 4],
+            wake_origins: [None; 4],
             air_peak_y: position.y,
             bot_stuck_timer: 0.0,
             bot_reverse_timer: 0.0,
@@ -862,7 +1123,7 @@ impl VehicleState {
             bot_path_timer: 0.0,
             bot_lock_target: None,
             bot_lock_progress: 0.0,
-            overturned: false,
+            overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
             gear: 1,
             rpm: IDLE_RPM,
@@ -871,6 +1132,7 @@ impl VehicleState {
             headlights_on: false,
             no2_timer: 0.0,
             skidding: false,
+            tire_audio: TireAudio::default(),
             surface_index: 1,
             armor,
             internal,
@@ -878,6 +1140,7 @@ impl VehicleState {
             respawn_timer: 0.0,
             internal_damage: InternalDamage::default(),
             threats: ThreatFlags::default(),
+            fire_driver: None,
             shield_flash_timers: [0.0; 7],
             contact_damage_bonus: 0.0,
         }
@@ -910,8 +1173,14 @@ impl VehicleState {
         ((self.armor + self.internal) / total).clamp(0.0, 1.0)
     }
 
+    // 0x1007925b checks the final argument. Keep raw impact damage,
+    // network packets and explicit destruction on apply_damage.
+    pub(crate) fn apply_actor_damage(&mut self, amount: f32, seed: u32) -> bool {
+        self.apply_damage(amount * self.damage_scale, seed)
+    }
+
     pub fn apply_damage(&mut self, amount: f32, seed: u32) -> bool {
-        if self.destroyed || amount <= 0.0 {
+        if self.destroyed || self.mission_invincible || amount <= 0.0 {
             return false;
         }
         let prev_internal = self.internal;
@@ -946,6 +1215,7 @@ impl VehicleState {
             self.destroyed = true;
             self.respawn_timer = 4.5;
             self.engine_running = false;
+            self.tire_audio = TireAudio::default();
             self.threats.fire_timer = 12.0;
             return true;
         }
@@ -953,7 +1223,7 @@ impl VehicleState {
     }
 
     pub fn reset_at(&mut self, pos: Vec3, rot: Quat) {
-        let (yaw, pitch, roll) = rot.to_euler(glam::EulerRot::YXZ);
+        let (yaw, pitch, roll) = vehicle_angles(rot);
         self.position = pos;
         self.rotation = rot;
         self.velocity = Vec3::ZERO;
@@ -966,7 +1236,9 @@ impl VehicleState {
         self.prev_wheel_comp = self.spec.rest_droops();
         self.grounded = self.spec.locomotion != ChassisLocomotion::HoverAircraft;
         self.skidding = false;
+        self.tire_audio = TireAudio::default();
         self.in_water = false;
+        self.reset_wakes();
         self.braking = false;
         self.wheel_travel = [0.0; 4];
         self.wheel_spin = 0.0;
@@ -987,10 +1259,28 @@ impl VehicleState {
         self.internal = self.spec.max_internal;
         self.internal_damage = InternalDamage::default();
         self.threats = ThreatFlags::default();
+        self.fire_driver = None;
         self.destroyed = false;
-        self.overturned = false;
+        self.overturned = self.up().y <= 0.;
         self.respawn_timer = 0.0;
         self.engine_running = self.occupied;
+    }
+
+    /// A retail session load constructs a new status pool before importing
+    /// actors (0x100f0c49 -> 0x100ce687 -> 0x10078d27). Drop the old live
+    /// burn only. Wreck timers and independently restored patches are
+    /// separate, and ordinary simulation snapshots keep active burns.
+    pub fn reset_retail_burn_status(&mut self) {
+        if !self.destroyed {
+            self.clear_burn();
+        }
+    }
+
+    fn clear_burn(&mut self) {
+        self.threats.fire_timer = 0.0;
+        self.threats.fire_rate_mult = 0.0;
+        self.threats.fire_owner = None;
+        self.fire_driver = None;
     }
 
     // 0x100a0620 -> 0x100a05a0 -> car vtable +0xfc (0x10067640):
@@ -1007,8 +1297,7 @@ impl VehicleState {
         self.internal = self.spec.max_internal;
         self.internal_damage = InternalDamage::default();
         self.wheel_blown = [false; 4];
-        self.threats.fire_timer = 0.0;
-        self.threats.fire_rate_mult = 0.0;
+        self.clear_burn();
         self.threats.fire_x_timer = 0.0;
         self.threats.oil_slick_timer = 0.0;
         self.threats.stall_timer = 0.0;
@@ -1016,14 +1305,103 @@ impl VehicleState {
     }
 
     pub fn flip_upright(&mut self) {
+        self.orient_upright();
+        self.position.y += 1.2;
+        self.velocity.y = 4.0;
+    }
+
+    // Half a millimetre accommodates world-coordinate rounding.
+    const ROOF_MARGIN: f32 = 0.0005;
+
+    // Constrain vertical motion only, so a closing leaf cannot snag a car.
+    fn lower_roof(&mut self, drop: f32) {
+        if drop > 0. {
+            self.position.y -= drop + Self::ROOF_MARGIN;
+            self.velocity.y = self.velocity.y.min(0.);
+        }
+    }
+
+    pub(crate) fn resolve_roof(&mut self, world: &SimWorld) {
+        let up_y = self.up().y;
+        if up_y > 0.5 {
+            let (drop, _) = world.roof_limits(
+                self.position,
+                self.rotation,
+                self.spec.bbox_min,
+                self.spec.bbox_max,
+                None,
+            );
+            // A loaded chassis can sink into the deck during a hard
+            // landing. If the surface reaches the lower half of the hull
+            // it is not a shallow contact on the underside of a ceiling.
+            if drop * up_y < self.spec.half_height {
+                self.lower_roof(drop);
+            }
+        }
+    }
+
+    // Test the proposed pose before changing orientation or spring history.
+    // A blocked bot keeps its elapsed timer and retries on the next tick.
+    pub(crate) fn recover_upright(&mut self, world: &SimWorld) {
+        let rotation = Quat::from_rotation_y(self.yaw);
+        let lo = self.spec.bbox_min;
+        let hi = self.spec.bbox_max;
+        let center = self.position + self.rotation * self.spec.bbox_center;
+        let (drop, mut floor) = world.roof_limits(self.position, rotation, lo, hi, Some(center.y));
+        if drop > 0. {
+            for (x, z) in [
+                (lo.x, lo.z),
+                (lo.x, hi.z),
+                (hi.x, lo.z),
+                (hi.x, hi.z),
+                (0., 0.),
+            ] {
+                let p = self.position + rotation * Vec3::new(x, 0., z);
+                floor = floor.max(world.terrain.sample_height(p.x, p.z).unwrap_or_default());
+            }
+            if self.position.y - (drop + Self::ROOF_MARGIN) + lo.y < floor {
+                return;
+            }
+        }
+        self.orient_upright();
+        self.lower_roof(drop);
+        self.bot_overturned_timer = 0.;
+    }
+
+    // A resting roof already holds the origin above the ground. Reserve
+    // the upward push for a manual flip and let gravity settle the bot.
+    fn orient_upright(&mut self) {
         self.overturned = false;
         self.pitch = 0.0;
         self.roll = 0.0;
         self.angular_velocity = Vec3::ZERO;
-        self.position.y += 1.2;
-        self.velocity.y = 4.0;
+        self.prev_bumper_pen = [0.; 8];
         self.rotation = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, 0.0, 0.0);
     }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ContactSample {
+    pub input: VehicleInput,
+    pub wheel_n: f32,
+    loads: [f32; 4],
+    friction: [f32; 4],
+    brakes: [f32; 4],
+    pub roof_n: f32,
+    pub uncorrected_depth: f32,
+    // Intended pair displacement before snapping either coordinate to f32.
+    pub pair_translation: glam::DVec3,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct PairStep {
+    pub other: u32,
+    pub supported: bool,
+    pub requested: glam::DVec3,
+    pub nearest: glam::DVec3,
+    pub stored: glam::DVec3,
 }
 
 pub struct VehicleStepEvents {
@@ -1186,7 +1564,7 @@ fn step_special_chassis(
     v.angular_velocity = Vec3::Y * (-turn_rate * v.steer_axis);
     let yaw = Quat::from_rotation_y(v.yaw + v.angular_velocity.y * dt);
     let forward = yaw * Vec3::Z;
-    v.yaw = forward.x.atan2(forward.z);
+    v.yaw = heading_angle(forward.x, forward.z);
     let pedal = if controlled && !anchored && (flying || !input.handbrake) {
         (input.throttle - input.brake).clamp(-1.0, 1.0)
     } else {
@@ -1260,6 +1638,10 @@ fn step_special_chassis(
     };
 }
 
+fn grade_grip(normal_y: f32) -> f32 {
+    (1.0 + SLOPE_CUTOFF_30DEG * (normal_y - 1.0)).max(0.0)
+}
+
 // 0x100ccbc6..0x100ccc58. Grip and skid are already multiplied by effective
 // normal load. The request uses the incoming latch, even on the first clip.
 pub(crate) fn saturate_longitudinal(
@@ -1270,7 +1652,7 @@ pub(crate) fn saturate_longitudinal(
     skidding: &mut bool,
     can_latch: bool,
 ) -> (f32, bool) {
-    let slope = (1.0 + SLOPE_CUTOFF_30DEG * (normal_y - 1.0)).max(0.0);
+    let slope = grade_grip(normal_y);
     let active = if *skidding { skid } else { grip };
     let limit = (active * slope).max(0.0);
     let force = request.clamp(-limit, limit);
@@ -1279,12 +1661,38 @@ pub(crate) fn saturate_longitudinal(
     (force, latched)
 }
 
+// 0x1007cf49..0x1007cfb8 stores the target directly for a tiny
+// difference or an out-of-range interpolation weight.
+fn approach_rpm(rpm: f32, target: f32, dt: f32) -> f32 {
+    let weight = 4. * dt;
+    if !(0.0..=0.95).contains(&weight) || (target - rpm).abs() < 0.005 {
+        target
+    } else {
+        rpm + (target - rpm) * weight
+    }
+}
+
+// 0x100cbefa..0x100cbff9. Only lateral slip starts a new latch here.
+// Opposed spin retains an existing one even below the excess-speed gate.
+fn wheel_slip(latched: bool, lateral: f32, forward: f32, spin: f32) -> bool {
+    lateral.abs() > 5. || (latched && (spin * forward < 0. || spin.abs() - forward.abs() > 5.))
+}
+
 pub fn step_vehicle(
     v: &mut VehicleState,
     input: VehicleInput,
     world: &SimWorld,
     dt: f32,
 ) -> VehicleStepEvents {
+    #[cfg(test)]
+    {
+        v.contact_sample = ContactSample {
+            input,
+            ..Default::default()
+        };
+    }
+    v.wheel_wakes = [None; 4];
+    v.tire_audio = TireAudio::default();
     let mut ev = integrate_vehicle(v, input, world, dt);
     ev.regen_started = v.enter_regen_pad(world);
     ev
@@ -1321,15 +1729,14 @@ fn integrate_vehicle(
         v.threats.fire_x_timer = (v.threats.fire_x_timer - dt).max(0.0);
         // Exact DLL 0x10186c60 (S3): Fire-X clears burn status when its 0.5 s timer expires (no immunity).
         if v.threats.fire_x_timer <= 0.0 {
-            v.threats.fire_timer = 0.0;
-            v.threats.fire_rate_mult = 0.0;
+            v.clear_burn();
         }
     }
 
     if v.threats.fire_timer > 0.0 {
         v.threats.fire_timer = (v.threats.fire_timer - dt).max(0.0);
         // Exact DLL 0x10079620 / 0x10078f66 (F1): Type 4 fire burns at 900/s for 7.0 s,
-        // scaled by fire_rate_mult (0.2 self, 0.4 PvP, 1.0 vs AI).
+        // scaled by the status owner and target controller flags.
         let fire_mult = if v.threats.fire_rate_mult > 0.0 {
             v.threats.fire_rate_mult
         } else {
@@ -1337,12 +1744,14 @@ fn integrate_vehicle(
         };
         if !v.spec.shields.fire_shield
             && !v.destroyed
-            && v.apply_damage(900.0 * fire_mult * dt, (v.position.x as u32) ^ 0x55aa)
+            && v.apply_actor_damage(900.0 * fire_mult * dt, (v.position.x as u32) ^ 0x55aa)
         {
             ev.burned_out = true;
         }
         if v.threats.fire_timer <= 0.0 {
             v.threats.fire_rate_mult = 0.0;
+            v.threats.fire_owner = None;
+            v.fire_driver = None;
         }
     }
 
@@ -1422,35 +1831,34 @@ fn integrate_vehicle(
     };
 
     // 0x100ff7bf..0x100ff862: both directions use the same 4 m/s
-    // changeover band. Keep proportional pedal input for gamepads and bots.
+    // changeover band. With the rear wheels locked, keep the service
+    // pedal braking the front axle until the handbrake is released.
     let reverse_engaged = v_fwd < -4.0
-        || (v_fwd <= 4.0 && can_drive && (brake_in > 0.0 || (throttle == 0.0 && v.gear < 0)));
+        || (v_fwd <= 4.0
+            && can_drive
+            && !input.handbrake
+            && (brake_in > 0.0 || (throttle == 0.0 && v.gear < 0)));
     let (eff_throttle, eff_brake) = if reverse_engaged && can_drive {
         (brake_in, throttle)
     } else {
         (throttle, brake_in)
     };
+    let was_braking = v.braking;
     v.braking = eff_brake > 0.05 || input.handbrake || (reverse_engaged && brake_in > 0.05);
 
     // Exact i82sim.dll discrete component damage tables:
     // ENGINE__ (0x1026d5d0): [1.0, 0.85, 0.60, 0.20, 0.0]
     // BRAKES__ (0x1026d618): [1.0, 0.75, 0.50, 0.25, 0.0]
     // TRANSMIS (0x1007ce30): health 4,3,2,1,0 -> max gear [4, 4, 2, 1, 0] (0 = neutral, no drive)
-    const ENGINE_TABLE: [f32; 5] = [1.0, 0.85, 0.60, 0.20, 0.0];
     const BRAKE_TABLE: [f32; 5] = [1.0, 0.75, 0.50, 0.25, 0.0];
-    const GEAR_TABLE: [i8; 5] = [4, 4, 2, 1, 0];
-    let eng_dmg_tier = (v.internal_damage.engine * 4.0).round().clamp(0.0, 4.0) as usize;
-    let brk_dmg_tier = (v.internal_damage.brakes * 4.0).round().clamp(0.0, 4.0) as usize;
-    let trn_dmg_tier = (v.internal_damage.transmission * 4.0)
-        .round()
-        .clamp(0.0, 4.0) as usize;
-    let engine_health = ENGINE_TABLE[eng_dmg_tier];
-    let brake_health = BRAKE_TABLE[brk_dmg_tier];
-    let max_gear: i8 = GEAR_TABLE[trn_dmg_tier];
+    let engine_health = v.internal_damage.engine_multiplier();
+    let brake_health = BRAKE_TABLE[InternalDamage::tier(v.internal_damage.brakes)];
+    let max_gear = v.internal_damage.max_forward_gear();
     let prev_gear = v.gear;
     let burnout_active = v.is_player && v.spec.burnout;
-    let wheels_skidding_count = v.wheel_skidding.iter().filter(|&&s| s).count();
-    let free_rev_mode = !v.grounded || wheels_skidding_count >= 2;
+    // 0x1007cbbc masks the aggregate skid and all-air flags. A pair
+    // of locked wheels below the speed threshold is not a free rev.
+    let free_rev_mode = !v.grounded || v.skidding;
 
     // Use road speed for the automatic gearbox. Vertical velocity on a ramp
     // must not cause an early upshift before the car reaches the lip.
@@ -1459,9 +1867,12 @@ fn integrate_vehicle(
         .dot(fwd_world.with_y(0.0).normalize_or(Vec3::Z))
         .abs();
     let wheel_rpm = (road_speed / (std::f32::consts::TAU * v.spec.wheel_radius.max(0.25))) * 60.0;
-    if !v.engine_running || v.destroyed || engine_health <= 0.0 {
+    if v.destroyed || engine_health <= 0.0 {
         v.gear = 0;
         v.rpm = 0.0;
+    } else if !v.engine_running {
+        v.gear = 0;
+        v.rpm = approach_rpm(v.rpm, 0., dt);
     } else if reverse_engaged {
         v.gear = -1;
         let target_rpm = if free_rev_mode {
@@ -1474,7 +1885,7 @@ fn integrate_vehicle(
             (IDLE_RPM + wheel_rpm * REVERSE_GEAR_RATIO * v.spec.rear_differential)
                 .clamp(IDLE_RPM, REDLINE_RPM)
         };
-        v.rpm += (target_rpm - v.rpm) * (4.0 * dt).min(1.0);
+        v.rpm = approach_rpm(v.rpm, target_rpm, dt);
     } else if max_gear <= 0 {
         // Retail 0x1007ce6f: TRANSMIS health 0 (tier 4) locks forward drive in neutral (gear 0, no torque)
         v.gear = 0;
@@ -1484,7 +1895,7 @@ fn integrate_vehicle(
             IDLE_RPM + 3950.0 * eff_throttle
         }
         .clamp(IDLE_RPM, REDLINE_RPM);
-        v.rpm += (target_rpm - v.rpm) * (4.0 * dt).min(1.0);
+        v.rpm = approach_rpm(v.rpm, target_rpm, dt);
     } else {
         let shift_rpm = if eff_throttle > 0.8 {
             SHIFT_RPM_FULL_THROTTLE
@@ -1514,10 +1925,14 @@ fn integrate_vehicle(
             IDLE_RPM + wheel_rpm * active_ratio * v.spec.rear_differential
         }
         .clamp(IDLE_RPM, REDLINE_RPM);
-        v.rpm += (target_rpm - v.rpm) * (4.0 * dt).min(1.0);
+        v.rpm = approach_rpm(v.rpm, target_rpm, dt);
     }
     // Retail 0x1007d140: play trnsdmg.wav on a gear change when transmission is damaged
-    if v.gear != prev_gear && trn_dmg_tier > 0 && v.engine_running && !v.destroyed {
+    if v.gear != prev_gear
+        && InternalDamage::tier(v.internal_damage.transmission) > 0
+        && v.engine_running
+        && !v.destroyed
+    {
         ev.trans_grind = true;
     }
 
@@ -1580,6 +1995,7 @@ fn integrate_vehicle(
     let mut torque_pass2_body = Vec3::ZERO;
 
     let mut wheels_on_ground = 0usize;
+    let mut right_front_surface = None;
     let impact_velocity = v.velocity;
     let mut deepest = 0.0;
     let mut contact_normal = Vec3::Y;
@@ -1589,8 +2005,11 @@ fn integrate_vehicle(
         .enumerate()
         .any(|(i, &c)| c > droops[i] + 0.2 * radii[i])
         || v.prev_bumper_pen.iter().any(|&pen| pen > 0.0);
-    let mut active_surface = v.surface_index;
     let rear_oiled = v.threats.oil_slick_timer > 0.0;
+    // Round the steering half-angle once for both front tires. The
+    // platform sinf/cosf difference otherwise feeds back through grip.
+    let (sin, cos) = (-0.5 * f64::from(v.steer_angle)).sin_cos();
+    let front_rotation = Quat::from_xyzw(0., sin as f32, 0., cos as f32);
 
     #[derive(Clone, Copy)]
     struct GroundedWheel {
@@ -1607,6 +2026,7 @@ fn integrate_vehicle(
     }
     let mut grounded_wheels: [Option<GroundedWheel>; 4] = [None; 4];
     let mut bottomed_out_wheels = 0usize;
+    v.in_water = false;
 
     for (i, gw_slot) in grounded_wheels.iter_mut().enumerate() {
         let is_front = i < 2;
@@ -1619,21 +2039,25 @@ fn integrate_vehicle(
         let mount_local = v.spec.wheel_offsets[i];
         let hub_world = v.position + v.rotation * mount_local;
         let full_droop_probe = hub_world - up_world * (r_wheel + rest_droop);
-        let mut contact = world.sample_ground(full_droop_probe);
-        // A box below a tire can support it, but cannot lift a car up
-        // a vertical wall just because the wheel ray is within 1.5 m.
         let tire_base = hub_world - up_world * r_wheel;
-        if up_world.y > 0.15
-            && let Some(hit) =
-                world.box_cap_hit(tire_base + up_world * max_up_travel, full_droop_probe)
-        {
-            let height = full_droop_probe.y + hit.push_out.length() / hit.normal.y.max(0.01);
-            if hit.normal.y > 0.6 && height > contact.height {
-                contact.height = height;
-                contact.normal = hit.normal;
-                contact.on_driveable_prop = true;
-                contact.damage_per_sec = 0.0;
-            }
+        let (contact, surface) = world
+            .wheel_contact_with_surface(tire_base + up_world * max_up_travel, full_droop_probe);
+        // The DLL samples WHRF before testing compression (0x100cc4c6).
+        // Its material can change with only the other wheels supporting us.
+        if i == 1 {
+            right_front_surface = surface;
+        }
+        // Enter the water before the suspension loads on the bottom. Only
+        // supporting wheels contribute tire forces in the second pass.
+        let submerged = world.wheel_in_water(tire_base);
+        v.in_water |= submerged;
+        // 0x100cb52c..0x100cb6b8 compares 3D displacement from the last
+        // wake (+0x1bc), updating that point only after emission.
+        let origin = v.wake_origins[i].get_or_insert(tire_base);
+        // 0x100cb4ef sets wet before the global particle gate at 0x100cb50e.
+        if submerged && world.particle_detail > 0.01 && tire_base.distance_squared(*origin) > 4.0 {
+            v.wheel_wakes[i] = Some(tire_base.with_y(world.water_level));
+            *origin = tire_base;
         }
         let raw_comp = contact.height - full_droop_probe.y;
         let comp = raw_comp.clamp(0.0, max_compression + 0.35);
@@ -1655,7 +2079,6 @@ fn integrate_vehicle(
 
             if f_spring > 0.0 {
                 wheels_on_ground += 1;
-                active_surface = contact.surface_index;
                 let excess = raw_comp - max_compression;
                 if excess > deepest {
                     deepest = excess;
@@ -1667,12 +2090,13 @@ fn integrate_vehicle(
                 }
                 f_spring = f_spring.min(v.spec.mass_kg * GRAVITY * 4.5);
 
-                if contact.damage_per_sec > 0.0 && v.speed_mps > 2.0 && !v.destroyed {
-                    let dmg = contact.damage_per_sec * 0.25 * dt;
-                    ev.surface_damage += dmg;
-                    v.apply_damage(dmg, 3);
+                #[cfg(test)]
+                {
+                    v.contact_sample.wheel_n += f_spring;
+                    v.contact_sample.loads[i] = f_spring;
                 }
-
+                // The retail wheel uses friction and resistance, but
+                // does not apply the material's +0x38 as a damage rate.
                 let contact_local = Vec3::new(
                     mount_local.x,
                     mount_local.y - r_wheel + travel,
@@ -1693,16 +2117,19 @@ fn integrate_vehicle(
                 } else {
                     contact.rolling_resistance
                 };
+                #[cfg(test)]
+                {
+                    v.contact_sample.friction[i] = eff_surface_friction;
+                }
                 let n_eff = f_spring * eff_surface_friction;
                 let f_grip_lat = n_eff * v.spec.tire_friction * susp_health;
                 let f_skid_lat = n_eff * v.spec.tire_skid_friction * susp_health;
-                let submerged = world.water_level > 0.01 && contact.height < world.water_level;
-                if submerged {
-                    v.threats.fire_timer = 0.0;
-                }
 
-                let wheel_steer = if is_front { -v.steer_angle } else { 0.0 };
-                let wheel_local_rot = Quat::from_rotation_y(wheel_steer);
+                let wheel_local_rot = if is_front {
+                    front_rotation
+                } else {
+                    Quat::IDENTITY
+                };
 
                 let hb_wheel = !is_front && input.handbrake;
                 if hb_wheel {
@@ -1741,18 +2168,23 @@ fn integrate_vehicle(
                 v.wheel_skidding[i] = false;
             }
         } else {
-            v.wheel_travel[i] = -rest_droop;
-            v.prev_wheel_comp[i] = 0.0;
-            v.prev_wheel_on_prop[i] = false;
-            v.wheel_skidding[i] = false;
+            v.unload_wheel(i, rest_droop);
         }
     }
 
     let was_grounded = v.grounded;
-    v.surface_index = active_surface;
     // Exact 0x100630d8: vehicle is grounded if ANY wheel is in contact
     v.grounded = wheels_on_ground > 0;
-    v.in_water = grounded_wheels.iter().flatten().any(|gw| gw.submerged);
+    // Skid skips a null surface (0x100652ea). RoadNoise skips all-air
+    // frames (0x1006303e, 0x100653f5). Neither selects a substitute wheel.
+    if v.grounded
+        && let Some(surface) = right_front_surface
+    {
+        v.surface_index = surface;
+    }
+    if v.in_water {
+        v.clear_burn();
+    }
 
     let bmin = v.spec.bbox_min + Vec3::new(0.06, 0.0, 0.16);
     let bmax = v.spec.bbox_max - Vec3::new(0.06, 0.0, 0.08);
@@ -1803,6 +2235,10 @@ fn integrate_vehicle(
             } else {
                 let f_n =
                     (k_bump * pen + c_bump * v_pen).clamp(0.0, v.spec.mass_kg * GRAVITY * 6.0);
+                #[cfg(test)]
+                {
+                    v.contact_sample.roof_n += f_n;
+                }
                 let f_vec = cg.normal * f_n;
                 let r_c = cworld - cg_world;
                 force_pass1 += f_vec;
@@ -1857,16 +2293,18 @@ fn integrate_vehicle(
                 dmg += (prev_speed - 10.0) * prev_speed * 5.0;
             }
             if dmg > 0.0 {
-                v.apply_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 });
-                // Exact DLL 0x10063558 (J3): grounded landing with dmg > 3000 rolls
+                v.apply_actor_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 });
+                // 0x10063293..0x100632f8 requires a bottomed wheel (ebp-0x78).
+                // A roof-only strike cannot trigger the additional SUSPENSI roll.
                 // (dmg - 3000) * 0.015 % chance of one SUSPENSI damage level (+0.25)
-                if dmg > 3000.0 {
-                    let susp_chance = ((dmg - 3000.0) * 0.00015).clamp(0.0, 1.0);
+                if dmg > 3000.0 && bottomed_out_wheels > 0 {
+                    // 0x100632b9..0x100632e3 rounds to integer percent
+                    // before comparing with the remainder modulo 100.
+                    let susp_chance = ((dmg - 3000.0) * 0.015).round_ties_even() as u32;
                     let hash = v.position.x.to_bits().wrapping_mul(73856093)
                         ^ v.position.z.to_bits().wrapping_mul(19349663)
                         ^ (dmg as u32).wrapping_mul(83492791);
-                    let roll = (hash as f32) / (u32::MAX as f32);
-                    if roll < susp_chance {
+                    if hash % 100 < susp_chance {
                         v.internal_damage.suspension =
                             (v.internal_damage.suspension + 0.25).min(1.0);
                     }
@@ -1899,14 +2337,7 @@ fn integrate_vehicle(
     // Exact RigidBody::Pass1 -> Pass2 orientation update (0x10101013):
     // Rebuild rotation matrix with Pass-1 midpoint quaternion before Pass 2 tire traction runs
     let w_p1_mid = (w0 + v.angular_velocity) * 0.5;
-    let dq_p1 = Quat::from_xyzw(w_p1_mid.x, w_p1_mid.y, w_p1_mid.z, 0.0) * v.rotation * (0.5 * dt);
-    let q_p1 = Quat::from_xyzw(
-        v.rotation.x + dq_p1.x,
-        v.rotation.y + dq_p1.y,
-        v.rotation.z + dq_p1.z,
-        v.rotation.w + dq_p1.w,
-    )
-    .normalize();
+    let q_p1 = integrate_rotation(v.rotation, w_p1_mid, dt);
     rot_mat = Mat3::from_quat(q_p1);
     let vel_body_p2 = rot_mat.transpose() * v.velocity;
     let omega_body_p2 = rot_mat.transpose() * v.angular_velocity;
@@ -1979,21 +2410,23 @@ fn integrate_vehicle(
             f_brake_wheel *= scale;
         }
 
-        // Exact DLL 0x100cbeb0 (K1 & K2) per grounded wheel not already latched this step:
-        // 1. |v_wheel_lateral| > 5.0 -> latch skid
-        // 2. else if not already skidding -> stay gripping
-        // 3. else if front wheel (ref speed = 0) -> release skid
-        // 4. else (rear wheel already skidding) -> keep skid only while wheelspin persists
-        if !latched_this_step {
-            if v_loc_x.abs() > 5.0 {
-                v.wheel_skidding[i] = true;
-            } else if v.wheel_skidding[i] {
-                // 0x1007d4f2 and 0x100cbf71..0x100cbff6. The rear
-                // reference stays signed even when both tires are spinning.
-                let spin = rear_wheel_omega * radii[i];
-                v.wheel_skidding[i] =
-                    i >= 2 && (spin * v_loc_z < 0.0 || spin.abs() - v_loc_z.abs() > 5.0);
-            }
+        #[cfg(test)]
+        {
+            v.contact_sample.brakes[i] = f_brake_wheel;
+        }
+
+        // 0x100cc005 calls 0x100cc090 even for a fresh latch.
+        // A wet wheel (+0x1d0) clears +0x19a at 0x100cc01c before
+        // the aggregate counts it. Dry blown tires still count.
+        if gw.submerged {
+            v.wheel_skidding[i] = false;
+        } else if !latched_this_step {
+            let spin = if i >= 2 {
+                rear_wheel_omega * radii[i]
+            } else {
+                0.
+            };
+            v.wheel_skidding[i] = wheel_slip(v.wheel_skidding[i], v_loc_x, v_loc_z, spin);
         }
 
         // Exact 0x100ccf4d..0x100ccf7a (P3): surface rr < 1e-5 defaults to 1.0; submerged or blown wheel applies 20x (400x total)
@@ -2026,11 +2459,6 @@ fn integrate_vehicle(
         }
         torque_pass2_body += torque;
     }
-    // 0x10067d74..0x10067e40: retain individual latches below the
-    // threshold but suppress tire audio and marks at rest.
-    v.skidding = v.velocity.length_squared() >= 1.0
-        && v.wheel_skidding.iter().filter(|&&skid| skid).count() >= 2;
-
     let spd_mag = v.velocity.length();
     let f_drag = -v.velocity * (v.spec.coef_drag * spd_mag);
     force_pass2 += f_drag;
@@ -2070,20 +2498,40 @@ fn integrate_vehicle(
         v.velocity = v.velocity.normalize() * (prev_speed * 0.8);
     }
 
+    v.update_tire_audio(right_front_surface);
+
     // The velocity-proportional rear brake (0x100ccd20) produces no force
     // at rest. Allow static hold on the 15.8 degree Tube deck with both
     // rear tires planted. Preserve the idle limit and the first tire strike.
+    // A yaw-free hold requires both sides of the axle to resist
+    // their share of gravity. Use this tick's suspension load and surface
+    // at each tire, capped by the corresponding damaged brake torque.
+    let demand = 0.5 * v.spec.mass_kg * GRAVITY * fwd_world.y.abs();
     let parking = input.handbrake
-        && brake_health > 0.0
-        && grounded_wheels[2].is_some()
-        && grounded_wheels[3].is_some();
-    let min_normal_y = if parking { 0.95 } else { 0.965 };
+        && brake_health > 0.
+        && (2..4).all(|i| {
+            grounded_wheels[i].is_some_and(|gw| {
+                let brake = 1000.0 * v.spec.brakes_force * brake_health / radii[i];
+                let grip = gw.f_grip_lat * grade_grip(gw.normal_y);
+                brake.min(grip) >= demand
+            })
+        });
+    // Keep the parked-car stabilizer, but allow a driver releasing the
+    // handbrake to coast on grades beyond near-level contact jitter.
+    let coasting = v.is_player && (was_braking || v0.with_y(0.).length_squared() > 0.01 * 0.01);
+    let min_normal_y = if parking {
+        0.95
+    } else if coasting {
+        0.999
+    } else {
+        0.965
+    };
     if wheels_on_ground >= 3
         && was_grounded
         && !v.destroyed
         && input.throttle <= 0.0
-        && input.brake <= 0.0
-        && (!input.handbrake || parking)
+        // Pressing the service brake as well must not defeat parking hold.
+        && (parking || (!input.handbrake && input.brake <= 0.0))
         && v.no2_timer <= 0.0
         && up_world.y > 0.95
         && v0.length_squared() < 0.64
@@ -2104,14 +2552,7 @@ fn integrate_vehicle(
     let previous_position = v.position;
     let previous_rotation = v.rotation;
     let cg_next = cg_world + v_mid * dt;
-    let dq = Quat::from_xyzw(w_mid.x, w_mid.y, w_mid.z, 0.0) * v.rotation * (0.5 * dt);
-    v.rotation = Quat::from_xyzw(
-        v.rotation.x + dq.x,
-        v.rotation.y + dq.y,
-        v.rotation.z + dq.z,
-        v.rotation.w + dq.w,
-    )
-    .normalize();
+    v.rotation = integrate_rotation(v.rotation, w_mid, dt);
 
     v.position = cg_next - v.rotation * v.spec.cg_local;
 
@@ -2141,7 +2582,8 @@ fn integrate_vehicle(
 
     // The recovery ray may only include decks crossed from above. On an
     // ascent (or a short descent), only terrain can require deep recovery.
-    let floor = if previous_position.y - v.position.y > 1.15 && v.velocity.y < 0.0 {
+    const MAX_DEPTH: f32 = 1.15;
+    let floor = if previous_position.y - v.position.y > MAX_DEPTH && v.velocity.y < 0.0 {
         world
             .sample_ground_below(v.position, previous_position.y)
             .height
@@ -2151,14 +2593,35 @@ fn integrate_vehicle(
             .sample_height(v.position.x, v.position.z)
             .unwrap_or_default()
     };
-    if v.position.y < floor - 1.15 {
-        v.position.y = floor - 0.25;
+    #[cfg(test)]
+    {
+        v.contact_sample.uncorrected_depth = floor - v.position.y;
+    }
+    let recovery_height = floor - 0.25;
+    if !was_grounded
+        && bottomed_out_wheels == 4
+        && previous_position.y >= recovery_height
+        && v.position.y < recovery_height
+    {
+        // A flat landing has exhausted the travel on both axles. Stop
+        // sinking before all four saturated springs can launch the car.
+        v.position.y = recovery_height;
+        v.velocity.y = v.velocity.y.max(0.);
+    } else if v.position.y < floor - MAX_DEPTH {
+        // When springs are already supporting the chassis, correct only
+        // the excess penetration. Resetting to 25 cm here displaced a
+        // loaded car by almost a metre in one step on a rising bank.
+        v.position.y = if v.grounded || corner_hit {
+            floor - MAX_DEPTH
+        } else {
+            recovery_height
+        };
         if v.velocity.y < 0.0 {
             v.velocity.y = -v.velocity.y * 0.20;
         }
     }
 
-    let (yaw, pitch, roll) = v.rotation.to_euler(glam::EulerRot::YXZ);
+    let (yaw, pitch, roll) = vehicle_angles(v.rotation);
     v.yaw = yaw;
     v.pitch = pitch;
     v.roll = roll;
@@ -2190,6 +2653,7 @@ fn integrate_vehicle(
         }
     }
 
+    v.resolve_roof(world);
     v.speed_mps = Vec3::new(v.velocity.x, 0.0, v.velocity.z).length();
     let signed_spd = v.velocity.dot(v.forward());
     v.wheel_spin = (v.wheel_spin + (signed_spd / v.spec.wheel_radius) * dt) % std::f32::consts::TAU;
@@ -2208,7 +2672,15 @@ pub fn resolve_vehicle_pair_with_iter(
     b: &mut VehicleState,
     pass: usize,
 ) -> Option<(f32, f32, f32)> {
-    resolve_vehicle_contact(a, b, pass, crate::FIXED_DT).map(|(impact, da, db, _)| (impact, da, db))
+    resolve_vehicle_contact(
+        a,
+        b,
+        pass.min(IMPULSE_PASSES - 1),
+        crate::FIXED_DT,
+        std::cmp::Ordering::Equal,
+        None,
+    )
+    .map(|(impact, da, db, _)| (impact, da, db))
 }
 
 // 0x10102941..0x10102a35: remove the vertical arm in body space,
@@ -2226,16 +2698,125 @@ fn angular_response(v: &VehicleState, arm: Vec3, normal: Vec3) -> Vec3 {
     v.rotation * (torque / v.spec.inertia_col.max(Vec3::splat(1.0)))
 }
 
+const KICKS: [f32; 4] = [0.0, 1.6, 2.9, 4.7];
+pub(crate) const IMPULSE_PASSES: usize = KICKS.len();
+
+// Round a one-body projection on the grid of stored positions. The
+// smaller normal component gives finer steps in projected distance.
+// Compensate for rounding the larger component before rounding it out.
+fn project_supported(pos: Vec3, n: Vec3, depth: f32, row: Option<Vec3>) -> Vec3 {
+    let mut target = pos + n * depth;
+    let (major, minor) = if n.x.abs() >= n.z.abs() {
+        (0, 2)
+    } else {
+        (2, 0)
+    };
+    let required = |fixed: usize, adjust: usize, value: f32| {
+        let moved = f64::from(value) - f64::from(pos[fixed]);
+        // The depth was rounded to f32 after projecting and normalizing.
+        // Round it outward before subtracting almost equal displacements.
+        let residual = f64::from(depth.next_up()) - moved * f64::from(n[fixed]);
+        f64::from(pos[adjust]) + residual / f64::from(n[adjust])
+    };
+    let outward = |axis: usize, exact: f64| {
+        let rounded = exact as f32;
+        if (f64::from(rounded) - exact) * f64::from(n[axis]) >= 0. {
+            rounded
+        } else if n[axis] > 0. {
+            rounded.next_up()
+        } else {
+            rounded.next_down()
+        }
+    };
+    // When both coordinates are on the coarse grid, even three
+    // neighbouring projections can each waste most of a minor spacing.
+    // Search up to four steps either way there, stopping once the error
+    // fits the finer grid's ~0.1 mm budget. At a 10:1 axis ratio each
+    // extra major spacing costs up to ten sideways steps.
+    let spacing = |v: f32| v.abs().next_up() - v.abs();
+    let major_step = spacing(target[major]);
+    let minor_step = spacing(target[minor]);
+    let coarse = major_step.min(minor_step) >= 0.0002;
+    let reach = if coarse { 4 } else { 1 };
+
+    if n[minor] != 0. {
+        // The nearest major coordinate can already require half the
+        // axis ratio in minor steps. Cap this extra allowance so nearly
+        // axial normals cannot cause unbounded sideways jumps.
+        let ratio = n[major].abs() / n[minor].abs();
+        // Along a shared row normal, chasing a fraction of one
+        // minor spacing can steer every supported body sideways by
+        // another major step times the axis ratio. Keep the closest
+        // feasible major point there. Retain the tighter error budget
+        // for skew projections that have to share the remaining slack.
+        let aligned = row.is_some_and(|forward| forward.dot(n).abs() < 1e-5);
+        let tolerance = f64::from(minor_step)
+            * if aligned && ratio >= 22. {
+                1.
+            } else {
+                ((f64::from(ratio) - 22.) / 8.).clamp(if coarse { 0.4 } else { 0.75 }, 1.)
+            };
+        let limit = ((10 * reach + 5) as f32).max((ratio * 0.5).min(32.)) * major_step + minor_step;
+        let mut best = f64::INFINITY;
+        let mut candidate = target;
+        let mut lo = target[major];
+        let mut hi = lo;
+        // Step in representable coordinates. Spacing can change at a power of two.
+        for k in 0..=2 * reach {
+            let value = if k == 0 {
+                lo
+            } else if k % 2 == 1 {
+                lo = lo.next_down();
+                lo
+            } else {
+                hi = hi.next_up();
+                hi
+            };
+            let exact = required(major, minor, value);
+            if (exact - f64::from(target[minor])).abs() > f64::from(limit) {
+                continue;
+            }
+            let rounded = outward(minor, exact);
+            let excess = (f64::from(rounded) - exact).abs();
+            // Near an integer grid ratio, consecutive candidates can
+            // differ only by the error in the f32 contact normal. Prefer
+            // the nearby point over chasing a fraction of a spacing.
+            if excess + f64::from(minor_step) * 0.001 < best {
+                best = excess;
+                candidate[major] = value;
+                candidate[minor] = rounded;
+                // Prefer the nearest acceptable coordinate to limit lateral drift.
+                // Above the sideways allowance, taking another major
+                // step to improve a few micrometres of clearance can
+                // accumulate centimetres of lateral travel per sweep.
+                if best <= tolerance {
+                    break;
+                }
+            }
+        }
+        if best.is_finite() {
+            return candidate;
+        }
+    }
+    target[major] = outward(major, required(minor, major, target[minor]));
+    target
+}
+
 pub(crate) fn resolve_vehicle_contact(
     a: &mut VehicleState,
     b: &mut VehicleState,
     pass: usize,
     dt: f32,
+    support_order: std::cmp::Ordering,
+    support_forward: Option<Vec3>,
 ) -> Option<(f32, f32, f32, bool)> {
-    const KICKS: [f32; 4] = [0.0, 1.6, 2.9, 4.7];
-    let pass = pass.min(3);
-    let ca = a.position + a.rotation * a.spec.bbox_center;
-    let cb = b.position + b.rotation * b.spec.bbox_center;
+    if a.mission_hidden || b.mission_hidden {
+        return None;
+    }
+    let offset_a = a.rotation * a.spec.bbox_center;
+    let offset_b = b.rotation * b.spec.bbox_center;
+    let ca = a.position + offset_a;
+    let cb = b.position + offset_b;
     let delta = cb - ca;
     let max_reach = a.spec.bounding_radius + b.spec.bounding_radius;
     if delta.length_squared() >= max_reach * max_reach {
@@ -2243,6 +2824,10 @@ pub(crate) fn resolve_vehicle_contact(
     }
 
     let axes = |v: &VehicleState| [v.rotation * Vec3::X, v.up(), v.forward()];
+    // Subtract the stored origins before projecting onto horizontal axes.
+    // Rounding both offset centres at map scale can turn a legal gap
+    // into a contact when one of the two cars is rolled.
+    let local_delta = (b.position - a.position) + (offset_b - offset_a);
     let aa = axes(a);
     let ba = axes(b);
     let extents = |v: &VehicleState| {
@@ -2264,13 +2849,54 @@ pub(crate) fn resolve_vehicle_contact(
     // Measure how far an XZ translation must go to clear each axis.
     let mut min_pen = f32::INFINITY;
     let mut n = Vec3::X;
+    let precise_overlap = |axis: glam::DVec3| {
+        let radius = |basis: [Vec3; 3], half: Vec3| {
+            let projected = basis.map(|v| v.as_dvec3().dot(axis).abs());
+            glam::DVec3::from_array(projected).dot(half.as_dvec3())
+        };
+        let separation = b.position.as_dvec3() - a.position.as_dvec3()
+            + (offset_b.as_dvec3() - offset_a.as_dvec3());
+        radius(aa, ah) + radius(ba, bh) - separation.dot(axis).abs()
+    };
+    let parallel = aa[2].cross(ba[2]).length_squared() < 1e-10;
+    // A tilted edge can alternate between the two side normals on
+    // repeated compressions. Limit the shared side plane to nearly
+    // parallel upright cars abreast, never stacked or inverted bodies.
+    let skew = !parallel
+        && aa[2].dot(ba[2]).abs() > 0.999
+        && aa[1].y.min(ba[1].y) > 0.99
+        && local_delta.y.abs() < ah.y.min(bh.y)
+        && (aa[0].y != 0. || ba[0].y != 0. || support_forward.is_some());
+    let pitched = aa[2].y.abs() > 1e-5 || ba[2].y.abs() > 1e-5;
+    let rolled_neighbors = parallel && aa[0].y != 0. && ba[0].y != 0.;
+    let supported = support_order != std::cmp::Ordering::Equal;
     let edge_axes = aa.into_iter().flat_map(|x| ba.map(|y| x.cross(y)));
     for axis in aa.into_iter().chain(ba).chain(edge_axes) {
         if axis.length_squared() < 1e-10 {
             continue;
         }
-        let dist = delta.dot(axis);
-        let overlap = radius(aa, ah, axis) + radius(ba, bh, axis) - dist.abs();
+        let dist = if axis.y == 0. || rolled_neighbors || supported {
+            local_delta
+        } else {
+            delta
+        }
+        .dot(axis);
+        // Supported projections have no separation padding. Subtract
+        // before rounding the projected radii and centre distance, or a
+        // sub-ULP underestimate can leave the two faces overlapping.
+        let extent = radius(aa, ah, axis) + radius(ba, bh, axis);
+        let overlap = extent - dist.abs();
+        // Rechecks with equal support must also respect a sub-ULP gap.
+        // Otherwise the first impulse on the next tick kicks a clear pair.
+        let overlap = if supported
+            || ((axis.y == 0. || rolled_neighbors) && overlap.abs() <= 8. * f32::EPSILON * extent)
+            || (skew && overlap.abs() <= 0.0005 * axis.length())
+        {
+            let axis = axis.as_dvec3();
+            precise_overlap(axis) as f32
+        } else {
+            overlap
+        };
         if overlap <= 0.0 {
             return None;
         }
@@ -2281,10 +2907,47 @@ pub(crate) fn resolve_vehicle_contact(
             n = horizontal * (dist.signum() / len);
         }
     }
-    // A sub-millimetre clearance prevents f32 rounding at large world XZ from
-    // turning a fully separated free pair into a retry.
-    let pen = min_pen + 0.0005;
-    let kick_dir = (a.position - b.position).normalize_or(-n);
+    // Roof correction can invalidate a tilted separating face after
+    // the last sweep. Project abreast rolled cars to the horizontal
+    // support plane, independent of the subsequent vertical drop.
+    let contact_normal = n;
+    let abreast = skew && n.dot(aa[2]).abs() < 0.35 && n.dot(ba[2]).abs() < 0.35;
+    if abreast {
+        // Preserve the upright side of a row, falling back to the
+        // bisector for two rolled neighbours without a shared heading.
+        // Impulses and angular response still use the SAT normal.
+        // Use the moving body's horizontal heading from first contact.
+        // Crossing with Y below discards pitch, even on a bank.
+        let forward = if a.spec.locomotion == ChassisLocomotion::TurretBunker {
+            ba[2]
+        } else if b.spec.locomotion == ChassisLocomotion::TurretBunker {
+            aa[2]
+        } else if let Some(row) = support_forward.filter(|row| {
+            // Unequal yaw makes the bisector consume slack needed by
+            // the next car. Use the supporting heading when it lies
+            // between the two nearly parallel longitudinal axes.
+            let side = Vec3::Y.cross(*row);
+            let (a, b) = (side.dot(aa[2]), side.dot(ba[2]));
+            aa[2].dot(*row).abs().min(ba[2].dot(*row).abs()) > 0.999
+                && (a * b * aa[2].dot(ba[2]) <= 0. || a.abs().min(b.abs()) < 1e-6)
+        }) {
+            row
+        } else if aa[0].y == 0. {
+            aa[2]
+        } else if ba[0].y == 0. {
+            ba[2]
+        } else {
+            aa[2] + ba[2] * aa[2].dot(ba[2]).signum()
+        };
+        let side = Vec3::Y.cross(forward).normalize_or(n);
+        n = side * side.dot(n).signum();
+    }
+    if abreast || (supported && (pitched || (rolled_neighbors && n.dot(aa[2]).abs() < 0.00001))) {
+        // project_supported compares the displacement dotted with n.
+        // Dividing by its rounded squared length can undershoot.
+        min_pen = precise_overlap(n.as_dvec3()) as f32;
+    }
+    let kick_dir = (a.position - b.position).normalize_or(-contact_normal);
 
     let inverse_mass = |v: &VehicleState| {
         if v.spec.locomotion == ChassisLocomotion::TurretBunker {
@@ -2300,9 +2963,50 @@ pub(crate) fn resolve_vehicle_contact(
         return None;
     }
 
-    a.position -= n * (pen * (inv_a / inv_sum));
-    b.position += n * (pen * (inv_b / inv_sum));
+    // During position-only sweeps, move the farther body away from
+    // the supported one instead of pushing the latter back into its chain.
+    #[cfg(test)]
+    let ids = [a.id, b.id];
+    let translate = |car: &mut VehicleState, dir: Vec3, amount: f32| {
+        #[cfg(test)]
+        let before = car.position;
+        if supported {
+            car.position = project_supported(car.position, dir, amount, support_forward);
+        } else {
+            car.position += dir * amount;
+        }
+        #[cfg(test)]
+        {
+            let requested = dir.as_dvec3() * f64::from(amount);
+            car.contact_sample.pair_translation += requested;
+            if let Some(steps) = &mut car.pair_steps {
+                steps.push(PairStep {
+                    other: ids[usize::from(car.id == ids[0])],
+                    supported,
+                    requested,
+                    nearest: (before + dir * amount).as_dvec3() - before.as_dvec3(),
+                    stored: car.position.as_dvec3() - before.as_dvec3(),
+                });
+            }
+        }
+    };
+    match support_order {
+        std::cmp::Ordering::Less => translate(b, n, min_pen),
+        std::cmp::Ordering::Greater => translate(a, -n, min_pen),
+        std::cmp::Ordering::Equal => {
+            let pen = min_pen + 0.0005;
+            translate(a, -n, pen * (inv_a / inv_sum));
+            translate(b, n, pen * (inv_b / inv_sum));
+        }
+    }
 
+    // A chain can still overlap after the four impulse passes. Further
+    // projections must not add kicks, cutter damage or angular momentum.
+    if pass >= IMPULSE_PASSES {
+        return Some((0., 0., 0., false));
+    }
+
+    let n = contact_normal;
     // Exact OBB contact point around bbox_center without 0.0.signum() corner-snapping on head-on/T-bone hits
     let ca_post = a.position + a.rotation * a.spec.bbox_center;
     let cb_post = b.position + b.rotation * b.spec.bbox_center;
@@ -2396,10 +3100,10 @@ pub(crate) fn resolve_vehicle_contact(
     // 0x101a13b4..0x101a13ea: cutter damage = WDF Damages * dt.
     // This contact weapon works even below the ram threshold.
     if cuts_a {
-        dmg_to_a += b.contact_damage_bonus * dt;
+        dmg_to_a += b.contact_damage_bonus * dt * a.damage_scale;
     }
     if cuts_b {
-        dmg_to_b += a.contact_damage_bonus * dt;
+        dmg_to_b += a.contact_damage_bonus * dt * b.damage_scale;
     }
     a.apply_damage(dmg_to_a, a.id ^ b.id);
     b.apply_damage(dmg_to_b, b.id ^ (a.id << 1));
@@ -2416,4 +3120,1535 @@ pub(crate) fn resolve_vehicle_contact(
     }
 
     Some((impact, dmg_to_a, dmg_to_b, cuts_a || cuts_b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FIXED_DT;
+    use i82_formats::mrm::{MrmBounds, MrmTerrain, MrmTile};
+
+    fn ramp_world(setup: impl FnOnce(&mut MrmTerrain)) -> Option<SimWorld> {
+        use i82_formats::ascii::{decode_i82_text, parse_msa};
+        use i82_vfs::{LocalDirProvider, VfsProvider};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return None;
+        }
+        let vfs = LocalDirProvider::open(dir).unwrap();
+        let mut msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m10.msa").unwrap())).unwrap();
+        // Hold the SBX placement and elevation fixed. Force the underlying
+        // texture IDs because the supplied terrain has no SL quadrants.
+        msa.roads.clear();
+        msa.objects
+            .retain(|p| p.file.eq_ignore_ascii_case("a_eramp1.stf"));
+        let mut terrain = MrmTerrain::parse(&vfs.read_bytes(&msa.terrain_file).unwrap()).unwrap();
+        setup(&mut terrain);
+        let world = SimWorld::from_arena("m10.msa", &msa, terrain, &vfs);
+        assert_eq!(world.mesh_colliders.len(), 1);
+        assert_eq!(world.mesh_colliders[0].floor_tris.len(), 10);
+        Some(world)
+    }
+
+    fn split_ramp(swap: bool, second: &str) -> Option<SimWorld> {
+        ramp_world(|terrain| {
+            terrain.textures[0].name = "tSL_test.bmp".into();
+            terrain.textures[1].name = second.into();
+            for tile in &mut terrain.tiles {
+                tile.texture_indices = [i32::from((tile.z0 >= 2176) != swap); 4];
+            }
+        })
+    }
+
+    #[test]
+    fn wave82_braking_seam() {
+        braking_seam(0.);
+    }
+
+    #[test]
+    fn wave83_diagonal_braking_seam() {
+        braking_seam(0.36);
+        braking_seam(-0.36);
+    }
+
+    fn aligned_ramp(swap: bool) -> Option<(SimWorld, Vec3)> {
+        aligned_material_ramp(swap, "tAS_test.bmp")
+    }
+
+    fn aligned_material_ramp(swap: bool, second: &str) -> Option<(SimWorld, Vec3)> {
+        let mut world = split_ramp(swap, second)?;
+        // Rigidly align the shared level edge with the terrain tile boundary.
+        let tris = &world.mesh_colliders[0].floor_tris;
+        let center = tris[8].a.midpoint(tris[9].c);
+        let downhill = tris[8].normal.with_y(0.).normalize();
+        let across = Vec3::Y.cross(downhill);
+        let origin = Vec3::new(center.x, center.y, 2176.);
+        let align = |p: Vec3| {
+            let d = p - center;
+            origin + Vec3::new(d.dot(across), d.y, d.dot(downhill))
+        };
+        let aligned = tris
+            .iter()
+            .map(|t| crate::mission::wave66::triangle(align(t.a), align(t.b), align(t.c)))
+            .collect();
+        world.mesh_colliders[0] =
+            crate::world::make_mesh_collider(None, "ramp".into(), true, aligned, vec![]).unwrap();
+        let tris = &world.mesh_colliders[0].floor_tris;
+        assert_eq!(tris[8].a, tris[6].b);
+        assert_eq!(tris[9].c, tris[6].c);
+        assert_eq!(tris[8].a.z, 2176.);
+        assert_eq!(tris[9].c.z, 2176.);
+        Some((world, origin))
+    }
+
+    fn seam_probe(
+        world: &SimWorld,
+        origin: Vec3,
+        swap: bool,
+        car: &VehicleState,
+        i: usize,
+    ) -> (bool, f32, f32, u8) {
+        let tris = &world.mesh_colliders[0].floor_tris;
+        let r = car.spec.wheel_radii()[i];
+        let hub = car.position + car.rotation * car.spec.wheel_offsets[i];
+        let probe = hub - car.up() * (r + car.spec.rest_droops()[i]);
+        let c = world.wheel_contact(hub - car.up() * r + car.up() * (0.2 * r), probe);
+        let steep = probe.z < 2176.;
+        let normal = tris[if steep { 8 } else { 6 }].normal;
+        let height = origin.y - (probe - origin).with_y(0.).dot(normal) / normal.y;
+        assert!(c.on_driveable_prop && c.height > probe.y && c.damage_per_sec == 0.);
+        assert!(c.normal.distance(normal) < 0.000002);
+        let expected = if steep != swap {
+            (1., 0., 10)
+        } else {
+            (2.1, 0.01, 1)
+        };
+        assert_eq!(
+            (c.friction, c.rolling_resistance, c.surface_index),
+            expected
+        );
+
+        let error = (height - c.height).abs();
+        println!(
+            "wheel {i} z {} y {} err {error} surface {} normal {} prop {} comp {}",
+            probe.z,
+            c.height,
+            c.surface_index,
+            c.normal.distance(normal),
+            c.on_driveable_prop,
+            c.height - probe.y
+        );
+        (steep, c.height, error, c.surface_index)
+    }
+
+    #[test]
+    fn wave87_airborne_right_front_audio() {
+        crest_audio(false);
+    }
+
+    #[test]
+    fn wave88_oil_slick_crest_audio() {
+        crest_audio(true);
+    }
+
+    #[test]
+    fn wave90_tire_audio_thresholds() {
+        for sign in [-1., 1.] {
+            assert!(!wheel_slip(false, sign * 5., 0., 0.));
+            assert!(wheel_slip(false, sign * 5_f32.next_up(), 0., 0.));
+            assert!(!wheel_slip(true, 0., sign, sign * 6.));
+            assert!(wheel_slip(true, 0., sign, sign * 6_f32.next_up()));
+            assert!(wheel_slip(true, 0., sign, -sign * 2.));
+            assert!(!wheel_slip(false, 0., sign, -sign * 2.));
+            assert!(!wheel_slip(true, 0., sign, 0.));
+        }
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Test",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        for speed in [1_f32.next_down(), 1., 3., 3_f32.next_up()] {
+            // Include the vertical component in the speed gate.
+            car.velocity = Vec3::Y * speed;
+            for engine in [false, true] {
+                car.engine_running = engine;
+                for grounded in [false, true] {
+                    car.grounded = grounded;
+                    for latches in 0..=4 {
+                        car.wheel_skidding = std::array::from_fn(|i| grounded && i < latches);
+                        for surface in [Some(10), Some(1), None] {
+                            car.update_tire_audio(surface);
+                            let skid = grounded && latches >= 2 && speed >= 1.;
+                            assert_eq!(car.skidding, skid);
+                            assert_eq!(car.tire_audio.skid, if skid { surface } else { None });
+                            assert_eq!(
+                                car.tire_audio.road_noise,
+                                if grounded && !engine && speed > 3. {
+                                    surface
+                                } else {
+                                    None
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The right front is alone on the far side of both tile boundaries.
+    // Water is a synthetic audio type here. Submersion is a separate test.
+    fn tire_session() -> crate::SimSession {
+        use i82_formats::mrm::{GRID_TILES, MrmSurfaceTexture};
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let mut terrain = audit_world().terrain;
+        terrain.bounds.x1 = 64;
+        terrain.bounds.z1 = 64;
+        terrain
+            .tiles
+            .resize(GRID_TILES + 2, terrain.tiles[0].clone());
+        let mut materials = String::new();
+        for (id, name, friction) in [
+            ("OL", "Concrete", 0.3),
+            ("SL", "Ice", 1.),
+            ("DR", "Dirt", 1.7),
+            ("WT", "Water", 1.),
+        ] {
+            terrain.textures.push(MrmSurfaceTexture {
+                name: format!("t{id}_test.bmp"),
+            });
+            materials.push_str(&format!("Surface_Quality_Info {{\nId: {id}\nFriction: {friction}\nRolling_Resistance: 0.01\nDamage: 15\nSurface_Audio_Type: {name}\n}}\n"));
+        }
+        vfs.insert("terr_sq.def", materials);
+        let mut sim =
+            crate::SimSession::from_arena("flat.msa", &Default::default(), terrain, &vfs, None);
+        let i = sim.player_vehicle_index().unwrap();
+        let car = &mut sim.vehicles[i];
+        car.spec = VehiclePhysicsSpec::fallback_muscle();
+        car.reset_at(Vec3::new(32., 0., 32.), Quat::IDENTITY);
+        car.engine_running = true;
+        sim
+    }
+
+    #[test]
+    fn wave98_wheel_material_does_not_burn_armor() {
+        let mut sim = tire_session();
+        let i = sim.player_vehicle_index().unwrap();
+        let car = &mut sim.vehicles[i];
+        car.velocity = Vec3::Z * 12.;
+        car.speed_mps = 12.;
+        let before = car.armor;
+        assert_eq!(sim.world.sample_ground(car.position).damage_per_sec, 15.);
+        let ev = step_vehicle(car, VehicleInput::default(), &sim.world, FIXED_DT);
+        assert!(car.grounded && car.contact_sample.wheel_n > 0.);
+        assert_eq!(ev.surface_damage, 0.);
+        assert_eq!(car.armor, before);
+    }
+
+    #[test]
+    fn wave92_player_tire_material_and_teardown() {
+        use i82_formats::mrm::GRID_TILES;
+        let mut sim = tire_session();
+        let i = sim.player_vehicle_index().unwrap();
+        let names = ["Paved-Road", "Ice", "Packed-Dirt", "Water"];
+        let silence = TireAudio::default();
+        // Retain the same vehicle, latches and previous cue across every
+        // change, including both loops active on entry to a null tile.
+        for (engine, handbrake) in [
+            (false, true),
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+        ] {
+            for material in [Some(0), Some(1), Some(2), Some(3), None, Some(2)] {
+                let tile = &mut sim.world.terrain.tiles[GRID_TILES];
+                tile.grid_dim = if material.is_some() { 2 } else { 0 };
+                tile.texture_indices.fill(material.unwrap_or(0));
+                let car = &mut sim.vehicles[i];
+                car.velocity = Vec3::Z * 12.;
+                let toggle_engine = engine != car.engine_running;
+                step_vehicle(
+                    car,
+                    VehicleInput {
+                        toggle_engine,
+                        handbrake,
+                        ..Default::default()
+                    },
+                    &sim.world,
+                    FIXED_DT,
+                );
+                assert_eq!(car.engine_running, engine);
+                assert!(car.grounded && !car.in_water);
+                assert_eq!(car.skidding, handbrake);
+                let surface = material.map(|m| {
+                    assert_eq!(
+                        sim.world.surface_def(car.surface_index).unwrap().name,
+                        names[m as usize]
+                    );
+                    car.surface_index
+                });
+                assert_eq!(
+                    sim.player_tire_audio(),
+                    TireAudio {
+                        skid: surface.filter(|_| handbrake),
+                        road_noise: surface.filter(|_| !engine),
+                    }
+                );
+            }
+        }
+        let live = sim.player_tire_audio();
+        assert!(live.skid.is_some() && live.road_noise.is_some());
+        sim.vehicles[i].mission_hidden = true;
+        assert_eq!(sim.player_tire_audio(), silence);
+        sim.vehicles[i].mission_hidden = false;
+        assert_eq!(sim.player_tire_audio(), live);
+        let car = &mut sim.vehicles[i];
+        assert!(car.apply_damage(car.armor + car.internal + 1., 4));
+        assert_eq!(car.tire_audio, silence);
+        assert_eq!(sim.player_tire_audio(), silence);
+        // Even stale replicated cues cannot restart a wreck's loops.
+        sim.vehicles[i].tire_audio = live;
+        assert_eq!(sim.player_tire_audio(), silence);
+    }
+
+    #[test]
+    fn wave92_player_tire_wet_transitions() {
+        let mut sim = tire_session();
+        let i = sim.player_vehicle_index().unwrap();
+        sim.vehicles[i].engine_running = false;
+        for (roll, wet, latches) in [
+            (0., false, [true; 4]),
+            (0.08, true, [true, false, true, false]),
+            (0., false, [true; 4]),
+            (-0.08, true, [false, true, false, true]),
+            (0., true, [false; 4]),
+            (0., false, [true; 4]),
+        ] {
+            sim.world.water_level = if wet { 0.02 } else { 0. };
+            // Reapply the same lateral load without resetting skid history.
+            let car = &mut sim.vehicles[i];
+            car.position = Vec3::new(32., 0., 32.);
+            car.rotation = Quat::from_rotation_z(roll);
+            car.angular_velocity = Vec3::ZERO;
+            car.prev_wheel_comp = [0.; 4];
+            car.velocity = Vec3::X * 12.;
+            step_vehicle(
+                car,
+                VehicleInput {
+                    handbrake: true,
+                    ..Default::default()
+                },
+                &sim.world,
+                FIXED_DT,
+            );
+            assert_eq!(car.in_water, wet);
+            assert_eq!(car.wheel_skidding, latches);
+            let surface = car.surface_index;
+            assert_eq!(
+                sim.player_tire_audio(),
+                TireAudio {
+                    skid: (latches != [false; 4]).then_some(surface),
+                    road_noise: Some(surface),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn wave93_tire_material_on_water_exit() {
+        use i82_formats::mrm::GRID_TILES;
+        let mut sim = tire_session();
+        let i = sim.player_vehicle_index().unwrap();
+        sim.vehicles[i].engine_running = false;
+        // Change the right-front tile on the same tick that the wheels
+        // leave the water. Cover a dry exit with and without renewed slip.
+        for (wet, lateral, material, name) in [
+            (false, true, 0, "Paved-Road"),
+            (false, true, 1, "Ice"),
+            (true, true, 2, "Packed-Dirt"),
+            (false, true, 1, "Ice"),
+            (true, true, 0, "Paved-Road"),
+            (false, false, 2, "Packed-Dirt"),
+            (false, true, 0, "Paved-Road"),
+        ] {
+            sim.world.terrain.tiles[GRID_TILES]
+                .texture_indices
+                .fill(material);
+            sim.world.water_level = if wet { 0.02 } else { 0. };
+            let car = &mut sim.vehicles[i];
+            car.position = Vec3::new(32., 0., 32.);
+            car.rotation = Quat::IDENTITY;
+            car.angular_velocity = Vec3::ZERO;
+            car.velocity = if lateral { Vec3::X } else { Vec3::Z } * 12.;
+            step_vehicle(car, VehicleInput::default(), &sim.world, FIXED_DT);
+            assert!(car.grounded && !car.engine_running);
+            assert_eq!(car.in_water, wet);
+            let skid = lateral && !wet;
+            assert_eq!(car.wheel_skidding, [skid; 4]);
+            let surface = car.surface_index;
+            assert_eq!(sim.world.surface_def(surface).unwrap().name, name);
+            assert_eq!(
+                sim.player_tire_audio(),
+                TireAudio {
+                    skid: skid.then_some(surface),
+                    road_noise: Some(surface),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn wave93_tire_carjack_and_respawn() {
+        use crate::{PlayerCommand, world::SpawnPoint};
+        use i82_formats::mrm::GRID_TILES;
+        let mut sim = tire_session();
+        let silence = TireAudio::default();
+        let i = sim.player_vehicle_index().unwrap();
+        let mut other = sim.vehicles[i].clone();
+        other.id = 99;
+        other.team = 1;
+        other.seat_driver(false, None);
+        other.reset_at(Vec3::new(42., 0., 32.), Quat::IDENTITY);
+        let j = sim.vehicles.len();
+        sim.vehicles.push(other);
+        sim.vehicle_weapons.push(vec![]);
+        sim.vehicle_specials.push(vec![]);
+        let switch = PlayerCommand {
+            vehicle: VehicleInput {
+                handbrake: true,
+                ..Default::default()
+            },
+            toggle_exit_enter: true,
+            ..Default::default()
+        };
+        for (index, tile) in [(i, GRID_TILES), (j, GRID_TILES + 1)] {
+            sim.world.terrain.tiles[tile]
+                .texture_indices
+                .fill(i32::from(index == j));
+            let car = &mut sim.vehicles[index];
+            // The handbrake can latch the rear wheels below the 5 m/s
+            // boarding limit, where pure lateral slip would release.
+            car.velocity = Vec3::Z * 4.5;
+            car.engine_running = false;
+            step_vehicle(car, switch.vehicle, &sim.world, FIXED_DT);
+            assert!(car.tire_audio.skid.is_some() && car.tire_audio.road_noise.is_some());
+            if index == i {
+                assert_eq!(sim.player_tire_audio(), sim.vehicles[i].tire_audio);
+                sim.step(FIXED_DT, &switch);
+                assert_eq!(sim.player_vehicle_index(), None);
+                assert_eq!(sim.player_tire_audio(), silence);
+            }
+        }
+        let ice = sim.vehicles[j].surface_index;
+        assert_eq!(sim.world.surface_def(ice).unwrap().name, "Ice");
+        assert_ne!(sim.vehicles[i].surface_index, ice);
+        assert_eq!(sim.player_tire_audio(), silence);
+        sim.pedestrian.position = sim.vehicles[j].position + Vec3::X * 2.;
+        sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
+        sim.step(FIXED_DT, &switch);
+        assert_eq!(sim.player_vehicle_index(), Some(j));
+        assert!(sim.vehicles[j].engine_running);
+        assert_eq!(
+            sim.player_tire_audio(),
+            TireAudio {
+                skid: Some(ice),
+                road_noise: None
+            }
+        );
+
+        sim.world.spawn_points = vec![SpawnPoint {
+            team: 1,
+            position: Vec3::new(54., 0., 32.),
+            rotation: Quat::IDENTITY,
+        }];
+        let car = &mut sim.vehicles[j];
+        car.engine_running = false;
+        car.velocity = Vec3::X * 12.;
+        step_vehicle(car, VehicleInput::default(), &sim.world, FIXED_DT);
+        let live = car.tire_audio;
+        assert_eq!(
+            live,
+            TireAudio {
+                skid: Some(ice),
+                road_noise: Some(ice)
+            }
+        );
+        assert!(car.apply_damage(car.armor + car.internal + 1., 4));
+        assert_eq!(car.tire_audio, silence);
+        assert_eq!(sim.player_tire_audio(), silence);
+        for manual in [false, true] {
+            let mut run = sim.clone();
+            run.vehicles[j].tire_audio = live;
+            assert_eq!(run.player_tire_audio(), silence);
+            if manual {
+                run.respawn_player_vehicle();
+            } else {
+                run.vehicles[j].respawn_timer = FIXED_DT;
+                run.step(FIXED_DT, &PlayerCommand::default());
+            }
+            assert_eq!(run.player_vehicle_index(), Some(j));
+            let car = &run.vehicles[j];
+            assert!(car.is_active() && car.engine_running && !car.skidding);
+            assert_eq!(car.wheel_skidding, [false; 4]);
+            assert_eq!(car.tire_audio, silence);
+            assert_eq!(run.player_tire_audio(), silence);
+        }
+    }
+
+    #[test]
+    fn wave94_tire_carjack_chain_and_wet_respawn() {
+        use crate::{PlayerCommand, world::SpawnPoint};
+        use i82_formats::mrm::GRID_TILES;
+        let mut sim = tire_session();
+        let first = sim.player_vehicle_index().unwrap();
+        let silence = TireAudio::default();
+        let switch = PlayerCommand {
+            toggle_exit_enter: true,
+            vehicle: VehicleInput {
+                handbrake: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut driver = first;
+        for (id, x, material, name) in [(98, 42., 1, "Ice"), (99, 54., 2, "Packed-Dirt")] {
+            let car = &mut sim.vehicles[driver];
+            car.engine_running = false;
+            car.velocity = Vec3::Z * 4.5;
+            step_vehicle(car, switch.vehicle, &sim.world, FIXED_DT);
+            let old = sim.player_tire_audio();
+            assert!(old.road_noise.is_some() && old.skid.is_some());
+            sim.world.water_level = 1.4;
+            sim.step(FIXED_DT, &switch);
+            assert!(sim.pedestrian.swimming && sim.player_vehicle_index().is_none());
+            assert_eq!(sim.player_tire_audio(), silence);
+            sim.world.water_level = 0.;
+            let mut target = sim.vehicles[first].clone();
+            target.id = id;
+            target.team = 1;
+            target.seat_driver(false, None);
+            target.reset_at(Vec3::new(x, 0., 32.), Quat::IDENTITY);
+            target.engine_running = false;
+            target.velocity = Vec3::Z * 4.5;
+            sim.world.terrain.tiles[GRID_TILES + 1]
+                .texture_indices
+                .fill(material);
+            step_vehicle(&mut target, switch.vehicle, &sim.world, FIXED_DT);
+            let surface = target.surface_index;
+            assert_eq!(sim.world.surface_def(surface).unwrap().name, name);
+            assert_ne!(old.skid, Some(surface));
+            assert_eq!(
+                target.tire_audio,
+                TireAudio {
+                    skid: Some(surface),
+                    road_noise: Some(surface)
+                }
+            );
+            assert!(target.occupied && !target.engine_running);
+            sim.pedestrian.position = target.position + Vec3::X * 2.;
+            sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
+            driver = sim.vehicles.len();
+            sim.vehicles.push(target);
+            sim.vehicle_weapons.push(vec![]);
+            sim.vehicle_specials.push(vec![]);
+            assert_eq!(sim.player_tire_audio(), silence);
+            sim.step(FIXED_DT, &switch);
+            assert_eq!(sim.player_vehicle_index(), Some(driver));
+            assert_eq!(
+                sim.player_tire_audio(),
+                TireAudio {
+                    skid: Some(surface),
+                    road_noise: None
+                }
+            );
+        }
+        // Swap the material under both live loops immediately before wrecking.
+        let car = &mut sim.vehicles[driver];
+        car.engine_running = false;
+        car.velocity = Vec3::X * 12.;
+        for material in [2, 1] {
+            sim.world.terrain.tiles[GRID_TILES + 1]
+                .texture_indices
+                .fill(material);
+            step_vehicle(car, VehicleInput::default(), &sim.world, FIXED_DT);
+            assert_eq!(
+                car.tire_audio,
+                TireAudio {
+                    skid: Some(car.surface_index),
+                    road_noise: Some(car.surface_index)
+                }
+            );
+        }
+        assert!(car.apply_damage(car.armor + car.internal + 1., 4));
+        assert_eq!(sim.player_tire_audio(), silence);
+        let tile = &mut sim.world.terrain.tiles[GRID_TILES + 1];
+        tile.heights.copy_from_slice(&[0, 160, 0, 160]);
+        tile.texture_indices.fill(3);
+        let position = Vec3::new(48., 1., 48.);
+        let ground = sim.world.sample_ground(position);
+        assert!(ground.normal.x.abs() > 0.04);
+        sim.world.water_level = ground.height + 0.25;
+        sim.world.spawn_points = vec![SpawnPoint {
+            team: 1,
+            position,
+            rotation: Quat::from_rotation_arc(Vec3::Y, ground.normal),
+        }];
+        for manual in [false, true] {
+            let mut run = sim.clone();
+            if manual {
+                run.respawn_player_vehicle();
+            } else {
+                run.vehicles[driver].respawn_timer = FIXED_DT;
+                run.step(FIXED_DT, &PlayerCommand::default());
+            }
+            assert_eq!(run.player_vehicle_index(), Some(driver));
+            assert_eq!(run.player_tire_audio(), silence);
+            let car = &mut run.vehicles[driver];
+            assert!(car.is_active() && car.engine_running && car.up().dot(ground.normal) > 0.999);
+            assert_eq!(car.wheel_skidding, [false; 4]);
+            car.velocity = Vec3::Z * 4.5;
+            car.engine_running = false;
+            step_vehicle(car, switch.vehicle, &run.world, FIXED_DT);
+            // A manual reset starts 8 cm up. The timed reset has already
+            // integrated one tick of suspension by the time step returns.
+            if manual {
+                assert!(car.in_water && !car.grounded);
+                assert_eq!(car.tire_audio, silence);
+                step_vehicle(car, switch.vehicle, &run.world, FIXED_DT);
+            }
+            assert!(car.in_water && car.grounded && !car.skidding);
+            let surface = car.surface_index;
+            assert_eq!(run.world.surface_def(surface).unwrap().name, "Water");
+            assert_eq!(
+                run.player_tire_audio(),
+                TireAudio {
+                    skid: None,
+                    road_noise: Some(surface)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn wave90_oil_audio_transition() {
+        let Some((world, origin)) = aligned_material_ramp(false, "tOL_test.bmp") else {
+            return;
+        };
+        let p = origin - Vec3::Z * 1.7;
+        let deck = world.sample_ground(p.with_y(55.));
+        let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal) * Quat::from_rotation_y(0.09);
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Test",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            p.with_y(deck.height),
+            rot,
+        );
+        car.velocity = rot * Vec3::new(1., 0., 36.);
+        for (surface, mu) in [(10, 1.), (1, 0.3)] {
+            for timer in [0., FIXED_DT, 4.5] {
+                for engine in [false, true] {
+                    for handbrake in [false, true] {
+                        let mut fork = car.clone();
+                        fork.engine_running = engine;
+                        fork.threats.oil_slick_timer = timer;
+                        step_vehicle(
+                            &mut fork,
+                            VehicleInput {
+                                handbrake,
+                                ..Default::default()
+                            },
+                            &world,
+                            FIXED_DT,
+                        );
+                        let rear = if timer > FIXED_DT { 0.3 } else { 1. };
+                        assert_eq!(fork.contact_sample.friction, [1., mu, rear, rear]);
+                        assert_eq!(fork.tire_audio.skid, handbrake.then_some(surface));
+                        assert_eq!(fork.tire_audio.road_noise, (!engine).then_some(surface));
+                    }
+                }
+            }
+            step_vehicle(
+                &mut car,
+                VehicleInput {
+                    handbrake: true,
+                    ..Default::default()
+                },
+                &world,
+                FIXED_DT,
+            );
+        }
+    }
+
+    #[test]
+    fn wave89_mapped_oil_at_right_front() {
+        let Some((world, origin)) = aligned_material_ramp(false, "tOL_test.bmp") else {
+            return;
+        };
+        assert_eq!(world.surface_def(1).unwrap().name, "Paved-Road");
+        let p = origin - Vec3::Z * 1.7;
+        let deck = world.sample_ground(p.with_y(55.));
+        let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal) * Quat::from_rotation_y(0.09);
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Test",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            p.with_y(deck.height),
+            rot,
+        );
+        car.velocity = rot * Vec3::new(1., 0., 36.);
+        let input = VehicleInput {
+            handbrake: true,
+            ..Default::default()
+        };
+        // On the second tick only WHRF has crossed. Fork at identical
+        // pre-step poses so rear grip cannot change which tile it samples.
+        for tick in 0..=1 {
+            let hub = car.position + car.rotation * car.spec.wheel_offsets[1];
+            let r = car.spec.wheel_radii()[1];
+            let probe = hub - car.up() * (r + car.spec.rest_droops()[1]);
+            let c = world.wheel_contact(hub - car.up() * (0.8 * r), probe);
+            assert!(c.on_driveable_prop && c.height > probe.y);
+            assert_eq!(probe.z >= 2176., tick == 1);
+            let (mu, audio) = if tick == 0 { (1., 10) } else { (0.3, 1) };
+            assert_eq!(
+                (c.friction, c.rolling_resistance, c.surface_index),
+                (mu, 0., audio)
+            );
+            for timer in [4.5, FIXED_DT] {
+                let mut slick = car.clone();
+                slick.threats.oil_slick_timer = timer;
+                step_vehicle(&mut slick, input, &world, FIXED_DT);
+                let rear = if timer > FIXED_DT { 0.3 } else { 1. };
+                assert_eq!(slick.threats.oil_slick_timer, timer - FIXED_DT);
+                assert_eq!(slick.contact_sample.friction, [1., mu, rear, rear]);
+                assert_eq!(slick.surface_index, audio);
+                assert!(slick.wheel_skidding[2] && slick.wheel_skidding[3]);
+            }
+            step_vehicle(&mut car, input, &world, FIXED_DT);
+            assert_eq!(car.contact_sample.friction, [1., mu, 1., 1.]);
+            assert_eq!(car.surface_index, audio);
+            println!(
+                "tick {tick} WHRF Z {} audio {audio} friction {:?}",
+                probe.z, car.contact_sample.friction
+            );
+        }
+    }
+
+    fn crest_audio(oil: bool) {
+        for swap in [false, true] {
+            let Some((mut world, origin)) = aligned_ramp(swap) else {
+                return;
+            };
+            let p = origin - Vec3::Z * 1.7;
+            let deck = world.sample_ground(p.with_y(55.));
+            let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal)
+                * Quat::from_rotation_y(0.09)
+                * Quat::from_rotation_x(-0.05)
+                * Quat::from_rotation_z(-0.10);
+            let mut car = VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                p.with_y(deck.height + 0.115),
+                rot,
+            );
+            car.velocity = Quat::from_rotation_arc(Vec3::Y, deck.normal) * Vec3::Z * 36.;
+            let input = VehicleInput {
+                handbrake: true,
+                ..Default::default()
+            };
+            for blown in [false, true] {
+                let mut car = car.clone();
+                car.wheel_blown[1] = blown;
+                let (near, far) = if swap { (1, 10) } else { (10, 1) };
+                for tick in 0..3 {
+                    let probes = std::array::from_fn::<_, 4, _>(|i| {
+                        let r = car.spec.wheel_radii()[i];
+                        let hub = car.position + car.rotation * car.spec.wheel_offsets[i];
+                        let probe = hub - car.up() * (r + car.spec.rest_droops()[i]);
+                        let c = world.wheel_contact(hub - car.up() * (0.8 * r), probe);
+                        (probe.z, c.height - probe.y, c.surface_index)
+                    });
+                    if tick == 1 {
+                        assert_eq!(probes.map(|p| p.2), [near, far, near, near]);
+                        assert_eq!(probes.map(|p| p.1 > 0.), [true, false, true, true]);
+                        if oil {
+                            // The rear +0x24c timers replace only their +0x170
+                            // materials. WHRF still supplies both audio cues.
+                            car.threats.oil_slick_timer = 4.5;
+                        }
+                        // Fork at the same seam with the other three wheels
+                        // lifted, or the WHRF terrain tile missing altogether.
+                        let mut jump = car.clone();
+                        jump.position.y += 1.;
+                        step_vehicle(&mut jump, input, &world, FIXED_DT);
+                        assert!(!jump.grounded && !jump.skidding);
+                        assert_eq!(jump.prev_wheel_comp, [0.; 4]);
+                        assert_eq!(jump.surface_index, near);
+
+                        let mut missing = car.clone();
+                        let bound = world.terrain.bounds.z1;
+                        world.terrain.bounds.z1 = 2176;
+                        step_vehicle(&mut missing, input, &world, FIXED_DT);
+                        world.terrain.bounds.z1 = bound;
+                        assert!(missing.grounded && missing.skidding);
+                        assert_eq!(missing.surface_index, near);
+                    }
+                    let mut dry = car.clone();
+                    dry.threats.oil_slick_timer = 0.;
+                    step_vehicle(&mut dry, input, &world, FIXED_DT);
+                    step_vehicle(&mut car, input, &world, FIXED_DT);
+                    if oil && tick == 1 {
+                        assert_eq!(car.contact_sample.loads, dry.contact_sample.loads);
+                        let road = if swap { 2.1 } else { 1. };
+                        assert_eq!(car.contact_sample.friction, [road, 0., 0.3, 0.3]);
+                        assert_eq!(dry.contact_sample.friction, [road, 0., road, road]);
+                        assert_eq!(car.surface_index, dry.surface_index);
+                        // Advance to the last oil tick at the same crest.
+                        car.threats.oil_slick_timer = FIXED_DT;
+                    } else if oil && tick == 2 {
+                        assert_eq!(car.threats.oil_slick_timer, 0.);
+                        assert_eq!(car.contact_sample.friction, dry.contact_sample.friction);
+                        assert!(car.contact_sample.friction[2..].iter().any(|&mu| mu > 0.3));
+                    }
+                    println!(
+                        "{swap} {tick} {probes:?} loads {:?} audio {} skid {:?}",
+                        car.contact_sample.loads, car.surface_index, car.wheel_skidding
+                    );
+                    assert_eq!(car.surface_index, if tick == 0 { near } else { far });
+                    if tick == 1 {
+                        assert!(car.grounded && car.skidding);
+                        assert_eq!(
+                            car.contact_sample.loads.map(|x| x > 0.),
+                            [true, false, true, true]
+                        );
+                        assert_eq!(car.wheel_skidding, [false, false, true, true]);
+                    } else if tick == 2 {
+                        assert!(car.contact_sample.loads[1] > 0.);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave86_both_rears_rebound_at_seam() {
+        for (swap, speed, crossing) in [(false, 36., 8), (true, 40., 7)] {
+            let Some((world, origin)) = aligned_ramp(swap) else {
+                return;
+            };
+            let p = origin - Vec3::Z * 1.7;
+            let deck = world.sample_ground(p.with_y(55.));
+            let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal) * Quat::from_rotation_y(0.09);
+            // Begin in compression. Let the springs rebound under braking
+            // without rewriting the suspension history between steps.
+            let mut car = VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                p.with_y(deck.height - 0.16),
+                rot,
+            );
+            car.velocity = rot * Vec3::new(1., 0., speed);
+            let input = VehicleInput {
+                brake: 0.8,
+                ..Default::default()
+            };
+            let crossings = [2, 1, crossing, crossing];
+            let mut previous = [None; 4];
+            let mut max_step = 0_f32;
+            let mut max_error = 0_f32;
+            for tick in 0..=crossing + 6 {
+                let mut surfaces = [0; 4];
+                for (i, expected) in crossings.into_iter().enumerate() {
+                    let (steep, height, error, surface) = seam_probe(&world, origin, swap, &car, i);
+                    assert_eq!(steep, tick < expected);
+                    if let Some(y) = previous[i].replace(height) {
+                        assert!(height < y);
+                        max_step = max_step.max(y - height);
+                    }
+                    max_error = max_error.max(error);
+                    surfaces[i] = surface;
+                }
+                let forward = car.forward();
+                let speed = car.velocity.dot(forward);
+                step_vehicle(&mut car, input, &world, FIXED_DT);
+                let sample = car.contact_sample;
+                let decel = (speed - car.velocity.dot(forward)) / FIXED_DT;
+                println!(
+                    "swap {swap} tick {tick} loads {:?} brakes {:?} omega {} slip {} decel {decel} audio {}",
+                    sample.loads,
+                    sample.brakes,
+                    car.angular_velocity.length(),
+                    car.velocity.dot(car.right()),
+                    car.surface_index
+                );
+                assert!(car.grounded && car.braking);
+                assert!(car.angular_velocity.length() < 1.5);
+                if tick > crossing {
+                    assert!(decel > 0. && car.velocity.dot(car.right()).abs() < 0.25);
+                }
+                assert_eq!(car.surface_index, surfaces[1]);
+                if tick == 1 {
+                    assert_ne!(surfaces[0], surfaces[1]);
+                    assert_eq!(surfaces[0], surfaces[3]);
+                }
+                for (i, load) in sample.loads.into_iter().enumerate() {
+                    let unloaded = i >= 2 && (1..=crossing).contains(&tick);
+                    assert_eq!(load == 0., unloaded);
+                    if unloaded || tick < crossings[i] {
+                        assert_eq!(sample.brakes[i], 0.);
+                    } else {
+                        assert!(sample.brakes[i] < 0.);
+                    }
+                }
+            }
+            assert!(max_error < 0.00001 && max_step < 0.28);
+            assert!(car.velocity.dot(car.right()).abs() < 0.03);
+            println!("swap {swap} max step {max_step} max error {max_error}");
+        }
+    }
+
+    #[test]
+    fn wave84_downhill_braking_seam() {
+        downhill_braking_seam(false);
+    }
+
+    #[test]
+    fn wave85_mirrored_downhill_braking_seam() {
+        downhill_braking_seam(true);
+    }
+
+    fn downhill_braking_seam(mirror: bool) {
+        let sign = if mirror { -1. } else { 1. };
+        let rear = if mirror { 2 } else { 3 };
+        // Choose the run-up on each material so the last spring rebounds
+        // across the seam without modifying compression history.
+        for (swap, distance, speed, ticks) in [(false, 2.7, 32., 19), (true, 1.8, 28., 17)] {
+            let Some((world, origin)) = aligned_ramp(swap) else {
+                return;
+            };
+            let p = origin - Vec3::Z * distance;
+            let deck = world.sample_ground(p.with_y(55.));
+            let rot =
+                Quat::from_rotation_arc(Vec3::Y, deck.normal) * Quat::from_rotation_y(sign * 0.54);
+            let mut car = VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                p.with_y(deck.height),
+                rot,
+            );
+            car.velocity = rot * Vec3::new(sign * 3., 0., speed);
+            let input = VehicleInput {
+                brake: 0.8,
+                ..Default::default()
+            };
+
+            let mut expected = if swap { [5, 2, 13, 10] } else { [7, 5, 15, 12] };
+            if mirror {
+                expected.swap(0, 1);
+                expected.swap(2, 3);
+            }
+            let recontact = expected[rear] + 1;
+            let switch = expected[1];
+            let mut previous = [None; 4];
+            let mut crossed = [None; 4];
+            let mut unloaded = vec![];
+            let mut max_error = 0_f32;
+            let mut max_step = 0_f32;
+            for tick in 0..ticks {
+                let mut surfaces = [0; 4];
+                for i in 0..4 {
+                    let (steep, height, error, surface) = seam_probe(&world, origin, swap, &car, i);
+                    if !steep {
+                        crossed[i].get_or_insert(tick);
+                    }
+                    assert_eq!(steep, crossed[i].is_none());
+                    if let Some(y) = previous[i].replace(height) {
+                        assert!(height < y);
+                        max_step = max_step.max(y - height);
+                    }
+                    surfaces[i] = surface;
+                    max_error = max_error.max(error);
+                }
+                let forward = car.forward();
+                let lateral = -car.right() * sign;
+                let slip = car.velocity.dot(lateral);
+                let mut coast = car.clone();
+                step_vehicle(&mut coast, VehicleInput::default(), &world, FIXED_DT);
+                let before = car.velocity.dot(forward);
+                let old = car.surface_index;
+                let events = step_vehicle(&mut car, input, &world, FIXED_DT);
+                assert!(car.braking && before > 4. && events.surface_damage == 0.);
+                let sample = car.contact_sample;
+                let decel = (before - car.velocity.dot(forward)) / FIXED_DT;
+                let lateral_decel = (slip - car.velocity.dot(lateral)) / FIXED_DT;
+
+                let brake = (coast.velocity - car.velocity).dot(forward) / FIXED_DT;
+                assert!(
+                    sample
+                        .loads
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &load)| i == rear || load > 0.)
+                );
+                if sample.loads[rear] == 0. {
+                    unloaded.push(tick);
+                }
+                // Above the 30 degree cutoff the wheels exert no service
+                // brake force. A rebound must still be silent below it.
+                for (i, force) in sample.brakes.into_iter().enumerate() {
+                    if crossed[i].is_some() && sample.loads[i] > 0. {
+                        assert!(force < 0.);
+                    } else {
+                        assert_eq!(force, 0.);
+                    }
+                }
+                if tick < expected[0].min(expected[1]) {
+                    assert!(brake.abs() < 0.0001 && decel < 0.);
+                } else {
+                    assert!(brake > 0.);
+                }
+                let loaded = if sample.loads[3] > 0. { 3 } else { 2 };
+                assert_eq!(car.surface_index, surfaces[1]);
+                if tick > 0 {
+                    assert_eq!(old != car.surface_index, tick == switch);
+                }
+                assert!(car.grounded && car.angular_velocity.length() < 1.5);
+                if tick < recontact {
+                    assert!(lateral_decel > 0.);
+                } else {
+                    assert!(slip.abs() < 0.05 && lateral_decel.abs() < 5.);
+                    assert!(decel > 0. && sample.loads[rear] > 0.);
+                }
+                if tick == expected[rear] || tick == recontact {
+                    assert_ne!(surfaces[2], surfaces[3]);
+                    assert_eq!(loaded, if mirror || tick == recontact { 3 } else { 2 });
+                }
+                println!(
+                    "run {swap} tick {tick} speed {before} decel {decel} brake {brake} lat {lateral_decel} slip {slip} audio {old} -> {} surfaces {surfaces:?} loads {:?} brakes {:?} omega {} comp {}",
+                    car.surface_index,
+                    sample.loads,
+                    sample.brakes,
+                    car.angular_velocity.length(),
+                    car.prev_wheel_comp[rear]
+                );
+            }
+            assert_eq!(crossed, expected.map(Some));
+            let start = if swap { 3 } else { 8 };
+            assert_eq!(unloaded, (start..recontact).collect::<Vec<_>>());
+            assert!(max_error < 0.00001 && max_step < 0.19);
+            println!(
+                "run {swap} unloaded {unloaded:?} crossings {crossed:?} max step {max_step} err {max_error}"
+            );
+        }
+    }
+
+    fn braking_seam(angle: f32) {
+        for swap in [false, true] {
+            let Some((world, origin)) = aligned_ramp(swap) else {
+                return;
+            };
+            let p = origin + Vec3::Z * 2.7;
+            let deck = world.sample_ground(p.with_y(55.));
+            let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal)
+                * Quat::from_rotation_y(std::f32::consts::PI + angle);
+            let mut car = VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                p.with_y(deck.height),
+                rot,
+            );
+            car.velocity = rot * Vec3::new(3., 0., 22.);
+            let input = VehicleInput {
+                brake: 0.8,
+                ..Default::default()
+            };
+            let mut crossed = [None; 4];
+            let mut previous_brake = [0.; 4];
+            let mut switched = None;
+            let mut last = [None; 4];
+            let mut max_step = 0_f32;
+            let mut max_error = 0_f32;
+            let mut unloaded = vec![];
+            let mut split_rebounds = 0;
+            for tick in 0..25 {
+                let mut surfaces = [0; 4];
+                for i in 0..4 {
+                    let (steep, height, error, surface) = seam_probe(&world, origin, swap, &car, i);
+                    if steep && crossed[i].is_none() {
+                        assert!(
+                            previous_brake[i] < 0.,
+                            "wheel {i} must be braking into the seam"
+                        );
+                        crossed[i] = Some(tick);
+                    }
+                    assert_eq!(steep, crossed[i].is_some());
+                    if let Some(y) = last[i].replace(height) {
+                        max_step = max_step.max((height - y).abs());
+                    }
+                    max_error = max_error.max(error);
+                    surfaces[i] = surface;
+                }
+                let forward = car.forward();
+                if tick == 5 && angle == 0. {
+                    // Give the rear springs a rebound stroke. Their probes
+                    // still touch the old material, but exert no force.
+                    let mut rebound = car.clone();
+                    rebound.prev_wheel_comp[2..].fill(0.5);
+                    step_vehicle(&mut rebound, input, &world, FIXED_DT);
+                    assert_eq!(rebound.contact_sample.loads[2..], [0.; 2]);
+                    assert!(rebound.contact_sample.loads[1] > 0.);
+                    assert_ne!(surfaces[1], surfaces[3]);
+                    assert_eq!(rebound.surface_index, surfaces[1]);
+                }
+                if surfaces[2] != surfaces[3] {
+                    // When the rear wheels straddle the break, unload just
+                    // the last one. Its probe still reports the other material.
+                    let mut rebound = car.clone();
+                    rebound.prev_wheel_comp[3] = 0.5;
+                    step_vehicle(&mut rebound, input, &world, FIXED_DT);
+                    let loads = rebound.contact_sample.loads;
+                    assert!(loads[..3].iter().all(|&load| load > 0.));
+                    assert_eq!(loads[3], 0.);
+                    assert_eq!(rebound.contact_sample.brakes[3], 0.);
+                    assert_eq!(rebound.surface_index, surfaces[1]);
+                    println!(
+                        "tick {tick} rear rebound audio {} loads {loads:?}",
+                        rebound.surface_index
+                    );
+                    split_rebounds += 1;
+                }
+                let lateral = -car.right();
+                let slip = car.velocity.dot(lateral);
+                let mut coast = car.clone();
+                step_vehicle(&mut coast, VehicleInput::default(), &world, FIXED_DT);
+                let before = car.velocity.dot(forward);
+                let old = car.surface_index;
+                let events = step_vehicle(&mut car, input, &world, FIXED_DT);
+                assert!(car.braking && before > 4. && events.surface_damage == 0.);
+                let sample = car.contact_sample;
+                if sample.loads.contains(&0.) {
+                    assert!(sample.loads[..3].iter().all(|&load| load > 0.));
+                    unloaded.push(tick);
+                }
+                previous_brake = sample.brakes;
+                assert_eq!(car.surface_index, surfaces[1]);
+                if tick > 0 && old != car.surface_index {
+                    assert!(switched.replace(tick).is_none());
+                }
+                // The steep plane exceeds the 30 degree longitudinal cutoff
+                // with either material. A loaded wheel still supplies lateral grip.
+                for (i, force) in sample.brakes.into_iter().enumerate() {
+                    if crossed[i].is_none() && sample.loads[i] > 0. {
+                        assert!(force < 0.);
+                    } else {
+                        assert_eq!(force, 0.);
+                    }
+                }
+                let decel = (before - car.velocity.dot(forward)) / FIXED_DT;
+                let lateral_decel = (slip - car.velocity.dot(lateral)) / FIXED_DT;
+                if tick == 0 {
+                    assert!(lateral_decel > 0.);
+                }
+                let brake = (coast.velocity - car.velocity).dot(forward) / FIXED_DT;
+                assert!(decel > 0. && car.velocity.dot(car.right()).abs() < 3.);
+                if sample.brakes.iter().any(|&f| f < 0.) {
+                    assert!(brake > 0.);
+                } else {
+                    assert_eq!(brake, 0.);
+                }
+                println!(
+                    "tick {tick} speed {before} decel {decel} brake {brake} lateral {lateral_decel} slip {} audio {} surfaces {surfaces:?} load {:?} forces {:?}",
+                    car.velocity.dot(-car.right()),
+                    car.surface_index,
+                    car.contact_sample.loads,
+                    car.contact_sample.brakes
+                );
+            }
+            println!(
+                "angle {angle} swap {swap} unloaded {unloaded:?} crossed {crossed:?} switched {switched:?} max_step {max_step} max_error {max_error}"
+            );
+            assert!(max_error < 0.00001 && max_step < 0.17);
+            let rear = if swap { 17 } else { 18 };
+            let expected = if angle > 0. {
+                assert_eq!(unloaded, if swap { vec![9, 10] } else { vec![7, 8, 9] });
+                [7, 5, rear + 2, rear]
+            } else if angle < 0. {
+                assert!(unloaded.is_empty());
+                [5, 7, 17, 19]
+            } else {
+                [5, 5, rear, rear]
+            };
+            assert_eq!(split_rebounds, if angle == 0. { 0 } else { 2 });
+            assert_eq!(crossed, expected.map(Some));
+            assert_eq!(switched, crossed[1]);
+        }
+    }
+
+    #[test]
+    fn wave81_ramp_seam() {
+        let Some(world) = split_ramp(false, "tAS_test.bmp") else {
+            return;
+        };
+        let p = Vec3::new(1771.8, 55., 2173.6);
+        let deck = world.sample_ground(p);
+        let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal) * Quat::from_rotation_y(-0.8);
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Test",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            p.with_y(deck.height),
+            rot,
+        );
+        let lateral = rot * Vec3::X;
+        car.velocity = lateral * 22.;
+        // These adjacent strips share a level edge. Evaluate both planes
+        // directly to check height independently of the barycentric probe.
+        let tris = &world.mesh_colliders[0].floor_tris;
+        let edge = tris[8].a;
+        assert_eq!(edge, tris[6].b);
+        assert_eq!(tris[9].c, tris[6].c);
+        let mut last = [None; 4];
+        let mut max_step = 0_f32;
+        let mut max_error = 0_f32;
+        let mut speed = 22.;
+        let mut max_drop = 0_f32;
+        for tick in 0..35 {
+            for (i, r) in car.spec.wheel_radii().into_iter().enumerate() {
+                let hub = car.position + car.rotation * car.spec.wheel_offsets[i];
+                let probe = hub - car.up() * (r + car.spec.rest_droops()[i]);
+                let c = world.wheel_contact(hub - car.up() * (0.8 * r), probe);
+                let paved = probe.z >= 2176.;
+                assert_eq!(paved, tick >= [5, 10, 18, 25][i]);
+                let material = if paved { (2.1, 0.01, 1) } else { (1., 0., 10) };
+                assert_eq!(
+                    (c.friction, c.rolling_resistance, c.surface_index),
+                    material
+                );
+                assert!(c.on_driveable_prop && c.damage_per_sec == 0. && c.height > probe.y);
+                let height = |n: Vec3| edge.y - (probe - edge).with_y(0.).dot(n) / n.y;
+                let steep = tris[8].normal;
+                let shallow = tris[6].normal;
+                let downhill = height(shallow) > height(steep);
+                assert_eq!(downhill, tick >= [19, 26, 9, 14][i]);
+                let normal = if downhill { shallow } else { steep };
+                assert!(c.normal.distance(normal) < 0.000002);
+                max_error = max_error.max((height(normal) - c.height).abs());
+                if let Some(y) = last[i].replace(c.height) {
+                    max_step = max_step.max((y - c.height).abs());
+                }
+                println!("tick {tick} wheel {i} {c:?}");
+            }
+            step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+            assert_eq!(car.prev_wheel_on_prop, [true; 4]);
+            assert_eq!(car.surface_index, if tick >= 10 { 1 } else { 10 });
+            let next = car.velocity.dot(lateral);
+            assert!(next < speed && next > 0.);
+            max_drop = max_drop.max(speed - next);
+            speed = next;
+            println!("tick {tick} speed {speed} audio {}", car.surface_index);
+        }
+        println!("peak height step {max_step} plane error {max_error} speed drop {max_drop}");
+        assert!(max_step < 0.11 && max_error < 0.0001 && max_drop < 0.9);
+        assert!((speed - 11.599204).abs() < 0.0001);
+    }
+
+    #[test]
+    fn wave80_ramp_wheel_material() {
+        let trial = |id: &str, mu, rr, audio| {
+            let world = ramp_world(|terrain| {
+                for texture in &mut terrain.textures {
+                    texture.name = format!("t{id}_test.bmp");
+                }
+            })?;
+            let pos = Vec3::new(1770., 55., 2176.);
+            let deck = world.sample_ground(pos);
+            println!("{id} deck {deck:?}");
+            assert!(deck.on_driveable_prop);
+            let rot = Quat::from_rotation_arc(Vec3::Y, deck.normal)
+                * Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+            let mut v = VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                pos.with_y(deck.height),
+                rot,
+            );
+            v.velocity = rot * Vec3::X * 15.;
+            let mut heights = [0.; 4];
+            for (i, r) in v.spec.wheel_radii().into_iter().enumerate() {
+                let hub = v.position + rot * v.spec.wheel_offsets[i];
+                let probe = hub - v.up() * (r + v.spec.rest_droops()[i]);
+                let contact = world.wheel_contact(hub - v.up() * (0.8 * r), probe);
+                println!("wheel {i} {contact:?}");
+                assert!(contact.on_driveable_prop);
+                assert_eq!(contact.surface_index, audio);
+                assert_eq!(
+                    (
+                        contact.friction,
+                        contact.rolling_resistance,
+                        contact.damage_per_sec
+                    ),
+                    (mu, rr, 0.)
+                );
+                heights[i] = contact.height;
+            }
+            for _ in 0..8 {
+                step_vehicle(&mut v, VehicleInput::default(), &world, FIXED_DT);
+
+                assert_eq!(v.prev_wheel_on_prop, [true; 4]);
+                assert_eq!(v.surface_index, audio);
+            }
+            println!("{id} lateral {} m/s", v.velocity.dot(rot * Vec3::X));
+            Some((heights, v.velocity.dot(rot * Vec3::X)))
+        };
+        let Some(ice) = trial("SL", 1., 0., 10) else {
+            return;
+        };
+        let asphalt = trial("AS", 2.1, 0.01, 1).unwrap();
+        assert_eq!(ice.0, asphalt.0);
+        assert!(ice.1 > asphalt.1);
+    }
+
+    #[test]
+    fn wave74_quaternion_rounding() {
+        // Creep4, second approach tick. Scalar normalization and
+        // left-associated products previously changed x and two angles.
+        let q = Quat::from_array(
+            [0xb8c5_4182, 0x32ab_67e4, 0x397c_9445, 0x3f80_0000].map(f32::from_bits),
+        );
+        let w0 = Vec3::from_array([0xbcf6_91e2, 0x36d6_41dd, 0x3d9d_dcab].map(f32::from_bits));
+        let w1 = Vec3::from_array([0xbd29_ab3e, 0, 0x3e39_f7bb].map(f32::from_bits));
+        let q = integrate_rotation(q, (w0 + w1) * 0.5, FIXED_DT);
+        assert_eq!(
+            q.to_array().map(f32::to_bits),
+            [0xb9a6_7ed6, 0x3298_1d33, 0x3a89_8826, 0x3f7f_fff6]
+        );
+        let (yaw, pitch, roll) = vehicle_angles(q);
+        assert_eq!(
+            [yaw, pitch, roll].map(f32::to_bits),
+            [0xb529_6308, 0xba26_7ed0, 0x3b09_8829]
+        );
+    }
+
+    fn audit_world() -> SimWorld {
+        let terrain = MrmTerrain {
+            version: 1,
+            bounds: MrmBounds {
+                x0: 0,
+                x1: 32,
+                z0: 0,
+                z1: 32,
+            },
+            textures: vec![],
+            tiles: vec![MrmTile {
+                x0: 0,
+                z0: 0,
+                x1: 32,
+                z1: 32,
+                detail_level: 0,
+                grid_dim: 2,
+                step: 32,
+                heights: vec![0; 4],
+                normal_indices: vec![0; 4],
+                diagonal_mask: 0,
+                tex_flip_u: 0,
+                tex_flip_v: 0,
+                tex_rotations: [0; 4],
+                texture_indices: [0; 4],
+                extra_flags: 0,
+                bounding_center: [16., 0., 16.],
+                bounding_radius: 23.,
+            }],
+            normal_count: 0,
+            normal_table: vec![],
+            splines: vec![],
+            spline_flags: vec![],
+        };
+        SimWorld::from_arena(
+            "flat",
+            &Default::default(),
+            terrain,
+            &i82_vfs::MemoryOverlayProvider::new(),
+        )
+    }
+
+    #[test]
+    fn wave62_rolling_inverted_upright_landing_audit() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let mut world = audit_world();
+        let bed = Vec3::new(16., 0., 16.);
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Landing",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            bed,
+            Quat::IDENTITY,
+        );
+        // At 56 m/s the wheel roll is guaranteed. The very same damage on
+        // the side, or 10,000 on the roof, cannot trip the wheel-only branch.
+        for (angle, y, speed, damage, suspension) in [
+            (0., -0.125, 56., 10080., 0.25),
+            (FRAC_PI_2, 1., 56., 10080., 0.),
+            (-FRAC_PI_2, 1., 56., 10080., 0.),
+            (PI, 1.5, 40., 10000., 0.),
+        ] {
+            car.reset_at(bed.with_y(y), Quat::from_rotation_z(angle));
+            car.grounded = false;
+            car.velocity = -Vec3::Y * speed;
+            car.angular_velocity = Vec3::Z * 1.5;
+            step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+            assert!(
+                (car.spec.max_armor - car.armor - damage).abs() < 0.1,
+                "angle {angle}, armor {}",
+                car.armor
+            );
+            assert_eq!(car.internal_damage.suspension, suspension);
+        }
+
+        // Keep tangential speed above the roof threshold while sliding.
+        car.reset_at(bed.with_y(1.5), Quat::from_rotation_z(PI));
+        car.velocity = Vec3::new(0., -4., 32.);
+        step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+        let armor = car.armor;
+        assert!(
+            (car.spec.max_armor - armor - 5. * 1040_f32.sqrt() * (1040_f32.sqrt() - 10.)).abs()
+                < 0.1
+        );
+        for _ in 0..5 {
+            assert!(car.prev_bumper_pen[4..].iter().any(|&p| p > 0.));
+            assert!(car.velocity.length() > 10.);
+            step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+            assert_eq!(car.armor, armor);
+        }
+        for (drop, fatal) in [(30., false), (30.01, true)] {
+            car.reset_at(bed.with_y(-0.125), Quat::IDENTITY);
+            car.air_peak_y = car.position.y + drop;
+            car.grounded = false;
+            step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+            assert_eq!(car.destroyed, fatal);
+        }
+        // 3:4 grade, n=(-0.6,0.8,0). The two side strikes have identical
+        // closing speed (35), but only one has negative body-up dot normal.
+        world.terrain.tiles[0].heights = vec![0, 2400, 0, 2400];
+        for (angle, extra) in [
+            (FRAC_PI_2, 0.),
+            (-FRAC_PI_2, 5. * 1250_f32.sqrt() * (1250_f32.sqrt() - 10.)),
+        ] {
+            let y = 12. + 1.06 - angle.signum() * 1.56 * 0.75 - 0.05;
+            car.reset_at(bed.with_y(y), Quat::from_rotation_z(angle));
+            car.grounded = false;
+            car.velocity = Vec3::new(25., -25., 0.);
+            step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
+            assert!(
+                (car.spec.max_armor - car.armor - 2625. - extra).abs() < 0.1,
+                "angle {angle}, armor {}",
+                car.armor
+            );
+            assert_eq!(car.internal_damage.suspension, 0.);
+        }
+    }
+
+    #[test]
+    fn wave61_inverted_landing_and_wake_gate_audit() {
+        let mut world = audit_world();
+        world.water_level = 0.5;
+        assert_eq!(world.particle_detail, 1.0);
+        let bed = Vec3::new(16., 0., 16.);
+        let mut v = VehicleState::spawn(
+            1,
+            1,
+            "Audit",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            bed,
+            Quat::IDENTITY,
+        );
+        let mut step = |v: &mut VehicleState, detail: f32| {
+            world.particle_detail = detail;
+            step_vehicle(v, VehicleInput::default(), &world, FIXED_DT);
+        };
+        step(&mut v, 1.);
+        for (detail, emit) in [(0., false), (0.01, false), (0.0101, true), (1., false)] {
+            v.position = bed + Vec3::Z * 3.;
+            v.rotation = Quat::IDENTITY;
+            v.velocity = Vec3::ZERO;
+            step(&mut v, detail);
+            assert!(v.in_water);
+            assert!(v.wheel_wakes.iter().all(|p| p.is_some() == emit));
+        }
+
+        // Force the first contact on the flat bed. A 40 m/s roof strike
+        // combines the two terms but cannot roll wheel suspension damage.
+        for (inverted, velocity, damage) in [
+            (false, -Vec3::Y * 20., 0.),
+            (false, -Vec3::Y * 40., 4000.),
+            (true, -Vec3::Y * 10., 0.),
+            (true, Vec3::new(12., -16., 0.), 1000.),
+            (true, -Vec3::Y * 40., 10000.),
+        ] {
+            let (height, rot) = if inverted {
+                (
+                    v.spec.bbox_max.y - 0.05,
+                    Quat::from_rotation_z(std::f32::consts::PI),
+                )
+            } else {
+                (-0.12, Quat::IDENTITY)
+            };
+            v.reset_at(bed.with_y(height), rot);
+            v.grounded = false;
+            v.velocity = velocity;
+            step(&mut v, 1.);
+            assert!(
+                (v.spec.max_armor - v.armor - damage).abs() < 0.1,
+                "{velocity:?} inverted={inverted} armor={}",
+                v.armor
+            );
+            if inverted {
+                assert!(!v.grounded && v.prev_bumper_pen[4..].iter().any(|p| *p > 0.));
+                assert_eq!(v.internal_damage.suspension, 0.);
+                let armor = v.armor;
+                step(&mut v, 1.);
+                assert_eq!(v.armor, armor);
+            }
+        }
+    }
 }

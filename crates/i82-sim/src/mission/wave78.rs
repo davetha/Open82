@@ -1,0 +1,3311 @@
+use super::{
+    wave64::parked_session,
+    wave66::{deck, triangle},
+    wave67::actor,
+    wave73::{command, dual_gate},
+    wave74::{query, rocket},
+    wave75::{assert_clean, score, stage, transfer},
+    *,
+};
+use crate::{FIXED_DT, PlayerCommand, world::make_mesh_collider};
+
+#[test]
+fn wave78_chain_under_leaf() {
+    const BASE: Vec3 = Vec3::new(180., 12., 180.);
+    for reverse in [false, true] {
+        let mut sim = parked_session();
+        deck(&mut sim.world, BASE, Quat::IDENTITY);
+        let panel = |corners: [Vec3; 4], support| {
+            let [a, b, c, d] = corners.map(|p| BASE + p);
+            make_mesh_collider(
+                None,
+                "panel".into(),
+                support,
+                vec![triangle(a, b, c), triangle(c, d, a)],
+                vec![],
+            )
+            .unwrap()
+        };
+        let step = 0.10;
+        let ends = [(0., -4.), (0., 4.), (1., 4.), (1., -4.)];
+        sim.world
+            .mesh_colliders
+            .push(panel(ends.map(|(u, z)| Vec3::new(1.21 + u, step, z)), true));
+        let mut gate = dual_gate().0.world.gates.remove(0);
+        gate.collider_idx = Some(2);
+        gate.position = BASE + Vec3::X * 1.5;
+        gate.trigger_radius = 0.;
+        gate.hold_timer = 0.;
+        gate.open_progress = 0.42;
+        sim.world.gates.push(gate);
+        sim.vehicles[0].reset_at(BASE, Quat::IDENTITY);
+        let edge = |z| 1.25 + 0.03 * z;
+        let height = |x, z, open| 1.46 + 0.18 * open - 0.04 * (x - 1.25) - 0.01 * z;
+        let leaf = |open| {
+            let mut m = panel(
+                ends.map(|(u, z)| {
+                    let x = edge(z) + u;
+                    Vec3::new(x, height(x, z, open), z)
+                }),
+                false,
+            );
+            m.active = false;
+            m
+        };
+        sim.world.mesh_colliders.push(leaf(0.42));
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let open = sim.world.gates[0].open_progress;
+        assert!(open > 0.4 && open < 0.42 && !sim.world.mesh_colliders[2].active);
+        sim.world.mesh_colliders[2] = leaf(open);
+        let mut control = sim.clone();
+        control.step(FIXED_DT, &PlayerCommand::default());
+        let before = &control.vehicles[0];
+        let width = 2. * (before.spec.half_width - 0.06);
+        for i in 1..=2 {
+            let mut car = sim.vehicles[0].clone();
+            car.id += i;
+            car.position.x -= i as f32 * (width - 0.35);
+            car.velocity.x = 5. * i as f32;
+            sim.vehicles.push(car);
+            sim.vehicle_weapons.push(vec![]);
+            sim.vehicle_specials.push(vec![]);
+        }
+        if reverse {
+            sim.vehicles.reverse();
+        }
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!(sim.world.mesh_colliders[2].active);
+        if reverse {
+            sim.vehicles.reverse();
+        }
+        let lead = &sim.vehicles[0];
+        let push = lead.position.x - before.position.x;
+        let drop = before.position.y - lead.position.y;
+        let mut floor = f32::INFINITY;
+        let mut raised = f32::INFINITY;
+        let mut roof = f32::INFINITY;
+        // Pure pitch leaves each end face level across its width. The
+        // roof gap is smallest on the right edge and affine along it.
+        for (i, v) in sim.vehicles.iter().enumerate() {
+            if i == 0 {
+                assert_eq!(v.rotation * Vec3::X, Vec3::X);
+            }
+            let (lo, hi) = (v.spec.bbox_min, v.spec.bbox_max);
+            for z in [lo.z, hi.z] {
+                let corner = |x, y| v.position - BASE + v.rotation * Vec3::new(x, y, z);
+                let bottom = corner(lo.x, lo.y);
+                assert!(bottom.x < 1.21);
+                floor = floor.min(bottom.y).min(corner(hi.x, lo.y).y);
+                if i == 0 {
+                    assert!(corner(hi.x, lo.y).x > 1.21);
+                    raised = raised.min(bottom.y - step);
+                    let p = corner(hi.x, hi.y);
+                    assert!(p.x - push < edge(p.z) && p.x > edge(p.z) && p.x < edge(p.z) + 1.);
+                    roof = roof.min(height(p.x, p.z, open) - p.y);
+                }
+            }
+        }
+        // Independently project both inset collision hulls onto world X.
+        let interval = |v: &VehicleState| {
+            let center = (v.position - BASE + v.rotation * v.spec.bbox_center).x;
+            let r = (v.rotation * Vec3::X).x.abs() * width * 0.5
+                + v.up().x.abs() * (v.spec.bbox_max.y - v.spec.bbox_min.y) * 0.5
+                + v.forward().x.abs() * (v.spec.half_length - 0.12);
+            (center - r, center + r)
+        };
+        let gaps = [0, 1].map(|i| interval(&sim.vehicles[i]).0 - interval(&sim.vehicles[i + 1]).1);
+        println!(
+            "reverse {reverse} push {push} drop {drop} floor {floor} step {raised} roof {roof} gaps {gaps:?}"
+        );
+        assert!(
+            push > 0.3
+                && drop > 0.02
+                && floor >= 0.
+                && raised >= 0.
+                && (0.00045..0.00055).contains(&roof)
+        );
+        assert!(gaps.iter().all(|&g| g >= 0.));
+        for pair in sim.vehicles.windows(2) {
+            assert!(
+                crate::vehicle::resolve_vehicle_pair(&mut pair[0].clone(), &mut pair[1].clone())
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn wave78_diversion() {
+    diversion(false, None, false);
+}
+
+#[test]
+fn wave79_boundary_diversion() {
+    diversion(true, None, false);
+}
+
+#[test]
+fn wave80_boundary_recross() {
+    for phase in -2..=2 {
+        diversion(true, Some([[phase; 2]; 2]), false);
+    }
+}
+
+#[test]
+fn wave81_independent_endpoints() {
+    for left in -2..=2 {
+        for right in -2..=2 {
+            // First vary the two ends of each leaf independently, then
+            // translate whole leaves independently. The diagonal is shared.
+            diversion(true, Some([[left, right]; 2]), true);
+            if left != right {
+                diversion(true, Some([[left; 2], [right; 2]]), true);
+            }
+        }
+    }
+}
+
+fn diversion(boundary: bool, phase: Option<[[i32; 2]; 2]>, tight: bool) {
+    run_diversion(
+        boundary,
+        phase.map(|p| p.map(|ends| ends.map(|x| [x, -x]))),
+        tight.then_some([342; 2]),
+    );
+}
+
+#[test]
+fn wave82_staggered_endpoints() {
+    // Each bit independently selects the low or high half-spacing for
+    // one coordinate. The alternate passage carries the final return.
+    for mask in 0..256 {
+        let phase = [0, 1].map(|g| {
+            [0, 1].map(|i| {
+                [0, 1].map(|axis| {
+                    if mask & (1 << (4 * g + 2 * i + axis)) == 0 {
+                        -2
+                    } else {
+                        2
+                    }
+                })
+            })
+        });
+        for closures in [[341, 342], [342, 341], [343, 342]] {
+            println!("mask {mask} closures {closures:?}");
+            run_diversion(true, Some(phase), Some(closures));
+        }
+    }
+}
+
+// One base-five digit per independently varied coordinate.
+fn quarter_phases<const N: usize>(mut code: i32) -> [[[i32; N]; 2]; 2] {
+    std::array::from_fn(|_| {
+        std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                let phase = code % 5 - 2;
+                code /= 5;
+                phase
+            })
+        })
+    })
+}
+
+#[test]
+fn wave83_quarter_recross() {
+    // Keep the jambs and full crowd. Vary each end independently along
+    // the same X / -Z diagonal as the Wave 81 endpoint trials.
+    for code in 0..5_i32.pow(4) {
+        let phase = quarter_phases(code).map(|leaf| leaf.map(|[p]| [p, -p]));
+        for closures in [[341, 342], [342, 341]] {
+            run_diversion(true, Some(phase), Some(closures));
+        }
+    }
+}
+
+#[test]
+fn wave83_closing_tips() {
+    closing_tips(false);
+}
+
+#[test]
+fn wave84_jamb_and_tip() {
+    closing_tips(true);
+}
+
+fn stagger_closure(world: &mut crate::world::SimWorld, first: usize) {
+    for (g, leaf) in world.gates.iter_mut().enumerate() {
+        leaf.open_progress = 0.4 + (if first == g { 0.5 } else { 1.5 }) * 0.95 * FIXED_DT;
+        leaf.hold_timer = 0.;
+        world.mesh_colliders[g + 1].active = false;
+    }
+}
+
+fn set_jambs(world: &mut crate::world::SimWorld, gate: Vec3, right: Vec3, gap: f32) {
+    world.box_colliders.clear();
+    let yaw = Quat::from_rotation_y(0.54);
+    for (x, half) in [(-1.5 - gap, 0.5), (2.9, 1.9 - gap), (7.7 + gap, 0.5)] {
+        let mut jamb = super::wave66::wall(gate + right * x, half, 0.15);
+        jamb.rotation = yaw;
+        jamb.inv_rotation = yaw.inverse();
+        world.box_colliders.push(jamb);
+    }
+}
+
+#[test]
+fn wave85_narrow_jamb_strides() {
+    use crate::pedestrian::PedestrianInput;
+    let (mut sim, gate, right, forward, uphill) =
+        super::wave73::dual_gate_at(Vec3::new(4057., 12., 4062.5));
+    let world = &mut sim.world;
+    const STRIDES: usize = 8;
+    for gap in [1.0_f32, 1.05, 1.08, 1.09, 1.095, 1.099] {
+        set_jambs(world, gate, right, gap);
+        // Start inside both radii, halfway along the chord from the
+        // centre plane to the tip's contact circle at mid-gap.
+        let x = gap * 0.5;
+        let z = 0.5 * (0.55 * 0.55 - x * x).sqrt();
+        let mut minima = [f64::INFINITY; 3];
+        let mut rechecks = 0;
+        let mut failures = 0;
+        let mut crossings = 0;
+        for g in 0..2 {
+            // Vary all four ideal coordinates of the approached leaf. The
+            // other leaf enters this walk only as stored f32 geometry. Its
+            // two extreme phases cover every rounding of each coordinate.
+            for code in 0..5_i32.pow(4) * 16 {
+                let mut phases = quarter_phases(code / 16);
+                for (bit, phase) in phases[1].iter_mut().flatten().enumerate() {
+                    *phase = if code & (1 << bit) == 0 { -2 } else { 2 };
+                }
+                phases.swap(0, g);
+                let ideal = place_leaves(world, gate, right, Some(phases))[g];
+                let wall = &world.mesh_colliders[g + 1].wall_tris[1];
+                let stored = [wall.a.as_dvec3(), wall.c.as_dvec3()];
+                for first in 0..2 {
+                    stagger_closure(world, first);
+                    if first != g {
+                        world.step_gates_and_switches(&[], FIXED_DT);
+                        assert!(world.mesh_colliders[first + 1].active);
+                        assert!(!world.mesh_colliders[g + 1].active);
+                    }
+                    let mut walkers = [0, 1, 2, 3].map(|k| {
+                        let i = k / 2;
+                        let sign = if k % 2 == 0 { -1. } else { 1. };
+                        let dir = forward * sign;
+                        let outward = if i == 0 { -x } else { x };
+                        let position = (stored[i]
+                            + (right * outward - uphill * (sign * z)).as_dvec3())
+                        .as_vec3();
+                        PedestrianState {
+                            position,
+                            velocity: dir,
+                            yaw: dir.x.atan2(dir.z),
+                            detour_revision: world.gate_revision,
+                            ..Default::default()
+                        }
+                    });
+                    for tick in 0..STRIDES {
+                        world.step_gates_and_switches(&[], FIXED_DT);
+                        assert!(world.mesh_colliders[g + 1].active);
+                        assert_eq!(world.mesh_colliders[2 - g].active, first != g || tick > 0);
+                        for (k, p) in walkers.iter_mut().enumerate() {
+                            let i = k / 2;
+                            let dir = if k % 2 == 0 { -forward } else { forward };
+                            let jamb = &world.box_colliders[g + i];
+                            let half = jamb.half_extents.as_dvec3();
+                            let distances = |pos: Vec3| {
+                                let d = pos.as_dvec3() - jamb.center.as_dvec3();
+                                let dx = (d.dot(right.as_dvec3()).abs() - half.x).max(0.);
+                                let dz = (d.dot(forward.as_dvec3()).abs() - half.z).max(0.);
+                                let tip = |ends: [glam::DVec3; 2]| {
+                                    let offset = (pos.as_dvec3() - ends[i]).with_y(0.);
+                                    assert!(offset.dot(ends[1 - i] - ends[i]) < 0.);
+                                    offset.length()
+                                };
+                                [tip(ideal), tip(stored), dx.hypot(dz)]
+                            };
+                            if tick == 0 {
+                                assert!(
+                                    distances(p.position).into_iter().all(|d| d < 0.55),
+                                    "{gap} {g} {k} {:?}",
+                                    distances(p.position)
+                                );
+                                assert!((p.position - gate).dot(dir) < 0.);
+                            }
+                            let before = (p.position - gate).dot(dir);
+                            p.step(
+                                PedestrianInput {
+                                    move_forward: 1. / p.jog_speed,
+                                    ..Default::default()
+                                },
+                                world,
+                                FIXED_DT,
+                            );
+                            assert!(p.grounded);
+                            crossings +=
+                                usize::from(before < 0. && (p.position - gate).dot(dir) >= 0.);
+                            failures += usize::from(
+                                world
+                                    .resolve_horizontal_collision(p.position, 0.55, 0.85)
+                                    .is_some(),
+                            );
+                            for (min, d) in minima.iter_mut().zip(distances(p.position)) {
+                                *min = min.min(d);
+                            }
+                            rechecks += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "gap {gap} minima {minima:?} rechecks {rechecks} failures {failures} crossings {crossings}"
+        );
+        assert_eq!(rechecks, 5_usize.pow(4) * 16 * 16 * STRIDES);
+        assert_eq!((crossings, failures), (0, 0));
+        assert!(minima.into_iter().all(|d| d >= 0.55));
+    }
+}
+
+#[test]
+fn wave86_oblique_diameter_passage() {
+    passage(
+        Vec3::new(4056.55, 12., 4062.0),
+        &[1.095, 1.099, 1.10, 1.105, 1.11, 1.12, 1.15],
+        Gait::Jog,
+        None,
+    );
+}
+
+#[test]
+fn wave87_sprint_diameter_passage() {
+    // Move the coarser X/Z spacing transition onto the approach, then
+    // through the throat at each end of the first leaf.
+    for gate in [
+        Vec3::new(2046.8, 12., 2049.),
+        Vec3::new(2046.67, 12., 2048.8),
+        Vec3::new(2049.33, 12., 2047.2),
+    ] {
+        passage(
+            gate,
+            &[1.099, 1.100, 1.101, 1.102, 1.103, 1.104],
+            Gait::Sprint,
+            None,
+        );
+    }
+}
+
+#[test]
+fn wave88_sprint_phase_clearance() {
+    for gate in [
+        Vec3::new(2046.8, 12., 2049.),
+        Vec3::new(2046.67, 12., 2048.8),
+        Vec3::new(2049.33, 12., 2047.2),
+    ] {
+        for phase in 0..16 {
+            passage(
+                gate,
+                &[1.099, 1.100, 1.101, 1.102, 1.103, 1.104],
+                Gait::Sprint,
+                Some(phase),
+            );
+        }
+    }
+}
+
+#[test]
+fn wave89_asymmetric_dodge_roll() {
+    roll_phases(0..25, Gait::Roll { independent: false });
+}
+
+#[test]
+fn wave90_independent_dodge_roll() {
+    // Cross the full pair matrix with each approach phase. Split the
+    // 162 million strides into independent groups of five phases.
+    std::thread::scope(|scope| {
+        for group in 0..5 {
+            scope.spawn(move || {
+                roll_phases((group..25).step_by(5), Gait::Roll { independent: true })
+            });
+        }
+    });
+}
+
+#[test]
+fn wave91_moving_dodge_roll() {
+    roll_phases(0..25, Gait::Closing);
+}
+
+#[test]
+fn wave92_reversing_dodge_roll() {
+    // Cross each independent approach phase with all 625 tip pairs.
+    std::thread::scope(|scope| {
+        for phase in [0, 6, 12, 18, 24] {
+            scope.spawn(move || roll_phases([phase], Gait::Reversing));
+        }
+    });
+}
+
+#[test]
+fn wave93_reversal_at_crossing() {
+    // Wave 92 crossed on strides 8–11. Turn at both boundaries
+    // of each candidate stride, independently of the approach phase.
+    std::thread::scope(|scope| {
+        for group in 0..10 {
+            scope.spawn(move || {
+                for case in (group..25 * 5).step_by(10) {
+                    let turn = 7 + case % 5;
+                    roll_phases([case / 5], Gait::Resizing { turn });
+                }
+            });
+        }
+    });
+}
+
+fn roll_phases(phases: impl IntoIterator<Item = usize> + Clone, gait: Gait) {
+    for gate in [
+        Vec3::new(2046.8, 12., 2049.),
+        Vec3::new(2046.67, 12., 2048.8),
+        Vec3::new(2049.33, 12., 2047.2),
+    ] {
+        for phase in phases.clone() {
+            passage(
+                gate,
+                if matches!(gait, Gait::Resizing { .. }) {
+                    &[1.100, 1.104]
+                } else {
+                    &[1.099, 1.100, 1.101, 1.102, 1.103, 1.104]
+                },
+                gait,
+                Some(phase),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Gait {
+    Closing,
+    Reversing,
+    Resizing { turn: usize },
+    Jog,
+    Sprint,
+    Roll { independent: bool },
+}
+
+// Both endpoints stay beyond the leaf tip and outside the near jamb face.
+// For two disjoint segments the closest pair includes at least one endpoint.
+// Project the stride endpoints onto the face and both corners onto the stride.
+fn segment_clearance(a: glam::DVec2, b: glam::DVec2, tip: glam::DVec2) -> f64 {
+    let d = b - a;
+    if d == glam::DVec2::ZERO {
+        return a.distance(tip);
+    }
+    let t = ((tip - a).dot(d) / d.length_squared()).clamp(0., 1.);
+    (a + d * t).distance(tip)
+}
+
+fn passage(gate: Vec3, gaps: &[f32], gait: Gait, phase: Option<usize>) {
+    use crate::pedestrian::PedestrianInput;
+    let (mut sim, gate, right, forward, uphill) = super::wave73::dual_gate_at(gate);
+    let world = &mut sim.world;
+    let (speed, strides, phases_per_stride) = match gait {
+        Gait::Jog => (4., 36, 1.),
+        Gait::Sprint => (PedestrianState::default().run_speed, 22, 16.),
+        Gait::Roll { .. } => (8.6, 18, 25.),
+        Gait::Closing | Gait::Reversing | Gait::Resizing { .. } => (8.6, 30, 25.),
+    };
+    let resizing = matches!(gait, Gait::Resizing { .. });
+    let reversing = resizing || matches!(gait, Gait::Reversing);
+    let turn = if let Gait::Resizing { turn } = gait {
+        turn
+    } else {
+        14
+    };
+    let moving = reversing || matches!(gait, Gait::Closing);
+    let roll = moving || matches!(gait, Gait::Roll { .. });
+    let pairs = if reversing || phase.is_none() || matches!(gait, Gait::Roll { independent: true })
+    {
+        625
+    } else {
+        25
+    };
+    for &gap in gaps {
+        let mut rechecked = 0;
+        let mut transitions = [0; 2];
+        set_jambs(world, gate, right, gap);
+        let mut crossing_ticks = vec![0; strides];
+        let mut crossings = 0;
+        let mut cleared = 0;
+        let mut misses = 0;
+        let mut minima = [f64::INFINITY; 3];
+        let mut peak = 0_f32;
+        for g in 0..2 {
+            for index in 0..pairs {
+                let code = match (phase, gait) {
+                    // Wave 89 rotates the second tip across start phases.
+                    (Some(phase), Gait::Roll { independent: false } | Gait::Closing) => {
+                        index + 25 * ((index + phase as i32) % 25)
+                    }
+                    (Some(_), Gait::Sprint) => index * 26,
+                    _ => index,
+                };
+                let mut phases = quarter_phases(code);
+                phases.swap(0, g);
+                let ideal = place_leaves(world, gate, right, Some(phases))[g];
+                let wall = &world.mesh_colliders[g + 1].wall_tris[1];
+                let stored = [wall.a.as_dvec3(), wall.c.as_dvec3()];
+                for first in 0..2 {
+                    stagger_closure(world, first);
+                    for _ in 0..2 {
+                        world.step_gates_and_switches(&[], FIXED_DT);
+                    }
+                    assert!(world.mesh_colliders[1..3].iter().all(|m| m.active));
+                    for (i, outward) in [-1., 1.].into_iter().enumerate() {
+                        let jamb = world.box_colliders[g + i].clone();
+                        let half = jamb.half_extents.as_dvec3();
+                        for sign in [-1., 1.] {
+                            let along = forward * sign;
+                            for slope in [-0.20, 0.20] {
+                                let dir = (along + right * slope).normalize();
+                                let approach = 0.75
+                                    + phase.unwrap_or(0) as f32 / phases_per_stride
+                                        * speed
+                                        * FIXED_DT
+                                        * dir.dot(along);
+                                let mut p = PedestrianState {
+                                    position: stored[i].as_vec3()
+                                        + right * (outward * gap * 0.5 - slope * approach)
+                                        - uphill * (sign * approach),
+                                    checked_samples: moving.then_some(0),
+                                    velocity: dir * speed,
+                                    yaw: if roll {
+                                        // Turn the camera so its lateral roll follows dir.
+                                        (sign * dir.z).atan2(-sign * dir.x)
+                                    } else {
+                                        dir.x.atan2(dir.z)
+                                    },
+                                    ..Default::default()
+                                };
+                                let mut progress = (p.position - gate).dot(along);
+                                assert!(progress < -0.74);
+                                let mut passed = false;
+                                // After activation, extend the leaf to its final
+                                // width or translate it perpendicular to the face.
+                                // Translation keeps the same nominal jamb gap.
+                                let move_tips =
+                                    |world: &mut crate::world::SimWorld, tick: usize| {
+                                        if reversing {
+                                            let delta = forward.as_dvec3()
+                                                * (0.0005 * (7. - tick.abs_diff(turn) as f64));
+                                            // Jambs stay at their final width. Retract or
+                                            // extend both ends by 4 mm over eight strides.
+                                            let mut ends = ideal.map(|tip| tip + delta);
+                                            if resizing {
+                                                let shift = if gap > 1.10 {
+                                                    -(11_usize.saturating_sub(tick).min(8) as f64)
+                                                } else {
+                                                    8_usize.saturating_sub(tick) as f64
+                                                };
+                                                let inset = right.as_dvec3() * (shift * 0.0005);
+                                                ends[0] += inset;
+                                                ends[1] -= inset;
+                                            }
+                                            extend_leaf(world, g, ends, right, 0)
+                                        } else {
+                                            extend_leaf(world, g, ideal, right, 6 - tick)
+                                        }
+                                    };
+                                let mut tips = (ideal, stored);
+                                if moving {
+                                    stagger_closure(world, first);
+                                    for leaf in &mut world.gates {
+                                        leaf.open_progress += 2. * 0.95 * FIXED_DT;
+                                    }
+                                    p.detour_revision = world.gate_revision;
+                                    tips = move_tips(world, 0);
+                                }
+                                for (tick, tick_crossings) in crossing_ticks.iter_mut().enumerate()
+                                {
+                                    let prior = tips;
+                                    if moving && (reversing || tick < 6) {
+                                        world.step_gates_and_switches(&[], FIXED_DT);
+                                        let revision = world.gate_revision;
+                                        tips = move_tips(world, tick + 1);
+                                        assert_ne!(prior.1[i], tips.1[i]);
+                                        if reversing {
+                                            let motion =
+                                                (tips.1[i] - prior.1[i]).dot(forward.as_dvec3());
+                                            if resizing
+                                                && (if gap > 1.10 {
+                                                    (3..11).contains(&tick)
+                                                } else {
+                                                    tick < 8
+                                                })
+                                            {
+                                                let change = (prior.1[i] - tips.1[i])
+                                                    .dot(right.as_dvec3())
+                                                    * f64::from(outward);
+                                                assert_eq!(
+                                                    change.signum(),
+                                                    if gap > 1.10 { 1. } else { -1. }
+                                                );
+                                            }
+                                            assert_eq!(
+                                                motion.signum(),
+                                                if tick < turn { 1. } else { -1. }
+                                            );
+                                        }
+                                        assert_eq!(world.gate_revision, revision);
+                                        assert_eq!(
+                                            world.mesh_colliders[g + 1].active,
+                                            tick >= 2 + usize::from(first != g)
+                                        );
+                                    }
+                                    let (ideal, stored) = tips;
+                                    let before = p.position;
+                                    p.step(
+                                        PedestrianInput {
+                                            move_forward: match gait {
+                                                Gait::Jog => speed / p.jog_speed,
+                                                Gait::Sprint => 1.,
+                                                Gait::Roll { .. }
+                                                | Gait::Closing
+                                                | Gait::Reversing
+                                                | Gait::Resizing { .. } => 0.,
+                                            },
+                                            sprint: matches!(gait, Gait::Sprint),
+                                            roll_right: roll && sign > 0.,
+                                            roll_left: roll && sign < 0.,
+                                            ..Default::default()
+                                        },
+                                        world,
+                                        FIXED_DT,
+                                    );
+                                    assert!(p.grounded);
+                                    if roll {
+                                        assert_eq!(p.roll_timer > 0., tick < 29);
+                                    }
+                                    let coarse = |p: Vec3| p.x.max(p.z) >= 2048.;
+                                    if coarse(before) != coarse(p.position) {
+                                        transitions[usize::from(coarse(before))] += 1;
+                                    }
+                                    let next = (p.position - gate).dot(along);
+                                    let (from, to) = if reversing {
+                                        (
+                                            (before.as_dvec3() - prior.1[i]).dot(along.as_dvec3()),
+                                            (p.position.as_dvec3() - stored[i])
+                                                .dot(along.as_dvec3()),
+                                        )
+                                    } else {
+                                        (f64::from(progress), f64::from(next))
+                                    };
+                                    if from < 0. && to >= 0. {
+                                        if reversing {
+                                            assert_ne!(prior.1[i], stored[i]);
+                                            assert!(world.mesh_colliders[g + 1].active);
+                                            *tick_crossings += 1;
+                                        }
+                                        assert!(gap > 1.10 && !passed);
+                                        // Check the interpolated crossing, so going around
+                                        // the jamb cannot count as a successful passage.
+                                        let t = -from / (to - from);
+                                        let at = before.as_dvec3().lerp(p.position.as_dvec3(), t);
+                                        let tip_at = prior.1[i].lerp(stored[i], t);
+                                        let across = (at - tip_at).dot(right.as_dvec3())
+                                            * f64::from(outward);
+                                        let jamb_d = (at - jamb.center.as_dvec3())
+                                            .dot(right.as_dvec3())
+                                            .abs()
+                                            - half.x;
+                                        // The two stored surfaces round independently.
+                                        // Bound moving passages by the actual near face.
+                                        let width = if moving {
+                                            (jamb.center.as_dvec3() - tip_at).dot(right.as_dvec3())
+                                                * f64::from(outward)
+                                                - half.x
+                                        } else {
+                                            f64::from(gap)
+                                        };
+                                        assert!(
+                                            (0.55..=width - 0.55).contains(&across),
+                                            "{gap} {across} {width}"
+                                        );
+                                        assert!(jamb_d >= 0.55, "{gap} {jamb_d}");
+                                        passed = true;
+                                        crossings += 1;
+                                    }
+                                    progress = next;
+                                    peak = peak.max(p.position.x).max(p.position.z);
+                                    misses += usize::from(
+                                        world
+                                            .resolve_horizontal_collision(p.position, 0.55, 0.85)
+                                            .is_some(),
+                                    );
+                                    let pos = p.position.as_dvec3();
+                                    let start = if phase.is_some() {
+                                        before.as_dvec3()
+                                    } else {
+                                        pos
+                                    };
+                                    let local = |p: glam::DVec3| {
+                                        let d = p - jamb.center.as_dvec3();
+                                        glam::DVec2::new(
+                                            -f64::from(outward) * d.dot(right.as_dvec3()) - half.x,
+                                            d.dot(forward.as_dvec3()),
+                                        )
+                                    };
+                                    let (a, b) = (local(start), local(pos));
+                                    assert!(a.x > 0. && b.x > 0.);
+                                    let face =
+                                        |p: glam::DVec2| p.x.hypot((p.y.abs() - half.z).max(0.));
+                                    let jamb_min = face(a)
+                                        .min(face(b))
+                                        .min(segment_clearance(a, b, glam::DVec2::Y * half.z))
+                                        .min(segment_clearance(a, b, -glam::DVec2::Y * half.z));
+                                    let tip = |old: [glam::DVec3; 2], ends: [glam::DVec3; 2]| {
+                                        let offset = |p: glam::DVec3| {
+                                            let d = (p - ends[i]).with_y(0.);
+                                            assert!(d.dot(ends[1 - i] - ends[i]) < 0.);
+                                            glam::DVec2::new(d.x, d.z)
+                                        };
+                                        segment_clearance(
+                                            offset(start + (ends[i] - old[i])),
+                                            offset(pos),
+                                            glam::DVec2::ZERO,
+                                        )
+                                    };
+                                    for (min, dist) in minima.iter_mut().zip([
+                                        tip(prior.0, ideal),
+                                        tip(prior.1, stored),
+                                        jamb_min,
+                                    ]) {
+                                        assert!(
+                                            dist >= 0.55,
+                                            "{dist} {gate:?} {gap} {phase:?} {code} {g} {first} {i} {sign} {slope} tick {tick} turn {turn} {before:?} {:?} {prior:?} {tips:?}",
+                                            p.position
+                                        );
+                                        *min = min.min(dist);
+                                    }
+                                }
+
+                                assert_eq!(
+                                    passed,
+                                    gap > 1.10,
+                                    "{gate:?} {gap} {phase:?} {code} {g} {first} {i} {sign} {slope} progress {progress}"
+                                );
+                                rechecked += p.checked_samples.unwrap_or_default();
+                                cleared += usize::from(progress > 0.70);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if reversing {
+            println!("ticks {turn} {gap} {crossing_ticks:?}");
+        }
+        println!(
+            "phase {phase:?} rechecked {rechecked} gap {gap} crossings {crossings} cleared {cleared} misses {misses} minima {minima:?} peak {peak} transitions {transitions:?}"
+        );
+        let expected = if gap > 1.10 {
+            pairs as usize * 2 * 2 * 2 * 2 * 2
+        } else {
+            0
+        };
+
+        assert_eq!((crossings, cleared, misses), (expected, expected, 0));
+        assert!(minima.into_iter().all(|d| d >= 0.55));
+        if matches!(gait, Gait::Jog) {
+            assert!((4063.5..4064.).contains(&peak));
+        } else if moving {
+            assert!(rechecked > 0);
+        } else if expected > 0 {
+            assert_eq!(transitions, [expected / 8; 2]);
+        }
+    }
+}
+
+// Replace the mesh but preserve activation. The gate system owns its
+// revision counter. Mesh motion alone must never require a cache flush.
+fn extend_leaf(
+    world: &mut crate::world::SimWorld,
+    g: usize,
+    closed: [glam::DVec3; 2],
+    right: Vec3,
+    remaining: usize,
+) -> ([glam::DVec3; 2], [glam::DVec3; 2]) {
+    let inset = right.as_dvec3() * (remaining as f64 * 0.002);
+    let ideal = [closed[0] + inset, closed[1] - inset];
+    let [a, b] = ideal.map(|p| p.as_vec3());
+    let leaf = &mut world.mesh_colliders[g + 1];
+    let active = leaf.active;
+    *leaf = make_mesh_collider(
+        Some(7 + g as u32),
+        "leaf".into(),
+        false,
+        vec![],
+        super::wave66::panel(a, b - a).into(),
+    )
+    .unwrap();
+    leaf.active = active;
+    let wall = &leaf.wall_tris[1];
+    (ideal, [wall.a.as_dvec3(), wall.c.as_dvec3()])
+}
+
+fn closing_tips(jambs: bool) {
+    use crate::pedestrian::PedestrianInput;
+    let (mut sim, gate, right, forward, uphill) =
+        super::wave73::dual_gate_at(Vec3::new(4057., 12., 4062.5));
+    // The diversion fixture buries the tips inside the jambs. Expose
+    // them and optionally put the boxes 0.96 m beyond each tip.
+    let world = &mut sim.world;
+    world.box_colliders.clear();
+    let mut box_min = f64::INFINITY;
+    if jambs {
+        set_jambs(world, gate, right, 0.96);
+    }
+    // At activation, either overlap both the tip and the box corner,
+    // or approach the isolated tip nearly tangent to its contact circle.
+    let (x, z, upper) = if jambs {
+        (0.443, 0.31, 0.56)
+    } else {
+        (0.5492, 0.012, 0.551)
+    };
+    let mut min = [f64::INFINITY; 2];
+    let mut rechecks = 0;
+    let mut max_coord = 0_f32;
+    // Split X and Z at each end for all eight independent phases.
+    for code in 0..5_i32.pow(8) {
+        let phases = quarter_phases(code);
+        let segments = place_leaves(world, gate, right, Some(phases));
+        for first in 0..2 {
+            stagger_closure(world, first);
+            for g in [first, 1 - first] {
+                let revision = world.gate_revision;
+                world.step_gates_and_switches(&[], FIXED_DT);
+                assert_eq!(world.gate_revision, revision.wrapping_add(1));
+                assert!(world.mesh_colliders[g + 1].active);
+                assert_eq!(world.mesh_colliders[2 - g].active, first != g);
+                let wall = &world.mesh_colliders[g + 1].wall_tris[1];
+                let stored = [wall.a.as_dvec3(), wall.c.as_dvec3()];
+                for (i, outward) in [-1., 1.].into_iter().enumerate() {
+                    for sign in [-1., 1.] {
+                        let start =
+                            segments[g][i].as_vec3() + right * (outward * x) - uphill * (sign * z);
+                        let dir = forward * sign;
+                        let mut p = PedestrianState {
+                            position: start,
+                            velocity: dir,
+                            yaw: dir.x.atan2(dir.z),
+                            detour_revision: revision,
+                            ..Default::default()
+                        };
+                        let input = PedestrianInput {
+                            move_forward: 1. / p.jog_speed,
+                            ..Default::default()
+                        };
+                        assert!(
+                            world
+                                .resolve_horizontal_collision(start, 0.55, 0.85)
+                                .is_some()
+                        );
+                        p.step(input, world, FIXED_DT);
+                        assert!(p.grounded);
+                        if jambs {
+                            let jamb = &world.box_colliders[g + i];
+                            let half = jamb.half_extents.as_dvec3();
+                            let distance = |pos: Vec3| {
+                                let d = pos.as_dvec3() - jamb.center.as_dvec3();
+                                let dx = (d.dot(right.as_dvec3()).abs() - half.x).max(0.);
+                                let dz = (d.dot(forward.as_dvec3()).abs() - half.z).max(0.);
+                                dx.hypot(dz)
+                            };
+                            assert!(distance(start) < 0.55);
+                            assert!(
+                                (start - gate).dot(dir) < 0. && (p.position - gate).dot(dir) < 0.
+                            );
+                            let d = distance(p.position);
+                            assert!(
+                                d >= 0.55,
+                                "box {phases:?} {g} {i} {sign} {d} {:?}",
+                                p.position
+                            );
+                            box_min = box_min.min(d);
+                        } else {
+                            assert!((p.position - start).dot(dir) > 0.012);
+                        }
+                        max_coord = max_coord.max(p.position.x).max(p.position.z);
+                        for (k, ends) in [segments[g], stored].into_iter().enumerate() {
+                            let edge = ends[1 - i] - ends[i];
+                            let offset = |pos: Vec3| (pos.as_dvec3() - ends[i]).with_y(0.);
+                            // Both ends of the stride project beyond this tip,
+                            // ruling out a crossing of the finite segment.
+                            assert!(
+                                offset(start).dot(edge) < 0. && offset(p.position).dot(edge) < 0.
+                            );
+                            assert!(offset(start).length() < 0.55);
+                            let d = offset(p.position).length();
+                            assert!(
+                                (0.55..upper).contains(&d),
+                                "{phases:?} {g} {i} {sign} {k} {d}"
+                            );
+                            min[k] = min[k].min(d);
+                        }
+                        assert!(
+                            world
+                                .resolve_horizontal_collision(p.position, 0.55, 0.85)
+                                .is_none()
+                        );
+                        rechecks += 1;
+                    }
+                }
+            }
+        }
+    }
+    if jambs {
+        println!("minimum box clearance {box_min}");
+    }
+    println!("tips min {min:?} rechecks {rechecks} max {max_coord}");
+    assert_eq!(rechecks, 5_i32.pow(8) * 16);
+    assert!((4063.0..4064.).contains(&max_coord));
+}
+
+fn place_leaves(
+    world: &mut crate::world::SimWorld,
+    gate: Vec3,
+    right: Vec3,
+    phase: Option<[[[i32; 2]; 2]; 2]>,
+) -> [[glam::DVec3; 2]; 2] {
+    let phases = phase.unwrap_or_default();
+    let spacing = gate.x.next_up() - gate.x;
+
+    let segments = [0, 1].map(|g| {
+        let ends = [[-1., 1.], [4.8, 7.2]][g];
+        [0, 1].map(|i| {
+            let [dx, dz] = phases[g][i].map(|x| f64::from(spacing) * f64::from(x) / 4.);
+            let offset = glam::DVec3::new(dx, 0., dz);
+            gate.as_dvec3() + right.as_dvec3() * ends[i] + offset
+        })
+    });
+    if phase.is_some() {
+        for (g, ends) in segments.into_iter().enumerate() {
+            let [a, b] = ends.map(|p| p.as_vec3());
+            let leaf = &mut world.mesh_colliders[g + 1];
+            *leaf = make_mesh_collider(
+                Some(7 + g as u32),
+                "leaf".into(),
+                false,
+                vec![],
+                super::wave66::panel(a, b - a).into(),
+            )
+            .unwrap();
+        }
+    }
+    segments
+}
+
+fn run_diversion(boundary: bool, phase: Option<[[[i32; 2]; 2]; 2]>, closures: Option<[usize; 2]>) {
+    let tight = closures.is_some();
+    // Keep both goals inside the playable region on the rotated deck.
+    let coord = if boundary { 4053. } else { 180. };
+    let gate = Vec3::new(coord, 12., coord);
+    const N: usize = 16;
+    let (mut sim, gate, right, forward, uphill) = super::wave73::dual_gate_at(gate);
+    let segments = place_leaves(&mut sim.world, gate, right, phase);
+    let delay = if phase.is_some() { 200 } else { 0 };
+    for (i, leaf) in sim.world.gates.iter_mut().enumerate() {
+        leaf.open_progress = 0.8 + i as f32 * 2. * 0.95 * FIXED_DT;
+        leaf.hold_timer = 0.;
+        leaf.trigger_radius = 0.;
+    }
+    let add_walker = |rt: &mut MissionRuntime, x: f32, sign: f32, distance: f32, speed: f32| {
+        let id = rt.script.objects.len() as i32;
+        let name = format!("walker{id}");
+        let lane = gate + right * x;
+        rt.script.objects.push(name.clone());
+        rt.actor_orders
+            .insert(name, ActorOrder::Goto(lane + uphill * (sign * 9.)));
+        rt.pedestrians.insert(
+            id,
+            PedestrianState {
+                position: lane - uphill * (sign * distance),
+                velocity: forward * (sign * speed),
+                ..Default::default()
+            },
+        );
+        (id, lane, sign)
+    };
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    let mut walkers = Vec::with_capacity(N + 8);
+    for j in 0..N {
+        let sign = if j % 2 == 0 { 1. } else { -1. };
+        let x = if j % 4 < 2 { 0.02 } else { 5.8 };
+        let lag = if x > 4. { 2. * 6.84 * FIXED_DT } else { 0. };
+        walkers.push(add_walker(
+            rt,
+            x,
+            sign,
+            2.5 + lag - 0.04 * (j / 4) as f32,
+            6.84,
+        ));
+    }
+    let mut work = 0;
+    let mut peak = 0;
+    let mut searches = 0;
+    let mut changes = [vec![], vec![]];
+    let mut closed = [false; 2];
+    let mut crossings = [0; N + 8];
+    let mut turns = [0; N];
+    let mut reversed_at = [None; N];
+    let mut diverted = vec![];
+    let mut queued = [0; 2];
+    let third = [335 + delay, 507 + delay];
+    let mut last_return = 0;
+    let mut last_gate = 0;
+    let mut previous = [Vec3::ZERO; N + 8];
+    let mut min_distance = f64::INFINITY;
+    let mut rechecks = 0;
+    let mut stored_min = f64::INFINITY;
+    let mut high_water = 0_f32;
+    for tick in 0..1200 + delay {
+        // One new walker on each approach to each end, eight ticks
+        // before the respective leaf becomes solid for the third time.
+        for (g, closure) in third.into_iter().enumerate() {
+            if tick + 8 == closure {
+                let rt = sim.mission_runtime.as_mut().unwrap();
+                for x in [[-0.45, 0.45], [5.38, 6.62]][g] {
+                    for sign in [-1., 1.] {
+                        walkers.push(add_walker(rt, x, sign, 0.95, 0.));
+                    }
+                }
+            }
+        }
+        for (g, leaf) in sim.world.gates.iter_mut().enumerate() {
+            if [150 + g, [295, 320][g] + delay, [810, 625][g] + delay].contains(&tick) {
+                leaf.hold_timer = 10.;
+            }
+            // The motor needs 50 ticks from release to solid.
+            let release = if let Some(times) = closures {
+                times[g] - 50
+            } else if phase.is_some() {
+                352 + g
+            } else {
+                193 + g
+            };
+            if [release, [332, 457][g] + delay].contains(&tick) {
+                if !tight && phase.is_some() && tick == release {
+                    assert_eq!(crossings[..N], [2; N], "phase {phase:?} last {last_return}");
+                }
+                leaf.hold_timer = 0.;
+            }
+            let first = tick == 33 + 2 * g;
+            if first || tick == 202 + g + delay {
+                let rt = sim.mission_runtime.as_mut().unwrap();
+                for (j, (id, lane, sign)) in walkers.iter().copied().enumerate() {
+                    let p = &rt.pedestrians[&id];
+                    // A walker can choose the other doorway after a search.
+                    let x = (p.position - gate).dot(right);
+                    if usize::from(x > 4.) != g {
+                        continue;
+                    }
+
+                    let d = (p.position - lane).dot(forward) * sign;
+                    let dir = if first { -1. } else { 1. };
+                    // At the boundary some walkers are still queued on
+                    // their first side when the second reversal arrives.
+                    if first || !boundary {
+                        assert_eq!(crossings[j], if first { 1 } else { 2 });
+                        assert!((0.01..0.61).contains(&(-d * dir)));
+                        assert!(p.velocity.dot(forward) * sign * dir < -6.);
+                    }
+                    if !first {
+                        reversed_at[j] = Some(g);
+                    }
+
+                    turns[j] += 1;
+                    rt.actor_orders.insert(
+                        rt.script.objects[id as usize].clone(),
+                        ActorOrder::Goto(lane + uphill * (dir * sign * 9.)),
+                    );
+                }
+            }
+        }
+        for (j, (id, _, _)) in walkers.iter().enumerate() {
+            previous[j] = sim.mission_runtime.as_ref().unwrap().pedestrians[id].position;
+        }
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        for g in 0..2 {
+            let active = sim.world.mesh_colliders[g + 1].active;
+            if closed[g] != active {
+                changes[g].push((tick, active));
+                closed[g] = active;
+            }
+        }
+        let mut expanded = 0;
+        let mut n = 0;
+        let mut arrived = 0;
+        for (j, (id, lane, sign)) in walkers.iter().copied().enumerate() {
+            let p = &rt.pedestrians[&id];
+            let d = p.position - gate;
+            let z = d.dot(forward);
+            let x = d.dot(right);
+            if j >= N {
+                let g = (j - N) / 4;
+                if tick == third[g] {
+                    let side = (x - 6. * g as f32) * if j % 4 < 2 { -1. } else { 1. };
+                    assert!(closed[g] && side > 0.15 && (-1.0..-0.55).contains(&(z * sign)));
+                    queued[g] += 1;
+                }
+            }
+            high_water = high_water.max(p.position.x).max(p.position.z);
+            let crossed = z * sign > 0.;
+            if crossed != (crossings[j] % 2 == 1) {
+                assert!(x.abs() <= 0.6 || (4.8..7.2).contains(&x));
+                let passage = usize::from(x > 4.);
+                assert!(!closed[passage]);
+                if j < N
+                    && crossings[j] == 2
+                    && reversed_at[j] == Some(0)
+                    && (phase.is_none() || closed[0])
+                {
+                    assert_eq!(passage, 1);
+                    assert!(closed[0] && (tick < third[1] || (tight && changes[1].len() == 6)));
+                    diverted.push((j, tick));
+                }
+                crossings[j] += 1;
+                if crossings[j] == 2 {
+                    last_return = tick;
+                    last_gate = passage;
+                    if tight {
+                        // The nominal plane and both versions of the leaf
+                        // must agree on which tick the return occurred.
+                        let wall = &sim.world.mesh_colliders[passage + 1].wall_tris[1];
+                        for [a, b] in [segments[passage], [wall.a.as_dvec3(), wall.c.as_dvec3()]] {
+                            let side = |p: Vec3| (b - a).cross(p.as_dvec3() - a).y;
+                            assert!(side(previous[j]) * side(p.position) < 0.);
+                        }
+                    }
+                }
+            }
+            for (g, [a, b]) in segments.into_iter().enumerate() {
+                if closed[g] {
+                    // The rotated analytic segment and the stored mesh
+                    // can differ by one world-coordinate rounding step.
+                    let distance_to = |a: glam::DVec3, b: glam::DVec3| {
+                        let ab = (b - a).with_y(0.);
+                        let ap = (p.position.as_dvec3() - a).with_y(0.);
+                        (ap - ab * (ap.dot(ab) / ab.length_squared()).clamp(0., 1.)).length()
+                    };
+                    let distance = distance_to(a, b);
+                    min_distance = min_distance.min(distance);
+                    let wall = &sim.world.mesh_colliders[g + 1].wall_tris[1];
+                    let stored = distance_to(wall.a.as_dvec3(), wall.c.as_dvec3());
+                    stored_min = stored_min.min(stored);
+                    // A side change outside the finite segment is legal.
+                    for [u, v] in [[a, b], [wall.a.as_dvec3(), wall.c.as_dvec3()]] {
+                        let side = |p: Vec3| (v - u).cross(p.as_dvec3() - u).y;
+                        let before = side(previous[j]);
+                        let after = side(p.position);
+                        if before * after < 0. {
+                            let hit = previous[j]
+                                .as_dvec3()
+                                .lerp(p.position.as_dvec3(), before / (before - after));
+                            let edge = (v - u).with_y(0.);
+                            assert!(!(0.0..=edge.length_squared()).contains(&(hit - u).dot(edge)));
+                        }
+                    }
+                    if stored < 0.551 || distance < 0.551 {
+                        rechecks += 1;
+                        assert!(
+                            sim.world
+                                .resolve_horizontal_collision(p.position, 0.55, 0.85)
+                                .is_none(),
+                            "tick {tick} walker {j} gate {g} analytic {distance} mesh {stored}"
+                        );
+                    }
+                }
+            }
+            assert!(p.grounded && (d.y - z * uphill.y).abs() < 0.002);
+            n += p.searches;
+            expanded += p.expanded;
+            if p.position.distance(lane + uphill * (sign * 9.)) < 1.6 {
+                arrived += 1;
+            }
+        }
+        peak = peak.max(expanded - work);
+        assert!(n - searches <= 1 && peak <= 16770);
+        searches = n;
+        work = expanded;
+        if tick > third[1] && arrived == N + 8 {
+            println!(
+                "arrived {tick} {changes:?} work {work} peak {peak} searches {searches} minimum {min_distance}"
+            );
+            println!(
+                "diverted {diverted:?} stored {stored_min} max coordinate {high_water} rechecks {rechecks}"
+            );
+            for leaf in &sim.world.mesh_colliders[1..] {
+                let w = &leaf.wall_tris[1];
+                println!("leaf {:?} {:?}", w.a, w.c);
+            }
+            assert_eq!(turns, [2; N]);
+            assert_eq!(crossings[N..], [1; 8]);
+            assert_eq!(queued, [4, 4]);
+            if boundary {
+                assert!((4062.0..=4064.0).contains(&high_water));
+                assert!(min_distance >= 0.55 && stored_min >= 0.55);
+                if let Some(phase) = phase {
+                    let mut expected = [3; N];
+                    if closures == Some([342, 341]) {
+                        // Closing the alternate leaf on the attempted return
+                        // keeps walker 4 on the goal side through reversal.
+                        expected[4] = 1;
+                        assert!(last_return < 341);
+                    } else if tight {
+                        assert_eq!(changes[last_gate][2], (last_return + 1, true));
+                        assert_eq!((last_gate, last_return), (1, 341));
+                    }
+                    println!("phase {phase:?} last recross {last_return} gate {last_gate}");
+                    assert_eq!(crossings[..N], expected);
+                } else {
+                    assert_eq!(crossings[..4], [3; 4]);
+                    assert_eq!(crossings[4..N], [1; N - 4]);
+                    assert_eq!((tick, work, peak, searches), (1091, 174892, 4189, 88));
+                }
+            } else {
+                let ulp = gate.x.next_up() - gate.x;
+                assert!(
+                    min_distance + f64::from(ulp) >= 0.55 && stored_min + f64::from(ulp) >= 0.55
+                );
+                assert_eq!(crossings[..N], [3; N]);
+                assert_eq!(diverted.len(), 6);
+                assert_eq!((tick, work, peak, searches), (1091, 370416, 4230, 159));
+            }
+            for (g, times) in changes.iter().enumerate() {
+                let expected = [[33, 183, 202, 328, 335, 843], [35, 184, 203, 353, 507, 658]][g];
+                assert_eq!(times.len(), expected.len());
+                for (i, &time) in expected.iter().enumerate() {
+                    let expected_tick = match i {
+                        0 | 1 => time,
+                        2 if tight => closures.unwrap()[g],
+                        _ => time + delay,
+                    };
+                    assert_eq!(times[i], (expected_tick, i % 2 == 0));
+                }
+            }
+            return;
+        }
+    }
+    panic!("stalled {changes:?}");
+}
+
+#[test]
+fn wave78_t17_blast_transfer() {
+    let Some(base) = super::wave72::t17_takeover() else {
+        return;
+    };
+    for (driver, aboard) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut sim = base.clone();
+        let (victim, launcher) = stage(&mut sim, 4.);
+        let other = actor(&sim, "Bronco3");
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        let [user, old, groove, guard, third] =
+            ["USER", "USERcar", "Groove", "Bronco1", "Bronco3"].map(|s| rt.object_id(s).unwrap());
+        let bronco = rt.vehicle_handle(&sim.vehicles[victim]).unwrap();
+        // Outside the rocket splash, inside USERcar's death blast.
+        let pos = sim.vehicles[0].position + Vec3::X * 6.7;
+        sim.vehicles[other].reset_at(pos, Quat::IDENTITY);
+        let first = rocket(&mut sim, launcher, victim);
+        transfer(&mut sim, launcher);
+        let second = rocket(&mut sim, launcher, 0);
+        let shot = sim.projectiles.last_mut().unwrap();
+        // Compensate for the two ticks of driver transfer. Process
+        // Bronco1's shot first so the death blast precedes Groove's hit.
+        shot.velocity *= 1.08;
+        shot.max_speed *= 1.08;
+        sim.projectiles.reverse();
+        let (from, to) = if driver {
+            (bronco, user)
+        } else {
+            (user, bronco)
+        };
+        for tick in 3..=27 {
+            if tick == 20 {
+                // Keep the unprotected pedestrian inside the last rocket's
+                // radius but clear of the wreck. A lethal on-foot respawn
+                // would replace USERcar before we can inspect the wreck.
+                if !driver && !aboard {
+                    sim.pedestrian.position = sim.vehicles[victim].position - Vec3::X * 5.;
+                }
+                for (i, hp) in [(0, 100.), (victim, 4000.), (other, 100.)] {
+                    sim.vehicles[i].armor = hp;
+                    sim.vehicles[i].internal = 100.;
+                }
+            }
+            if tick == 27 && driver && !aboard {
+                // A surviving copy exposes actual damage without clamping
+                // the last hit to zero HP or relying on nominal events.
+                let mut survivor = sim.clone();
+                survivor.vehicles[victim].armor = 6000.;
+                survivor.step(FIXED_DT, &PlayerCommand::default());
+                let v = &survivor.vehicles[victim];
+                assert_eq!(v.armor, 6000.0_f32 - 1571.0566 - 1752.8893 - 2600.);
+                assert_eq!(v.internal, 100.);
+                assert!(!v.destroyed);
+                assert_eq!(score(&survivor, launcher), (0, 1, 2));
+            }
+            match tick {
+                3 => command(&mut sim, "setInvincibility", &[from, 1]),
+                6 => command(&mut sim, "exitVehicle", &[user]),
+                9 => command(&mut sim, "setInvincibility", &[to, 1]),
+                12 => command(&mut sim, "setInvincibility", &[from, 0]),
+                15 if aboard => {
+                    let d = sim.vehicles[victim].position - sim.pedestrian.position;
+                    sim.pedestrian.yaw = d.x.atan2(d.z);
+                    command(&mut sim, "enterVehicle", &[user, bronco]);
+                }
+                _ => {
+                    sim.step(FIXED_DT, &PlayerCommand::default());
+                }
+            }
+            let rt = sim.mission_runtime.as_ref().unwrap();
+
+            for (id, actor, team) in [(first, groove, 1), (second, guard, 2)] {
+                assert_eq!(
+                    sim.projectiles.iter().any(|p| p.id == id),
+                    tick < 27,
+                    "tick {tick}"
+                );
+                assert_eq!(
+                    rt.projectile_sources.get(&id).map(|r| (r.actor, r.team)),
+                    (tick < 27).then_some((actor, team))
+                );
+            }
+            if tick < 27 {
+                let v = &sim.vehicles[victim];
+                assert_eq!(v.is_player, tick < 6 || (aboard && tick >= 15));
+                assert_eq!(
+                    v.mission_invincible,
+                    v.is_player || if driver { tick < 12 } else { tick >= 9 },
+                    "tick {tick}"
+                );
+            }
+        }
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        assert!(rt.projectile_sources.is_empty());
+        let [wreck, car, nearby, source] = [0, victim, other, launcher].map(|i| sim.vehicles[i].id);
+        let fatal = driver && !aboard;
+        let mut hits = vec![];
+        let mut deaths = vec![];
+        let mut blasts = vec![];
+        for (i, event) in sim.events.iter().enumerate() {
+            match *event {
+                SimEvent::VehicleHit {
+                    target_id,
+                    attacker_id,
+                    damage,
+                    ..
+                } => {
+                    assert_eq!(attacker_id, source);
+                    hits.push((target_id, damage, rt.hit_actor(i), rt.firing_team(i)));
+                }
+                SimEvent::VehicleDestroyed {
+                    target_id,
+                    attacker_id,
+                    ..
+                } => {
+                    assert_eq!(attacker_id, Some(source));
+                    deaths.push((target_id, rt.hit_actor(i), rt.firing_team(i)));
+                }
+                SimEvent::Explosion {
+                    radius: 7.5,
+                    position,
+                } => blasts.push(position),
+                _ => {}
+            }
+        }
+        let guard_hit = |id, dmg| (id, dmg, Some("Bronco1"), Some(2));
+        assert_eq!(
+            hits,
+            [
+                guard_hit(wreck, 2600.),
+                guard_hit(car, 1571.0566),
+                guard_hit(car, 1752.8893),
+                guard_hit(nearby, 451.68713),
+                (car, 2600., Some("Groove"), Some(1)),
+            ]
+        );
+        let expected = [
+            (wreck, Some("Bronco1"), Some(2)),
+            (nearby, Some("Bronco1"), Some(2)),
+            (car, Some("Groove"), Some(1)),
+        ];
+        let count = if fatal { 3 } else { 2 };
+        assert_eq!(deaths, expected[..count]);
+        assert_eq!(
+            blasts,
+            [0, other, victim].map(|i| sim.vehicles[i].position)[..count]
+        );
+        for i in [0, other, victim] {
+            let v = &sim.vehicles[i];
+            let dead = i != victim || fatal;
+            assert_eq!(v.destroyed, dead);
+            assert_eq!(
+                (v.armor, v.internal),
+                if dead { (0., 0.) } else { (4000., 100.) }
+            );
+            let row = sim
+                .mode_runtime
+                .scores
+                .iter()
+                .find(|r| r.vehicle_id == v.id)
+                .unwrap();
+            assert_eq!(row.deaths, u32::from(dead));
+        }
+        // Neutral USERcar earns a kill, friendly Bronco3 costs one point.
+        // Only Groove can score for team 1 against the abandoned Bronco.
+        let points = i32::from(fatal);
+        assert_eq!(score(&sim, launcher), (points, 1 + u32::from(fatal), 2));
+        assert_eq!(sim.mode_runtime.team_scores, [0, points, 0, 0, 0]);
+        assert_eq!(sim.player_vehicle_index(), aboard.then_some(victim));
+        assert_eq!(
+            sim.pedestrian.health,
+            if !driver && !aboard { 61. } else { 100. }
+        );
+        println!(
+            "driver {driver} aboard {aboard} health {} hits {hits:?} deaths {deaths:?}",
+            sim.pedestrian.health
+        );
+        for id in [user, bronco, old, third] {
+            let expected = if id == user && !aboard { -1 } else { guard };
+            for builtin in ["whoShot", "whoAttacked"] {
+                assert_eq!(query(&mut sim, builtin, id), expected);
+            }
+        }
+        if !aboard {
+            let mut remote = sim.clone();
+            remote.apply_remote_damage(source, 10., None);
+            assert_eq!(
+                remote.pedestrian.health,
+                sim.pedestrian.health - if driver { 0. } else { 10. }
+            );
+        }
+        assert_clean(&mut sim, &[first, second], [user, bronco, old]);
+    }
+}
+
+#[test]
+fn wave94_opposing_tips() {
+    opposing_tips(&[[7.25; 2], [8.5; 2], [9.75; 2]], None);
+}
+
+const STAGGERED: &[[f64; 2]] = &[
+    [7.25, 8.5],
+    [7.25, 9.75],
+    [8.5, 7.25],
+    [8.5, 9.75],
+    [9.75, 7.25],
+    [9.75, 8.5],
+];
+
+#[test]
+fn wave95_staggered_tips() {
+    opposing_tips(STAGGERED, None);
+}
+
+#[test]
+fn wave96_moving_handoff() {
+    opposing_tips(STAGGERED, Some(0.));
+}
+
+#[test]
+fn wave96_rotating_handoff() {
+    opposing_tips(STAGGERED, Some(0.0003));
+}
+
+fn opposing_tips(turns: &[[f64; 2]], angular_speed: Option<f64>) {
+    let handoff = angular_speed.is_some();
+    let omega = angular_speed.unwrap_or_default();
+    use crate::pedestrian::PedestrianInput;
+    use glam::{DVec2, DVec3};
+
+    let mut minima = [f64::INFINITY; 2];
+    let mut switches = [0; 2];
+    let mut reversing_switches = 0;
+    let mut reordered_switches = 0;
+    let mut compared = 0;
+    let mut crossings = 0;
+    let mut samples = 0;
+    let mut segments = 0;
+    for base in [
+        Vec3::new(2046.8, 12., 2049.),
+        Vec3::new(2046.67, 12., 2048.8),
+        Vec3::new(2049.33, 12., 2047.2),
+    ] {
+        let (mut sim, gate, right, forward, uphill) = super::wave73::dual_gate_at(base);
+        let world = &mut sim.world;
+        world.box_colliders.clear();
+        for mesh in &mut world.mesh_colliders[1..3] {
+            mesh.active = true;
+        }
+        let mut reference = world.clone();
+        if handoff {
+            world.mesh_colliders.push(world.mesh_colliders[1].clone());
+        }
+        let r = right.as_dvec3();
+        let f = forward.as_dvec3();
+        for gap in [1.098, 1.104] {
+            for code in 0..625 {
+                let phases = quarter_phases::<2>(code)[0];
+                for &turn in turns {
+                    let dynamic = turn[0] != turn[1];
+                    let changing = (code % 2) as usize;
+                    let [left, right_turn] = turn;
+                    let cuts = [left.min(right_turn), left.max(right_turn)];
+                    // Independent translation along and across the opening.
+                    // Split the physics tick at the reversal so each sweep
+                    // sees one linear leg, including the extremum itself.
+                    let place = |world: &mut crate::world::SimWorld, time: f64| {
+                        let mut tips = [[DVec3::ZERO; 2]; 2];
+                        for (i, side) in [-1., 1.].into_iter().enumerate() {
+                            let [dx, dz] = phases[i].map(|x| f64::from(x) / 16384.);
+                            let stroke = (time.clamp(3., 13.) - turn[i]).abs();
+                            let mut tip = gate.as_dvec3()
+                                + DVec3::new(dx, 0., dz)
+                                + r * (side * gap * 0.5 + [0.00045, -0.00025][i] * stroke)
+                                + f * [-0.0006, 0.0004][i] * stroke;
+                            // Rotate about the translating outer hinge. The
+                            // deviation from its chord is bounded below.
+                            let angle = omega * stroke;
+                            let hinge = tip + r * (side * 2.);
+                            tip += (r * (1. - angle.cos()) + f * angle.sin()) * (side * 2.);
+                            let mut ends = [tip; 2];
+                            // Replace the active panel at tick 6. Its tip
+                            // continues on the same path, but the far end
+                            // moves 25 cm and the old slots become invalid.
+                            let longer = dynamic && i == changing && time >= 6.;
+                            if handoff {
+                                ends[i] = hinge;
+                            } else {
+                                ends[i] += r * (side * if longer { 2.25 } else { 2. });
+                            }
+                            let (_, stored) = extend_leaf(world, i, ends, right, 0);
+                            if handoff {
+                                world.mesh_colliders[i + 1].active = true;
+                            } else if dynamic && i == changing {
+                                let mesh = &mut world.mesh_colliders[i + 1];
+                                // One inactive stride on approach. Replace the
+                                // panel at the throat, keeping the same slot,
+                                // prop and tip but changing triangle order.
+                                let active = time != 4.;
+                                if mesh.active != active {
+                                    world.gate_revision = world.gate_revision.wrapping_add(1);
+                                    mesh.active = active;
+                                }
+                                if time >= 8. {
+                                    mesh.wall_tris.reverse();
+                                }
+                            }
+                            tips[0][i] = tip;
+                            tips[1][i] = stored[1 - i];
+                        }
+                        tips
+                    };
+                    for sign in [-1., 1.] {
+                        for slope in [-0.20, 0.20] {
+                            let mut old = place(world, 0.);
+                            let dir = (forward * sign + right * slope).normalize();
+                            let approach = 0.75
+                                + (code % 25) as f32 / 25.
+                                    * 8.6
+                                    * FIXED_DT
+                                    * dir.dot(forward).abs();
+                            let mut p = PedestrianState {
+                                position: gate
+                                    - right * (slope * approach)
+                                    - uphill * (sign * approach),
+                                yaw: (sign * dir.z).atan2(-sign * dir.x),
+                                checked_samples: Some(0),
+                                ..Default::default()
+                            };
+                            let mut continuous = p.clone();
+                            let mut passed = false;
+                            let mut time = 0.;
+                            for tick in 1..=18 {
+                                let end = f64::from(tick);
+                                for until in [cuts[0], cuts[1], end] {
+                                    if until > end || until <= time {
+                                        continue;
+                                    }
+                                    let tips = place(world, until);
+                                    let before = p.position.as_dvec3();
+                                    let input = PedestrianInput {
+                                        roll_right: sign > 0.,
+                                        roll_left: sign < 0.,
+                                        ..Default::default()
+                                    };
+                                    let dt = FIXED_DT * (until - time) as f32;
+                                    let reordered = dynamic && until == 8.;
+                                    // Fresh history for a discontinuity, continuous
+                                    // movement in the original order for a remesh.
+                                    let deviation = 2. * (omega * (until - time)).powi(2) / 8.;
+                                    let control = if handoff {
+                                        // Reference keeps both original bindings, two
+                                        // triangles and ordinary sampled history.
+                                        place(&mut reference, until);
+                                        continuous.step(input, &reference, dt);
+                                        let leaf = changing + 1;
+                                        world.wall_sweeps.clear();
+                                        world.mesh_colliders[3].set_active(false);
+                                        if until == 6. {
+                                            let mut guard = world.mesh_colliders[leaf].clone();
+                                            guard.prop_id = Some(42);
+                                            world.mesh_colliders[3] = guard;
+                                            world.mesh_colliders[leaf].set_active(false);
+                                        }
+                                        if until >= 7. {
+                                            // Split the far vertical edge without changing
+                                            // the contact edge or moving either tip.
+                                            let tris = &mut world.mesh_colliders[leaf].wall_tris;
+                                            let t = tris.remove(changing);
+                                            let [a, b, c] = if changing == 0 {
+                                                [t.a, t.b, t.c]
+                                            } else {
+                                                [t.b, t.c, t.a]
+                                            };
+                                            let m = a.midpoint(b);
+                                            tris.push(super::wave66::triangle(a, m, c));
+                                            tris.push(super::wave66::triangle(m, b, c));
+                                            if until >= 8. {
+                                                tris.reverse();
+                                            }
+                                        }
+                                        if until == 8. {
+                                            let mesh = &mut world.mesh_colliders[leaf];
+                                            mesh.set_active(false);
+                                            mesh.set_active(true);
+                                        }
+                                        for i in 0..2 {
+                                            let index = if i == changing && until == 6. {
+                                                3
+                                            } else {
+                                                i + 1
+                                            };
+                                            let slot = world.mesh_colliders[index]
+                                                .wall_tris
+                                                .iter()
+                                                .flat_map(|t| [t.a, t.b, t.c])
+                                                .position(|p| p == tips[1][i].as_vec3())
+                                                .unwrap();
+                                            world.set_wall_sweep(
+                                                index,
+                                                &[(slot, old[1][i].as_vec3())],
+                                                deviation,
+                                            );
+                                        }
+                                        Some(continuous.clone())
+                                    } else {
+                                        (dynamic && matches!(until, 4. | 5. | 6. | 8.)).then(|| {
+                                            let mut clean = p.clone();
+                                            if reordered {
+                                                world.mesh_colliders[changing + 1]
+                                                    .wall_tris
+                                                    .reverse();
+                                            } else {
+                                                clean
+                                                    .gate_tips
+                                                    .retain(|t| t.collider != changing + 1);
+                                            }
+                                            clean.step(input, world, dt);
+                                            if reordered {
+                                                world.mesh_colliders[changing + 1]
+                                                    .wall_tris
+                                                    .reverse();
+                                            }
+                                            clean
+                                        })
+                                    };
+                                    p.step(input, world, dt);
+                                    if let Some(clean) = control {
+                                        compared += 1;
+                                        assert_eq!(
+                                            p.position, clean.position,
+                                            "{base:?} {gap} {code} {turn:?} {sign} {slope} {time} {until}"
+                                        );
+                                        assert_eq!(p.velocity, clean.velocity);
+                                    }
+                                    let after = p.position.as_dvec3();
+                                    assert!(
+                                        p.grounded
+                                            && world
+                                                .resolve_horizontal_collision(
+                                                    p.position, 0.55, 0.85
+                                                )
+                                                .is_none()
+                                    );
+                                    let nearest = |a: DVec3, tips: [DVec3; 2]| {
+                                        let [l, r] =
+                                            tips.map(|t| (a - t).with_y(0.).length_squared());
+                                        l - r
+                                    };
+                                    let a = nearest(before, old[1]);
+                                    let b = nearest(after, tips[1]);
+                                    if a * b < 0.
+                                        && before != after
+                                        && time >= 3.
+                                        && until <= 13.
+                                        && !(dynamic && (until == 4. || time == 4.))
+                                    {
+                                        reordered_switches += usize::from(reordered);
+                                        reversing_switches += usize::from(
+                                            turn.iter().any(|t| tick == t.ceil() as i32),
+                                        );
+                                        switches[usize::from(a > 0.)] += 1;
+                                    }
+                                    for k in 0..2 {
+                                        for i in 0..2 {
+                                            let offset = |p: DVec3| DVec2::new(p.x, p.z);
+                                            let a = before - old[k][i];
+                                            let b = after - tips[k][i];
+                                            let side = [1., -1.][i];
+                                            assert!(a.dot(r) * side > 0. && b.dot(r) * side > 0.);
+                                            let d = segment_clearance(
+                                                offset(a),
+                                                offset(b),
+                                                DVec2::ZERO,
+                                            ) - deviation;
+                                            assert!(
+                                                d >= 0.55,
+                                                "{d} {base:?} {gap} {code} {turn:?} {sign} {slope} {time} {until} {k} {i} {before:?} {after:?} {old:?} {tips:?}"
+                                            );
+                                            minima[k] = minima[k].min(d);
+                                        }
+                                    }
+                                    // Signed area against the two independently moving tips.
+                                    // Both relative endpoints remain inside the lateral span.
+                                    let side = |p: DVec3, [l, r]: [DVec3; 2]| {
+                                        (p - l).cross(r - l).y * f64::from(sign)
+                                    };
+                                    let from = side(before, old[1]);
+                                    let to = side(after, tips[1]);
+                                    // Signed area is quadratic. For equal endpoint signs,
+                                    // bound the whole leg by its three Bezier coefficients
+                                    // to exclude a hidden crossing and immediate return.
+                                    let mid = side(
+                                        before.midpoint(after),
+                                        [
+                                            old[1][0].midpoint(tips[1][0]),
+                                            old[1][1].midpoint(tips[1][1]),
+                                        ],
+                                    );
+                                    let control = 2. * mid - 0.5 * (from + to);
+                                    if from < 0. && to < 0. {
+                                        assert!(control < 0.);
+                                    } else if from >= 0. {
+                                        assert!(control >= 0. && to >= 0.);
+                                    }
+                                    if from < 0. && to >= 0. {
+                                        assert!(gap > 1.1 && !passed);
+                                        passed = true;
+                                        crossings += 1;
+                                    }
+                                    time = until;
+                                    old = tips;
+                                    segments += 1;
+                                }
+                            }
+                            samples += p.checked_samples.unwrap();
+                            assert_eq!(
+                                passed,
+                                gap > 1.1,
+                                "{base:?} {gap} {code} {turn:?} {sign} {slope} {:?}",
+                                p.position
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(samples > 0 && reversing_switches > 0 && switches.into_iter().all(|n| n > 0));
+    if turns.iter().any(|[a, b]| a != b) {
+        assert!(reordered_switches > 0);
+        assert_eq!(compared, if handoff { 1_800_000 } else { 360_000 });
+        println!("reordered switches {reordered_switches} controls {compared}");
+    }
+    println!(
+        "opposing {minima:?} switches {switches:?} reversing {reversing_switches} segments {segments} crossings {crossings} samples {samples}"
+    );
+}
+
+#[test]
+fn wave97_tick_six_guard() {
+    pivot_stride(1., 0., 1.104);
+}
+
+#[test]
+fn wave97_fast_pivot_substeps() {
+    for angle in [-0.04, 0.04] {
+        pivot_stride(1., angle, 1.14);
+    }
+    for ticks in [3., 6.] {
+        for angle in [-0.04, 0.04] {
+            for gap in [1.08, 1.14, 1.18] {
+                pivot_stride(ticks, angle, gap);
+            }
+        }
+    }
+}
+
+fn pivot_stride(ticks: f32, angle: f64, gap: f64) {
+    use crate::pedestrian::PedestrianInput;
+    use glam::{DVec2, DVec3};
+    let (mut sim, gate, right, forward, _) =
+        super::wave73::dual_gate_at(Vec3::new(2046.8, 12., 2049.));
+    let world = &mut sim.world;
+    world.box_colliders.clear();
+    let (r, f) = (right.as_dvec3(), forward.as_dvec3());
+    let phases = quarter_phases::<2>(32)[0];
+    let pose = |i: usize, t: f64| {
+        let side = [-1., 1.][i];
+        let [dx, dz] = phases[i].map(|x| f64::from(x) / 16384.);
+        let stroke = [8.50, 7.25][i] - (6. + t);
+        let hinge = gate.as_dvec3()
+            + DVec3::new(dx, 0., dz)
+            + r * (side * (gap * 0.5 + 2.) + [0.00045, -0.00025][i] * stroke)
+            + f * [-0.0006, 0.0004][i] * stroke;
+        let a = angle * t;
+        (hinge, hinge + (f * a.sin() - r * a.cos()) * (side * 2.))
+    };
+    let mut stored = [[DVec3::ZERO; 2]; 2];
+    for (k, tips) in stored.iter_mut().enumerate() {
+        for (i, tip) in tips.iter_mut().enumerate() {
+            let (hinge, end) = pose(i, k as f64);
+            let mut ends = [end; 2];
+            ends[i] = hinge;
+            *tip = extend_leaf(world, i, ends, right, 0).1[1 - i];
+            world.mesh_colliders[i + 1].set_active(true);
+        }
+        if k == 0 {
+            let mut guard = world.mesh_colliders[1].clone();
+            guard.prop_id = Some(42);
+            world.mesh_colliders.push(guard);
+            world.mesh_colliders[1].set_active(false);
+        }
+    }
+    world.mesh_colliders[3].set_active(false);
+    // The returning leaf splits its vertical hinge edge.
+    let tris = &mut world.mesh_colliders[1].wall_tris;
+    let t = tris.remove(0);
+    let m = t.a.midpoint(t.b);
+    tris.push(triangle(t.a, m, t.c));
+    tris.push(triangle(m, t.b, t.c));
+    let deviation = 2. * angle.powi(2) / 8.;
+    for (i, tip) in stored[1].iter().enumerate() {
+        let slot = world.mesh_colliders[i + 1]
+            .wall_tris
+            .iter()
+            .flat_map(|t| [t.a, t.b, t.c])
+            .position(|v| v == tip.as_vec3())
+            .unwrap();
+        world.set_wall_sweep(i + 1, &[(slot, stored[0][i].as_vec3())], deviation);
+    }
+    let dir = (forward + right * 0.20).normalize();
+    let start = if angle == 0. {
+        DVec3::new(2046.6986083984375, 11.980584144592285, 2048.873046875).as_vec3()
+    } else {
+        gate - forward * (ticks * FIXED_DT * 4.3) - Vec3::Y * 0.02
+    };
+    let mut p = PedestrianState {
+        position: start,
+        yaw: dir.z.atan2(-dir.x),
+        checked_samples: Some(0),
+        stride_points: Some(vec![start]),
+        ..Default::default()
+    };
+    p.step(
+        PedestrianInput {
+            roll_right: true,
+            ..Default::default()
+        },
+        world,
+        ticks * FIXED_DT,
+    );
+    let path = p.stride_points.unwrap();
+    let n = path.len() - 1;
+    assert_eq!(n, (ticks * 8.6 * FIXED_DT / 0.275).ceil() as usize);
+    let mut minima = [f64::INFINITY; 2];
+    let mut crossings = 0;
+    for (j, pair) in path.windows(2).enumerate() {
+        let endpoints = [j, j + 1].map(|k| k as f64 / n as f64);
+        let [a, b] = [pair[0], pair[1]].map(|v| v.as_dvec3());
+        for (k, min) in minima.iter_mut().enumerate() {
+            let [old, new] = endpoints.map(|t| {
+                [0, 1].map(|i| {
+                    if k == 0 {
+                        pose(i, t).1
+                    } else {
+                        stored[0][i].lerp(stored[1][i], t)
+                    }
+                })
+            });
+            for i in 0..2 {
+                let [u, v] = [a - old[i], b - new[i]].map(|d| DVec2::new(d.x, d.z));
+                let bound = if k == 0 {
+                    deviation / (n * n) as f64
+                } else {
+                    0.
+                };
+                *min = min.min(segment_clearance(u, v, DVec2::ZERO) - bound);
+            }
+            if k == 1 {
+                let area = |p: DVec3, [l, r]: [DVec3; 2]| (p - l).cross(r - l).y;
+                let from = area(a, old);
+                let to = area(b, new);
+                let mid = area(a.midpoint(b), [0, 1].map(|i| old[i].midpoint(new[i])));
+                let control = 2. * mid - 0.5 * (from + to);
+                if from < 0. && to >= 0. {
+                    crossings += 1;
+                } else if from < 0. {
+                    assert!(control < 0.);
+                } else {
+                    assert!(control >= 0. && to >= 0.);
+                }
+            }
+        }
+    }
+    println!(
+        "pivot {ticks} {angle} {gap} {minima:?} crossings {crossings} samples {:?} path {path:?}",
+        p.checked_samples
+    );
+    assert!(minima.into_iter().all(|m| m >= 0.55));
+    assert!(crossings <= 1);
+    // With oblique approach the intermediate gaps admit only
+    // some rolls before the end of this single stride.
+    let passes = (ticks == 1. && angle != 0.)
+        || (gap == 1.18 && (ticks == 3. || angle < 0.))
+        || (gap == 1.14 && ticks == 6. && angle < 0.);
+    assert_eq!(crossings, usize::from(passes));
+    assert!(p.checked_samples.unwrap() > 0);
+}
+
+#[test]
+fn wave97_driver_damage_stream() {
+    use super::wave67::shot;
+    let mut sim = parked_session();
+    sim.mission_runtime.as_mut().unwrap().user_team = Some(1);
+    sim.vehicles[0].team = 2;
+    sim.set_ai_skill(crate::AiSkill::Medium);
+    let mut stream = vec![];
+    for (peer, toggle, hits) in [
+        (None, false, 2),
+        (None, true, 0),
+        (Some(101), false, 0),
+        (Some(101), true, 1),
+        (None, false, 1),
+        (None, true, 0),
+        (None, true, 1),
+    ] {
+        sim.set_local_peer_id(peer);
+        if toggle && sim.player_control == ControlMode::OnFoot {
+            let car = &sim.vehicles[0];
+            sim.pedestrian.position = car.position - Vec3::X * 2.5;
+            sim.pedestrian.yaw = std::f32::consts::FRAC_PI_2;
+            assert_eq!(sim.entry_target(), Some(0));
+        }
+        let feet = if toggle && hits != 0 {
+            PedestrianState::exit_car(&sim.vehicles[0], &sim.world)
+                .unwrap()
+                .position
+        } else {
+            sim.pedestrian.position
+        };
+        for k in 0..hits {
+            let mut projectile = shot(feet + Vec3::Y * 0.95, Vec3::Z, crate::WeaponClass::Slug, 9.);
+            projectile.id += k;
+            projectile.owner_vehicle_id = 99;
+            sim.projectiles.push(projectile);
+        }
+        sim.step(
+            FIXED_DT,
+            &PlayerCommand {
+                toggle_exit_enter: toggle,
+                ..Default::default()
+            },
+        );
+        let car = &mut sim.vehicles[0];
+        let armor = car.armor;
+        car.apply_actor_damage(8., 1);
+        stream.push((
+            car.occupied,
+            car.team,
+            armor - car.armor,
+            sim.pedestrian.health,
+        ));
+    }
+    println!("driver {stream:?}");
+    assert_eq!(
+        stream,
+        [
+            (false, 2, 14., 92.),
+            (true, 1, 4., 92.),
+            (true, 1, 8., 92.),
+            (false, 0, 8., 83.),
+            (false, 0, 8., 79.),
+            (true, 1, 4., 79.),
+            (false, 0, 8., 75.),
+        ]
+    );
+}
+
+#[test]
+fn wave98_rotating_wall_handoffs() {
+    use crate::pedestrian::PedestrianInput;
+    use glam::DVec3;
+    // Split two six-tick strides at their reversals. Keep the same walker
+    // and roll across all four samples, alternating the active binding.
+    for (interior, gap) in [(true, 1.13), (false, 1.13), (false, 1.08)] {
+        let mut minima = [f64::INFINITY; 2];
+        let mut checked = 0;
+        let mut passes = 0;
+        for sign in [-1., 1.] {
+            for direction in [-1., 1.] {
+                let (mut sim, gate, right, forward, uphill) =
+                    super::wave73::dual_gate_at(Vec3::new(2046.8, 12., 2049.));
+                let world = &mut sim.world;
+                world.box_colliders.clear();
+                let (r, f) = (right.as_dvec3(), forward.as_dvec3());
+                let pose = |i: usize, angle: f64| {
+                    let side = [-1., 1.][i];
+                    let hinge = gate.as_dvec3() + r * (side * (2. + gap * 0.5));
+                    [
+                        hinge,
+                        hinge + (f * angle.sin() - r * angle.cos()) * (side * 2.),
+                    ]
+                };
+                let (start, dir) = if interior {
+                    (
+                        gate + right * (1.565 - direction * 0.645) + uphill * 0.551,
+                        (right * direction - forward * 0.15).normalize(),
+                    )
+                } else {
+                    (gate - uphill * (direction * 0.645), forward * direction)
+                };
+                let mut p = PedestrianState {
+                    position: start,
+                    yaw: dir.z.atan2(-dir.x),
+                    checked_samples: Some(0),
+                    stride_points: Some(vec![start]),
+                    ..Default::default()
+                };
+                let mut old = [0, 1].map(|i| pose(i, 0.).map(|v| v.as_vec3().as_dvec3()));
+                world.mesh_colliders.extend_from_within(1..3);
+                let mut last_angle = 0.;
+                for (leg, angle) in [sign * 0.04, 0., -sign * 0.04, 0.].into_iter().enumerate() {
+                    world.wall_sweeps.clear();
+                    let new = [0, 1].map(|i| {
+                        let ends = pose(i, angle);
+                        let active = i + 1 + 2 * (leg % 2);
+                        let other = i + 1 + 2 * (1 - leg % 2);
+                        world.mesh_colliders[other].set_active(false);
+                        let [a, b] = ends.map(|v| v.as_vec3());
+                        let mut tris = super::wave66::panel(a, b - a);
+                        if leg % 2 == 1 {
+                            tris.reverse();
+                        }
+                        world.mesh_colliders[active] = make_mesh_collider(
+                            Some(40 + active as u32),
+                            "pivot".into(),
+                            false,
+                            vec![],
+                            tris.into(),
+                        )
+                        .unwrap();
+                        let slot = 3 * (1 - leg % 2);
+                        world.set_wall_sweep(
+                            active,
+                            &[(slot, old[i][0].as_vec3()), (slot + 2, old[i][1].as_vec3())],
+                            0.0004,
+                        );
+                        [a.as_dvec3(), (a + (b - a)).as_dvec3()]
+                    });
+                    let first = p.stride_points.as_ref().unwrap().len() - 1;
+                    p.step(
+                        PedestrianInput {
+                            roll_right: true,
+                            ..Default::default()
+                        },
+                        world,
+                        3. * FIXED_DT,
+                    );
+                    let path = &p.stride_points.as_ref().unwrap()[first..];
+                    assert_eq!(path.len(), 3);
+                    for (j, pair) in path.windows(2).enumerate() {
+                        let [a, b] = [pair[0], pair[1]].map(|v| v.as_dvec3());
+                        if !interior {
+                            // Check the moving throat, including a possible
+                            // crossing and return between stored endpoints.
+                            let side = |u: f64| {
+                                let t = (j as f64 + u) * 0.5;
+                                let [l, r] = [0, 1].map(|i| old[i][1].lerp(new[i][1], t));
+                                (a.lerp(b, u) - l).cross(r - l).y * f64::from(direction)
+                            };
+                            let (from, to) = (side(0.), side(1.));
+                            let control = 2. * side(0.5) - 0.5 * (from + to);
+                            if from < 0. && to >= 0. {
+                                assert!(gap > 1.1);
+                                passes += 1;
+                            } else if from < 0. {
+                                assert!(control < 0.);
+                            } else {
+                                assert!(control >= 0. && to >= 0.);
+                            }
+                        }
+                        // Distance is Lipschitz with speed bounded by walker
+                        // speed plus the fastest point on either 2 m leaf.
+                        const N: usize = 2048;
+                        let error = ((b - a).length() + 0.041) / (2. * N as f64);
+                        for k in 0..=N {
+                            let u = k as f64 / N as f64;
+                            let t = (j as f64 + u) * 0.5;
+                            let at = a.lerp(b, u);
+                            for i in 0..2 {
+                                let ideal = pose(i, last_angle + (angle - last_angle) * t);
+                                let stored = [0, 1].map(|e| old[i][e].lerp(new[i][e], t));
+                                for (min, [h, tip]) in minima.iter_mut().zip([ideal, stored]) {
+                                    let edge = (tip - h).with_y(0.);
+                                    let d = (at - h).with_y(0.);
+                                    let s = d.dot(edge) / edge.length_squared();
+                                    if interior && i == 1 {
+                                        assert!((0.1..0.9).contains(&s));
+                                        assert!(edge.cross(d).dot(DVec3::Y) > 0.);
+                                    }
+                                    *min = min.min((d - edge * s.clamp(0., 1.)).length() - error);
+                                }
+                            }
+                        }
+                    }
+                    last_angle = angle;
+                    old = new;
+                }
+                if !interior {
+                    let path = p.stride_points.as_ref().unwrap();
+                    for pair in path.windows(2) {
+                        let [a, b] =
+                            [pair[0], pair[1]].map(|v| (v - gate).dot(forward) * direction);
+                        if gap < 1.1 {
+                            assert!(a < 0. && b < 0.);
+                        } else {
+                            assert!(b >= a);
+                        }
+                    }
+                } else {
+                    assert!((p.position - start).dot(right) * direction > 1.);
+                }
+                checked += p.checked_samples.unwrap();
+            }
+        }
+        println!(
+            "handoffs interior {interior} gap {gap} {minima:?} passes {passes} checked {checked}"
+        );
+        assert!(minima.into_iter().all(|v| v >= 0.55));
+        if !interior {
+            assert_eq!(passes, if gap < 1.1 { 0 } else { 4 });
+            assert!(checked > 0);
+        }
+    }
+}
+
+#[test]
+fn wave98_fire_mine_and_laser() {
+    use crate::{Hazard, HazardKind, WeaponClass};
+    let mut sim = parked_session();
+    sim.set_ai_skill(crate::AiSkill::Hard);
+    sim.vehicles[0].position = sim.pedestrian.position - Vec3::X * 30.;
+    let feet = sim.pedestrian.position;
+    let mut hazard = Hazard {
+        mine_sensor_is_driver: false,
+        source_driver: None,
+        id: 600,
+        kind: HazardKind::ProximityMine,
+        owner_vehicle_id: 99,
+        position: feet,
+        radius: 3.,
+        damage: 7500.,
+        remaining_life: 10.,
+        arm_delay: 0.,
+        cosmetic: false,
+    };
+    // A PEDO at the exact centre does not trigger the VHCL sensor.
+    sim.hazards.push(hazard.clone());
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.pedestrian.health, 100.);
+    assert_eq!(sim.hazards.len(), 1);
+    sim.hazards[0].remaining_life = FIXED_DT;
+    sim.hazards[0].position = feet + Vec3::X * 9.375;
+    sim.pedestrian.health = 6000.;
+
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.hazards.len(), 1);
+    sim.step(FIXED_DT, &Default::default());
+    println!(
+        "DAMAGE fuse {:08x} {}",
+        sim.pedestrian.health.to_bits(),
+        sim.hazards.len()
+    );
+    assert_eq!(sim.pedestrian.health, 375.);
+    assert!(sim.hazards.is_empty());
+    let mut sim = parked_session();
+    hazard.kind = HazardKind::FirePatch;
+    hazard.radius = 1.5;
+    hazard.position = sim.pedestrian.position;
+    hazard.cosmetic = true;
+    sim.hazards.push(hazard);
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.pedestrian.health, 100.);
+    sim.hazards[0].cosmetic = false;
+    let deaths = sim.step(FIXED_DT, &Default::default());
+    assert!(deaths.iter().any(|event| matches!(
+        event,
+        crate::SimEvent::VehicleDestroyed {
+            attacker_id: Some(99),
+            ..
+        }
+    )));
+    let mut sim = parked_session();
+    sim.set_ai_skill(crate::AiSkill::Hard);
+    sim.vehicles[0].position = sim.pedestrian.position - Vec3::X * 30.;
+    let mut laser = super::wave67::shot(
+        sim.pedestrian.position + Vec3::Y * 0.95 - Vec3::Z * 20.,
+        Vec3::Z * 500.,
+        WeaponClass::Laser,
+        4800.,
+    );
+    laser.owner_vehicle_id = 99;
+    sim.pedestrian.health = 1000.;
+    for tick in 1..=8 {
+        sim.projectiles.push(laser.clone());
+        sim.step(FIXED_DT, &Default::default());
+        println!(
+            "DAMAGE laser {tick} {:08x} {}",
+            sim.pedestrian.health.to_bits(),
+            sim.active_laser_beams.len()
+        );
+        assert_eq!(sim.pedestrian.health, 1000. - 60. * tick as f32);
+    }
+    for _ in 0..12 {
+        sim.step(FIXED_DT, &Default::default());
+        assert_eq!(sim.pedestrian.health, 520.);
+    }
+    println!(
+        "DAMAGE idle {:08x} {}",
+        sim.pedestrian.health.to_bits(),
+        sim.active_laser_beams.len()
+    );
+    assert!(sim.active_laser_beams.is_empty());
+}
+
+#[test]
+fn wave98_vehicle_mine_trigger() {
+    use crate::{Hazard, HazardKind};
+    let mut sim = parked_session();
+    let car = &mut sim.vehicles[0];
+    car.armor = 10000.;
+    car.is_player = false;
+    let mut mines = vec![Hazard {
+        mine_sensor_is_driver: false,
+        source_driver: None,
+        id: 600,
+        kind: HazardKind::ProximityMine,
+        owner_vehicle_id: car.id,
+        position: car.position,
+        radius: 3.,
+        damage: 7500.,
+        remaining_life: 10.,
+        arm_delay: 0.,
+        cosmetic: false,
+    }];
+    let mut events = vec![];
+    for owner in [car.id, 99] {
+        mines[0].owner_vehicle_id = owner;
+        crate::weapons::step_projectiles_and_hazards(
+            FIXED_DT,
+            &sim.world,
+            &mut sim.vehicles,
+            &mut vec![],
+            &mut mines,
+            &mut vec![],
+            &mut events,
+        );
+        if owner != 99 {
+            assert_eq!(mines.len(), 1);
+        }
+    }
+    assert!(mines.is_empty());
+    assert_eq!(sim.vehicles[0].armor, 2500.);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, crate::SimEvent::Explosion { radius: 18.75, .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn wave98_patch_refreshes_one_vehicle_burn() {
+    use crate::{Hazard, HazardKind};
+    for (owner, player, scripted, mult) in [
+        (99, true, false, 1.),
+        (1, true, false, 1.),
+        (1, false, false, 1.),
+        (1, false, true, 0.2),
+    ] {
+        let mut sim = parked_session();
+        sim.set_ai_skill(crate::AiSkill::Hard);
+        let car = &mut sim.vehicles[0];
+        car.id = 1;
+        car.is_player = player;
+        car.script_controlled = scripted;
+        car.spec.shields.fire_shield = false;
+        car.position = sim.pedestrian.position - Vec3::X * 30.;
+        let armor = car.armor;
+        for id in 1..=2 {
+            sim.hazards.push(Hazard {
+                mine_sensor_is_driver: false,
+                source_driver: None,
+                id,
+                kind: HazardKind::FirePatch,
+                owner_vehicle_id: if id == 1 { owner } else { 99 },
+                position: car.position,
+                radius: 1.5,
+                damage: 3000.,
+                remaining_life: 15.,
+                arm_delay: 0.,
+                cosmetic: false,
+            });
+        }
+        sim.step(FIXED_DT, &Default::default());
+        assert_eq!(sim.vehicles[0].armor, armor);
+        assert_eq!(sim.vehicles[0].threats.fire_timer, 7.);
+        sim.step(FIXED_DT, &Default::default());
+        let v = &sim.vehicles[0];
+        println!(
+            "DAMAGE fire {owner} {player} {scripted} {:08x} {:08x} {:08x}",
+            (armor - v.armor).to_bits(),
+            v.threats.fire_rate_mult.to_bits(),
+            v.threats.fire_timer.to_bits()
+        );
+        assert_eq!(sim.vehicles[0].armor, armor - 900. * mult * FIXED_DT);
+        assert_eq!(sim.vehicles[0].threats.fire_timer, 7.);
+    }
+}
+
+#[test]
+fn wave99_mine_sensor_stream() {
+    use crate::{Hazard, HazardKind, SimEvent};
+    for (i, offset) in [
+        Vec3::X * 3.,
+        Vec3::Y * 3.,
+        Vec3::Z * 3.,
+        Vec3::new(1., 2., 2.),
+        Vec3::new(3., 0.125, 0.),
+        Vec3::splat(2.),
+        Vec3::X * 3.125,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sim = parked_session();
+        let car = &mut sim.vehicles[0];
+        car.armor = 10000.;
+        let mut mines = vec![Hazard {
+            mine_sensor_is_driver: false,
+            source_driver: None,
+            id: 600,
+            kind: HazardKind::ProximityMine,
+            owner_vehicle_id: 99,
+            position: car.position + offset,
+            radius: 3.,
+            damage: 7500.,
+            remaining_life: 10.,
+            arm_delay: 0.,
+            cosmetic: false,
+        }];
+        let mut events = vec![];
+        crate::weapons::step_projectiles_and_hazards(
+            FIXED_DT,
+            &sim.world,
+            &mut sim.vehicles,
+            &mut vec![],
+            &mut mines,
+            &mut vec![],
+            &mut events,
+        );
+        let blasts = events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::Explosion { .. }))
+            .count();
+        let armor = sim.vehicles[0].armor;
+        println!(
+            "DAMAGE mine {i} {blasts} {} {:08x}",
+            mines.len(),
+            armor.to_bits()
+        );
+        assert_eq!(blasts, usize::from(i < 4));
+        assert_eq!(mines.len(), 1 - blasts);
+        assert_eq!(armor, if i < 4 { 2692. } else { 10000. });
+    }
+}
+
+#[test]
+fn wave99_split_opening() {
+    use super::wave66::panel;
+    use crate::pedestrian::PedestrianInput;
+    // Both jambs translate on every sample. The oblique stop removes
+    // forward space as the left leaf forces the walker to the right.
+    for crushed in [false, true] {
+        let mut sim = parked_session();
+        let world = &mut sim.world;
+        let base = Vec3::new(2048., 12., 2048.);
+        deck(world, base, Quat::IDENTITY);
+        let stop = base + Vec3::Z * 0.8;
+        let span = Vec3::X - Vec3::Z;
+        world.mesh_colliders.push(
+            make_mesh_collider(
+                Some(50),
+                "stop".into(),
+                false,
+                vec![],
+                panel(stop - span, 2. * span).into(),
+            )
+            .unwrap(),
+        );
+        let mut p = PedestrianState {
+            position: base,
+            yaw: std::f32::consts::FRAC_PI_2,
+            stride_points: Some(vec![base]),
+            ..Default::default()
+        };
+        let mut previous = [-0.6, 0.6].map(|x| base + Vec3::X * x);
+        let mut minima = [f64::INFINITY; 3];
+        let mut handoff = f64::INFINITY;
+        for (leg, offsets) in [
+            [-0.53, 0.67],
+            [-0.47, 0.73],
+            if crushed {
+                [-0.42, 0.62]
+            } else {
+                [-0.41, 0.79]
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            world.wall_sweeps.clear();
+            let current = offsets.map(|x| base + Vec3::X * x);
+            for i in 0..2 {
+                if leg > 0 {
+                    let n = world.mesh_colliders.len();
+                    world.mesh_colliders[n - 2].set_active(false);
+                }
+                let at = current[i];
+                let split = [-0.25, 0.125, -0.125][leg];
+                let [a, m, b] = [-2., split, 2.].map(|z| at + Vec3::Z * z);
+                let mut tris = panel(a, m - a).to_vec();
+                tris.extend(panel(m, b - m));
+                let idx = world.mesh_colliders.len();
+                world.mesh_colliders.push(
+                    make_mesh_collider(Some(idx as u32), "jamb".into(), false, vec![], tris)
+                        .unwrap(),
+                );
+                // The new split has no matching old vertex. Its start
+                // lies on the old edge at the same material coordinate.
+                world.set_wall_sweep(
+                    idx,
+                    &[
+                        (8, previous[i] + Vec3::Z * 2.),
+                        (0, previous[i] - Vec3::Z * 2.),
+                        (2, previous[i] + Vec3::Z * split),
+                    ],
+                    0.,
+                );
+            }
+            let a = p.position.as_dvec3();
+            p.step(
+                PedestrianInput {
+                    roll_right: true,
+                    ..Default::default()
+                },
+                world,
+                FIXED_DT,
+            );
+            let b = p.position.as_dvec3();
+            assert_eq!(p.stride_points.as_ref().unwrap().len(), leg + 2);
+            assert!((b - a).length() < 0.275);
+            // All projections land inside the three segments. Signed
+            // distances are affine over each chord, so endpoints suffice.
+            for (at, walls) in [(a, previous), (b, current)] {
+                let d = stop.as_dvec3() - at;
+                assert!((at.z - f64::from(base.z)).abs() < 1.);
+                assert!((d.x - d.z).abs() < 2.);
+                let gaps = [
+                    at.x - f64::from(walls[0].x),
+                    f64::from(walls[1].x) - at.x,
+                    (d.x + d.z) * std::f64::consts::FRAC_1_SQRT_2,
+                ];
+                if leg > 0 && at == a {
+                    handoff = handoff.min(gaps.into_iter().fold(f64::INFINITY, f64::min));
+                }
+                for (min, gap) in minima.iter_mut().zip(gaps) {
+                    *min = min.min(gap);
+                }
+            }
+            println!(
+                "split {crushed} {leg} {minima:?} {handoff} {:?}",
+                b - base.as_dvec3()
+            );
+            previous = current;
+        }
+        assert!(handoff >= 0.55);
+        if crushed {
+            let best = f64::from(previous[1].x - previous[0].x) * 0.5;
+            let spacing = f64::from(base.x.next_up() - base.x);
+            assert!((minima[0].min(minima[1]) - best).abs() <= spacing);
+            assert!(minima[2] >= 0.55);
+        } else {
+            assert!(minima.into_iter().all(|gap| gap >= 0.55));
+            assert!(p.position.x > base.x + 0.13);
+        }
+    }
+}
+
+#[test]
+fn wave99_controller_damage_stream() {
+    use crate::{Hazard, HazardKind};
+    let mut sim = parked_session();
+    sim.set_ai_skill(crate::AiSkill::Hard);
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script
+        .commands
+        .extend(["sit", "pushCam", "popCam"].map(String::from));
+    let van = rt.vehicle_handle(&sim.vehicles[0]).unwrap();
+    assert!(!sim.vehicles[0].script_controlled);
+    command(&mut sim, "sit", &[van]);
+    assert!(sim.vehicles[0].script_controlled);
+    assert!(!sim.pedestrian.script_controlled);
+    command(&mut sim, "pushCam", &[]);
+    assert!(sim.pedestrian.script_controlled);
+    command(&mut sim, "popCam", &[]);
+    assert!(!sim.pedestrian.script_controlled);
+
+    for (controlled, expected) in [(false, 2500.), (true, 7000.)] {
+        let mut run = sim.clone();
+        run.pedestrian.script_controlled = controlled;
+        run.pedestrian.health = 10000.;
+        run.vehicles[0].position.x -= 40.;
+        run.hazards.push(Hazard {
+            mine_sensor_is_driver: false,
+            source_driver: None,
+            id: 601,
+            kind: HazardKind::ProximityMine,
+            owner_vehicle_id: run.vehicles[0].id,
+            position: run.pedestrian.position,
+            radius: 3.,
+            damage: 7500.,
+            remaining_life: 0.,
+            arm_delay: 0.,
+            cosmetic: false,
+        });
+        run.step(FIXED_DT, &Default::default());
+        assert_eq!(run.pedestrian.health, expected);
+        println!(
+            "DAMAGE ped {controlled} {:08x}",
+            run.pedestrian.health.to_bits()
+        );
+    }
+    let mut exit = sim.clone();
+    exit.player_control = ControlMode::InVehicle(exit.vehicles[0].id);
+    exit.vehicles[0].seat_driver(true, None);
+    assert!(exit.force_exit_to_pedestrian());
+    assert!(!exit.vehicles[0].script_controlled);
+
+    // The original attacker remains attached across refresh. Change
+    // its controller mid-burn while the target stays under orders.
+    sim.vehicles[0].spec.shields.fire_shield = false;
+    sim.vehicles[0].armor = 10000.;
+    let mut source = sim.vehicles[0].clone();
+    source.id = 99;
+    source.team = 2;
+    source.position.x += 40.;
+    sim.vehicles.push(source);
+    sim.vehicle_weapons.push(vec![]);
+    sim.vehicle_specials.push(vec![]);
+    sim.hazards.push(Hazard {
+        mine_sensor_is_driver: false,
+        source_driver: None,
+        id: 600,
+        kind: HazardKind::FirePatch,
+        owner_vehicle_id: 99,
+        position: sim.vehicles[0].position,
+        radius: 1.5,
+        damage: 3000.,
+        remaining_life: 15.,
+        arm_delay: 0.,
+        cosmetic: false,
+    });
+    sim.step(FIXED_DT, &Default::default());
+    sim.hazards[0].owner_vehicle_id = sim.vehicles[0].id;
+    for (controlled, expected) in [(true, 4.5), (false, 11.25), (true, 4.5)] {
+        sim.vehicles[1].script_controlled = controlled;
+        let armor = sim.vehicles[0].armor;
+        sim.step(FIXED_DT, &Default::default());
+        let v = &sim.vehicles[0];
+        assert_eq!(v.threats.fire_owner, Some(99));
+        assert_eq!(armor - v.armor, expected);
+        println!("DAMAGE order {controlled} {:08x}", v.armor.to_bits());
+    }
+    for (flag, expected) in [(false, 7500.), (true, 3000.)] {
+        let mut cars = sim.vehicles.clone();
+        cars[1].script_controlled = flag;
+        let mut mine = sim.hazards[0].clone();
+        mine.kind = HazardKind::ProximityMine;
+        mine.damage = 7500.;
+        mine.radius = 3.;
+        mine.owner_vehicle_id = 99;
+        mine.position = cars[0].position;
+        let before = cars[0].armor;
+        crate::weapons::step_projectiles_and_hazards(
+            FIXED_DT,
+            &sim.world,
+            &mut cars,
+            &mut vec![],
+            &mut vec![mine],
+            &mut vec![],
+            &mut vec![],
+        );
+        assert_eq!(before - cars[0].armor, expected);
+        println!("DAMAGE blast {flag} {:08x}", cars[0].armor.to_bits());
+    }
+}
+
+#[test]
+fn wave100_crush_release() {
+    crush_release(380..=430, None);
+}
+
+#[test]
+fn wave101_dual_static_crush() {
+    crush_release(180..=206, Some(0.591));
+}
+
+#[test]
+fn wave102_tight_dual_static() {
+    crush_release(200..=200, Some(0.582));
+}
+
+fn crush_release(offsets: std::ops::RangeInclusive<i32>, rear_offset: Option<f32>) {
+    let dual = rear_offset.is_some();
+    let tight = rear_offset == Some(0.582);
+    use super::wave66::panel;
+    use crate::pedestrian::PedestrianInput;
+    use glam::DVec3;
+    let base = Vec3::new(2048., 12., 2048.);
+    let distance = |p: DVec3, [a, b]: [DVec3; 2]| {
+        let edge = (b - a).with_y(0.);
+        let d = (p - a).with_y(0.);
+        (d - edge * (d.dot(edge) / edge.length_squared()).clamp(0., 1.)).length()
+    };
+    for mm in offsets {
+        for sign in [-1., 1.] {
+            let mut sim = parked_session();
+            let world = &mut sim.world;
+            deck(world, base, Quat::IDENTITY);
+            let tip = base + Vec3::new(mm as f32 / 1000., 0., if dual { 0.52 } else { 0.40 });
+            let stops = if dual {
+                [Vec3::X, Vec3::Z]
+            } else {
+                [Vec3::new(1., 0., 0.25), Vec3::new(-0.25, 0., 1.)]
+            };
+            let back = base - Vec3::Z * rear_offset.unwrap_or_default();
+            if dual {
+                world.mesh_colliders.push(
+                    make_mesh_collider(
+                        Some(51),
+                        "back".into(),
+                        false,
+                        vec![],
+                        panel(back - Vec3::X, Vec3::X * 2.).into(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let first_leaf = world.mesh_colliders.len() + 1;
+            world.mesh_colliders.push(
+                make_mesh_collider(
+                    Some(50),
+                    "corner".into(),
+                    false,
+                    vec![],
+                    stops
+                        .into_iter()
+                        .flat_map(|span| panel(tip, span))
+                        .collect(),
+                )
+                .unwrap(),
+            );
+            let mut p = PedestrianState {
+                position: base,
+                yaw: std::f32::consts::FRAC_PI_2,
+                stride_points: Some(vec![base]),
+                ..Default::default()
+            };
+            let pose = |x: f32, gap: f32, angle: f32| {
+                let rot = Quat::from_rotation_y(angle * sign);
+                [-0.5, 0.5].map(|s| {
+                    [-2., 2.].map(|z| base + Vec3::X * x + rot * Vec3::new(s * gap, 0., z))
+                })
+            };
+            let mut old = pose(0., 1.2, 0.);
+            let mut touch = [false; 2];
+            let mut witness = base.as_dvec3();
+            for (leg, (x, gap, angle)) in [
+                (0.07, 1.2, 0.02),
+                (0.12, 1.04, 0.04),
+                (0.18, 1.04, 0.02),
+                (0.24, 1.04, 0.),
+                (0.30, 1.04, -0.02),
+                (0.36, 1.2, -0.04),
+                (0.42, 1.2, -0.02),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                world.wall_sweeps.clear();
+                let new = pose(x, gap, angle);
+                for (i, [a, b]) in new.into_iter().enumerate() {
+                    let idx = first_leaf + i;
+                    let mesh = make_mesh_collider(
+                        Some(idx as u32),
+                        "jamb".into(),
+                        false,
+                        vec![],
+                        panel(a, b - a).into(),
+                    )
+                    .unwrap();
+                    if leg == 0 {
+                        world.mesh_colliders.push(mesh);
+                    } else {
+                        world.mesh_colliders[idx] = mesh;
+                    }
+                    world.set_wall_sweep(idx, &[(0, old[i][0]), (2, old[i][1])], 0.00012);
+                }
+                let a = p.position.as_dvec3();
+                p.step(
+                    PedestrianInput {
+                        roll_right: true,
+                        ..Default::default()
+                    },
+                    world,
+                    FIXED_DT,
+                );
+                let b = p.position.as_dvec3();
+                assert_eq!(p.stride_points.as_ref().unwrap().len(), leg + 2);
+                let static_gap = |v| {
+                    stops
+                        .map(|span| distance(v, [tip, tip + span].map(|q| q.as_dvec3())))
+                        .into_iter()
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let mut check = |a: DVec3, b: DVec3, oracle: bool| {
+                    let d = (b - a).with_y(0.);
+                    let t =
+                        ((tip.as_dvec3() - a).dot(d) / d.length_squared().max(1e-20)).clamp(0., 1.);
+                    // Below the horizontal face the closest point is either
+                    // its tip or its perpendicular foot. Along the chord a
+                    // face minimum occurs at an end or at the switch.
+                    let mut fixed = static_gap(a + t * d);
+                    if dual {
+                        for at in [a, b] {
+                            assert!(at.z < f64::from(tip.z) && at.x < f64::from(tip.x) + 1.);
+                            assert!((at.x - f64::from(back.x)).abs() < 1.);
+                            if !oracle && static_gap(at) < 0.552 {
+                                if at.x <= f64::from(tip.x) {
+                                    touch[0] = true;
+                                } else if touch[0] {
+                                    touch[1] = true;
+                                }
+                            }
+                            fixed = fixed.min(static_gap(at));
+                        }
+                        if d.x != 0. {
+                            let switch = ((f64::from(tip.x) - a.x) / d.x).clamp(0., 1.);
+                            fixed = fixed.min(static_gap(a + switch * d));
+                        }
+                        let rear = a.z.min(b.z) - f64::from(back.z);
+                        println!("dual {mm} {sign} {leg} {rear} {fixed} {touch:?}");
+                        assert!(rear >= 0.55);
+                    } else {
+                        for span in stops {
+                            for at in [a, b] {
+                                assert!((at - tip.as_dvec3()).dot(span.as_dvec3()) <= 0.);
+                            }
+                        }
+                    }
+                    assert!(fixed >= 0.55 && d.length() < 0.275);
+                    assert!((1..8).contains(&p.swept_passes));
+                    let mut swept = f64::INFINITY;
+                    let mut end = [0.; 2];
+                    for k in 0..=1024 {
+                        let u = k as f64 / 1024.;
+                        end = [0, 1].map(|i| {
+                            distance(
+                                a.lerp(b, u),
+                                [0, 1].map(|j| old[i][j].as_dvec3().lerp(new[i][j].as_dvec3(), u)),
+                            )
+                        });
+                        swept = swept.min(end[0].min(end[1]));
+                    }
+                    // Bound unsampled relative motion by half an interval at
+                    // the combined walker and fastest endpoint speed.
+                    let speed = (0..2)
+                        .flat_map(|i| {
+                            (0..2).map(move |j| (new[i][j] - old[i][j]).as_dvec3().length())
+                        })
+                        .fold(0., f64::max);
+                    swept -= (speed + d.length()) / 2048.;
+                    let floor = if tight && !oracle {
+                        if sign < 0. { 0.475 } else { 0.507 }
+                    } else {
+                        0.5185
+                    };
+                    let limit = if gap < 1.1 { floor } else { 0.55 };
+                    if tight {
+                        println!(
+                            "tight {sign} {leg} {oracle} {:?} {fixed} {swept} {} {}",
+                            b - base.as_dvec3(),
+                            end[0].min(end[1]),
+                            p.swept_passes
+                        );
+                    }
+                    assert!(end.into_iter().all(|v| v >= limit));
+                    assert!(swept >= if leg == 5 { floor } else { limit });
+                    println!(
+                        "jamb {mm} {sign} {leg} {} {fixed} {} {swept} {} {}",
+                        p.swept_passes,
+                        static_gap(b),
+                        end[0].min(end[1]),
+                        d.length()
+                    );
+                };
+                check(a, b, false);
+                if tight {
+                    // Independent continuous polyline on the stored grid.
+                    // Keep Wave 101's second endpoint and track the opening
+                    // center at constant Z for the rest of the crush.
+                    let next = if leg == 0 {
+                        (base + Vec3::new(0.0205, 0., -0.00037)).as_dvec3()
+                    } else {
+                        let center = if leg == 1 && sign < 0. {
+                            0.12125
+                        } else {
+                            x - (angle * sign).tan() * 0.03198
+                        };
+                        (base + Vec3::new(center, 0., -0.03198)).as_dvec3()
+                    };
+                    check(witness, next, true);
+                    witness = next;
+                }
+                old = new;
+            }
+            if dual {
+                assert_eq!(touch, [true; 2]);
+            }
+        }
+    }
+}
+
+#[test]
+fn wave101_restored_mine() {
+    use crate::{Hazard, HazardKind, weapons::step_projectiles_and_hazards};
+    for (case, seated, source, expected_source) in [
+        ("empty", None, None, None),
+        ("occupied", Some("Driver"), None, Some("Driver")),
+        ("swapped", Some("USER"), Some("Driver"), Some("Driver")),
+        ("dismounted", None, Some("Driver"), Some("Driver")),
+    ] {
+        let mut sim = parked_session();
+        let car = &mut sim.vehicles[0];
+        car.armor = 10000.;
+        car.occupied = seated.is_some();
+        car.is_player = seated == Some("USER");
+        car.mission_driver = seated.filter(|_| !car.is_player).map(str::to_owned);
+        let mut mine = Hazard {
+            id: 650,
+            owner_vehicle_id: car.id,
+            mine_sensor_is_driver: false,
+            source_driver: source.map(str::to_owned),
+            kind: HazardKind::ProximityMine,
+            position: car.position,
+            radius: 3.,
+            damage: 7500.,
+            remaining_life: 10.,
+            arm_delay: 0.,
+            cosmetic: false,
+        };
+        let live = mine.clone();
+        mine.restore_retail_mine_references(&sim.vehicles);
+        assert_eq!(mine.source_driver.as_deref(), expected_source);
+        assert_eq!(mine.mine_sensor_is_driver, seated.is_some());
+        // A later occupancy change cannot retarget either retained slot.
+        sim.vehicles[0].occupied = seated.is_none();
+        sim.vehicles[0].is_player = false;
+        sim.vehicles[0].mission_driver = None;
+        let mut mines = vec![live, mine];
+        step_projectiles_and_hazards(
+            FIXED_DT,
+            &sim.world,
+            &mut sim.vehicles,
+            &mut vec![],
+            &mut mines,
+            &mut vec![],
+            &mut vec![],
+        );
+        assert!(!mines[0].mine_sensor_is_driver);
+        assert_eq!(mines.len(), if seated.is_some() { 1 } else { 2 });
+        let armor = sim.vehicles[0].armor;
+        assert_eq!(armor, if seated.is_some() { 2500. } else { 10000. });
+        println!(
+            "DAMAGE restored {case} {} {:08x}",
+            mines.len(),
+            armor.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave100_driver_sources() {
+    use crate::{HazardKind, WeaponClass, weapons::fire_weapon_slot};
+    // Give a scripted walker an empty chassis. A USER carjack clears
+    // the chassis, leaving the displaced actor's controller intact.
+    let mut sim = parked_session();
+    sim.set_ai_skill(crate::AiSkill::Hard);
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script
+        .commands
+        .extend(["enterVehicle", "sit", "pushCam", "popCam"].map(String::from));
+    let van = rt.vehicle_handle(&sim.vehicles[0]).unwrap();
+    let actor = rt.script.objects.len() as i32;
+    rt.script.objects.push("Driver".into());
+    let door = PedestrianState::start_at_parked_car(&sim.vehicles[0], &sim.world).unwrap();
+    rt.pedestrians.insert(actor, door.clone());
+    command(&mut sim, "sit", &[actor]);
+    command(&mut sim, "enterVehicle", &[actor, van]);
+    assert!(!sim.vehicles[0].script_controlled);
+    assert!(
+        sim.mission_runtime
+            .as_ref()
+            .unwrap()
+            .driver_scripted("Driver")
+    );
+    command(&mut sim, "sit", &[van]);
+    assert!(sim.vehicles[0].script_controlled);
+    for class in [WeaponClass::DropperMine, WeaponClass::DropperFire] {
+        let mut slot = WeaponSlot::from_wdf(&Default::default(), "Dropper1");
+        slot.class = class;
+        slot.damage = 7500.;
+        assert!(fire_weapon_slot(
+            &mut slot,
+            &sim.vehicles[0],
+            None,
+            false,
+            &sim.world,
+            &mut sim.next_id,
+            &mut sim.projectiles,
+            &mut sim.hazards,
+            &mut sim.events
+        ));
+    }
+    let [mut mine, mut patch] = std::mem::take(&mut sim.hazards)
+        .try_into()
+        .expect("expected two drops");
+    assert_eq!(mine.source_driver.as_deref(), Some("Driver"));
+    assert_eq!(patch.source_driver, mine.source_driver);
+    sim.pedestrian = door;
+    sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            toggle_exit_enter: true,
+            ..Default::default()
+        },
+    );
+    assert!(sim.vehicles[0].is_player && !sim.vehicles[0].script_controlled);
+    assert!(sim.mission_runtime.as_ref().unwrap().pedestrians[&actor].script_controlled);
+    // The same chassis cannot trigger its mine after a driver change.
+    mine.position = sim.vehicles[0].position;
+    sim.hazards.push(mine);
+    command(&mut sim, "pushCam", &[]);
+    assert_eq!(sim.hazards.len(), 1);
+    assert!(sim.vehicles[0].script_controlled);
+    sim.vehicles[0].spec.shields.fire_shield = false;
+    sim.vehicles[0].armor = 20000.;
+    patch.position = sim.vehicles[0].position;
+    sim.hazards.push(patch);
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.vehicles[0].fire_driver.as_deref(), Some("Driver"));
+    // A refresh from the current chassis must not replace the driver.
+    sim.hazards
+        .iter_mut()
+        .find(|h| h.kind == HazardKind::FirePatch)
+        .unwrap()
+        .source_driver = None;
+    for (flag, fire, blast) in [(true, 4.5, 3000.), (false, 11.25, 7500.)] {
+        let mut run = sim.clone();
+        run.mission_runtime
+            .as_mut()
+            .unwrap()
+            .pedestrians
+            .get_mut(&actor)
+            .unwrap()
+            .script_controlled = flag;
+        let armor = run.vehicles[0].armor;
+        run.step(FIXED_DT, &Default::default());
+        assert_eq!(run.vehicles[0].fire_driver.as_deref(), Some("Driver"));
+        assert_eq!(armor - run.vehicles[0].armor, fire);
+        let mine = run
+            .hazards
+            .iter_mut()
+            .find(|h| h.kind == HazardKind::ProximityMine)
+            .unwrap();
+        mine.position = run.vehicles[0].position;
+        mine.remaining_life = 0.;
+        run.step(FIXED_DT, &Default::default());
+        let delta = armor - run.vehicles[0].armor;
+        assert!((delta - 2. * fire - blast).abs() < 0.01, "{delta}");
+        println!(
+            "DAMAGE swap {flag} {:08x} {:08x}",
+            fire.to_bits(),
+            delta.to_bits()
+        );
+    }
+    // A driver's controller remains independent while aboard.
+    sim.hazards.clear();
+    sim.pedestrian.script_controlled = true;
+    assert!(sim.force_exit_to_pedestrian());
+    assert!(sim.pedestrian.script_controlled && !sim.vehicles[0].script_controlled);
+    command(&mut sim, "popCam", &[]);
+    assert!(!sim.pedestrian.script_controlled);
+}
+
+#[test]
+fn wave100_result_during_burn() {
+    use i82_formats::slc::SlcInstruction;
+    for result in ["successAll", "failAll", "failAllObj"] {
+        let mut sim = parked_session();
+        sim.set_ai_skill(crate::AiSkill::Hard);
+        let rt = sim.mission_runtime.as_mut().unwrap();
+        let cmd = rt.script.commands.len() as i32;
+        rt.script.commands.push(result.into());
+        rt.threads.push(VmThread {
+            pc: rt.script.instructions.len(),
+            bp: 0,
+            stack: vec![],
+            cond: false,
+            args: vec![],
+            finished: false,
+        });
+        rt.script.instructions.push(SlcInstruction {
+            opcode: SlcOpcode::CallBuiltin as i32,
+            arg: cmd,
+        });
+        let car = &mut sim.vehicles[0];
+        car.script_controlled = true;
+        car.spec.shields.fire_shield = false;
+        crate::weapons::ignite_vehicle(car, true, true, &mut sim.events);
+        let before = car.armor;
+        let events = sim.step(FIXED_DT, &Default::default());
+        assert!(events.iter().any(|e| matches!(e, crate::SimEvent::MissionResult { succeeded, .. } if *succeeded == (result == "successAll"))));
+        // VM result -> global +0x2e0 (0x100f017e). The separate
+        // controller clear at 0x10026cd4 tests global +0x40.
+        sim.step(FIXED_DT, &Default::default());
+        assert!(sim.vehicles[0].script_controlled);
+        let loss = before - sim.vehicles[0].armor;
+        assert_eq!(loss, 4.5);
+        println!("DAMAGE result {result} {:08x}", loss.to_bits());
+    }
+}
+
+#[test]
+fn wave102_match_conditions() {
+    use crate::modes::{GameMode, ModeRuntime};
+    use crate::world::TroutZone;
+    let mut sim = parked_session();
+    let cars = &mut sim.vehicles;
+    cars[0].occupied = true;
+    cars[0].team = 1;
+    let pos = cars[0].position;
+    let world = &mut sim.world;
+    let mut events = Vec::new();
+    let mut race = ModeRuntime::new(GameMode::Race, world, cars);
+    race.race.as_mut().unwrap().checkpoints = vec![pos];
+    race.condition_limit = 2;
+    race.race.as_mut().unwrap().total_laps = 2;
+    race.step(1.125, world, cars, &mut events);
+    assert!(!race.match_over);
+    assert_eq!(race.scores[0].score, (2 << 22) - 112);
+    race.step(2.375, world, cars, &mut events);
+    assert_eq!(race.scores[0].score, (3 << 22) - 350);
+    assert!(race.match_over && !race.match_exit_due());
+    let deadline = race.match_exit_deadline.unwrap();
+    assert_eq!(deadline, 23.5);
+    let count = events.len();
+    race.step(20., world, cars, &mut events);
+    assert!(!race.match_exit_due());
+    race.step(FIXED_DT, world, cars, &mut events);
+    assert!(race.match_exit_due());
+    assert_eq!(race.match_exit_deadline, Some(deadline));
+    assert_eq!(events.len(), count);
+    println!(
+        "MISSION limits race {} {} {}",
+        race.scores[0].score,
+        deadline.to_bits(),
+        race.match_exit_due()
+    );
+
+    // Use signed ranking before stripping bit 31. A trailing record
+    // with more high bits after masking must not end the race.
+    let mut race = ModeRuntime::new(GameMode::Race, world, cars);
+    race.race.as_mut().unwrap().checkpoints = vec![pos + Vec3::X * 100.];
+    race.condition_limit = 3;
+    race.scores[0].score = (3 << 22) - 1;
+    let mut other = race.scores[0].clone();
+    other.vehicle_id += 1;
+    other.score = i32::MIN | (4 << 22);
+    race.scores.push(other);
+    race.step(FIXED_DT, world, cars, &mut events);
+    assert!(!race.match_over);
+    race.scores[0].score += 1;
+    for (reverse, timed, tied) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let mut order = race.clone();
+        order.scores[1].score = (3 << 22) + 1;
+        order.scores[1].player_name = "Faster".into();
+        if reverse {
+            order.scores.reverse();
+        }
+        if timed {
+            order.time_limit_sec = FIXED_DT;
+        }
+        order.step(FIXED_DT, world, cars, &mut events);
+        assert!(order.match_over);
+        assert_eq!(order.status_banner.starts_with("DRAW"), tied);
+        assert_eq!(order.status_banner.contains("Faster"), !tied);
+        println!(
+            "MISSION limits order {reverse} {timed} {}",
+            order.status_banner
+        );
+    }
+    race.scores[1].score = 3 << 22;
+    race.step(FIXED_DT, world, cars, &mut events);
+    assert!(race.match_over && race.status_banner.starts_with("DRAW"));
+
+    let mut scored = ModeRuntime::new(GameMode::Scored, world, cars);
+    scored.condition_limit = 2;
+    scored.scores[0].cash = 1599;
+    scored.step(FIXED_DT, world, cars, &mut events);
+    assert!(!scored.match_over);
+    scored.scores[0].cash += 1;
+    scored.step(FIXED_DT, world, cars, &mut events);
+    assert!(scored.match_over);
+
+    let mut potato = ModeRuntime::new(GameMode::HotPotato, world, cars);
+    potato.condition_limit = 2;
+    potato.scores[0].score = 2;
+    potato.step(FIXED_DT, world, cars, &mut events);
+    assert!(potato.match_over);
+    let mut timed = ModeRuntime::new(GameMode::KillFest, world, cars);
+    timed.time_limit_sec = 1.;
+    timed.step(1., world, cars, &mut events);
+    assert!(!timed.match_over);
+    timed.step(FIXED_DT, world, cars, &mut events);
+    assert!(timed.match_over);
+    println!(
+        "MISSION limits ordinary {} {} {}",
+        scored.scores[0].cash,
+        potato.scores[0].score,
+        timed.match_exit_deadline.unwrap().to_bits()
+    );
+
+    world.trout_zones = [1, 2]
+        .map(|team| TroutZone {
+            team,
+            position: pos,
+            radius: 2.,
+        })
+        .into();
+    for limit in [0, 6, 7] {
+        let mut ctt = ModeRuntime::new(GameMode::CaptureTheTrout, world, cars);
+        ctt.condition_limit = limit;
+        ctt.team_scores[1] = 5;
+        ctt.trouts[1].carrier_vehicle_id = Some(cars[0].id);
+        ctt.step(FIXED_DT, world, cars, &mut events);
+        assert_eq!(ctt.team_scores[1], 6);
+        assert_eq!(ctt.match_over, limit == 6);
+        println!("MISSION limits ctt {limit} {}", ctt.match_over);
+    }
+}
+
+#[test]
+fn wave102_retail_burn_reload() {
+    use crate::{Hazard, HazardKind};
+    for patch in [false, true] {
+        let mut sim = parked_session();
+        sim.set_ai_skill(crate::AiSkill::Hard);
+        let car = &mut sim.vehicles[0];
+        car.spec.shields.fire_shield = false;
+        car.position = sim.pedestrian.position - Vec3::X * 30.;
+        car.threats.fire_timer = 3.25;
+        car.threats.fire_rate_mult = 0.4;
+        car.threats.fire_owner = Some(9);
+        car.fire_driver = Some("Driver".into());
+        let armor = car.armor;
+        car.reset_retail_burn_status();
+        assert_eq!(car.threats.fire_timer, 0.);
+        assert_eq!(car.threats.fire_rate_mult, 0.);
+        assert_eq!(car.threats.fire_owner, None);
+        assert!(car.fire_driver.is_none());
+        if patch {
+            sim.hazards.push(Hazard {
+                id: 1,
+                kind: HazardKind::FirePatch,
+                mine_sensor_is_driver: false,
+                owner_vehicle_id: 99,
+                source_driver: None,
+                position: car.position,
+                radius: 1.5,
+                damage: 3000.,
+                remaining_life: 15.,
+                arm_delay: 0.,
+                cosmetic: false,
+            });
+        }
+        sim.step(FIXED_DT, &Default::default());
+        assert_eq!(sim.vehicles[0].armor, armor);
+        assert_eq!(
+            sim.vehicles[0].threats.fire_timer,
+            if patch { 7. } else { 0. }
+        );
+        sim.step(FIXED_DT, &Default::default());
+        let car = &sim.vehicles[0];
+        assert_eq!(car.threats.fire_owner, patch.then_some(99));
+        assert_eq!(armor - car.armor, if patch { 900. * FIXED_DT } else { 0. });
+        println!(
+            "DAMAGE reload {patch} {:?} {:08x}",
+            car.threats.fire_owner,
+            (armor - car.armor).to_bits()
+        );
+    }
+}

@@ -15,18 +15,21 @@ mod native {
     use bevy::winit::WinitPlugin;
     use clap::{Parser, ValueEnum};
     use i82_client::{
-        ActiveVfs, CameraOverride, ClientLaunchConfig, LaunchConfigRes, VfxAssets,
+        ActiveVfs, CameraOverride, ClientLaunchConfig, KeyBindings, LaunchConfigRes, VfxAssets,
         animate_pedestrian_rig_system, build_layered_vfs, chase_camera_pose,
-        compute_camera_transform, run_interactive_app, spawn_playable_arena,
+        compute_camera_transform, mission_beacon_dist_m, run_interactive_app, spawn_playable_arena,
         spawn_vehicle_showcase, step_flying_debris_system, step_vfx_and_extras_system,
-        sync_breakable_props_system, sync_cockpit_lamps_system, sync_race_checkpoints_system,
-        sync_sim_visuals_system, sync_sky_to_camera,
+        sync_breakable_props_system, sync_cockpit_lamps_system, sync_mission_actors_system,
+        sync_race_checkpoints_system, sync_sim_visuals_system, sync_sky_to_camera,
     };
     use i82_render::I82RenderConfig;
     use i82_sim::modes::GameMode;
     use i82_sim::{CameraMode, FIXED_DT, PlayerCommand};
     use i82_ui::{DrivingHudPlugin, HudState};
-    use i82_vfs::{HttpRangeProvider, LocalDirProvider, MemoryOverlayProvider, VfsProvider};
+    use i82_vfs::{
+        HttpRangeProvider, LocalDirProvider, MemoryOverlayProvider, VfsProvider,
+        detect_installed_game_dir, load_saved_game_dir, normalize_game_dir, save_game_dir,
+    };
 
     #[derive(Debug, Clone, Copy, ValueEnum)]
     enum CliMode {
@@ -45,6 +48,12 @@ mod native {
     struct Cli {
         #[arg(long)]
         game_dir: Option<PathBuf>,
+
+        #[arg(long)]
+        pick_dir: bool,
+
+        #[arg(long)]
+        no_picker: bool,
 
         #[arg(long)]
         assets_url: Option<String>,
@@ -203,20 +212,77 @@ mod native {
         Ok(())
     }
 
-    fn open_base_vfs(cli: &Cli) -> Result<Arc<dyn VfsProvider>, String> {
+    fn pick_game_dir_interactive(initial: Option<&Path>) -> Result<PathBuf, String> {
+        loop {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Open82 - Select your Interstate '82 folder (containing i82.zfs)");
+            if let Some(dir) = initial
+                && dir.is_dir()
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(picked) = dialog.pick_folder() else {
+                return Err(
+                    "No Interstate '82 folder selected. Run again and select the folder containing i82.zfs (or pass --game-dir <path>).".to_string()
+                );
+            };
+            if let Some(valid) = normalize_game_dir(&picked) {
+                save_game_dir(&valid);
+                return Ok(valid);
+            }
+            let retry = rfd::MessageDialog::new()
+                .set_title("Open82 - Interstate '82 Files Not Found")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!(
+                    "Could not find i82.zfs inside:\n{}\n\nPlease select your extracted Interstate '82 installation folder (such as your GOG Games\\Interstate '82 directory).",
+                    picked.display()
+                ))
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show();
+            if retry != rfd::MessageDialogResult::Ok {
+                return Err(format!(
+                    "i82.zfs not found in selected folder {}",
+                    picked.display()
+                ));
+            }
+        }
+    }
+
+    fn resolve_local_game_dir(cli: &Cli) -> Result<PathBuf, String> {
+        if let Some(explicit) = &cli.game_dir {
+            if let Some(valid) = normalize_game_dir(explicit) {
+                save_game_dir(&valid);
+                return Ok(valid);
+            }
+            return Ok(explicit.clone());
+        }
+        let saved = load_saved_game_dir();
+        if !cli.pick_dir {
+            if let Some(dir) = saved {
+                return Ok(dir);
+            }
+            if let Some(dir) = detect_installed_game_dir() {
+                save_game_dir(&dir);
+                return Ok(dir);
+            }
+        }
+        if cli.screenshot.is_none() && !cli.no_picker {
+            return pick_game_dir_interactive(saved.as_deref());
+        }
+        Ok(PathBuf::from(".game-data/i82"))
+    }
+
+    fn open_base_vfs(cli: &Cli) -> Result<(Arc<dyn VfsProvider>, Option<PathBuf>), String> {
         if let Some(url) = &cli.assets_url {
             let http = HttpRangeProvider::connect_server_index(url)
                 .map_err(|e| format!("failed to connect to hosted assets {url}: {e}"))?;
-            return Ok(Arc::new(http));
+            return Ok((Arc::new(http), None));
         }
 
-        let dir = cli
-            .game_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(".game-data/i82"));
+        let dir = resolve_local_game_dir(cli)?;
         let local = LocalDirProvider::open(&dir)
             .map_err(|e| format!("failed to open extracted game dir {}: {e}", dir.display()))?;
-        Ok(Arc::new(local))
+        Ok((Arc::new(local), Some(dir)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -269,6 +335,7 @@ mod native {
                 sync_cockpit_lamps_system.after(sync_sim_visuals_system),
                 sync_race_checkpoints_system,
                 animate_pedestrian_rig_system,
+                sync_mission_actors_system,
                 sync_breakable_props_system,
                 step_flying_debris_system.after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(sync_sim_visuals_system),
@@ -444,6 +511,7 @@ mod native {
                 }
 
                 let snap = active_sim.session.hud_snapshot();
+                let beacon_dist = mission_beacon_dist_m(&active_sim.session);
                 world.insert_resource(HudState {
                     snapshot: snap,
                     cam_mode: active_sim.cam_mode,
@@ -458,6 +526,9 @@ mod native {
                     target_offscreen_dir: None,
                     target_internal_frac: 1.0,
                     target_armor_frac: 1.0,
+                    mission_beacon_dist_m: beacon_dist,
+                    is_scripted_mission: active_sim.session.mission_runtime.is_some()
+                        && active_sim.session.mode_runtime.mode != GameMode::Race,
                 });
                 world.insert_resource(active_sim);
             }
@@ -547,7 +618,21 @@ mod native {
 
     pub fn run() -> Result<(), String> {
         let cli = Cli::parse();
-        let base = open_base_vfs(&cli)?;
+        let interactive = cli.screenshot.is_none() && !cli.no_picker;
+        let (base, resolved_game_dir) = match open_base_vfs(&cli) {
+            Ok(v) => v,
+            Err(err) => {
+                if interactive {
+                    rfd::MessageDialog::new()
+                        .set_title("Open82 - Unable to Start")
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_description(&err)
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+                return Err(err);
+            }
+        };
         let addons = load_addon_overlay(&cli.addon)?;
         let vfs = build_layered_vfs(base, addons);
 
@@ -558,6 +643,11 @@ mod native {
             CliMode::Fly => CameraMode::FreeCam,
         };
 
+        let initial_keybindings = resolved_game_dir
+            .as_ref()
+            .and_then(|dir| KeyBindings::load_from_file(&dir.join("bindings_open82.json")))
+            .unwrap_or_default();
+
         let launch = ClientLaunchConfig {
             level: cli.level,
             vehicle_showcase: cli.vehicle,
@@ -565,6 +655,7 @@ mod native {
             look_at: cli.look_at,
             initial_camera_mode,
             initial_game_mode: GameMode::from_str_lossy(&cli.game_mode),
+            initial_keybindings,
             bots_enabled: !cli.no_bots,
             render_config: I82RenderConfig {
                 authentic_1999_fog: cli.authentic_fog,

@@ -1,7 +1,7 @@
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::vehicle::GRAVITY;
+use crate::vehicle::{GRAVITY, VehicleState};
 use crate::world::SimWorld;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,19 @@ pub struct RemotePedestrian {
     pub anim: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GateTip {
+    pub(crate) collider: usize,
+    activation: u32,
+    gate: usize,
+    prop: Option<u32>,
+    count: usize,
+    slot: usize,
+    point: Vec3,
+    extent: Vec3,
+    local: Vec3,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PedestrianState {
     pub position: Vec3,
@@ -47,6 +60,11 @@ pub struct PedestrianState {
     pub swimming: bool,
     pub health: f32,
     pub max_health: f32,
+    #[serde(default)]
+    pub(crate) driver_team: Option<i32>,
+    // Controller save/restore at 0x10027461 / 0x100276d0.
+    #[serde(default)]
+    pub(crate) script_controlled: bool,
     pub walk_speed: f32,
     pub jog_speed: f32,
     pub run_speed: f32,
@@ -54,6 +72,38 @@ pub struct PedestrianState {
     pub handgun_cooldown: f32,
     pub roll_timer: f32,
     pub roll_dir: f32,
+    #[serde(skip)]
+    pub(crate) detour: Vec<Vec3>,
+    #[serde(skip)]
+    pub(crate) detour_goal: Vec3,
+    #[serde(skip)]
+    pub(crate) detour_retry: f32,
+    #[serde(skip)]
+    pub(crate) detour_blocked_secs: f32,
+    #[serde(skip)]
+    pub(crate) detour_revision: u32,
+    #[serde(skip)]
+    pub(crate) wide_pass: u8,
+    #[serde(skip)]
+    pub(crate) gate_tips: Vec<GateTip>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) searches: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) expanded: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) checked_samples: Option<usize>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) swept_passes: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) swept_exhausted: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) stride_points: Option<Vec<Vec3>>,
 }
 
 impl Default for PedestrianState {
@@ -66,6 +116,8 @@ impl Default for PedestrianState {
             swimming: false,
             health: 100.0,
             max_health: 100.0,
+            driver_team: None,
+            script_controlled: false,
             walk_speed: 1.7,
             jog_speed: 4.62,
             run_speed: 6.84,
@@ -73,11 +125,31 @@ impl Default for PedestrianState {
             handgun_cooldown: 0.0,
             roll_timer: 0.0,
             roll_dir: 0.0,
+            detour: Vec::new(),
+            detour_goal: Vec3::ZERO,
+            detour_retry: 0.,
+            detour_blocked_secs: 0.,
+            detour_revision: 0,
+            wide_pass: 0,
+            gate_tips: Vec::new(),
+            #[cfg(test)]
+            searches: 0,
+            #[cfg(test)]
+            expanded: 0,
+            #[cfg(test)]
+            checked_samples: None,
+            #[cfg(test)]
+            swept_passes: 0,
+            #[cfg(test)]
+            swept_exhausted: false,
+            #[cfg(test)]
+            stride_points: None,
         }
     }
 }
 
 const RADIUS: f32 = 0.55;
+const GATE_HOLD_SECS: f32 = 1.1;
 const HALF_HEIGHT: f32 = 0.85;
 const STEP_HEIGHT: f32 = 0.35;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -101,42 +173,74 @@ impl PedestrianState {
         })
     }
 
-    /// Prefer the authored H_PED point, then try the opposite door and
-    /// nearby positions on either side. Keep the driver seated if boxed in.
+    /// Start outside the body, facing the car for the first interaction.
+    pub(crate) fn start_at_parked_car(car: &VehicleState, world: &SimWorld) -> Option<Self> {
+        let door = car.spec.ped_door_local;
+        let side = (car.spec.half_width + 2. * RADIUS).max(door.x.abs());
+        let mut ped = Self::exit_at(
+            car.position,
+            car.rotation,
+            door.with_x(side.copysign(door.x)),
+            world,
+        )?;
+        let toward_car = car.position - ped.position;
+        ped.yaw = toward_car.x.atan2(toward_car.z);
+        Some(ped)
+    }
+
+    pub(crate) fn dismount(&self, car: &VehicleState, world: &SimWorld) -> Option<Self> {
+        let mut ped = Self::exit_car(car, world)?;
+        ped.health = self.health;
+        ped.max_health = self.max_health;
+        ped.driver_team = Some(car.team);
+        // 0x100be95f clears only the vacated chassis.
+        ped.script_controlled = self.script_controlled;
+        Some(ped)
+    }
+
+    pub(crate) fn exit_car(car: &VehicleState, world: &SimWorld) -> Option<Self> {
+        Self::exit_at(car.position, car.rotation, car.spec.ped_door_local, world)
+    }
+
     pub fn try_exit_vehicle(center: Vec3, door: Vec3, yaw: f32, world: &SimWorld) -> Option<Self> {
-        let left = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
-        let forward = Vec3::new(yaw.sin(), 0.0, yaw.cos());
-        let across = (door - center).dot(left);
-        let opposite = door - left * (2.0 * across);
+        let rotation = Quat::from_rotation_y(yaw);
+        Self::exit_at(
+            center,
+            rotation,
+            rotation.inverse() * (door - center),
+            world,
+        )
+    }
+
+    // Mirror in chassis space so the uphill and downhill doors retain their
+    // different elevations. Reject the terrain far below an elevated deck.
+    fn exit_at(center: Vec3, rotation: Quat, local: Vec3, world: &SimWorld) -> Option<Self> {
+        let forward = rotation * Vec3::Z;
+        let door = center + rotation * local;
+        let opposite = center + rotation * local.with_x(-local.x);
         for offset in [0.0, -1.1, 1.1] {
             for mut pos in [door, opposite] {
                 pos += forward * offset;
                 if !(32.0..=4064.0).contains(&pos.x) || !(32.0..=4064.0).contains(&pos.z) {
                     continue;
                 }
-                let ground = world.sample_ground_below(pos, center.y + STEP_HEIGHT);
+                let ground = world.sample_ground_below(pos, pos.y.max(center.y) + STEP_HEIGHT);
                 let swim = swim_height(world, ground.height);
                 pos.y = swim.unwrap_or(ground.height);
-                if pos.y > center.y + 1.5 || (swim.is_none() && ground.normal.y < MIN_UP) {
+                if center.y - pos.y >= 2.6
+                    || pos.y > center.y + 1.5
+                    || (swim.is_none() && ground.normal.y < MIN_UP)
+                {
                     continue;
                 }
                 // Check the path as well as the destination. An otherwise
                 // clear door point can be just beyond a thin wall.
-                let origin = center.with_y(pos.y);
-                let samples = (origin.distance(pos) / RADIUS).ceil().clamp(1.0, 64.0) as u32;
-                let blocked = (1..=samples).any(|i| {
-                    let point = origin.lerp(pos, i as f32 / samples as f32);
-                    world
-                        .resolve_horizontal_collision(point, RADIUS, HALF_HEIGHT)
-                        .is_some()
-                });
-                let head = pos + Vec3::Y * (2.0 * HALF_HEIGHT);
-                if blocked || world.ceiling_hit(pos + Vec3::Y * 0.02, head).is_some() {
+                if !Self::passage_clear(center, pos, world) {
                     continue;
                 }
                 return Some(Self {
                     position: pos,
-                    yaw,
+                    yaw: forward.x.atan2(forward.z),
                     swimming: swim.is_some(),
                     grounded: swim.is_none(),
                     ..Self::default()
@@ -144,6 +248,344 @@ impl PedestrianState {
             }
         }
         None
+    }
+
+    fn passage_clear(from: Vec3, to: Vec3, world: &SimWorld) -> bool {
+        let samples = (from.distance(to) / RADIUS).ceil().clamp(1., 64.) as u32;
+        (0..=samples).all(|i| {
+            let p = from.lerp(to, i as f32 / samples as f32);
+            world
+                .resolve_horizontal_collision(p, RADIUS, HALF_HEIGHT)
+                .is_none()
+                && world
+                    .ceiling_hit(p + Vec3::Y * 0.02, p + Vec3::Y * (2. * HALF_HEIGHT))
+                    .is_none()
+        })
+    }
+
+    // pathToTarget normally stops 1.5 m short. Aiming that far
+    // short of the chassis center can leave both doors out of reach.
+    pub(crate) fn approach_door(&self, car: &VehicleState, world: &SimWorld) -> Option<Vec3> {
+        let local = car.spec.ped_door_local;
+        [local, local.with_x(-local.x)]
+            .map(|offset| car.position + car.rotation * offset)
+            .into_iter()
+            .filter(|&door| Self::passage_clear(door, car.position, world))
+            .min_by(|a, b| {
+                a.distance_squared(self.position)
+                    .total_cmp(&b.distance_squared(self.position))
+            })
+    }
+
+    pub(crate) fn entry_distance(&self, car: &VehicleState, world: &SimWorld) -> Option<f32> {
+        if self.health <= 0.
+            || car.speed_mps.abs() > 5.
+            || car.overturned
+            || (self.position.y - car.position.y).abs() >= 2.6
+        {
+            return None;
+        }
+        let fwd = Vec3::new(self.yaw.sin(), 0., self.yaw.cos());
+        let to_car = (car.position - self.position).with_y(0.);
+        let local = car.spec.ped_door_local;
+        [local, local.with_x(-local.x)]
+            .into_iter()
+            .filter_map(|offset| {
+                let door = car.position + car.rotation * offset;
+                let to_door = (door - self.position).with_y(0.);
+                let dist = to_door.length();
+                // At H_PED itself the direction to the door is undefined.
+                let facing = if dist < 0.35 { to_car } else { to_door };
+                (dist <= 1.8
+                    && fwd.dot(facing.normalize_or_zero()) > 0.3
+                    && Self::passage_clear(self.position, door, world)
+                    && Self::passage_clear(door, car.position, world))
+                .then_some(dist)
+            })
+            .min_by(f32::total_cmp)
+    }
+
+    // Search only after a blocked approach. A short four-connected grid can
+    // back out of a corner before turning, unlike a greedy tangent choice.
+    // Retain the route in reverse order so it costs one pop per waypoint.
+    fn plan_detour(&mut self, goal: Vec3, world: &SimWorld) {
+        // A quarter metre across the approach samples half-cell gaps.
+        // If the local search ran out of space, spend the next granted
+        // search on a wider grid. Keep the node budget and sample every
+        // intermediate step so a coarse edge cannot skip a wall or drop.
+        let stride = if self.wide_pass > 0 { 3 } else { 1 };
+        // A 0.75 m grid skips two of the three local approach columns.
+        // On a failed wide pass, try those columns on subsequent grants.
+        // Pull each half toward the center so no edge becomes longer.
+        let inset = self.wide_pass.saturating_sub(1) as f32 * 0.25;
+        const WIDTH: usize = 129;
+        const HEIGHT: usize = 65;
+        const COUNT: usize = WIDTH * HEIGHT;
+        const CENTER: usize = COUNT / 2;
+        let start = self.position;
+        let forward = (goal - start).with_y(0.).normalize_or(Vec3::Z);
+        let right = forward.cross(Vec3::Y);
+        let probe = world.walk_probe(
+            start,
+            16. * stride as f32 * std::f32::consts::SQRT_2,
+            RADIUS,
+            HALF_HEIGHT,
+            STEP_HEIGHT,
+        );
+        let point = |i: usize, height: f32| {
+            let x = (i % WIDTH) as f32 - (WIDTH / 2) as f32;
+            let z = ((i % COUNT) / WIDTH) as f32 - (HEIGHT / 2) as f32;
+            let lateral = (x.abs() * 0.25 * stride as f32 - inset).max(0.).copysign(x);
+            start.with_y(height) + (right * lateral + forward * (z * 0.5 * stride as f32))
+        };
+        // A ramp can return over the approach. Allow two distinct levels
+        // at one XZ cell. A failed edge must not close a cell to a later
+        // approach from a different height.
+        const NODES: usize = COUNT * 2;
+        let mut parent = [u16::MAX; NODES];
+        let mut heights = [0_f32; NODES];
+        parent[CENTER] = CENTER as u16;
+        heights[CENTER] = start.y;
+        let mut queue = [0u16; NODES];
+        queue[0] = CENTER as u16;
+        let (mut head, mut tail) = (0, 1);
+        let mut best = CENTER;
+        let mut reached_edge = false;
+        let mut remaining = start.distance_squared(goal);
+        while head < tail {
+            let i = usize::from(queue[head]);
+            let cell = i % COUNT;
+            head += 1;
+            let distance = point(i, heights[i]).distance_squared(goal);
+            if distance < remaining {
+                best = i;
+                remaining = distance;
+                if distance <= 1. || (cell / WIDTH == HEIGHT - 1 && cell % WIDTH == WIDTH / 2) {
+                    break;
+                }
+            }
+            if cell / WIDTH == 0
+                || cell / WIDTH == HEIGHT - 1
+                || cell.is_multiple_of(WIDTH)
+                || cell % WIDTH == WIDTH - 1
+            {
+                reached_edge = true;
+                continue;
+            }
+            'edge: for mut next in [cell + WIDTH, cell - 1, cell + 1, cell - WIDTH] {
+                if parent[next] != u16::MAX {
+                    if (heights[next] - heights[i]).abs() <= 2. * STEP_HEIGHT {
+                        continue;
+                    }
+                    next += COUNT;
+                    if parent[next] != u16::MAX {
+                        continue;
+                    }
+                }
+                let pos = point(next, heights[i]);
+                if !(32.0..=4064.0).contains(&pos.x) || !(32.0..=4064.0).contains(&pos.z) {
+                    continue;
+                }
+                let from = point(i, heights[i]);
+                let mut y = heights[i];
+                for step in 1..=stride {
+                    let sample = if step == stride {
+                        pos
+                    } else {
+                        from.lerp(pos, step as f32 / stride as f32)
+                    };
+                    let Some(ground) = probe(sample.with_y(y)) else {
+                        continue 'edge;
+                    };
+                    let next_y = swim_height(world, ground.height).unwrap_or(ground.height);
+                    let rise = next_y - y;
+                    if rise.abs() > STEP_HEIGHT || (rise > 0.001 && ground.normal.y < MIN_UP) {
+                        continue 'edge;
+                    }
+                    y = next_y;
+                }
+                heights[next] = y;
+                parent[next] = i as u16;
+                queue[tail] = next as u16;
+                tail += 1;
+            }
+        }
+        self.detour_goal = goal;
+        self.detour_retry = 0.5;
+        self.wide_pass = if self.wide_pass < 3
+            && reached_edge
+            && remaining > 1.
+            && start.distance(goal) - remaining.sqrt() < 2.
+        {
+            self.wide_pass + 1
+        } else {
+            0
+        };
+        #[cfg(test)]
+        {
+            self.searches += 1;
+            self.expanded += head;
+        }
+        while best != CENTER {
+            self.detour.push(point(best, heights[best]));
+            best = usize::from(parent[best]);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn walk_to(&mut self, goal: Vec3, world: &SimWorld, dt: f32) {
+        self.walk_with_budget(goal, world, dt, &mut true);
+    }
+
+    pub(crate) fn walk_with_budget(
+        &mut self,
+        goal: Vec3,
+        world: &SimWorld,
+        dt: f32,
+        search_available: &mut bool,
+    ) {
+        let delta = (goal - self.position).with_y(0.);
+        let mut direction = delta.normalize_or_zero();
+        self.detour_retry = (self.detour_retry - dt).max(0.);
+        let on_level = (goal.y - self.position.y).abs() < 2. * HALF_HEIGHT;
+        let arrived = on_level && delta.length_squared() <= 1.5 * 1.5;
+        // A moving door can cross many grid cells before a walker gets
+        // around a corner. Keep the useful prefix until the goal reverses
+        // direction, moves outside the local grid, or becomes reachable.
+        let moved = goal.distance_squared(self.detour_goal);
+        if arrived
+            || (moved > 4.
+                && (moved > 16. * 16.
+                    || delta.dot((self.detour_goal - self.position).with_y(0.)) <= 0.))
+        {
+            self.detour.clear();
+            self.wide_pass = 0;
+        }
+        // Test the full shortcut on a gate change or significant goal
+        // motion. A closing leaf is also checked at the next waypoint.
+        if self.detour_revision != world.gate_revision && self.detour.is_empty() {
+            // A newly open passage can be narrower than the wide grid.
+            // Retry locally on the next grant, even during the cooldown.
+            self.wide_pass = 0;
+            self.detour_retry = 0.;
+        }
+        if self.detour_revision != world.gate_revision || (!self.detour.is_empty() && moved > 4.) {
+            self.detour_goal = goal;
+            if !self.detour.is_empty()
+                && on_level
+                && delta.length_squared() <= 32. * 32.
+                && Self::passage_clear(self.position, self.position + delta, world)
+            {
+                self.detour.clear();
+            }
+        }
+        while self
+            .detour
+            .last()
+            .is_some_and(|p| (*p - self.position).with_y(0.).length_squared() < 0.18 * 0.18)
+        {
+            self.detour.pop();
+        }
+        if self
+            .detour
+            .last()
+            .is_some_and(|p| p.distance_squared(self.position) > 2. * 2.)
+        {
+            self.detour.clear();
+        }
+        // A closing gate can cover the next cell of a previously clear
+        // route. Replanning mid-turn rotates the grid away from the gap.
+        // Brake in place for one gate stroke, then seek an alternate path.
+        let blocked_waypoint = self.detour.last().is_some_and(|p| {
+            world
+                .resolve_horizontal_collision(*p, RADIUS, HALF_HEIGHT)
+                .is_some()
+        });
+        if blocked_waypoint {
+            self.detour_blocked_secs += dt;
+            // Keep the blocked waypoint until this walker gets a search.
+            // Its direction can differ from the short probe toward the goal.
+            if self.detour_blocked_secs < GATE_HOLD_SECS || !*search_available {
+                self.step(PedestrianInput::default(), world, dt);
+                return;
+            }
+            self.detour.clear();
+        }
+        self.detour_blocked_secs = 0.;
+        if self.detour.is_empty() && !arrived {
+            let ahead = self.position + direction * (1.5 * RADIUS);
+            // Close to a thin wall the far probe can be on its back
+            // face, with the normal pointing in the direction of travel.
+            let hit = [self.position + direction * (0.5 * RADIUS), ahead]
+                .into_iter()
+                .find_map(|p| {
+                    world
+                        .resolve_horizontal_collision(p, RADIUS, HALF_HEIGHT)
+                        .filter(|hit| direction.dot(hit.normal) < 0.)
+                });
+            let floor = world.sample_ground(ahead).height;
+            let rise = swim_height(world, floor).unwrap_or(floor) - self.position.y;
+            if blocked_waypoint
+                || hit.is_some()
+                || rise.abs() > STEP_HEIGHT
+                || (!on_level && delta.length_squared() < 4.)
+            {
+                let last_wide_pass = self.wide_pass == 3;
+                if self.detour_retry <= 0. && *search_available {
+                    *search_available = false;
+                    self.plan_detour(goal, world);
+                }
+                if self.wide_pass > 0 || self.detour_retry <= 0. {
+                    // Hold the search origin while waiting for a wider pass.
+                    // Sliding along the wall rotates the grid away from gaps.
+                    direction = Vec3::ZERO;
+                } else if let Some(hit) = hit {
+                    // Very long walls can extend beyond the local search.
+                    let tangent = Vec3::Y.cross(hit.normal);
+                    let along = tangent.dot(self.velocity.normalize_or_zero() + direction);
+                    // A head-on approach has no preferred side. Floating
+                    // point noise on rotated walls must not choose one.
+                    direction = if along.abs() >= 1e-4 {
+                        tangent * along.signum()
+                    } else if last_wide_pass {
+                        // All three wide grids failed. Pick a consistent
+                        // side to keep exploring beyond the search window.
+                        tangent
+                    } else {
+                        Vec3::ZERO
+                    };
+                } else {
+                    direction = Vec3::ZERO;
+                }
+            }
+        }
+        if let Some(p) = self.detour.last() {
+            direction = (*p - self.position).with_y(0.).normalize_or_zero();
+        }
+        // At sprint speed a right-angle turn needs more than a cell
+        // to brake. Slow before corners to keep the feet on the ramp.
+        let turning = self.detour.iter().rev().take(3).any(|p| {
+            let to = (*p - self.position).with_y(0.);
+            to.dot(direction) < 0.9 * to.length()
+        });
+        self.yaw = direction.x.atan2(direction.z);
+        self.step(
+            PedestrianInput {
+                move_forward: if direction == Vec3::ZERO {
+                    0.
+                } else if turning {
+                    0.5
+                } else if !self.detour.is_empty() {
+                    1.
+                } else {
+                    (delta.length() - 1.5).clamp(0., 1.)
+                },
+                sprint: true,
+                ..Default::default()
+            },
+            world,
+            dt,
+        );
     }
 
     pub fn step(&mut self, input: PedestrianInput, world: &SimWorld, dt: f32) {
@@ -202,23 +644,35 @@ impl PedestrianState {
             }
         }
 
+        // A leaf can become solid around a moving walker. Resolve on the
+        // original side before the next stride can cross its center plane.
+        if self.detour_revision != world.gate_revision {
+            self.detour_revision = world.gate_revision;
+            self.position = self.resolve_walls(world, self.position);
+        }
+
         // Bound each horizontal sweep so a roll or explosion cannot skip a thin wall.
         let steps = (self.velocity.with_y(0.0).length() * dt / (RADIUS * 0.5))
             .ceil()
             .clamp(1.0, 64.0) as u32;
-        for _ in 0..steps {
-            self.advance(world, dt / steps as f32);
+        for i in 0..steps {
+            self.advance(
+                world,
+                dt / steps as f32,
+                [i, i + 1].map(|k| k as f32 / steps as f32),
+            );
+            #[cfg(test)]
+            if let Some(points) = &mut self.stride_points {
+                points.push(self.position);
+            }
         }
     }
 
-    fn advance(&mut self, world: &SimWorld, dt: f32) {
-        let start = self.position;
-        let mut pos = start + self.velocity * dt;
-        if !self.grounded && !self.swimming {
-            pos.y -= 0.5 * GRAVITY * dt * dt;
-            self.velocity.y -= GRAVITY * dt;
-        }
-        for _ in 0..4 {
+    fn resolve_walls(&mut self, world: &SimWorld, mut pos: Vec3) -> Vec3 {
+        // At a closing tip beside a jamb the normals can oppose each
+        // other. Each correction then re-enters the other collider.
+        let mut previous: Option<Vec3> = None;
+        for _ in 0..8 {
             for axis in [0, 2] {
                 let bounded = pos[axis].clamp(32.0, 4064.0);
                 if bounded != pos[axis] {
@@ -226,12 +680,591 @@ impl PedestrianState {
                     pos[axis] = bounded;
                 }
             }
-            let Some(hit) = world.resolve_horizontal_collision(pos, RADIUS, HALF_HEIGHT) else {
+            let scale = pos.x.abs().max(pos.z.abs());
+            let ulp = scale.next_up() - scale;
+            // A rounded endpoint and a rounded closest point can each
+            // shift half a spacing in both X and Z. Cover their combined
+            // diagonal error during detection, keeping the total push
+            // allowance at two spacings on coarse grids.
+            let margin = if ulp >= 0.0001 { ulp } else { 0. };
+            let detection = std::f32::consts::SQRT_2 * margin;
+            let Some(hit) =
+                world.resolve_horizontal_collision(pos, RADIUS + detection, HALF_HEIGHT)
+            else {
                 break;
             };
-            pos += hit.push_out;
+            let mut push = hit.push_out + hit.normal * (2. * margin - detection);
+            if let Some(normal) = previous.filter(|n| n.dot(hit.normal) < 0.) {
+                // Slide along the preceding contact plane to clear both
+                // constraints. Bound the step for nearly parallel faces.
+                let tangent = Vec3::new(-normal.z, 0., normal.x);
+                let slope = tangent.dot(hit.normal);
+                if slope.abs() > 1e-5 {
+                    let travel = push.dot(hit.normal) / slope;
+                    // A rounded tip curves away from its tangent. Limit
+                    // travel to the approximate half-chord at this depth
+                    // and never exceed the normal horizontal sweep step.
+                    let limit = (2. * RADIUS * push.length()).sqrt().min(RADIUS * 0.5);
+                    push = tangent * travel.clamp(-limit, limit);
+                }
+            }
+            pos += push;
+            previous = Some(hit.normal);
             let inward = self.velocity.dot(hit.normal).min(0.0);
             self.velocity -= hit.normal * inward;
+        }
+        pos
+    }
+
+    // A receding gate can expose a shortcut through its old corner.
+    // The closest vertex may change mid-stride. Keep the nearby active
+    // corners in collider space. Replacing a panel may reorder triangles
+    // even when the same physical corner continues moving.
+    fn remember_gate_tips(&mut self, world: &SimWorld) {
+        self.gate_tips.clear();
+        for (gate, leaf) in world.gates.iter().enumerate() {
+            let Some(index) = leaf.collider_idx else {
+                continue;
+            };
+            let Some(mesh) = world.mesh_colliders.get(index).filter(|m| m.active) else {
+                continue;
+            };
+            if self.position.y + 2. * HALF_HEIGHT < mesh.min_y
+                || self.position.y + 0.35 > mesh.max_y
+            {
+                continue;
+            }
+            let min = Vec3::new(mesh.min_x, mesh.min_y, mesh.min_z);
+            let extent = Vec3::new(mesh.max_x, mesh.max_y, mesh.max_z) - min;
+            for (slot, point) in mesh
+                .wall_tris
+                .iter()
+                .flat_map(|tri| [tri.a, tri.b, tri.c])
+                .enumerate()
+            {
+                let d = (point - self.position).with_y(0.).length_squared();
+                if d < (2. * RADIUS).powi(2) {
+                    self.gate_tips.push(GateTip {
+                        collider: index,
+                        activation: mesh.activation,
+                        gate,
+                        slot,
+                        prop: mesh.prop_id,
+                        count: mesh.wall_tris.len(),
+                        point,
+                        extent,
+                        local: (point - min) / extent.max(Vec3::splat(f32::EPSILON)),
+                    });
+                }
+            }
+        }
+    }
+
+    fn advance_narrow(
+        &mut self,
+        world: &SimWorld,
+        dt: f32,
+        height: f32,
+        travel: f32,
+        spacing: f32,
+        interval: [f32; 2],
+    ) -> Vec3 {
+        let start = self.position;
+        // Match once per stride, before testing the candidate chords.
+        // Ignore removed and inactive leaves. Only follow corners of the
+        // same prop which still occupy the same place on the panel.
+        let mut moving = self
+            .gate_tips
+            .iter()
+            .filter_map(|tip| {
+                let mesh = world.mesh_colliders.get(tip.collider)?;
+                if !mesh.active
+                    || mesh.activation != tip.activation
+                    || world.wall_sweeps.contains_key(&tip.collider)
+                    || mesh.prop_id != tip.prop
+                    || mesh.wall_tris.len() != tip.count
+                {
+                    return None;
+                }
+                if world.gates.get(tip.gate)?.collider_idx != Some(tip.collider) {
+                    return None;
+                }
+                let min = Vec3::new(mesh.min_x, mesh.min_y, mesh.min_z);
+                let extent = Vec3::new(mesh.max_x, mesh.max_y, mesh.max_z) - min;
+                // Allow a stretching leaf, but neither end can move
+                // farther than a stride. A larger resize is a new panel.
+                if (extent - tip.extent).length_squared() > 4. * travel * travel {
+                    return None;
+                }
+                let target = min + tip.local * extent;
+                let matches = |p: Vec3| (p - target).abs().max_element() <= 2. * spacing;
+                let tri = &mesh.wall_tris[tip.slot / 3];
+                let mut new = [tri.a, tri.b, tri.c][tip.slot % 3];
+                if !matches(new) {
+                    new = mesh
+                        .wall_tris
+                        .iter()
+                        .flat_map(|t| [t.a, t.b, t.c])
+                        .find(|&p| matches(p))?;
+                }
+                // Only infer continuous motion for a nearby receding tip.
+                // Explicit samples below also cover fast approaching arcs.
+                let motion = (new - tip.point).with_y(0.);
+                if motion.length_squared() > travel * travel || motion.dot(start - tip.point) >= 0.
+                {
+                    return None;
+                }
+                Some((tip.point.as_dvec3(), new.as_dvec3(), 0.))
+            })
+            .collect::<Vec<_>>();
+        // Explicit correspondences supersede inferred history. A solid
+        // replacement need not be a gate or have the old triangle count.
+        for (&index, sweep) in &world.wall_sweeps {
+            let Some(mesh) = world.mesh_colliders.get(index) else {
+                continue;
+            };
+            if !mesh.active
+                || mesh.activation != sweep.activation
+                || mesh.prop_id != sweep.prop
+                || start.y + 2. * HALF_HEIGHT < mesh.min_y
+                || start.y + 0.35 > mesh.max_y
+            {
+                continue;
+            }
+            for &(old, new) in &sweep.corners {
+                let [from, to] =
+                    interval.map(|t| old.as_dvec3().lerp(new.as_dvec3(), f64::from(t)));
+                moving.push((from, to, sweep.deviation));
+            }
+        }
+        let cuts_corner = |end: Vec3| {
+            moving.iter().any(|&(old, new, deviation)| {
+                // Relative motion is linear between stored poses. Account for
+                // rounding the tip in both horizontal coordinates.
+                let a = (start.as_dvec3() - old).with_y(0.);
+                let b = (end.as_dvec3() - new).with_y(0.);
+                let d = b - a;
+                if d == glam::DVec3::ZERO {
+                    return false;
+                }
+                let t = (-a.dot(d) / d.length_squared()).clamp(0., 1.);
+                let radius =
+                    f64::from(RADIUS + spacing * std::f32::consts::FRAC_1_SQRT_2) + deviation;
+                (a + t * d).length_squared() < (radius * radius).min(a.length_squared())
+            })
+        };
+        // Samples a chord apart cut into a radius-R circle by about
+        // chord²/(8R), or 1/8 spacing. Leave room for the sampled X/Z
+        // coordinates and the contact point to round independently.
+        let count = (travel / (RADIUS * spacing).sqrt()).ceil().min(64.) as u32;
+        let mut pos = start.with_y(height);
+        for i in 1..=count {
+            let mut next = pos + self.velocity.with_y(0.) * (dt / count as f32);
+            // A sequence of clear substeps can still cut a corner between
+            // the two stored poses. An inward error at fraction t requires
+            // an endpoint correction of error/t. Suppress extra padding
+            // between opposing faces where it can block the only exit.
+            let mut prev = Vec3::ZERO;
+            // A miss at the larger validation radius also rules out a
+            // correction. Reuse it only on this identical chord, with
+            // the world borrowed immutably for the entire sweep.
+            let mut clear = true;
+            for j in 1..=i {
+                let t = j as f32 / i as f32;
+                let sample = start + (next - start) * t;
+                if clear {
+                    if world
+                        .resolve_horizontal_collision(sample, RADIUS + spacing * 1.8, HALF_HEIGHT)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    // A hit at the wider radius need not cause a correction.
+                    // Keep the original correction and recheck order.
+                    clear = false;
+                }
+                if let Some(hit) =
+                    world.resolve_horizontal_collision(sample, RADIUS + spacing * 1.25, HALF_HEIGHT)
+                {
+                    let inward = self.velocity.dot(hit.normal).min(0.0);
+                    self.velocity -= hit.normal * inward;
+                    let padding = if hit.normal.dot(prev) < -0.9 {
+                        0.
+                    } else {
+                        spacing * 0.5
+                    };
+                    next += (hit.push_out + hit.normal * padding) / t;
+                    prev = hit.normal;
+                }
+            }
+            let exceeds =
+                |end: Vec3| (end - start).with_y(0.).length_squared() > (travel + spacing).powi(2);
+            if clear && start + (next - start) == next {
+                if exceeds(next) || cuts_corner(next) {
+                    break;
+                }
+                #[cfg(test)]
+                if let Some(checked) = &mut self.checked_samples {
+                    for j in 1..=i {
+                        let at = start + (next - start) * (j as f32 / i as f32);
+                        assert!(
+                            world
+                                .resolve_horizontal_collision(
+                                    at,
+                                    RADIUS + spacing * 1.8,
+                                    HALF_HEIGHT
+                                )
+                                .is_none()
+                        );
+                        *checked += 1;
+                    }
+                }
+                pos = next;
+                continue;
+            }
+            // A correction can land on the opposite wall after rounding.
+            for _ in 0..3 {
+                if let Some(hit) =
+                    world.resolve_horizontal_collision(next, RADIUS + spacing, HALF_HEIGHT)
+                {
+                    next += hit.push_out + hit.normal * spacing * 0.5;
+                } else {
+                    break;
+                }
+            }
+            // A later projection can invalidate earlier samples. Keep the
+            // last clear chord if that happens or the stride overextends.
+            if exceeds(next)
+                || cuts_corner(next)
+                || (1..=i).any(|j| {
+                    // The stored sample can round away from a tip by up to
+                    // sqrt(2)/2 spacings. Probe 0.75 wider, then subtract
+                    // that allowance after restoring the normal component
+                    // of the rounding error. Allow extra motion along
+                    // the chord unless the opposite face is also close.
+                    let along = (next - start) * (j as f32 / i as f32);
+                    let sample = start + along;
+                    let error = (sample - start) - along;
+                    world
+                        .resolve_horizontal_collision(sample, RADIUS + spacing * 1.8, HALF_HEIGHT)
+                        .is_some_and(|hit| {
+                            let depth = (hit.push_out + error).dot(hit.normal);
+                            if depth <= spacing * 0.75 {
+                                return false;
+                            }
+                            if depth > spacing * 0.95 {
+                                return true;
+                            }
+                            !world
+                                .resolve_horizontal_collision(
+                                    sample + hit.normal * (3. * spacing),
+                                    RADIUS + spacing * 3.,
+                                    HALF_HEIGHT,
+                                )
+                                .is_some_and(|other| other.normal.dot(hit.normal) < -0.9)
+                        })
+                })
+            {
+                break;
+            }
+            pos = next;
+        }
+        self.remember_gate_tips(world);
+        // A gate tip may have advanced into the previous pose without
+        // changing its activation revision. A rejected stride then leaves
+        // no clear chord to reuse. Separate against the current geometry.
+        if pos.x == start.x && pos.z == start.z {
+            return self.resolve_walls(world, pos);
+        }
+        pos
+    }
+
+    // A moving segment can cross a sliding walker between two clear
+    // samples, even with both tips metres away. Interpolate separating
+    // normals along the walker's chord. Their length is at most one.
+    fn separate_swept_edges(
+        &mut self,
+        world: &SimWorld,
+        requested: Vec3,
+        interval: [f32; 2],
+        spacing: f32,
+    ) -> Vec3 {
+        let start = self.position.as_dvec3().with_y(0.);
+        // Opposing end-pose corrections can walk the candidate along
+        // a leaf beyond the substep bound. Restart the joint solve at
+        // the stored pose in that case. Moving planes can still push it.
+        let end = if (requested - self.position).with_y(0.).length() > RADIUS * 0.5 {
+            self.position.with_y(requested.y)
+        } else {
+            requested
+        };
+        let mut constraints = Vec::new();
+        for (&index, sweep) in &world.wall_sweeps {
+            let Some(mesh) = world.mesh_colliders.get(index) else {
+                continue;
+            };
+            if !mesh.active
+                || mesh.activation != sweep.activation
+                || mesh.prop_id != sweep.prop
+                || self.position.y + 2. * HALF_HEIGHT < mesh.min_y
+                || self.position.y + 0.35 > mesh.max_y
+            {
+                continue;
+            }
+            for &edge in &sweep.edges {
+                let [old, new] = interval.map(|t| {
+                    edge.map(|i| {
+                        let (a, b) = sweep.corners[i];
+                        a.as_dvec3().lerp(b.as_dvec3(), f64::from(t)).with_y(0.)
+                    })
+                });
+                let finish = end.as_dvec3().with_y(0.);
+                let normal = |p: glam::DVec3, [a, b]: [glam::DVec3; 2]| {
+                    let d = b - a;
+                    let t = ((p - a).dot(d) / d.length_squared().max(1e-20)).clamp(0., 1.);
+                    (p - a - t * d).normalize_or_zero()
+                };
+                let n = normal(start, old);
+                let mut m = normal(finish, new);
+                // If the new face has crossed the walker, separate on
+                // the original side instead of following a flipped normal.
+                if n.dot(m) < 0.5 {
+                    m = n;
+                }
+                if n == glam::DVec3::ZERO {
+                    continue;
+                }
+                let radius = f64::from(RADIUS)
+                    + sweep.deviation
+                    + f64::from(spacing) * std::f64::consts::SQRT_2;
+
+                for (a, b) in old.into_iter().zip(new) {
+                    // The projection of each relative endpoint on the
+                    // interpolated normal is quadratic. Bound its middle
+                    // and final Bernstein coefficients by moving only the
+                    // free end of the stride. The start is already stored.
+                    let middle = (start - a).dot(m) + (finish - b).dot(n);
+                    // A crushed start is immutable. Interpolate its existing
+                    // deficit down to the new one instead of demanding twice
+                    // the missing clearance from this tick's free endpoint.
+                    let deficit = (radius - (start - a).dot(n)).max(0.);
+                    constraints.push((n, 2. * radius - middle - deficit));
+                    constraints.push((m, radius - (finish - b).dot(m)));
+                }
+            }
+        }
+        if constraints.is_empty() {
+            return requested;
+        }
+        let moving = constraints.len();
+        let fallback = |planes: &[(glam::DVec3, f64)]| {
+            // The ordinary wall pass may itself have stopped mid-crush.
+            // Prefer a stationary chord if its fixed geometry is clear.
+            let at = self.position.with_y(end.y);
+            let Some(start_hit) = world.static_wall_hit(at, RADIUS, HALF_HEIGHT) else {
+                // A moving leaf can still sweep through the stationary
+                // circle. Near a fixed face, intersect its tangent through
+                // the stored start with every moving half-plane. The usual
+                // inflated fixed radius can erase this narrow escape.
+                let offset = (at - end).as_dvec3();
+                let pad = f64::from(spacing) * std::f64::consts::SQRT_2;
+                if planes.iter().all(|(n, d)| offset.dot(*n) + pad >= *d) {
+                    return at;
+                }
+                let Some(face) = world.static_wall_hit(at, RADIUS + 1.8 * spacing, HALF_HEIGHT)
+                else {
+                    return at;
+                };
+                let normal = face.normal.as_dvec3().normalize_or_zero();
+                let tangent = glam::DVec3::Y.cross(normal);
+                let limit = f64::from(RADIUS * 0.5);
+                let (mut lo, mut hi) = (-limit, limit);
+                for &(n, depth) in planes {
+                    let need = depth - offset.dot(n);
+                    let slope = tangent.dot(n);
+                    if slope > 1e-10 {
+                        lo = lo.max(need / slope);
+                    } else if slope < -1e-10 {
+                        hi = hi.min(need / slope);
+                    } else if need > 0. {
+                        return at;
+                    }
+                }
+                if lo > hi {
+                    return at;
+                }
+                let slide = (at.as_dvec3() + tangent * 0_f64.clamp(lo, hi)).as_vec3();
+                if slide.as_dvec3().distance_squared(at.as_dvec3()) <= limit * limit
+                    && world.clear_wall_slide(at, slide, normal, RADIUS, HALF_HEIGHT)
+                {
+                    return slide;
+                }
+                return at;
+            };
+            // A newly activated obstacle may already cover the start.
+            // Allow an escape, never a larger fixed-wall penetration.
+            if world
+                .static_wall_hit(end, RADIUS, HALF_HEIGHT)
+                .is_some_and(|hit| {
+                    hit.push_out.length_squared() >= start_hit.push_out.length_squared()
+                })
+            {
+                at
+            } else {
+                end
+            }
+        };
+        // A leaf correction can put a previously clear walker through a
+        // fixed jamb. Add its tangent and re-solve all planes together.
+        #[cfg(test)]
+        {
+            self.swept_passes = 0;
+            self.swept_exhausted = false;
+        }
+        // Use the same iteration cap as resolve_walls.
+        for _ in 0..8 {
+            #[cfg(test)]
+            {
+                self.swept_passes += 1;
+            }
+            let solve = |slack: f64| {
+                // A push away from one leaf can violate the other. Project the
+                // requested endpoint onto their common feasible region. Each
+                // violated constraint reduces the problem to an interval along
+                // its tangent, clipped by all earlier half-planes.
+                let mut push = glam::DVec3::ZERO;
+                for (i, &(normal, depth)) in constraints.iter().enumerate() {
+                    let depth = depth - if i < moving { slack } else { 0. };
+                    if push.dot(normal) >= depth {
+                        continue;
+                    }
+                    let base = normal * depth;
+                    let tangent = glam::DVec3::Y.cross(normal);
+                    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+                    for (j, &(axis, bound)) in constraints[..i].iter().enumerate() {
+                        let bound = bound - if j < moving { slack } else { 0. };
+                        let slope = tangent.dot(axis);
+                        let need = bound - base.dot(axis);
+                        if slope > 1e-10 {
+                            lo = lo.max(need / slope);
+                        } else if slope < -1e-10 {
+                            hi = hi.min(need / slope);
+                        } else if need > 1e-10 {
+                            return None;
+                        }
+                    }
+
+                    if lo > hi {
+                        return None;
+                    }
+                    push = base + tangent * 0_f64.clamp(lo, hi);
+                    if push.length_squared() > f64::from(RADIUS).powi(2) {
+                        return None;
+                    }
+                }
+                Some(push)
+            };
+            let push = if let Some(push) = solve(0.) {
+                push
+            } else {
+                // Find the smallest uniform deficit on the moving planes
+                // to one storage spacing. Fixed obstacles stay hard.
+                let (mut lo, mut hi) = (0., f64::from(RADIUS));
+                let Some(mut best) = solve(hi) else {
+                    return fallback(&constraints[..moving]);
+                };
+                while hi - lo > f64::from(spacing) {
+                    let mid = (lo + hi) * 0.5;
+                    if let Some(push) = solve(mid) {
+                        hi = mid;
+                        best = push;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                best
+            };
+            let candidate = (end.as_dvec3() + push).as_vec3();
+            // Two clear endpoints can straddle a rounded jamb. Sample
+            // at the narrow-walk chord spacing. A tangent at
+            // fraction t needs 1/t as much correction at the free end.
+            let delta = candidate.as_dvec3().with_y(0.) - start;
+            let count = (delta.length() / f64::from(RADIUS * spacing).sqrt())
+                .ceil()
+                .clamp(1., 128.) as u32;
+            let violation = (1..=count)
+                .filter_map(|i| {
+                    let t = f64::from(i) / f64::from(count);
+                    let at = (start + t * delta).as_vec3().with_y(end.y);
+                    let hit = world.static_wall_hit(at, RADIUS + 1.8 * spacing, HALF_HEIGHT)?;
+                    let normal = hit.normal.as_dvec3().normalize_or_zero();
+                    let depth = (at.as_dvec3() + hit.push_out.as_dvec3() - start).dot(normal);
+                    Some((
+                        normal,
+                        (depth + f64::from(spacing)) / t - (end.as_dvec3() - start).dot(normal),
+                    ))
+                })
+                .max_by(|(n, a), (m, b)| (a - push.dot(*n)).total_cmp(&(b - push.dot(*m))));
+            let Some(plane) = violation else {
+                // The joint correction can itself run along a shallow
+                // wedge much farther than the original wall pass.
+                if delta.length_squared() > f64::from(RADIUS * 0.5).powi(2) {
+                    return fallback(&constraints[..moving]);
+                }
+                return candidate;
+            };
+            constraints.push(plane);
+        }
+        #[cfg(test)]
+        {
+            self.swept_exhausted = true;
+        }
+        fallback(&constraints[..moving])
+    }
+
+    fn advance(&mut self, world: &SimWorld, dt: f32, interval: [f32; 2]) {
+        let start = self.position;
+        let mut pos = start + self.velocity * dt;
+        if !self.grounded && !self.swimming {
+            pos.y -= 0.5 * GRAVITY * dt * dt;
+            self.velocity.y -= GRAVITY * dt;
+        }
+        let travel = (pos - start).with_y(0.).length();
+        // Include the far side of a spacing boundary in the rounding budget.
+        let scale = start.x.abs().max(start.z.abs()) + travel;
+        let spacing = scale.next_up() - scale;
+        let chord = (RADIUS * spacing).sqrt();
+        // A rounded corner can be in reach a radius before or after the
+        // throat. Look along the stride for opposing walls with less than
+        // one stride of free width. Leave ordinary wall sliding unchanged.
+        let probe = RADIUS + travel;
+        let narrow = |at| {
+            let Some(first) = world.resolve_horizontal_collision(at, probe, HALF_HEIGHT) else {
+                return false;
+            };
+            let Some(second) =
+                world.resolve_horizontal_collision(at + first.push_out, probe, HALF_HEIGHT)
+            else {
+                return false;
+            };
+            first.normal.dot(second.normal) < -0.9 && second.push_out.length() > travel
+        };
+        if spacing >= 0.0001
+            && travel > chord
+            && world
+                .resolve_horizontal_collision(start, probe, HALF_HEIGHT)
+                .is_some()
+            && (-4..=4).any(|i| {
+                narrow(start + (pos - start).with_y(0.) * (RADIUS * (i as f32 * 0.25) / travel))
+            })
+        {
+            pos = self.advance_narrow(world, dt, pos.y, travel, spacing, interval);
+        } else {
+            self.gate_tips.clear();
+            pos = self.resolve_walls(world, pos);
+        }
+        if !world.wall_sweeps.is_empty() {
+            pos = self.separate_swept_edges(world, pos, interval, spacing);
         }
         if !(32.0..=4064.0).contains(&pos.x) || !(32.0..=4064.0).contains(&pos.z) {
             pos.x = start.x.clamp(32.0, 4064.0);
@@ -317,6 +1350,95 @@ mod tests {
         )
     }
 
+    #[test]
+    fn wave101_swept_fallbacks() {
+        wedge_cases(false);
+    }
+
+    #[test]
+    fn wave102_moving_wedge() {
+        wedge_cases(true);
+    }
+
+    fn wedge_cases(crossing: bool) {
+        use crate::{mission::wave66::triangle, world::make_mesh_collider};
+        let base = Vec3::new(258., 12., 258.);
+        let spacing = base.x.next_up() - base.x;
+        // A shallow wedge amplifies successive fixed-tangent corrections.
+        // Use the stored wall vertices and the real eight-pass limit.
+        let run = |gap: f32, slope: f32, margin: f32, travel: f32| {
+            let mut world = flat_world();
+            let fixed = base - Vec3::Z * gap;
+            let normal = Vec3::new(slope, 0., -1.).normalize();
+            let along = Vec3::new(1., 0., slope).normalize();
+            let leaf = base - normal * (RADIUS + spacing * margin);
+            for (p, d) in [(fixed, Vec3::X), (leaf, along)] {
+                let (a, b, t) = (p - d, p + d, Vec3::Y * 4.);
+                world.mesh_colliders.push(
+                    make_mesh_collider(
+                        None,
+                        "wall".into(),
+                        false,
+                        vec![],
+                        vec![triangle(a, a + t, b + t), triangle(a, b + t, b)],
+                    )
+                    .unwrap(),
+                );
+            }
+            let old = base - normal * 0.60;
+            world.set_wall_sweep(1, &[(0, old - along), (2, old + along)], 0.);
+            let mut p = PedestrianState {
+                position: base,
+                ..Default::default()
+            };
+            assert_eq!(
+                world.static_wall_hit(base, RADIUS, HALF_HEIGHT).is_some(),
+                gap < RADIUS
+            );
+            let end = p.separate_swept_edges(&world, base + Vec3::Z * travel, [0., 1.], spacing);
+            if crossing {
+                let [a, b] = [leaf - along, leaf + along].map(|v| v.as_dvec3());
+                let edge = b - a;
+                let inward = glam::DVec3::Y.cross(edge).normalize();
+                // For a translating segment both ends move linearly.
+                // Signed separation on one fixed axis is minimal at a
+                // chord endpoint. Use the actual rounded endpoints.
+                let gap = |p: Vec3, v: Vec3| (p.as_dvec3() - v.as_dvec3()).dot(inward);
+                let before = gap(base, leaf - along);
+                let after = gap(end, leaf - along);
+                println!("crossing {slope} {margin} {before} {after}");
+                assert!(before < 0.55 && after >= 0.55);
+                for v in [old - along, old + along] {
+                    assert!(gap(base, v) >= 0.55);
+                }
+                assert!(end.z - fixed.z >= RADIUS && end.distance(base) <= RADIUS * 0.5);
+            }
+            println!(
+                "wedge {gap} {slope} {margin} {travel} {} {:?} {}",
+                p.swept_passes,
+                end - base,
+                end.z - fixed.z
+            );
+            (p.swept_passes, end, p.swept_exhausted)
+        };
+        if crossing {
+            for slope in [0.0055, -0.0055, 0.00775, -0.00775] {
+                for margin in [-5., -10., -20., -40.] {
+                    run(RADIUS + spacing, slope, margin, 0.);
+                }
+            }
+            return;
+        }
+        let exhausted = run(RADIUS + spacing, 31. * 0.00025, 2., 0.);
+        let oversized = run(RADIUS + spacing, 11. * 0.0005, 3., 0.);
+        let deeper = run(0.5, 0., 5000., -0.1);
+        let escape = run(0.5, 0., 5000., 0.1);
+        assert_eq!(exhausted, (8, base, true));
+        assert_eq!(oversized, (8, base, false));
+        assert_eq!(deeper.1, base);
+        assert_eq!(escape.1, base + Vec3::Z * 0.1);
+    }
+
     fn standing() -> PedestrianState {
         PedestrianState {
             position: Vec3::new(100.0, 0.0, 100.0),
@@ -392,6 +1514,40 @@ mod tests {
         }
         assert!((apex - ped.jump_height).abs() < 0.001);
         assert!(ped.grounded && ped.position.y == 0.0 && ped.velocity.y == 0.0);
+    }
+
+    #[test]
+    fn wave76_reverse_inside_closing_leaf_without_search_grant() {
+        let mut world = flat_world();
+        let center = standing().position;
+        let thickness = 0.01;
+        world.box_colliders.push(SolidBoxCollider {
+            center: center + Vec3::Y,
+            half_extents: Vec3::new(4., 1., thickness),
+            rotation: Quat::IDENTITY,
+            inv_rotation: Quat::IDENTITY,
+            bounding_radius_xz: 4.1,
+        });
+        world.gate_revision += 1;
+        for sign in [-1., 1.] {
+            let side = Vec3::Z * sign;
+            let mut ped = standing();
+            // Even after reversing, momentum alone would carry the walker
+            // through the center plane on this stride.
+            ped.position += side * 0.02;
+            ped.velocity = -side * ped.run_speed;
+            ped.detour_goal = center - side * 6.;
+            ped.detour.push(center - side * 0.7);
+            let goal = center + side * 6.;
+            let mut grant = false;
+            for _ in 0..120 {
+                ped.walk_with_budget(goal, &world, FIXED_DT, &mut grant);
+                assert!((ped.position - center).dot(side) >= RADIUS + thickness - 1e-5);
+                assert!(ped.detour.is_empty() && ped.velocity.dot(side) >= 0.);
+            }
+            assert!(ped.position.distance(goal) < 1.6);
+            assert_eq!((ped.searches, ped.expanded), (0, 0));
+        }
     }
 
     #[test]

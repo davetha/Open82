@@ -91,6 +91,8 @@ pub struct HotPotatoState {
 pub struct RaceState {
     pub checkpoints: Vec<Vec3>,
     pub total_laps: u32,
+    #[serde(default)]
+    pub completed_lap_secs: std::collections::BTreeMap<u32, f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +119,22 @@ pub struct ScoreRow {
     pub ping_ms: u32,
 }
 
+impl ScoreRow {
+    fn has_result(&self) -> bool {
+        self.score != 0
+            || self.kills != 0
+            || self.deaths != 0
+            || self.catches != 0
+            || self.saves != 0
+            || self.cash != 0
+            || self.wins != 0
+            || self.losses != 0
+            || self.carries != 0
+            || self.laps != 0
+            || self.next_checkpoint != 0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModeRuntime {
     pub mode: GameMode,
@@ -133,10 +151,51 @@ pub struct ModeRuntime {
     #[serde(default)]
     pub team_count: u8,
     pub match_over: bool,
+    /// Deadline for a locally selected result. A network snapshot alone
+    /// does not specify when the host latched its result.
+    #[serde(default)]
+    pub match_exit_deadline: Option<f64>,
     pub status_banner: String,
 }
 
+#[derive(Default)]
+pub(crate) struct KillTeams {
+    pub firing: Option<i32>,
+    pub victim: Option<i32>,
+}
+
+// Mode 5 (0x1004163d..67, 0x10043e61..7f). Accumulate completed
+// lap times in f32, then truncate hundredths after the wider multiply.
+fn race_score(laps: u32, seconds: f32) -> i32 {
+    let base = laps.wrapping_add(1) << 22;
+    (base as i32).wrapping_sub((f64::from(seconds) * 100.) as i64 as i32)
+}
+
 impl ModeRuntime {
+    // The first result latches immediately. Retail dispatch at 0x100d9829
+    // waits until strictly after the separate 20-second deadline.
+    pub fn match_exit_due(&self) -> bool {
+        self.match_over
+            && self
+                .match_exit_deadline
+                .is_some_and(|t| f64::from(self.match_time) > t)
+    }
+
+    fn time_expired(&self) -> bool {
+        self.time_limit_sec > 0. && self.match_time > self.time_limit_sec
+    }
+
+    // 0x10042031 jump table, then signed clamp at 0x10044268.
+    fn score_limit(&self) -> i32 {
+        let raw = self.condition_limit as i32;
+        match self.mode {
+            GameMode::Scored => raw.wrapping_mul(800),
+            GameMode::Race if raw == 0 => self.race.as_ref().map_or(0, |r| r.total_laps as i32),
+            _ => raw,
+        }
+        .max(0)
+    }
+
     pub fn new(mode: GameMode, world: &SimWorld, vehicles: &[VehicleState]) -> Self {
         let mut trouts = Vec::new();
         if mode == GameMode::CaptureTheTrout {
@@ -220,7 +279,8 @@ impl ModeRuntime {
             }
             Some(RaceState {
                 checkpoints: cps,
-                total_laps: 3,
+                total_laps: 0,
+                completed_lap_secs: Default::default(),
             })
         } else {
             None
@@ -228,6 +288,7 @@ impl ModeRuntime {
 
         let scores = vehicles
             .iter()
+            .filter(|v| !v.ambient || v.occupied || v.is_player)
             .map(|v| ScoreRow {
                 vehicle_id: v.id,
                 player_name: v.driver_name.clone(),
@@ -271,6 +332,7 @@ impl ModeRuntime {
             condition_limit: 0,
             team_count: 0,
             match_over: false,
+            match_exit_deadline: None,
             status_banner,
         }
     }
@@ -285,7 +347,24 @@ impl ModeRuntime {
         }
     }
 
+    pub(crate) fn sync_ambient_rows(&mut self, vehicles: &[VehicleState]) {
+        for v in vehicles.iter().filter(|v| v.ambient) {
+            if v.occupied || v.is_player {
+                self.ensure_score_row(v);
+            } else {
+                self.scores
+                    .retain(|r| r.vehicle_id != v.id || r.has_result());
+            }
+        }
+    }
+
     pub fn ensure_score_row(&mut self, v: &VehicleState) {
+        if !v.ambient || v.occupied || v.is_player {
+            self.insert_score_row(v);
+        }
+    }
+
+    pub(crate) fn insert_score_row(&mut self, v: &VehicleState) {
         if !self.scores.iter().any(|r| r.vehicle_id == v.id) {
             self.scores.push(ScoreRow {
                 vehicle_id: v.id,
@@ -319,6 +398,32 @@ impl ModeRuntime {
         simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) {
+        self.record_kill_for_team(
+            victim_id,
+            attacker_id,
+            KillTeams::default(),
+            vehicles,
+            simtext,
+            events,
+        );
+    }
+
+    pub(crate) fn record_kill_for_team(
+        &mut self,
+        victim_id: u32,
+        attacker_id: Option<u32>,
+        teams: KillTeams,
+        vehicles: &[VehicleState],
+        simtext: Option<&SimTextTable>,
+        events: &mut Vec<SimEvent>,
+    ) {
+        // A projectile can outlive the driver's stay in an ambient car.
+        if let Some(v) = vehicles
+            .iter()
+            .find(|v| Some(v.id) == attacker_id && v.ambient)
+        {
+            self.insert_score_row(v);
+        }
         let victim_name = vehicles
             .iter()
             .find(|v| v.id == victim_id)
@@ -331,18 +436,23 @@ impl ModeRuntime {
                 .map(|v| v.driver_name.clone())
         });
 
-        let victim_team = vehicles
-            .iter()
-            .find(|v| v.id == victim_id)
-            .map(|v| v.team)
-            .unwrap_or(0);
+        let victim_team = teams.victim.unwrap_or_else(|| {
+            vehicles
+                .iter()
+                .find(|v| v.id == victim_id)
+                .map(|v| v.team)
+                .unwrap_or(0)
+        });
         let victim_salvage = vehicles
             .iter()
             .find(|v| v.id == victim_id)
             .map(|v| (((v.spec.max_armor + v.spec.max_internal) * 0.14) as i32).clamp(1500, 9500))
             .unwrap_or(2500);
-        let attacker_team =
-            attacker_id.and_then(|aid| vehicles.iter().find(|v| v.id == aid).map(|v| v.team));
+        let attacker_team = attacker_id.and_then(|aid| {
+            teams
+                .firing
+                .or_else(|| vehicles.iter().find(|v| v.id == aid).map(|v| v.team))
+        });
         let is_friendly_kill = attacker_team.is_some_and(|at| at != 0 && at == victim_team);
 
         let victim_carried_trout_team = self
@@ -500,22 +610,41 @@ impl ModeRuntime {
         vehicles: &mut [VehicleState],
         events: &mut Vec<SimEvent>,
     ) {
+        self.sync_ambient_rows(vehicles);
         self.match_time += dt;
-        if !self.match_over {
-            for r in &mut self.scores {
-                r.time_in_game += dt;
-            }
+        if self.match_over {
+            return;
+        }
+        // When time has expired, retail ranks the scores instead of
+        // testing a condition on the same tick (0x100443ef..0x1004441f).
+        let limit = if self.time_expired() {
+            0
+        } else {
+            self.score_limit()
+        };
+        for r in &mut self.scores {
+            r.time_in_game += dt;
         }
         match self.mode {
-            GameMode::CaptureTheTrout => self.step_ctt(dt, world, vehicles, events),
-            GameMode::HotPotato => self.step_hot_potato(dt, vehicles, events),
-            GameMode::Race => self.step_race(vehicles, events),
+            GameMode::CaptureTheTrout => self.step_ctt(dt, world, vehicles, events, limit),
+            GameMode::HotPotato => {
+                self.step_hot_potato(dt, vehicles, events);
+                if limit > 0
+                    && let Some(row) = self.scores.iter().max_by_key(|r| r.score)
+                    && row.score >= limit
+                {
+                    self.match_over = true;
+                    self.status_banner = format!("VICTORY - {} wins Hot Potato!", row.player_name);
+                    events.push(SimEvent::FeedMessage(self.status_banner.clone()));
+                }
+            }
+            GameMode::Race => self.step_race(vehicles, events, limit),
             GameMode::KillFest => {
                 if self.team_count >= 2 {
                     let tc = (self.team_count as usize).clamp(2, 4);
-                    if self.condition_limit > 0 && !self.match_over {
+                    if limit > 0 {
                         for t in 1..=tc {
-                            if self.team_scores[t] >= self.condition_limit as i32 {
+                            if self.team_scores[t] >= limit {
                                 self.match_over = true;
                                 self.status_banner =
                                     format!("VICTORY - {} has won!", Self::team_name(t as i32));
@@ -550,8 +679,7 @@ impl ModeRuntime {
                     }
                 } else {
                     let top = self.scores.iter().max_by_key(|r| r.kills);
-                    if self.condition_limit > 0
-                        && !self.match_over
+                    if limit > 0
                         && let Some(r) = top
                         && r.kills >= self.condition_limit
                     {
@@ -560,38 +688,42 @@ impl ModeRuntime {
                             "VICTORY - {} reached {} kills!",
                             r.player_name, self.condition_limit
                         );
+                        self.status_banner.clone_from(&msg);
                         events.push(SimEvent::FeedMessage(msg));
                     }
                     let leader = top
                         .map(|r| format!("{} ({} kills)", r.player_name, r.kills))
                         .unwrap_or_else(|| "None".to_string());
-                    self.status_banner = if self.condition_limit > 0 {
-                        format!("Kill Fest (to {}) | Leader: {leader}", self.condition_limit)
-                    } else {
-                        format!("Kill Fest | Leader: {leader}")
-                    };
+                    if !self.match_over {
+                        self.status_banner = if self.condition_limit > 0 {
+                            format!("Kill Fest (to {}) | Leader: {leader}", self.condition_limit)
+                        } else {
+                            format!("Kill Fest | Leader: {leader}")
+                        };
+                    }
                 }
             }
             GameMode::Scored => {
                 let top = self.scores.iter().max_by_key(|r| r.cash);
-                if self.condition_limit > 0
-                    && !self.match_over
+                if limit > 0
                     && let Some(r) = top
-                    && r.cash >= (self.condition_limit as i32) * 1000
+                    && r.cash >= limit
                 {
                     self.match_over = true;
                     let msg = format!("VICTORY - {} reached ${}!", r.player_name, r.cash);
+                    self.status_banner.clone_from(&msg);
                     events.push(SimEvent::FeedMessage(msg));
+                } else {
+                    let leader = top
+                        .map(|r| format!("{} (${})", r.player_name, r.cash))
+                        .unwrap_or_else(|| "None".to_string());
+                    self.status_banner = format!("Scored Salvage | Leader: {leader}");
                 }
-                let leader = top
-                    .map(|r| format!("{} (${})", r.player_name, r.cash))
-                    .unwrap_or_else(|| "None".to_string());
-                self.status_banner = format!("Scored Salvage | Leader: {leader}");
             }
         }
         if self.time_limit_sec > 0.0 {
             let rem = (self.time_limit_sec - self.match_time).max(0.0);
-            if rem <= 0.0 {
+            if self.time_expired() {
                 if !self.match_over {
                     self.match_over = true;
                     let winner = self
@@ -603,13 +735,16 @@ impl ModeRuntime {
                     events.push(SimEvent::FeedMessage(format!(
                         "TIME UP! Match Winner: {winner}"
                     )));
+                    self.status_banner = format!("MATCH OVER | {winner}");
                 }
-                self.status_banner = format!("MATCH OVER | {}", self.status_banner);
             } else {
                 let mins = (rem as u32) / 60;
                 let secs = (rem as u32) % 60;
                 self.status_banner = format!("[{mins:02}:{secs:02}] {}", self.status_banner);
             }
+        }
+        if self.match_over {
+            self.match_exit_deadline = Some(f64::from(self.match_time) + 20.);
         }
     }
 
@@ -619,6 +754,7 @@ impl ModeRuntime {
         world: &SimWorld,
         vehicles: &mut [VehicleState],
         events: &mut Vec<SimEvent>,
+        limit: i32,
     ) {
         let mut carried_by_team: Vec<(u32, usize)> = Vec::new();
         for (ti, trout) in self.trouts.iter_mut().enumerate() {
@@ -729,7 +865,7 @@ impl ModeRuntime {
                         carrier.driver_name,
                         Self::team_name(scored_team)
                     )));
-                    if self.team_scores[idx] >= 5 && !self.match_over {
+                    if limit > 0 && self.team_scores[idx] >= limit && !self.match_over {
                         self.match_over = true;
                         self.status_banner =
                             format!("VICTORY - {} has won!", Self::team_name(carrier.team));
@@ -873,11 +1009,22 @@ impl ModeRuntime {
         );
     }
 
-    fn step_race(&mut self, vehicles: &[VehicleState], events: &mut Vec<SimEvent>) {
-        let Some(race) = &self.race else {
+    fn step_race(&mut self, vehicles: &[VehicleState], events: &mut Vec<SimEvent>, limit: i32) {
+        let timed = self.time_expired();
+        let Some(race) = &mut self.race else {
             return;
         };
-        let cp_count = race.checkpoints.len().max(1);
+        let cp_count = race.checkpoints.len();
+        if cp_count == 0 {
+            return;
+        }
+        let goal = if self.condition_limit != 0 {
+            self.condition_limit.to_string()
+        } else if race.total_laps == 0 {
+            "∞".into()
+        } else {
+            race.total_laps.to_string()
+        };
         for v in vehicles {
             if v.destroyed || !v.occupied {
                 continue;
@@ -890,21 +1037,49 @@ impl ModeRuntime {
                     if row.next_checkpoint >= cp_count {
                         row.next_checkpoint = 0;
                         row.laps += 1;
-                        row.score = row.laps as i32;
                         row.last_lap_secs = self.match_time - row.lap_start_time;
+                        let elapsed = race.completed_lap_secs.entry(v.id).or_default();
+                        *elapsed += row.last_lap_secs;
+                        row.score = race_score(row.laps, *elapsed);
                         row.lap_start_time = self.match_time;
                         events.push(SimEvent::FeedMessage(format!(
                             "{} completed Lap {}/{} ({:.1}s)!",
-                            v.driver_name, row.laps, race.total_laps, row.last_lap_secs
+                            v.driver_name, row.laps, goal, row.last_lap_secs
                         )));
-                        if row.laps >= race.total_laps && !self.match_over {
-                            self.match_over = true;
-                            self.status_banner =
-                                format!("VICTORY - {} wins the Race!", v.driver_name);
-                            events.push(SimEvent::FeedMessage(self.status_banner.clone()));
-                        }
                     }
                 }
+            }
+        }
+        // The timeout branch compares against the previous best
+        // (0x100444c3..1004451b). The condition branch updates the
+        // running best *before* testing for a tie (0x10044689..c5).
+        // A second qualifying leader can therefore tie even if faster.
+        if limit > 0 || timed {
+            let mut best = -i32::MAX;
+            let mut winner = None;
+            let mut tied = false;
+            for row in &self.scores {
+                if row.score < best {
+                    continue;
+                }
+                let equal = row.score == best;
+                best = row.score;
+                if !timed && ((best & i32::MAX) >> 22) < limit {
+                    continue;
+                }
+                tied = winner.is_some() && (!timed || equal);
+                winner = Some(row);
+            }
+            if let Some(row) = winner {
+                self.match_over = true;
+                self.status_banner = if tied {
+                    "DRAW - Race tied!".into()
+                } else if timed {
+                    format!("TIME UP! Match Winner: {}", row.player_name)
+                } else {
+                    format!("VICTORY - {} wins the Race!", row.player_name)
+                };
+                events.push(SimEvent::FeedMessage(self.status_banner.clone()));
             }
         }
         if !self.match_over {
@@ -916,8 +1091,8 @@ impl ModeRuntime {
                 .unwrap_or((0, 0));
             self.status_banner = format!(
                 "Race | Lap {}/{} | CP {}/{}",
-                (p_lap.0 + 1).min(race.total_laps.max(1)),
-                race.total_laps,
+                p_lap.0 + 1,
+                goal,
                 p_lap.1 + 1,
                 cp_count
             );

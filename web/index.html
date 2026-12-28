@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%2307090e'/><text x='16' y='23' text-anchor='middle' font-family='sans-serif' font-weight='bold' font-size='18' fill='%23ffb347'>82</text></svg>">
 <title>Interstate '82 — DynaDyne 8200</title>
 <style>
 :root {
@@ -193,6 +194,42 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   background-repeat: no-repeat;
   min-height: 0;
 }
+.dd-screen[hidden] { display: none; }
+.dd-escmenu-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: linear-gradient(180deg, rgba(22, 34, 48, 0.96), rgba(10, 17, 25, 0.96));
+  border-bottom: 1px solid #497196;
+  flex: none;
+}
+.dd-escmenu-bar[hidden] { display: none; }
+.dd-escmenu-label {
+  font: 700 11px var(--mono);
+  letter-spacing: 0.06em;
+  color: var(--amber);
+  text-transform: uppercase;
+  margin-right: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dd-escmenu-btn {
+  height: 24px;
+  padding: 0 10px;
+  font: 700 11px var(--display);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border-radius: 2px;
+  border: 1px solid #4d789f;
+  background: #142130;
+  color: #edf2f7;
+  cursor: pointer;
+}
+.dd-escmenu-btn:hover { border-color: var(--amber); color: #fff6cf; }
+.dd-escmenu-btn.is-primary { background: #1d4d2c; border-color: #4be270; color: #eaffef; }
+.dd-escmenu-btn.is-warn { background: #4d2a16; border-color: #f08a24; color: #fff1dc; }
 .dd-header {
   display: flex;
   align-items: center;
@@ -647,6 +684,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 6px 8px;
   height: auto;
   text-align: left;
@@ -654,8 +692,16 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   background: #0e1620;
   border: 1px solid #2b455e;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
-.dd-car-item small { color: var(--muted); font: 10px var(--mono); }
+.dd-car-item > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-car-item small { color: var(--muted); font: 10px var(--mono); flex: none; white-space: nowrap; }
 .dd-car-item.selected { background: rgba(75, 226, 112, 0.22); border-color: #4be270; color: #fff; }
 .pc-custom-row { display: flex; gap: 4px; align-items: stretch; }
 
@@ -833,14 +879,14 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 .tg-mini-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
 .tg-mini-actions button { height: 24px; font-size: 10.5px; padding: 0 4px; }
 
-.pc-grid { flex: 1; display: grid; grid-template-columns: 140px 1.15fr 0.95fr 228px; gap: 10px; min-height: 0; }
+.pc-grid { flex: 1; display: grid; grid-template-columns: 152px 1.2fr 0.95fr 224px; gap: 10px; min-height: 0; }
 .rp-grid { flex: 1; display: grid; grid-template-columns: 230px 1fr; gap: 14px; min-height: 0; }
 .rp-preview-img { width: 256px; height: 256px; object-fit: contain; border: 2px solid #4d789f; background: #070b10; margin: 0 auto; display: block; }
 .ingame-chat {
   position: absolute;
   left: 14px;
-  bottom: 84px;
-  width: 360px;
+  bottom: 112px;
+  width: 440px;
   max-width: calc(100vw - 28px);
   z-index: 12;
   pointer-events: none;
@@ -867,8 +913,21 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 .ingame-chat-bar {
   pointer-events: auto;
   display: flex;
+  align-items: center;
   gap: 5px;
   margin-top: 3px;
+}
+.ingame-chat-prompt {
+  padding: 0 7px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  background: rgba(6, 12, 18, 0.92);
+  border: 1px solid #6ce890;
+  color: #6ce890;
+  font: 700 11.5px/1 var(--mono);
+  border-radius: 3px;
+  white-space: nowrap;
 }
 .ingame-chat-bar[hidden] { display: none; }
 .ingame-chat-bar input {
@@ -881,6 +940,25 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   font: 12px var(--mono);
   border-radius: 3px;
 }
+.vo-subtitle-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+  max-width: min(760px, 86vw);
+  z-index: 44;
+  pointer-events: none;
+  padding: 6px 14px;
+  border-radius: 4px;
+  border: 1px solid rgba(114, 184, 240, 0.48);
+  background: rgba(5, 11, 18, 0.84);
+  color: #f4f8ff;
+  font: 600 13px/1.35 var(--display);
+  text-align: center;
+  text-shadow: 0 1px 4px #000;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+}
+.vo-subtitle-bar[hidden] { display: none; }
 
 /* Wave 44: Mobile & Tablet Ergonomic Multi-Touch Controls + Responsive DynaDyne 8200 Layout */
 .touch-controls {
@@ -1236,7 +1314,60 @@ body.touch-hud-active .ingame-chat {
   .tc-btn-special { width: 68px; height: 42px; font-size: 10px; padding: 0 4px; }
   .tc-btn-brake { width: 54px; height: 72px; font-size: 11px; }
   .tc-btn-gas { width: 60px; height: 104px; font-size: 13px; }
-  .tc-chip { height: 26px; font-size: 10px; padding: 0 7px; }
+  .tc-top-strip { max-width: calc(100vw - 180px); gap: 3px; padding: 3px 5px; }
+  .tc-chip { min-width: 34px; height: 24px; font-size: 9.5px; padding: 0 6px; }
+}
+
+.i82-load-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 82;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  background: #000;
+  padding: 20px;
+}
+.i82-load-screen[hidden] { display: none; }
+.i82-load-logo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: min(512px, 92vw);
+  aspect-ratio: 2 / 1;
+  background: #000;
+  user-select: none;
+}
+.i82-load-logo img {
+  width: 50%;
+  height: 100%;
+  display: block;
+  object-fit: fill;
+}
+.i82-load-bar-track {
+  width: min(460px, 84vw);
+  height: 18px;
+  background: #0b0606;
+  border: 2px solid #592020;
+  box-shadow: 0 0 18px rgba(220, 48, 24, 0.35), inset 0 1px 4px rgba(0, 0, 0, 0.9);
+  overflow: hidden;
+}
+.i82-load-bar-fill {
+  width: 12%;
+  height: 100%;
+  background-color: #c82218;
+  background-repeat: repeat-x;
+  background-size: auto 100%;
+  transition: width 160ms ease-out;
+}
+.i82-load-label {
+  color: #f4d38b;
+  font: 600 12px/1.3 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: center;
 }
 </style>
 </head>
@@ -1267,6 +1398,7 @@ body.touch-hud-active .ingame-chat {
       <label class="field">
         <span class="field-label">Team</span>
         <select id="team-select" aria-label="Team">
+          <option value="0" hidden>FFA</option>
           <option value="1">Blue (1)</option>
           <option value="2">Red (2)</option>
           <option value="3">Gold (3)</option>
@@ -1292,13 +1424,14 @@ body.touch-hud-active .ingame-chat {
       <div><dt>Shift</dt><dd>handbrake drift / sprint</dd></div>
       <div><dt>Space / LMB / 1-6</dt><dd>fire selected / hardpoint 1-6</dd></div>
       <div><dt>Tab / G</dt><dd>cycle / group weapons</dd></div>
-      <div><dt>E / Q / 7-0</dt><dd>use / cycle special (on foot: dodge roll)</dd></div>
-      <div><dt>T</dt><dd>cycle target lock</dd></div>
+      <div><dt>E / Q / 7-0 / -</dt><dd>use / cycle special 1-5 (on foot: dodge roll)</dd></div>
+      <div><dt>K / T</dt><dd>in-car side-window .45 / cycle target lock</dd></div>
       <div><dt>X / R</dt><dd>exit / enter / flip / respawn car</dd></div>
       <div><dt>C / M</dt><dd>camera (incl. H_VPIT cockpit) / map</dd></div>
       <div><dt>V / N</dt><dd>hold to look back / toggle rear-view mirror</dd></div>
       <div><dt>L / P</dt><dd>headlights / Taurus poetry</dd></div>
       <div><dt>F5 / B / Del / F6</dt><dd>scoreboard / cycle game mode</dd></div>
+      <div><dt>PgDn / End / Enter</dt><dd>in-game All / Team chat</dd></div>
       <div><dt>H / F / U / I</dt><dd>horn / fog / mute audio / ignition</dd></div>
       <div><dt>ESC</dt><dd>DynaDyne 8200 menu / lobby / garage</dd></div>
       <div><dt>Drop files</dt><dd>overlay &amp; auto-sync custom maps/skins</dd></div>
@@ -1310,6 +1443,13 @@ body.touch-hud-active .ingame-chat {
 
     <div id="dynadyne-overlay" class="dd-overlay">
       <div id="dd-console" class="dd-console">
+        <div id="dd-escmenu-bar" class="dd-escmenu-bar" hidden>
+          <span id="dd-escmenu-label" class="dd-escmenu-label">MISSION PAUSED</span>
+          <button id="dd-esc-return" class="dd-escmenu-btn is-primary" type="button">Return To Game</button>
+          <button id="dd-esc-restart" class="dd-escmenu-btn is-warn" type="button">Restart Mission</button>
+          <button id="dd-esc-options" class="dd-escmenu-btn" type="button">Options</button>
+          <button id="dd-esc-exit" class="dd-escmenu-btn" type="button">Exit Mission</button>
+        </div>
 
         <section id="dd-screen-main" class="dd-screen">
           <div class="dd-header">
@@ -1318,12 +1458,15 @@ body.touch-hud-active .ingame-chat {
           </div>
           <div class="dd-main-grid">
             <div id="dd-splash-bay" class="dd-bay dd-splash-col">
-              <button class="dd-pushbtn active" data-dd-nav="instant">Instant Action <small>7 PRESETS + 34 MAPS</small></button>
+              <button class="dd-pushbtn active" data-dd-nav="trip">Trip (Campaign) <small>17 MISSIONS &middot; SAVE/LOAD</small></button>
+              <button class="dd-pushbtn" data-dd-nav="training">Training <small>TAPE 1 &amp; 2 (A01 / A02)</small></button>
+              <button class="dd-pushbtn" data-dd-nav="instant">Instant Action <small>7 PRESETS + 34 MAPS</small></button>
               <button class="dd-pushbtn" data-dd-nav="mp">Multiplayer (V-Net) <small>ROOMS + CHAT</small></button>
               <button class="dd-pushbtn" data-dd-nav="garage">Customize Car <small>TETRIS GRID</small></button>
               <button class="dd-pushbtn" data-dd-nav="chassis">Purchase Chassis <small>33 CARS / 239 VARIANTS</small></button>
               <button class="dd-pushbtn" data-dd-nav="lost" style="border-color:rgba(255,190,59,0.55);color:#ffe299;">Lost Features Mod <small>UFO / ROBOT / CUT DISC</small></button>
               <button class="dd-pushbtn" data-dd-nav="options">Options &amp; Controls <small>AUDIO / KEYS</small></button>
+              <button class="dd-pushbtn" data-dd-nav="credits">Credits <small>INTERSTATE '82 TEAM</small></button>
               <button class="dd-pushbtn" data-dd-action="pick-folder">Load Custom Local Dir <small>MODS</small></button>
               <button class="dd-pushbtn" data-dd-action="resume">Return To Arena <small>ESC</small></button>
             </div>
@@ -1355,15 +1498,15 @@ body.touch-hud-active .ingame-chat {
             <small>SINGLE PLAYER + AI BOTS</small>
           </div>
           <div class="dd-mp-grid">
-            <div class="dd-bay">
+            <div id="ia-presets-bay" class="dd-bay">
               <div style="color:var(--amber);font:600 11px var(--mono);">OFFICIAL INSTANT ACTION GAMES (IGAMES.CFG)</div>
               <table class="dd-table">
-                <thead><tr><th>Game Name</th><th>Arena</th><th>Mode</th></tr></thead>
+                <thead><tr><th>Game Name</th><th>Arena</th><th>Rules</th></tr></thead>
                 <tbody id="ia-presets-body"></tbody>
               </table>
               <div id="ia-preset-desc" style="font:12px/1.4 var(--display);color:#b7d7c2;padding:6px 8px;background:#070d14;border:1px solid #264159;min-height:46px;"></div>
             </div>
-            <div class="dd-bay">
+            <div id="ia-setup-bay" class="dd-bay">
               <div class="dd-form-row">
                 <label for="dd-quick-arena">Arena Locale (All 34 + Custom)</label>
                 <select id="dd-quick-arena"></select>
@@ -1384,9 +1527,12 @@ body.touch-hud-active .ingame-chat {
                   <label for="dd-quick-bots">AI Drivers</label>
                   <select id="dd-quick-bots">
                     <option value="0">0 (Practice)</option>
+                    <option value="1">1 Bot</option>
                     <option value="2">2 Bots</option>
                     <option value="3" selected>3 Bots</option>
+                    <option value="4">4 Bots</option>
                     <option value="5">5 Bots</option>
+                    <option value="6">6 Bots</option>
                     <option value="7">7 Bots</option>
                   </select>
                 </div>
@@ -1441,6 +1587,7 @@ body.touch-hud-active .ingame-chat {
                 <div class="dd-form-row">
                   <label for="dd-mp-team">Team</label>
                   <select id="dd-mp-team" aria-label="Multiplayer Team">
+                    <option value="0" hidden>FFA</option>
                     <option value="1">Blue (1)</option>
                     <option value="2">Red (2)</option>
                     <option value="3">Gold (3)</option>
@@ -1637,7 +1784,7 @@ body.touch-hud-active .ingame-chat {
                 <img id="tg-snap" class="dd-polaroid" alt="Vehicle Polaroid">
               </div>
               <div id="tg-info-box" class="dd-bay" style="flex:1;padding:8px;"></div>
-              <div class="dd-bay" style="padding:8px;">
+              <div id="tg-cost-bay" class="dd-bay" style="padding:8px;">
                 <div id="tg-cash-box" class="tg-cash"></div>
                 <div id="tg-rule-warning" class="tg-rule-warning" hidden role="alert"></div>
                 <div class="dd-form-row" style="margin:4px 0;">
@@ -1678,11 +1825,11 @@ body.touch-hud-active .ingame-chat {
             </div>
             <div class="dd-bay" style="padding:7px;">
               <div style="color:var(--amber);font:600 10px var(--mono);">CHASSIS MODELS</div>
-              <div id="pc-car-list" style="display:flex;flex-direction:column;gap:4px;overflow:auto;"></div>
+              <div id="pc-car-list" style="display:flex;flex-direction:column;gap:4px;overflow-y:auto;overflow-x:hidden;"></div>
             </div>
-            <div class="dd-bay" style="padding:7px;">
+            <div id="pc-variant-bay" class="dd-bay" style="padding:7px;">
               <div style="color:var(--amber);font:600 10px var(--mono);">VARIANTS (SHIPPED &amp; SAVED)</div>
-              <div id="pc-variant-list" style="display:flex;flex-direction:column;gap:4px;overflow:auto;"></div>
+              <div id="pc-variant-list" style="display:flex;flex-direction:column;gap:4px;overflow-y:auto;overflow-x:hidden;"></div>
             </div>
             <div class="dd-bay" style="padding:8px;">
               <img id="pc-snap" class="dd-polaroid" alt="Chassis Polaroid">
@@ -1719,7 +1866,8 @@ body.touch-hud-active .ingame-chat {
           <div class="dd-keys">
             <button class="dd-key dd-key-red" data-dd-nav="garage">Back to Garage</button>
             <button class="dd-key dd-key-orange" data-dd-nav="chassis">Chassis</button>
-            <button class="dd-key dd-key-blue" data-dd-action="pick-folder">Import Local Dir</button>
+            <button class="dd-key dd-key-blue" id="rp-key-import" type="button">Import .TGA</button>
+            <input id="rp-import-tga" type="file" accept=".tga,.TGA" hidden>
             <button class="dd-key dd-key-green" id="rp-key-accept">Apply Paint</button>
           </div>
         </section>
@@ -1786,8 +1934,8 @@ body.touch-hud-active .ingame-chat {
                 </div>
               </div>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
-                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="lost-opt-unlock" type="checkbox"> Unlock Lost Features rides (UFO, Helicopter, '82rina Robot, Rank's Rig, Bunkers, Egg 1&ndash;5) in Ride picker &amp; Garage</label>
-                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="lost-opt-audio" type="checkbox" checked> Restore 11 unshipped DLL WAV slots (trnsdmg/engndmg/regen/ppushcar) + orphan <code>wfx_burn.tga</code> scorch decals</label>
+                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-unlock" type="checkbox" style="margin-top:2px;"><span>Unlock Lost Features rides (UFO, Helicopter, '82rina Robot, Rank's Rig, Bunkers, Egg 1&ndash;5) in Ride picker &amp; Garage</span></label>
+                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-audio" type="checkbox" checked style="margin-top:2px;"><span>Restore 11 unshipped DLL WAV slots (trnsdmg/engndmg/regen/ppushcar) + orphan <code>wfx_burn.tga</code> scorch decals</span></label>
               </div>
               <div id="lost-status" style="font:11.5px/1.4 var(--mono);color:#9ce6b0;margin-top:6px;">
                 All rides &amp; terrains load 100% original 1999 disc files directly from i82.zfs / mrm.zfs. Normal play keeps cut audio off.
@@ -1816,6 +1964,74 @@ body.touch-hud-active .ingame-chat {
           </div>
         </section>
 
+        <section id="dd-screen-trip" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Trip (Campaign)</span>
+            <small id="trip-header-status">17 STORY MISSIONS &middot; 6 SAVE SLOTS</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div id="trip-chapters-bay" class="dd-bay" style="display:flex;flex-direction:column;gap:8px;min-height:0;">
+              <div style="color:var(--amber);font:600 11px var(--mono);">STORY CHAPTERS (T01 &ndash; T25)</div>
+              <div style="flex:1;overflow:auto;min-height:0;">
+                <table class="dd-table">
+                  <thead><tr><th>Map</th><th>Chapter</th><th>Opening Objective</th></tr></thead>
+                  <tbody id="trip-chapters-body"></tbody>
+                </table>
+              </div>
+              <div id="trip-chapter-desc" style="font:11.5px/1.4 var(--mono);color:#b7d7c2;padding:6px 8px;background:#070d14;border:1px solid #264159;min-height:42px;"></div>
+            </div>
+            <div class="dd-bay" style="display:flex;flex-direction:column;gap:8px;min-height:0;">
+              <div style="color:var(--amber);font:600 11px var(--mono);">LOAD / SAVE TRIP (LOADTRIP / SAVETRIP)</div>
+              <div class="dd-form-row" style="margin-bottom:0;">
+                <label for="trip-save-name">Save Slot Name</label>
+                <input id="trip-save-name" type="text" maxlength="40" placeholder="e.g. Vegas Run">
+              </div>
+              <div id="trip-saves-list" style="flex:1;overflow-y:auto;overflow-x:hidden;min-height:0;display:flex;flex-direction:column;gap:6px;padding:6px;border:1px solid #264159;"></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="trip-btn-save" class="dd-mp-stage-btn" type="button">Save Current Trip</button>
+                <button id="trip-btn-load" class="dd-mp-stage-btn dd-mp-launch-btn" type="button">Load Selected</button>
+                <button id="trip-btn-delete" class="dd-mp-stage-btn" type="button">Delete Slot</button>
+              </div>
+              <div id="trip-status" style="font:11px var(--mono);color:#9ce6b0;min-height:16px;"></div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-blue" id="trip-btn-new">New Trip (T01)</button>
+            <button class="dd-key dd-key-green" id="trip-btn-launch">Launch Chapter</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-training" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Training Tapes (I82.LDL)</span>
+            <small id="training-status">SELECT A TRAINING TAPE</small>
+          </div>
+          <div class="dd-mp-grid">
+            <div class="dd-bay" style="display:flex;flex-direction:column;gap:12px;">
+              <div style="color:var(--amber);font:600 11px var(--mono);">TAPE 1 &mdash; DRIVING BASICS (A01.MSA + A01.SLC)</div>
+              <div style="font:12px/1.5 var(--display);color:#d7e7f5;">
+                Enter your vehicle, weave through the slalom cones, find the AVG Practice Racetrack, and complete 3 laps with live <code>a01.slc</code> scripted voiceover &amp; objectives.
+              </div>
+              <button id="training-tape1-btn" class="dd-pushbtn active" type="button">TAPE 1: DRIVING BASICS <small>A01.MSA</small></button>
+            </div>
+            <div class="dd-bay" style="display:flex;flex-direction:column;gap:12px;">
+              <div style="color:var(--amber);font:600 11px var(--mono);">TAPE 2 &mdash; INSTRUMENTS, WEAPONS, AND YOU (A02.MSA + A02.SLC)</div>
+              <div style="font:12px/1.5 var(--display);color:#d7e7f5;">
+                Cycle weapons, engage target locks, destroy practice barrels, drive to the AVG Practice Racetrack, and take down 3 drone cars with live <code>a02.slc</code> objectives.
+              </div>
+              <button id="training-tape2-btn" class="dd-pushbtn" type="button">TAPE 2: WEAPONS &amp; YOU <small>A02.MSA</small></button>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button class="dd-key dd-key-orange" data-dd-nav="trip">Trip (Campaign)</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="options">Controls</button>
+            <button class="dd-key dd-key-green" id="training-launch-btn">Launch Tape</button>
+          </div>
+        </section>
+
         <section id="dd-screen-options" class="dd-screen" hidden>
           <div class="dd-header">
             <span>DynaDyne 8200 &mdash; Options &amp; Controls</span>
@@ -1825,6 +2041,14 @@ body.touch-hud-active .ingame-chat {
             <div class="dd-bay">
               <button class="dd-pushbtn" data-dd-action="toggle-audio">Soundtrack &amp; SFX Audio <small id="dd-audio-pill">ON</small></button>
               <div class="dd-form-row" style="margin-top:6px;">
+                <label for="opt-difficulty">Difficulty (Trip / Solo)</label>
+                <select id="opt-difficulty">
+                  <option value="0">Easy</option>
+                  <option value="1" selected>Medium (1999 Default)</option>
+                  <option value="2">Hard</option>
+                </select>
+              </div>
+              <div class="dd-form-row" style="margin-top:6px;">
                 <label for="opt-touch-mode">Mobile / Tablet Touch Controls</label>
                 <select id="opt-touch-mode">
                   <option value="auto">Auto (Touch Devices)</option>
@@ -1833,6 +2057,7 @@ body.touch-hud-active .ingame-chat {
                 </select>
               </div>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:6px;"><input id="opt-rear-view-mirror" type="checkbox" checked> Rear-View Mirror [N] &mdash; Cockpit &amp; Chase</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-subtitles" type="checkbox" checked> Subtitles (optional <code>subtitle.txt</code> VO captions)</label>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
                 <div style="color:var(--amber);font:700 10.5px var(--mono);margin-bottom:2px;">GRAPHICS ENHANCEMENTS (100% ORIGINAL ASSETS)</div>
                 <div class="dd-form-row">
@@ -1847,6 +2072,15 @@ body.touch-hud-active .ingame-chat {
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-aniso" type="checkbox"> Full GPU Mipmaps &amp; 16&times; Anisotropic Texture Filtering</label>
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-lighting" type="checkbox"> Multi-Scale Normal Maps, Dynamic Sun Shadows, Sky Fill &amp; HDR Bloom</label>
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-extfog" type="checkbox" checked> Extended Draw Distance (Modern Fog)</label>
+                <div class="dd-form-row" style="margin-top:2px;margin-bottom:0;">
+                  <label for="opt-particle-detail">Particle Detail</label>
+                  <select id="opt-particle-detail">
+                    <option value="1">High (1999 Default)</option>
+                    <option value="0.65">Medium</option>
+                    <option value="0.35">Low</option>
+                    <option value="0">Off (No Wakes / Dust)</option>
+                  </select>
+                </div>
               </div>
               <div class="dd-restrict-box" style="margin-top:6px;">
                 <div class="dd-form-row"><label for="opt-vol-sfx">Sound Effects Volume <span id="opt-vol-sfx-lbl">100%</span><img id="opt-vol-sfx-led" class="dd-vol-led" alt=""></label><input id="opt-vol-sfx" type="range" min="0" max="100" value="100"></div>
@@ -1862,26 +2096,40 @@ body.touch-hud-active .ingame-chat {
                 <div>&bull; Full WebSocket MP (cars, peds, breakables, room mod auto-sync)</div>
               </div>
             </div>
-            <div class="dd-bay" style="font:11.5px/1.6 var(--mono);color:#c7d8e8;">
-              <div style="color:var(--amber);font-weight:700;">KEYBINDINGS</div>
-              <div><b>W A S D / Arrows</b> &mdash; Drive / Walk</div>
-              <div><b>Shift</b> &mdash; Handbrake Drift / Sprint</div>
-              <div><b>Space / LMB</b> &mdash; Fire Weapon / Jump on foot</div>
-              <div><b>Tab / G</b> &mdash; Cycle / Group Weapons</div>
-              <div><b>E / Q</b> &mdash; Use / Cycle Special (On foot: Dodge Roll)</div>
-              <div><b>T</b> &mdash; Cycle Target Lock</div>
-              <div><b>X / R</b> &mdash; Exit / Enter / Flip / Respawn Car</div>
-              <div><b>C / M</b> &mdash; Camera (Chase/Hood/Cockpit/Free) / Map</div>
-              <div><b>V / N</b> &mdash; Hold to Look Back / Toggle Rear-View Mirror</div>
-              <div><b>L / P / H</b> &mdash; Headlights / Taurus Poetry / Horn</div>
-              <div><b>F5 / F6 / U</b> &mdash; Scoreboard / Cycle Mode / Mute Audio</div>
-              <div><b>ESC</b> &mdash; Open / Close DynaDyne 8200 Console</div>
+            <div id="opt-kb-bay" class="dd-bay" style="font:11.5px/1.5 var(--mono);color:#c7d8e8;display:flex;flex-direction:column;gap:6px;min-height:0;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <span style="color:var(--amber);font-weight:700;">KEY CONFIGURATION (I82.LDL)</span>
+                <button id="opt-kb-reset" class="dd-mp-stage-btn" type="button" style="height:22px;font-size:10px;">Reset 1999 Defaults</button>
+              </div>
+              <div id="opt-kb-status" style="font-size:10.5px;color:#9ce6b0;">Click any binding to remap. 1&ndash;6 Weapons, 7&ndash;0/&minus; Specials, PgDn/End Chat, Arrow keys &amp; F1&ndash;F7 stay active.</div>
+              <div id="opt-kb-list" style="flex:1;overflow-y:auto;display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;min-height:0;"></div>
             </div>
           </div>
           <div class="dd-keys">
             <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
             <button class="dd-key dd-key-orange" data-dd-nav="mp">Multiplayer</button>
             <button class="dd-key dd-key-blue" data-dd-nav="garage">Customize Car</button>
+            <button class="dd-key dd-key-green" data-dd-action="resume">Return To Game</button>
+          </div>
+        </section>
+
+        <section id="dd-screen-credits" class="dd-screen" hidden>
+          <div class="dd-header">
+            <span>DynaDyne 8200 &mdash; Interstate '82 Credits</span>
+            <small id="credits-status">CREDIT.TXT &middot; CREDITS.WAV</small>
+          </div>
+          <div id="credits-stage" class="dd-bay" style="position:relative;flex:1;min-height:0;overflow:hidden;padding:0;background:#040810 center/cover no-repeat;">
+            <div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(4,8,16,0.86) 0%,rgba(4,8,16,0.58) 18%,rgba(4,8,16,0.58) 82%,rgba(4,8,16,0.92) 100%);pointer-events:none;"></div>
+            <div id="credits-scroll" style="position:relative;z-index:1;height:100%;overflow-y:auto;padding:28px 36px 96px;text-align:center;font-family:var(--display);text-shadow:0 2px 6px rgba(0,0,0,0.92);scrollbar-width:thin;scrollbar-color:rgba(61,126,193,0.55) rgba(6,12,20,0.35);">
+              <div id="credits-roll" style="max-width:620px;margin:0 auto;display:flex;flex-direction:column;gap:4px;">
+                <div style="color:#a7d3ee;font:12px var(--mono);">Loading retail credit.txt...</div>
+              </div>
+            </div>
+          </div>
+          <div class="dd-keys">
+            <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
+            <button id="credits-toggle" class="dd-key dd-key-orange" type="button">Pause Scroll</button>
+            <button id="credits-top" class="dd-key dd-key-blue" type="button">Restart Roll</button>
             <button class="dd-key dd-key-green" data-dd-action="resume">Return To Game</button>
           </div>
         </section>
@@ -1906,12 +2154,46 @@ body.touch-hud-active .ingame-chat {
           </table>
         </div>
         <div id="dd-result-status" class="dd-result-status"></div>
+        <div id="dd-result-chat-wrap" hidden style="display:flex;flex-direction:column;gap:5px;padding:6px 8px;background:rgba(4,10,18,0.78);border:1px solid rgba(90,150,200,0.34);border-radius:4px;">
+          <div style="font:700 10px/1 var(--mono);letter-spacing:0.08em;color:#7ec8f2;text-transform:uppercase;">Post-Game Chat</div>
+          <div id="dd-result-chat-log" style="height:68px;overflow-y:auto;font:11.5px/1.38 var(--mono);color:#d7eeff;text-align:left;padding:2px 4px;"></div>
+          <form id="dd-result-chat-form" style="display:flex;gap:6px;">
+            <input id="dd-result-chat-input" type="text" maxlength="240" placeholder="Send post-match message..." style="flex:1;height:24px;padding:0 8px;background:rgba(2,6,12,0.92);color:#eef6ff;border:1px solid rgba(90,150,200,0.45);border-radius:3px;font:11.5px var(--mono);">
+            <button type="submit" style="height:24px;padding:0 12px;font:700 11px var(--mono);background:#1b4f78;color:#eaf6ff;border:1px solid #4ba3de;border-radius:3px;cursor:pointer;">Send</button>
+          </form>
+        </div>
         <div class="dd-keys dd-result-keys">
           <button id="dd-result-close" class="dd-key dd-key-red" type="button">Dismiss</button>
           <button id="dd-result-lobby" class="dd-key dd-key-blue" type="button">Change Arena</button>
           <button id="dd-result-rematch" class="dd-key dd-key-green" type="button">Rematch</button>
         </div>
       </div>
+    </div>
+
+    <div id="dd-mission-result" class="dd-result-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="dd-mission-title">
+      <div id="dd-mission-card" style="width:min(520px,94vw);min-height:256px;padding:30px 36px 24px;background:#0a1520 center/100% 100% no-repeat;border:2px solid rgba(114,224,148,0.55);border-radius:6px;box-shadow:0 22px 60px rgba(0,0,0,0.88);display:flex;flex-direction:column;justify-content:space-between;gap:14px;text-align:center;">
+        <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;">
+          <div id="dd-mission-title" style="font:700 22px/1.2 var(--display);letter-spacing:0.06em;color:#7be89a;text-shadow:0 2px 6px rgba(0,0,0,0.92);">Mission Successful!</div>
+          <div id="dd-mission-check" style="font:700 15px/1.3 var(--display);color:#ffe299;text-shadow:0 1px 4px rgba(0,0,0,0.92);">Checkpoint Saved</div>
+          <div id="dd-mission-body" style="font:12.5px/1.45 var(--mono);color:#d8ecff;background:rgba(4,10,18,0.72);border:1px solid rgba(90,150,200,0.32);border-radius:4px;padding:8px 10px;"></div>
+        </div>
+        <div class="dd-keys" style="margin-top:4px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;padding:0;">
+          <button id="dd-mission-menu" class="dd-key dd-key-red" type="button" style="min-width:118px;padding:0 12px;">Trip Menu</button>
+          <button id="dd-mission-retry" class="dd-key dd-key-orange" type="button" style="min-width:124px;padding:0 12px;">Retry Mission</button>
+          <button id="dd-mission-next" class="dd-key dd-key-green" type="button" style="min-width:130px;padding:0 12px;">Continue Trip</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="i82-loading-screen" class="i82-load-screen" hidden aria-live="polite">
+      <div class="i82-load-logo">
+        <img id="i82-load-logo-1" alt="Interstate '82">
+        <img id="i82-load-logo-2" alt="">
+      </div>
+      <div class="i82-load-bar-track">
+        <div id="i82-load-bar-fill" class="i82-load-bar-fill"></div>
+      </div>
+      <div id="i82-load-label" class="i82-load-label">Loading Interstate '82...</div>
     </div>
 
     <div id="boot" class="card" hidden>
@@ -1926,10 +2208,12 @@ body.touch-hud-active .ingame-chat {
     </div>
     <div id="fatal" class="card" hidden></div>
     <div id="drop-veil" class="drop-veil" hidden>Drop to overlay custom maps &amp; skins</div>
+    <div id="vo-subtitle-bar" class="vo-subtitle-bar" hidden aria-live="polite"></div>
     <div id="ingame-chat" class="ingame-chat">
       <div id="ingame-chat-lines" class="ingame-chat-lines"></div>
       <div id="ingame-chat-bar" class="ingame-chat-bar" hidden>
-        <input id="ingame-chat-input" type="text" maxlength="140" placeholder="Say to room (Enter to send, Esc to cancel)...">
+        <span id="ingame-chat-prompt" class="ingame-chat-prompt">To:All&gt;</span>
+        <input id="ingame-chat-input" type="text" maxlength="140" placeholder="Type message (/t team) — Enter send, Esc cancel">
       </div>
     </div>
 

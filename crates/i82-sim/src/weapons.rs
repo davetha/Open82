@@ -207,7 +207,7 @@ impl WeaponSlot {
         let max_ammo = if class == WeaponClass::Flame {
             (wdf.max_ammo.max(12) as u32) * 10
         } else if class == WeaponClass::Laser {
-            (wdf.max_ammo.max(5) as u32) * 10
+            (wdf.max_ammo.max(5) as u32) * 80
         } else if class == WeaponClass::DropperPaint {
             (wdf.max_ammo.max(14) as u32) * 10
         } else if class == WeaponClass::DropperOil {
@@ -221,10 +221,11 @@ impl WeaponSlot {
         } else {
             50
         };
-        let fire_rate = if matches!(
+        let fire_rate = if class == WeaponClass::Laser {
+            80.
+        } else if matches!(
             class,
             WeaponClass::Flame
-                | WeaponClass::Laser
                 | WeaponClass::DropperPaint
                 | WeaponClass::DropperOil
                 | WeaponClass::DropperFire
@@ -287,20 +288,28 @@ impl WeaponSlot {
             },
             mount: mount.to_string(),
             turreted,
-            yaw_rate: wdf.yaw_rate.unwrap_or(1.0).max(0.1),
-            pitch_rate: wdf.pitch_rate.unwrap_or(1.0).max(0.1),
+            yaw_rate: wdf.yaw_rate.unwrap_or(1.0).max(0.),
+            pitch_rate: wdf.pitch_rate.unwrap_or(1.0).max(0.),
             turret_yaw: 0.0,
             turret_pitch: 0.0,
             class,
             ammo: max_ammo,
             max_ammo,
             bullet_velocity: if wdf.bullet_velocity > 0.0 {
-                wdf.bullet_velocity.max(25.0)
+                if class == WeaponClass::Flame {
+                    wdf.bullet_velocity
+                } else {
+                    wdf.bullet_velocity.max(25.0)
+                }
             } else {
                 140.0
             },
             max_range: if wdf.max_range > 0.0 {
-                wdf.max_range.max(30.0)
+                if class == WeaponClass::Flame {
+                    wdf.max_range
+                } else {
+                    wdf.max_range.max(30.0)
+                }
             } else {
                 300.0
             },
@@ -334,6 +343,26 @@ impl WeaponSlot {
         }
     }
 
+    pub(crate) fn step_cooldown(&mut self, dt: f32) {
+        let idle = self.cooldown <= 0.;
+        self.cooldown = (self.cooldown - dt).max(0.0);
+        // Eight 80 Hz steps must drain exactly one 100 ms tank unit.
+        if self.cooldown < 1e-6 {
+            self.cooldown = 0.0;
+        }
+        // W3: glaser.wdf exact 2.5s full-cell recharge (400 samples @ 160 samples/s, dt-independent)
+        if self.class == WeaponClass::Laser && idle && self.ammo < self.max_ammo {
+            self.recharge_accum += dt * 160.0;
+            let add = self.recharge_accum.floor() as u32;
+            if add > 0 {
+                self.recharge_accum -= add as f32;
+                self.ammo = (self.ammo + add).min(self.max_ammo);
+            }
+        } else {
+            self.recharge_accum = 0.0;
+        }
+    }
+
     pub(crate) fn seeker(&self) -> Option<(WeaponClass, bool)> {
         self.class.requires_lock().then(|| {
             let mount = self.mount.to_ascii_lowercase();
@@ -352,7 +381,7 @@ impl WeaponSlot {
         };
         let offset = target.position - shooter.position;
         if !target.engine_running
-            || target.destroyed
+            || !target.is_active()
             || shooter.id == target.id
             || offset.x * offset.x + offset.z * offset.z > 300.0 * 300.0
         {
@@ -565,6 +594,13 @@ pub enum HazardKind {
 pub struct Hazard {
     pub id: u64,
     pub owner_vehicle_id: u32,
+    /// After retail reference resolution the sensor can exclude a PEDO
+    /// instead of the chassis. Live drops and older records exclude the chassis.
+    #[serde(default)]
+    pub mine_sensor_is_driver: bool,
+    /// Damage ACTR retained independently of the sensor.
+    #[serde(default)]
+    pub source_driver: Option<String>,
     pub kind: HazardKind,
     pub position: Vec3,
     pub radius: f32,
@@ -573,6 +609,34 @@ pub struct Hazard {
     pub arm_delay: f32,
     #[serde(default)]
     pub cosmetic: bool,
+}
+
+impl Hazard {
+    /// Apply once after importing a retail mine and its actor list. The
+    /// importer has already mapped the layer index to owner_vehicle_id
+    /// and any distinct damage actor to source_driver. Ordinary snapshots
+    /// retain the resolved sensor flag without repeating this lookup.
+    pub fn restore_retail_mine_references(&mut self, vehicles: &[VehicleState]) {
+        if self.kind != HazardKind::ProximityMine {
+            return;
+        }
+        // 0x101b728f / 0x101b732c both resolve via slot +0xf0 at
+        // 0x10082834, after the nested driver load at 0x100bfde8.
+        let driver = vehicles
+            .iter()
+            .find(|v| v.id == self.owner_vehicle_id && v.occupied)
+            .and_then(|v| {
+                if v.is_player {
+                    Some("USER")
+                } else {
+                    v.mission_driver.as_deref()
+                }
+            });
+        self.mine_sensor_is_driver = driver.is_some();
+        if self.source_driver.is_none() {
+            self.source_driver = driver.map(str::to_owned);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -684,6 +748,18 @@ pub enum SimEvent {
         position: Vec3,
         velocity: Vec3,
     },
+    MissionObjective {
+        index: usize,
+        text: String,
+        completed: bool,
+    },
+    MissionVo {
+        clip: String,
+    },
+    MissionResult {
+        succeeded: bool,
+        quip: Option<String>,
+    },
     FeedMessage(String),
 }
 
@@ -695,14 +771,14 @@ pub fn step_turret_slew(
     target: Option<&VehicleState>,
     dt: f32,
 ) {
-    if !slot.turreted {
+    if !slot.turreted || !dt.is_finite() || dt <= 0. {
         return;
     }
     const MIN_PITCH: f32 = -0.261_799_4;
     const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_4;
 
     let (des_yaw, des_pitch) = if let Some(tgt) = target
-        && !tgt.destroyed
+        && tgt.is_active()
     {
         let to_tgt_world = (tgt.position + Vec3::Y * 0.9) - (shooter.position + Vec3::Y * 1.55);
         let local = (shooter.rotation.inverse() * to_tgt_world).normalize_or(Vec3::Z);
@@ -720,7 +796,7 @@ pub fn step_turret_slew(
     while dy < -std::f32::consts::PI {
         dy += std::f32::consts::TAU;
     }
-    let max_dy = slot.yaw_rate.max(0.1) * dt;
+    let max_dy = slot.yaw_rate.max(0.) * dt;
     slot.turret_yaw += dy.clamp(-max_dy, max_dy);
     while slot.turret_yaw > std::f32::consts::PI {
         slot.turret_yaw -= std::f32::consts::TAU;
@@ -730,7 +806,7 @@ pub fn step_turret_slew(
     }
 
     let dp = des_pitch - slot.turret_pitch;
-    let max_dp = slot.pitch_rate.max(0.1) * dt;
+    let max_dp = slot.pitch_rate.max(0.) * dt;
     slot.turret_pitch = (slot.turret_pitch + dp.clamp(-max_dp, max_dp)).clamp(MIN_PITCH, MAX_PITCH);
 }
 
@@ -746,7 +822,37 @@ pub fn fire_weapon_slot(
     hazards: &mut Vec<Hazard>,
     events: &mut Vec<SimEvent>,
 ) -> bool {
-    if shooter.destroyed {
+    let orbital_point = target
+        .filter(|t| t.is_active())
+        .map(|t| t.position + t.velocity * 2.);
+    fire_weapon_slot_aimed(
+        slot,
+        shooter,
+        target,
+        locked,
+        world,
+        next_id,
+        projectiles,
+        hazards,
+        events,
+        orbital_point,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fire_weapon_slot_aimed(
+    slot: &mut WeaponSlot,
+    shooter: &VehicleState,
+    target: Option<&VehicleState>,
+    locked: bool,
+    world: &SimWorld,
+    next_id: &mut u64,
+    projectiles: &mut Vec<Projectile>,
+    hazards: &mut Vec<Hazard>,
+    events: &mut Vec<SimEvent>,
+    orbital_point: Option<Vec3>,
+) -> bool {
+    if !shooter.is_active() {
         return false;
     }
     if slot.ammo == 0 && slot.max_ammo > 0 {
@@ -762,7 +868,7 @@ pub fn fire_weapon_slot(
         return false;
     }
     // Retail DLL 0x101b18b0: L.A.R.S. Orbital Uplink refuses to fire without a valid target (no ammo spent)
-    if slot.class == WeaponClass::OrbitalUplink && !target.is_some_and(|t| !t.destroyed) {
+    if slot.class == WeaponClass::OrbitalUplink && orbital_point.is_none() {
         return false;
     }
 
@@ -804,8 +910,13 @@ pub fn fire_weapon_slot(
     let hp_world = shooter.position + shooter.rotation * hp_local;
     let barrel_lead = if slot.turreted { 1.1 } else { 0.85 };
     let muzzle = hp_world + aim_dir * barrel_lead;
+    let muzzle = world
+        .bunker_colliders
+        .get(&shooter.id)
+        .map_or(muzzle, |body| body.clear_bunker_muzzle(muzzle, aim_dir));
 
     let mut spawned_proj_id: Option<u64> = None;
+    let mut sound_position = muzzle;
 
     match slot.class {
         WeaponClass::DropperOil | WeaponClass::DropperFire | WeaponClass::DropperMine => {
@@ -831,12 +942,12 @@ pub fn fire_weapon_slot(
             let drop_pos = Vec3::new(raw_drop.x, gy, raw_drop.z);
             // Exact DLL 0x101a88b2 / 0x101a84da (D1): oil & fire droppers lay continuous
             // 1.5 m radius trail nodes (15.0 s lifetime) from a seconds-of-charge tank;
-            // proximity mines stay discrete 3.6 m trigger / 28 s mines.
+            // 0x101b6abe / 0x101b6ae9 give the mine 10 seconds and a 3 m sensor.
             let is_trail = matches!(kind, HazardKind::OilSlick | HazardKind::FirePatch);
-            let radius = if is_trail { 1.5 } else { 3.6 };
-            let life = if is_trail { 15.0 } else { 28.0 };
+            let radius = if is_trail { 1.5 } else { 3. };
+            let life = if is_trail { 15.0 } else { 10.0 };
             let damage = if kind == HazardKind::ProximityMine {
-                slot.damage.max(7500.0)
+                slot.damage
             } else {
                 slot.damage.max(2500.0)
             };
@@ -890,7 +1001,18 @@ pub fn fire_weapon_slot(
                 }
                 let id = *next_id;
                 *next_id += 1;
+                // 0x101b48ad / 0x101b69c7 -> 0x1004c600. Capture
+                // identity now, but read its controller at damage time.
+                let source_driver = if !shooter.occupied || kind == HazardKind::OilSlick {
+                    None
+                } else if shooter.is_player {
+                    Some("USER".to_owned())
+                } else {
+                    shooter.mission_driver.clone()
+                };
                 hazards.push(Hazard {
+                    mine_sensor_is_driver: false,
+                    source_driver,
                     id,
                     owner_vehicle_id: shooter.id,
                     kind,
@@ -898,7 +1020,11 @@ pub fn fire_weapon_slot(
                     radius,
                     damage,
                     remaining_life: life,
-                    arm_delay: if is_trail { 0.35 } else { 0.75 },
+                    arm_delay: if kind == HazardKind::OilSlick {
+                        0.35
+                    } else {
+                        0.
+                    },
                     cosmetic: false,
                 });
                 events.push(SimEvent::HazardDropped {
@@ -909,7 +1035,8 @@ pub fn fire_weapon_slot(
                     damage,
                 });
                 if kind == HazardKind::ProximityMine {
-                    // Retail DLL 0x101acac3 (A1): proximity mine ground bounce sound
+                    // Preserve the port’s drop cue. The bounce at 0x101acac3
+                    // belongs to another projectile, not mdmine.six.
                     events.push(SimEvent::MineBounce { position: drop_pos });
                 }
             }
@@ -961,7 +1088,7 @@ pub fn fire_weapon_slot(
         }
         WeaponClass::Laser => {
             // Retail DLL 0x101a51b2 / 0x101b2860 (V2): Cutting Laser is a persistent beam
-            // up to glaser.wdf Max_Range (500 m), dealing 4800/s (480 per 0.1 s tick).
+            // up to glaser.wdf Max_Range (500 m), dealing WDF damage per second.
             let id = *next_id;
             *next_id += 1;
             spawned_proj_id = Some(id);
@@ -973,7 +1100,7 @@ pub fn fire_weapon_slot(
                 position: muzzle,
                 velocity: aim_dir * range,
                 max_speed: range,
-                damage: slot.damage.max(4800.0) / 10.0,
+                damage: slot.damage,
                 splash_radius: 0.0,
                 remaining_life: 0.14,
                 target_vehicle_id: None,
@@ -983,11 +1110,12 @@ pub fn fire_weapon_slot(
         }
         WeaponClass::OrbitalUplink => {
             // Exact DLL 0x101b18b0 / 0x1018a6f0: 2.0s lead, 3.5s beam impact delay, 64m banded blast
-            let Some(tgt) = target.filter(|t| !t.destroyed) else {
-                return false;
-            };
-            let strike_xz = tgt.position + tgt.velocity * 2.0;
-            let gy = world.sample_ground(strike_xz + Vec3::Y * 4.0).height;
+            let strike_xz = orbital_point.expect("validated before spending ammo");
+            let gy = world
+                .sample_ground(strike_xz + Vec3::Y * 1000.)
+                .height
+                .max(world.water_level);
+            sound_position = strike_xz.with_y(gy);
             let id = *next_id;
             *next_id += 1;
             spawned_proj_id = Some(id);
@@ -1003,7 +1131,7 @@ pub fn fire_weapon_slot(
                 max_speed: 130.0,
                 damage: slot.damage.max(70_000.0),
                 splash_radius: 64.0,
-                remaining_life: 4.2,
+                remaining_life: 3.5,
                 target_vehicle_id: None,
                 cosmetic: false,
                 from_handgun: false,
@@ -1077,12 +1205,14 @@ pub fn fire_weapon_slot(
         vehicle_id: shooter.id,
         class: slot.class,
         sound: slot.firing_sound.clone(),
-        position: muzzle,
+        position: sound_position,
         projectile_id: spawned_proj_id,
     });
 
     true
 }
+
+pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
 
 fn advance_projectile(
     proj: &mut Projectile,
@@ -1092,6 +1222,13 @@ fn advance_projectile(
 ) -> Option<(Vec3, Option<usize>)> {
     let mortar = proj.class == WeaponClass::Mortar;
     let travel_time = dt.min(proj.remaining_life.max(0.0));
+    // The descending beam represents a timer (0x1018abb0). A roof or
+    // passing car crossing the visual must not trigger an early explosion.
+    if proj.class == WeaponClass::OrbitalUplink && !proj.cosmetic {
+        proj.position = proj.position_after(travel_time);
+        proj.remaining_life -= travel_time;
+        return (proj.remaining_life <= 0.00001).then_some((proj.position, None));
+    }
     // Bound each swept probe by the existing 35 cm collision radius.
     // Evaluate the original parabola at every sample so subdivision does
     // not change launch speed, apex or fuse time.
@@ -1107,7 +1244,9 @@ fn advance_projectile(
         );
     let steps = if swept {
         let speed_bound = proj.velocity.length() + GRAVITY * travel_time;
-        (speed_bound * travel_time / 0.35).ceil().clamp(1.0, 256.0) as u32
+        (speed_bound * travel_time / PROJECTILE_RADIUS)
+            .ceil()
+            .clamp(1.0, 256.0) as u32
     } else {
         1
     };
@@ -1127,14 +1266,17 @@ fn advance_projectile(
         if pos.y <= ground.height {
             return Some((pos.with_y(ground.height), None));
         }
+        if let Some(hit) = world.breakaway_hit(prev, pos) {
+            return Some((hit, None));
+        }
         if world
-            .resolve_horizontal_collision(pos, 0.35, 0.35)
+            .resolve_horizontal_collision(pos, PROJECTILE_RADIUS, PROJECTILE_RADIUS)
             .is_some()
         {
             return Some((pos, None));
         }
         for (vi, veh) in vehicles.iter().enumerate() {
-            if veh.id == proj.owner_vehicle_id {
+            if veh.id == proj.owner_vehicle_id || veh.mission_hidden {
                 continue;
             }
             let center = veh.position + Vec3::Y * 0.9;
@@ -1170,7 +1312,7 @@ pub(crate) fn guide_missile(
     let mut dir = shot.velocity.normalize_or(Vec3::Z);
     let target = vehicles
         .iter()
-        .find(|v| Some(v.id) == shot.target_vehicle_id && !v.destroyed);
+        .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active());
     // Flare IRMS 0x101ac4f1 and chaff RDMS 0x101a2901 both register
     // 150 m fields (0x1019224a / 0x101a215f). The -0.3 dot test uses
     // the target-to-decoy offset divided by missile-to-decoy distance.
@@ -1204,7 +1346,7 @@ pub(crate) fn guide_missile(
         let beacon = vehicles
             .iter()
             .filter(|v| {
-                !v.destroyed
+                v.is_active()
                     && v.id != shot.owner_vehicle_id
                     && v.threats.magma_beacon_timer > 0.0
                     && v.position.distance_squared(shot.position) <= 300.0 * 300.0
@@ -1226,7 +1368,7 @@ pub(crate) fn guide_missile(
         }
         vehicles
             .iter_mut()
-            .find(|v| Some(v.id) == shot.target_vehicle_id && !v.destroyed)
+            .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active())
             .and_then(|v| {
                 // 0x101ad569 drops tracking permanently. A MaGMA beacon
                 // overrides both shields during its lifetime.
@@ -1288,40 +1430,143 @@ pub fn step_projectiles_and_hazards(
     active_laser_beams: &mut Vec<ActiveLaserBeam>,
     events: &mut Vec<SimEvent>,
 ) {
+    let mut visual_explosions = Vec::new();
     step_with_decoys(
         dt,
-        world,
+        ProjectileWorld::ReadOnly(world),
         &[],
         vehicles,
         projectiles,
         hazards,
         active_laser_beams,
         events,
+        |_, _, _| None,
+        &mut visual_explosions,
+        &mut Vec::new(),
     );
+    events.extend(visual_explosions);
+}
+
+// The standalone weapon step accepts a shared world. Live sessions
+// also resolve destructible geometry immediately between shots.
+pub(crate) enum ProjectileWorld<'a> {
+    ReadOnly(&'a SimWorld),
+    Live {
+        world: &'a mut SimWorld,
+        mission: Option<&'a mut crate::mission::MissionRuntime>,
+        exploded: &'a mut Vec<Vec3>,
+        user_scripted: bool,
+    },
+}
+
+impl ProjectileWorld<'_> {
+    fn finish_shot(
+        &mut self,
+        shot: &Projectile,
+        position: Option<Vec3>,
+        events: &mut Vec<SimEvent>,
+        first: usize,
+    ) {
+        let Self::Live {
+            world,
+            mission,
+            exploded,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if shot.cosmetic {
+            return;
+        }
+        if let Some(rt) = mission {
+            rt.finish_shot(shot, events, first);
+        }
+        let Some(position) = position else {
+            return;
+        };
+        if let Some(rt) = mission {
+            rt.hit_artillery(world, shot, position, events);
+        }
+        for i in world.damage_props(
+            position,
+            shot.damage,
+            shot.splash_radius,
+            shot.velocity * 0.25,
+            events,
+        ) {
+            let p = &world.breakables[i];
+            if p.explodes {
+                exploded.push(p.center);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_with_decoys(
     dt: f32,
-    world: &SimWorld,
+    mut environment: ProjectileWorld<'_>,
     decoys: &[crate::CountermeasureDecoy],
     vehicles: &mut [VehicleState],
     projectiles: &mut Vec<Projectile>,
     hazards: &mut Vec<Hazard>,
     active_laser_beams: &mut Vec<ActiveLaserBeam>,
     events: &mut Vec<SimEvent>,
+    mut pedestrian_hit: impl FnMut(
+        &Projectile,
+        Option<Vec3>,
+        &mut Vec<SimEvent>,
+    ) -> Option<(Vec3, bool)>,
+    visual_explosions: &mut Vec<SimEvent>,
+    mine_hits: &mut Vec<(usize, u32, f32, bool)>,
 ) {
     for beam in active_laser_beams.iter_mut() {
         beam.remaining_life -= dt;
     }
     active_laser_beams.retain(|b| b.remaining_life > 0.0);
 
-    let mut i = 0;
-    while i < projectiles.len() {
+    // Stable order matters when a shot opens a hole for the next shot.
+    projectiles.retain_mut(|proj| {
+        let first = events.len();
+        if proj.class != WeaponClass::Laser
+            && let Some((position, local)) = pedestrian_hit(proj, None, events)
+        {
+            if local
+                && !proj.cosmetic
+                && let ProjectileWorld::Live {
+                    mission: Some(rt), ..
+                } = &mut environment
+            {
+                rt.hit_user(proj, vehicles);
+            }
+            if proj.splash_radius > 0.0 {
+                let explosion = SimEvent::Explosion {
+                    position,
+                    radius: proj.splash_radius,
+                };
+                if local {
+                    visual_explosions.push(explosion);
+                } else {
+                    events.push(explosion);
+                }
+                apply_projectile_hit(proj, position, None, vehicles, events);
+            }
+            environment.finish_shot(
+                proj,
+                (proj.splash_radius > 0.).then_some(position),
+                events,
+                first,
+            );
+            return false;
+        }
+        let world: &SimWorld = match &environment {
+            ProjectileWorld::ReadOnly(world) => world,
+            ProjectileWorld::Live { world, .. } => world,
+        };
         // Retail DLL 0x101a51b2 / 0x101b2860 (V2): Cutting Laser resolves as an instant
         // hitscan beam spanning muzzle -> hit point (or Max_Range) while firing.
-        if projectiles[i].class == WeaponClass::Laser {
-            let proj = projectiles.swap_remove(i);
+        if proj.class == WeaponClass::Laser {
             let origin = proj.position;
             let dir = proj.velocity.normalize_or(Vec3::Z);
             let max_range = proj.max_speed.clamp(50.0, 500.0);
@@ -1330,7 +1575,7 @@ pub(crate) fn step_with_decoys(
             let mut hit_target_idx: Option<usize> = None;
 
             for (vi, veh) in vehicles.iter().enumerate() {
-                if veh.id == proj.owner_vehicle_id || veh.destroyed {
+                if veh.id == proj.owner_vehicle_id || !veh.is_active() {
                     continue;
                 }
                 let center = veh.position + Vec3::Y * 0.9;
@@ -1357,7 +1602,9 @@ pub(crate) fn step_with_decoys(
                 let pt = origin + dir * t;
                 let ground = world.sample_ground(Vec3::new(pt.x, pt.y + 1.2, pt.z));
                 let hit_env = pt.y <= ground.height
-                    || world.resolve_horizontal_collision(pt, 0.35, 0.35).is_some();
+                    || world
+                        .resolve_horizontal_collision(pt, PROJECTILE_RADIUS, PROJECTILE_RADIUS)
+                        .is_some();
                 if hit_env {
                     let mut lo = (t - step_len).max(0.0);
                     let mut hi = t;
@@ -1367,7 +1614,11 @@ pub(crate) fn step_with_decoys(
                         let mg = world.sample_ground(Vec3::new(mpt.x, mpt.y + 1.2, mpt.z));
                         if mpt.y <= mg.height
                             || world
-                                .resolve_horizontal_collision(mpt, 0.35, 0.35)
+                                .resolve_horizontal_collision(
+                                    mpt,
+                                    PROJECTILE_RADIUS,
+                                    PROJECTILE_RADIUS,
+                                )
                                 .is_some()
                         {
                             hi = mid;
@@ -1383,7 +1634,28 @@ pub(crate) fn step_with_decoys(
                 t += step_len;
             }
 
-            let end_point = origin + dir * best_t;
+            if let Some(hit) = world.breakaway_hit(origin, origin + dir * best_t) {
+                best_t = hit.distance(origin);
+                hit_something = true;
+                hit_target_idx = None;
+            }
+            // 0x101b39bb: one rate * dt hit at the current, occluded
+            // endpoint. The render beam may outlive the firing command.
+            proj.damage *= dt;
+            let mut end_point = origin + dir * best_t;
+            let ped = pedestrian_hit(proj, Some(end_point), events);
+            if let Some((position, local)) = ped {
+                end_point = position;
+                hit_something = true;
+                if local
+                    && !proj.cosmetic
+                    && let ProjectileWorld::Live {
+                        mission: Some(rt), ..
+                    } = &mut environment
+                {
+                    rt.hit_user(proj, vehicles);
+                }
+            }
             if let Some(existing) = active_laser_beams
                 .iter_mut()
                 .find(|b| b.owner_vehicle_id == proj.owner_vehicle_id)
@@ -1402,21 +1674,22 @@ pub(crate) fn step_with_decoys(
                 });
             }
 
-            if hit_something {
-                apply_projectile_hit(&proj, end_point, hit_target_idx, vehicles, events);
+            if ped.is_some() {
+                environment.finish_shot(proj, None, events, first);
+            } else if hit_something {
+                apply_projectile_hit(proj, end_point, hit_target_idx, vehicles, events);
+                environment.finish_shot(proj, Some(end_point), events, first);
             }
-            continue;
+            return false;
         }
 
-        let impact = if projectiles[i].class.requires_lock()
-            && guide_missile(&mut projectiles[i], dt, vehicles, decoys, events)
-        {
-            Some((projectiles[i].position, None))
-        } else {
-            advance_projectile(&mut projectiles[i], dt, world, vehicles)
-        };
-        if impact.is_some() || projectiles[i].remaining_life <= 0.0 {
-            let proj = projectiles.swap_remove(i);
+        let impact =
+            if proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events) {
+                Some((proj.position, None))
+            } else {
+                advance_projectile(proj, dt, world, vehicles)
+            };
+        if impact.is_some() || proj.remaining_life <= 0.0 {
             if let Some((hit_pos, hit_target_idx)) = impact {
                 if proj.class == WeaponClass::Slug && hit_target_idx.is_none() {
                     events.push(SimEvent::BulletRicochet { position: hit_pos });
@@ -1425,17 +1698,30 @@ pub(crate) fn step_with_decoys(
                     events.push(SimEvent::LarsImpact { position: hit_pos });
                 }
                 if proj.splash_radius > 0.0 {
-                    events.push(SimEvent::Explosion {
+                    let sink = if proj.cosmetic {
+                        &mut *visual_explosions
+                    } else {
+                        &mut *events
+                    };
+                    sink.push(SimEvent::Explosion {
                         position: hit_pos,
                         radius: proj.splash_radius,
                     });
                 }
-                apply_projectile_hit(&proj, hit_pos, hit_target_idx, vehicles, events);
+                apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events);
             }
+            environment.finish_shot(proj, impact.map(|(pos, _)| pos), events, first);
+            false
         } else {
-            i += 1;
+            if let ProjectileWorld::Live {
+                mission: Some(rt), ..
+            } = &mut environment
+            {
+                rt.remember_shot(proj, vehicles);
+            }
+            true
         }
-    }
+    });
 
     let mut hi = 0;
     while hi < hazards.len() {
@@ -1450,23 +1736,26 @@ pub(crate) fn step_with_decoys(
         let hcosmetic = hazards[hi].cosmetic;
 
         // Retail W-4 + X1: expired proximity mines detonate with 0.0025 * damage radius (18.75 m for 7500 dmg)
-        let expired_mine = hkind == HazardKind::ProximityMine && hazards[hi].remaining_life <= 0.0;
-        let mine_blast_r = (hdmg * 0.0025).max(7.5);
+        let expired_mine = hkind == HazardKind::ProximityMine && hazards[hi].remaining_life < 0.0;
+        let mine_blast_r = hdmg * 0.0025;
 
         if hazards[hi].arm_delay <= 0.0 || expired_mine {
+            let driver = hazards[hi].source_driver.as_deref();
+            let owner_scripted = match &environment {
+                ProjectileWorld::Live {
+                    mission,
+                    user_scripted,
+                    ..
+                } => source_scripted(driver, howner, vehicles, mission.as_deref(), *user_scripted),
+                ProjectileWorld::ReadOnly(_) => {
+                    source_scripted(driver, howner, vehicles, None, false)
+                }
+            };
             if expired_mine {
-                events.push(SimEvent::Explosion {
-                    position: hpos,
-                    radius: mine_blast_r,
-                });
                 consumed = true;
             } else {
-                let owner_is_player = vehicles
-                    .iter()
-                    .find(|v| v.id == howner)
-                    .is_some_and(|v| v.is_player);
                 for veh in vehicles.iter_mut() {
-                    if veh.destroyed {
+                    if !veh.is_active() {
                         continue;
                     }
                     let delta = veh.position - hpos;
@@ -1476,9 +1765,12 @@ pub(crate) fn step_with_decoys(
                             delta.length_squared() < hrad * hrad
                         }
                         HazardKind::ProximityMine => {
-                            delta.with_y(0.0).length_squared()
-                                <= (hrad + veh.spec.collision_radius * 0.5).powi(2)
-                                && delta.y.abs() < 3.0
+                            // VHCL 0x100616bc -> 0x101803dd passes zero extra
+                            // radius. 0x10180233..77 compares the 3D origin
+                            // inclusively. 0x101b75cd compares actor pointers,
+                            // so a restored driver cannot equal this VHCL.
+                            (hazards[hi].mine_sensor_is_driver || veh.id != howner)
+                                && delta.length_squared() <= hrad * hrad
                         }
                     };
                     if in_range {
@@ -1487,19 +1779,13 @@ pub(crate) fn step_with_decoys(
                                 // Exact DLL 0x100616ce (O1): 4.5 s oil timer on rear wheels
                                 veh.threats.oil_slick_timer = 4.5;
                             }
+                            HazardKind::FirePatch if hcosmetic => {}
                             HazardKind::FirePatch => {
                                 // Exact DLL 0x10061880 / 0x10079620 (F1): refreshes 7.0 s / 900 dps
                                 // Type 4 burn without extra direct patch DPS (blocked by Flame Shield).
-                                let self_inflicted = veh.id == howner;
-                                let both_human =
-                                    !self_inflicted && owner_is_player && veh.is_player;
-                                ignite_vehicle(veh, self_inflicted, both_human, events);
+                                ignite_from(veh, howner, driver, owner_scripted, events);
                             }
                             HazardKind::ProximityMine => {
-                                events.push(SimEvent::Explosion {
-                                    position: hpos,
-                                    radius: mine_blast_r,
-                                });
                                 consumed = true;
                                 break;
                             }
@@ -1507,18 +1793,38 @@ pub(crate) fn step_with_decoys(
                     }
                 }
             }
+            if consumed && hkind == HazardKind::ProximityMine {
+                if !hcosmetic {
+                    mine_hits.push((events.len(), howner, hdmg, owner_scripted));
+                }
+                let sink = if hcosmetic {
+                    &mut *visual_explosions
+                } else {
+                    &mut *events
+                };
+                sink.push(SimEvent::Explosion {
+                    position: hpos,
+                    radius: mine_blast_r,
+                });
+            }
             if consumed && hkind == HazardKind::ProximityMine && !hcosmetic {
                 let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
                 for v_splash in vehicles.iter_mut() {
-                    if v_splash.destroyed {
+                    if !v_splash.is_active() {
                         continue;
                     }
-                    let dist = (v_splash.position + Vec3::Y * 0.9).distance(hpos);
-                    if dist <= mine_blast_r {
-                        // Retail DLL 0x10079aa0 (X1): mine linear falloff with 0.30 floor
-                        let falloff = (1.0 - (dist / mine_blast_r)).clamp(0.30, 1.0);
-                        let dmg = hdmg * falloff;
-                        let killed = v_splash.apply_damage(dmg, v_splash.id ^ 7);
+                    let dist = v_splash.position.distance(hpos);
+                    if dist < mine_blast_r {
+                        // 0x101b71dc -> 0x10083a83 selects ordinary
+                        // quadratic falloff, including the owner in range.
+                        let falloff = quadratic_splash_falloff(dist, mine_blast_r);
+                        let mult = if v_splash.script_controlled && owner_scripted {
+                            0.4
+                        } else {
+                            1.
+                        };
+                        let dmg = hdmg * falloff * mult;
+                        let killed = v_splash.apply_actor_damage(dmg, v_splash.id ^ 7);
                         apply_explosion_knockback(v_splash, hpos, dmg);
                         events.push(SimEvent::VehicleHit {
                             target_id: v_splash.id,
@@ -1547,7 +1853,7 @@ pub(crate) fn step_with_decoys(
             }
         }
 
-        if consumed || hazards[hi].remaining_life <= 0.0 {
+        if consumed || (hkind != HazardKind::ProximityMine && hazards[hi].remaining_life <= 0.0) {
             hazards.swap_remove(hi);
         } else {
             hi += 1;
@@ -1559,29 +1865,64 @@ fn default_hit_weapon_class() -> WeaponClass {
     WeaponClass::Slug
 }
 
-/// Exact DLL 0x10079620 / 0x10078f66 (F1): Type 4 fire burns at 900/s for 7.0 s
-/// (refreshes timer without stacking; mult = 0.2 self, 0.4 PvP, 1.0 vs AI).
+// 0x10078fdc / 0x1007908f read both controllers on every status tick.
+pub(crate) fn burn_multiplier(target: &VehicleState, self_hit: bool, owner_scripted: bool) -> f32 {
+    if target.script_controlled && self_hit {
+        0.2
+    } else if target.script_controlled && owner_scripted {
+        0.4
+    } else {
+        1.
+    }
+}
+
+pub(crate) fn source_scripted(
+    driver: Option<&str>,
+    owner: u32,
+    vehicles: &[VehicleState],
+    mission: Option<&crate::mission::MissionRuntime>,
+    user_scripted: bool,
+) -> bool {
+    match driver {
+        Some(name) if name.eq_ignore_ascii_case("USER") => user_scripted,
+        Some(name) => mission.is_some_and(|rt| rt.driver_scripted(name)),
+        None => vehicles
+            .iter()
+            .any(|v| v.id == owner && v.script_controlled),
+    }
+}
+
+fn ignite_from(
+    veh: &mut VehicleState,
+    owner: u32,
+    driver: Option<&str>,
+    scripted: bool,
+    events: &mut Vec<SimEvent>,
+) {
+    let fresh = veh.threats.fire_timer <= 0.;
+    ignite_vehicle(veh, driver.is_none() && veh.id == owner, scripted, events);
+    if fresh && veh.threats.fire_timer > 0. {
+        veh.threats.fire_owner = Some(owner);
+        veh.fire_driver = driver.map(str::to_owned);
+    }
+}
+
+/// Type 4 fire burns at 900/s for 7 s. Refresh preserves the first source.
 pub fn ignite_vehicle(
     veh: &mut VehicleState,
     self_inflicted: bool,
-    both_human: bool,
+    owner_scripted: bool,
     events: &mut Vec<SimEvent>,
 ) {
     if !veh.spec.shields.fire_shield {
-        let already_burning = veh.threats.fire_timer > 0.01;
+        // 0x100796cb updates only time remaining. A second patch
+        // cannot replace the original attacker.
+        if veh.threats.fire_timer <= 0. || veh.threats.fire_rate_mult <= 0. {
+            veh.fire_driver = None;
+            veh.threats.fire_owner = self_inflicted.then_some(veh.id);
+            veh.threats.fire_rate_mult = burn_multiplier(veh, self_inflicted, owner_scripted);
+        }
         veh.threats.fire_timer = 7.0;
-        let mult = if self_inflicted {
-            0.2
-        } else if both_human {
-            0.4
-        } else {
-            1.0
-        };
-        veh.threats.fire_rate_mult = if already_burning && veh.threats.fire_rate_mult > 0.0 {
-            veh.threats.fire_rate_mult.max(mult)
-        } else {
-            mult
-        };
     } else {
         veh.trigger_shield_flash(4);
         events.push(SimEvent::ShieldDeflect {
@@ -1595,7 +1936,7 @@ pub fn ignite_vehicle(
 /// `normalize(veh.pos - blast_pos + (0, 1.3, 0))` scaled by dealt damage (capped at 15000).
 /// Exact retail impulse unit scaling is inferred; tuned here for crisp, controllable blast knockback.
 pub fn apply_explosion_knockback(veh: &mut VehicleState, blast_pos: Vec3, dealt_damage: f32) {
-    if dealt_damage <= 0.0 || veh.destroyed {
+    if dealt_damage <= 0.0 || !veh.is_active() {
         return;
     }
     let dir = (veh.position - blast_pos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
@@ -1626,14 +1967,14 @@ pub fn trigger_vehicle_death_blast(
             radius: DEATH_BLAST_RADIUS,
         });
         for veh in vehicles.iter_mut() {
-            if veh.destroyed {
+            if !veh.is_active() {
                 continue;
             }
             let dist = (veh.position + Vec3::Y * 0.9).distance(blast_pos);
             let falloff = quadratic_splash_falloff(dist, DEATH_BLAST_RADIUS);
             if falloff > 0.0 {
                 let dmg = DEATH_BLAST_DAMAGE * falloff;
-                let killed = veh.apply_damage(dmg, veh.id ^ 0xDEAD);
+                let killed = veh.apply_actor_damage(dmg, veh.id ^ 0xDEAD);
                 apply_explosion_knockback(veh, blast_pos, dmg);
                 events.push(SimEvent::VehicleHit {
                     target_id: veh.id,
@@ -1779,7 +2120,7 @@ pub fn quadratic_splash_falloff(dist: f32, radius: f32) -> f32 {
     ((r2 - dist * dist) / r2).clamp(0.0, 1.0)
 }
 
-fn apply_projectile_hit(
+pub(crate) fn apply_projectile_hit(
     proj: &Projectile,
     hit_pos: Vec3,
     direct_idx: Option<usize>,
@@ -1814,15 +2155,15 @@ fn apply_projectile_hit(
         }
     };
 
-    let owner_is_player = vehicles
+    let owner_scripted = vehicles
         .iter()
         .find(|v| v.id == proj.owner_vehicle_id)
-        .is_some_and(|v| v.is_player);
+        .is_some_and(|v| v.script_controlled);
     let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
 
     if proj.splash_radius > 0.0 {
         for (vi, veh) in vehicles.iter_mut().enumerate() {
-            if veh.destroyed {
+            if !veh.is_active() {
                 continue;
             }
             let dist = (veh.position + Vec3::Y * 0.9).distance(hit_pos);
@@ -1837,13 +2178,11 @@ fn apply_projectile_hit(
             if falloff > 0.0 {
                 let dmg = scale_dmg(veh, proj.damage * falloff, events);
                 if proj.class == WeaponClass::Flame {
-                    let self_inflicted = veh.id == proj.owner_vehicle_id;
-                    let both_human = !self_inflicted && owner_is_player && veh.is_player;
-                    ignite_vehicle(veh, self_inflicted, both_human, events);
+                    ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
                 } else {
                     apply_weapon_status_effect(proj.class, proj.from_handgun, veh, events);
                 }
-                let killed = veh.apply_damage(dmg, proj.id as u32);
+                let killed = veh.apply_actor_damage(dmg, proj.id as u32);
                 if proj.class != WeaponClass::Flame {
                     apply_explosion_knockback(veh, hit_pos, dmg);
                 }
@@ -1867,16 +2206,14 @@ fn apply_projectile_hit(
         }
     } else if let Some(vi) = direct_idx {
         let veh = &mut vehicles[vi];
-        if !veh.destroyed {
+        if veh.is_active() {
             let dmg = scale_dmg(veh, proj.damage, events);
             if proj.class == WeaponClass::Flame {
-                let self_inflicted = veh.id == proj.owner_vehicle_id;
-                let both_human = !self_inflicted && owner_is_player && veh.is_player;
-                ignite_vehicle(veh, self_inflicted, both_human, events);
+                ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
             } else {
                 apply_weapon_status_effect(proj.class, proj.from_handgun, veh, events);
             }
-            let killed = veh.apply_damage(dmg, proj.id as u32);
+            let killed = veh.apply_actor_damage(dmg, proj.id as u32);
             events.push(SimEvent::VehicleHit {
                 target_id: veh.id,
                 attacker_id: proj.owner_vehicle_id,

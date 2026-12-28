@@ -44,6 +44,9 @@ const shell = {
   mpName: `Driver-${Math.floor(100 + Math.random() * 899)}`,
   mpPeers: new Map(),
   mpPeerVdfs: new Map(),
+  mpPeerConnGens: new Map(),
+  mpUsingCustomVdf: false,
+  mpPendingClearCustomVdf: false,
   mpTimer: null,
   soloEventTimer: null,
   matchOverShown: false,
@@ -60,6 +63,7 @@ const webAudio = {
   skid: null,
   roadNoise: null,
   ambient: null,
+  sticky: null,
   siren: null,
   fireLoop: null,
   stallLoop: null,
@@ -102,7 +106,8 @@ async function loadWavBuffer(wavName) {
         if (res.ok) ab = await res.arrayBuffer();
       }
       if (ab) {
-        const buf = await ctx.decodeAudioData(ab.slice(0));
+        const pcm = decodeImaAdpcmWavToPcm16(new Uint8Array(ab));
+        const buf = await ctx.decodeAudioData(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength));
         webAudio.buffers.set(key, buf);
         return buf;
       }
@@ -228,13 +233,147 @@ function playWebAudioOneShot(wavName, vol, pan = 0) {
   src.start(now);
 }
 
-async function playVoClip(clipName, vol = 0.78) {
+const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+  34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+  157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+  724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+  3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+  15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+function decodeImaAdpcmWavToPcm16(bytes) {
+  if (!bytes || bytes.length < 44) return bytes;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, false) !== 0x52494646 || dv.getUint32(8, false) !== 0x57415645) return bytes;
+  let fmtTag = 0, channels = 1, sampleRate = 22050, blockAlign = 0, bits = 0;
+  let dataOff = -1, dataLen = 0;
+  let pos = 12;
+  while (pos + 8 <= bytes.length) {
+    const id = dv.getUint32(pos, false);
+    const sz = dv.getUint32(pos + 4, true);
+    const body = pos + 8;
+    if (id === 0x666d7420 && body + 16 <= bytes.length) {
+      fmtTag = dv.getUint16(body, true);
+      channels = dv.getUint16(body + 2, true);
+      sampleRate = dv.getUint32(body + 4, true);
+      blockAlign = dv.getUint16(body + 12, true);
+      bits = dv.getUint16(body + 14, true);
+    } else if (id === 0x64617461) {
+      dataOff = body;
+      dataLen = Math.min(sz, bytes.length - body);
+      break;
+    }
+    pos = body + sz + (sz & 1);
+  }
+  if (fmtTag !== 0x0011 || bits !== 4 || channels !== 1 || blockAlign < 4 || dataOff < 0) return bytes;
+  const samples = [];
+  const end = dataOff + dataLen;
+  for (let bOff = dataOff; bOff + 4 <= end; bOff += blockAlign) {
+    const bEnd = Math.min(bOff + blockAlign, end);
+    let pred = dv.getInt16(bOff, true);
+    let idx = Math.max(0, Math.min(88, bytes[bOff + 2]));
+    samples.push(pred);
+    for (let i = bOff + 4; i < bEnd; i += 1) {
+      const byte = bytes[i];
+      for (let shift = 0; shift < 8; shift += 4) {
+        const nib = (byte >> shift) & 0x0f;
+        const step = IMA_STEP_TABLE[idx];
+        let diff = step >> 3;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 4) diff += step;
+        pred = nib & 8 ? pred - diff : pred + diff;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+        idx += IMA_INDEX_TABLE[nib];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        samples.push(pred);
+      }
+    }
+  }
+  const pcmBytes = samples.length * 2;
+  const out = new Uint8Array(44 + pcmBytes);
+  const odv = new DataView(out.buffer);
+  out.set([0x52, 0x49, 0x46, 0x46], 0);
+  odv.setUint32(4, 36 + pcmBytes, true);
+  out.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+  odv.setUint32(16, 16, true);
+  odv.setUint16(20, 1, true);
+  odv.setUint16(22, 1, true);
+  odv.setUint32(24, sampleRate, true);
+  odv.setUint32(28, sampleRate * 2, true);
+  odv.setUint16(32, 2, true);
+  odv.setUint16(34, 16, true);
+  out.set([0x64, 0x61, 0x74, 0x61], 36);
+  odv.setUint32(40, pcmBytes, true);
+  for (let i = 0; i < samples.length; i += 1) odv.setInt16(44 + i * 2, samples[i], true);
+  return out;
+}
+
+const UNSHIPPED_SLC_VO = new Set([
+  "an004v16.wav",
+  "an005v22.wav",
+  "an005v23.wav",
+  "an009v21.wav",
+  "an124v06.wav",
+]);
+
+function parseSubtitleTxt(text) {
+  const map = new Map();
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((l) => l.split("//")[0].trim())
+    .filter(Boolean);
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    const key = lines[i].replace(/^"+|"+$/g, "").toLowerCase();
+    const caption = lines[i + 1].replace(/^"+|"+$/g, "");
+    if (key && caption) map.set(key, caption);
+  }
+  return map;
+}
+
+function clearVoSubtitle() {
+  if (shell.voSubTimer) {
+    clearTimeout(shell.voSubTimer);
+    shell.voSubTimer = null;
+  }
+  const bar = document.getElementById("vo-subtitle-bar");
+  if (bar) {
+    bar.hidden = true;
+    bar.textContent = "";
+  }
+}
+
+function showVoSubtitle(clipName, maxMs = 6500) {
+  clearVoSubtitle();
+  if (shell.subtitlesEnabled === false || !(shell.subtitles instanceof Map)) return;
+  const key = String(clipName || "").split(/[\\/]/).pop()?.trim().toLowerCase() || "";
+  const caption = key ? shell.subtitles.get(key) : null;
+  if (!caption) return;
+  const bar = document.getElementById("vo-subtitle-bar");
+  if (!bar) return;
+  bar.textContent = caption;
+  bar.hidden = false;
+  shell.voSubTimer = setTimeout(clearVoSubtitle, Math.max(1800, maxMs));
+}
+
+function loadSubtitleText(text) {
+  shell.subtitles = parseSubtitleTxt(text);
+  return shell.subtitles.size;
+}
+window.__i82LoadSubtitleText = loadSubtitleText;
+
+async function playVoClip(clipName, vol = 0.78, onEnded = null) {
   if (shell.musicMuted) return;
-  const clean = String(clipName || "").trim();
-  if (!clean) return;
+  const clean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
+  if (!clean || UNSHIPPED_SLC_VO.has(clean.toLowerCase())) return;
   if (!shell.voAudio) {
     shell.voAudio = new Audio();
   }
+  shell.voAudio.onended = null;
   shell.voAudio.pause();
   shell.voAudio.currentTime = 0;
   const voScale = shell.volVo ?? 0.85;
@@ -249,15 +388,50 @@ async function playVoClip(clipName, vol = 0.78) {
   if (shell.local) {
     const found = localRead(shell.local.index, clean.toLowerCase());
     if (!found) return;
-    const bytes = await readEntry(found.entry);
-    shell.voBlobUrl = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+    const rawBytes = await readEntry(found.entry);
+    const wavBytes = decodeImaAdpcmWavToPcm16(rawBytes);
+    shell.voBlobUrl = URL.createObjectURL(new Blob([wavBytes], { type: "audio/wav" }));
     shell.voAudio.src = shell.voBlobUrl;
   } else if (shell.hosted) {
     shell.voAudio.src = `${assetBaseUrl()}/assets/vo/${encodeURIComponent(clean)}`;
   } else {
     return;
   }
-  shell.voAudio.play().catch(() => {});
+  showVoSubtitle(clean);
+  shell.voAudio.onended = () => {
+    shell.voAudio.onended = null;
+    clearVoSubtitle();
+    if (typeof onEnded === "function") onEnded();
+  };
+  shell.voAudio.play().catch(() => {
+    shell.poetryPlaying = false;
+  });
+}
+
+// Retail master.vol Poetry_Data dialogue clips (Skye Request / Thanks / NotNow).
+const POETRY_REQUEST_VO = "gnskyv35.wav";
+const POETRY_THANKS_VO = ["gnskyv36.wav", "gnskyv37.wav", "gnskyv38.wav", "gnskyv39.wav", "gnskyv40.wav"];
+const POETRY_NOT_NOW_VO = ["gnskyv41.wav", "gnskyv42.wav", "gnskyv43.wav"];
+
+function playPoetrySequence(poemClip, vol = 0.84) {
+  if (shell.musicMuted || !poemClip) return;
+  if (shell.poetryPlaying) {
+    const notNow = POETRY_NOT_NOW_VO[Math.floor(Math.random() * POETRY_NOT_NOW_VO.length)];
+    shell.poetryPlaying = false;
+    playVoClip(notNow, vol);
+    return;
+  }
+  shell.poetryPlaying = true;
+  const thanks = POETRY_THANKS_VO[Math.floor(Math.random() * POETRY_THANKS_VO.length)];
+  playVoClip(POETRY_REQUEST_VO, vol, () => {
+    if (!shell.poetryPlaying) return;
+    playVoClip(poemClip, vol, () => {
+      if (!shell.poetryPlaying) return;
+      playVoClip(thanks, vol, () => {
+        shell.poetryPlaying = false;
+      });
+    });
+  });
 }
 
 window.__i82PlaySfx = (wav, vol = 0.5) => {
@@ -275,14 +449,16 @@ function tickWebAudio() {
       const muted = shell.musicMuted || Boolean(st.muted);
       syncLoopVoice("engine", st.engineWav, muted ? 0 : st.engineVol, st.enginePitch || 1.0);
 
-      const desiredSkid = (st.skidWav || "tconskid.wav").toLowerCase();
-      syncLoopVoice("skid", desiredSkid, muted ? 0 : st.skidVol, 1.0);
-      syncLoopVoice("roadNoise", st.roadWav || "", muted ? 0 : (st.roadVol || 0), st.roadPitch || 1.0);
+      const desiredSkid = (st.skidWav || "").toLowerCase();
+      syncLoopVoice("skid", desiredSkid, muted ? 0 : (st.skidVol || 0), 1.0);
+      const desiredRoad = (st.roadWav || "").toLowerCase();
+      syncLoopVoice("roadNoise", desiredRoad, muted ? 0 : (st.roadVol || 0), st.roadPitch || 1.0);
       syncLoopVoice("ambient", st.ambientWav || "", muted ? 0 : (st.ambientVol || 0), 1.0);
+      syncLoopVoice("sticky", st.stickyWav || "", muted ? 0 : (st.stickyVol || 0), 1.0);
       syncLoopVoice("siren", st.sirenWav || "", muted ? 0 : (st.sirenVol || 0), 1.0);
       syncLoopVoice("fireLoop", st.fireLoopWav || "", muted ? 0 : (st.fireLoopVol || 0), 1.0);
       syncLoopVoice("stallLoop", st.stallLoopWav || "", muted ? 0 : (st.stallLoopVol || 0), 1.0);
-      syncLoopVoice("weaponLoop", muted ? "" : st.weaponLoopWav, muted ? 0 : 0.42, 1.0);
+      syncLoopVoice("weaponLoop", muted ? "" : st.weaponLoopWav, muted ? 0 : (st.weaponLoopVol ?? 0.42), 1.0);
     } catch {}
   }
   const evRaw = shell.wasm.drain_audio_events_json?.();
@@ -290,7 +466,12 @@ function tickWebAudio() {
     try {
       for (const ev of JSON.parse(evRaw)) {
         if (ev.vo) {
-          playVoClip(ev.vo, ev.vol ?? 0.78);
+          if (ev.poetry) {
+            playPoetrySequence(ev.vo, ev.vol ?? 0.84);
+          } else {
+            shell.poetryPlaying = false;
+            playVoClip(ev.vo, ev.vol ?? 0.78);
+          }
         }
         if (ev.wav) {
           playWebAudioOneShot(ev.wav, ev.vol ?? 0.5, ev.pan ?? 0);
@@ -332,7 +513,16 @@ function cacheDom() {
     ["dd-screen-chassis", "ddScreenChassis"],
     ["dd-screen-repaint", "ddScreenRepaint"],
     ["dd-screen-lost", "ddScreenLost"],
+    ["dd-screen-trip", "ddScreenTrip"],
+    ["dd-screen-training", "ddScreenTraining"],
     ["dd-screen-options", "ddScreenOptions"],
+    ["dd-screen-credits", "ddScreenCredits"],
+    ["credits-stage", "creditsStage"],
+    ["credits-scroll", "creditsScroll"],
+    ["credits-roll", "creditsRoll"],
+    ["credits-status", "creditsStatus"],
+    ["credits-toggle", "creditsToggle"],
+    ["credits-top", "creditsTop"],
     ["dd-splash-bay", "ddSplashBay"],
     ["dd-hero-art", "ddHeroArt"],
     ["dd-main-status", "ddMainStatus"],
@@ -402,18 +592,28 @@ function cacheDom() {
     ["dd-result-head", "ddResultHead"],
     ["dd-result-body", "ddResultBody"],
     ["dd-result-status", "ddResultStatus"],
+    ["dd-result-chat-wrap", "ddResultChatWrap"],
+    ["dd-result-chat-log", "ddResultChatLog"],
+    ["dd-result-chat-form", "ddResultChatForm"],
+    ["dd-result-chat-input", "ddResultChatInput"],
     ["dd-result-close", "ddResultClose"],
     ["dd-result-lobby", "ddResultLobby"],
     ["dd-result-rematch", "ddResultRematch"],
     ["boot", "boot"],
     ["boot-title", "bootTitle"],
     ["boot-message", "bootMessage"],
+    ["i82-loading-screen", "loadScreen"],
+    ["i82-load-logo-1", "loadLogo1"],
+    ["i82-load-logo-2", "loadLogo2"],
+    ["i82-load-bar-fill", "loadBarFill"],
+    ["i82-load-label", "loadLabel"],
     ["boot-pick", "bootPick"],
     ["boot-retry", "bootRetry"],
     ["fatal", "fatal"],
     ["drop-veil", "dropVeil"],
     ["ingame-chat-lines", "ingameChatLines"],
     ["ingame-chat-bar", "ingameChatBar"],
+    ["ingame-chat-prompt", "ingameChatPrompt"],
     ["ingame-chat-input", "ingameChatInput"],
   ]) {
     dom[key] = document.getElementById(id);
@@ -426,7 +626,8 @@ function assetBaseUrl() {
 }
 
 function currentArenaId() {
-  const level = new URLSearchParams(location.search).get("level")?.toLowerCase() ?? "";
+  const params = new URLSearchParams(location.search);
+  const level = (params.get("level") || params.get("arena") || "").toLowerCase();
   return level.replace(/\.msa$/, "") || "m10";
 }
 
@@ -449,7 +650,36 @@ function element(tag, text) {
   return node;
 }
 
+function setRetailLoadScreen(visible, pct = 0, label = "") {
+  if (!dom.loadScreen) return;
+  if (!visible) {
+    dom.loadScreen.hidden = true;
+    return;
+  }
+  if (shell.hosted || shell.local) {
+    if (dom.loadLogo1 && !dom.loadLogo1.dataset.bound) {
+      dom.loadLogo1.src = uiAssetUrl("logload1.bmp");
+      dom.loadLogo1.dataset.bound = "1";
+    }
+    if (dom.loadLogo2 && !dom.loadLogo2.dataset.bound) {
+      dom.loadLogo2.src = uiAssetUrl("logload2.bmp");
+      dom.loadLogo2.dataset.bound = "1";
+    }
+    if (dom.loadBarFill && !dom.loadBarFill.dataset.bound) {
+      dom.loadBarFill.style.backgroundImage = `url("${uiAssetUrl("redbar.tga")}")`;
+      dom.loadBarFill.dataset.bound = "1";
+    }
+  }
+  if (dom.loadBarFill) {
+    const clamped = Math.max(4, Math.min(100, Math.round(pct)));
+    dom.loadBarFill.style.width = `${clamped}%`;
+  }
+  if (dom.loadLabel && label) dom.loadLabel.textContent = label;
+  dom.loadScreen.hidden = false;
+}
+
 function showBoot(title, ...parts) {
+  setRetailLoadScreen(false);
   dom.bootTitle.textContent = title;
   dom.bootMessage.replaceChildren(
     ...parts.map((part) => (typeof part === "string" ? part : element("code", part.code))),
@@ -458,6 +688,7 @@ function showBoot(title, ...parts) {
 }
 
 function showFatal(message, err, hint) {
+  setRetailLoadScreen(false);
   dom.fatal.replaceChildren(
     element("h2", "Fatal error"),
     element("p", message),
@@ -491,7 +722,7 @@ async function loadArenas() {
   renderArenaSelect();
 }
 
-function renderArenaSelect() {
+function renderArenaSelect(activeId = "") {
   const isRaceCourse = (id) => id === "a01" || id === "a02";
   const buildOpts = (preferRace = false) => {
     const list = [...shell.arenas];
@@ -506,16 +737,56 @@ function renderArenaSelect() {
     });
   };
   const pairs = [
-    [dom.arenaSelect, dom.modeSelect?.value === "race"],
-    [dom.ddQuickArena, dom.ddQuickMode?.value === "race"],
-    [dom.ddMpArena, dom.ddMpMode?.value === "race"],
+    [dom.arenaSelect, dom.modeSelect?.value === "race", true],
+    [dom.ddQuickArena, dom.ddQuickMode?.value === "race", false],
+    [dom.ddMpArena, dom.ddMpMode?.value === "race", false],
   ];
-  for (const [sel, preferRace] of pairs) {
+  const curId = (activeId || currentArenaId() || "").toLowerCase();
+  for (const [sel, preferRace, followActive] of pairs) {
     if (!sel) continue;
-    const prev = sel.value || currentArenaId();
+    const prev = followActive ? curId || sel.value : sel.value || curId;
     sel.replaceChildren(...buildOpts(preferRace));
     sel.value = prev;
     if (!sel.value) sel.value = sel.options[0]?.value ?? "";
+  }
+  syncTopBarMissionControls(curId);
+}
+
+function syncTopBarMissionControls(arenaId = "") {
+  const id = (arenaId || currentArenaId() || "").toLowerCase();
+  const inMp = shell.mpWs?.readyState === WebSocket.OPEN;
+  const mode = dom.modeSelect?.value || "ctt";
+  const isTrip = !inMp && /^t\d/i.test(id);
+  const isScriptedMission = !inMp && /^[ta]\d/i.test(id) && mode !== "race";
+  const isFfaMode =
+    (inMp && shell.mpTeam === 0) ||
+    (!inMp && !isScriptedMission && mode !== "ctt" && !(mode === "killfest" && shell.mpTeamCount >= 2));
+  if (dom.modeSelect) {
+    dom.modeSelect.disabled = isTrip;
+    dom.modeSelect.title = isTrip
+      ? "Scripted Trip mission — switch to an m01-m15 arena (or a01/a02 for Race) to change mode"
+      : "Game Mode";
+  }
+  if (dom.teamSelect) {
+    dom.teamSelect.disabled = isScriptedMission || isFfaMode;
+    if (isFfaMode) {
+      dom.teamSelect.value = "0";
+    } else if (dom.teamSelect.value === "0") {
+      dom.teamSelect.value = String(Math.max(1, Math.min(4, shell.mpTeam || 1)));
+    }
+    dom.teamSelect.title = isScriptedMission
+      ? "Teams are controlled by the scripted Trip/Training mission"
+      : isFfaMode
+        ? "Free-For-All mode (no teams)"
+        : "Team";
+  }
+  if (dom.ddMpTeam) {
+    dom.ddMpTeam.disabled = inMp && shell.mpTeam === 0;
+    if (inMp && shell.mpTeam === 0) {
+      dom.ddMpTeam.value = "0";
+    } else if (!inMp && dom.ddMpTeam.value === "0") {
+      dom.ddMpTeam.value = String(Math.max(1, Math.min(4, shell.mpTeam || 1)));
+    }
   }
 }
 
@@ -621,6 +892,16 @@ async function serveLocalUiAsset(name, opaque = false) {
   const found = localRead(shell.local.index, key);
   if (!found) return new Response(`ui asset not found locally: ${name}\n`, { status: 404 });
   const bytes = await readEntry(found.entry);
+  if (key.endsWith(".bmp")) {
+    const blob = new Blob([bytes], { type: "image/bmp" });
+    if (!opaque) {
+      shell.localUiUrls = shell.localUiUrls || new Map();
+      if (!shell.localUiUrls.has(key)) {
+        shell.localUiUrls.set(key, URL.createObjectURL(blob));
+      }
+    }
+    return new Response(blob, { status: 200, headers: { "content-type": "image/bmp" } });
+  }
   const canvas = decodeLocalRimOrTgaToCanvas(bytes, key, opaque);
   if (!canvas) return new Response(bytes, { status: 200 });
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
@@ -639,7 +920,15 @@ async function prewarmLocalUiAssets() {
   shell.localUiUrls = shell.localUiUrls || new Map();
   const keys = [];
   for (const [k] of shell.local.index) {
-    if (k.endsWith(".rim") || k === "spointr0.tga") keys.push(k);
+    if (
+      k.endsWith(".rim") ||
+      k === "spointr0.tga" ||
+      k === "redbar.tga" ||
+      k === "logload1.bmp" ||
+      k === "logload2.bmp"
+    ) {
+      keys.push(k);
+    }
   }
   for (const k of keys) {
     if (shell.localUiUrls.has(k)) continue;
@@ -675,6 +964,13 @@ function renderInstantActionPresets() {
   if (!dom.iaPresetsBody) return;
   const presets = shell.garage?.instant_presets || [];
   const selectedArena = dom.ddQuickArena?.value || currentArenaId();
+  const modeShort = {
+    killfest: "Kill Fest",
+    ctt: "Trout",
+    potato: "Potato",
+    scored: "Scored",
+    race: "Race",
+  };
   dom.iaPresetsBody.replaceChildren(
     ...presets.map((p) => {
       const tr = document.createElement("tr");
@@ -684,10 +980,18 @@ function renderInstantActionPresets() {
       const tdArena = document.createElement("td");
       tdArena.textContent = p.arena || "";
       const tdMode = document.createElement("td");
-      tdMode.textContent = dom.ddQuickMode?.value || "ctt";
+      const pMode = p.mode || "killfest";
+      const bots = Number.isFinite(Number(p.ai_bots)) ? Number(p.ai_bots) : 3;
+      const lim = Number(p.condition_limit) || 0;
+      tdMode.textContent = `${modeShort[pMode] || pMode}${lim ? ` (${lim})` : ""} · ${bots} AI`;
       tr.append(tdName, tdArena, tdMode);
       tr.addEventListener("click", () => {
         if (dom.ddQuickArena) dom.ddQuickArena.value = p.arena;
+        if (dom.ddQuickMode && p.mode) dom.ddQuickMode.value = p.mode;
+        if (dom.ddQuickBots && Number.isFinite(Number(p.ai_bots))) {
+          dom.ddQuickBots.value = String(Math.max(0, Math.min(7, Number(p.ai_bots))));
+        }
+        shell.quickConditionLimit = lim;
         if (dom.iaPresetDesc) dom.iaPresetDesc.textContent = p.description;
         renderInstantActionPresets();
       });
@@ -718,7 +1022,20 @@ async function loadVehiclesCatalog() {
     shell.tetris = new TetrisGarage({
       catalog: g,
       uiAssetUrl,
-      getCustomPaints: () => [...shell.overlay],
+      getCustomPaints: (car) => {
+        const out = [...shell.overlay];
+        const prefix = String(car?.vdf || "").slice(0, 3).toLowerCase();
+        if (prefix.length === 3 && shell.local?.index) {
+          for (const key of shell.local.index.keys()) {
+            const base = key.split("/").pop() || key;
+            if (base.startsWith(prefix) && base.endsWith(".tga")) {
+              const mid = base.slice(3, -4);
+              if (mid.length > 0 && /^\d+$/.test(mid)) out.push(base);
+            }
+          }
+        }
+        return out;
+      },
       onNavigate: (scr) => showDynaDyne(scr),
       onStateChange: (car, st) => {
         shell.selectedGarageVdf = car.vdf;
@@ -727,6 +1044,9 @@ async function loadVehiclesCatalog() {
       onEquipVdf: (vdfFile, vdfText, closeAfter) => {
         shell.selectedGarageVdf = vdfFile;
         shell.pendingCustomVdf = vdfText;
+        shell.mpUsingCustomVdf = true;
+        shell.mpPendingClearCustomVdf = false;
+        shell.mpSentVdfHash = "";
         if (dom.vehicleSelect) dom.vehicleSelect.value = vdfFile;
         if (shell.wasm?.apply_custom_vdf) {
           shell.wasm.apply_custom_vdf(vdfText);
@@ -748,12 +1068,8 @@ async function loadVehiclesCatalog() {
 function playTaurusPoetry() {
   if (shell.musicMuted || !shell.poetryClips.length) return;
   const pick = shell.poetryClips[Math.floor(Math.random() * shell.poetryClips.length)];
-  if (!shell.poetryAudio) {
-    shell.poetryAudio = new Audio();
-    shell.poetryAudio.volume = 0.85;
-  }
-  shell.poetryAudio.src = `${assetBaseUrl()}/assets/vo/${encodeURIComponent(pick)}`;
-  shell.poetryAudio.play().catch(() => {});
+  // Retail master.vol Poetry_Data sequence: Skye Request -> Taurus Poem -> Skye Thanks (or NotNow).
+  playPoetrySequence(pick, 0.85);
 }
 
 const DYNA_RIM_VARS = [
@@ -792,14 +1108,21 @@ const DYNA_RIM_VARS = [
 ];
 
 function updateMpScreenBg() {
-  if (!shell.hosted || !dom.ddScreenMp) return;
+  if ((!shell.hosted && !shell.local) || !dom.ddScreenMp) return;
   const connected = shell.mpWs?.readyState === WebSocket.OPEN;
   let bg = "smplbybg.rim";
+  let aiBg = "smphnaip.rim";
   if (connected) {
     const isHost = shell.mpPeerId != null && shell.mpPeerId === shell.mpHostPeerId;
     bg = isHost ? "smphngbg.rim" : "smpjngbg.rim";
+    aiBg = isHost ? "smphnaip.rim" : "smpjnaip.rim";
   }
   dom.ddScreenMp.style.backgroundImage = `url("${uiAssetUrl(bg)}")`;
+  const aiControls = document.getElementById("dd-mp-ai-controls");
+  if (aiControls) {
+    aiControls.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.68), rgba(6,11,17,0.78)), url("${uiAssetUrl(aiBg)}")`;
+    aiControls.style.backgroundSize = "100% 100%";
+  }
 }
 
 function applyDynaDyneSkins() {
@@ -818,11 +1141,45 @@ function applyDynaDyneSkins() {
   dom.ddScreenMain.style.backgroundImage = `url("${uiAssetUrl("smannbg.rim")}")`;
   if (dom.ddSplashBay) dom.ddSplashBay.style.backgroundImage = `url("${uiAssetUrl("smannwn.rim")}")`;
   if (dom.ddHeroArt) dom.ddHeroArt.style.backgroundImage = `url("${uiAssetUrl("smanstu2.rim")}")`;
-  if (dom.ddScreenInstant) dom.ddScreenInstant.style.backgroundImage = `url("${uiAssetUrl("siawbg01.rim")}")`;
+  if (dom.ddScreenInstant) {
+    dom.ddScreenInstant.style.backgroundImage = `url("${uiAssetUrl("siawbg01.rim")}")`;
+    const iaPresetsBay = document.getElementById("ia-presets-bay");
+    if (iaPresetsBay) {
+      iaPresetsBay.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.84)), url("${uiAssetUrl("sialbbg1.rim")}")`;
+      iaPresetsBay.style.backgroundSize = "100% 100%";
+    }
+    const iaSetupBay = document.getElementById("ia-setup-bay");
+    if (iaSetupBay) {
+      iaSetupBay.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.84)), url("${uiAssetUrl("siawbggs.rim")}")`;
+      iaSetupBay.style.backgroundSize = "100% 100%";
+    }
+  }
   updateMpScreenBg();
   if (dom.ddScreenHost) dom.ddScreenHost.style.backgroundImage = `url("${uiAssetUrl("smpgscbg.rim")}")`;
   dom.ddScreenGarage.style.backgroundImage = `url("${uiAssetUrl("svcwbg01.rim")}")`;
-  if (dom.ddScreenChassis) dom.ddScreenChassis.style.backgroundImage = `url("${uiAssetUrl("svcwbg01.rim")}")`;
+  const tgInfoBox = document.getElementById("tg-info-box");
+  if (tgInfoBox) {
+    tgInfoBox.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.72), rgba(6,11,17,0.82)), url("${uiAssetUrl("svcwbg02.rim")}")`;
+    tgInfoBox.style.backgroundSize = "100% 100%";
+  }
+  const tgCostBay = document.getElementById("tg-cost-bay");
+  if (tgCostBay) {
+    tgCostBay.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.84)), url("${uiAssetUrl("svcwbg03.rim")}")`;
+    tgCostBay.style.backgroundSize = "100% 100%";
+  }
+  if (dom.ddScreenChassis) {
+    dom.ddScreenChassis.style.backgroundImage = `url("${uiAssetUrl("smpchssbg.rim")}")`;
+    const pcVarBay = document.getElementById("pc-variant-bay");
+    if (pcVarBay) {
+      pcVarBay.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.84)), url("${uiAssetUrl("smselpbg.rim")}")`;
+      pcVarBay.style.backgroundSize = "100% 100%";
+    }
+  }
+  const mpNameField = document.getElementById("dd-mp-name");
+  if (mpNameField) {
+    mpNameField.style.backgroundImage = `linear-gradient(rgba(5,10,16,0.72), rgba(5,10,16,0.82)), url("${uiAssetUrl("smplstnm.rim")}")`;
+    mpNameField.style.backgroundSize = "100% 100%";
+  }
   if (dom.ddScreenRepaint) dom.ddScreenRepaint.style.backgroundImage = `url("${uiAssetUrl("sgvcrp01.rim")}")`;
   if (dom.ddScreenLost) {
     dom.ddScreenLost.style.backgroundImage = `url("${uiAssetUrl("smplbybg.rim")}")`;
@@ -831,11 +1188,44 @@ function applyDynaDyneSkins() {
     if (b1 && !b1.src) b1.src = uiAssetUrl("cftbik01.rim");
     if (b2 && !b2.src) b2.src = uiAssetUrl("cftbik02.rim");
   }
-  if (dom.ddScreenOptions) dom.ddScreenOptions.style.backgroundImage = `url("${uiAssetUrl("sopwnbg1.rim")}")`;
+  if (dom.ddScreenTrip) {
+    dom.ddScreenTrip.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.82)), url("${uiAssetUrl("sls2bx11.rim")}")`;
+    const chaptersBay = document.getElementById("trip-chapters-bay");
+    if (chaptersBay) {
+      chaptersBay.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.84)), url("${uiAssetUrl("sls2lbbg.rim")}")`;
+      chaptersBay.style.backgroundSize = "100% 100%";
+    }
+    const savesList = document.getElementById("trip-saves-list");
+    if (savesList) {
+      savesList.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.76), rgba(6,11,17,0.84)), url("${uiAssetUrl("sls1lbbg.rim")}")`;
+      savesList.style.backgroundSize = "100% 100%";
+    }
+  }
+  if (dom.ddScreenTraining) {
+    dom.ddScreenTraining.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.68), rgba(6,11,17,0.78)), url("${uiAssetUrl("stropbg1.rim")}")`;
+  }
+  if (dom.ddScreenOptions) {
+    dom.ddScreenOptions.style.backgroundImage = `url("${uiAssetUrl("sopwnbg1.rim")}")`;
+    const kbBay = document.getElementById("opt-kb-bay");
+    if (kbBay) {
+      kbBay.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.72), rgba(6,11,17,0.82)), url("${uiAssetUrl("sokeysbg.rim")}")`;
+      kbBay.style.backgroundSize = "100% 100%";
+    }
+  }
   const resConsole = dom.ddMatchResult?.querySelector(".dd-result-console");
   if (resConsole) {
     resConsole.style.backgroundImage = `linear-gradient(rgba(8,10,14,0.58), rgba(8,10,14,0.68)), url("${uiAssetUrl("smpstsbg.rim")}")`;
     resConsole.style.backgroundSize = "100% 100%";
+  }
+  const resStandings = dom.ddMatchResult?.querySelector(".dd-result-standings");
+  if (resStandings) {
+    resStandings.style.backgroundImage = `linear-gradient(rgba(5,10,16,0.72), rgba(5,10,16,0.82)), url("${uiAssetUrl("smpgrpls.rim")}")`;
+    resStandings.style.backgroundSize = "100% 100%";
+  }
+  const resChat = document.getElementById("dd-result-chat-wrap");
+  if (resChat) {
+    resChat.style.backgroundImage = `linear-gradient(rgba(5,10,16,0.76), rgba(5,10,16,0.84)), url("${uiAssetUrl("smplbych.rim")}")`;
+    resChat.style.backgroundSize = "100% 100%";
   }
 }
 
@@ -852,11 +1242,15 @@ function showDynaDyne(screenName) {
     chassis: dom.ddScreenChassis,
     repaint: dom.ddScreenRepaint,
     lost: dom.ddScreenLost,
+    trip: dom.ddScreenTrip,
+    training: dom.ddScreenTraining,
     options: dom.ddScreenOptions,
+    credits: dom.ddScreenCredits,
   };
   for (const [key, el] of Object.entries(screens)) {
     if (el) el.hidden = key !== screenName;
   }
+  if (screenName !== "credits") stopCreditsScreen();
   if (dom.ddQuickMode && dom.modeSelect) dom.ddQuickMode.value = dom.modeSelect.value;
   if (dom.ddMpMode && dom.modeSelect) dom.ddMpMode.value = dom.modeSelect.value;
   if (screenName === "mp") refreshLobbyRooms();
@@ -866,13 +1260,241 @@ function showDynaDyne(screenName) {
     if (dom.hostErr) dom.hostErr.textContent = "";
   }
   if (screenName === "instant") renderInstantActionPresets();
+  if (screenName === "trip") renderTripScreen();
+  if (screenName === "training") renderTrainingScreen();
+  if (screenName === "options") renderKeyConfigTable();
+  if (screenName === "credits") openCreditsScreen();
   if (screenName === "garage") shell.tetris?.renderCustomizer();
   if (screenName === "chassis") shell.tetris?.renderChassisScreen();
   if (screenName === "repaint") shell.tetris?.renderRepaintScreen();
+  syncMissionEscMenuBar();
   syncTouchControlsVisibility();
 }
 
+const creditsState = {
+  loaded: false,
+  paused: false,
+  rafId: 0,
+  lastTs: 0,
+  scrollY: 0,
+  audio: null,
+  audioBlobUrl: null,
+  resumedArenaMusic: false,
+};
+
+function parseRetailCreditHtml(rawText) {
+  const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let sizePx = 15;
+  let colorCss = "#eef5ff";
+  let bold = false;
+  for (const rawLine of lines) {
+    let line = rawLine;
+    if (/<E>/i.test(line)) {
+      out.push('<div style="height:22px;margin:10px auto;width:160px;border-bottom:1px solid rgba(255,190,59,0.28);"></div>');
+      continue;
+    }
+    const tagRe = /<(\/?)(t|p|c)(?::([^>]+))?>/gi;
+    let m;
+    while ((m = tagRe.exec(line)) !== null) {
+      const closing = m[1] === "/";
+      const kind = m[2].toLowerCase();
+      const val = (m[3] || "").trim();
+      if (kind === "t") {
+        bold = !closing && /bd|bold/i.test(val);
+      } else if (kind === "p") {
+        const pt = closing ? 14 : Number(val);
+        sizePx = Number.isFinite(pt) && pt > 0 ? Math.round(pt * 1.15) : 15;
+      } else if (kind === "c") {
+        if (closing) {
+          colorCss = "#eef5ff";
+        } else {
+          const rgb = val.split(",").map((n) => Math.max(0, Math.min(255, Number(n.trim()) || 0)));
+          if (rgb.length === 3) colorCss = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+        }
+      }
+    }
+    const text = line.replace(/<[^>]+>/g, "").trim();
+    if (!text) {
+      out.push('<div style="height:8px;"></div>');
+      continue;
+    }
+    const weight = bold || sizePx >= 20 ? 700 : 500;
+    const tracking = sizePx >= 24 ? "0.10em" : sizePx >= 20 ? "0.04em" : "0.02em";
+    out.push(
+      `<div style="font-size:${sizePx}px;line-height:1.38;font-weight:${weight};letter-spacing:${tracking};color:${colorCss};">${escapeHtml(text)}</div>`,
+    );
+  }
+  return out.join("");
+}
+
+function stopCreditsScreen() {
+  if (creditsState.rafId) {
+    cancelAnimationFrame(creditsState.rafId);
+    creditsState.rafId = 0;
+  }
+  if (creditsState.audio) {
+    try {
+      creditsState.audio.pause();
+      creditsState.audio.currentTime = 0;
+    } catch {}
+  }
+  if (creditsState.resumedArenaMusic && shell.musicAudio && !shell.musicMuted) {
+    shell.musicAudio.play().catch(() => {});
+  }
+  creditsState.resumedArenaMusic = false;
+}
+
+async function openCreditsScreen() {
+  if (dom.creditsStage) {
+    const bgUrl = `${assetBaseUrl()}/assets/ui/socredit.tga`;
+    dom.creditsStage.style.backgroundImage = `url("${bgUrl}")`;
+  }
+  if (!creditsState.loaded && dom.creditsRoll) {
+    try {
+      let text = "";
+      if (shell.local) {
+        const found = localRead(shell.local.index, "credit.txt");
+        if (found) {
+          text = new TextDecoder("windows-1252").decode(await readEntry(found.entry));
+        }
+      }
+      if (!text) {
+        const res = await fetch(`${assetBaseUrl()}/assets/file/credit.txt`);
+        if (res.ok) text = await res.text();
+      }
+      if (text) {
+        dom.creditsRoll.innerHTML = parseRetailCreditHtml(text);
+        creditsState.loaded = true;
+        if (dom.creditsStatus) {
+          dom.creditsStatus.textContent = "RETAIL CREDIT.TXT · SOCREDIT.TGA · CREDITS.WAV";
+        }
+      } else {
+        dom.creditsRoll.textContent = "Retail credit.txt not found in loaded game directory.";
+      }
+    } catch (err) {
+      dom.creditsRoll.textContent = `Could not load retail credit.txt (${err?.message || err}).`;
+    }
+  }
+  creditsState.paused = false;
+  creditsState.scrollY = 0;
+  if (dom.creditsScroll) dom.creditsScroll.scrollTop = 0;
+  if (dom.creditsToggle) dom.creditsToggle.textContent = "Pause Scroll";
+
+  // i82.ldl creditbox: executesound "credits.wav" (164s) -> engagesound "end.wav" (223s)
+  if (shell.musicAudio && !shell.musicAudio.paused) {
+    creditsState.resumedArenaMusic = true;
+    shell.musicAudio.pause();
+  }
+  const loadCreditsTrack = async (trackName) => {
+    if (!creditsState.audio) creditsState.audio = new Audio();
+    creditsState.audio.volume = Math.max(0, Math.min(1, shell.volMusic ?? 0.5));
+    if (creditsState.audioBlobUrl) {
+      URL.revokeObjectURL(creditsState.audioBlobUrl);
+      creditsState.audioBlobUrl = null;
+    }
+    if (shell.local) {
+      const found = localRead(shell.local.index, trackName);
+      if (!found) return false;
+      const bytes = await readEntry(found.entry);
+      creditsState.audioBlobUrl = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+      creditsState.audio.src = creditsState.audioBlobUrl;
+      return true;
+    }
+    if (shell.hosted) {
+      creditsState.audio.src = `${assetBaseUrl()}/assets/file/${trackName}`;
+      return true;
+    }
+    return false;
+  };
+  if (!shell.musicMuted) {
+    try {
+      const playlist = ["credits.wav", "end.wav"];
+      let idx = 0;
+      if (!creditsState.audio) creditsState.audio = new Audio();
+      creditsState.audio.loop = false;
+      creditsState.audio.onended = async () => {
+        if (!dom.ddScreenCredits || dom.ddScreenCredits.hidden || dom.ddOverlay?.hidden) return;
+        idx = (idx + 1) % playlist.length;
+        if (await loadCreditsTrack(playlist[idx])) {
+          creditsState.audio.currentTime = 0;
+          creditsState.audio.play().catch(() => {});
+        }
+      };
+      if (await loadCreditsTrack(playlist[0])) {
+        creditsState.audio.currentTime = 0;
+        creditsState.audio.play().catch(() => {});
+      }
+    } catch {}
+  }
+
+  creditsState.lastTs = performance.now();
+  const step = (ts) => {
+    if (!dom.ddScreenCredits || dom.ddScreenCredits.hidden || dom.ddOverlay?.hidden) {
+      creditsState.rafId = 0;
+      return;
+    }
+    const dt = Math.min(0.1, Math.max(0, (ts - creditsState.lastTs) / 1000));
+    creditsState.lastTs = ts;
+    if (!creditsState.paused && dom.creditsScroll) {
+      const maxScroll = Math.max(0, dom.creditsScroll.scrollHeight - dom.creditsScroll.clientHeight);
+      if (maxScroll > 0) {
+        creditsState.scrollY = dom.creditsScroll.scrollTop + dt * 32;
+        if (creditsState.scrollY >= maxScroll) creditsState.scrollY = 0;
+        dom.creditsScroll.scrollTop = creditsState.scrollY;
+      }
+    }
+    creditsState.rafId = requestAnimationFrame(step);
+  };
+  if (creditsState.rafId) cancelAnimationFrame(creditsState.rafId);
+  creditsState.rafId = requestAnimationFrame(step);
+}
+
+function syncMissionEscMenuBar() {
+  const bar = document.getElementById("dd-escmenu-bar");
+  const lbl = document.getElementById("dd-escmenu-label");
+  if (!bar) return;
+  const cur = (currentArenaId() || "").toLowerCase();
+  const inMp = shell.mpWs?.readyState === WebSocket.OPEN;
+  const activeMission =
+    Boolean(shell.wasm) &&
+    !inMp &&
+    /^[ta]\d/i.test(cur) &&
+    dom.modeSelect?.value !== "race";
+  bar.hidden = !activeMission;
+  if (activeMission && lbl) {
+    const ch = TRIP_CHAPTERS.find((c) => c.id === cur);
+    const title =
+      cur === "a01"
+        ? "Training Tape 1 — Driving Basics"
+        : cur === "a02"
+          ? "Training Tape 2 — Weapons & You"
+          : ch
+            ? ch.title
+            : "Active Mission";
+    lbl.textContent = `ESCMENU — ${cur.toUpperCase()}: ${title}`;
+  }
+}
+
+function restartActiveMission() {
+  const cur = (currentArenaId() || "").toLowerCase();
+  if (!/^[ta]\d/i.test(cur)) return;
+  if (cur === "a01" || cur === "a02") {
+    launchTripMission(cur, {
+      flow: "training",
+      vehicle: cur === "a01" ? "pergen01.vdf" : "a02car.vdf",
+    });
+    return;
+  }
+  const ch = TRIP_CHAPTERS.find((c) => c.id === cur);
+  launchTripMission(cur, {
+    flow: "trip",
+    vehicle: ch?.vehicle || "usercar.vdf",
+  });
+}
+
 function hideDynaDyne() {
+  stopCreditsScreen();
   if (dom.ddOverlay) dom.ddOverlay.hidden = true;
   dom.canvas?.focus();
   syncTouchControlsVisibility();
@@ -1012,6 +1634,12 @@ function appendLobbyChat(sender, text) {
     dom.ddChatLog.appendChild(line);
     dom.ddChatLog.scrollTop = dom.ddChatLog.scrollHeight;
   }
+  if (dom.ddResultChatLog) {
+    const line = document.createElement("div");
+    line.textContent = `[${sender}] ${text}`;
+    dom.ddResultChatLog.appendChild(line);
+    dom.ddResultChatLog.scrollTop = dom.ddResultChatLog.scrollHeight;
+  }
   if (dom.ingameChatLines) {
     const hudLine = document.createElement("div");
     hudLine.className = "ingame-chat-line";
@@ -1052,11 +1680,13 @@ function makeTeamBadge(team) {
 }
 
 function syncTeamSelectors(team) {
-  const clamped = Math.max(1, Math.min(4, Number(team) || 1));
+  const num = Number(team);
+  const clamped = num === 0 ? 0 : Math.max(1, Math.min(4, num || 1));
   shell.mpTeam = clamped;
   const val = String(clamped);
   if (dom.teamSelect && dom.teamSelect.value !== val) dom.teamSelect.value = val;
   if (dom.ddMpTeam && dom.ddMpTeam.value !== val) dom.ddMpTeam.value = val;
+  syncTopBarMissionControls();
 }
 
 function setLocalTeam(team, notifyServer = true) {
@@ -1072,6 +1702,7 @@ function setLocalTeam(team, notifyServer = true) {
 function updateMatchResultControls() {
   if (!dom.ddResultRematch || !dom.ddResultStatus) return;
   const inMp = shell.mpWs?.readyState === WebSocket.OPEN;
+  if (dom.ddResultChatWrap) dom.ddResultChatWrap.hidden = !inMp;
   if (inMp) {
     const isHost = shell.mpPeerId != null && shell.mpPeerId === shell.mpHostPeerId;
     dom.ddResultRematch.disabled = !isHost;
@@ -1094,12 +1725,16 @@ function hideMatchResult() {
 }
 
 function resolveResultDriverName(entry) {
-  if (entry?.name) return entry.name;
-  if (entry?.player_name) return entry.player_name;
   const vid = entry?.vid ?? entry?.vehicle_id;
+  const botTag =
+    vid != null && isRoomBot(vid)
+      ? ` [BOT·${["E", "M", "H"][shell.mpAiDifficulty] || "M"}]`
+      : "";
+  if (entry?.name) return `${entry.name}${botTag}`;
+  if (entry?.player_name) return `${entry.player_name}${botTag}`;
   if (vid != null) {
     if (vid === shell.mpPeerId || vid === 0) return shell.mpName;
-    if (isRoomBot(vid)) return shell.mpBotNames.get(vid) || `AI #${vid - FIRST_BOT_ID + 1}`;
+    if (isRoomBot(vid)) return `${shell.mpBotNames.get(vid) || `AI #${vid - FIRST_BOT_ID + 1}`}${botTag}`;
     const peer = shell.mpPeers.get(vid);
     if (peer?.name) return peer.name;
     return `Driver #${vid}`;
@@ -1127,9 +1762,17 @@ function showMatchResult(payload = {}) {
     return (b.score || 0) - (a.score || 0) || (b.kills || 0) - (a.kills || 0);
   });
 
+  const RETAIL_COND_PLURAL = {
+    scored: "Score",
+    killfest: "Kills",
+    potato: "Points",
+    ctt: "Captures",
+    race: "Laps",
+  };
   if (dom.ddResultMeta) {
     const gname = shell.mpRoomName || arena;
-    dom.ddResultMeta.textContent = `${gname}'s Game Results · ${(MODE_LABELS[mode] || mode).toUpperCase()} (${arena})`;
+    const condWord = RETAIL_COND_PLURAL[mode] || "Score";
+    dom.ddResultMeta.textContent = `${gname}'s Game Results · The condition to win was based on number of ${condWord} (${arena})`;
   }
 
   let winnerText = "";
@@ -1153,13 +1796,31 @@ function showMatchResult(payload = {}) {
       winnerText = `Winner: ${teamMeta(bestTeams[0]).label} Team won with ${bestScore}`;
     } else if (bestScore > 0) {
       winnerText = "It's a tie game!!";
+    } else {
+      winnerText = "There was no winner";
     }
   } else if (sortedScores.length) {
-    winnerText = `Winner: ${resolveResultDriverName(sortedScores[0])}`;
+    const metric = (s) =>
+      mode === "race"
+        ? (s.laps || 0) * 1000 + (s.next_checkpoint || 0)
+        : mode === "scored"
+          ? s.cash || 0
+          : mode === "potato"
+            ? s.wins || 0
+            : s.score || 0;
+    const topVal = metric(sortedScores[0]);
+    const secondVal = sortedScores.length > 1 ? metric(sortedScores[1]) : null;
+    if (secondVal !== null && topVal === secondVal) {
+      winnerText = topVal > 0 ? "It's a tie game!!" : "There was no winner";
+    } else if (topVal > 0 || sortedScores.length === 1) {
+      winnerText = `Winner: ${resolveResultDriverName(sortedScores[0])}`;
+    } else {
+      winnerText = "There was no winner";
+    }
   }
   if (!winnerText) {
     const cleanBanner = String(payload.banner || "").replace(/^MATCH OVER\s*\|?\s*/i, "").trim();
-    winnerText = cleanBanner || "MATCH OVER";
+    winnerText = cleanBanner || "There was no winner";
   }
   if (dom.ddResultWinner) dom.ddResultWinner.textContent = winnerText;
 
@@ -1235,7 +1896,7 @@ function showMatchResult(payload = {}) {
             );
           } else if (mode === "scored") {
             cells.push(
-              element("td", `$${Number(s.cash || 0).toLocaleString()}`),
+              element("td", `$${Number(s.cash || 0).toFixed(2)}`),
               element("td", `${s.kills || 0} / ${s.deaths || 0}`),
             );
           } else if (mode === "potato") {
@@ -1389,9 +2050,10 @@ function switchArena(id) {
   if (!id) return;
   hideMatchResult();
   const url = new URL(location.href);
+  url.searchParams.delete("arena");
   url.searchParams.set("level", id);
   history.replaceState(null, "", url);
-  renderArenaSelect();
+  renderArenaSelect(id);
   dom.canvas.focus();
   shell.wasm?.switch_arena(id);
   startArenaMusic(id);
@@ -1402,10 +2064,12 @@ function trackNumberForArena(arenaId) {
   const found = shell.arenas.find((a) => a.id === arenaId);
   const raw = found?.music_track;
   if (Number.isInteger(raw) && raw >= 2 && raw <= 11) return raw;
-  // Exact retail m01..m15.msa Music_Track values (verified from i82.zfs)
+  // Exact retail m01..m15 & t03..t23 .msa Music_Track values (verified from i82.zfs)
   const fallback = {
     m01: 5, m02: 6, m03: 2, m04: 4, m05: 9, m06: 3, m07: 10, m08: 7,
     m09: 4, m10: 8, m11: 2, m12: 3, m13: 10, m14: 10, m15: 5,
+    t03: 4, t04: 6, t05: 3, t06: 9, t07: 7, t08: 2, t09: 5, t11: 6,
+    t14: 9, t16: 8, t17: 5, t21: 10, t23: 5,
   };
   return fallback[arenaId] ?? 2;
 }
@@ -1465,10 +2129,14 @@ function setMuted(muted) {
     if (muted) shell.poetryAudio.pause();
   }
   if (muted) {
+    stopLoopVoice("skid");
     stopLoopVoice("weaponLoop");
     stopLoopVoice("roadNoise");
     stopLoopVoice("ambient");
+    stopLoopVoice("sticky");
     stopLoopVoice("siren");
+    stopLoopVoice("fireLoop");
+    stopLoopVoice("stallLoop");
   }
   if (dom.ddAudioPill) dom.ddAudioPill.textContent = muted ? "MUTED" : "ON";
   shell.wasm?.set_audio_muted(muted);
@@ -1514,6 +2182,28 @@ async function launchLostFeaturesMod() {
           );
         const bytes = new TextEncoder().encode(patched);
         addOverlayFile("m07a.msa", bytes);
+        if (!shell.arenas.some((a) => a.id.toLowerCase() === "m07a")) {
+          shell.arenas.push({
+            id: "m07a",
+            description: "Lost Terrain: Construction Site Alt (m07a.mrm)",
+            is_custom: true,
+            music_track: 10,
+          });
+          shell.arenas.sort(byArena);
+        }
+        // Clone retail Construction Site radar map + texture into overlay so m07a gets a real
+        // radar map with zero 404s.
+        for (const ext of ["map", "tga"]) {
+          let raw = null;
+          if (shell.local) {
+            const found = localRead(shell.local.index, `m07.${ext}`);
+            if (found) raw = await readEntry(found.entry);
+          } else if (shell.hosted) {
+            const res = await fetch(`${assetBaseUrl()}/assets/file/m07.${ext}`);
+            if (res.ok) raw = new Uint8Array(await res.arrayBuffer());
+          }
+          if (raw) addOverlayFile(`m07a.${ext}`, raw);
+        }
       } else {
         arena = "m10";
       }
@@ -1525,9 +2215,18 @@ async function launchLostFeaturesMod() {
   if (dom.modeSelect) dom.modeSelect.value = mode;
   shell.wasm?.set_game_mode?.(mode);
   shell.wasm?.set_team_count?.(0);
-  shell.wasm?.set_solo_ai_config?.(bots, 1);
+  shell.wasm?.set_solo_ai_config?.(bots, shell.difficultyLevel ?? 1);
   if (arena) switchArena(arena);
+  shell.pendingCustomVdf = null;
+  shell.mpUsingCustomVdf = false;
+  shell.mpPendingClearCustomVdf = false;
   shell.wasm?.set_player_vehicle?.(vdf);
+  if (dom.vehicleSelect) {
+    const low = String(vdf).toLowerCase();
+    if ([...dom.vehicleSelect.options].some((o) => o.value.toLowerCase() === low)) {
+      dom.vehicleSelect.value = low;
+    }
+  }
   if (statusEl) {
     statusEl.textContent = `Lost Features active: ${vdf} on ${arena}.msa (${restoreAudio ? "cut DLL audio + wfx_burn ON" : "strict stock audio"})`;
   }
@@ -1572,8 +2271,8 @@ function toggleMultiplayer(opts = null) {
         arena: opts?.arena || currentArenaId(),
         mode: opts?.mode || dom.modeSelect?.value || "ctt",
         vehicle: dom.vehicleSelect?.value || "litstock.vdf",
-        custom_vdf: shell.tetris ? shell.tetris.buildVdfText() : undefined,
-        paint: shell.tetris?.state?.paint || undefined,
+        custom_vdf: shell.mpUsingCustomVdf && shell.tetris ? shell.tetris.buildVdfText() : undefined,
+        paint: shell.mpUsingCustomVdf ? (shell.tetris?.state?.paint || undefined) : undefined,
       }),
     );
     dom.mpToggle.textContent = "Leave MP";
@@ -1581,6 +2280,7 @@ function toggleMultiplayer(opts = null) {
     renderMpRoster();
     refreshLobbyRooms();
     shell.mpSentVdfHash = "";
+    shell.mpPendingClearCustomVdf = false;
     shell.mpPingTick = 0;
     shell.mpRttMs = null;
     shell.mpTimer = window.setInterval(() => {
@@ -1600,10 +2300,31 @@ function toggleMultiplayer(opts = null) {
           } else {
             delete pose.bots;
           }
-          const vdfTxt = shell.tetris ? shell.tetris.buildVdfText() : "";
-          const sendVdf = vdfTxt && vdfTxt !== shell.mpSentVdfHash ? vdfTxt : undefined;
-          if (sendVdf) shell.mpSentVdfHash = vdfTxt;
-          const paint = shell.tetris?.state?.paint || pose.paint || "";
+          let sendVdf;
+          let paint;
+          if (shell.mpPendingClearCustomVdf) {
+            sendVdf = "";
+            shell.mpPendingClearCustomVdf = false;
+            shell.mpSentVdfHash = "";
+            const stockVeh = (dom.vehicleSelect?.value || "litstock.vdf").trim().toLowerCase();
+            pose.vehicle = stockVeh;
+            paint = "";
+          } else if (shell.mpUsingCustomVdf && shell.tetris) {
+            const vdfTxt = shell.tetris.buildVdfText();
+            if (vdfTxt && vdfTxt !== shell.mpSentVdfHash) {
+              sendVdf = vdfTxt;
+              shell.mpSentVdfHash = vdfTxt;
+            }
+            paint = shell.tetris.state?.paint || pose.paint || "";
+          } else {
+            const stockVeh = (dom.vehicleSelect?.value || "litstock.vdf").trim().toLowerCase();
+            if (String(pose.vehicle || "").toLowerCase().startsWith("custom_")) {
+              pose.vehicle = stockVeh;
+              paint = "";
+            } else {
+              paint = pose.paint || "";
+            }
+          }
           ws.send(JSON.stringify({ type: "state", ...pose, paint, custom_vdf: sendVdf, ping_ms: shell.mpRttMs || 0 }));
         } catch {}
       }
@@ -1625,6 +2346,8 @@ function toggleMultiplayer(opts = null) {
               if (shell.mpPeerId && shell.mpPeerId === shell.mpHostPeerId) {
                 ws.send(JSON.stringify(ev));
               }
+            } else if (ev.type === "mission_result") {
+              handleMissionResult(ev);
             } else if (ev.type === "match_over" || ev.type === "match_ended") {
               if (!shell.matchOverShown) showMatchResult(ev);
             } else if (
@@ -1653,21 +2376,58 @@ function toggleMultiplayer(opts = null) {
     }
     const upsert = (peer, bot = false) => {
       if (!peer || peer.peer_id === shell.mpPeerId) return;
-      const prev = shell.mpPeers.get(peer.peer_id) || {};
+      const incomingGen = !bot && Number.isFinite(Number(peer.conn_gen)) ? Number(peer.conn_gen) : 0;
+      const knownGen = !bot ? (shell.mpPeerConnGens?.get(peer.peer_id) || 0) : 0;
+      if (!bot && incomingGen > 0 && knownGen > 0 && incomingGen < knownGen) {
+        return;
+      }
+      const genAdvanced = !bot && incomingGen > 0 && incomingGen > knownGen;
+      if (genAdvanced) {
+        if (!shell.mpPeerConnGens) shell.mpPeerConnGens = new Map();
+        shell.mpPeerConnGens.set(peer.peer_id, incomingGen);
+        shell.mpPeerVdfs?.delete(peer.peer_id);
+        shell.wasm?.set_remote_peer_conn_gen?.(peer.peer_id, incomingGen);
+      }
+      const activeGen = incomingGen || knownGen;
+      const prev = genAdvanced ? {} : (shell.mpPeers.get(peer.peer_id) || {});
+      const incomingVeh = String(peer.vehicle || "").trim().toLowerCase();
+      const prevVeh = String(prev.vehicle || "").trim().toLowerCase();
+      const explicitClear = !bot && peer.custom_vdf === "";
+      const stockVehicleChanged =
+        !bot &&
+        !peer.custom_vdf &&
+        Boolean(incomingVeh) &&
+        Boolean(prevVeh) &&
+        incomingVeh !== prevVeh &&
+        !incomingVeh.startsWith("remote_") &&
+        !incomingVeh.startsWith("custom_");
+      const clearedCustom = explicitClear || stockVehicleChanged || (genAdvanced && !peer.custom_vdf);
       const merged = {
         ...prev,
         ...peer,
         peer_id: peer.peer_id,
+        conn_gen: activeGen,
         name: peer.name || prev.name || `Driver-${peer.peer_id}`,
         team: typeof peer.team === "number" ? peer.team : (prev.team ?? 2),
         vehicle: peer.vehicle || prev.vehicle || "litstock.vdf",
-        paint: peer.paint || prev.paint || "",
+        paint: clearedCustom
+          ? (peer.paint || "")
+          : (typeof peer.paint === "string" ? peer.paint : (prev.paint || "")),
         pos: peer.pos || prev.pos || [2048, 10, 2048],
         rot: peer.rot || prev.rot || [0, 0, 0, 1],
         vel: peer.vel || prev.vel || [0, 0, 0],
         ping_ms: typeof peer.ping_ms === "number" ? peer.ping_ms : (prev.ping_ms || 0),
         ready: typeof peer.ready === "boolean" ? peer.ready : Boolean(prev.ready),
       };
+      if (clearedCustom) {
+        delete merged.custom_vdf;
+        shell.mpPeerVdfs?.delete(merged.peer_id);
+        if (shell.wasm?.clear_remote_custom_vdf_gen) {
+          shell.wasm.clear_remote_custom_vdf_gen(merged.peer_id, activeGen);
+        } else {
+          shell.wasm?.clear_remote_custom_vdf?.(merged.peer_id);
+        }
+      }
       if (bot) shell.mpBotNames.set(peer.peer_id, merged.name);
       else shell.mpPeers.set(peer.peer_id, merged);
       const pedPos = merged.ped_pos || merged.pos;
@@ -1699,10 +2459,25 @@ function toggleMultiplayer(opts = null) {
       if (merged.custom_vdf && shell.mpPeerVdfs?.get(merged.peer_id) !== merged.custom_vdf) {
         if (!shell.mpPeerVdfs) shell.mpPeerVdfs = new Map();
         shell.mpPeerVdfs.set(merged.peer_id, merged.custom_vdf);
-        shell.wasm?.apply_remote_custom_vdf?.(merged.peer_id, merged.custom_vdf);
+        if (shell.wasm?.apply_remote_custom_vdf_gen) {
+          shell.wasm.apply_remote_custom_vdf_gen(merged.peer_id, activeGen, merged.custom_vdf);
+        } else {
+          shell.wasm?.apply_remote_custom_vdf?.(merged.peer_id, merged.custom_vdf);
+        }
       }
       shell.wasm?.set_mp_status(`MP: ${shell.mpPeers.size + 1} PLAYERS`);
       renderMpRoster();
+    };
+    const replayPeerCustomVdfs = () => {
+      if (!shell.mpPeerVdfs) return;
+      for (const [pid, vdfText] of shell.mpPeerVdfs.entries()) {
+        const gen = shell.mpPeerConnGens?.get(pid) || 0;
+        if (shell.wasm?.apply_remote_custom_vdf_gen) {
+          shell.wasm.apply_remote_custom_vdf_gen(pid, gen, vdfText);
+        } else {
+          shell.wasm?.apply_remote_custom_vdf?.(pid, vdfText);
+        }
+      }
     };
     const syncMatch = (arena, mode) => {
       if (mode && dom.modeSelect) {
@@ -1717,6 +2492,7 @@ function toggleMultiplayer(opts = null) {
         history.replaceState(null, "", url);
         renderArenaSelect();
         shell.wasm?.switch_arena(arena);
+        replayPeerCustomVdfs();
         startArenaMusic(arena);
       }
     };
@@ -1761,11 +2537,6 @@ function toggleMultiplayer(opts = null) {
       shell.mpTeamCount = msg.team_count || 0;
       shell.wasm?.set_mp_peer_id?.(msg.peer_id);
       syncMpAi(msg);
-      if (!isMpHost()) {
-        for (const bot of msg.bots || []) {
-          if (isRoomBot(bot.peer_id)) upsert(bot, true);
-        }
-      }
       shell.mpReady = false;
       shell.mpRoomName = msg.room_name || msg.room;
       if (typeof msg.team === "number") {
@@ -1792,6 +2563,11 @@ function toggleMultiplayer(opts = null) {
         syncMatch(msg.arena, msg.mode);
         shell.wasm?.set_team_count?.(shell.mpTeamCount);
         for (const peer of msg.peers || []) upsert(peer);
+        if (!isMpHost()) {
+          for (const bot of msg.bots || []) {
+            if (isRoomBot(bot.peer_id)) upsert(bot, true);
+          }
+        }
         for (const pid of msg.broken_props || []) shell.wasm?.apply_remote_prop_broken(pid, 0, 4, 14);
         // N5: replay live hazards (mines, oil/fire trails) with exact remaining TTL for late joiners
         for (const h of msg.active_hazards || []) {
@@ -1814,12 +2590,33 @@ function toggleMultiplayer(opts = null) {
       shell.mpHostPeerId = msg.host_peer_id;
       syncMpAi();
       if (shell.mpPeerId === shell.mpHostPeerId) {
-        appendLobbyChat("System", "You are now the authoritative room host.");
+        // Retail strings.ldl exact host-migration notice
+        appendLobbyChat("System", "You have become the host of this game");
       }
       renderMpRoster();
       if (shell.matchOverShown) updateMatchResultControls();
     } else if (msg.type === "peer_joined" || msg.type === "peer_state") {
+      const incomingGen = Number.isFinite(Number(msg.peer?.conn_gen)) ? Number(msg.peer.conn_gen) : 0;
+      const knownGen = msg.peer ? (shell.mpPeerConnGens?.get(msg.peer.peer_id) || 0) : 0;
+      const isStalePacket = incomingGen > 0 && knownGen > 0 && incomingGen < knownGen;
+      const isNewPeer =
+        msg.type === "peer_joined" &&
+        msg.peer &&
+        !isStalePacket &&
+        msg.peer.peer_id !== shell.mpPeerId &&
+        !shell.mpPeers.has(msg.peer.peer_id);
+      if (msg.type === "peer_joined" && msg.peer && !isStalePacket && !msg.peer.custom_vdf) {
+        shell.mpPeerVdfs?.delete(msg.peer.peer_id);
+        if (shell.wasm?.clear_remote_custom_vdf_gen) {
+          shell.wasm.clear_remote_custom_vdf_gen(msg.peer.peer_id, incomingGen || knownGen);
+        } else {
+          shell.wasm?.clear_remote_custom_vdf?.(msg.peer.peer_id);
+        }
+      }
       upsert(msg.peer);
+      if (isNewPeer) {
+        appendLobbyChat("System", `${msg.peer.name || `Driver-${msg.peer.peer_id}`} entered the game`);
+      }
       // Shadows are never human members, ready voters, kick targets or host candidates.
       if (!isMpHost() && msg.peer?.peer_id === shell.mpHostPeerId) {
         for (const bot of msg.bots || []) {
@@ -1901,10 +2698,14 @@ function toggleMultiplayer(opts = null) {
       }
       syncRoomMod(msg.mod_file);
     } else if (msg.type === "peer_left") {
+      const leaving = shell.mpPeers.get(msg.peer_id);
       shell.mpPeers.delete(msg.peer_id);
       shell.mpPeerVdfs?.delete(msg.peer_id);
       shell.wasm?.remove_remote_peer(msg.peer_id);
       shell.wasm?.set_mp_status(`MP: ${shell.mpPeers.size + 1} PLAYERS`);
+      if (leaving) {
+        appendLobbyChat("System", `${leaving.name || `Driver-${msg.peer_id}`} left the game`);
+      }
       renderMpRoster();
     } else if (msg.type === "peer_team_changed") {
       if (msg.peer_id === shell.mpPeerId) {
@@ -1933,7 +2734,7 @@ function toggleMultiplayer(opts = null) {
     } else if (msg.type === "pong") {
       if (typeof msg.ts_ms === "number") {
         shell.mpRttMs = Math.max(1, Math.round(Date.now() - msg.ts_ms));
-        const rttTag = ` · ${shell.mpRttMs}ms`;
+        const rttTag = ` | ${shell.mpRttMs}ms`;
         shell.wasm?.set_mp_status(`MP: ${shell.mpRoomName} (${shell.mpPeers.size + 1}${rttTag})`);
         shell.wasm?.set_local_ping_ms?.(shell.mpRttMs);
         renderMpRoster();
@@ -1957,6 +2758,10 @@ function toggleMultiplayer(opts = null) {
         shell.wasm?.set_team_count?.(msg.team_count);
       }
       syncMpAi(msg);
+      if (shell.mpPeerId != null && shell.mpPeerId !== shell.mpHostPeerId) {
+        // Retail strings.ldl exact host-setup change notice
+        appendLobbyChat("System", "Attention! Host changed game setup");
+      }
       renderMpRoster();
       refreshLobbyRooms();
     } else if (msg.type === "match_restarted") {
@@ -1978,6 +2783,8 @@ function toggleMultiplayer(opts = null) {
         history.replaceState(null, "", url);
         renderArenaSelect();
         shell.wasm?.switch_arena?.(targetArena);
+        syncMpAi();
+        replayPeerCustomVdfs();
         startArenaMusic(targetArena);
       }
       renderMpRoster();
@@ -2002,14 +2809,21 @@ function toggleMultiplayer(opts = null) {
         history.replaceState(null, "", url);
         renderArenaSelect();
         shell.wasm?.switch_arena?.(targetArena);
+        syncMpAi();
+        replayPeerCustomVdfs();
         startArenaMusic(targetArena);
       }
       renderMpRoster();
-      appendLobbyChat("System", "Host launched the match — rolling out!");
+      const gname = shell.mpRoomName || targetArena || "Game";
+      const launchMsg = shell.mpPeerId != null && shell.mpPeerId === shell.mpHostPeerId
+        ? `You have launched the ${gname}`
+        : `Host launched ${gname}`;
+      appendLobbyChat("System", launchMsg);
       dom.canvas?.focus();
     } else if (msg.type === "kicked") {
       if (msg.peer_id === shell.mpPeerId) {
-        const reason = msg.reason || "The host has kicked you from the game.";
+        const gname = shell.mpRoomName || "Game";
+        const reason = msg.reason || `Sorry, host has kicked you out of ${gname}`;
         if (dom.ddMpErr) dom.ddMpErr.textContent = reason;
         appendLobbyChat("System", reason);
         showDynaDyne("mp");
@@ -2027,7 +2841,12 @@ function toggleMultiplayer(opts = null) {
   });
 
   const disconnect = () => {
-    if (shell.mpWs === ws) leaveMultiplayer();
+    if (shell.mpWs === ws) {
+      const lostMsg = "Your connection to the game was lost!";
+      if (dom.ddMpErr) dom.ddMpErr.textContent = lostMsg;
+      appendLobbyChat("System", lostMsg);
+      leaveMultiplayer();
+    }
   };
   ws.addEventListener("close", disconnect);
   ws.addEventListener("error", disconnect);
@@ -2049,12 +2868,16 @@ function leaveMultiplayer() {
   }
   shell.mpPeers.clear();
   shell.mpPeerVdfs?.clear();
+  shell.mpPeerConnGens?.clear();
+  shell.mpPendingClearCustomVdf = false;
+  shell.mpSentVdfHash = "";
   if (shell.mpPeerId != null) shell.wasm?.set_mp_peer_id?.(0);
   shell.mpBotNames.clear();
   shell.mpAiBots = 0;
   shell.mpAiDifficulty = 1;
   shell.mpMaxPlayers = 8;
   shell.mpTeamCount = 0;
+  if (shell.mpTeam === 0) shell.mpTeam = 1;
   shell.mpPeerId = null;
   shell.mpHostPeerId = null;
   shell.mpReady = false;
@@ -2062,6 +2885,7 @@ function leaveMultiplayer() {
   shell.tetris?.setRoomRules?.(null);
   if (dom.mpToggle) dom.mpToggle.textContent = "Join MP";
   shell.wasm?.set_mp_status("SOLO + BOTS");
+  syncTopBarMissionControls(currentArenaId());
   renderMpRoster();
   if (shell.matchOverShown) updateMatchResultControls();
 }
@@ -2081,6 +2905,8 @@ function startSoloEventPoll() {
             const msg = `Arena load failed (${ev.level || "custom"}): ${ev.error || "unknown error"}`;
             if (dom.overlayStatus) dom.overlayStatus.textContent = msg;
             appendLobbyChat("System", msg);
+          } else if (ev.type === "mission_result") {
+            handleMissionResult(ev);
           } else if (ev.type === "mode_sync" && ev.match_over && !shell.matchOverShown) {
             showMatchResult(ev);
           } else if ((ev.type === "match_over" || ev.type === "match_ended") && !shell.matchOverShown) {
@@ -2278,6 +3104,52 @@ export async function readEntry(entry) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+function parseLocalIgamesCfg(bytes) {
+  if (!bytes || bytes.length < 96) return [];
+  const dec = new TextDecoder("latin1");
+  const cstr = (slice) => {
+    const z = slice.indexOf(0);
+    return dec.decode(z >= 0 ? slice.subarray(0, z) : slice).trim();
+  };
+  const modeMap = ["scored", "killfest", "potato", "ctt", "race"];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out = [];
+  let off = 0;
+  while (off + 96 <= bytes.length && bytes[off] === 0x5f) {
+    const userLen = bytes[off + 95];
+    const recEnd = off + 96 + userLen;
+    if (recEnd > bytes.length) break;
+    const hdrMax = bytes[off + 17];
+    const name = cstr(bytes.subarray(off + 23, off + 95));
+    const user = bytes.subarray(off + 96, recEnd);
+    const descNul = user.indexOf(0);
+    if (descNul < 0 || user.length - (descNul + 1) < 52) break;
+    const description = dec.decode(user.subarray(0, descNul)).trim();
+    const tailOff = off + 96 + descNul + 1;
+    const mode = modeMap[bytes[tailOff]] || "killfest";
+    const maxPlayers = Math.max(2, Math.min(8, Math.max(dv.getUint32(tailOff + 5, true), hdrMax)));
+    const conditionLimit = dv.getUint32(tailOff + 9, true);
+    const timeLimitMin = dv.getUint32(tailOff + 13, true);
+    const arena = cstr(bytes.subarray(tailOff + 47, recEnd)).toLowerCase().replace(/\.msa$/i, "");
+    if (name && arena) {
+      const idx = out.length;
+      out.push({
+        name,
+        description,
+        arena,
+        mode,
+        max_players: maxPlayers,
+        ai_bots: Math.max(0, maxPlayers - 1),
+        condition_limit: conditionLimit,
+        time_limit_min: timeLimitMin,
+        ais_file: `ais${String(idx).padStart(2, "0")}.cfg`,
+      });
+    }
+    off = recEnd;
+  }
+  return out;
+}
+
 async function pickLocalFolder() {
   let root;
   try {
@@ -2309,6 +3181,20 @@ async function pickLocalFolder() {
     return;
   }
   shell.local = { ...source, arenas };
+  const igFound = localRead(shell.local.index, "igames.cfg");
+  if (igFound) {
+    const localPresets = parseLocalIgamesCfg(await readEntry(igFound.entry));
+    if (localPresets.length) {
+      shell.garage = shell.garage || {};
+      shell.garage.instant_presets = localPresets;
+      renderInstantActionPresets();
+    }
+  }
+  const subFound = localRead(shell.local.index, "subtitle.txt");
+  if (subFound) {
+    const subBytes = await readEntry(subFound.entry);
+    loadSubtitleText(new TextDecoder("latin1").decode(subBytes));
+  }
   await prewarmLocalUiAssets();
   applyDynaDyneSkins();
   renderAssetSource();
@@ -2399,6 +3285,10 @@ async function overlayDropped(dataTransfer) {
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
     addOverlayFile(name, bytes);
+    if (name === "subtitle.txt") {
+      const count = loadSubtitleText(new TextDecoder("latin1").decode(bytes));
+      renderOverlayStatus(`(loaded ${count} VO subtitles from subtitle.txt)`);
+    }
     if (shell.mpWs?.readyState === WebSocket.OPEN && shell.hosted) {
       const headers = shell.mpModToken ? { "X-I82-Mod-Token": shell.mpModToken } : {};
       modUploads.push(
@@ -2839,14 +3729,56 @@ function wireUi() {
   dom.modeSelect.addEventListener("change", () => {
     const mode = dom.modeSelect.value;
     shell.wasm?.set_game_mode(mode);
+    syncTopBarMissionControls(currentArenaId());
     dom.canvas.focus();
     sendMpMatch(currentArenaId(), mode);
   });
   dom.menuToggle.addEventListener("click", () => {
-    if (dom.ddOverlay.hidden) showDynaDyne("main");
-    else hideDynaDyne();
+    if (dom.ddOverlay.hidden) {
+      showDynaDyne(shell.activeFlow === "training" ? "training" : shell.activeFlow === "trip" ? "trip" : "main");
+    } else {
+      hideDynaDyne();
+    }
   });
   if (dom.ddMpName) dom.ddMpName.value = shell.mpName;
+  dom.creditsToggle?.addEventListener("click", () => {
+    creditsState.paused = !creditsState.paused;
+    if (dom.creditsToggle) {
+      dom.creditsToggle.textContent = creditsState.paused ? "Resume Scroll" : "Pause Scroll";
+    }
+  });
+  dom.creditsTop?.addEventListener("click", () => {
+    creditsState.scrollY = 0;
+    if (dom.creditsScroll) dom.creditsScroll.scrollTop = 0;
+  });
+  // Retail i82.ldl importpaintjobwindow: direct .TGA file picker inside Repaint Shop
+  const rpImportBtn = document.getElementById("rp-key-import");
+  const rpImportInput = document.getElementById("rp-import-tga");
+  rpImportBtn?.addEventListener("click", () => rpImportInput?.click());
+  rpImportInput?.addEventListener("change", async () => {
+    const file = rpImportInput.files?.[0];
+    rpImportInput.value = "";
+    if (!file || !/\.tga$/i.test(file.name)) return;
+    const key = file.name.toLowerCase();
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    addOverlayFile(key, bytes);
+    if (shell.mpWs?.readyState === WebSocket.OPEN && shell.hosted) {
+      const headers = shell.mpModToken ? { "X-I82-Mod-Token": shell.mpModToken } : {};
+      fetch(`${assetBaseUrl()}/api/rooms/${encodeURIComponent(shell.mpRoom)}/mods/${encodeURIComponent(key)}`, {
+        method: "POST",
+        headers,
+        body: bytes,
+      }).catch(() => {});
+    }
+    if (shell.tetris) {
+      shell.tetris.state.paint = key;
+      shell.tetris.renderRepaintScreen();
+      shell.tetris.renderCashBox();
+      const car = shell.tetris.currentVehicle?.();
+      if (car) shell.tetris.onStateChange?.(car, shell.tetris.state);
+    }
+  });
+
   document.querySelectorAll("[data-dd-nav]").forEach((btn) => {
     btn.addEventListener("click", () => showDynaDyne(btn.dataset.ddNav));
   });
@@ -2860,6 +3792,7 @@ function wireUi() {
       else if (act === "launch-lost") {
         launchLostFeaturesMod();
       } else if (act === "launch-quick") {
+        shell.activeFlow = null;
         shell.lostFeaturesActive = false;
         shell.wasm?.set_lost_features_mode?.(false);
         const a = dom.ddQuickArena?.value;
@@ -2873,17 +3806,28 @@ function wireUi() {
           shell.wasm?.set_game_mode(m);
         }
         shell.wasm?.set_team_count?.(teamCount);
+        shell.wasm?.set_condition_limit?.(Number(shell.quickConditionLimit) || 0);
         shell.wasm?.set_solo_ai_config?.(bots, skill);
         if (a && a !== currentArenaId()) switchArena(a);
+        syncTopBarMissionControls(a || currentArenaId());
         if (shell.tetris && shell.wasm?.apply_custom_vdf) {
+          shell.mpUsingCustomVdf = true;
+          shell.mpPendingClearCustomVdf = false;
           shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
         }
         hideDynaDyne();
       }
     });
   });
-  dom.ddQuickArena?.addEventListener("change", renderInstantActionPresets);
-  dom.ddQuickMode?.addEventListener("change", renderInstantActionPresets);
+  dom.ddQuickArena?.addEventListener("change", () => {
+    shell.quickConditionLimit = 0;
+    renderInstantActionPresets();
+  });
+  dom.ddQuickMode?.addEventListener("change", () => {
+    shell.quickConditionLimit = 0;
+    renderInstantActionPresets();
+  });
+  initTripAndTrainingHandlers();
   dom.ddMpRefresh?.addEventListener("click", refreshLobbyRooms);
   const updateHostSlots = () => limitBotOptions(dom.ddHostAiBots, Number(dom.hostMaxPlayers?.value || 8) - 1);
   dom.hostMaxPlayers?.addEventListener("change", updateHostSlots);
@@ -2919,6 +3863,8 @@ function wireUi() {
       return;
     }
     if (shell.tetris && shell.wasm?.apply_custom_vdf) {
+      shell.mpUsingCustomVdf = true;
+      shell.mpPendingClearCustomVdf = false;
       shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
     }
     toggleMultiplayer({
@@ -2934,7 +3880,7 @@ function wireUi() {
   dom.hostLaunchBtn?.addEventListener("click", async () => {
     const gname = (dom.hostName?.value || "").trim();
     if (!gname) {
-      if (dom.hostErr) dom.hostErr.textContent = "Please enter a Game Name.";
+      if (dom.hostErr) dom.hostErr.textContent = "Your game setup has no name. Please give this setup a name.";
       return;
     }
     const callsign = (dom.hostCallsign?.value || dom.ddMpName?.value || shell.mpName).trim() || shell.mpName;
@@ -2945,11 +3891,40 @@ function wireUi() {
     const teamCount = rawHostMode === "team_killfest_4" ? 4 : rawHostMode === "team_killfest_2" ? 2 : 0;
     const password = dom.hostPassword?.value || "";
     const description = (dom.hostDesc?.value || "").trim();
-    const maxPlayers = Math.min(8, Math.max(2, Number(dom.hostMaxPlayers?.value || 8)));
+    const rawMaxPlayers = Number(dom.hostMaxPlayers?.value ?? 8);
+    if (!Number.isFinite(rawMaxPlayers) || rawMaxPlayers < 2 || rawMaxPlayers > 8) {
+      if (dom.hostErr) {
+        dom.hostErr.textContent =
+          "Your game setup must allow at least 2 players, and no more than 8. Please adjust this setup's maximum players setting.";
+      }
+      return;
+    }
+    const maxPlayers = Math.round(rawMaxPlayers);
     const timeLimitMin = Number(dom.hostTimeLimit?.value || 0);
+    if (timeLimitMin < 0 || timeLimitMin > 999) {
+      if (dom.hostErr) {
+        dom.hostErr.textContent =
+          "This setup's time limit is not between 1 and 999 minutes. Please adjust the time limit.";
+      }
+      return;
+    }
     const conditionLimit = Math.min(999, Math.max(0, Number(dom.hostConditionLimit?.value || 0)));
     const potatoTimerSec = Number(dom.hostPotatoTimer?.value || 60);
+    if (mode === "potato" && (potatoTimerSec < 15 || potatoTimerSec > 300)) {
+      if (dom.hostErr) {
+        dom.hostErr.textContent =
+          "The Hot Potato time limit must be between 15 and 300 seconds. Please adjust the limit.";
+      }
+      return;
+    }
     const maxValue = Number(dom.hostMaxValue?.value || 0);
+    if (maxValue > 0 && (maxValue < 4000 || maxValue > 80000)) {
+      if (dom.hostErr) {
+        dom.hostErr.textContent =
+          "This setup's max $ value is not between $4,000 and $80,000. Please adjust the max $ value.";
+      }
+      return;
+    }
     const rawMaxWeight = (dom.hostMaxWeight?.value || "any").trim().toLowerCase();
     const maxWeightClass = rawMaxWeight === "any" ? "" : rawMaxWeight;
     const restrictFlags = [];
@@ -3008,6 +3983,8 @@ function wireUi() {
       }
       if (arena !== currentArenaId()) switchArena(arena);
       if (shell.tetris && shell.wasm?.apply_custom_vdf) {
+        shell.mpUsingCustomVdf = true;
+        shell.mpPendingClearCustomVdf = false;
         shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
       }
       toggleMultiplayer({
@@ -3074,12 +4051,35 @@ function wireUi() {
   };
   bindVolSlider("opt-vol-sfx", "opt-vol-sfx-lbl", "volSfx", 100);
   bindVolSlider("opt-vol-music", "opt-vol-music-lbl", "volMusic", 50, (v) => {
-    if (shell.musicAudio) shell.musicAudio.volume = Math.max(0, Math.min(1, v));
+    const clamped = Math.max(0, Math.min(1, v));
+    if (shell.musicAudio) shell.musicAudio.volume = clamped;
+    if (creditsState.audio) creditsState.audio.volume = clamped;
   });
   bindVolSlider("opt-vol-vo", "opt-vol-vo-lbl", "volVo", 85, (v) => {
     if (shell.voAudio) shell.voAudio.volume = Math.max(0, Math.min(1, v));
     if (shell.poetryAudio) shell.poetryAudio.volume = Math.max(0, Math.min(1, v));
   });
+
+  const difficultySel = document.getElementById("opt-difficulty");
+  const savedDiffRaw = localStorage.getItem("i82_difficulty");
+  const savedDiff = savedDiffRaw === null ? 1 : Math.max(0, Math.min(2, Number(savedDiffRaw) || 0));
+  shell.difficultyLevel = savedDiff;
+  const applyDifficulty = (level) => {
+    const clamped = Math.max(0, Math.min(2, Number(level) || 0));
+    shell.difficultyLevel = clamped;
+    localStorage.setItem("i82_difficulty", String(clamped));
+    if (difficultySel && difficultySel.value !== String(clamped)) difficultySel.value = String(clamped);
+    if (dom.ddQuickSkill && dom.ddQuickSkill.value !== String(clamped)) dom.ddQuickSkill.value = String(clamped);
+    shell.wasm?.set_difficulty_level?.(clamped);
+  };
+  if (difficultySel) {
+    difficultySel.value = String(savedDiff);
+    difficultySel.addEventListener("change", () => applyDifficulty(difficultySel.value));
+  }
+  if (dom.ddQuickSkill) {
+    dom.ddQuickSkill.value = String(savedDiff);
+    dom.ddQuickSkill.addEventListener("change", () => applyDifficulty(dom.ddQuickSkill.value));
+  }
 
   // Wave 48B: Optional Enhanced Graphics Mode (Classic 1999 1:1 default vs Enhanced)
   const gfxPreset = document.getElementById("opt-gfx-preset");
@@ -3087,10 +4087,24 @@ function wireUi() {
   const gfxAniso = document.getElementById("opt-gfx-aniso");
   const gfxLighting = document.getElementById("opt-gfx-lighting");
   const gfxExtFog = document.getElementById("opt-gfx-extfog");
+  const particleDetailSel = document.getElementById("opt-particle-detail");
   const readGfxFlag = (k, def) => {
     const v = localStorage.getItem(k);
     return v === null ? def : v === "1";
   };
+  const savedParticle = Number(localStorage.getItem("i82_particle_detail"));
+  shell.particleDetail = Number.isFinite(savedParticle) && localStorage.getItem("i82_particle_detail") !== null
+    ? Math.max(0, Math.min(1, savedParticle))
+    : 1.0;
+  if (particleDetailSel) {
+    particleDetailSel.value = String(shell.particleDetail);
+    particleDetailSel.addEventListener("change", () => {
+      const val = Math.max(0, Math.min(1, Number(particleDetailSel.value)));
+      shell.particleDetail = Number.isFinite(val) ? val : 1.0;
+      localStorage.setItem("i82_particle_detail", String(shell.particleDetail));
+      shell.wasm?.set_particle_detail?.(shell.particleDetail);
+    });
+  }
   const mirrorToggle = document.getElementById("opt-rear-view-mirror");
   shell.rearViewMirror = readGfxFlag("i82_rear_view_mirror", true);
   mirrorToggle.checked = shell.rearViewMirror;
@@ -3101,6 +4115,17 @@ function wireUi() {
     shell.wasm?.set_rear_view_mirror?.(enabled);
   };
   mirrorToggle.addEventListener("change", () => setRearViewMirror(mirrorToggle.checked));
+
+  const subToggle = document.getElementById("opt-subtitles");
+  shell.subtitlesEnabled = readGfxFlag("i82_subtitles", true);
+  if (subToggle) {
+    subToggle.checked = shell.subtitlesEnabled;
+    subToggle.addEventListener("change", () => {
+      shell.subtitlesEnabled = subToggle.checked;
+      localStorage.setItem("i82_subtitles", shell.subtitlesEnabled ? "1" : "0");
+      if (!shell.subtitlesEnabled) clearVoSubtitle();
+    });
+  }
 
   shell.gfxOpts = {
     upscale: readGfxFlag("i82_gfx_upscale", false),
@@ -3127,6 +4152,8 @@ function wireUi() {
     localStorage.setItem("i82_gfx_lighting", g.lighting ? "1" : "0");
     localStorage.setItem("i82_gfx_extfog", g.extFog ? "1" : "0");
     shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog);
+    shell.wasm?.set_particle_detail?.(shell.particleDetail ?? 1.0);
+    shell.wasm?.set_difficulty_level?.(shell.difficultyLevel ?? 1);
   };
   shell.pushGfxOpts = pushGfxOpts;
   syncGfxUiFromState();
@@ -3152,17 +4179,38 @@ function wireUi() {
     });
   }
 
+    let ingameChatTeamOnly = false;
+  const syncIngameChatPrompt = () => {
+    if (!dom.ingameChatPrompt) return;
+    const raw = dom.ingameChatInput?.value || "";
+    if (ingameChatTeamOnly || /^\/t(\s|$)/i.test(raw)) {
+      const label = shell.mpTeam >= 1 && shell.mpTeam <= 4 ? `${teamMeta(shell.mpTeam).label} team` : "Team";
+      dom.ingameChatPrompt.textContent = `To:${label}>`;
+    } else {
+      dom.ingameChatPrompt.textContent = "To:All>";
+    }
+  };
+  const openIngameChat = (teamOnly = false) => {
+    if (!dom.ingameChatBar || !dom.ingameChatInput) return;
+    ingameChatTeamOnly = Boolean(teamOnly);
+    dom.ingameChatBar.hidden = false;
+    syncIngameChatPrompt();
+    dom.ingameChatInput.focus();
+  };
+  dom.ingameChatInput?.addEventListener("input", syncIngameChatPrompt);
   dom.ingameChatInput?.addEventListener("keydown", (e) => {
     e.stopPropagation();
     if (e.key === "Enter") {
       e.preventDefault();
       const raw = dom.ingameChatInput.value.trim();
+      const isTeam = ingameChatTeamOnly || /^\/t\s+/i.test(raw);
+      ingameChatTeamOnly = false;
       dom.ingameChatInput.value = "";
+      syncIngameChatPrompt();
       if (dom.ingameChatBar) dom.ingameChatBar.hidden = true;
       dom.canvas.focus();
       if (raw) {
-        const isTeam = /^\/t\s+/i.test(raw);
-        const text = isTeam ? raw.replace(/^\/t\s+/i, "") : raw;
+        const text = /^\/t\s+/i.test(raw) ? raw.replace(/^\/t\s+/i, "") : raw;
         if (shell.mpWs?.readyState === WebSocket.OPEN) {
           shell.mpWs.send(JSON.stringify({ type: "chat", text, channel: isTeam ? "team" : "all" }));
         } else {
@@ -3171,7 +4219,9 @@ function wireUi() {
       }
     } else if (e.key === "Escape") {
       e.preventDefault();
+      ingameChatTeamOnly = false;
       dom.ingameChatInput.value = "";
+      syncIngameChatPrompt();
       if (dom.ingameChatBar) dom.ingameChatBar.hidden = true;
       dom.canvas.focus();
     }
@@ -3224,6 +4274,10 @@ function wireUi() {
 
   dom.vehicleSelect.addEventListener("change", () => {
     shell.selectedGarageVdf = dom.vehicleSelect.value;
+    shell.pendingCustomVdf = null;
+    shell.mpUsingCustomVdf = false;
+    shell.mpPendingClearCustomVdf = true;
+    shell.mpSentVdfHash = "";
     shell.tetris?.loadVehicle(dom.vehicleSelect.value);
     shell.wasm?.set_player_vehicle(dom.vehicleSelect.value);
     dom.canvas.focus();
@@ -3234,6 +4288,15 @@ function wireUi() {
   });
   dom.ddMpTeam?.addEventListener("change", () => {
     setLocalTeam(dom.ddMpTeam.value, true);
+  });
+  dom.ddResultChatForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = dom.ddResultChatInput?.value?.trim();
+    if (!text) return;
+    if (shell.mpWs?.readyState === WebSocket.OPEN) {
+      shell.mpWs.send(JSON.stringify({ type: "chat", text, team_only: false }));
+    }
+    if (dom.ddResultChatInput) dom.ddResultChatInput.value = "";
   });
   dom.ddResultClose?.addEventListener("click", () => {
     hideMatchResult();
@@ -3308,10 +4371,16 @@ function wireUi() {
     if (!dom.ddOverlay.hidden) return;
     if (dom.ddMatchResult && !dom.ddMatchResult.hidden) return;
     if (dom.ingameChatBar && !dom.ingameChatBar.hidden) return;
-    if (event.code === "Enter" && document.activeElement === dom.canvas && dom.ingameChatBar && dom.ingameChatInput) {
+    // Retail bindings.def: PgDn = Chat Input ("To:All>"), End = Team Chat Input ("To:<Team> team>");
+    // keep Enter as a convenient modern alias for All chat.
+    if (
+      (event.code === "Enter" || event.code === "PageDown" || event.code === "End") &&
+      document.activeElement === dom.canvas &&
+      dom.ingameChatBar &&
+      dom.ingameChatInput
+    ) {
       event.preventDefault();
-      dom.ingameChatBar.hidden = false;
-      dom.ingameChatInput.focus();
+      openIngameChat(event.code === "End");
       return;
     }
     if (document.activeElement === dom.canvas && (event.code === "Tab" || event.code === "Space" || event.code === "F1" || event.code === "F2")) {
@@ -3362,18 +4431,33 @@ async function boot() {
   shell.hosted = (await fetchJson(`${assetBaseUrl()}/health`))?.assets_hosted === true;
   renderAssetSource();
   await loadArenas();
+  if (dom.modeSelect) {
+    const urlMode = new URLSearchParams(location.search).get("mode")?.trim().toLowerCase();
+    const initArena = currentArenaId();
+    if (urlMode && [...dom.modeSelect.options].some((o) => o.value === urlMode)) {
+      dom.modeSelect.value = urlMode;
+    } else if (/^[ta]\d/i.test(initArena)) {
+      dom.modeSelect.value = "killfest";
+    }
+    syncTopBarMissionControls(initArena);
+  }
   if (shell.hosted) {
+    setRetailLoadScreen(true, 18, "Loading DynaDyne 8200 & retail catalog...");
     applyDynaDyneSkins();
     showDynaDyne("main");
     await loadVehiclesCatalog().catch(() => {});
   }
   if (shell.hosted || shell.local) {
+    setRetailLoadScreen(true, 55, "Starting WebAssembly / WebGL2 engine...");
     await startClient();
+    setRetailLoadScreen(true, 100, "Arena Ready");
+    setRetailLoadScreen(false);
     if (dom.ddMainStatus) dom.ddMainStatus.textContent = "ARENA READY — PRESS ESC OR DRIVE NOW";
     if (shell.pendingCustomVdf && shell.wasm?.apply_custom_vdf) {
       shell.wasm.apply_custom_vdf(shell.pendingCustomVdf);
     }
     shell.pushGfxOpts?.();
+    pushKeybindingsToWasm();
     return;
   }
   const picker = supportsFolderPicker();
@@ -3388,6 +4472,507 @@ async function boot() {
     " to this page's address, or pick your local Interstate '82 folder.",
     picker ? "" : " This browser cannot read local folders (use Chrome or Edge).",
   );
+}
+
+const KEYBINDINGS_STORAGE_KEY = "i82_keybindings_v1";
+const DEFAULT_KEYBINDINGS = {
+  accelerate: "KeyW",
+  brake: "KeyS",
+  steer_left: "KeyA",
+  steer_right: "KeyD",
+  handbrake: "ShiftLeft",
+  fire: "Space",
+  use_special: "KeyE",
+  cycle_weapon: "Tab",
+  cycle_special: "KeyQ",
+  group_weapons: "KeyG",
+  target_enemy: "KeyT",
+  handgun: "KeyK",
+  horn: "KeyH",
+  exit_enter: "KeyX",
+  map: "KeyM",
+};
+const KEYBINDING_LABELS = [
+  ["accelerate", "Accelerate"],
+  ["brake", "Brake / Reverse"],
+  ["steer_left", "Steer Left"],
+  ["steer_right", "Steer Right"],
+  ["handbrake", "Handbrake"],
+  ["fire", "Fire Weapon"],
+  ["use_special", "Use Special"],
+  ["cycle_weapon", "Cycle Weapon"],
+  ["cycle_special", "Cycle Special"],
+  ["group_weapons", "Group Weapons"],
+  ["target_enemy", "Target Lock"],
+  ["handgun", "In-Car .45"],
+  ["horn", "Horn / Siren"],
+  ["exit_enter", "Exit / Enter Car"],
+  ["map", "Wireframe Map"],
+];
+
+function loadKeybindings() {
+  try {
+    const raw = localStorage.getItem(KEYBINDINGS_STORAGE_KEY);
+    return { ...DEFAULT_KEYBINDINGS, ...(raw ? JSON.parse(raw) : {}) };
+  } catch {
+    return { ...DEFAULT_KEYBINDINGS };
+  }
+}
+
+function pushKeybindingsToWasm() {
+  const kb = loadKeybindings();
+  shell.wasm?.set_keybindings_json?.(JSON.stringify(kb));
+}
+
+function formatKeyCodeLabel(code) {
+  return String(code || "")
+    .replace(/^Key/, "")
+    .replace(/^Arrow/, "Arrow ")
+    .replace("ShiftLeft", "L-Shift")
+    .replace("ShiftRight", "R-Shift")
+    .replace("ControlLeft", "L-Ctrl")
+    .replace("ControlRight", "R-Ctrl");
+}
+
+function renderKeyConfigTable() {
+  const host = document.getElementById("opt-kb-list");
+  if (!host) return;
+  const kb = loadKeybindings();
+  host.innerHTML = "";
+  for (const [id, label] of KEYBINDING_LABELS) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dd-mp-stage-btn";
+    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:4px 7px;height:auto;font-size:10.5px;text-align:left;";
+    const active = shell.rebindingKey === id;
+    row.innerHTML = `<span>${escapeHtml(label)}</span><b style="color:${active ? "#ffe066" : "#7be89a"};">${active ? "PRESS KEY..." : escapeHtml(formatKeyCodeLabel(kb[id]))}</b>`;
+    row.addEventListener("click", () => {
+      shell.rebindingKey = id;
+      const st = document.getElementById("opt-kb-status");
+      if (st) st.textContent = `Press any key for "${label}" (Esc cancels)...`;
+      renderKeyConfigTable();
+    });
+    host.appendChild(row);
+  }
+}
+
+function saveAutoTripCheckpoint(arenaId, vehicleVdf) {
+  const saves = loadTripSaves();
+  const entry = {
+    name: "Auto Save",
+    arena: arenaId,
+    vehicle: vehicleVdf || "litstock.vdf",
+    customVdf: shell.pendingCustomVdf || "",
+    savedAt: Date.now(),
+  };
+  const existingIdx = saves.findIndex((s) => String(s.name || "").toLowerCase() === "auto save");
+  if (existingIdx >= 0) saves[existingIdx] = entry;
+  else saves.unshift(entry);
+  persistTripSaves(saves);
+}
+
+const missionResultState = {
+  arena: "t01",
+  isTraining: false,
+  nextArena: null,
+  nextVehicle: "litstock.vdf",
+};
+
+function hideMissionResultModal() {
+  const modal = document.getElementById("dd-mission-result");
+  if (modal) modal.hidden = true;
+}
+
+function handleMissionResult(ev) {
+  const cur = currentArenaId();
+  const isTraining = shell.activeFlow === "training" || cur === "a01" || cur === "a02";
+  const statusEl = document.getElementById(isTraining ? "training-status" : "trip-status");
+  const modal = document.getElementById("dd-mission-result");
+  const card = document.getElementById("dd-mission-card");
+  const titleEl = document.getElementById("dd-mission-title");
+  const checkEl = document.getElementById("dd-mission-check");
+  const bodyEl = document.getElementById("dd-mission-body");
+  const menuBtn = document.getElementById("dd-mission-menu");
+  const retryBtn = document.getElementById("dd-mission-retry");
+  const nextBtn = document.getElementById("dd-mission-next");
+
+  missionResultState.arena = cur;
+  missionResultState.isTraining = isTraining;
+  missionResultState.nextArena = null;
+  missionResultState.nextVehicle = "litstock.vdf";
+
+  if (card) {
+    card.style.backgroundImage = `url("${assetBaseUrl()}/assets/ui/sms2bx11.tga")`;
+  }
+
+  if (ev.succeeded) {
+    let summary = "";
+    if (isTraining) {
+      if (cur === "a01") {
+        missionResultState.nextArena = "a02";
+        missionResultState.nextVehicle = "a02car.vdf";
+        summary = "TAPE 1 COMPLETE! Ready for Tape 2: Instruments, Weapons, and You (A02).";
+      } else {
+        summary = `TRAINING ${cur.toUpperCase()} COMPLETE! You are ready for the Trip campaign.`;
+      }
+      if (statusEl) statusEl.textContent = summary;
+    } else {
+      markTripChapterCompleted(cur);
+      const idx = TRIP_CHAPTERS.findIndex((c) => c.id === cur);
+      const nextCh = idx >= 0 && idx + 1 < TRIP_CHAPTERS.length ? TRIP_CHAPTERS[idx + 1] : null;
+      if (nextCh) {
+        shell.selectedTripChapter = nextCh.id;
+        missionResultState.nextArena = nextCh.id;
+        missionResultState.nextVehicle = nextCh.vehicle || "litstock.vdf";
+        saveAutoTripCheckpoint(nextCh.id, nextCh.vehicle || "litstock.vdf");
+        summary = `Completed ${cur.toUpperCase()}! Next chapter: ${nextCh.id.toUpperCase()} — ${nextCh.title}.`;
+      } else {
+        saveAutoTripCheckpoint(cur, dom.vehicleSelect?.value || "litstock.vdf");
+        summary = `Trip Campaign complete (${cur.toUpperCase()})!`;
+      }
+      if (statusEl) statusEl.textContent = summary;
+    }
+    showDynaDyne(isTraining ? "training" : "trip");
+    if (modal) {
+      if (titleEl) {
+        titleEl.textContent = "Mission Successful!";
+        titleEl.style.color = "#7be89a";
+      }
+      if (checkEl) {
+        checkEl.textContent = isTraining ? "Training Complete" : "Checkpoint Saved";
+        checkEl.hidden = false;
+      }
+      if (bodyEl) bodyEl.textContent = summary;
+      if (menuBtn) menuBtn.textContent = isTraining ? "Training Menu" : "Trip Menu";
+      if (retryBtn) retryBtn.textContent = "Replay Mission";
+      if (nextBtn) {
+        nextBtn.hidden = !missionResultState.nextArena;
+        nextBtn.textContent = isTraining ? "Start Tape 2" : "Continue Trip";
+      }
+      modal.hidden = false;
+    }
+  } else {
+    const quip = ev.quip
+      ? `Mission Failed — ${ev.quip}`
+      : `Mission Failed (${cur.toUpperCase()}) — retry.`;
+    if (statusEl) statusEl.textContent = quip;
+    showDynaDyne(isTraining ? "training" : "trip");
+    if (modal) {
+      if (titleEl) {
+        titleEl.textContent = "Mission Failed!";
+        titleEl.style.color = "#ff7676";
+      }
+      if (checkEl) checkEl.hidden = true;
+      if (bodyEl) bodyEl.textContent = ev.quip || `Mission ${cur.toUpperCase()} failed. Restart to try again.`;
+      if (menuBtn) menuBtn.textContent = isTraining ? "Training Menu" : "Trip Menu";
+      if (retryBtn) retryBtn.textContent = "Retry Mission";
+      if (nextBtn) nextBtn.hidden = true;
+      modal.hidden = false;
+    }
+  }
+}
+
+const TRIP_SAVES_STORAGE_KEY = "i82_trip_saves_v1";
+const TRIP_CHAPTERS = [
+  { id: "t01", title: "Zircon Lounge", objective: "Find the Zircon Lounge. It's marked with a (1)", vehicle: "usercar.vdf" },
+  { id: "t03", title: "The Search for Groove", objective: "Find Groove's trailer. (1) on the map (hit 'M')", vehicle: "litstock.vdf" },
+  { id: "t04", title: "Inbound Creepers", objective: "Protect Skye. She's at (1)", vehicle: "litstock.vdf" },
+  { id: "t05", title: "Shopping Spree", objective: "Find a way into the mall.", vehicle: "litstock.vdf" },
+  { id: "t06", title: "Ambush!", objective: "Destroy the van to create a diversion.", vehicle: "litstock.vdf" },
+  { id: "t07", title: "Rank's Pit", objective: "Find Rank Dick somewhere down in the mines.", vehicle: "litstock.vdf" },
+  { id: "t08", title: "Boogie, Baby!", objective: "Escape the mines before they blow!", vehicle: "litstock.vdf" },
+  { id: "t09", title: "Stop the Flow", objective: "Destroy the Bridge at (1) so the main force can advance.", vehicle: "litstock.vdf" },
+  { id: "t11", title: "Catch a Creeper by the Toe", objective: "Fight off the attacking Creepers.", vehicle: "litstock.vdf" },
+  { id: "t12", title: "Fuzzy Bear", objective: "Meet Skye at the rendezvous (1).", vehicle: "litstock.vdf" },
+  { id: "t14", title: "Trench Run", objective: "Destroy the tower, which controls the base defenses.", vehicle: "litstock.vdf" },
+  { id: "t16", title: "Area 49", objective: "Search the hangars for the SSS car.", vehicle: "litstock.vdf" },
+  { id: "t17", title: "Area 49 : Kill Solarzano", objective: "Kill her. Kill Solarzano real good.", vehicle: "litstock.vdf" },
+  { id: "t21", title: "Brimstone", objective: "Get to the Highway 15 on-ramp (1).", vehicle: "litstock.vdf" },
+  { id: "t23", title: "Septic Journey", objective: "Find your way into the sewers.", vehicle: "litstock.vdf" },
+  { id: "t24", title: "SSS Duck Party", objective: "Find the Emergency Room at the hospital (1).", vehicle: "litstock.vdf" },
+  { id: "t25", title: "Shoot dat Robot", objective: "Destroy that giant robot.", vehicle: "litstock.vdf" },
+];
+
+function loadTripSaves() {
+  try {
+    const raw = localStorage.getItem(TRIP_SAVES_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistTripSaves(saves) {
+  try {
+    localStorage.setItem(TRIP_SAVES_STORAGE_KEY, JSON.stringify(saves.slice(0, 6)));
+  } catch {}
+}
+
+function launchTripMission(arenaId, opts = {}) {
+  shell.activeFlow = opts.flow || "trip";
+  shell.lostFeaturesActive = false;
+  shell.wasm?.set_lost_features_mode?.(false);
+  const wasNonKillfest = dom.modeSelect && dom.modeSelect.value !== "killfest";
+  if (dom.modeSelect) dom.modeSelect.value = "killfest";
+  if (wasNonKillfest) shell.wasm?.set_game_mode?.("killfest");
+  shell.wasm?.set_team_count?.(0);
+  if (opts.customVdf && shell.wasm?.apply_custom_vdf) {
+    shell.pendingCustomVdf = opts.customVdf;
+    shell.mpUsingCustomVdf = true;
+    shell.mpPendingClearCustomVdf = false;
+    shell.wasm.apply_custom_vdf(opts.customVdf);
+  } else if (opts.vehicle && shell.wasm?.set_player_vehicle) {
+    shell.pendingCustomVdf = null;
+    shell.mpUsingCustomVdf = false;
+    shell.mpPendingClearCustomVdf = false;
+    shell.wasm.set_player_vehicle(opts.vehicle);
+    if (dom.vehicleSelect) {
+      const low = String(opts.vehicle).toLowerCase();
+      const alias =
+        low === "usercar.vdf"
+          ? "fiastock.vdf"
+          : low === "a02car.vdf"
+            ? "litstock.vdf"
+            : low === "pergen01.vdf"
+              ? "perstock.vdf"
+              : low;
+      if ([...dom.vehicleSelect.options].some((o) => o.value.toLowerCase() === alias)) {
+        dom.vehicleSelect.value = alias;
+      }
+    }
+  }
+  if (opts.paint && shell.tetris?.state) {
+    shell.tetris.state.paint = opts.paint;
+  }
+  if (arenaId) switchArena(arenaId);
+  hideDynaDyne();
+}
+
+const TRIP_COMPLETED_KEY = "i82_trip_completed_v1";
+function loadCompletedTripChapters() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TRIP_COMPLETED_KEY) || "[]");
+    return new Set(Array.isArray(raw) ? raw.map((s) => String(s).toLowerCase()) : []);
+  } catch {
+    return new Set();
+  }
+}
+function markTripChapterCompleted(id) {
+  const key = String(id || "").toLowerCase();
+  if (!key) return;
+  const set = loadCompletedTripChapters();
+  set.add(key);
+  try {
+    localStorage.setItem(TRIP_COMPLETED_KEY, JSON.stringify([...set]));
+  } catch {}
+}
+
+function renderTripScreen() {
+  const tbody = document.getElementById("trip-chapters-body");
+  const desc = document.getElementById("trip-chapter-desc");
+  const listEl = document.getElementById("trip-saves-list");
+  if (!shell.selectedTripChapter) shell.selectedTripChapter = TRIP_CHAPTERS[0].id;
+  const completed = loadCompletedTripChapters();
+  const hasUiAssets = Boolean(shell.hosted || shell.local);
+  if (tbody) {
+    tbody.innerHTML = "";
+    for (const ch of TRIP_CHAPTERS) {
+      const tr = document.createElement("tr");
+      if (ch.id === shell.selectedTripChapter) tr.classList.add("selected");
+      const done = completed.has(ch.id.toLowerCase());
+      const chkHtml = hasUiAssets
+        ? `<img src="${uiAssetUrl(done ? "chckm_on.tga" : "chckmoff.tga")}" alt="${done ? "Done" : "Open"}" style="width:13px;height:13px;vertical-align:-2px;margin-right:5px;">`
+        : "";
+      tr.innerHTML = `<td style="white-space:nowrap;">${chkHtml}${ch.id.toUpperCase()}</td><td>${escapeHtml(ch.title)}</td><td>${escapeHtml(ch.objective)}</td>`;
+      tr.addEventListener("click", () => {
+        shell.selectedTripChapter = ch.id;
+        renderTripScreen();
+      });
+      tbody.appendChild(tr);
+    }
+  }
+  const activeCh = TRIP_CHAPTERS.find((c) => c.id === shell.selectedTripChapter) || TRIP_CHAPTERS[0];
+  if (desc) {
+    desc.textContent = `${activeCh.id.toUpperCase()} — ${activeCh.title}: ${activeCh.objective}`;
+  }
+  const saves = loadTripSaves();
+  if (shell.selectedTripSaveIdx == null || shell.selectedTripSaveIdx >= saves.length) {
+    shell.selectedTripSaveIdx = saves.length > 0 ? 0 : -1;
+  }
+  if (listEl) {
+    listEl.innerHTML = "";
+    if (!saves.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "font:11px var(--mono);color:#7fa3be;padding:6px;";
+      empty.textContent = "No saved trips yet. Enter a name above and click Save Current Trip.";
+      listEl.appendChild(empty);
+    } else {
+      saves.forEach((sv, idx) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "dd-pushbtn" + (idx === shell.selectedTripSaveIdx ? " active" : "");
+        row.style.cssText = "padding:6px 8px;text-align:left;font-size:11px;";
+        const dtStr = sv.savedAt ? new Date(sv.savedAt).toLocaleString() : "";
+        row.innerHTML = `${escapeHtml(sv.name || `Slot ${idx + 1}`)} <small>${escapeHtml((sv.arena || "t01").toUpperCase())} &middot; ${escapeHtml(sv.vehicle || "litstock.vdf")} &middot; ${escapeHtml(dtStr)}</small>`;
+        row.addEventListener("click", () => {
+          shell.selectedTripSaveIdx = idx;
+          const nameIn = document.getElementById("trip-save-name");
+          if (nameIn) nameIn.value = sv.name || "";
+          renderTripScreen();
+        });
+        listEl.appendChild(row);
+      });
+    }
+  }
+}
+
+function renderTrainingScreen() {
+  if (!shell.selectedTrainingTape) shell.selectedTrainingTape = "a01";
+  const b1 = document.getElementById("training-tape1-btn");
+  const b2 = document.getElementById("training-tape2-btn");
+  const st = document.getElementById("training-status");
+  if (b1) b1.classList.toggle("active", shell.selectedTrainingTape === "a01");
+  if (b2) b2.classList.toggle("active", shell.selectedTrainingTape === "a02");
+  if (st) {
+    st.textContent = shell.activeFlow === "training"
+      ? `IN TRAINING (${currentArenaId().toUpperCase()}) — SELECT TAPE OR ESC TO RESUME`
+      : `READY: ${shell.selectedTrainingTape === "a01" ? "TAPE 1 — DRIVING BASICS (A01)" : "TAPE 2 — INSTRUMENTS, WEAPONS, AND YOU (A02)"}`;
+  }
+}
+
+function initTripAndTrainingHandlers() {
+  document.getElementById("dd-mission-menu")?.addEventListener("click", () => {
+    hideMissionResultModal();
+    showDynaDyne(missionResultState.isTraining ? "training" : "trip");
+  });
+  document.getElementById("dd-mission-retry")?.addEventListener("click", () => {
+    hideMissionResultModal();
+    restartActiveMission();
+  });
+  document.getElementById("dd-mission-next")?.addEventListener("click", () => {
+    hideMissionResultModal();
+    if (!missionResultState.nextArena) return;
+    launchTripMission(missionResultState.nextArena, {
+      flow: missionResultState.isTraining ? "training" : "trip",
+      vehicle: missionResultState.nextVehicle,
+    });
+  });
+  document.getElementById("trip-btn-new")?.addEventListener("click", () => {
+    shell.selectedTripChapter = "t01";
+    launchTripMission("t01", { flow: "trip", vehicle: "usercar.vdf" });
+  });
+  document.getElementById("trip-btn-launch")?.addEventListener("click", () => {
+    const ch = TRIP_CHAPTERS.find((c) => c.id === shell.selectedTripChapter) || TRIP_CHAPTERS[0];
+    const customVdf = ch.id === "t01" ? "" : shell.pendingCustomVdf || "";
+    launchTripMission(ch.id, { flow: "trip", vehicle: ch.vehicle, customVdf });
+  });
+  document.getElementById("trip-btn-save")?.addEventListener("click", () => {
+    const nameIn = document.getElementById("trip-save-name");
+    const status = document.getElementById("trip-status");
+    const arena = currentArenaId() || shell.selectedTripChapter || "t01";
+    const slotName = (nameIn?.value || "").trim() || `${arena.toUpperCase()} Save`;
+    const saves = loadTripSaves();
+    const entry = {
+      name: slotName,
+      arena,
+      vehicle: dom.vehicleSelect?.value || "litstock.vdf",
+      paint: shell.tetris?.state?.paint || "",
+      customVdf: shell.tetris?.buildVdfText?.() || "",
+      savedAt: Date.now(),
+    };
+    const existingIdx = saves.findIndex((s) => s.name.toLowerCase() === slotName.toLowerCase());
+    if (existingIdx >= 0) {
+      saves[existingIdx] = entry;
+      shell.selectedTripSaveIdx = existingIdx;
+    } else {
+      saves.unshift(entry);
+      shell.selectedTripSaveIdx = 0;
+    }
+    persistTripSaves(saves);
+    if (status) status.textContent = `Saved "${slotName}" (${arena.toUpperCase()}) to Trip Slots.`;
+    renderTripScreen();
+  });
+  document.getElementById("trip-btn-load")?.addEventListener("click", () => {
+    const saves = loadTripSaves();
+    const sv = saves[shell.selectedTripSaveIdx];
+    const status = document.getElementById("trip-status");
+    if (!sv) {
+      if (status) status.textContent = "Select a saved Trip slot to load.";
+      return;
+    }
+    shell.selectedTripChapter = sv.arena || "t01";
+    launchTripMission(sv.arena || "t01", {
+      flow: "trip",
+      vehicle: sv.vehicle,
+      paint: sv.paint,
+      customVdf: sv.customVdf,
+    });
+  });
+  document.getElementById("trip-btn-delete")?.addEventListener("click", () => {
+    const saves = loadTripSaves();
+    if (shell.selectedTripSaveIdx >= 0 && shell.selectedTripSaveIdx < saves.length) {
+      const removed = saves.splice(shell.selectedTripSaveIdx, 1)[0];
+      persistTripSaves(saves);
+      shell.selectedTripSaveIdx = saves.length > 0 ? 0 : -1;
+      const status = document.getElementById("trip-status");
+      if (status) status.textContent = `Deleted save "${removed?.name || ""}".`;
+      renderTripScreen();
+    }
+  });
+  document.getElementById("training-tape1-btn")?.addEventListener("click", () => {
+    shell.selectedTrainingTape = "a01";
+    renderTrainingScreen();
+  });
+  document.getElementById("training-tape2-btn")?.addEventListener("click", () => {
+    shell.selectedTrainingTape = "a02";
+    renderTrainingScreen();
+  });
+  document.getElementById("dd-esc-return")?.addEventListener("click", () => hideDynaDyne());
+  document.getElementById("dd-esc-restart")?.addEventListener("click", () => restartActiveMission());
+  document.getElementById("dd-esc-options")?.addEventListener("click", () => showDynaDyne("options"));
+  document.getElementById("dd-esc-exit")?.addEventListener("click", () => {
+    shell.activeFlow = null;
+    showDynaDyne("main");
+  });
+  document.getElementById("training-launch-btn")?.addEventListener("click", () => {
+    const tape = shell.selectedTrainingTape === "a02" ? "a02" : "a01";
+    launchTripMission(tape, {
+      flow: "training",
+      vehicle: tape === "a02" ? "a02car.vdf" : "pergen01.vdf",
+    });
+  });
+  document.getElementById("opt-kb-reset")?.addEventListener("click", () => {
+    try {
+      localStorage.removeItem(KEYBINDINGS_STORAGE_KEY);
+    } catch {}
+    shell.rebindingKey = null;
+    pushKeybindingsToWasm();
+    const st = document.getElementById("opt-kb-status");
+    if (st) st.textContent = "Restored 1999 default keybindings.";
+    renderKeyConfigTable();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (!shell.rebindingKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const target = shell.rebindingKey;
+    shell.rebindingKey = null;
+    const st = document.getElementById("opt-kb-status");
+    if (e.code === "Escape") {
+      if (st) st.textContent = "Rebind cancelled.";
+      renderKeyConfigTable();
+      return;
+    }
+    const kb = loadKeybindings();
+    kb[target] = e.code;
+    try {
+      localStorage.setItem(KEYBINDINGS_STORAGE_KEY, JSON.stringify(kb));
+    } catch {}
+    pushKeybindingsToWasm();
+    if (st) st.textContent = `Bound "${target}" to ${formatKeyCodeLabel(e.code)}.`;
+    renderKeyConfigTable();
+  }, true);
 }
 
 if (typeof document !== "undefined") {

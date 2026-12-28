@@ -249,8 +249,24 @@ pub struct SbxAnimatedNode {
     pub base_transform: Transform,
 }
 
+#[derive(Component, Debug, Clone)]
+pub struct BunkerVisual {
+    pub prop_id: u32,
+    pub vdf_file: String,
+    pub cdf_file: String,
+    pub initial_transform: Transform,
+    pub rendered_destroyed: bool,
+}
+
+#[derive(Component, Debug, Clone)]
+pub struct MissionActorVisual {
+    pub name: String,
+}
+
 #[derive(Component, Debug, Clone, Copy)]
-pub struct AmbientPropAnimNode;
+pub struct AmbientPropAnimNode {
+    pub clip_index: usize,
+}
 
 #[derive(Component, Debug, Clone)]
 pub struct SbxUvAnim {

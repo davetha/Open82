@@ -1374,7 +1374,7 @@ pub fn spawn_sbx_animated_rig(
     images: &mut Assets<Image>,
 ) -> RenderResult<Entity> {
     spawn_sbx_animated_rig_inner(
-        commands, parent, transform, model, lod, false, None, vfs, textures, meshes, materials,
+        commands, parent, transform, model, lod, None, None, vfs, textures, meshes, materials,
         images,
     )
     .map(|(root, _)| root)
@@ -1393,8 +1393,37 @@ pub fn spawn_sbx_ambient_prop(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> RenderResult<Entity> {
+    spawn_sbx_ambient_prop_clip(
+        commands, parent, transform, model, lod, 0, vfs, textures, meshes, materials, images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_ambient_prop_clip(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    clip_index: usize,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
     spawn_sbx_animated_rig_inner(
-        commands, parent, transform, model, lod, true, None, vfs, textures, meshes, materials,
+        commands,
+        parent,
+        transform,
+        model,
+        lod,
+        Some(clip_index),
+        None,
+        vfs,
+        textures,
+        meshes,
+        materials,
         images,
     )
     .map(|(root, _)| root)
@@ -1420,7 +1449,7 @@ pub fn spawn_sbx_gate_prop(
         transform,
         model,
         lod,
-        true,
+        Some(0),
         Some(prop_id),
         vfs,
         textures,
@@ -1475,7 +1504,7 @@ pub fn spawn_vehicle_pov_handgun(
         Transform::from_translation(eye),
         &model,
         ModelLod::Lod1,
-        false,
+        None,
         None,
         vfs,
         textures,
@@ -1538,7 +1567,7 @@ fn spawn_sbx_animated_rig_inner(
     transform: Transform,
     model: &SbxModel,
     lod: ModelLod,
-    tag_ambient_prop: bool,
+    ambient_clip: Option<usize>,
     gate_prop_id: Option<u32>,
     vfs: &dyn VfsProvider,
     textures: &mut TextureCache,
@@ -1546,6 +1575,7 @@ fn spawn_sbx_animated_rig_inner(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> RenderResult<(Entity, Vec<Entity>)> {
+    let tag_ambient_prop = ambient_clip.is_some();
     let root = match parent {
         Some(p) => commands
             .spawn((transform, Visibility::default(), ChildOf(p)))
@@ -1723,8 +1753,8 @@ fn spawn_sbx_animated_rig_inner(
             });
             if let Some(prop_id) = gate_prop_id {
                 ec.insert(GateAnimNode { prop_id });
-            } else if tag_ambient_prop {
-                ec.insert(AmbientPropAnimNode);
+            } else if let Some(clip_index) = ambient_clip {
+                ec.insert(AmbientPropAnimNode { clip_index });
             }
         }
 

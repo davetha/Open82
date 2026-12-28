@@ -11,14 +11,14 @@ use i82_vfs::VfsProvider;
 
 use crate::model::{
     ModelLod, resolve_sbx_bytes, safe_transform_from_mat4, sbx_has_moving_animation,
-    spawn_sbx_ambient_prop, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
+    spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
     spawn_vehicle,
 };
 use crate::sky::{build_distance_fog, spawn_sky_and_lighting};
 use crate::terrain::spawn_terrain_and_roads;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
-    AnimatedWater, ArenaRoot, BreakablePropVisual, GatePropVisual, I82RenderConfig,
+    AnimatedWater, ArenaRoot, BreakablePropVisual, BunkerVisual, GatePropVisual, I82RenderConfig,
     LoadedArenaSummary, RenderResult, TrafficLightLens, TrafficLightVisual,
 };
 
@@ -246,6 +246,15 @@ pub fn spawn_arena(
         }
 
         if file_low.ends_with(".stf") {
+            // Wave 65B: on-foot Trip/Training starts (a01, t04, t17, t25) place `taurus.stf` with
+            // `Name: user`/`USER` as the player pedestrian spawn marker. Skip spawning a frozen static
+            // statue in playable mode so only the live animated `PedestrianVisual` renders.
+            if !cfg.spawn_static_vehicles
+                && file_low == "taurus.stf"
+                && placement.name.trim().eq_ignore_ascii_case("user")
+            {
+                continue;
+            }
             let stf = if let Some(cached) = stf_cache.get(&file_low) {
                 cached.clone()
             } else {
@@ -283,12 +292,21 @@ pub fn spawn_arena(
                         images,
                     )
                 } else if is_node_animated_prop {
-                    spawn_sbx_ambient_prop(
+                    // Pedestrian NPC rigs (skye/dickie/sheriff/sss) store standing idle on clip 15,
+                    // whereas clip 0 is forward run/walk. Play idle so stationary NPCs do not run
+                    // in place on a treadmill.
+                    let ambient_clip = if stf_def.class == ObjectClass::Pedestrian {
+                        15
+                    } else {
+                        0
+                    };
+                    spawn_sbx_ambient_prop_clip(
                         commands,
                         Some(root),
                         tf,
                         &model,
                         ModelLod::Lod1,
+                        ambient_clip,
                         vfs,
                         &mut textures,
                         meshes,
@@ -312,6 +330,15 @@ pub fn spawn_arena(
                     )
                 };
                 if let Ok(ent) = spawn_res {
+                    let trimmed_name = placement.name.trim();
+                    if !trimmed_name.is_empty()
+                        && !trimmed_name.eq_ignore_ascii_case("untitled")
+                        && !trimmed_name.eq_ignore_ascii_case("none")
+                    {
+                        commands.entity(ent).insert(crate::MissionActorVisual {
+                            name: trimmed_name.to_string(),
+                        });
+                    }
                     if stf_def.window
                         || stf_def.breakaway
                         || stf_def.destructible
@@ -470,7 +497,12 @@ pub fn spawn_arena(
                     }
                 }
             }
-        } else if file_low.ends_with(".vdf") && cfg.spawn_static_vehicles {
+        } else if file_low.ends_with(".vdf")
+            && (cfg.spawn_static_vehicles
+                || file_low.contains("bnk")
+                || file_low.contains("bunker"))
+        {
+            let is_bunker = file_low.contains("bnk") || file_low.contains("bunker");
             let actual_vdf = if file_low == "user.vdf" {
                 "litstock.vdf"
             } else {
@@ -486,7 +518,7 @@ pub fn spawn_arena(
                 };
                 if let Ok(cdf_bytes) = vfs.read_bytes(&cdf_name)
                     && let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes))
-                    && spawn_vehicle(
+                    && let Ok(ent) = spawn_vehicle(
                         commands,
                         Some(root),
                         tf,
@@ -498,8 +530,16 @@ pub fn spawn_arena(
                         materials,
                         images,
                     )
-                    .is_ok()
                 {
+                    if is_bunker {
+                        commands.entity(ent).insert(BunkerVisual {
+                            prop_id: placement_idx as u32,
+                            vdf_file: actual_vdf.to_string(),
+                            cdf_file: cdf_name.to_ascii_lowercase(),
+                            initial_transform: tf,
+                            rendered_destroyed: false,
+                        });
+                    }
                     summary.vehicles_spawned += 1;
                     obj_positions.push(tf.translation);
                 }
@@ -935,6 +975,91 @@ mod tests {
             assert!(
                 has_grey,
                 "m02 should spawn Grey-tinted trout base for a_ctfba4"
+            );
+        }
+
+        // Wave 62: t14 Trench Run must spawn all 41 visible BunkerVisual emplacements even when
+        // spawn_static_vehicles is false (playable client mode).
+        {
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            world.insert_resource(Assets::<StandardMaterial>::default());
+            world.insert_resource(Assets::<Image>::default());
+            let playable_cfg = I82RenderConfig {
+                spawn_static_vehicles: false,
+                ..Default::default()
+            };
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                    world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                        let mut commands = world.commands();
+                        spawn_arena(
+                            &mut commands,
+                            "t14",
+                            &vfs,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &playable_cfg,
+                        )
+                        .expect("spawn_arena t14 should succeed");
+                    });
+                });
+            });
+            world.flush();
+            let bunker_count = world.query::<&BunkerVisual>().iter(&world).count();
+            assert_eq!(
+                bunker_count, 42,
+                "t14.msa must spawn all 42 visible BunkerVisual emplacements in playable mode"
+            );
+        }
+
+        // Wave 65B: t04.msa NPC pedestrians like Skye (`skye.stf`) animate on standing idle clip
+        // 15 rather than clip 0 walk/run, while `msa.user` (`taurus.stf`) is not duplicated as a
+        // static mesh in playable mode.
+        {
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            world.insert_resource(Assets::<StandardMaterial>::default());
+            world.insert_resource(Assets::<Image>::default());
+            let test_cfg = I82RenderConfig {
+                spawn_static_vehicles: false,
+                ..Default::default()
+            };
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                    world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                        let mut commands = world.commands();
+                        spawn_arena(
+                            &mut commands,
+                            "t04",
+                            &vfs,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &test_cfg,
+                        )
+                        .expect("spawn_arena t04 should succeed");
+                    });
+                });
+            });
+            world.flush();
+            let npc_idle_nodes = world
+                .query::<&crate::AmbientPropAnimNode>()
+                .iter(&world)
+                .filter(|n| n.clip_index == 15)
+                .count();
+            assert!(
+                npc_idle_nodes > 0,
+                "t04.msa Skye NPC must animate on pedestrian idle clip 15 rather than clip 0 walk"
+            );
+            let has_skye_actor = world
+                .query::<&crate::MissionActorVisual>()
+                .iter(&world)
+                .any(|a| a.name.eq_ignore_ascii_case("skye"));
+            assert!(
+                has_skye_actor,
+                "Wave 72B: named t04.msa prop Skye must carry MissionActorVisual for hide/show sync"
             );
         }
     }

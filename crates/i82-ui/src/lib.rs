@@ -46,6 +46,14 @@ pub struct HudArtwork {
     pub threat_icons: [Option<Handle<Image>>; 4],
     pub weapon_icons: HashMap<u8, Handle<Image>>,
     pub special_icons: HashMap<u8, Handle<Image>>,
+    /// Retail DLL 0x102757c4: glowing radial weapon/special selection indicator (`wpselect.tga`).
+    pub weapon_select: Option<Handle<Image>>,
+    /// Retail DLL 0x1027545c / 0x1027546c: mission objective checkboxes (`chckm_on.tga` / `chckmoff.tga`).
+    pub obj_check_on: Option<Handle<Image>>,
+    pub obj_check_off: Option<Handle<Image>>,
+    /// Retail DLL 0x1014801d / 0x10149b4d: HUD scoreboard & [M] wireframe map translucent frame (`textbg.tga` / `textbg2.tga`).
+    pub text_bg: Option<Handle<Image>>,
+    pub text_bg2: Option<Handle<Image>>,
     /// Retail DLL 0x10275788: 7 yellow shield icons from left columns of `shldicon.bmp` (32x32 inset 1px).
     pub shield_icons: HashMap<u8, Handle<Image>>,
 }
@@ -142,6 +150,18 @@ fn slice_bmp_icon(
         RenderAssetUsages::RENDER_WORLD,
     );
     Some(images.add(img))
+}
+
+/// Retail HUD numeric ammo formatter.
+/// Wave 98A represents Cutting Laser's 5 s beam as 400 internal 80 Hz samples
+/// (`wdf.max_ammo * 80`). Scale those samples back to retail 10 Hz charge units
+/// (`50` full, `0` empty) so the HUD readout stays calm and matches `glaser.wdf`.
+pub fn hud_display_ammo(class: WeaponClass, ammo: u32, max_ammo: u32) -> u32 {
+    if class == WeaponClass::Laser && max_ammo >= 80 {
+        ammo.div_ceil(8)
+    } else {
+        ammo
+    }
 }
 
 fn weapon_icon_key(class: WeaponClass) -> u8 {
@@ -371,6 +391,11 @@ impl HudArtwork {
             ],
             weapon_icons,
             special_icons,
+            weapon_select: load_ui_image("wpselect.tga", vfs, images, false),
+            obj_check_on: load_ui_image("chckm_on.tga", vfs, images, false),
+            obj_check_off: load_ui_image("chckmoff.tga", vfs, images, false),
+            text_bg: load_ui_image("textbg.tga", vfs, images, false),
+            text_bg2: load_ui_image("textbg2.tga", vfs, images, false),
             shield_icons,
         }
     }
@@ -391,6 +416,8 @@ pub struct HudState {
     pub target_offscreen_dir: Option<[f32; 2]>,
     pub target_internal_frac: f32,
     pub target_armor_frac: f32,
+    pub mission_beacon_dist_m: Option<f32>,
+    pub is_scripted_mission: bool,
 }
 
 pub struct DrivingHudPlugin;
@@ -453,9 +480,14 @@ enum MirrorHud {
 fn sync_mirror_hud(
     cameras: Query<&Camera, With<RearViewMirrorCamera>>,
     ui_scale: Option<Res<UiScale>>,
+    state: Option<Res<HudState>>,
     mut panels: Query<(&MirrorHud, &mut Node)>,
 ) {
     let scale = ui_scale.as_deref().map_or(1.0, |s| s.0);
+    let show_map = state.as_deref().is_some_and(|s| s.show_wireframe_map);
+    let in_interior_cockpit = state.as_deref().is_some_and(|s| {
+        s.cam_mode == CameraMode::Interior && s.snapshot.control_mode != ControlMode::OnFoot
+    });
     let rect = cameras
         .single()
         .ok()
@@ -482,8 +514,20 @@ fn sync_mirror_hud(
                 node.width = Val::Px(r.width() + 2.0 * rim);
                 node.height = Val::Px(r.height() + 2.0 * rim);
             }
-            MirrorHud::Feed => node.top = Val::Px(below.max(10.0)),
-            MirrorHud::Scoreboard => node.top = Val::Px(below.max(74.0)),
+            MirrorHud::Feed => {
+                node.top = if in_interior_cockpit && !show_map {
+                    Val::Percent(34.0)
+                } else {
+                    Val::Px(below.max(10.0))
+                };
+                node.left = if show_map {
+                    Val::Px(172.0 + MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0 + 16.0)
+                } else {
+                    Val::Percent(26.0)
+                };
+                node.right = Val::Percent(26.0);
+            }
+            MirrorHud::Scoreboard => node.top = Val::Px((below + 54.0).max(118.0)),
             MirrorHud::Shields => {
                 node.max_width = rect.map_or(Val::Auto, |_| Val::Percent(14.0));
                 node.flex_wrap = if rect.is_some() {
@@ -506,6 +550,9 @@ fn sync_mirror_hud(
 
 #[derive(Component)]
 struct HudCockpitDuplicate;
+
+#[derive(Component)]
+struct HudVehicleOnly;
 
 #[derive(Component)]
 struct ShieldHudSlot(usize);
@@ -549,13 +596,17 @@ fn sync_shield_hud_icons_system(
 
 fn sync_cockpit_duplicate_visibility(
     state: Option<Res<HudState>>,
-    mut dup_q: Query<&mut Node, With<HudCockpitDuplicate>>,
+    mut dup_q: Query<(&mut Node, Option<&HudVehicleOnly>), With<HudCockpitDuplicate>>,
 ) {
-    let hide = state.as_ref().is_some_and(|s| {
-        s.cam_mode == CameraMode::Interior && s.snapshot.control_mode != ControlMode::OnFoot
-    });
-    let target = if hide { Display::None } else { Display::Flex };
-    for mut node in &mut dup_q {
+    let on_foot = state
+        .as_ref()
+        .is_some_and(|s| s.snapshot.control_mode == ControlMode::OnFoot);
+    let hide_all_cockpit = state
+        .as_ref()
+        .is_some_and(|s| s.cam_mode == CameraMode::Interior && !on_foot);
+    for (mut node, vehicle_only) in &mut dup_q {
+        let hide = hide_all_cockpit || (on_foot && vehicle_only.is_some());
+        let target = if hide { Display::None } else { Display::Flex };
         if node.display != target {
             node.display = target;
         }
@@ -628,6 +679,9 @@ enum HudImageRole {
     ThreatIcon(usize),
     WeaponIcon(usize),
     SpecialIcon(usize),
+    ObjectiveCheck,
+    MapFrameBg,
+    ScoreboardBg,
 }
 
 #[derive(Component)]
@@ -759,11 +813,12 @@ pub fn extract_timer_badge(mode_banner: &str) -> Option<String> {
     }
     for raw in mode_banner.split_whitespace() {
         let tok = trim_token(raw);
-        if let Some(num) = tok.strip_suffix('s').or_else(|| tok.strip_suffix('S'))
+        if let Some(num) = tok.strip_suffix('s')
             && !num.is_empty()
+            && num.contains('.')
             && num.bytes().any(|b| b.is_ascii_digit())
             && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && num.matches('.').count() <= 1
+            && num.matches('.').count() == 1
         {
             return Some(format!("{num}s"));
         }
@@ -901,6 +956,12 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             MapOverlayPanel,
+            HudImageRole::MapFrameBg,
+            ImageNode {
+                color: Color::srgba(1.0, 1.0, 1.0, 0.92),
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
             BackgroundColor(Color::srgba(0.01, 0.05, 0.02, 0.86)),
             BorderColor::all(Color::srgba(0.28, 0.94, 0.48, 0.85)),
             Node {
@@ -988,8 +1049,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             Node {
                 position_type: PositionType::Absolute,
                 top: Val::Px(10.0),
-                left: Val::Percent(22.0),
-                right: Val::Percent(34.0),
+                left: Val::Percent(26.0),
+                right: Val::Percent(26.0),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
                 row_gap: Val::Px(3.0),
@@ -1003,6 +1064,10 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                         font_size: FontSize::Px(15.0),
                         ..default()
                     },
+                    TextLayout {
+                        justify: Justify::Center,
+                        ..default()
+                    },
                     TextColor(Color::WHITE),
                     TextShadow {
                         offset: Vec2::new(1.5, 1.5),
@@ -1010,17 +1075,42 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                     },
                 ),
                 (
-                    HudTextRole::ModeSub,
-                    Text::new(""),
-                    TextFont {
-                        font_size: FontSize::Px(11.5),
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        column_gap: Val::Px(5.0),
                         ..default()
                     },
-                    TextColor(Color::srgba(0.75, 0.98, 0.80, 0.88)),
-                    TextShadow {
-                        offset: Vec2::new(1.0, 1.0),
-                        color: Color::srgba(0.0, 0.0, 0.0, 0.88),
-                    },
+                    children![
+                        (
+                            HudImageRole::ObjectiveCheck,
+                            ImageNode::default(),
+                            Node {
+                                width: Val::Px(13.0),
+                                height: Val::Px(13.0),
+                                display: Display::None,
+                                ..default()
+                            },
+                        ),
+                        (
+                            HudTextRole::ModeSub,
+                            Text::new(""),
+                            TextFont {
+                                font_size: FontSize::Px(11.5),
+                                ..default()
+                            },
+                            TextLayout {
+                                justify: Justify::Center,
+                                ..default()
+                            },
+                            TextColor(Color::srgba(0.75, 0.98, 0.80, 0.88)),
+                            TextShadow {
+                                offset: Vec2::new(1.0, 1.0),
+                                color: Color::srgba(0.0, 0.0, 0.0, 0.88),
+                            },
+                        ),
+                    ],
                 ),
             ],
         ))
@@ -1159,10 +1249,14 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(top_line),
             WeaponDot(idx),
-            BackgroundColor(Color::srgba(0.10, 0.96, 1.0, 0.95)),
+            ImageNode {
+                color: Color::srgba(0.10, 0.96, 1.0, 0.95),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
             Node {
-                width: Val::Px(14.0),
-                height: Val::Px(14.0),
+                width: Val::Px(18.0),
+                height: Val::Px(18.0),
                 border_radius: BorderRadius::MAX,
                 ..default()
             },
@@ -1315,10 +1409,14 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(row),
             SpecialDot(idx),
-            BackgroundColor(Color::srgba(1.0, 0.90, 0.14, 0.95)),
+            ImageNode {
+                color: Color::srgba(1.0, 0.90, 0.14, 0.95),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
             Node {
-                width: Val::Px(14.0),
-                height: Val::Px(14.0),
+                width: Val::Px(18.0),
+                height: Val::Px(18.0),
                 border_radius: BorderRadius::MAX,
                 ..default()
             },
@@ -1545,16 +1643,17 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ChildOf(root),
         HudImageRole::TargetEdgeArrow,
         ImageNode {
-            color: Color::srgba(0.20, 0.65, 1.0, 0.92),
+            // Retail DLL 0x10154207 draws `t_arrow.tga` untinted (`0xffffffff`); the blue tint is in the TGA.
+            color: Color::WHITE,
             ..default()
         },
         UiTransform::default(),
         Node {
             position_type: PositionType::Absolute,
-            right: Val::Px(14.0),
+            right: Val::Px(7.0),
             top: Val::Percent(48.0),
-            width: Val::Px(26.0),
-            height: Val::Px(26.0),
+            width: Val::Px(20.0),
+            height: Val::Px(20.0),
             display: Display::None,
             ..default()
         },
@@ -1700,6 +1799,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
+            HudVehicleOnly,
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(1.2),
@@ -1731,6 +1831,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
+            HudVehicleOnly,
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(22.8),
@@ -1913,6 +2014,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
+            HudVehicleOnly,
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Percent(22.8),
@@ -2046,6 +2148,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
+            HudVehicleOnly,
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Percent(1.2),
@@ -2131,6 +2234,12 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ChildOf(root),
         MirrorHud::Scoreboard,
         ScoreboardPanel,
+        HudImageRole::ScoreboardBg,
+        ImageNode {
+            color: Color::srgba(1.0, 1.0, 1.0, 0.94),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
         BackgroundColor(Color::srgba(0.03, 0.04, 0.06, 0.90)),
         BorderColor::all(Color::srgba(0.98, 0.72, 0.22, 0.92)),
         Node {
@@ -2157,6 +2266,26 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
     root
 }
 
+fn scoreboard_vehicle_label<'a>(snap: &HudSnapshot, row: &'a i82_sim::modes::ScoreRow) -> &'a str {
+    // Retail simtext.txt #92: players running around on foot show "None" in the Vehicle column.
+    if snap.control_mode == ControlMode::OnFoot && row.vehicle_id == 1 {
+        "None"
+    } else {
+        &row.vehicle_name
+    }
+}
+
+fn retail_team_label(team: i32) -> &'static str {
+    // Retail simtext.txt #37-#40
+    match team {
+        1 => "Blue team",
+        2 => "Red team",
+        3 => "Gold team",
+        4 => "Grey team",
+        _ => "Unassigned",
+    }
+}
+
 fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
     let mut out = format!(
         "INTERSTATE '82 SCOREBOARD - {} ({}) [{}]\n\n",
@@ -2172,11 +2301,50 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             out.push_str(
                 "----------------------------------------------------------------------------\n",
             );
-            for r in &snap.scores {
+            let mut active_teams: Vec<i32> = snap
+                .scores
+                .iter()
+                .map(|r| r.team)
+                .filter(|&t| (1..=4).contains(&t))
+                .collect();
+            active_teams.sort_unstable();
+            active_teams.dedup();
+            for team in &active_teams {
+                let members: Vec<_> = snap.scores.iter().filter(|r| r.team == *team).collect();
+                let count = members.len();
+                let score_sum: i32 = members.iter().map(|r| r.score).sum();
+                let catch_sum: u32 = members.iter().map(|r| r.catches).sum();
+                let save_sum: u32 = members.iter().map(|r| r.saves).sum();
+                let kill_sum: u32 = members.iter().map(|r| r.kills).sum();
+                // Retail simtext.txt #37-#40, #89, #91: '<Team> team' + '<N> Players (<N> Connected)'
+                let summary_col = format!("{count} Players ({count} Connected)");
+                out.push_str(&format!(
+                    "{:<17} {:<24} {:>5}  {:>7}  {:>5}  {:>5}     -\n",
+                    truncate(retail_team_label(*team), 16),
+                    truncate(&summary_col, 24),
+                    score_sum,
+                    catch_sum,
+                    save_sum,
+                    kill_sum
+                ));
+                for r in members {
+                    out.push_str(&format!(
+                        "  {:<15} {:<24} {:>5}  {:>7}  {:>5}  {:>5}  {:>4}\n",
+                        truncate(&r.player_name, 14),
+                        truncate(scoreboard_vehicle_label(snap, r), 23),
+                        r.score,
+                        r.catches,
+                        r.saves,
+                        r.kills,
+                        r.ping_ms
+                    ));
+                }
+            }
+            for r in snap.scores.iter().filter(|r| !(1..=4).contains(&r.team)) {
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>7}  {:>5}  {:>5}  {:>4}\n",
                     truncate(&r.player_name, 16),
-                    truncate(&r.vehicle_name, 23),
+                    truncate(scoreboard_vehicle_label(snap, r), 23),
                     r.score,
                     r.catches,
                     r.saves,
@@ -2196,7 +2364,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>4}  {:>6}  {:>7}  {:>4}\n",
                     truncate(&r.player_name, 16),
-                    truncate(&r.vehicle_name, 23),
+                    truncate(scoreboard_vehicle_label(snap, r), 23),
                     r.score,
                     r.wins,
                     r.losses,
@@ -2206,14 +2374,20 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             }
         }
         GameMode::Scored => {
-            out.push_str("Player            Vehicle                   Cash  Kills  Deaths  Ping\n");
-            out.push_str("---------------------------------------------------------------------\n");
+            // Retail simtext.txt #32: money formats as `$%.2f` (e.g. `$100.00`).
+            out.push_str(
+                "Player            Vehicle                      Cash  Kills  Deaths  Ping\n",
+            );
+            out.push_str(
+                "------------------------------------------------------------------------\n",
+            );
             for r in &snap.scores {
+                let cash_str = format!("${:.2}", r.cash as f64);
                 out.push_str(&format!(
-                    "{:<17} {:<24} ${:>5}  {:>5}  {:>6}  {:>4}\n",
+                    "{:<17} {:<24} {:>8}  {:>5}  {:>6}  {:>4}\n",
                     truncate(&r.player_name, 16),
-                    truncate(&r.vehicle_name, 23),
-                    r.cash,
+                    truncate(scoreboard_vehicle_label(snap, r), 23),
+                    cash_str,
                     r.kills,
                     r.deaths,
                     r.ping_ms
@@ -2227,7 +2401,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>7.1}s  {:>4}\n",
                     truncate(&r.player_name, 16),
-                    truncate(&r.vehicle_name, 23),
+                    truncate(scoreboard_vehicle_label(snap, r), 23),
                     r.laps,
                     r.last_lap_secs,
                     r.ping_ms
@@ -2242,13 +2416,55 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             out.push_str(
                 "----------------------------------------------------------------------\n",
             );
-            for r in &snap.scores {
+            let mut active_teams: Vec<i32> = snap
+                .scores
+                .iter()
+                .map(|r| r.team)
+                .filter(|&t| (1..=4).contains(&t))
+                .collect();
+            active_teams.sort_unstable();
+            active_teams.dedup();
+            let team_grouped = active_teams.len() >= 2;
+            if team_grouped {
+                for team in &active_teams {
+                    let members: Vec<_> = snap.scores.iter().filter(|r| r.team == *team).collect();
+                    let count = members.len();
+                    let kill_sum: u32 = members.iter().map(|r| r.kills).sum();
+                    let death_sum: u32 = members.iter().map(|r| r.deaths).sum();
+                    let summary_col = format!("{count} Players ({count} Connected)");
+                    out.push_str(&format!(
+                        "{:<17} {:<24} {:>5}  {:>6}       -     -\n",
+                        truncate(retail_team_label(*team), 16),
+                        truncate(&summary_col, 24),
+                        kill_sum,
+                        death_sum
+                    ));
+                    for r in members {
+                        let secs = r.time_in_game.max(0.0) as u32;
+                        let time_str = format!("{}:{:02}", secs / 60, secs % 60);
+                        out.push_str(&format!(
+                            "  {:<15} {:<24} {:>5}  {:>6}  {:>6}  {:>4}\n",
+                            truncate(&r.player_name, 14),
+                            truncate(scoreboard_vehicle_label(snap, r), 23),
+                            r.kills,
+                            r.deaths,
+                            time_str,
+                            r.ping_ms
+                        ));
+                    }
+                }
+            }
+            for r in snap
+                .scores
+                .iter()
+                .filter(|r| !team_grouped || !(1..=4).contains(&r.team))
+            {
                 let secs = r.time_in_game.max(0.0) as u32;
                 let time_str = format!("{}:{:02}", secs / 60, secs % 60);
                 out.push_str(&format!(
                     "{:<17} {:<24} {:>5}  {:>6}  {:>6}  {:>4}\n",
                     truncate(&r.player_name, 16),
-                    truncate(&r.vehicle_name, 23),
+                    truncate(scoreboard_vehicle_label(snap, r), 23),
                     r.kills,
                     r.deaths,
                     time_str,
@@ -2258,7 +2474,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
         }
     }
     out.push_str(
-        "\n[F1-F4/C] Cam  [F5/B] Scores  [F6] Mode  [Z] E-Brake  [V] Rear View  [M] Map  [L] Lights  [P] Poetry  [X] Exit  [R] Respawn",
+        "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit  [R] Respawn",
     );
     out
 }
@@ -2319,7 +2535,7 @@ fn update_driving_hud_panels_and_bars(
             Without<RpmCaptionContainer>,
         ),
     >,
-    mut wpn_dot_q: Query<(&WeaponDot, &mut BackgroundColor), Without<SpecialDot>>,
+    mut wpn_dot_q: Query<(&WeaponDot, &mut ImageNode, &mut BackgroundColor), Without<SpecialDot>>,
     mut spec_row_q: Query<
         (&SpecialRowContainer, &mut Node),
         (
@@ -2334,7 +2550,7 @@ fn update_driving_hud_panels_and_bars(
             Without<RpmCaptionContainer>,
         ),
     >,
-    mut spec_dot_q: Query<(&SpecialDot, &mut BackgroundColor), Without<WeaponDot>>,
+    mut spec_dot_q: Query<(&SpecialDot, &mut ImageNode, &mut BackgroundColor), Without<WeaponDot>>,
     mut score_panel_q: Query<
         &mut Node,
         (
@@ -2442,7 +2658,11 @@ fn update_driving_hud_panels_and_bars(
     }
 
     let snap = &state.snapshot;
-    let timer_badge_text = extract_timer_badge(&snap.mode_banner);
+    let timer_badge_text = if state.is_scripted_mission {
+        None
+    } else {
+        extract_timer_badge(&snap.mode_banner)
+    };
     let show_rpm_bitmap = art.rpm_caption.is_some()
         && art.x100_caption.is_some()
         && (snap.engine_running || snap.control_mode == ControlMode::OnFoot);
@@ -2527,17 +2747,28 @@ fn update_driving_hud_panels_and_bars(
     }
 
     // H8 (DLL PHYSICS_RE.md §11.2): active weapon lamp blinks at 0.10s period with 1 - exp(-10t) fade
+    // using the retail 32x32 `wpselect.tga` radial glow sprite (DLL 0x102757c4).
     let blink_phase = time.elapsed_secs().rem_euclid(0.10);
     let active_blink = 0.68 + 0.32 * (1.0 - (-10.0 * blink_phase).exp());
-    for (dot, mut bg) in &mut wpn_dot_q {
+    for (dot, mut img, mut bg) in &mut wpn_dot_q {
         let active = snap.control_mode == ControlMode::OnFoot && dot.0 == 0
             || snap.weapons_grouped
             || dot.0 == snap.selected_weapon;
-        *bg = if active {
-            BackgroundColor(Color::srgba(0.12, 0.96, 1.0, active_blink))
+        let tint = if active {
+            Color::srgba(0.12, 0.96, 1.0, active_blink)
         } else {
-            BackgroundColor(Color::srgba(0.12, 0.45, 0.55, 0.25))
+            Color::srgba(0.12, 0.45, 0.55, 0.28)
         };
+        if let Some(h) = &art.weapon_select {
+            if img.image != *h {
+                img.image = h.clone();
+            }
+            img.color = tint;
+            *bg = BackgroundColor(Color::NONE);
+        } else {
+            img.color = Color::NONE;
+            *bg = BackgroundColor(tint);
+        }
     }
 
     for (row, mut node) in &mut spec_row_q {
@@ -2549,22 +2780,67 @@ fn update_driving_hud_panels_and_bars(
         };
     }
 
-    for (dot, mut bg) in &mut spec_dot_q {
+    for (dot, mut img, mut bg) in &mut spec_dot_q {
         let active = dot.0 == snap.selected_special;
-        *bg = if active {
-            BackgroundColor(Color::srgba(1.0, 0.92, 0.16, 0.96))
+        let tint = if active {
+            Color::srgba(1.0, 0.92, 0.16, 0.98)
         } else {
-            BackgroundColor(Color::srgba(0.55, 0.48, 0.12, 0.25))
+            Color::srgba(0.55, 0.48, 0.12, 0.28)
         };
+        if let Some(h) = &art.weapon_select {
+            if img.image != *h {
+                img.image = h.clone();
+            }
+            img.color = tint;
+            *bg = BackgroundColor(Color::NONE);
+        } else {
+            img.color = Color::NONE;
+            *bg = BackgroundColor(tint);
+        }
     }
 
     for (role, mut text, mut text_node, mut text_color) in &mut text_q {
         match *role {
             HudTextRole::FeedTop => {
-                **text = snap.feed.last().cloned().unwrap_or_default();
+                let scripted = state.is_scripted_mission
+                    || (snap.game_mode != GameMode::Race && snap.mission_objective.is_some());
+                let top_feed = snap
+                    .feed
+                    .iter()
+                    .rev()
+                    .find(|line| {
+                        // Wave 69B/70B/71B: during scripted Trip/Training missions (including the
+                        // opening briefing before Objective 1 is revealed), suppress duplicate
+                        // `OBJECTIVE: ...`, `Mode switched to ...`, and `Entered ... [Kill Fest]`
+                        // feed banners so ModeSub cleanly owns the mission objective/title slot.
+                        !(scripted
+                            && (line.starts_with("OBJECTIVE: ")
+                                || line.starts_with("Mode switched to ")
+                                || (line.starts_with("Entered ") && line.ends_with(']'))))
+                    })
+                    .cloned()
+                    .unwrap_or_default();
+                **text = top_feed;
             }
             HudTextRole::ModeSub => {
-                let mut line = snap.mode_banner.clone();
+                let mut line = if snap.game_mode == GameMode::Race {
+                    snap.mode_banner.clone()
+                } else if let Some(obj) = &snap.mission_objective {
+                    if let Some(dist_m) = state.mission_beacon_dist_m {
+                        format!("OBJ: {obj} ({:.0}m)", dist_m.max(0.0))
+                    } else {
+                        format!("OBJ: {obj}")
+                    }
+                } else if state.is_scripted_mission {
+                    let desc = snap.description.trim();
+                    if desc.is_empty() {
+                        "MISSION BRIEFING".to_string()
+                    } else {
+                        format!("MISSION: {desc}")
+                    }
+                } else {
+                    snap.mode_banner.clone()
+                };
                 if let Some(t) = snap.potato_timer
                     && snap.has_hot_potato
                 {
@@ -2654,7 +2930,7 @@ fn update_driving_hud_panels_and_bars(
                     && slot.max_ammo > 0
                 {
                     text_node.display = Display::Flex;
-                    **text = slot.ammo.to_string();
+                    **text = hud_display_ammo(slot.class, slot.ammo, slot.max_ammo).to_string();
                 } else {
                     text_node.display = Display::None;
                     **text = String::new();
@@ -2682,7 +2958,7 @@ fn update_driving_hud_panels_and_bars(
                     && slot.max_ammo > 0
                 {
                     text_node.display = Display::Flex;
-                    **text = slot.ammo.to_string();
+                    **text = hud_display_ammo(slot.class, slot.ammo, slot.max_ammo).to_string();
                 } else {
                     text_node.display = Display::None;
                     **text = String::new();
@@ -2992,15 +3268,28 @@ fn update_driving_hud_images_and_radar(
                     img_node.image = h.clone();
                 }
                 if let Some([dx, dy]) = state.target_offscreen_dir {
+                    // Retail DLL 0x10153dc1..0x10154224:
+                    // Clamp strictly to the left (`x = 0..20`) or right (`x = W-27..W-7`) viewport
+                    // border, untinted (`0xffffffff`), with `t_arrow.tga` (pointing up in texture
+                    // space) rotated straight left (-90 deg) or straight right (+90 deg).
                     node.display = Display::Flex;
-                    let ang = dy.atan2(dx);
-                    let edge_x = (50.0 + dx * 46.0).clamp(3.0, 95.0);
-                    let edge_y = (50.0 + dy * 42.0).clamp(8.0, 88.0);
-                    node.left = Val::Percent(edge_x);
+                    img_node.color = Color::WHITE;
+                    let on_left = dx < 0.0;
+                    if on_left {
+                        node.left = Val::Px(0.0);
+                        node.right = Val::Auto;
+                    } else {
+                        node.left = Val::Auto;
+                        node.right = Val::Px(7.0);
+                    }
+                    let edge_y = (50.0 + dy * 42.0).clamp(8.0, 86.0);
                     node.top = Val::Percent(edge_y);
-                    node.right = Val::Auto;
                     if let Some(mut tf) = maybe_tf {
-                        tf.rotation = Rot2::radians(ang);
+                        tf.rotation = Rot2::radians(if on_left {
+                            -std::f32::consts::FRAC_PI_2
+                        } else {
+                            std::f32::consts::FRAC_PI_2
+                        });
                     }
                 } else {
                     node.display = Display::None;
@@ -3070,6 +3359,45 @@ fn update_driving_hud_images_and_radar(
                     node.display = Display::Flex;
                 } else {
                     node.display = Display::None;
+                }
+            }
+            HudImageRole::ObjectiveCheck => {
+                let scripted = state.is_scripted_mission
+                    || (snap.game_mode != GameMode::Race && snap.mission_objective.is_some());
+                let completed = snap
+                    .mission_objective
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_uppercase().contains("COMPLETE"))
+                    || snap.mode_banner.to_ascii_uppercase().contains("COMPLETE")
+                    || snap.mode_banner.to_ascii_uppercase().contains("VICTORY");
+                let handle = if completed {
+                    art.obj_check_on.as_ref()
+                } else {
+                    art.obj_check_off.as_ref()
+                };
+                if scripted && let Some(h) = handle {
+                    if img_node.image != *h {
+                        img_node.image = h.clone();
+                    }
+                    node.display = Display::Flex;
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::MapFrameBg => {
+                // Retail DLL 0x10149b4d: textbg2.tga frames the [M] wireframe map panel.
+                if let Some(h) = &art.text_bg2
+                    && img_node.image != *h
+                {
+                    img_node.image = h.clone();
+                }
+            }
+            HudImageRole::ScoreboardBg => {
+                // Retail DLL 0x1014801d / 0x10149b68: textbg.tga backs HUD text/scoreboard overlays.
+                if let Some(h) = &art.text_bg
+                    && img_node.image != *h
+                {
+                    img_node.image = h.clone();
                 }
             }
             HudImageRole::ThreatIcon(idx) => {
@@ -3146,6 +3474,7 @@ fn blip_color(kind: RadarBlipKind) -> BackgroundColor {
         RadarBlipKind::TroutGrey => BackgroundColor(Color::srgb(0.75, 0.78, 0.82)),
         RadarBlipKind::HotPotato => BackgroundColor(Color::srgb(1.0, 0.85, 0.12)),
         RadarBlipKind::RaceCheckpoint => BackgroundColor(Color::srgb(1.0, 0.96, 0.25)),
+        RadarBlipKind::MissionBeacon => BackgroundColor(Color::srgb(0.35, 1.0, 0.58)),
     }
 }
 
@@ -3176,12 +3505,32 @@ mod tests {
             .world_mut()
             .spawn((MirrorHud::Bezel, Node::default()))
             .id();
+        let feed = app
+            .world_mut()
+            .spawn((MirrorHud::Feed, Node::default()))
+            .id();
+        let scoreboard = app
+            .world_mut()
+            .spawn((MirrorHud::Scoreboard, Node::default()))
+            .id();
         app.update();
         let node = app.world().get::<Node>(bezel).unwrap();
         assert_eq!(node.left, Val::Px(395.0));
         assert_eq!(node.top, Val::Px(15.0));
         assert_eq!(node.width, Val::Px(410.0));
         assert_eq!(node.height, Val::Px(110.0));
+        let feed_top = match app.world().get::<Node>(feed).unwrap().top {
+            Val::Px(px) => px,
+            other => panic!("expected Px feed top, got {other:?}"),
+        };
+        let sb_top = match app.world().get::<Node>(scoreboard).unwrap().top {
+            Val::Px(px) => px,
+            other => panic!("expected Px scoreboard top, got {other:?}"),
+        };
+        assert!(
+            sb_top >= feed_top + 50.0,
+            "Wave 77: Scoreboard ({sb_top}px) must sit cleanly below Feed ({feed_top}px)"
+        );
 
         app.world_mut().get_mut::<Camera>(cam).unwrap().is_active = false;
         app.update();
@@ -3250,6 +3599,10 @@ mod tests {
         );
         assert_eq!(
             extract_timer_badge("Kill Fest | Leader: Taurus (3 kills)"),
+            None
+        );
+        assert_eq!(
+            extract_timer_badge("Kill Fest | Leader: '82 VMW 813s (0 kills)"),
             None
         );
     }
@@ -3329,6 +3682,14 @@ mod tests {
             7,
             "S1: all 7 left-column yellow shield icons must load from shldicon.bmp"
         );
+        assert!(
+            art.weapon_select.is_some(),
+            "retail DLL 0x102757c4 wpselect.tga active weapon/special indicator must load"
+        );
+        assert!(
+            art.obj_check_on.is_some() && art.obj_check_off.is_some(),
+            "retail DLL 0x1027545c/6c chckm_on.tga and chckmoff.tga must load"
+        );
     }
 
     fn test_hud_snapshot() -> HudSnapshot {
@@ -3364,6 +3725,7 @@ mod tests {
             feed: Vec::new(),
             game_mode: GameMode::KillFest,
             mode_banner: String::new(),
+            mission_objective: None,
             carrying_trout: false,
             has_hot_potato: false,
             potato_timer: None,
@@ -3475,6 +3837,8 @@ mod tests {
             target_offscreen_dir: None,
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: false,
         });
 
         // Without artwork: fallback text shown, bitmap captions hidden, chase reticle hidden
@@ -3575,6 +3939,7 @@ mod tests {
             feed: Vec::new(),
             game_mode: GameMode::KillFest,
             mode_banner: String::new(),
+            mission_objective: None,
             carrying_trout: false,
             has_hot_potato: false,
             potato_timer: None,
@@ -3594,6 +3959,8 @@ mod tests {
             target_offscreen_dir: None,
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: false,
         });
         app.update();
 
@@ -3637,6 +4004,39 @@ mod tests {
             dup_count >= 7,
             "Wave 33A: expected >= 7 HudCockpitDuplicate 2D HUD panels (radar/weapons/internal/tach/speed/threats/cond), got {dup_count}"
         );
+
+        // Wave 76: OnFoot hides the 4 vehicle-only gauges (internal/tach/speed/threats)
+        // while keeping radar, .45 weapon readout, and personal health bar visible.
+        {
+            let mut hud = app.world_mut().resource_mut::<HudState>();
+            hud.cam_mode = CameraMode::Chase;
+            hud.snapshot.control_mode = ControlMode::OnFoot;
+        }
+        app.update();
+        let world = app.world_mut();
+        let mut veh_hidden = 0usize;
+        let mut ped_visible = 0usize;
+        let mut onfoot_q =
+            world.query_filtered::<(&Node, Option<&HudVehicleOnly>), With<HudCockpitDuplicate>>();
+        for (node, veh_only) in onfoot_q.iter(world) {
+            if veh_only.is_some() {
+                assert_eq!(
+                    node.display,
+                    Display::None,
+                    "Wave 76: vehicle-only gauge must hide while OnFoot"
+                );
+                veh_hidden += 1;
+            } else {
+                assert_eq!(
+                    node.display,
+                    Display::Flex,
+                    "Wave 76: radar/weapon/health bar must remain visible while OnFoot"
+                );
+                ped_visible += 1;
+            }
+        }
+        assert_eq!(veh_hidden, 4);
+        assert!(ped_visible >= 4);
     }
 
     #[test]
@@ -3682,6 +4082,7 @@ mod tests {
                 feed: Vec::new(),
                 game_mode: GameMode::KillFest,
                 mode_banner: "Kill Fest".to_string(),
+                mission_objective: None,
                 carrying_trout: false,
                 has_hot_potato: false,
                 potato_timer: None,
@@ -3719,6 +4120,8 @@ mod tests {
             target_offscreen_dir: None,
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: false,
         });
 
         app.update();
@@ -3743,5 +4146,382 @@ mod tests {
             board.contains("2:05"),
             "H3: Kill Fest board must render formatted time_in_game (2:05): {board}"
         );
+        assert!(board.contains("Lightning"));
+
+        // Retail simtext.txt #92: when running around on foot, local player's Vehicle column reads "None".
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .control_mode = ControlMode::OnFoot;
+        app.update();
+        let world = app.world_mut();
+        let mut onfoot_board = None;
+        let mut q2 = world.query::<(&HudTextRole, &Text)>();
+        for (role, txt) in q2.iter(world) {
+            if *role == HudTextRole::ScoreboardBody {
+                onfoot_board = Some(txt.0.clone());
+            }
+        }
+        let onfoot = onfoot_board.expect("OnFoot scoreboard rendered");
+        assert!(
+            onfoot.contains("None") && !onfoot.contains("Lightning"),
+            "simtext.txt #92: OnFoot player row must display Vehicle = None: {onfoot}"
+        );
+    }
+
+    #[test]
+    fn wave59_hud_mission_beacon_distance_readout() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+        let mut snap = test_hud_snapshot();
+        snap.mission_objective = Some("Destroy the Bridge at (1)".to_string());
+        snap.feed
+            .push("OBJECTIVE: Listen to the tape. Do what it says.".to_string());
+        snap.feed.push("Mode switched to Kill Fest".to_string());
+        snap.feed
+            .push("OBJECTIVE: Destroy the Bridge at (1)".to_string());
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: false,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: String::new(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: Some(214.6),
+            is_scripted_mission: true,
+        });
+        app.update();
+        let world = app.world_mut();
+        let mut mode_sub = None;
+        let mut feed_top = None;
+        let mut q = world.query::<(&HudTextRole, &Text)>();
+        for (role, txt) in q.iter(world) {
+            if *role == HudTextRole::ModeSub {
+                mode_sub = Some(txt.0.clone());
+            } else if *role == HudTextRole::FeedTop {
+                feed_top = Some(txt.0.clone());
+            }
+        }
+        assert_eq!(
+            mode_sub.as_deref(),
+            Some("OBJ: Destroy the Bridge at (1) (215m)")
+        );
+        assert_eq!(
+            feed_top.as_deref(),
+            Some(""),
+            "Wave 61B: FeedTop must not duplicate active mission_objective"
+        );
+    }
+
+    #[test]
+    fn wave71_scripted_mission_intro_hides_killfest_banner_and_toast() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+        let mut snap = test_hud_snapshot();
+        snap.description = "Tape 2: Target Practice".to_string();
+        snap.mode_banner = "Kill Fest | Leader: Racer3car (0 kills)".to_string();
+        snap.mission_objective = None;
+        snap.feed
+            .push("Entered a02.msa - \"Tape 2: Target Practice\" [Kill Fest]".to_string());
+        snap.feed.push("Mode switched to Kill Fest".to_string());
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: false,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: String::new(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: true,
+        });
+        app.update();
+        let world = app.world_mut();
+        let mut mode_sub = None;
+        let mut feed_top = None;
+        let mut q = world.query::<(&HudTextRole, &Text)>();
+        for (role, txt) in q.iter(world) {
+            if *role == HudTextRole::ModeSub {
+                mode_sub = Some(txt.0.clone());
+            } else if *role == HudTextRole::FeedTop {
+                feed_top = Some(txt.0.clone());
+            }
+        }
+        assert_eq!(
+            mode_sub.as_deref(),
+            Some("MISSION: Tape 2: Target Practice"),
+            "Wave 71B: scripted intro must show mission title, never Kill Fest Leader banner"
+        );
+        assert_eq!(
+            feed_top.as_deref(),
+            Some(""),
+            "Wave 71B: scripted intro must suppress Mode switched / Entered [Kill Fest] feed lines"
+        );
+
+        let mut feed_q = world.query::<(&MirrorHud, &Node)>();
+        let feed_node = feed_q
+            .iter(world)
+            .find_map(|(part, node)| matches!(part, MirrorHud::Feed).then_some(node))
+            .expect("MirrorHud::Feed panel present");
+        assert_eq!(
+            feed_node.left, feed_node.right,
+            "Wave 72B: MirrorHud::Feed must use symmetric left/right insets to stay centered under the mirror"
+        );
+
+        // Wave 75B: opening [M] wireframe map shifts MirrorHud::Feed right of MapOverlayPanel
+        // so feed/objective banners never overlap the map frame.
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .show_wireframe_map = true;
+        app.update();
+        let world = app.world_mut();
+        let mut feed_q2 = world.query::<(&MirrorHud, &Node)>();
+        let feed_left_with_map = feed_q2
+            .iter(world)
+            .find_map(|(part, node)| matches!(part, MirrorHud::Feed).then_some(node.left))
+            .expect("MirrorHud::Feed panel present with map");
+        assert_eq!(
+            feed_left_with_map,
+            Val::Px(172.0 + MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0 + 16.0),
+            "Wave 75B: MirrorHud::Feed must clear MapOverlayPanel when [M] map is open"
+        );
+    }
+
+    #[test]
+    fn wave94_scoreboard_matches_retail_simtext_team_summary_and_cash_format() {
+        let mut snap = test_hud_snapshot();
+        snap.game_mode = GameMode::CaptureTheTrout;
+        snap.scores = vec![
+            i82_sim::modes::ScoreRow {
+                vehicle_id: 1,
+                player_name: "Taurus".to_string(),
+                vehicle_name: "'69 Dover Lightning".to_string(),
+                team: 1,
+                score: 2,
+                kills: 3,
+                deaths: 1,
+                catches: 2,
+                saves: 1,
+                cash: 0,
+                wins: 0,
+                losses: 0,
+                carries: 0,
+                laps: 0,
+                next_checkpoint: 0,
+                last_lap_secs: 0.0,
+                lap_start_time: 0.0,
+                time_in_game: 90.0,
+                ping_ms: 12,
+            },
+            i82_sim::modes::ScoreRow {
+                vehicle_id: 2,
+                player_name: "Stubbs".to_string(),
+                vehicle_name: "'82 Moth Dudehauler".to_string(),
+                team: 2,
+                score: 1,
+                kills: 1,
+                deaths: 2,
+                catches: 1,
+                saves: 0,
+                cash: 0,
+                wins: 0,
+                losses: 0,
+                carries: 0,
+                laps: 0,
+                next_checkpoint: 0,
+                last_lap_secs: 0.0,
+                lap_start_time: 0.0,
+                time_in_game: 90.0,
+                ping_ms: 28,
+            },
+        ];
+        let ctt_text = format_scoreboard(&snap, "MP");
+        assert!(ctt_text.contains("Blue team"));
+        assert!(ctt_text.contains("Red team"));
+        assert!(ctt_text.contains("1 Players (1 Connected)"));
+
+        // Retail simtext.txt #32: Scored cash uses `$%.2f` format.
+        snap.game_mode = GameMode::Scored;
+        snap.scores[0].cash = 1250;
+        let scored_text = format_scoreboard(&snap, "SOLO");
+        assert!(
+            scored_text.contains("$1250.00"),
+            "Scored scoreboard must format cash as $%.2f, got:\n{scored_text}"
+        );
+    }
+
+    #[test]
+    fn wave98_target_edge_arrow_clamps_to_screen_borders_and_objective_check_switches() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.init_resource::<Assets<Image>>();
+        app.add_plugins(DrivingHudPlugin);
+        let mut art = HudArtwork::default();
+        let on_h = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let off_h = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        art.obj_check_on = Some(on_h.clone());
+        art.obj_check_off = Some(off_h.clone());
+        app.insert_resource(art);
+
+        let mut snap = test_hud_snapshot();
+        snap.mission_objective = Some("Destroy the Bridge".to_string());
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: String::new(),
+            target_screen_norm: None,
+            target_offscreen_dir: Some([-0.82, 0.57]),
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: true,
+        });
+        app.update();
+
+        let mut q = app
+            .world_mut()
+            .query::<(&HudImageRole, &Node, &ImageNode, Option<&UiTransform>)>();
+        let mut saw_left = false;
+        let mut saw_obj_off = false;
+        for (role, node, img, tf) in q.iter(app.world()) {
+            if *role == HudImageRole::TargetEdgeArrow {
+                saw_left = true;
+                assert_eq!(node.display, Display::Flex);
+                assert_eq!(node.left, Val::Px(0.0));
+                assert_eq!(node.right, Val::Auto);
+                assert_eq!(img.color, Color::WHITE);
+                let rot = tf.expect("UiTransform").rotation.as_radians();
+                assert!((rot + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+            } else if *role == HudImageRole::ObjectiveCheck {
+                saw_obj_off = true;
+                assert_eq!(node.display, Display::Flex);
+                assert_eq!(img.image, off_h);
+            }
+        }
+        assert!(saw_left && saw_obj_off);
+
+        // Now flip to right offscreen target + completed mission objective.
+        {
+            let mut st = app.world_mut().resource_mut::<HudState>();
+            st.target_offscreen_dir = Some([0.75, -0.66]);
+            st.snapshot.mission_objective = Some("MISSION COMPLETE!".to_string());
+        }
+        app.update();
+        let mut saw_right = false;
+        let mut saw_obj_on = false;
+        for (role, node, img, tf) in q.iter(app.world()) {
+            if *role == HudImageRole::TargetEdgeArrow {
+                saw_right = true;
+                assert_eq!(node.left, Val::Auto);
+                assert_eq!(node.right, Val::Px(7.0));
+                let rot = tf.expect("UiTransform").rotation.as_radians();
+                assert!((rot - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+            } else if *role == HudImageRole::ObjectiveCheck {
+                saw_obj_on = true;
+                assert_eq!(node.display, Display::Flex);
+                assert_eq!(img.image, on_h);
+            }
+        }
+        assert!(saw_right && saw_obj_on);
+    }
+
+    #[test]
+    fn wave99_laser_hud_display_ammo_scales_80hz_samples_to_retail_units() {
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 400, 400), 50);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 399, 400), 50);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 392, 400), 49);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 200, 400), 25);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 1, 400), 1);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 0, 400), 0);
+        // Non-80Hz laser tests and non-laser weapons stay exact.
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 50, 50), 50);
+        assert_eq!(hud_display_ammo(WeaponClass::Slug, 500, 500), 500);
+        assert_eq!(hud_display_ammo(WeaponClass::Flame, 120, 120), 120);
+    }
+
+    #[test]
+    fn wave100_retail_textbg_and_textbg2_load_from_vfs_and_attach_to_hud_panels() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.exists() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&dir).expect("retail VFS");
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.init_resource::<Assets<Image>>();
+        app.add_plugins(DrivingHudPlugin);
+
+        let art = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            HudArtwork::load_for_level("m10.msa", &vfs, &mut images)
+        };
+        let bg1 = art
+            .text_bg
+            .clone()
+            .expect("textbg.tga must load from retail tga.zfs");
+        let bg2 = art
+            .text_bg2
+            .clone()
+            .expect("textbg2.tga must load from retail tga.zfs");
+        app.insert_resource(art);
+        app.insert_resource(HudState {
+            snapshot: test_hud_snapshot(),
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: true,
+            show_wireframe_map: true,
+            mp_status: String::new(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: false,
+        });
+        app.update();
+
+        let mut q = app.world_mut().query::<(&HudImageRole, &ImageNode)>();
+        let mut saw_map_bg = false;
+        let mut saw_score_bg = false;
+        for (role, img) in q.iter(app.world()) {
+            if *role == HudImageRole::MapFrameBg {
+                assert_eq!(img.image, bg2);
+                saw_map_bg = true;
+            } else if *role == HudImageRole::ScoreboardBg {
+                assert_eq!(img.image, bg1);
+                saw_score_bg = true;
+            }
+        }
+        assert!(saw_map_bg && saw_score_bg);
     }
 }

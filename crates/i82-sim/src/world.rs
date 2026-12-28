@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 use i82_formats::aim::AimNavMesh;
@@ -18,6 +18,7 @@ pub struct GroundContact {
     pub surface_index: u8,
     pub friction: f32,
     pub rolling_resistance: f32,
+    /// Parsed surface metadata. Wheel contact does not consume this as DPS.
     pub damage_per_sec: f32,
     pub on_driveable_prop: bool,
 }
@@ -59,6 +60,50 @@ pub struct SolidBoxCollider {
     pub bounding_radius_xz: f32,
 }
 
+// Scripted emplacements own projectiles without occupying vehicle roster slots.
+pub(crate) fn bunker_id(placement: usize) -> u32 {
+    0x8000_0000 | placement as u32
+}
+
+// Parametric interval of a line inside local box bounds.
+fn box_interval(origin: Vec3, direction: Vec3, half: Vec3) -> Option<(f32, f32)> {
+    let mut lo = f32::NEG_INFINITY;
+    let mut hi = f32::INFINITY;
+    for i in 0..3 {
+        if direction[i].abs() < 1e-6 {
+            if origin[i].abs() > half[i] {
+                return None;
+            }
+            continue;
+        }
+        let a = (-half[i] - origin[i]) / direction[i];
+        let b = (half[i] - origin[i]) / direction[i];
+        lo = lo.max(a.min(b));
+        hi = hi.min(a.max(b));
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+impl SolidBoxCollider {
+    // The slewing SBX barrel can still be inside a corner of the fixed
+    // placement. Extend its ray past the collision probe in that case.
+    pub(crate) fn clear_bunker_muzzle(&self, muzzle: Vec3, direction: Vec3) -> Vec3 {
+        let start = self.inv_rotation * (muzzle + Vec3::Y * 0.35 - self.center);
+        let extent = self.half_extents + Vec3::splat(0.36);
+        if start.abs().cmpge(extent).any() {
+            return muzzle;
+        }
+        let dir = self.inv_rotation * direction;
+        let mut exit = f32::INFINITY;
+        for i in 0..3 {
+            if dir[i].abs() > 1e-5 {
+                exit = exit.min((extent[i].copysign(dir[i]) - start[i]) / dir[i]);
+            }
+        }
+        muzzle + direction * exit
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MeshCollider {
     pub prop_id: Option<u32>,
@@ -75,11 +120,33 @@ pub struct MeshCollider {
     pub max_z: f32,
     pub floor_tris: Vec<MeshTri>,
     pub wall_tris: Vec<MeshTri>,
+    pub(crate) activation: u32,
+}
+
+impl MeshCollider {
+    /// Mark a discontinuity even if both transitions happen between strides.
+    pub fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.activation = self.activation.wrapping_add(1);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WallSweep {
+    pub(crate) activation: u32,
+    pub(crate) prop: Option<u32>,
+    pub(crate) corners: Vec<(Vec3, Vec3)>,
+    pub(crate) edges: Vec<[usize; 2]>,
+    pub(crate) deviation: f64,
 }
 
 #[derive(Debug, Clone)]
 pub struct BreakableProp {
     pub prop_id: u32,
+    pub team: i32,
+    pub name: String,
     pub center: Vec3,
     pub half_extents: Vec3,
     pub rotation: Quat,
@@ -211,6 +278,7 @@ fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], 
     records
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct RoadTriangle {
     points: [Vec2; 3],
     material: Material,
@@ -281,6 +349,7 @@ fn add_road(tiles: &mut RoadTiles, road: &i82_formats::ascii::RoadDef, material:
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct SimWorld {
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
@@ -289,15 +358,21 @@ pub struct SimWorld {
     pub terrain: MrmTerrain,
     pub surfaces: Vec<SurfaceDef>,
     pub water_level: f32,
+    /// Global particle setting (DLL 0x102edd18 + 0x188). Independent of wet physics.
+    pub particle_detail: f32,
     pub weather: i82_formats::ascii::WeatherKind,
     pub music_track: Option<u32>,
     pub env_sounds: Vec<i82_formats::ascii::EnvSound>,
     pub radar_map: Option<MapRadarDef>,
     pub nav_mesh: Option<AimNavMesh>,
     pub box_colliders: Vec<SolidBoxCollider>,
+    pub(crate) breakable_boxes: BTreeMap<u32, Vec<SolidBoxCollider>>,
+    pub(crate) bunker_colliders: BTreeMap<u32, SolidBoxCollider>,
     pub mesh_colliders: Vec<MeshCollider>,
     pub breakables: Vec<BreakableProp>,
     pub gates: Vec<GateInstance>,
+    pub(crate) gate_revision: u32,
+    pub(crate) wall_sweeps: BTreeMap<usize, WallSweep>,
     pub switches: Vec<SwitchInstance>,
     pub regen_pads: Vec<RegenPad>,
     pub trout_zones: Vec<TroutZone>,
@@ -368,7 +443,7 @@ fn node_or_ancestor_is_animated(model: &SbxModel, ni: usize) -> bool {
     false
 }
 
-fn make_mesh_collider(
+pub(crate) fn make_mesh_collider(
     prop_id: Option<u32>,
     name: String,
     is_support: bool,
@@ -402,6 +477,7 @@ fn make_mesh_collider(
         max_z: max_p.z,
         floor_tris,
         wall_tris,
+        activation: 0,
     })
 }
 
@@ -564,6 +640,8 @@ impl SimWorld {
         let mut sbx_cache: HashMap<String, Option<SbxModel>> = HashMap::new();
 
         let mut box_colliders = Vec::new();
+        let mut breakable_boxes = BTreeMap::new();
+        let mut bunker_colliders = BTreeMap::new();
         let mut mesh_colliders = Vec::new();
         let mut breakables = Vec::new();
         let mut gates = Vec::new();
@@ -608,13 +686,16 @@ impl SimWorld {
 
             if file_low.contains("bnk") && file_low.ends_with(".vdf") {
                 // Retail m01/m12 static armored bunker emplacements (t14bnk01.vdf)
-                box_colliders.push(SolidBoxCollider {
-                    center: pos + Vec3::Y * 1.6,
-                    half_extents: Vec3::new(3.4, 1.8, 3.4),
-                    rotation: rot,
-                    inv_rotation: rot.inverse(),
-                    bounding_radius_xz: 5.0,
-                });
+                bunker_colliders.insert(
+                    bunker_id(placement_idx),
+                    SolidBoxCollider {
+                        center: pos + Vec3::Y * 1.6,
+                        half_extents: Vec3::new(3.4, 1.8, 3.4),
+                        rotation: rot,
+                        inv_rotation: rot.inverse(),
+                        bounding_radius_xz: 5.0,
+                    },
+                );
                 continue;
             }
             if !file_low.ends_with(".stf") {
@@ -710,6 +791,8 @@ impl SimWorld {
                 let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
                 breakables.push(BreakableProp {
                     prop_id: placement_idx as u32,
+                    team: placement.team,
+                    name: placement.name.clone(),
                     center: world_center,
                     half_extents,
                     rotation: rot,
@@ -815,6 +898,8 @@ impl SimWorld {
                     };
                     breakables.push(BreakableProp {
                         prop_id: placement_idx as u32,
+                        team: placement.team,
+                        name: placement.name.clone(),
                         center,
                         half_extents: half.max(Vec3::splat(1.0)),
                         rotation: Quat::IDENTITY,
@@ -876,6 +961,8 @@ impl SimWorld {
                 };
                 breakables.push(BreakableProp {
                     prop_id: placement_idx as u32,
+                    team: placement.team,
+                    name: placement.name.clone(),
                     center: world_center,
                     half_extents,
                     rotation: rot,
@@ -916,11 +1003,16 @@ impl SimWorld {
                 });
             }
 
+            let destination = if stf_def.destructible || stf_def.explodes {
+                breakable_boxes.entry(placement_idx as u32).or_default()
+            } else {
+                &mut box_colliders
+            };
             for (local_center, half_extents) in boxes {
                 let world_center = pos + rot * local_center;
                 let bounding_radius_xz =
                     (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 0.5;
-                box_colliders.push(SolidBoxCollider {
+                destination.push(SolidBoxCollider {
                     center: world_center,
                     half_extents,
                     rotation: rot,
@@ -1011,15 +1103,20 @@ impl SimWorld {
             terrain,
             surfaces,
             water_level: msa.water.level,
+            particle_detail: 1.0,
             weather: msa.world.weather,
             music_track: msa.music_track,
             env_sounds: msa.env_sounds.clone(),
             radar_map,
             nav_mesh,
             box_colliders,
+            breakable_boxes,
+            bunker_colliders,
             mesh_colliders,
             breakables,
             gates,
+            gate_revision: 0,
+            wall_sweeps: BTreeMap::new(),
             switches,
             regen_pads,
             trout_zones,
@@ -1037,13 +1134,72 @@ impl SimWorld {
             .or_else(|| self.surfaces.get(index as usize))
     }
 
+    // 0x100e4f30 sets tile flag 0x800 if any vertex is under water.
+    // 0x100cb4c1 then checks the uncompressed tire base against the plane.
+    pub(crate) fn wheel_in_water(&self, base: Vec3) -> bool {
+        if self.water_level <= 0.01 || base.y >= self.water_level {
+            return false;
+        }
+        let bounds = self.terrain.bounds;
+        let tx = road_tile(base.x - bounds.x0 as f32) as usize;
+        let tz = road_tile(base.z - bounds.z0 as f32) as usize;
+        self.terrain.tile_at(tx, tz).is_some_and(|tile| {
+            tile.heights
+                .iter()
+                .any(|&h| f32::from(h) * i82_formats::mrm::HEIGHT_SCALE < self.water_level)
+        })
+    }
+
     pub fn sample_ground(&self, pos: Vec3) -> GroundContact {
         // 0x100e1697: support segment starts 1.50 m above the actual probe.
         self.sample_ground_below(pos, pos.y + 1.50)
     }
 
+    // Only a box cap crossed by the suspension ray can support a tire.
+    // Use the same limits when rechecking a deck after destruction.
+    pub(crate) fn wheel_contact(&self, top: Vec3, full_droop_probe: Vec3) -> GroundContact {
+        self.wheel_contact_with_surface(top, full_droop_probe).0
+    }
+
+    // Keep the fallback floor for physics, but distinguish it from a
+    // terrain material returned by the same query for wheel audio.
+    pub(crate) fn wheel_contact_with_surface(
+        &self,
+        top: Vec3,
+        full_droop_probe: Vec3,
+    ) -> (GroundContact, Option<u8>) {
+        let (mut contact, surface) = self.ground_in(
+            full_droop_probe,
+            full_droop_probe.y + 1.50,
+            self.mesh_colliders.iter(),
+        );
+        if top.y > full_droop_probe.y
+            && let Some(hit) = self.box_cap_hit(top, full_droop_probe)
+        {
+            let height = full_droop_probe.y + hit.push_out.length() / hit.normal.y.max(0.01);
+            if hit.normal.y > 0.6 && height > contact.height {
+                contact.height = height;
+                contact.normal = hit.normal;
+                contact.on_driveable_prop = true;
+                contact.damage_per_sec = 0.0;
+            }
+        }
+        (contact, surface)
+    }
+
     pub(crate) fn sample_ground_below(&self, pos: Vec3, max_step_up: f32) -> GroundContact {
-        let mut contact = if let Some(s) = self.terrain.sample(pos.x, pos.z) {
+        self.ground_in(pos, max_step_up, self.mesh_colliders.iter())
+            .0
+    }
+
+    fn ground_in<'a>(
+        &self,
+        pos: Vec3,
+        max_step_up: f32,
+        meshes: impl Iterator<Item = &'a MeshCollider>,
+    ) -> (GroundContact, Option<u8>) {
+        let terrain = self.terrain.sample(pos.x, pos.z);
+        let mut contact = if let Some(s) = terrain {
             let material = self
                 .road_tiles
                 .get(&(road_tile(pos.x), road_tile(pos.z)))
@@ -1060,7 +1216,7 @@ impl SimWorld {
                     Material {
                         friction: def.map_or(1.9, |d| d.friction),
                         resistance: def.map_or(0.03, |d| d.rolling_resistance),
-                        damage: def.map_or(0.0, |d| d.damage as f32 * 4.0),
+                        damage: def.map_or(0.0, |d| d.damage as f32),
                         audio_index: s.surface_index,
                     }
                 });
@@ -1080,7 +1236,7 @@ impl SimWorld {
         let mut best_prop_y = contact.height;
         let mut best_prop_normal = Vec3::Y;
 
-        for mc in &self.mesh_colliders {
+        for mc in meshes {
             if !mc.active
                 || !mc.is_support
                 || mc.floor_tris.is_empty()
@@ -1119,7 +1275,7 @@ impl SimWorld {
             contact.on_driveable_prop = true;
         }
 
-        contact
+        (contact, terrain.map(|_| contact.surface_index))
     }
 
     /// Vertical limits for a flying hull. A roof may block descent even on
@@ -1156,29 +1312,14 @@ impl SimWorld {
         }
         // Clip the vertical line against each box in its own frame, including
         // pitched and banked props. Side entries use the horizontal solver.
-        'boxes: for col in &self.box_colliders {
+        for col in self.solid_boxes() {
             let delta = feet - col.center;
             if delta.xz().length_squared() > col.bounding_radius_xz.powi(2) {
                 continue;
             }
             let origin = col.inv_rotation * delta;
             let dir = col.inv_rotation * Vec3::Y;
-            let mut lo = f32::NEG_INFINITY;
-            let mut hi = f32::INFINITY;
-            for i in 0..3 {
-                let extent = col.half_extents[i];
-                if dir[i].abs() < 1e-6 {
-                    if origin[i].abs() > extent {
-                        continue 'boxes;
-                    }
-                    continue;
-                }
-                let a = (-extent - origin[i]) / dir[i];
-                let b = (extent - origin[i]) / dir[i];
-                lo = lo.max(a.min(b));
-                hi = hi.min(a.max(b));
-            }
-            if lo <= hi {
+            if let Some((lo, hi)) = box_interval(origin, dir, col.half_extents) {
                 if hi <= 0.35 {
                     floor = floor.max(feet.y + hi);
                 } else if feet.y + lo >= roof - 0.35 {
@@ -1200,7 +1341,7 @@ impl SimWorld {
         let mut earliest = f32::INFINITY;
         let mut hit = None;
         let reach = (to - from).xz().length();
-        for col in &self.box_colliders {
+        for col in self.solid_boxes() {
             if (from - col.center).xz().length_squared() > (col.bounding_radius_xz + reach).powi(2)
             {
                 continue;
@@ -1227,6 +1368,109 @@ impl SimWorld {
             }
         }
         hit
+    }
+
+    // Project each face vertically onto the pitched roof before clipping.
+    // An oblique strip can cross the roof without covering any corner.
+    // For a recovery, classify faces using the *old* body center. The
+    // inverted car's origin can already be above the beam.
+    pub(crate) fn roof_limits(
+        &self,
+        origin: Vec3,
+        rotation: Quat,
+        lo: Vec3,
+        hi: Vec3,
+        recovery_center: Option<f32>,
+    ) -> (f32, f32) {
+        let inverse = rotation.conjugate();
+        let vertical = inverse * Vec3::Y;
+        let radius = lo.abs().max(hi.abs()).length();
+        let top = origin.y
+            + hi.y * vertical.y
+            + (lo.x * vertical.x).max(hi.x * vertical.x)
+            + (lo.z * vertical.z).max(hi.z * vertical.z);
+        let middle = recovery_center.unwrap_or(origin.y + vertical.dot((lo + hi) * 0.5));
+        let mut drop = 0_f32;
+        let mut floor = f32::NEG_INFINITY;
+        let mut face = Vec::new();
+        let mut clipped = Vec::new();
+        let mut check = |points: &[Vec3], upper_cap: bool| {
+            face.clear();
+            face.extend(points.iter().map(|&p| {
+                let local = inverse * (p - origin);
+                // XZ locate the projected point in roof coordinates. Y
+                // carries the vertical correction through interpolation.
+                let depth = (hi.y - local.y) / vertical.y;
+                (local + vertical * depth).with_y(depth)
+            }));
+            for (axis, bound, sign) in
+                [(0, lo.x, 1.), (0, hi.x, -1.), (2, lo.z, 1.), (2, hi.z, -1.)]
+            {
+                let Some(mut prev) = face.last().copied() else {
+                    return;
+                };
+                clipped.clear();
+                for &point in &face {
+                    let inside = (point[axis] - bound) * sign >= 0.;
+                    if inside != ((prev[axis] - bound) * sign >= 0.) {
+                        let t = (bound - prev[axis]) / (point[axis] - prev[axis]);
+                        clipped.push(prev.lerp(point, t));
+                    }
+                    if inside {
+                        clipped.push(point);
+                    }
+                    prev = point;
+                }
+                std::mem::swap(&mut face, &mut clipped);
+            }
+            for p in &face {
+                let height = origin.y + vertical.dot(p.with_y(hi.y)) - p.y;
+                if height > middle {
+                    if !upper_cap {
+                        drop = drop.max(p.y);
+                    }
+                } else if recovery_center.is_some() {
+                    floor = floor.max(height);
+                }
+            }
+        };
+        for mesh in &self.mesh_colliders {
+            if mesh.active
+                && (recovery_center.is_some() || mesh.max_y > middle)
+                && mesh.min_y < top
+                && mesh.min_x <= origin.x + radius
+                && mesh.max_x >= origin.x - radius
+                && mesh.min_z <= origin.z + radius
+                && mesh.max_z >= origin.z - radius
+            {
+                for t in &mesh.floor_tris {
+                    if t.min_y < top
+                        && (recovery_center.is_some() || t.max_y > middle)
+                        && t.min_x <= origin.x + radius
+                        && t.max_x >= origin.x - radius
+                        && t.min_z <= origin.z + radius
+                        && t.max_z >= origin.z - radius
+                    {
+                        check(&[t.a, t.b, t.c], false);
+                    }
+                }
+            }
+        }
+        for b in self.solid_boxes() {
+            if (origin - b.center).xz().length_squared() > (radius + b.bounding_radius_xz).powi(2) {
+                continue;
+            }
+            let h = b.half_extents;
+            let cap = |y| {
+                [(-h.x, -h.z), (-h.x, h.z), (h.x, h.z), (h.x, -h.z)]
+                    .map(|(x, z)| b.center + b.rotation * Vec3::new(x, y, z))
+            };
+            check(&cap(-h.y), false);
+            if recovery_center.is_some() {
+                check(&cap(h.y), true);
+            }
+        }
+        (drop, floor)
     }
 
     // A roof approaching a polygon from below must meet its underside. Keep
@@ -1278,6 +1522,171 @@ impl SimWorld {
         radius: f32,
         half_height: f32,
     ) -> Option<CollisionHit> {
+        Self::horizontal_in(
+            pos,
+            radius,
+            half_height,
+            self.mesh_colliders.iter(),
+            self.solid_boxes(),
+        )
+    }
+
+    // The swept leaves already have time-dependent support planes.
+    // Testing their end pose here would double-count them at substeps.
+    pub(crate) fn static_wall_hit(
+        &self,
+        pos: Vec3,
+        radius: f32,
+        half_height: f32,
+    ) -> Option<CollisionHit> {
+        Self::horizontal_in(
+            pos,
+            radius,
+            half_height,
+            self.fixed_meshes(),
+            self.solid_boxes(),
+        )
+    }
+
+    fn fixed_meshes(&self) -> impl Iterator<Item = &MeshCollider> {
+        self.mesh_colliders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, mesh)| {
+                let moving = self.wall_sweeps.get(&i).is_some_and(|s| {
+                    s.activation == mesh.activation && s.prop == mesh.prop_id && !s.edges.is_empty()
+                });
+                (!moving).then_some(mesh)
+            })
+    }
+
+    // Conservative certificate for sliding along a fixed face with too
+    // little clearance for the ordinary padded chord samples. Require a
+    // separating plane over the whole chord for each nearby triangle.
+    pub(crate) fn clear_wall_slide(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        normal: glam::DVec3,
+        radius: f32,
+        half_height: f32,
+    ) -> bool {
+        let lo = from.min(to) - Vec3::splat(radius);
+        let hi = from.max(to) + Vec3::splat(radius);
+        if self.solid_boxes().any(|b| {
+            b.center.x + b.bounding_radius_xz >= lo.x
+                && b.center.x - b.bounding_radius_xz <= hi.x
+                && b.center.z + b.bounding_radius_xz >= lo.z
+                && b.center.z - b.bounding_radius_xz <= hi.z
+        }) {
+            return false;
+        }
+        let bound = from.as_dvec3().dot(normal).min(to.as_dvec3().dot(normal)) - f64::from(radius);
+        self.fixed_meshes().filter(|m| m.active).all(|m| {
+            m.wall_tris.iter().all(|tri| {
+                tri.max_y <= from.y + 0.35
+                    || from.y + 2. * half_height < tri.min_y
+                    || tri.max_x < lo.x
+                    || tri.min_x > hi.x
+                    || tri.max_z < lo.z
+                    || tri.min_z > hi.z
+                    || [tri.a, tri.b, tri.c]
+                        .iter()
+                        .all(|p| p.as_dvec3().dot(normal) <= bound)
+            })
+        })
+    }
+
+    // A detour probes thousands of nearby cells. Cull once per search,
+    // keeping references only for this tick so broken spans and moving
+    // gates cannot leave stale entries in a spatial cache.
+    pub(crate) fn walk_probe(
+        &self,
+        origin: Vec3,
+        reach: f32,
+        radius: f32,
+        half_height: f32,
+        step_height: f32,
+    ) -> impl Fn(Vec3) -> Option<GroundContact> + '_ {
+        let reach = reach + radius;
+        let meshes: Vec<_> = self
+            .mesh_colliders
+            .iter()
+            .filter(|m| {
+                m.active
+                    && origin.x + reach >= m.min_x
+                    && origin.x - reach <= m.max_x
+                    && origin.z + reach >= m.min_z
+                    && origin.z - reach <= m.max_z
+            })
+            .collect();
+        let boxes: Vec<_> = self
+            .solid_boxes()
+            .filter(|b| {
+                (origin - b.center).xz().length_squared() <= (reach + b.bounding_radius_xz).powi(2)
+            })
+            .collect();
+        move |pos| {
+            let (ground, _) = self.ground_in(pos, pos.y + 1.5, meshes.iter().copied());
+            let feet = pos.with_y(ground.height);
+            // A center ray directly on the edge of a ramp admits paths
+            // that step off the side as soon as the walker turns.
+            if ground.on_driveable_prop
+                && [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z]
+                    .into_iter()
+                    .any(|axis| {
+                        let (side, _) = self.ground_in(
+                            feet + axis * radius,
+                            feet.y + 1.5,
+                            meshes.iter().copied(),
+                        );
+                        (side.height - feet.y).abs() > step_height
+                    })
+            {
+                return None;
+            }
+            if Self::horizontal_in(
+                feet,
+                radius,
+                half_height,
+                meshes.iter().copied(),
+                boxes.iter().copied(),
+            )
+            .is_some()
+            {
+                return None;
+            }
+            let head = feet.y + 2. * half_height;
+            for m in &meshes {
+                if m.max_y <= feet.y + 0.02
+                    || m.min_y >= head
+                    || pos.x < m.min_x
+                    || pos.x > m.max_x
+                    || pos.z < m.min_z
+                    || pos.z > m.max_z
+                {
+                    continue;
+                }
+                if m.floor_tris.iter().any(|tri| {
+                    tri.max_y > feet.y + 0.02
+                        && tri.min_y < head
+                        && tri_height_at_xz(tri, pos.x, pos.z)
+                            .is_some_and(|y| y > feet.y + 0.02 && y < head)
+                }) {
+                    return None;
+                }
+            }
+            Some(ground)
+        }
+    }
+
+    fn horizontal_in<'a>(
+        pos: Vec3,
+        radius: f32,
+        half_height: f32,
+        meshes: impl Iterator<Item = &'a MeshCollider>,
+        boxes: impl Iterator<Item = &'a SolidBoxCollider>,
+    ) -> Option<CollisionHit> {
         let mut best_push = Vec3::ZERO;
         let mut best_normal = Vec3::ZERO;
         let mut hit = false;
@@ -1286,7 +1695,7 @@ impl SimWorld {
         let min_y = pos.y + 0.35;
         let max_y = pos.y + half_height * 2.0;
 
-        for mc in &self.mesh_colliders {
+        for mc in meshes {
             if !mc.active
                 || mc.wall_tris.is_empty()
                 || max_y < mc.min_y
@@ -1348,7 +1757,7 @@ impl SimWorld {
             }
         }
 
-        for col in &self.box_colliders {
+        for col in boxes {
             let dx = pos.x - col.center.x;
             let dz = pos.z - col.center.z;
             let max_r = col.bounding_radius_xz + radius;
@@ -1409,42 +1818,101 @@ impl SimWorld {
         }
     }
 
+    fn solid_boxes(&self) -> impl Iterator<Item = &SolidBoxCollider> {
+        self.box_colliders
+            .iter()
+            .chain(self.breakable_boxes.values().flatten())
+            .chain(self.bunker_colliders.values())
+    }
+
+    // Keep the placement in its original slot: script handles use its index
+    // and isDead reads this flag. A gate can own both static and leaf meshes.
+    pub(crate) fn break_prop(
+        &mut self,
+        index: usize,
+        velocity: Vec3,
+        events: &mut Vec<crate::SimEvent>,
+    ) -> Option<&BreakableProp> {
+        let prop = self.breakables.get_mut(index).filter(|p| !p.broken)?;
+        prop.broken = true;
+        prop.hp = 0.;
+        prop.impact_velocity = velocity;
+        self.breakable_boxes.remove(&prop.prop_id);
+        for mesh in &mut self.mesh_colliders {
+            if mesh.prop_id == Some(prop.prop_id) {
+                mesh.set_active(false);
+            }
+        }
+        events.push(crate::SimEvent::PropBroken {
+            prop_id: prop.prop_id,
+            position: prop.center,
+            sound: prop.sound.clone(),
+        });
+        Some(prop)
+    }
+
+    pub(crate) fn ram_targets(&self, pos: Vec3, radius: f32) -> Vec<usize> {
+        self.breakables
+            .iter()
+            .enumerate()
+            .filter_map(|(i, prop)| {
+                if prop.broken
+                    || prop.weapon_only
+                    || (pos - prop.center).xz().length_squared()
+                        > (prop.bounding_radius_xz + radius).powi(2)
+                {
+                    return None;
+                }
+                let local = prop.inv_rotation * (pos + Vec3::Y * 0.9 - prop.center);
+                (local.y.abs() <= prop.half_extents.y + 1.4
+                    && local.x.abs() <= prop.half_extents.x + radius
+                    && local.z.abs() <= prop.half_extents.z + radius)
+                    .then_some(i)
+            })
+            .collect()
+    }
+
+    // Preserve the standalone world API used by the window demo.
     pub fn smash_breakables_near(
         &mut self,
         pos: Vec3,
         radius: f32,
         impact_vel: Vec3,
     ) -> Vec<(u32, Vec3, String, bool)> {
-        let mut smashed = Vec::new();
-        for prop in &mut self.breakables {
-            if prop.broken || prop.weapon_only {
-                continue;
-            }
-            let dx = pos.x - prop.center.x;
-            let dz = pos.z - prop.center.z;
-            let max_r = prop.bounding_radius_xz + radius;
-            if dx * dx + dz * dz > max_r * max_r {
-                continue;
-            }
-            let local = prop.inv_rotation * (pos + Vec3::Y * 0.9 - prop.center);
-            if local.y.abs() > prop.half_extents.y + 1.4 {
-                continue;
-            }
-            if local.x.abs() <= prop.half_extents.x + radius
-                && local.z.abs() <= prop.half_extents.z + radius
-            {
-                prop.broken = true;
-                prop.hp = 0.0;
-                prop.impact_velocity = impact_vel;
-                smashed.push((
-                    prop.prop_id,
-                    prop.center,
-                    prop.sound.clone(),
-                    prop.is_window,
-                ));
-            }
-        }
-        smashed
+        let mut events = Vec::new();
+        self.ram_targets(pos, radius)
+            .into_iter()
+            .filter_map(|i| {
+                let p = self.break_prop(i, impact_vel, &mut events)?;
+                Some((p.prop_id, p.center, p.sound.clone(), p.is_window))
+            })
+            .collect()
+    }
+
+    // Windows and breakaways have no solid collider. Sweep the shot through
+    // their local bounds so a fast bullet cannot pass between tick samples.
+    pub(crate) fn breakaway_hit(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
+        let delta = to - from;
+        let reach = delta.xz().length();
+        self.breakables
+            .iter()
+            .filter_map(|p| {
+                if p.broken
+                    || p.weapon_only
+                    || (from - p.center).xz().length_squared()
+                        > (p.bounding_radius_xz + reach).powi(2)
+                {
+                    return None;
+                }
+                let (enter, exit) = box_interval(
+                    p.inv_rotation * (from - p.center),
+                    p.inv_rotation * delta,
+                    p.half_extents,
+                )?;
+                (exit >= 0. && enter <= 1.).then_some(enter.max(0.))
+            })
+            .min_by(f32::total_cmp)
+            .map(|t| from.lerp(to, t))
     }
 
     pub fn damage_breakables_near(
@@ -1454,48 +1922,102 @@ impl SimWorld {
         damage: f32,
         impact_vel: Vec3,
     ) -> Vec<(u32, Vec3, String, bool, bool)> {
-        let mut destroyed_ids = Vec::new();
-        let mut results = Vec::new();
-        for prop in &mut self.breakables {
+        self.damage_props(pos, damage, radius, impact_vel, &mut Vec::new())
+            .into_iter()
+            .map(|i| {
+                let p = &self.breakables[i];
+                (
+                    p.prop_id,
+                    p.center,
+                    p.sound.clone(),
+                    p.is_window,
+                    p.explodes,
+                )
+            })
+            .collect()
+    }
+
+    // Aggregate bounds reject distant blasts cheaply. Within them use the
+    // closest live surface, including separate static and moving gate pieces.
+    fn prop_distance(&self, prop: &BreakableProp, pos: Vec3, reach: f32) -> f32 {
+        let local = prop.inv_rotation * (pos - prop.center);
+        let bounds = (local.abs() - prop.half_extents).max(Vec3::ZERO).length();
+        if bounds > reach || !prop.weapon_only {
+            return bounds;
+        }
+        let mut closest_sq = f32::INFINITY;
+        let mut has_geometry = false;
+        if let Some(boxes) = self.breakable_boxes.get(&prop.prop_id) {
+            for b in boxes {
+                has_geometry = true;
+                let local = b.inv_rotation * (pos - b.center);
+                closest_sq = closest_sq.min(
+                    (local.abs() - b.half_extents)
+                        .max(Vec3::ZERO)
+                        .length_squared(),
+                );
+            }
+        }
+        for mesh in &self.mesh_colliders {
+            if mesh.prop_id != Some(prop.prop_id) {
+                continue;
+            }
+            has_geometry = true;
+            if !mesh.active {
+                continue;
+            }
+            for tri in mesh.floor_tris.iter().chain(&mesh.wall_tris) {
+                if pos.x + reach < tri.min_x
+                    || pos.x - reach > tri.max_x
+                    || pos.y + reach < tri.min_y
+                    || pos.y - reach > tri.max_y
+                    || pos.z + reach < tri.min_z
+                    || pos.z - reach > tri.max_z
+                {
+                    continue;
+                }
+                let contact = closest_point_on_triangle(pos, tri.a, tri.b, tri.c);
+                closest_sq = closest_sq.min(pos.distance_squared(contact));
+            }
+        }
+        if has_geometry {
+            closest_sq.sqrt()
+        } else {
+            bounds
+        }
+    }
+
+    pub(crate) fn damage_props(
+        &mut self,
+        pos: Vec3,
+        damage: f32,
+        splash_radius: f32,
+        impact_vel: Vec3,
+        events: &mut Vec<crate::SimEvent>,
+    ) -> Vec<usize> {
+        let mut broken = Vec::new();
+        for i in 0..self.breakables.len() {
+            let prop = &self.breakables[i];
             if prop.broken {
                 continue;
             }
-            let dx = pos.x - prop.center.x;
-            let dz = pos.z - prop.center.z;
-            let max_r = prop.bounding_radius_xz + radius;
-            if dx * dx + dz * dz > max_r * max_r {
+            let probe = crate::weapons::PROJECTILE_RADIUS;
+            let distance = self.prop_distance(prop, pos, splash_radius.max(probe));
+            let amount = if distance <= probe {
+                damage.max(40.)
+            } else {
+                damage * crate::weapons::quadratic_splash_falloff(distance, splash_radius)
+            };
+            if amount <= 0. {
                 continue;
             }
-            let local = prop.inv_rotation * (pos - prop.center);
-            if local.y.abs() > prop.half_extents.y + radius + 1.2 {
-                continue;
-            }
-            if local.x.abs() <= prop.half_extents.x + radius
-                && local.z.abs() <= prop.half_extents.z + radius
-            {
-                prop.hp = (prop.hp - damage).max(0.0);
-                if prop.hp <= 0.0 {
-                    prop.broken = true;
-                    prop.impact_velocity = impact_vel;
-                    destroyed_ids.push(prop.prop_id);
-                    results.push((
-                        prop.prop_id,
-                        prop.center,
-                        prop.sound.clone(),
-                        prop.is_window,
-                        prop.explodes,
-                    ));
-                }
+            if prop.hp > amount {
+                self.breakables[i].hp -= amount;
+            } else if self.break_prop(i, impact_vel, events).is_some() {
+                broken.push(i);
             }
         }
-        for pid in destroyed_ids {
-            for mc in &mut self.mesh_colliders {
-                if mc.prop_id == Some(pid) {
-                    mc.active = false;
-                }
-            }
-        }
-        results
+        broken
     }
 
     /// Exact DLL 0x1009a4a0 / 0x1009a712 (S1): on-foot pedestrian only, within 2.0 m
@@ -1563,11 +2085,56 @@ impl SimWorld {
         sound_events
     }
 
+    /// Supply the start poses of moving wall corners for this sample. Index
+    /// vertices in the *new* mesh (three per triangle), even if the previous
+    /// panel belonged to a different prop. For pivoting corners, bound the
+    /// deviation from the linear chord in metres (radius * angle² / 8).
+    /// Supply the bound for the entire stride. Internal substeps follow
+    /// parts of this same chord, so each retains the full allowance.
+    /// Supply both horizontal endpoints to sweep a whole wall edge.
+    /// Publish after updating solidity. The next gate step clears all samples.
+    pub fn set_wall_sweep(&mut self, collider: usize, starts: &[(usize, Vec3)], deviation: f64) {
+        let mesh = &self.mesh_colliders[collider];
+        let corners: Vec<_> = starts
+            .iter()
+            .map(|&(slot, old)| {
+                let t = &mesh.wall_tris[slot / 3];
+                (old, [t.a, t.b, t.c][slot % 3])
+            })
+            .collect();
+        // Only join endpoints on a common triangle. Submission order is
+        // arbitrary and a single collider can contain disjoint panels.
+        let mut edges = Vec::new();
+        for tri in &mesh.wall_tris {
+            let indices = [tri.a, tri.b, tri.c]
+                .map(|p| corners.iter().position(|&(_, q)| p.x == q.x && p.z == q.z));
+            for [a, b] in [[0, 1], [1, 2], [2, 0]] {
+                if let (Some(i), Some(j)) = (indices[a], indices[b]) {
+                    let edge = [i.min(j), i.max(j)];
+                    if i != j && !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+        }
+        self.wall_sweeps.insert(
+            collider,
+            WallSweep {
+                activation: mesh.activation,
+                prop: mesh.prop_id,
+                corners,
+                edges,
+                deviation,
+            },
+        );
+    }
+
     pub fn step_gates_and_switches(
         &mut self,
         actor_positions: &[Vec3],
         dt: f32,
     ) -> Vec<(String, Vec3)> {
+        self.wall_sweeps.clear();
         let mut sound_events = Vec::new();
 
         for sw in &mut self.switches {
@@ -1605,7 +2172,15 @@ impl SimWorld {
             if let Some(ci) = gate.collider_idx
                 && let Some(mc) = self.mesh_colliders.get_mut(ci)
             {
-                mc.active = gate.open_progress <= 0.40;
+                let active = gate.open_progress <= 0.40
+                    && !self
+                        .breakables
+                        .iter()
+                        .any(|p| p.prop_id == gate.prop_id && p.broken);
+                if active != mc.active {
+                    mc.set_active(active);
+                    self.gate_revision = self.gate_revision.wrapping_add(1);
+                }
             }
         }
 

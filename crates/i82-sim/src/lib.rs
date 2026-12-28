@@ -1,4 +1,6 @@
 mod ai;
+mod difficulty;
+pub mod mission;
 pub mod modes;
 pub mod pedestrian;
 pub mod vehicle;
@@ -14,6 +16,7 @@ use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::ai::compute_bot_goal;
+use crate::mission::{ActorOrder, MissionAction, MissionRuntime, MissionWorldView};
 use crate::modes::{AiSkill, GameMode, ModeRuntime, ScoreRow};
 use crate::pedestrian::{ControlMode, PedestrianInput, PedestrianState, RemotePedestrian};
 pub use crate::vehicle::ChassisLocomotion;
@@ -74,6 +77,7 @@ pub struct PlayerCommand {
     pub fire_hardpoint: Option<usize>,
     pub use_special_slot: Option<usize>,
     pub fire_in_car_handgun: bool,
+    pub in_car_handgun_yaw: f32,
     pub cycle_target_enemy: bool,
     pub cycle_target_friendly: bool,
     pub toggle_exit_enter: bool,
@@ -90,6 +94,7 @@ pub enum RadarBlipKind {
     TroutGrey,
     HotPotato,
     RaceCheckpoint,
+    MissionBeacon,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +144,8 @@ pub struct HudSnapshot {
     pub feed: Vec<String>,
     pub game_mode: GameMode,
     pub mode_banner: String,
+    #[serde(default)]
+    pub mission_objective: Option<String>,
     pub carrying_trout: bool,
     pub has_hot_potato: bool,
     pub potato_timer: Option<f32>,
@@ -180,6 +187,7 @@ pub struct MpBotPose<'a> {
     pub wheel_blown: u8,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct SimSession {
     pub world: SimWorld,
     regen_approaches: Vec<ai::RegenApproach>,
@@ -190,9 +198,11 @@ pub struct SimSession {
     pub vehicle_specials: Vec<Vec<WeaponSlot>>,
     pub decoys: Vec<CountermeasureDecoy>,
     pub remote_vehicle_ids: Vec<u32>,
+    remote_generations: std::collections::HashMap<u32, u64>,
     pub remote_pedestrians: Vec<RemotePedestrian>,
     pub bots_enabled: bool,
     pub ai_skill: AiSkill,
+    damage_levels: difficulty::DamageLevels,
     /// M1: user/room requested mode preserved across arena swaps even if an interim map lacks trout zones.
     pub requested_mode: GameMode,
     /// M2: match options preserved across mode switches without arena reload.
@@ -218,6 +228,7 @@ pub struct SimSession {
     pub mp_ai_bots: u8,
     pub mp_ai_difficulty: u8,
     pub mp_is_host: bool,
+    pub mission_runtime: Option<MissionRuntime>,
     next_id: u64,
 }
 
@@ -280,17 +291,98 @@ impl SimSession {
         // contacts from the updated positions, with no retry state across ticks.
         let mut pair_collisions = Vec::new();
         let mut emitted = std::collections::HashSet::new();
-        for pass in 0..=3 {
+        // Four impulse passes, then at most eight position-only sweeps.
+        const MAX_PASSES: usize = vehicle::IMPULSE_PASSES + 8;
+        let mut pass = 0;
+        let mut depth = Vec::new();
+        let mut headings = Vec::new();
+        let mut anchors = Vec::new();
+        let count = self.vehicles.len();
+        while pass < MAX_PASSES {
+            // Propagate support from immovable bodies only during projection.
+            // A reverse-ordered chain can advance one link per sweep.
+            if pass >= vehicle::IMPULSE_PASSES && depth.is_empty() {
+                depth.extend(self.vehicles.iter().map(|v| {
+                    if v.spec.locomotion == ChassisLocomotion::TurretBunker {
+                        0
+                    } else {
+                        usize::MAX
+                    }
+                }));
+            }
             let mut any_overlap = false;
             for i in 0..self.vehicles.len() {
                 for j in (i + 1)..self.vehicles.len() {
                     let (left, right) = self.vehicles.split_at_mut(j);
                     let (a, b) = (&mut left[i], &mut right[0]);
-                    let Some((impact, _, _, carbide_cutters)) =
-                        resolve_vehicle_contact(a, b, pass, dt)
-                    else {
+                    let anchor = anchors
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .or_else(|| anchors.get(j).copied().flatten());
+                    let row = headings
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .or_else(|| headings.get(j).copied().flatten());
+                    let Some((impact, _, _, carbide_cutters)) = resolve_vehicle_contact(
+                        a,
+                        b,
+                        pass,
+                        dt,
+                        depth.get(i).cmp(&depth.get(j)),
+                        anchor.or(row),
+                    ) else {
                         continue;
                     };
+                    // A skew bunker can steer an entire chain sideways.
+                    // Carry only the moving car's yaw. Pitch changes
+                    // the length of its horizontal forward projection.
+                    for (index, source, next) in [(j, &*a, &*b), (i, &*b, &*a)] {
+                        let fixed = source.spec.locomotion == ChassisLocomotion::TurretBunker;
+                        let heading = if fixed {
+                            Some(source.forward())
+                        } else {
+                            anchor
+                        };
+                        if let Some(dir) = heading.filter(|dir| {
+                            dir.y.abs() <= 1e-5
+                                && next.forward().dot(*dir).abs() > 0.999
+                                && (next.position - source.position).dot(*dir).abs()
+                                    < next.spec.half_length
+                        }) {
+                            if anchors.is_empty() {
+                                anchors.resize(count, None);
+                            }
+                            anchors[index] = Some(if fixed {
+                                let forward = next.forward();
+                                if forward.y.abs() <= 1e-5 {
+                                    forward
+                                } else {
+                                    forward.with_y(0.).normalize_or(dir)
+                                }
+                            } else {
+                                dir
+                            });
+                        }
+                    }
+                    // Carry the upright neighbour's heading through this
+                    // solve only, including the initial impulse passes.
+                    for (index, tilted, upright) in [(i, &*a, &*b), (j, &*b, &*a)] {
+                        if (tilted.rotation * Vec3::X).y != 0.
+                            && (upright.rotation * Vec3::X).y == 0.
+                            && tilted.forward().dot(upright.forward()).abs() > 0.999
+                        {
+                            if headings.is_empty() {
+                                headings.resize(count, None);
+                            }
+                            headings[index] = Some(upright.forward());
+                        }
+                    }
+                    if !depth.is_empty() {
+                        depth[i] = depth[i].min(depth[j].saturating_add(1));
+                        depth[j] = depth[j].min(depth[i].saturating_add(1));
+                    }
                     any_overlap = true;
                     let pair = (a.id, b.id);
                     if !pair_collisions.contains(&pair) {
@@ -307,9 +399,32 @@ impl SimSession {
                     }
                 }
             }
-            if !any_overlap {
+            if pair_collisions.is_empty() {
                 break;
             }
+            // Leave two sweeps for a roof drop and the following contact
+            // even when a reverse-ordered support chain uses every pass.
+            if pass + 3 < MAX_PASSES && any_overlap {
+                pass += 1;
+                continue;
+            }
+            // Separation can move a roof under a leaf. A vertical drop can
+            // in turn invalidate a separating axis on a tilted neighbour.
+            let mut lowered = false;
+            for v in &mut self.vehicles {
+                if v.is_active()
+                    && v.spec.locomotion == vehicle::ChassisLocomotion::Wheeled
+                    && pair_collisions.iter().any(|&(a, b)| v.id == a || v.id == b)
+                {
+                    let y = v.position.y;
+                    v.resolve_roof(&self.world);
+                    lowered |= v.position.y < y;
+                }
+            }
+            if !lowered && !any_overlap {
+                break;
+            }
+            pass = (pass + 1).max(vehicle::IMPULSE_PASSES);
         }
         for (a_id, b_id) in pair_collisions {
             self.mode_runtime.handle_vehicle_collision(
@@ -378,7 +493,35 @@ impl SimSession {
                 .map(|s| (s.position, s.rotation))
                 .unwrap_or_else(|| pick_team_spawn(&world, player_team, false, &[], 0, 0))
         };
-        let player_vdf_name = player_vdf_override.unwrap_or("litstock.vdf");
+        // Training tapes share courses with Race. Only the training
+        // session should interpret the tape or park the player's vehicle.
+        let mut mission_runtime = load_mission_runtime(
+            level_name,
+            msa,
+            vfs,
+            &catalog,
+            bots_enabled && effective_mode != GameMode::Race,
+        );
+        // a01, t04, t17 and t25 place a pedestrian in User_Header. The player's
+        // parked chassis is a distinct Object_Header at another position.
+        let parked = msa
+            .user
+            .as_ref()
+            .filter(|user| {
+                mission_runtime.is_some() && user.file.to_ascii_lowercase().ends_with(".stf")
+            })
+            .and_then(|_| {
+                msa.objects.iter().position(|o| {
+                    o.file.eq_ignore_ascii_case("user.vdf")
+                        || (o.name.eq_ignore_ascii_case("USERcar")
+                            && o.file.to_ascii_lowercase().ends_with(".vdf"))
+                })
+            });
+        // Tape 1 names a specific VDF for USERcar instead of user.vdf.
+        let parked_vdf = parked
+            .map(|i| msa.objects[i].file.as_str())
+            .filter(|file| !file.eq_ignore_ascii_case("user.vdf"));
+        let player_vdf_name = player_vdf_override.or(parked_vdf).unwrap_or("litstock.vdf");
         let (mut p_spec, mut p_wpns, mut p_specs, mut p_contact) =
             load_vehicle_spec_and_loadout(player_vdf_name, vfs, &catalog, true);
         apply_map_restrictions(
@@ -388,19 +531,55 @@ impl SimSession {
             &mut p_specs,
             &mut p_contact,
         );
+        // Scripted arenas use Kill Fest as a mode fallback. Keep the
+        // chassis allegiance from the MSA even when USER starts on foot.
+        let (car_pos, car_rot, car_team) = if let Some(i) = parked {
+            let car = &msa.objects[i];
+            (
+                Vec3::from_array(car.position),
+                placement_rotation(car),
+                car.team,
+            )
+        } else if mission_runtime.is_some() {
+            (
+                player_pos,
+                player_rot,
+                msa.user.as_ref().map_or(player_team, |user| user.team),
+            )
+        } else {
+            (player_pos, player_rot, player_team)
+        };
         let mut p_veh = VehicleState::spawn(
             next_vid,
-            player_team,
+            car_team,
             "You",
-            true,
-            true,
+            parked.is_none(),
+            parked.is_none(),
             p_spec,
-            player_pos,
-            player_rot,
+            car_pos,
+            car_rot,
         );
+        // USER owns a score slot even in missions that start on foot.
+        p_veh.ambient = false;
         p_veh.contact_damage_bonus = p_contact;
         let p_ground = world.sample_ground(p_veh.position);
         p_veh.position.y = p_ground.height + 0.04;
+        let pedestrian = if parked.is_some() {
+            // Tape 1 asks the player to walk to USERcar. Trip missions
+            // place the pedestrian beside the selected car when possible.
+            let beside = if parked_vdf.is_some() {
+                None
+            } else {
+                PedestrianState::start_at_parked_car(&p_veh, &world)
+            };
+            beside.unwrap_or_else(|| PedestrianState {
+                position: player_pos.with_y(world.sample_ground(player_pos).height),
+                yaw: player_rot.to_euler(glam::EulerRot::YXZ).0,
+                ..Default::default()
+            })
+        } else {
+            PedestrianState::default()
+        };
         let player_vid = p_veh.id;
         vehicles.push(p_veh);
         vehicle_weapons.push(p_wpns);
@@ -409,11 +588,14 @@ impl SimSession {
 
         let mut placed_bot_idx = 0usize;
         let mut occupied_bots = 0usize;
-        for obj in &msa.objects {
+        for (placement, obj) in msa.objects.iter().enumerate() {
+            if Some(placement) == parked {
+                continue;
+            }
             let low = obj.file.trim().to_ascii_lowercase();
             // B1: never spawn static armored bunker emplacements (t14bnk01.vdf / aaebnkr1.cdf) as driving bots
             if !low.ends_with(".vdf")
-                || low == "user.vdf"
+                || (low == "user.vdf" && mission_runtime.is_none())
                 || low.contains("bnk")
                 || low.contains("bunker")
             {
@@ -421,8 +603,16 @@ impl SimSession {
             }
             let pos = Vec3::from_array(obj.position);
             let rot = placement_rotation(obj);
-            let (mut spec, mut wpns, mut specs, mut contact) =
-                load_vehicle_spec_and_loadout(&low, vfs, &catalog, false);
+            let (mut spec, mut wpns, mut specs, mut contact) = load_vehicle_spec_and_loadout(
+                if low == "user.vdf" {
+                    player_vdf_name
+                } else {
+                    &low
+                },
+                vfs,
+                &catalog,
+                false,
+            );
             apply_map_restrictions(
                 &world.restrictions,
                 &mut spec,
@@ -438,7 +628,9 @@ impl SimSession {
                 let dl = d.trim().to_ascii_lowercase();
                 !dl.is_empty() && dl != "none"
             });
-            let team = if !has_driver || !is_team_mode {
+            let team = if mission_runtime.is_some() {
+                obj.team
+            } else if !has_driver || !is_team_mode {
                 0
             } else if obj.team > 0 {
                 obj.team
@@ -465,6 +657,7 @@ impl SimSession {
                 pos,
                 rot,
             );
+            veh.mission_driver = obj.driver_id.clone();
             veh.contact_damage_bonus = contact;
             let g = world.sample_ground(veh.position);
             veh.position.y = g.height + 0.04;
@@ -474,7 +667,7 @@ impl SimSession {
             next_vid += 1;
         }
 
-        // Spawn retail ais.cfg roster bots when the arena has no driven placed cars (m10, m02, etc.)
+        // Spawn retail arena roster bots when the arena has no driven placed cars (m10, m02, etc.)
         if occupied_bots == 0 {
             let extra_spawns: Vec<_> = world
                 .spawn_points
@@ -482,7 +675,7 @@ impl SimSession {
                 .filter(|s| s.position.distance(player_pos) > 25.0)
                 .take(3)
                 .collect();
-            let retail_roster = Self::bot_roster(vfs);
+            let retail_roster = Self::bot_roster(&world.level_name, vfs);
             for (idx, sp) in extra_spawns.into_iter().enumerate() {
                 let (mut spec, mut wpns, mut specs, mut contact) =
                     load_vehicle_spec_and_loadout(BOT_PRESETS[idx], vfs, &catalog, true);
@@ -529,6 +722,10 @@ impl SimSession {
 
         let mode_runtime = ModeRuntime::new(effective_mode, &world, &vehicles);
         let first_target = vehicles.iter().find(|v| !v.is_player).map(|v| v.id);
+        if let Some(rt) = &mut mission_runtime {
+            let chassis = parked.map(|i| &msa.objects[i]).or(msa.user.as_ref());
+            rt.bind_vehicles(&mut vehicles, chassis.map_or("USERcar", |o| &o.name));
+        }
 
         Self {
             regen_approaches: ai::RegenApproach::from_arena(msa, &world),
@@ -540,17 +737,23 @@ impl SimSession {
             vehicle_specials,
             decoys: Vec::new(),
             remote_vehicle_ids: Vec::new(),
+            remote_generations: Default::default(),
             remote_pedestrians: Vec::new(),
             bots_enabled,
             ai_skill: AiSkill::Medium,
+            damage_levels: difficulty::DamageLevels::load(vfs),
             requested_mode,
             match_time_limit_min: 0,
             match_potato_timer_sec: 60,
             match_condition_limit: 0,
             match_team_count: 0,
             mode_runtime,
-            player_control: ControlMode::InVehicle(player_vid),
-            pedestrian: PedestrianState::default(),
+            player_control: if parked.is_some() {
+                ControlMode::OnFoot
+            } else {
+                ControlMode::InVehicle(player_vid)
+            },
+            pedestrian,
             selected_weapon: 0,
             selected_special: 0,
             weapons_grouped: false,
@@ -576,8 +779,28 @@ impl SimSession {
             mp_ai_bots: 0,
             mp_ai_difficulty: 1,
             mp_is_host: false,
+            mission_runtime,
             next_id: 1,
         }
+    }
+
+    /// MSA placement, world yaw in radians and destruction state for each Trip bunker.
+    pub fn bunker_visual_states(&self) -> Vec<(u32, f32, bool)> {
+        self.mission_runtime
+            .as_ref()
+            .map_or_else(Vec::new, MissionRuntime::bunker_visual_states)
+    }
+
+    pub fn active_mission_objective(&self) -> Option<String> {
+        self.mission_runtime
+            .as_ref()
+            .and_then(MissionRuntime::active_objective_text)
+    }
+
+    pub fn active_mission_beacon(&self) -> Option<Vec3> {
+        self.mission_runtime
+            .as_ref()
+            .and_then(MissionRuntime::active_beacon)
     }
 
     pub fn set_game_mode(&mut self, mode: GameMode) {
@@ -589,7 +812,10 @@ impl SimSession {
             mode
         };
         // B2 + M1: keep teams balanced in CTT (1/2) or Team Kill Fest (1..=team_count), and FFA-hostile (0) otherwise
-        if self.local_peer_id.is_none() && self.remote_vehicle_ids.is_empty() {
+        if self.mission_runtime.is_none()
+            && self.local_peer_id.is_none()
+            && self.remote_vehicle_ids.is_empty()
+        {
             let team_n = if effective == GameMode::CaptureTheTrout {
                 2usize
             } else if effective == GameMode::KillFest && self.match_team_count >= 2 {
@@ -616,7 +842,9 @@ impl SimSession {
         self.mode_runtime = ModeRuntime::new(effective, &self.world, &self.vehicles);
         // M2: re-apply persisted match options so mode changes never drop time/potato/condition limits
         self.apply_persisted_match_options();
-        self.balance_mp_bots();
+        if self.mission_runtime.is_none() {
+            self.balance_mp_bots();
+        }
         self.push_feed(format!("Mode switched to {}", effective.label()));
     }
 
@@ -635,9 +863,7 @@ impl SimSession {
             } else {
                 0
             };
-        if let Some(race) = self.mode_runtime.race.as_mut()
-            && self.match_condition_limit > 0
-        {
+        if let Some(race) = self.mode_runtime.race.as_mut() {
             race.total_laps = self.match_condition_limit;
         }
     }
@@ -798,7 +1024,7 @@ impl SimSession {
         }
         if current_bots.len() < target {
             let need = target - current_bots.len();
-            let retail_roster = Self::bot_roster(vfs);
+            let retail_roster = Self::bot_roster(&self.world.level_name, vfs);
             let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
             let p_pos = self.player_position();
             let base_vid = self.vehicles.iter().map(|v| v.id).max().unwrap_or(1) + 1;
@@ -844,12 +1070,24 @@ impl SimSession {
         }
     }
 
-    fn bot_roster(vfs: &dyn VfsProvider) -> Vec<String> {
-        vfs.read_bytes("ais.cfg")
-            .ok()
-            .and_then(|b| i82_formats::ais::parse_ais_cfg(&b).ok())
-            .map(|entries| entries.into_iter().map(|e| e.name).collect())
+    fn bot_roster(level: &str, vfs: &dyn VfsProvider) -> Vec<String> {
+        let load = |file| {
+            let bytes = vfs.read_bytes(file).ok()?;
+            let entries = i82_formats::ais::parse_ais_cfg(&bytes).ok()?;
+            (!entries.is_empty()).then_some(entries)
+        };
+        let level = level.trim().to_ascii_lowercase();
+        let arena = match level.strip_suffix(".msa").unwrap_or(&level) {
+            "m02" => load("ais00.cfg"),
+            "m12" => load("ais04.cfg"),
+            _ => None,
+        };
+        arena
+            .or_else(|| load("ais.cfg"))
             .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
     }
 
     fn bot_loadout(
@@ -932,6 +1170,7 @@ impl SimSession {
                     // Promote the previous host's shadow in place. Keep its position, velocity,
                     // score and any carried objective, but restore a drivable local loadout.
                     self.remote_vehicle_ids.retain(|&remote| remote != id);
+                    self.remote_generations.remove(&id);
                     let (spec, weapons, specials, contact) = self.bot_loadout(slot, vfs);
                     let v = &mut self.vehicles[idx];
                     v.spec = spec;
@@ -942,7 +1181,8 @@ impl SimSession {
                 }
                 continue;
             }
-            let roster = roster.get_or_insert_with(|| Self::bot_roster(vfs));
+            let roster =
+                roster.get_or_insert_with(|| Self::bot_roster(&self.world.level_name, vfs));
             let name = roster
                 .get(slot)
                 .cloned()
@@ -1117,7 +1357,7 @@ impl SimSession {
         ttl_override: Option<f32>,
     ) {
         let is_trail = matches!(kind, HazardKind::OilSlick | HazardKind::FirePatch);
-        let default_life = if is_trail { 15.0 } else { 28.0 };
+        let default_life = if is_trail { 15.0 } else { 10.0 };
         let remaining_life = ttl_override
             .map(|t| t.clamp(0.1, default_life))
             .unwrap_or(default_life);
@@ -1150,6 +1390,8 @@ impl SimSession {
         self.next_id += 1;
         let gy = self.world.sample_ground(position + Vec3::Y * 1.5).height;
         self.hazards.push(Hazard {
+            mine_sensor_is_driver: false,
+            source_driver: None,
             id,
             owner_vehicle_id: owner_id,
             kind,
@@ -1157,12 +1399,10 @@ impl SimSession {
             radius: eff_radius,
             damage: eff_damage,
             remaining_life,
-            arm_delay: if ttl_override.is_some() {
-                0.0
-            } else if is_trail {
+            arm_delay: if ttl_override.is_none() && kind == HazardKind::OilSlick {
                 0.35
             } else {
-                0.5
+                0.
             },
             cosmetic: true,
         });
@@ -1187,6 +1427,37 @@ impl SimSession {
             position,
             velocity,
         });
+    }
+
+    /// Capture this opaque generation when scheduling a VDF load. It stays
+    /// unique across arena replacements in the same process or wasm instance.
+    /// Poses and respawns keep it. Disconnect and bot promotion retire it.
+    pub fn remote_peer_generation(&self, vehicle_id: u32) -> Option<u64> {
+        self.remote_generations.get(&vehicle_id).copied()
+    }
+
+    /// Discard delayed stock loads for an earlier occupant of the same ID.
+    pub fn try_apply_remote_vdf_by_name_for_generation(
+        &mut self,
+        vehicle_id: u32,
+        generation: u64,
+        vdf_name: &str,
+        vfs: &dyn VfsProvider,
+    ) -> bool {
+        self.remote_peer_generation(vehicle_id) == Some(generation)
+            && self.try_apply_remote_vdf_by_name(vehicle_id, vdf_name, vfs)
+    }
+
+    /// Check the connection before parsing custom text or reading its chassis.
+    pub fn set_remote_custom_vdf_for_generation(
+        &mut self,
+        vehicle_id: u32,
+        generation: u64,
+        vdf_text: &str,
+        vfs: &dyn VfsProvider,
+    ) -> bool {
+        self.remote_peer_generation(vehicle_id) == Some(generation)
+            && self.set_remote_custom_vdf(vehicle_id, vdf_text, vfs)
     }
 
     pub fn try_apply_remote_vdf_by_name(
@@ -1247,6 +1518,21 @@ impl SimSession {
         }
     }
 
+    fn replace_remote_spec(v: &mut VehicleState, spec: VehiclePhysicsSpec) {
+        // A respawn pose can restore full HP before its chassis arrives.
+        // Carry full health across that swap, preserving existing damage
+        // on a repeated VDF delivery.
+        if v.armor == v.spec.max_armor {
+            v.armor = spec.max_armor;
+        }
+        if v.internal == v.spec.max_internal {
+            v.internal = spec.max_internal;
+        }
+        v.armor = v.armor.min(spec.max_armor);
+        v.internal = v.internal.min(spec.max_internal);
+        v.spec = spec;
+    }
+
     pub fn set_remote_custom_vdf(
         &mut self,
         vehicle_id: u32,
@@ -1299,7 +1585,7 @@ impl SimSession {
             &mut contact,
         );
         if let Some(idx) = self.vehicles.iter().position(|v| v.id == vehicle_id) {
-            self.vehicles[idx].spec = spec;
+            Self::replace_remote_spec(&mut self.vehicles[idx], spec);
             self.vehicles[idx].contact_damage_bonus = contact;
             self.vehicle_weapons[idx] = wpns;
             self.vehicle_specials[idx] = specs;
@@ -1334,6 +1620,9 @@ impl SimSession {
         let map_opt = |cid: Option<u32>| cid.map(map_wire).filter(|&id| id > 0);
         self.mode_runtime.team_scores = team_scores;
         self.mode_runtime.match_over = match_over;
+        if !match_over {
+            self.mode_runtime.match_exit_deadline = None;
+        }
         if let Some(mt) = match_time
             && mt.is_finite()
             && mt >= 0.0
@@ -1372,6 +1661,11 @@ impl SimSession {
             if vid == 0 {
                 continue;
             }
+            // The host may credit a shot after a cart was vacated locally.
+            // Drop any empty rows again after applying the packet.
+            if let Some(v) = self.vehicles.iter().find(|v| v.id == vid && v.ambient) {
+                self.mode_runtime.insert_score_row(v);
+            }
             if let Some(r) = self
                 .mode_runtime
                 .scores
@@ -1391,22 +1685,27 @@ impl SimSession {
                 r.carries = carries;
             }
         }
+        self.mode_runtime.sync_ambient_rows(&self.vehicles);
+    }
+
+    fn refresh_prop_support(&mut self) {
+        for car in &mut self.vehicles {
+            car.refresh_prop_support(&self.world);
+        }
     }
 
     pub fn apply_remote_prop_broken(&mut self, prop_id: u32, impact_vel: Vec3) {
-        if let Some(prop) = self
+        if let Some(i) = self
             .world
             .breakables
-            .iter_mut()
-            .find(|p| p.prop_id == prop_id && !p.broken)
+            .iter()
+            .position(|p| p.prop_id == prop_id)
+            && self
+                .world
+                .break_prop(i, impact_vel, &mut self.events)
+                .is_some()
         {
-            prop.broken = true;
-            prop.impact_velocity = impact_vel;
-            self.events.push(SimEvent::PropBroken {
-                prop_id,
-                position: prop.center,
-                sound: prop.sound.clone(),
-            });
+            self.refresh_prop_support();
         }
     }
 
@@ -1476,10 +1775,27 @@ impl SimSession {
     pub fn respawn_player_vehicle(&mut self) {
         let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout
             || (self.mode_runtime.mode == GameMode::KillFest && self.mode_runtime.team_count >= 2);
+        let held = self.mission_runtime.is_some()
+            && self.player_control == ControlMode::OnFoot
+            && self
+                .vehicles
+                .first()
+                .is_some_and(|v| v.occupied && v.is_active() && v.mission_driver.is_some());
         let (p_vid, p_team) = self
             .player_vehicle_index()
             .map(|i| (self.vehicles[i].id, self.vehicles[i].team))
-            .or_else(|| self.vehicles.first().map(|v| (v.id, v.team)))
+            .or_else(|| {
+                self.vehicles.first().map(|v| {
+                    (
+                        v.id,
+                        self.mission_runtime
+                            .as_ref()
+                            .and_then(|rt| rt.user_team)
+                            .or(self.pedestrian.driver_team)
+                            .unwrap_or(v.team),
+                    )
+                })
+            })
             .unwrap_or((1, if is_team_mode { 1 } else { 0 }));
         let living: Vec<(u32, Vec3)> = self
             .vehicles
@@ -1492,7 +1808,7 @@ impl SimSession {
             p_team,
             is_team_mode,
             &living,
-            p_vid,
+            if held { 0 } else { p_vid },
             self.sim_time as usize,
         );
         pos.y = self.world.sample_ground(pos).height + 0.08;
@@ -1506,10 +1822,29 @@ impl SimSession {
             }
             self.push_feed("Vehicle respawned!".to_string());
         } else if let Some(first) = self.vehicles.first_mut() {
-            first.occupied = true;
-            first.is_player = true;
+            if let Some(rt) = &mut self.mission_runtime {
+                // A live scripted driver still owns this chassis. Respawn
+                // USER at the chosen spawn without erasing or moving them.
+                if held {
+                    self.pedestrian = PedestrianState {
+                        position: pos.with_y(self.world.sample_ground(pos).height),
+                        yaw: rot.to_euler(glam::EulerRot::YXZ).0,
+                        health: self.pedestrian.max_health,
+                        max_health: self.pedestrian.max_health,
+                        ..Default::default()
+                    };
+                    self.push_feed("Respawned on foot!".to_string());
+                    return;
+                }
+                rt.board_respawn(first, self.events.len());
+            } else {
+                first.team = p_team;
+                first.seat_driver(true, None);
+            }
             first.reset_at(pos, rot);
             self.player_control = ControlMode::InVehicle(first.id);
+            self.sync_driver_teams();
+            self.reset_boarding_controls();
             self.push_feed("Vehicle respawned!".to_string());
         }
     }
@@ -1561,14 +1896,17 @@ impl SimSession {
 
     /// M1: Configure 2..=4 Team Kill Fest (0 = FFA Kill Fest).
     pub fn set_team_count(&mut self, team_count: u8) {
-        self.match_team_count = if team_count >= 2 {
+        let next = if team_count >= 2 {
             team_count.clamp(2, 4)
         } else {
             0
         };
-        if self.mode_runtime.mode == GameMode::KillFest {
-            let cur = self.requested_mode;
-            self.set_game_mode(cur);
+        if next == self.match_team_count {
+            return;
+        }
+        self.match_team_count = next;
+        if self.mission_runtime.is_none() && self.mode_runtime.mode == GameMode::KillFest {
+            self.set_game_mode(self.requested_mode);
         } else {
             self.apply_persisted_match_options();
         }
@@ -1628,6 +1966,13 @@ impl SimSession {
         });
     }
 
+    // The on-foot player has no chassis to carry the mission damage guard.
+    fn user_invincible(&self) -> bool {
+        self.mission_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.is_invincible("USER"))
+    }
+
     pub fn apply_remote_damage(
         &mut self,
         attacker_id: u32,
@@ -1636,8 +1981,8 @@ impl SimSession {
     ) {
         if self.player_control == ControlMode::OnFoot {
             // P1: incoming remote damage while on foot hurts the pedestrian directly
-            if amount > 0.0 {
-                let ped_dmg = amount.clamp(10.0, 100.0);
+            if amount > 0.0 && !self.user_invincible() {
+                let ped_dmg = difficulty::pedestrian_damage(amount, 1.);
                 self.pedestrian.health = (self.pedestrian.health - ped_dmg).max(0.0);
                 if self.pedestrian.health <= 0.0 {
                     let p_vid = self.vehicles.first().map(|v| v.id).unwrap_or(1);
@@ -1741,6 +2086,15 @@ impl SimSession {
     }
 
     fn record_kill(&mut self, victim: u32, attacker: Option<u32>) {
+        self.record_kill_for_team(victim, attacker, modes::KillTeams::default());
+    }
+
+    fn record_kill_for_team(
+        &mut self,
+        victim: u32,
+        attacker: Option<u32>,
+        teams: modes::KillTeams,
+    ) {
         // The mode's uncredited death path applies the same single suicide
         // penalty and trout drop, without awarding salvage or a teamkill.
         if attacker == Some(victim) {
@@ -1752,9 +2106,10 @@ impl SimSession {
             self.events
                 .push(SimEvent::FeedMessage(format!("{name} self-destructed!")));
         }
-        self.mode_runtime.record_kill(
+        self.mode_runtime.record_kill_for_team(
             victim,
             attacker.filter(|&id| id != victim),
+            teams,
             &self.vehicles,
             self.simtext.as_ref(),
             &mut self.events,
@@ -1773,17 +2128,28 @@ impl SimSession {
         vel: Vec3,
         destroyed: bool,
     ) {
-        let clean_vdf = if vdf_file.trim().is_empty() {
-            "litstock.vdf".to_string()
-        } else {
-            vdf_file.trim().to_ascii_lowercase()
-        };
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) {
+        let clean_vdf = vdf_file.trim().to_ascii_lowercase();
+        let named = !clean_vdf.is_empty()
+            && !clean_vdf.starts_with("custom_")
+            && !clean_vdf.starts_with("remote_");
+        if let Some(idx) = self.vehicles.iter().position(|v| v.id == vehicle_id) {
+            let v = &mut self.vehicles[idx];
             let team_changed = v.team != team;
             let respawned = v.destroyed && !destroyed;
             v.driver_name = name;
             v.team = team;
-            v.spec.vdf_file = clean_vdf;
+            // Only named VDF application can distinguish an explicit
+            // Lightning selection from a garage build's fallback pose.
+            let custom = v.spec.vdf_file.starts_with("remote_");
+            if named && clean_vdf != v.spec.vdf_file && !(custom && clean_vdf == "litstock.vdf") {
+                // A stock-to-stock change can also precede its VFS data.
+                // Don't expose the outgoing chassis and slots under a new tag.
+                Self::replace_remote_spec(v, VehiclePhysicsSpec::fallback_muscle());
+                v.contact_damage_bonus = 0.;
+                self.vehicle_weapons[idx].clear();
+                self.vehicle_specials[idx].clear();
+                v.spec.vdf_file = clean_vdf;
+            }
             v.position = pos;
             v.rotation = rot;
             v.velocity = vel;
@@ -1799,7 +2165,16 @@ impl SimSession {
                 v.internal = v.spec.max_internal;
                 v.internal_damage = vehicle::InternalDamage::default();
                 v.threats = vehicle::ThreatFlags::default();
+                v.fire_driver = None;
                 v.wheel_blown = [false; 4];
+                for slot in self.vehicle_weapons[idx]
+                    .iter_mut()
+                    .chain(&mut self.vehicle_specials[idx])
+                {
+                    slot.ammo = slot.max_ammo;
+                    slot.cooldown = 0.;
+                    slot.recharge_accum = 0.;
+                }
             }
             // Peer packets carry pose and wreck state, but no armor. Refresh
             // the target HUD's shadow from the received pose only, never from
@@ -1820,7 +2195,9 @@ impl SimSession {
             return;
         }
         let mut spec = VehiclePhysicsSpec::fallback_muscle();
-        spec.vdf_file = clean_vdf;
+        if named {
+            spec.vdf_file = clean_vdf;
+        }
         let mut v = VehicleState::spawn(vehicle_id, team, name, true, false, spec, pos, rot);
         v.velocity = vel;
         v.destroyed = destroyed;
@@ -1831,6 +2208,12 @@ impl SimSession {
         self.vehicle_specials.push(Vec::new());
         if !self.remote_vehicle_ids.contains(&vehicle_id) {
             self.remote_vehicle_ids.push(vehicle_id);
+            // A delayed asset can outlive the entire arena. Only uniqueness
+            // matters here. No simulation state is published through this counter.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+            self.remote_generations
+                .insert(vehicle_id, NEXT_GENERATION.fetch_add(1, Ordering::Relaxed));
             self.balance_mp_bots();
         }
     }
@@ -1847,6 +2230,7 @@ impl SimSession {
                 (v.driver_name, v.position)
             });
         self.remote_vehicle_ids.retain(|&id| id != vehicle_id);
+        self.remote_generations.remove(&vehicle_id);
         self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
         self.balance_mp_bots();
         self.mode_runtime
@@ -1887,6 +2271,15 @@ impl SimSession {
         }
     }
 
+    /// Continuous tire cues belong to the controlled car. A listener on
+    /// foot must not keep playing the previous driver's last loop.
+    pub fn player_tire_audio(&self) -> vehicle::TireAudio {
+        self.player_vehicle_index()
+            .filter(|&i| self.vehicles[i].is_active())
+            .map(|i| self.vehicles[i].tire_audio)
+            .unwrap_or_default()
+    }
+
     pub fn player_position(&self) -> Vec3 {
         if let Some(idx) = self.player_vehicle_index() {
             self.vehicles[idx].position
@@ -1907,19 +2300,80 @@ impl SimSession {
         let Some(idx) = self.player_vehicle_index() else {
             return false;
         };
-        let pos = self.vehicles[idx].position;
-        let rot = self.vehicles[idx].rotation;
-        let yaw = self.vehicles[idx].yaw;
-        let door_world = pos + rot * self.vehicles[idx].spec.ped_door_local;
-        let Some(ped) = PedestrianState::try_exit_vehicle(pos, door_world, yaw, &self.world) else {
+        let Some(ped) = self.pedestrian.dismount(&self.vehicles[idx], &self.world) else {
             return false;
         };
         self.vehicles[idx].occupied = false;
         self.vehicles[idx].is_player = false;
         self.pedestrian = ped;
         self.player_control = ControlMode::OnFoot;
+        if let Some(rt) = &mut self.mission_runtime {
+            rt.release_user(&mut self.vehicles[idx]);
+            self.sync_driver_teams();
+        } else {
+            self.vehicles[idx].team = 0;
+        }
+        self.mode_runtime.sync_ambient_rows(&self.vehicles);
         self.push_feed("Exited vehicle - On foot (.45 Handgun)".to_string());
         true
+    }
+
+    fn flip_target(&self) -> Option<usize> {
+        self.vehicles
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.is_active() && v.overturned && !self.remote_vehicle_ids.contains(&v.id)
+            })
+            .map(|(i, v)| (i, v.position.distance_squared(self.pedestrian.position)))
+            .filter(|(_, d)| *d <= 5.5 * 5.5)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    fn sync_driver_teams(&mut self) {
+        if let Some(rt) = &mut self.mission_runtime {
+            for (id, team) in std::mem::take(&mut rt.team_updates) {
+                if let Some(row) = self
+                    .mode_runtime
+                    .scores
+                    .iter_mut()
+                    .find(|row| row.vehicle_id == id)
+                {
+                    row.team = team;
+                }
+            }
+        }
+    }
+
+    fn reset_boarding_controls(&mut self) {
+        self.selected_weapon = 0;
+        self.selected_special = 0;
+        if let ControlMode::InVehicle(id) = self.player_control
+            && self.target_lock.targeted_vehicle_id == Some(id)
+        {
+            self.target_lock = TargetLockState::default();
+            self.lock_seeker = None;
+        }
+    }
+
+    fn entry_target(&self) -> Option<usize> {
+        self.vehicles
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.is_active()
+                    && v.carjack_allowed
+                    && !self.remote_vehicle_ids.contains(&v.id)
+                    && (!v.occupied || v.team == 1 || self.mission_runtime.is_some())
+            })
+            .filter_map(|(i, v)| {
+                self.pedestrian
+                    .entry_distance(v, &self.world)
+                    .map(|d| (i, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 
     pub fn push_feed(&mut self, msg: String) {
@@ -1932,6 +2386,9 @@ impl SimSession {
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
         self.sim_time += dt;
         self.events.clear();
+        if let Some(rt) = &mut self.mission_runtime {
+            rt.clear_hit_sources();
+        }
 
         if cmd.toggle_group_weapons {
             self.weapons_grouped = !self.weapons_grouped;
@@ -1952,22 +2409,69 @@ impl SimSession {
         let player_tgt_clone = self
             .target_lock
             .targeted_vehicle_id
-            .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid && !v.destroyed))
+            .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid && v.is_active()))
             .cloned();
-        let vehicles_snapshot: Vec<VehicleState> = self.vehicles.clone();
+        let mut vehicles_snapshot: Vec<VehicleState> = self.vehicles.clone();
+        // Keep stable vehicle indices, but exclude hidden drivers from
+        // AI enemy searches and generic arena goal selection.
+        for v in &mut vehicles_snapshot {
+            if v.mission_hidden {
+                v.occupied = false;
+            }
+        }
+        // The targeting interfaces take a vehicle-shaped motion sample.
+        // Keep this aim point out of the roster, collisions and score table.
+        let foot_target = if self.mission_runtime.is_some()
+            && self.player_control == ControlMode::OnFoot
+            && self.pedestrian.health > 0.
+        {
+            vehicles_snapshot.first().map(|v| {
+                let mut body = v.clone();
+                body.id = u32::MAX;
+                body.team = self
+                    .mission_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.user_team)
+                    .unwrap_or(v.team);
+                body.position = self.pedestrian.position;
+                body.velocity = self.pedestrian.velocity;
+                body.yaw = self.pedestrian.yaw;
+                body.rotation = Quat::from_rotation_y(body.yaw);
+                body.engine_running = false;
+                body.mission_hidden = false;
+                body.destroyed = false;
+                body
+            })
+        } else {
+            None
+        };
+        let mission_target = |name: &str| {
+            if name.eq_ignore_ascii_case("user") && foot_target.is_some() {
+                foot_target.as_ref()
+            } else {
+                vehicles_snapshot
+                    .iter()
+                    .find(|v| v.matches_actor(name) && v.is_active())
+            }
+        };
         for (vi, wlist) in self.vehicle_weapons.iter_mut().enumerate() {
             let shooter = &vehicles_snapshot[vi];
+            if shooter.mission_hidden {
+                continue;
+            }
             let tgt_ref = if shooter.is_player {
                 player_tgt_clone.as_ref()
+            } else if let Some(target) = self
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.path_target(shooter))
+            {
+                mission_target(target)
             } else {
                 ai::nearest_enemy(shooter, &vehicles_snapshot)
             };
             for w in wlist {
-                w.cooldown = (w.cooldown - dt).max(0.0);
-                // Eight 80 Hz steps must drain exactly one 100 ms tank unit.
-                if w.cooldown < 1e-6 {
-                    w.cooldown = 0.0;
-                }
+                w.step_cooldown(dt);
                 if w.turreted
                     && shooter.spec.is_hidden()
                     && let Some(target) = tgt_ref
@@ -1980,17 +2484,6 @@ impl SimSession {
                     weapons::step_turret_slew(w, shooter, Some(&adjusted), dt);
                 } else {
                     weapons::step_turret_slew(w, shooter, tgt_ref, dt);
-                }
-                // W3: glaser.wdf exact 2.5s full-cell recharge (50 units @ 20 units/s, dt-independent)
-                if w.class == WeaponClass::Laser && w.cooldown <= 0.0 && w.ammo < w.max_ammo {
-                    w.recharge_accum += dt * 20.0;
-                    let add = w.recharge_accum.floor() as u32;
-                    if add > 0 {
-                        w.recharge_accum -= add as f32;
-                        w.ammo = (w.ammo + add).min(w.max_ammo);
-                    }
-                } else {
-                    w.recharge_accum = 0.0;
                 }
             }
         }
@@ -2030,26 +2523,7 @@ impl SimSession {
                         }
                     }
                     ControlMode::OnFoot => {
-                        let ped_pos = self.pedestrian.position;
-                        let ped_fwd =
-                            Vec3::new(self.pedestrian.yaw.sin(), 0.0, self.pedestrian.yaw.cos());
-                        // Exact DLL 0x1009a4a0 / 0x1009dd40 (P3):
-                        // - Flipping an overturned car (retail `isFlipped`: `up.y <= 0`) works within 5.5 m (`dist^2 <= 30.25`)
-                        // - Entering an upright car requires speed <= 5.0 m/s, within 1.8 m of the
-                        //   car's `H_PED` driver door (or mirrored passenger door), and facing it (dot > 0.3).
-                        let flip_target = self
-                            .vehicles
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, v)| {
-                                !v.destroyed
-                                    && v.overturned
-                                    && !self.remote_vehicle_ids.contains(&v.id)
-                            })
-                            .map(|(i, v)| (i, v.position.distance_squared(ped_pos)))
-                            .filter(|(_, dsq)| *dsq <= 30.25)
-                            .min_by(|a, b| a.1.total_cmp(&b.1));
-                        if let Some((vi, _)) = flip_target {
+                        if let Some(vi) = self.flip_target() {
                             self.vehicles[vi].flip_upright();
                             let pos = self.vehicles[vi].position;
                             self.events.push(SimEvent::VehiclePushed { position: pos });
@@ -2057,65 +2531,23 @@ impl SimSession {
                                 "Flipped {} upright!",
                                 self.vehicles[vi].spec.name
                             ));
-                        } else {
-                            let enter_target = self
-                                .vehicles
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, v)| {
-                                    // R6: never allow hijacking a remote MP peer's shadow vehicle
-                                    !v.destroyed
-                                        && !v.overturned
-                                        && !self.remote_vehicle_ids.contains(&v.id)
-                                        && v.speed_mps <= 5.0
-                                        && (!v.occupied || v.team == 1)
-                                })
-                                .filter_map(|(i, v)| {
-                                    let d_left = v.position + v.rotation * v.spec.ped_door_local;
-                                    let d_right = v.position
-                                        + v.rotation
-                                            * Vec3::new(
-                                                -v.spec.ped_door_local.x,
-                                                v.spec.ped_door_local.y,
-                                                v.spec.ped_door_local.z,
-                                            );
-                                    let mut best_d = f32::INFINITY;
-                                    for door in [d_left, d_right] {
-                                        let to_door =
-                                            Vec3::new(door.x - ped_pos.x, 0.0, door.z - ped_pos.z);
-                                        let dist = to_door.length();
-                                        let to_car = Vec3::new(
-                                            v.position.x - ped_pos.x,
-                                            0.0,
-                                            v.position.z - ped_pos.z,
-                                        );
-                                        let facing_ok = if dist < 0.35 {
-                                            to_car.length() < 0.1
-                                                || ped_fwd.dot(to_car.normalize_or(ped_fwd)) > 0.3
-                                        } else {
-                                            ped_fwd.dot(to_door / dist) > 0.3
-                                                || ped_fwd.dot(to_car.normalize_or(ped_fwd)) > 0.3
-                                        };
-                                        if dist <= 1.8
-                                            && (ped_pos.y - v.position.y).abs() < 2.6
-                                            && facing_ok
-                                            && dist < best_d
-                                        {
-                                            best_d = dist;
-                                        }
-                                    }
-                                    best_d.is_finite().then_some((i, best_d))
-                                })
-                                .min_by(|a, b| a.1.total_cmp(&b.1));
-                            if let Some((vi, _)) = enter_target {
-                                self.vehicles[vi].occupied = true;
-                                self.vehicles[vi].is_player = true;
-                                self.vehicles[vi].engine_running = true;
-                                self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
-                                self.selected_weapon = 0;
-                                self.selected_special = 0;
-                                self.push_feed(format!("Entered {}", self.vehicles[vi].spec.name));
+                        } else if let Some(vi) = self.entry_target()
+                            && self.mission_runtime.as_mut().is_none_or(|rt| {
+                                rt.unseat_driver(&mut self.vehicles[vi], &self.world)
+                            })
+                        {
+                            if let Some(rt) = &mut self.mission_runtime {
+                                rt.board_user(&mut self.vehicles[vi]);
+                                self.sync_driver_teams();
+                            } else {
+                                if let Some(team) = self.pedestrian.driver_team {
+                                    self.vehicles[vi].team = team;
+                                }
+                                self.vehicles[vi].seat_driver(true, None);
                             }
+                            self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
+                            self.reset_boarding_controls();
+                            self.push_feed(format!("Entered {}", self.vehicles[vi].spec.name));
                         }
                     }
                 }
@@ -2306,8 +2738,19 @@ impl SimSession {
             {
                 self.pedestrian.handgun_cooldown = pedestrian::HANDGUN_INTERVAL;
                 let pv = &self.vehicles[pidx];
-                let fwd = pv.forward();
-                let origin = pv.position + pv.up() * 1.45 + fwd * (pv.spec.half_length + 0.5);
+                let side_yaw = if cmd.in_car_handgun_yaw.abs() >= 0.05 {
+                    cmd.in_car_handgun_yaw
+                } else {
+                    0.0
+                };
+                let aim_dir = (pv.rotation * (Quat::from_rotation_y(side_yaw) * Vec3::Z))
+                    .normalize_or(pv.forward());
+                let lateral_offset = if side_yaw.abs() >= 0.05 {
+                    aim_dir * (pv.spec.half_width + 0.45)
+                } else {
+                    aim_dir * (pv.spec.half_length + 0.5)
+                };
+                let origin = pv.position + pv.up() * 1.45 + lateral_offset;
                 let id = self.next_id;
                 self.next_id += 1;
                 self.projectiles.push(Projectile {
@@ -2315,9 +2758,8 @@ impl SimSession {
                     owner_vehicle_id: pv.id,
                     class: WeaponClass::Slug,
                     position: origin,
-                    velocity: fwd * 130.0 + pv.velocity * 0.5,
+                    velocity: aim_dir * 130.0 + pv.velocity * 0.5,
                     max_speed: 130.0,
-                    // Exact DLL 0x1019f570 (P2): .45 handgun damage = 10
                     damage: 10.0,
                     splash_radius: 0.0,
                     remaining_life: 0.8,
@@ -2380,6 +2822,20 @@ impl SimSession {
             }
         }
 
+        // Vehicle integration precedes the VM. A skip must give this frame's
+        // input back to the driver before consuming last frame's path.
+        let any_keypress = cmd.vehicle.throttle > 0.05
+            || cmd.vehicle.brake > 0.05
+            || cmd.vehicle.steer.abs() > 0.05
+            || cmd.vehicle.fire
+            || cmd.vehicle.handbrake
+            || cmd.vehicle.use_special
+            || cmd.cycle_weapon
+            || cmd.cycle_special
+            || cmd.fire_in_car_handgun
+            || cmd.toggle_exit_enter
+            || cmd.pedestrian.move_forward.abs() > 0.05
+            || cmd.pedestrian.fire_handgun;
         let p_vid = match self.player_control {
             ControlMode::InVehicle(id) => Some(id),
             ControlMode::OnFoot => None,
@@ -2393,33 +2849,128 @@ impl SimSession {
         // Plan against a single frame before mutating path caches. Keep
         // goals separate from waypoints so a bend never becomes a fire target.
         let mut bot_inputs = vec![VehicleInput::default(); self.vehicles.len()];
+        let mut bot_targets = vec![None; self.vehicles.len()];
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             if Some(veh.id) == p_vid {
                 bot_inputs[vi] = cmd.vehicle;
-            } else if drives_bot(veh.id) && veh.occupied && !veh.destroyed {
-                let mut goal = compute_bot_goal(
-                    &vehicles_snapshot[vi],
-                    &vehicles_snapshot,
-                    &self.mode_runtime,
-                    &self.world,
-                );
-                if let Some(target) = goal.0
-                    && let Some(waypoint) = self
-                        .regen_approaches
-                        .iter()
-                        .find_map(|r| r.waypoint(veh.position, target))
+                if !any_keypress
+                    && let Some((point, speed)) =
+                        self.mission_runtime.as_ref().and_then(|rt| rt.player_route)
                 {
-                    goal.0 = Some(waypoint);
+                    let mut input = ai::drive(
+                        veh,
+                        (Some(point), false),
+                        None,
+                        &[],
+                        &self.world,
+                        self.ai_skill,
+                    );
+                    input.steer_is_analog = true;
+                    ai::pace_route(veh, &mut input, speed);
+                    bot_inputs[vi] = input;
                 }
-                ai::refresh_bot_nav_path(veh, goal.0, &self.world, dt);
-                bot_inputs[vi] = ai::drive(
-                    veh,
-                    goal,
-                    ai::nearest_enemy(veh, &vehicles_snapshot),
-                    &self.vehicle_weapons[vi],
-                    &self.world,
-                    self.ai_skill,
-                );
+            } else if drives_bot(veh.id) && veh.occupied && veh.is_active() {
+                let order = self
+                    .mission_runtime
+                    .as_ref()
+                    .filter(|_| solo_ai)
+                    .and_then(|rt| {
+                        veh.mission_driver
+                            .as_deref()
+                            .and_then(|id| rt.drive_order(id))
+                            .or_else(|| rt.drive_order(&veh.driver_name))
+                    });
+                // A convoy can have team zero. Never let free-for-all target
+                // selection fire through the next car or its bridge deck.
+                bot_targets[vi] = match order {
+                    Some((
+                        ActorOrder::Goto(_),
+                        Some(mission::Route::Path {
+                            intent: mission::PathIntent::Target(id),
+                            ..
+                        }),
+                    )) => self
+                        .mission_runtime
+                        .as_ref()
+                        .and_then(|rt| rt.actor_name(id))
+                        .and_then(mission_target),
+                    Some((ActorOrder::Attack(name), _)) => mission_target(name),
+                    Some((ActorOrder::Sit | ActorOrder::Goto(_) | ActorOrder::Follow(_), _)) => {
+                        None
+                    }
+                    _ => ai::nearest_enemy(veh, &vehicles_snapshot),
+                };
+                if matches!(order, Some((ActorOrder::Sit, _))) {
+                    bot_inputs[vi] = VehicleInput {
+                        brake: 1.0,
+                        handbrake: true,
+                        ..Default::default()
+                    };
+                } else {
+                    let mut speed_limit = None;
+                    let mut goal = match order {
+                        Some((ActorOrder::Goto(pos), route)) => {
+                            let mut point = *pos;
+                            if let Some(mission::Route::Path { speed, intent, .. }) = route {
+                                speed_limit = (speed > 0.).then_some(speed);
+                                if let mission::PathIntent::Evade(id) = intent
+                                    && let Some(name) = self
+                                        .mission_runtime
+                                        .as_ref()
+                                        .and_then(|rt| rt.actor_name(id))
+                                    && let Some(threat) = mission_target(name)
+                                {
+                                    point = ai::evade_goal(veh, point, threat);
+                                }
+                            }
+                            (Some(point), false)
+                        }
+                        Some((ActorOrder::Guard(pos), _)) => (Some(*pos), false),
+                        Some((ActorOrder::Attack(_), _)) => {
+                            (bot_targets[vi].map(|v| v.position), true)
+                        }
+                        Some((
+                            ActorOrder::Follow(name),
+                            Some(mission::Route::Formation(offset)),
+                        )) => {
+                            let target = vehicles_snapshot
+                                .iter()
+                                .find(|v| v.matches_actor(name) && v.is_active())
+                                .map(|v| {
+                                    let (aim, speed) = ai::formation_goal(veh, v, offset);
+                                    speed_limit = Some(speed);
+                                    aim
+                                });
+                            (target, false)
+                        }
+                        _ => compute_bot_goal(
+                            &vehicles_snapshot[vi],
+                            &vehicles_snapshot,
+                            &self.mode_runtime,
+                            &self.world,
+                        ),
+                    };
+                    if let Some(target) = goal.0
+                        && let Some(waypoint) = self
+                            .regen_approaches
+                            .iter()
+                            .find_map(|r| r.waypoint(veh.position, target))
+                    {
+                        goal.0 = Some(waypoint);
+                    }
+                    ai::refresh_bot_nav_path(veh, goal.0, &self.world, dt);
+                    bot_inputs[vi] = ai::drive(
+                        veh,
+                        goal,
+                        bot_targets[vi],
+                        &self.vehicle_weapons[vi],
+                        &self.world,
+                        self.ai_skill,
+                    );
+                    if let Some(limit) = speed_limit {
+                        ai::pace_route(veh, &mut bot_inputs[vi], limit);
+                    }
+                }
             }
         }
 
@@ -2430,11 +2981,11 @@ impl SimSession {
                 if Some(vid) != p_vid
                     && drives_bot(vid)
                     && self.vehicles[vi].occupied
-                    && !self.vehicles[vi].destroyed
+                    && self.vehicles[vi].is_active()
                     && !self.remote_vehicle_ids.contains(&vid)
                 {
                     let shooter = &vehicles_snapshot[vi];
-                    let nearest_enemy = ai::nearest_enemy(shooter, &vehicles_snapshot);
+                    let nearest_enemy = bot_targets[vi];
 
                     // B5: per-bot realistic 2.0s / 300m / cone missile lock-on instead of instant lock
                     let lock_rate = match self.ai_skill {
@@ -2504,16 +3055,59 @@ impl SimSession {
             }
         }
 
+        // 0x100d865c resolves the USER driver even when riding. Refresh
+        // after boarding and before any integration or projectile damage.
+        let user_team = self
+            .mission_runtime
+            .as_ref()
+            .and_then(|rt| rt.user_team)
+            .or_else(|| self.player_vehicle_index().map(|i| self.vehicles[i].team))
+            .or(self.pedestrian.driver_team)
+            .or_else(|| self.vehicles.first().map(|v| v.team))
+            .unwrap_or(0);
+        let scale = |team| {
+            self.damage_levels
+                .factor(self.ai_skill, self.local_peer_id.is_some(), user_team, team)
+        };
+        let pedestrian_scale = scale(user_team);
+        let ped_hit = |amount| difficulty::pedestrian_damage(amount, pedestrian_scale);
+        if let Some(rt) = &mut self.mission_runtime {
+            rt.set_artillery_damage_scale(scale);
+        }
         let living_positions: Vec<(u32, Vec3)> = self
             .vehicles
             .iter()
-            .filter(|v| !v.destroyed)
+            .filter(|v| v.is_active())
             .map(|v| (v.id, v.position))
             .collect();
         let ctt_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
         let mut burned_out_positions: Vec<Vec3> = Vec::new();
 
+        // 0x100796cb refreshes duration only. An intervening mission
+        // order can change either controller before the next burn tick.
+        for i in 0..self.vehicles.len() {
+            let v = &self.vehicles[i];
+            if v.threats.fire_timer > 0.
+                && let Some(owner) = v.threats.fire_owner
+            {
+                let driver = v.fire_driver.as_deref();
+                let scripted = weapons::source_scripted(
+                    driver,
+                    owner,
+                    &self.vehicles,
+                    self.mission_runtime.as_ref(),
+                    self.pedestrian.script_controlled,
+                );
+                self.vehicles[i].threats.fire_rate_mult =
+                    weapons::burn_multiplier(v, driver.is_none() && owner == v.id, scripted);
+            }
+        }
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
+            veh.damage_scale = scale(veh.team);
+            if veh.mission_hidden {
+                veh.reset_wakes();
+                continue;
+            }
             if self.remote_vehicle_ids.contains(&veh.id) {
                 veh.position += veh.velocity * dt;
                 let g = self.world.sample_ground(veh.position);
@@ -2568,6 +3162,8 @@ impl SimSession {
                 }
             }
             let ev = step_vehicle(veh, bot_inputs[vi], &self.world, dt);
+            #[cfg(test)]
+            mission::wave72::trace_vehicle(veh, bot_inputs[vi]);
             if Some(veh.id) != p_vid && !veh.destroyed {
                 // Port policy, not retail: no shipped script uses `isFlipped` (PARITY_AUDIT_WAVE43.md F3),
                 // so the 4.5 s bot self-right timer has no retail counterpart. `overturned` is the exact
@@ -2576,8 +3172,7 @@ impl SimSession {
                 if veh.overturned && veh.speed_mps < 4.0 {
                     veh.bot_overturned_timer += dt;
                     if veh.bot_overturned_timer > 4.5 {
-                        veh.flip_upright();
-                        veh.bot_overturned_timer = 0.0;
+                        veh.recover_upright(&self.world);
                     }
                 } else {
                     veh.bot_overturned_timer = 0.0;
@@ -2624,18 +3219,13 @@ impl SimSession {
             }
             if veh.speed_mps > 1.0 {
                 let hit_r = veh.spec.half_width.max(1.2);
-                for (prop_id, prop_pos, sound, is_window) in
-                    self.world
-                        .smash_breakables_near(veh.position, hit_r, veh.velocity)
-                {
-                    let slow = if is_window { 0.96 } else { 0.92 };
-                    veh.velocity.x *= slow;
-                    veh.velocity.z *= slow;
-                    self.events.push(SimEvent::PropBroken {
-                        prop_id,
-                        position: prop_pos,
-                        sound,
-                    });
+                let impact = veh.velocity;
+                for i in self.world.ram_targets(veh.position, hit_r) {
+                    if let Some(prop) = self.world.break_prop(i, impact, &mut self.events) {
+                        let slow = if prop.is_window { 0.96 } else { 0.92 };
+                        veh.velocity.x *= slow;
+                        veh.velocity.z *= slow;
+                    }
                 }
             }
         }
@@ -2643,60 +3233,39 @@ impl SimSession {
             trigger_vehicle_death_blast(bpos, None, &mut self.vehicles, &mut self.events);
         }
 
-        let mut exploded_props: Vec<Vec3> = Vec::new();
-        for proj in self.projectiles.iter().filter(|p| !p.cosmetic) {
-            for (prop_id, prop_pos, sound, _, explodes) in self.world.damage_breakables_near(
-                proj.position,
-                1.4,
-                proj.damage.max(40.0),
-                proj.velocity * 0.25,
-            ) {
-                self.events.push(SimEvent::PropBroken {
-                    prop_id,
-                    position: prop_pos,
-                    sound,
-                });
-                if explodes {
-                    exploded_props.push(prop_pos);
-                }
-            }
-        }
-        for blast_pos in exploded_props {
-            let blast_r = 18.0_f32;
-            self.events.push(SimEvent::Explosion {
-                position: blast_pos,
-                radius: blast_r,
-            });
-            for veh in &mut self.vehicles {
-                if veh.destroyed {
-                    continue;
-                }
-                let d = veh.position.distance(blast_pos);
-                if d < blast_r {
-                    let frac = 1.0 - (d / blast_r);
-                    veh.apply_damage(1800.0 * frac, 1);
-                }
-            }
-        }
-
         // W2: only include pedestrian position in gate actor list when player is actually on foot
         let mut actor_positions: Vec<Vec3> = self
             .vehicles
             .iter()
-            .filter(|v| !v.destroyed)
+            .filter(|v| v.is_active())
             .map(|v| v.position)
             .collect();
         if self.player_control == ControlMode::OnFoot {
             actor_positions.push(self.pedestrian.position);
         }
+        if let Some(rt) = &self.mission_runtime {
+            actor_positions.extend(rt.pedestrian_positions());
+        }
         for rp in &self.remote_pedestrians {
             actor_positions.push(rp.position);
         }
+        let gate_revision = self.world.gate_revision;
         for (sound, position) in self.world.step_gates_and_switches(&actor_positions, dt) {
             self.events.push(SimEvent::GateSound { sound, position });
         }
 
+        // Gate solidity changes after integration. Resolve a newly active
+        // overhead leaf before publishing the pose for this tick.
+        if gate_revision != self.world.gate_revision {
+            for v in &mut self.vehicles {
+                if v.is_active() && v.spec.locomotion == vehicle::ChassisLocomotion::Wheeled {
+                    v.resolve_roof(&self.world);
+                }
+            }
+        }
         self.resolve_vehicle_collisions(dt);
+        #[cfg(test)]
+        mission::wave75::trace_pairs(self);
 
         self.decoys.retain_mut(|d| {
             let initial = d.ttl == 10.0;
@@ -2736,16 +3305,24 @@ impl SimSession {
             }
         });
 
-        // Retail P1 (PARITY_AUDIT_WAVE36.md): swept-segment direct-hit test against local and
-        // remote pedestrians BEFORE `step_projectiles_and_hazards` so fast bullets never tunnel.
+        // These visual explosions have already dealt direct damage, or
+        // belong to a cosmetic replay. Never feed them back into local splash.
+        let mut visual_explosions = Vec::new();
+        let mut exploded_props = Vec::new();
         let mut ped_dmg_total = 0.0_f32;
         let mut ped_last_attacker: Option<u32> = None;
         let local_vid_for_ped = self.vehicles.first().map(|v| v.id).unwrap_or(1);
-        {
-            let mut pi = 0usize;
-            while pi < self.projectiles.len() {
-                let p_start = self.projectiles[pi].position;
-                let p_end = self.projectiles[pi].position_after(dt);
+        // Sweep pedestrians before world contact for each shot, preserving
+        // projectile order even for a blast that hits a pedestrian first.
+        let mut mine_hits = Vec::new();
+        let pedestrian_hit =
+            |shot: &Projectile, beam_end: Option<Vec3>, events: &mut Vec<SimEvent>| {
+                if shot.class == WeaponClass::OrbitalUplink {
+                    // Only the timed blast damages a pedestrian.
+                    return None;
+                }
+                let p_start = shot.position;
+                let p_end = beam_end.unwrap_or_else(|| shot.position_after(dt));
                 let seg = p_end - p_start;
                 let seg_len_sq = seg.length_squared();
                 let closest_on_seg = |target: Vec3| -> Vec3 {
@@ -2756,39 +3333,40 @@ impl SimSession {
                         p_start + seg * t
                     }
                 };
-                let p_owner = self.projectiles[pi].owner_vehicle_id;
-                let p_dmg = self.projectiles[pi].damage;
-                let p_class = self.projectiles[pi].class;
-                let p_cosmetic = self.projectiles[pi].cosmetic;
-                let p_splash = self.projectiles[pi].splash_radius;
-                let mut hit_ped = false;
+                let p_owner = shot.owner_vehicle_id;
+                let p_dmg = shot.damage;
+                let p_class = shot.class;
+                let p_cosmetic = shot.cosmetic;
+                let mut hit_ped = None;
 
                 if self.player_control == ControlMode::OnFoot
                     && self.pedestrian.health > 0.0
                     && p_owner != local_vid_for_ped
                 {
                     let center = self.pedestrian.position + Vec3::Y * 0.95;
-                    if closest_on_seg(center).distance_squared(center) <= 1.15 * 1.15 {
-                        hit_ped = true;
+                    let contact = closest_on_seg(center);
+                    if contact.distance_squared(center) <= 1.15 * 1.15 {
+                        hit_ped = Some(contact);
                         if !p_cosmetic {
-                            ped_dmg_total += (p_dmg * 0.25).clamp(20.0, 100.0);
+                            ped_dmg_total += ped_hit(p_dmg);
                             ped_last_attacker = Some(p_owner);
                         }
                     }
                 }
-                if !hit_ped && !p_cosmetic {
+                let hit_local = hit_ped.is_some();
+                if !hit_local && !p_cosmetic {
                     for rp in &self.remote_pedestrians {
                         if rp.peer_id == p_owner {
                             continue;
                         }
                         let center = rp.position + Vec3::Y * 0.95;
-                        if closest_on_seg(center).distance_squared(center) <= 1.15 * 1.15 {
-                            hit_ped = true;
-                            let dmg = (p_dmg * 0.25).clamp(20.0, 100.0);
-                            self.events.push(SimEvent::VehicleHit {
+                        let contact = closest_on_seg(center);
+                        if contact.distance_squared(center) <= 1.15 * 1.15 {
+                            hit_ped = Some(contact);
+                            events.push(SimEvent::VehicleHit {
                                 target_id: rp.peer_id,
                                 attacker_id: p_owner,
-                                damage: dmg,
+                                damage: p_dmg,
                                 position: center,
                                 weapon_class: p_class,
                             });
@@ -2796,62 +3374,46 @@ impl SimSession {
                         }
                     }
                 }
-                if hit_ped {
-                    self.projectiles.swap_remove(pi);
-                    if p_splash > 0.0 {
-                        self.events.push(SimEvent::Explosion {
-                            position: p_end,
-                            radius: p_splash,
-                        });
-                    }
-                } else {
-                    pi += 1;
-                }
-            }
-        }
-
+                hit_ped.map(|position| (position, hit_local))
+            };
         weapons::step_with_decoys(
             dt,
-            &self.world,
+            weapons::ProjectileWorld::Live {
+                world: &mut self.world,
+                mission: self.mission_runtime.as_mut(),
+                exploded: &mut exploded_props,
+                user_scripted: self.pedestrian.script_controlled,
+            },
             &self.decoys,
             &mut self.vehicles,
             &mut self.projectiles,
             &mut self.hazards,
             &mut self.active_laser_beams,
             &mut self.events,
+            pedestrian_hit,
+            &mut visual_explosions,
+            &mut mine_hits,
         );
-
-        // Retail W-4: Proximity mines also carry a personnel sniffer for on-foot pedestrians
-        if self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0.0 {
-            let ppos = self.pedestrian.position;
-            let mut hi = 0;
-            while hi < self.hazards.len() {
-                let h = &self.hazards[hi];
-                if h.kind == HazardKind::ProximityMine
-                    && h.arm_delay <= 0.0
-                    && ppos.distance(h.position) <= h.radius + 1.0
-                {
-                    let hpos = h.position;
-                    let hcosmetic = h.cosmetic;
-                    self.events.push(SimEvent::Explosion {
-                        position: hpos,
-                        radius: 7.5,
-                    });
-                    if !hcosmetic {
-                        self.pedestrian.health = (self.pedestrian.health - 75.0).max(0.0);
-                        if self.pedestrian.health <= 0.0 {
-                            self.events.push(SimEvent::FeedMessage(
-                                "Proximity mine sniffer detonated!".to_string(),
-                            ));
-                        }
-                    }
-                    self.hazards.swap_remove(hi);
-                } else {
-                    hi += 1;
+        for blast_pos in exploded_props {
+            let blast_r = 18.0_f32;
+            self.events.push(SimEvent::Explosion {
+                position: blast_pos,
+                radius: blast_r,
+            });
+            for veh in &mut self.vehicles {
+                if !veh.is_active() {
+                    continue;
+                }
+                let d = veh.position.distance(blast_pos);
+                if d < blast_r {
+                    let frac = 1.0 - (d / blast_r);
+                    veh.apply_actor_damage(1800.0 * frac, 1);
                 }
             }
         }
 
+        let mut respawn_on_foot = false;
+        let mut foot_death = None;
         // Pedestrian vulnerability: enemy vehicle ram (PED_RAM), explosions, fire patches & proximity mines
         if self.player_control == ControlMode::OnFoot {
             let ped_pos = self.pedestrian.position;
@@ -2859,59 +3421,54 @@ impl SimSession {
             let mut attacker_for_ped = ped_last_attacker;
 
             // Explosions fired this tick hurt on-foot pedestrians within splash radius
-            let tick_explosions: Vec<(Vec3, f32)> = self
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    SimEvent::Explosion { position, radius } => Some((*position, *radius)),
-                    _ => None,
-                })
-                .collect();
-            for (epos, erad) in tick_explosions {
-                let dist = (ped_pos + Vec3::Y * 0.95).distance(epos);
-                let falloff = weapons::quadratic_splash_falloff(dist, erad.max(3.0));
+            for (index, event) in self.events.iter().enumerate() {
+                let SimEvent::Explosion {
+                    position: epos,
+                    radius: erad,
+                } = *event
+                else {
+                    continue;
+                };
+                let mine = mine_hits.iter().find(|(i, ..)| *i == index);
+                let (center, damage) = if let Some(&(_, _, damage, scripted)) = mine {
+                    // 0x10079af9 / 0x10079e1e gate the same reduction for PEDO.
+                    let both = self.pedestrian.script_controlled && scripted;
+                    (ped_pos, if both { damage * 0.4 } else { damage })
+                } else {
+                    (ped_pos + Vec3::Y * 0.95, 110.)
+                };
+                let falloff = weapons::quadratic_splash_falloff(center.distance(epos), erad);
                 if falloff > 0.0 {
-                    ped_dmg += 110.0 * falloff;
+                    ped_dmg += ped_hit(damage * falloff);
+                    if let Some(&(_, owner, ..)) = mine {
+                        attacker_for_ped = Some(owner);
+                    }
                     let push = (ped_pos - epos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
                     self.pedestrian.velocity += push * (12.0 * falloff);
                     self.pedestrian.grounded = false;
                 }
             }
 
-            // Active laser beams hitting on-foot pedestrian
-            for beam in &self.active_laser_beams {
-                if beam.owner_vehicle_id != local_vid_for_ped {
-                    let ab = beam.end_point - beam.origin;
-                    let ab_len_sq = ab.length_squared().max(1e-4);
-                    let t = ((ped_pos + Vec3::Y * 0.95 - beam.origin).dot(ab) / ab_len_sq)
-                        .clamp(0.0, 1.0);
-                    let closest = beam.origin + ab * t;
-                    if closest.distance_squared(ped_pos + Vec3::Y * 0.95) <= 1.0 {
-                        ped_dmg += 45.0;
-                        attacker_for_ped = Some(beam.owner_vehicle_id);
-                    }
-                }
-            }
-
-            // Fire patches burn on-foot pedestrians
+            // PEDO calls its death slot directly for a patch contact
+            // (0x100955db..0x100955fa), bypassing status and HP scaling.
             for h in &self.hazards {
                 if h.kind == HazardKind::FirePatch
                     && !h.cosmetic
                     && h.arm_delay <= 0.0
-                    && h.position.distance_squared(ped_pos) <= h.radius * h.radius
+                    && h.position.distance_squared(ped_pos) < h.radius * h.radius
                 {
-                    ped_dmg += 35.0 * dt;
+                    ped_dmg = self.pedestrian.health;
                     attacker_for_ped = Some(h.owner_vehicle_id);
                 }
             }
 
             for v in &self.vehicles {
-                if !v.destroyed && v.speed_mps > 6.5 {
+                if v.is_active() && v.speed_mps > 6.5 {
                     let dx = ped_pos.x - v.position.x;
                     let dz = ped_pos.z - v.position.z;
                     let hit_r = v.spec.half_width + 0.85;
                     if dx * dx + dz * dz < hit_r * hit_r && (ped_pos.y - v.position.y).abs() < 2.2 {
-                        ped_dmg += v.speed_mps * 4.5;
+                        ped_dmg += difficulty::pedestrian_damage(v.speed_mps * 4.5, 1.);
                         attacker_for_ped = Some(v.id);
                         self.pedestrian.velocity =
                             v.velocity.normalize_or(Vec3::Z) * 10.0 + Vec3::Y * 5.5;
@@ -2925,63 +3482,79 @@ impl SimSession {
                     }
                 }
             }
-            let mut trig_mine: Option<(u64, u32)> = None;
-            for h in &self.hazards {
-                if h.kind == HazardKind::ProximityMine
-                    && h.arm_delay <= 0.0
-                    && h.position.distance_squared(ped_pos) < 2.8 * 2.8
-                {
-                    ped_dmg += 65.0;
-                    trig_mine = Some((h.id, h.owner_vehicle_id));
-                    self.events.push(SimEvent::Explosion {
-                        position: h.position,
-                        radius: 4.5,
-                    });
-                    break;
-                }
-            }
-            if let Some((mid, mowner)) = trig_mine {
-                attacker_for_ped = Some(mowner);
-                self.hazards.retain(|h| h.id != mid);
-            }
-            if ped_dmg > 0.0 {
+            if ped_dmg > 0.0 && !self.user_invincible() {
                 self.pedestrian.health = (self.pedestrian.health - ped_dmg).max(0.0);
                 if self.pedestrian.health <= 0.0 {
-                    self.events.push(SimEvent::VehicleDestroyed {
-                        target_id: local_vid_for_ped,
-                        attacker_id: attacker_for_ped,
-                        position: ped_pos,
-                        message: "You were wasted on foot!".to_string(),
-                    });
-                    self.pedestrian.health = 100.0;
-                    self.respawn_player_vehicle();
+                    // USER and the parked chassis share one score row. A
+                    // simultaneous wreck already carries the firing identity.
+                    if !self.events.iter().any(|e| matches!(e,
+                        SimEvent::VehicleDestroyed { target_id, .. } if *target_id == local_vid_for_ped
+                    )) {
+                        foot_death = Some(self.events.len());
+                        if let Some(rt) = &mut self.mission_runtime {
+                            rt.credit_user_death(self.events.len(), attacker_for_ped);
+                        }
+                        self.events.push(SimEvent::VehicleDestroyed {
+                            target_id: local_vid_for_ped,
+                            attacker_id: attacker_for_ped,
+                            position: ped_pos,
+                            message: "You were wasted on foot!".to_string(),
+                        });
+                    }
+                    respawn_on_foot = true;
                 }
             }
         }
 
-        let destroyed_events: Vec<(u32, Option<u32>)> = self
+        self.events.extend(visual_explosions);
+        let destroyed_events: Vec<_> = self
             .events
             .iter()
-            .filter_map(|e| match e {
+            .enumerate()
+            .filter_map(|(i, e)| match e {
                 SimEvent::VehicleDestroyed {
                     target_id,
                     attacker_id,
                     ..
-                } => Some((*target_id, *attacker_id)),
+                } => Some((
+                    *target_id,
+                    *attacker_id,
+                    modes::KillTeams {
+                        firing: self
+                            .mission_runtime
+                            .as_ref()
+                            .and_then(|rt| rt.firing_team(i)),
+                        victim: self
+                            .mission_runtime
+                            .as_ref()
+                            .filter(|_| foot_death == Some(i))
+                            .and_then(|rt| rt.user_team),
+                    },
+                )),
                 _ => None,
             })
             .collect();
-        for (tid, aid) in destroyed_events {
+        for (tid, aid, team) in destroyed_events {
             // N1: remote shadow victims are authoritative via peer_killed; skip local record_kill
             // so a shadow car dying locally + peer_killed arriving never double-counts the kill.
             if self.remote_vehicle_ids.contains(&tid) {
                 continue;
             }
-            self.record_kill(tid, aid);
+            self.record_kill_for_team(tid, aid, team);
+        }
+
+        // The wreck retains its pre-boarding team. A pedestrian death uses USER’s team.
+        if respawn_on_foot {
+            self.pedestrian.health = self.pedestrian.max_health;
+            self.respawn_player_vehicle();
         }
 
         self.mode_runtime
             .step(dt, &self.world, &mut self.vehicles, &mut self.events);
+
+        if self.local_peer_id.is_none() && self.mission_runtime.is_some() {
+            self.step_mission_runtime(dt, any_keypress);
+        }
 
         let mut eject_player = false;
         let mut new_msgs = Vec::new();
@@ -3007,6 +3580,15 @@ impl SimSession {
             self.force_exit_to_pedestrian();
         }
 
+        if self
+            .events
+            .iter()
+            .any(|e| matches!(e, SimEvent::PropBroken { .. }))
+        {
+            self.refresh_prop_support();
+        }
+        #[cfg(test)]
+        mission::wave75::trace_events(self);
         self.events.clone()
     }
 
@@ -3015,7 +3597,7 @@ impl SimSession {
         let has_valid = self.target_lock.targeted_vehicle_id.is_some_and(|tid| {
             self.vehicles
                 .iter()
-                .any(|v| v.id == tid && !v.destroyed && !v.is_player)
+                .any(|v| v.id == tid && v.is_active() && !v.is_player)
         });
         if !has_valid {
             self.cycle_target(Some(false));
@@ -3031,12 +3613,13 @@ impl SimSession {
         let p_team = p_vid
             .and_then(|vid| self.vehicles.iter().find(|v| v.id == vid))
             .map(|v| v.team)
+            .or_else(|| self.mission_runtime.as_ref().and_then(|rt| rt.user_team))
             .unwrap_or(1);
         let filtered: Vec<u32> = self
             .vehicles
             .iter()
             .filter(|v| {
-                if Some(v.id) == p_vid || v.destroyed {
+                if Some(v.id) == p_vid || !v.is_active() {
                     return false;
                 }
                 match friendly_only {
@@ -3051,7 +3634,7 @@ impl SimSession {
         let candidates = if filtered.is_empty() && friendly_only == Some(false) {
             self.vehicles
                 .iter()
-                .filter(|v| Some(v.id) != p_vid && !v.destroyed)
+                .filter(|v| Some(v.id) != p_vid && v.is_active())
                 .map(|v| v.id)
                 .collect()
         } else {
@@ -3110,7 +3693,7 @@ impl SimSession {
         let Some(tid) = self.target_lock.targeted_vehicle_id else {
             return;
         };
-        let Some(tgt) = self.vehicles.iter().find(|v| v.id == tid && !v.destroyed) else {
+        let Some(tgt) = self.vehicles.iter().find(|v| v.id == tid && v.is_active()) else {
             self.target_lock = TargetLockState::default();
             return;
         };
@@ -3158,11 +3741,12 @@ impl SimSession {
         let p_team = p_vid
             .and_then(|vid| self.vehicles.iter().find(|v| v.id == vid))
             .map(|v| v.team)
+            .or_else(|| self.mission_runtime.as_ref().and_then(|rt| rt.user_team))
             .unwrap_or(1);
         let mut radar_blips: Vec<RadarBlip> = self
             .vehicles
             .iter()
-            .filter(|v| Some(v.id) != p_vid && !v.destroyed && (v.engine_running || !v.occupied))
+            .filter(|v| Some(v.id) != p_vid && v.is_active() && (v.engine_running || !v.occupied))
             .filter_map(|v| {
                 let dx = v.position.x - p_pos.x;
                 let dz = v.position.z - p_pos.z;
@@ -3284,6 +3868,27 @@ impl SimSession {
             });
         }
 
+        if let Some(beacon) = self
+            .mission_runtime
+            .as_ref()
+            .and_then(MissionRuntime::active_beacon)
+        {
+            let dx = beacon.x - p_pos.x;
+            let dz = beacon.z - p_pos.z;
+            let rel_fwd = dx * sin_y + dz * cos_y;
+            let rel_right = dx * cos_y - dz * sin_y;
+            radar_blips.push(RadarBlip {
+                vehicle_id: 9600,
+                rel_x: (rel_right / radar_range).clamp(-1.0, 1.0),
+                rel_z: (rel_fwd / radar_range).clamp(-1.0, 1.0),
+                map_uv: self.world.world_to_radar_uv(beacon),
+                kind: RadarBlipKind::MissionBeacon,
+                team: 0,
+                occupied: true,
+                targeted: false,
+            });
+        }
+
         let carrying_trout = p_vid.is_some()
             && self
                 .mode_runtime
@@ -3311,18 +3916,11 @@ impl SimSession {
             .unwrap_or((None, None));
 
         let nearby_car_prompt = if self.player_control == ControlMode::OnFoot {
-            self.vehicles
-                .iter()
-                .filter(|v| !v.destroyed)
-                .map(|v| (v, v.position.distance(self.pedestrian.position)))
-                .filter(|(_, d)| *d <= 5.5)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(v, _)| {
-                    if v.overturned {
-                        format!("[X] Flip {}", v.spec.name)
-                    } else {
-                        format!("[X] Enter {}", v.spec.name)
-                    }
+            self.flip_target()
+                .map(|i| format!("[X] Flip {}", self.vehicles[i].spec.name))
+                .or_else(|| {
+                    self.entry_target()
+                        .map(|i| format!("[X] Enter {}", self.vehicles[i].spec.name))
                 })
         } else {
             None
@@ -3377,6 +3975,7 @@ impl SimSession {
                 feed: self.feed.clone(),
                 game_mode: self.mode_runtime.mode,
                 mode_banner: self.mode_runtime.status_banner.clone(),
+                mission_objective: self.active_mission_objective(),
                 carrying_trout,
                 has_hot_potato,
                 potato_timer,
@@ -3419,6 +4018,7 @@ impl SimSession {
                 feed: self.feed.clone(),
                 game_mode: self.mode_runtime.mode,
                 mode_banner: self.mode_runtime.status_banner.clone(),
+                mission_objective: self.active_mission_objective(),
                 carrying_trout: false,
                 has_hot_potato: false,
                 potato_timer,
@@ -3426,6 +4026,364 @@ impl SimSession {
             }
         }
     }
+
+    fn destroy_mission_building(&mut self, prop_id: u32) {
+        let Some(i) = self
+            .world
+            .breakables
+            .iter()
+            .position(|p| p.prop_id == prop_id)
+        else {
+            return;
+        };
+        let Some(b) = self.world.break_prop(i, Vec3::ZERO, &mut self.events) else {
+            return;
+        };
+        if b.explodes {
+            self.events.push(SimEvent::Explosion {
+                position: b.center,
+                radius: 9.0,
+            });
+        }
+    }
+
+    fn recent_mission_attacks(&self) -> Vec<(String, String, bool)> {
+        // An attack follows the current driver and the actual chassis.
+        // USERcar remains the parked car after a vehicle change.
+        let mut recent_attacks = Vec::new();
+        if let Some(actor) = self
+            .mission_runtime
+            .as_ref()
+            .and_then(MissionRuntime::user_attacker)
+        {
+            recent_attacks.push(("USER".to_owned(), actor.to_owned(), false));
+        }
+        let mut record_attack = |target_id, attacker_id, ram, event_index| {
+            let vehicle = |id| self.vehicles.iter().find(|v| v.id == id);
+            let (Some(target), Some(attacker)) = (vehicle(target_id), vehicle(attacker_id)) else {
+                return;
+            };
+            let source = self
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.hit_actor(event_index))
+                .unwrap_or_else(|| attacker.mission_attack_source());
+            let victim = self
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.pre_respawn_actor(target_id, event_index))
+                .unwrap_or_else(|| target.mission_actor());
+            recent_attacks.push((victim.to_owned(), source.to_owned(), ram));
+            if let Some(car) = target.mission_car.as_deref()
+                && !car.eq_ignore_ascii_case(victim)
+            {
+                recent_attacks.push((car.to_owned(), source.to_owned(), ram));
+            }
+        };
+        for (index, ev) in self.events.iter().enumerate() {
+            match *ev {
+                SimEvent::VehicleHit {
+                    target_id,
+                    attacker_id,
+                    ..
+                } => record_attack(target_id, attacker_id, false, index),
+                SimEvent::VehicleCollision { a_id, b_id, .. } => {
+                    record_attack(a_id, b_id, true, index);
+                    record_attack(b_id, a_id, true, index);
+                }
+                _ => {}
+            }
+        }
+
+        recent_attacks
+    }
+
+    fn step_mission_runtime(&mut self, dt: f32, any_keypress: bool) {
+        let previous_control = self.player_control;
+        let recent_attacks = self.recent_mission_attacks();
+
+        // A CHIP hit can eject a scripted driver, too. Transfer the actor
+        // before the VM tests isInVehicle or isDead against the old chassis.
+        if let Some(rt) = &mut self.mission_runtime {
+            for event in &self.events {
+                if let SimEvent::DriverEjected { vehicle_id } = event
+                    && let Some(car) = self.vehicles.iter_mut().find(|v| v.id == *vehicle_id)
+                    && !car.is_player
+                    && car.mission_driver.is_some()
+                {
+                    rt.unseat_driver(car, &self.world);
+                }
+            }
+        }
+        let mut view = MissionWorldView {
+            vehicles: &mut self.vehicles,
+            world: &self.world,
+            pedestrian: &mut self.pedestrian,
+            control: &mut self.player_control,
+            sim_time: self.sim_time,
+            difficulty: self.ai_skill,
+            any_keypress,
+            recent_attacks: &recent_attacks,
+        };
+
+        let Some(rt) = self.mission_runtime.as_mut() else {
+            return;
+        };
+        let actions = rt.step(&mut view, dt);
+        // t17 teleports the incoming target in the handoff tick. The
+        // interpreter saw its old pose before these actions were applied.
+        let refresh_beacon = actions.iter().any(|action| {
+            matches!(
+                action,
+                MissionAction::TeleportActor { .. }
+                    | MissionAction::DestroyActor { .. }
+                    | MissionAction::DestroyBuilding { .. }
+            )
+        });
+        for v in &mut self.vehicles {
+            rt.sync_invincibility(v);
+            v.mission_hidden = !v.is_player
+                && (rt.is_hidden(&v.driver_name)
+                    || v.mission_car
+                        .as_deref()
+                        .is_some_and(|name| rt.is_hidden(name))
+                    || v.mission_driver
+                        .as_deref()
+                        .is_some_and(|id| rt.is_hidden(id)));
+        }
+        self.sync_driver_teams();
+        self.mode_runtime.sync_ambient_rows(&self.vehicles);
+        if previous_control != self.player_control
+            && matches!(self.player_control, ControlMode::InVehicle(_))
+        {
+            self.reset_boarding_controls();
+        }
+        for action in actions {
+            match action {
+                MissionAction::ObjectiveRevealed { index, text } => {
+                    self.events.push(SimEvent::MissionObjective {
+                        index,
+                        text: text.clone(),
+                        completed: false,
+                    });
+                    self.events
+                        .push(SimEvent::FeedMessage(format!("OBJECTIVE: {text}")));
+                }
+                MissionAction::ObjectiveCompleted { index, text } => {
+                    self.events.push(SimEvent::MissionObjective {
+                        index,
+                        text,
+                        completed: true,
+                    });
+                }
+                MissionAction::ObjectSound { sound, position } => {
+                    // Use the existing positional sample channel, without blocking CB.
+                    self.events.push(SimEvent::GateSound { sound, position });
+                }
+                MissionAction::SetLars { shooter, point } => {
+                    let id = self.vehicles[shooter].id;
+                    let rt = self.mission_runtime.as_mut().unwrap();
+                    for (i, slot) in self.vehicle_weapons[shooter].iter().take(6).enumerate() {
+                        if slot.class == WeaponClass::OrbitalUplink {
+                            rt.lars_points.insert((id, i), point);
+                        }
+                    }
+                }
+                MissionAction::FireLars { shooter, target } => {
+                    let car = &self.vehicles[shooter];
+                    let rt = self.mission_runtime.as_mut().unwrap();
+                    for (i, slot) in self.vehicle_weapons[shooter].iter_mut().take(6).enumerate() {
+                        if slot.class != WeaponClass::OrbitalUplink {
+                            continue;
+                        }
+                        // 0x101b1dd6..0x101b1e34 consumes the fixed point once.
+                        let key = (car.id, i);
+                        let point = rt
+                            .lars_points
+                            .get(&key)
+                            .copied()
+                            .or_else(|| target.map(|(p, v)| p + 2. * v));
+                        if weapons::fire_weapon_slot_aimed(
+                            slot,
+                            car,
+                            None,
+                            true,
+                            &self.world,
+                            &mut self.next_id,
+                            &mut self.projectiles,
+                            &mut self.hazards,
+                            &mut self.events,
+                            point,
+                        ) {
+                            rt.lars_points.remove(&key);
+                        }
+                    }
+                }
+                MissionAction::PlayVoiceOver { clip } => {
+                    self.events.push(SimEvent::MissionVo { clip });
+                }
+                MissionAction::TriggerGate { name } => {
+                    for g in &mut self.world.gates {
+                        if g.name.eq_ignore_ascii_case(&name) {
+                            g.hold_timer = g.hold_timer.max(6.0);
+                        }
+                    }
+                }
+                MissionAction::DestroyActor { name } => {
+                    for v in &mut self.vehicles {
+                        if v.matches_actor(&name) {
+                            v.destroyed = true;
+                            v.armor = 0.0;
+                            v.internal = 0.0;
+                            self.events.push(SimEvent::Explosion {
+                                position: v.position,
+                                radius: 7.5,
+                            });
+                        }
+                    }
+                    if let Some(b) = self
+                        .world
+                        .breakables
+                        .iter()
+                        .find(|b| b.name.eq_ignore_ascii_case(&name))
+                    {
+                        self.destroy_mission_building(b.prop_id);
+                    }
+                }
+                MissionAction::DestroyBuilding { prop_id } => {
+                    self.destroy_mission_building(prop_id)
+                }
+                MissionAction::TeleportActor {
+                    name,
+                    position,
+                    yaw,
+                    speed,
+                } => {
+                    let g = self.world.sample_ground(position);
+                    let pos = Vec3::new(position.x, position.y.max(g.height + 0.15), position.z);
+                    for v in &mut self.vehicles {
+                        if v.matches_actor(&name) {
+                            v.position = pos;
+                            v.rotation = Quat::from_rotation_y(yaw);
+                            v.yaw = yaw;
+                            v.pitch = 0.0;
+                            v.roll = 0.0;
+                            v.velocity = v.forward() * speed;
+                            v.angular_velocity = Vec3::ZERO;
+                            v.bot_path.clear();
+                            v.bot_path_timer = 0.;
+                            v.bot_reverse_timer = 0.;
+                            v.bot_stuck_timer = 0.;
+                            v.air_peak_y = pos.y;
+                            v.reset_wakes();
+                        }
+                    }
+                }
+                MissionAction::SetActorHp { name, hp_frac } => {
+                    for v in &mut self.vehicles {
+                        if v.matches_actor(&name) {
+                            v.internal = (v.spec.max_internal * hp_frac).max(1.0);
+                            v.armor = v.spec.max_armor * hp_frac;
+                        }
+                    }
+                }
+                MissionAction::MissionSuccess => {
+                    self.events.push(SimEvent::MissionResult {
+                        succeeded: true,
+                        quip: None,
+                    });
+                    self.events
+                        .push(SimEvent::FeedMessage("MISSION ACCOMPLISHED!".to_string()));
+                }
+                MissionAction::MissionFailed { quip } => {
+                    let msg = match &quip {
+                        Some(q) => format!("MISSION FAILED — {q}"),
+                        None => "MISSION FAILED".to_string(),
+                    };
+                    self.events.push(SimEvent::MissionResult {
+                        succeeded: false,
+                        quip,
+                    });
+                    self.events.push(SimEvent::FeedMessage(msg));
+                }
+            }
+        }
+        if let Some(runtime) = &mut self.mission_runtime {
+            if refresh_beacon {
+                runtime.refresh_beacon(&MissionWorldView {
+                    vehicles: &mut self.vehicles,
+                    world: &self.world,
+                    pedestrian: &mut self.pedestrian,
+                    control: &mut self.player_control,
+                    sim_time: self.sim_time,
+                    difficulty: self.ai_skill,
+                    any_keypress,
+                    recent_attacks: &recent_attacks,
+                });
+            }
+            let pedestrian =
+                (self.player_control == ControlMode::OnFoot).then_some(&self.pedestrian);
+            runtime.fire_artillery(
+                &self.vehicles,
+                pedestrian,
+                self.sim_time,
+                dt,
+                |shooter, slot, aim| {
+                    let first = self.projectiles.len();
+                    fire_weapon_slot(
+                        slot,
+                        shooter,
+                        None,
+                        false,
+                        &self.world,
+                        &mut self.next_id,
+                        &mut self.projectiles,
+                        &mut self.hazards,
+                        &mut self.events,
+                    );
+                    for shot in &mut self.projectiles[first..] {
+                        aim.apply(shot);
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn load_mission_runtime(
+    level_name: &str,
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+    catalog: &WeaponCatalog,
+    enabled: bool,
+) -> Option<MissionRuntime> {
+    if !enabled {
+        return None;
+    }
+    let stem = level_name
+        .trim()
+        .strip_suffix(".msa")
+        .or_else(|| level_name.trim().strip_suffix(".MSA"))
+        .unwrap_or(level_name.trim())
+        .to_ascii_lowercase();
+    if !(stem.starts_with("a0") || stem.starts_with('t')) {
+        return None;
+    }
+    let slc_name = msa
+        .fsm_script
+        .clone()
+        .unwrap_or_else(|| format!("{stem}.slc"));
+    let slc_bytes = vfs.read_bytes(&slc_name).ok()?;
+    let script = i82_formats::slc::SlcScript::parse(&slc_bytes).ok()?;
+    let obx_name = format!("{stem}.obx");
+    let objectives = vfs
+        .read_bytes(&obx_name)
+        .ok()
+        .map(|b| i82_formats::slc::ObxObjectives::parse(&decode_i82_text(&b)))
+        .unwrap_or_default();
+    let mut runtime = MissionRuntime::new(script, objectives);
+    runtime.bind_arena(&stem, msa, vfs, catalog);
+    Some(runtime)
 }
 
 fn mount_group(mount: &str) -> &str {
@@ -3644,7 +4602,11 @@ mod tests {
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
 
-    fn load_test_session_mode(level: &str, mode: GameMode, bots: bool) -> Option<SimSession> {
+    pub(super) fn load_test_session_mode(
+        level: &str,
+        mode: GameMode,
+        bots: bool,
+    ) -> Option<SimSession> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
             return None;
@@ -3658,15 +4620,141 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn wave80_golf_party_scores() {
+        let Some(mut sim) = load_test_session_mode("m02", GameMode::KillFest, true) else {
+            return;
+        };
+        let vfs = LocalDirProvider::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82"),
+        )
+        .unwrap();
+        let roster =
+            i82_formats::ais::parse_ais_cfg(&vfs.read_bytes("ais00.cfg").unwrap()).unwrap();
+        let check = |sim: &SimSession, n| {
+            let expected = std::iter::once("You")
+                .chain(roster.iter().take(n).map(|r| r.name.as_str()))
+                .collect::<Vec<_>>();
+            for rows in [&sim.mode_runtime.scores, &sim.hud_snapshot().scores] {
+                assert_eq!(
+                    rows.iter()
+                        .map(|r| r.player_name.as_str())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(rows.iter().all(|r| {
+                    !sim.vehicles
+                        .iter()
+                        .find(|v| v.id == r.vehicle_id)
+                        .unwrap()
+                        .ambient
+                }));
+            }
+        };
+        assert_eq!(sim.vehicles.iter().filter(|v| !v.occupied).count(), 9);
+        check(&sim, 3);
+        sim.set_solo_bot_count(7, &vfs);
+        sim.set_game_mode(GameMode::KillFest);
+        check(&sim, 7);
+        let cart = sim.vehicles.iter().position(|v| !v.occupied).unwrap();
+        let id = sim.vehicles[cart].id;
+        sim.vehicles[cart].seat_driver(false, None);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert_eq!(sim.mode_runtime.scores.len(), 9);
+        assert_eq!(sim.hud_snapshot().scores.last().unwrap().vehicle_id, id);
+        sim.vehicles[cart].occupied = false;
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        check(&sim, 7);
+        let sync_cart = |sim: &mut SimSession, kills| {
+            sim.apply_authoritative_mode_sync(
+                [0; 5],
+                &[],
+                None,
+                0.,
+                false,
+                None,
+                &[(id, kills as i32, kills, 0, 0, 0, 0, 0, 0, 0, 0, 0)],
+            );
+        };
+        sync_cart(&mut sim, 1);
+        assert_eq!(sim.hud_snapshot().scores.last().unwrap().kills, 1);
+        sync_cart(&mut sim, 0);
+        check(&sim, 7);
+        // A delayed shot from a vacated cart still earns credit.
+        sim.record_kill(sim.vehicles[0].id, Some(id));
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let row = sim.mode_runtime.scores.last().unwrap();
+        assert_eq!((row.vehicle_id, row.score, row.kills), (id, 1, 1));
+        assert_eq!(sim.hud_snapshot().scores.len(), 9);
+
+        // Remotes keep a participant slot while walking, even on mode reset.
+        sim.upsert_remote_peer_state(
+            200,
+            "Guest".into(),
+            0,
+            "litstock.vdf".into(),
+            None,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            true,
+            Vec3::ZERO,
+            0.,
+            Vec3::ZERO,
+            true,
+        );
+        sim.set_game_mode(GameMode::KillFest);
+        assert_eq!(sim.hud_snapshot().scores.len(), 9);
+        assert_eq!(sim.mode_runtime.scores.last().unwrap().player_name, "Guest");
+    }
+
+    #[test]
+    fn wave79_arena_rosters() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let fallback = i82_vfs::MemoryOverlayProvider::new();
+        fallback.insert("ais.cfg", vfs.read_bytes("ais.cfg").unwrap());
+        for (level, file, last) in [
+            ("m02", "ais00.cfg", "Golfer3"),
+            ("m12", "ais04.cfg", "Ping Envy"),
+        ] {
+            let mut sim = load_test_session_mode(level, GameMode::KillFest, true).unwrap();
+            let roster = i82_formats::ais::parse_ais_cfg(&vfs.read_bytes(file).unwrap()).unwrap();
+            let expected: Vec<_> = roster.iter().map(|e| e.name.as_str()).collect();
+            let names = |sim: &SimSession| {
+                sim.vehicles
+                    .iter()
+                    .filter(|v| v.occupied && !v.is_player)
+                    .map(|v| v.driver_name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(&sim), expected[..3]);
+            sim.set_solo_bot_count(7, &vfs);
+            assert_eq!(names(&sim), expected);
+            sim.set_local_peer_id(Some(1));
+            sim.set_mp_ai_config(7, 1, true, &vfs);
+            assert_eq!(names(&sim), expected);
+            assert_eq!(expected[6], last);
+            if level == "m02" {
+                assert_eq!(expected[4..], ["Golfer1", "Golfer2", "Golfer3"]);
+            }
+            assert_eq!(
+                SimSession::bot_roster(level, &fallback),
+                SimSession::bot_roster("m10", &vfs)
+            );
+        }
+    }
+
     fn load_test_session(level: &str) -> Option<SimSession> {
         load_test_session_mode(level, GameMode::KillFest, false)
     }
 
-    #[test]
-    fn wave54_host_bots_drive_with_peers_and_transfer_once() {
-        // No installed game data needed. Empty terrain samples use the flat ground fallback.
-        let vfs = i82_vfs::MemoryOverlayProvider::new();
-        let terrain = MrmTerrain {
+    pub(super) fn flat_terrain() -> MrmTerrain {
+        MrmTerrain {
             version: 1,
             bounds: i82_formats::mrm::MrmBounds {
                 x0: 0,
@@ -3680,7 +4768,14 @@ mod tests {
             normal_table: vec![],
             splines: vec![],
             spline_flags: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn wave54_host_bots_drive_with_peers_and_transfer_once() {
+        // No installed game data needed. Empty terrain samples use the flat ground fallback.
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let terrain = flat_terrain();
         let session = || {
             SimSession::from_arena_with_mode(
                 "room.msa",
@@ -4496,6 +5591,8 @@ mod tests {
 
         // W-4: Expiring proximity mine detonates with Explosion event
         sim.hazards.push(Hazard {
+            mine_sensor_is_driver: false,
+            source_driver: None,
             id: 777,
             owner_vehicle_id: 1,
             kind: HazardKind::ProximityMine,
@@ -4931,6 +6028,731 @@ mod tests {
     }
 
     #[test]
+    fn wave85_remote_pose_preserves_custom_loadout() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        vfs.insert(
+            "peer.cdf",
+            "Entity_Data {\n}\nChassis_Data {\nWeight = 3500\n}",
+        );
+        let mut sim =
+            SimSession::from_arena("room.msa", &MsaLevel::default(), flat_terrain(), &vfs, None);
+        sim.catalog.by_id.insert(
+            "rocket_launcher".into(),
+            i82_formats::ascii::WeaponDef {
+                id: "Rocket_Launcher".into(),
+                max_ammo: 12,
+                ..Default::default()
+            },
+        );
+        let pose = |sim: &mut SimSession, name: &str, pos| {
+            sim.upsert_remote_peer_state(
+                301,
+                "Peer".into(),
+                2,
+                name.into(),
+                None,
+                pos,
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                false,
+                false,
+                Vec3::ZERO,
+                0.,
+                Vec3::ZERO,
+                true,
+            );
+        };
+        pose(&mut sim, "litstock.vdf", Vec3::ZERO);
+        let custom =
+            "Vehicle_Data {\nChassis = peer\n}\nWeapons {\nTop {\nName = Rocket_Launcher\n}\n}";
+        assert!(sim.set_remote_custom_vdf(301, custom, &vfs));
+        let idx = sim.vehicles.iter().position(|v| v.id == 301).unwrap();
+        sim.vehicle_weapons[idx][0].ammo = 7;
+        for (name, pos) in [
+            ("litstock.vdf", Vec3::X),
+            ("custom_preconfig a.vdf", Vec3::Z),
+        ] {
+            pose(&mut sim, name, pos);
+            let v = &sim.vehicles[idx];
+            assert_eq!(v.position, pos);
+            assert_eq!(v.spec.vdf_file, "remote_301.vdf");
+            assert_eq!(v.spec.cdf_file, "peer.cdf");
+            let slots = &sim.vehicle_weapons[idx];
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].id, "Rocket_Launcher");
+            assert_eq!(slots[0].ammo, 7);
+        }
+        pose(&mut sim, "busstock.vdf", Vec3::ONE);
+        assert_eq!(sim.vehicles[idx].spec.vdf_file, "busstock.vdf");
+    }
+
+    fn remote_vdf_fixture() -> (SimSession, i82_vfs::MemoryOverlayProvider, &'static str) {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        for (name, weight, armor) in [
+            ("peer", 3500, 4000),
+            ("bus", 9000, 12000),
+            ("light", 3000, 6000),
+        ] {
+            vfs.insert(
+                format!("{name}.cdf"),
+                format!(
+                    "Entity_Data {{\n}}\nChassis_Data {{\nWeight = {weight}\nArmor = {armor}\n}}"
+                ),
+            );
+        }
+        vfs.insert(
+            "busstock.vdf",
+            "Vehicle_Data {\nChassis = bus\n}\nWeapons {\nFront {\nName = Light_Machine_Gun\n}\n}",
+        );
+        vfs.insert("litstock.vdf", "Vehicle_Data {\nChassis = light\n}");
+        let custom =
+            "Vehicle_Data {\nChassis = peer\n}\nWeapons {\nTop {\nName = Rocket_Launcher\n}\n}";
+        let mut sim =
+            SimSession::from_arena("room.msa", &MsaLevel::default(), flat_terrain(), &vfs, None);
+        for (id, max_ammo) in [("Rocket_Launcher", 12), ("Light_Machine_Gun", 500)] {
+            sim.catalog.by_id.insert(
+                id.to_ascii_lowercase(),
+                i82_formats::ascii::WeaponDef {
+                    id: id.into(),
+                    max_ammo,
+                    ..Default::default()
+                },
+            );
+        }
+        (sim, vfs, custom)
+    }
+
+    #[test]
+    fn wave91_rollback_idle_floor_and_tire_loops() {
+        let Some(mut sim) = wave49_test_strip() else {
+            return;
+        };
+        let idx = sim.player_vehicle_index().unwrap();
+        let car = &mut sim.vehicles[idx];
+        let start = Vec3::new(2064., 10., 1520.);
+        car.spec = VehiclePhysicsSpec::fallback_muscle();
+        car.reset_at(start, Quat::IDENTITY);
+        car.engine_running = true;
+        let idle = VehicleInput::default();
+        let toggle = VehicleInput {
+            toggle_engine: true,
+            ..idle
+        };
+        let slide = VehicleInput {
+            handbrake: true,
+            ..idle
+        };
+        let silence = vehicle::TireAudio::default();
+        // The two f32 values straddle the DLL's 0.005 RPM snap.
+        for steps in [40, 41] {
+            let car = &mut sim.vehicles[idx];
+            car.reset_at(start, Quat::IDENTITY);
+            car.velocity.z = -2.;
+            car.rpm = f32::from_bits(1050_f32.to_bits() + steps);
+            car.wheel_skidding = [false, false, true, true];
+            car.skidding = true;
+            step_vehicle(car, idle, &sim.world, FIXED_DT);
+            assert_eq!(car.gear, 1);
+            assert_eq!(car.rpm == 1050., steps == 40);
+            assert_eq!(car.wheel_skidding, [false, false, steps == 41, steps == 41]);
+            assert_eq!(sim.player_tire_audio().skid.is_some(), steps == 41);
+        }
+        // A matching reverse spin releases. A forward rollback above
+        // idle instead sustains both latches until the reference snaps.
+        for speed in [-8., -2.] {
+            let car = &mut sim.vehicles[idx];
+            car.reset_at(start, Quat::IDENTITY);
+            car.velocity.z = speed;
+            car.rpm = 1050.5;
+            car.skidding = true;
+            car.wheel_skidding = [false, false, true, true];
+            let mut ticks = 0;
+            while car.skidding {
+                step_vehicle(car, idle, &sim.world, FIXED_DT);
+                ticks += 1;
+                assert!(ticks < 100);
+            }
+            assert_eq!(car.gear, if speed < -4. { -1 } else { 1 });
+            assert_eq!(ticks, if speed < -4. { 1 } else { 92 });
+            assert_eq!(car.tire_audio, silence);
+        }
+        // On a bank only the lower side is submerged. Keep the dry
+        // pair's lateral skid, even when the right-front tire is wet.
+        sim.world.water_level = 10.01;
+        for roll in [-0.08, 0.08] {
+            let car = &mut sim.vehicles[idx];
+            car.reset_at(start, Quat::from_rotation_z(roll));
+            car.prev_wheel_comp = [0.; 4]; // Load both sides on touchdown.
+            car.velocity.x = 12.;
+            step_vehicle(car, idle, &sim.world, FIXED_DT);
+            assert!(car.in_water);
+            assert_eq!(
+                car.wheel_skidding,
+                [roll > 0., roll < 0., roll > 0., roll < 0.]
+            );
+            assert_eq!(car.tire_audio.skid, Some(car.surface_index));
+        }
+        for wet in [false, true] {
+            sim.world.water_level = if wet { 10.3 } else { 0. };
+            for blown in [false, true] {
+                let car = &mut sim.vehicles[idx];
+                car.reset_at(start, Quat::IDENTITY);
+                car.engine_running = true;
+                car.velocity.z = -12.;
+                car.wheel_blown = [blown; 4];
+                car.rpm = 3000.;
+                step_vehicle(car, slide, &sim.world, FIXED_DT);
+                let surface = Some(car.surface_index);
+                let skid = surface.filter(|_| !wet);
+                assert_eq!(car.tire_audio.skid, skid);
+                assert_eq!(car.wheel_skidding, [false, false, !wet, !wet]);
+                assert_eq!(car.gear, -1);
+                assert_eq!(car.in_water, wet);
+                assert_eq!(car.tire_audio.road_noise, None);
+                step_vehicle(
+                    car,
+                    VehicleInput {
+                        handbrake: true,
+                        ..toggle
+                    },
+                    &sim.world,
+                    FIXED_DT,
+                );
+                assert!(!car.engine_running && car.rpm > 1050.);
+                assert_eq!(car.tire_audio.skid, skid);
+                assert_eq!(car.tire_audio.road_noise, surface);
+                step_vehicle(car, idle, &sim.world, FIXED_DT);
+                assert_eq!(car.tire_audio.skid, None);
+                assert_eq!(car.tire_audio.road_noise, surface);
+                step_vehicle(car, toggle, &sim.world, FIXED_DT);
+                assert!(car.engine_running);
+                assert_eq!(car.tire_audio, silence);
+                step_vehicle(
+                    car,
+                    VehicleInput {
+                        handbrake: true,
+                        ..toggle
+                    },
+                    &sim.world,
+                    FIXED_DT,
+                );
+                assert_ne!(car.tire_audio, silence);
+                assert!(car.apply_damage(car.armor + car.internal + 1., 4));
+                assert_eq!(car.tire_audio, silence);
+                step_vehicle(car, slide, &sim.world, FIXED_DT);
+                assert_eq!(car.tire_audio, silence);
+                assert_eq!(sim.player_tire_audio(), silence);
+            }
+        }
+    }
+
+    #[test]
+    fn wave90_tire_loops_follow_control() {
+        let (mut sim, _, _) = remote_vdf_fixture();
+        let i = sim.player_vehicle_index().unwrap();
+        let cues = vehicle::TireAudio {
+            skid: Some(10),
+            road_noise: Some(10),
+        };
+        sim.vehicles[i].tire_audio = cues;
+        assert_eq!(sim.player_tire_audio(), cues);
+        sim.player_control = ControlMode::OnFoot;
+        assert_eq!(sim.player_tire_audio(), vehicle::TireAudio::default());
+    }
+
+    #[test]
+    fn wave91_peer_and_bot_reconnect_generations() {
+        let (_, vfs, custom) = remote_vdf_fixture();
+        let peers = [100, 102, 103];
+        let ids = [100, 102, 103, 1000, 1001, 1002, 1003];
+        let mut allocated = std::collections::BTreeSet::new();
+        let mut accepted = 0;
+        let mut rejected = 0;
+        let pose = |sim: &mut SimSession, id, wreck| {
+            sim.upsert_remote_vehicle(
+                id,
+                format!("Peer{id}"),
+                0,
+                "litstock.vdf".into(),
+                Vec3::X * id as f32,
+                Quat::IDENTITY,
+                Vec3::Z,
+                wreck,
+            );
+            sim.remote_peer_generation(id).unwrap()
+        };
+        let loadout = |sim: &SimSession, id| {
+            sim.vehicles.iter().position(|v| v.id == id).map(|i| {
+                let v = &sim.vehicles[i];
+                let slots = |weapons: &[WeaponSlot]| {
+                    weapons
+                        .iter()
+                        .map(|w| (w.id.clone(), w.mount.clone(), w.ammo))
+                        .collect::<Vec<_>>()
+                };
+                (
+                    v.spec.vdf_file.clone(),
+                    v.spec.cdf_file.clone(),
+                    v.contact_damage_bonus,
+                    slots(&sim.vehicle_weapons[i]),
+                    slots(&sim.vehicle_specials[i]),
+                )
+            })
+        };
+        for level in ["m02", "m10", "m02"] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, false) else {
+                return;
+            };
+            sim.set_local_peer_id(Some(101));
+            let mut live = std::collections::BTreeMap::new();
+            for (round, (host, count)) in [
+                (false, 4),
+                (false, 2),
+                (false, 3),
+                (true, 3),
+                (true, 1),
+                (true, 4),
+                (false, 2),
+                (false, 4),
+                (true, 2),
+                (false, 3),
+                (false, 4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // One peer disconnects while another wrecks across the host change.
+                let reconnect = peers[round % peers.len()];
+                if round > 0 {
+                    let wreck = peers[(round + 1) % peers.len()];
+                    assert_eq!(pose(&mut sim, wreck, true), live[&wreck]);
+                    sim.remove_remote_vehicle(reconnect);
+                    live.remove(&reconnect);
+                    assert_eq!(sim.remote_peer_generation(reconnect), None);
+                }
+                sim.set_mp_ai_config(count, 1, host, &vfs);
+                for id in ids {
+                    let bot = id >= FIRST_BOT_ID;
+                    let absent = id >= FIRST_BOT_ID + u32::from(count);
+                    assert_eq!(sim.is_host_bot(id), bot && host && !absent);
+                    if absent || (bot && host) {
+                        live.remove(&id);
+                        assert_eq!(sim.remote_peer_generation(id), None);
+                        let state = loadout(&sim, id);
+                        assert_eq!(state.is_none(), absent);
+                        if let Some((_, chassis, _, weapons, specials)) = state {
+                            assert!(!matches!(chassis.as_str(), "peer.cdf" | "bus.cdf"));
+                            assert!(!weapons.is_empty() && !specials.is_empty());
+                        }
+                        continue;
+                    }
+                    let token = pose(&mut sim, id, false);
+                    if let Some(old) = live.insert(id, token) {
+                        assert_eq!(token, old);
+                    } else {
+                        assert!(allocated.insert(token));
+                        let (_, chassis, _, weapons, specials) = loadout(&sim, id).unwrap();
+                        assert!(!matches!(chassis.as_str(), "peer.cdf" | "bus.cdf"));
+                        assert!(weapons.is_empty() && specials.is_empty());
+                    }
+                    assert!(sim.try_apply_remote_vdf_by_name_for_generation(
+                        id,
+                        token,
+                        "busstock.vdf",
+                        &vfs
+                    ));
+                    let stock = loadout(&sim, id).unwrap();
+                    assert_eq!(stock.1, "bus.cdf");
+                    assert_eq!(stock.3[0].0, "Light_Machine_Gun");
+                    assert!(sim.set_remote_custom_vdf_for_generation(id, token, custom, &vfs));
+                    let installed = loadout(&sim, id).unwrap();
+                    assert_eq!(installed.1, "peer.cdf");
+                    assert_eq!(installed.3[0].0, "Rocket_Launcher");
+                    accepted += 2;
+                }
+                // Replay the full history, including wrong live IDs, dropped
+                // slots and all prior arenas. Check both parallel slot arrays.
+                for id in ids {
+                    let before = loadout(&sim, id);
+                    for &token in &allocated {
+                        if live.get(&id) == Some(&token) {
+                            continue;
+                        }
+                        assert!(!sim.try_apply_remote_vdf_by_name_for_generation(
+                            id,
+                            token,
+                            "busstock.vdf",
+                            &vfs
+                        ));
+                        assert!(!sim.set_remote_custom_vdf_for_generation(id, token, custom, &vfs));
+                        rejected += 2;
+                    }
+                    assert_eq!(sim.remote_peer_generation(id), live.get(&id).copied());
+                    assert_eq!(loadout(&sim, id), before);
+                }
+            }
+        }
+        println!(
+            "allocated {} accepted {accepted} rejected {rejected}",
+            allocated.len()
+        );
+        // Each arena allocates 13 human and 13 bot generations and
+        // delivers 55 current loads in both formats.
+        assert_eq!(allocated.len(), 3 * (13 + 13));
+        assert_eq!((accepted, rejected), (330, 18_654));
+    }
+
+    #[test]
+    fn wave90_interleaved_migration_and_arena_generations() {
+        let (_, vfs, custom) = remote_vdf_fixture();
+        let bots = [FIRST_BOT_ID, FIRST_BOT_ID + 1];
+        let peer = 301;
+        let pose = |sim: &mut SimSession, id, wreck| {
+            sim.upsert_remote_vehicle(
+                id,
+                "Shadow".into(),
+                0,
+                "litstock.vdf".into(),
+                Vec3::ONE,
+                Quat::IDENTITY,
+                Vec3::X,
+                wreck,
+            );
+            sim.remote_peer_generation(id).unwrap()
+        };
+        let mut tokens = std::collections::BTreeSet::new();
+        let mut rejected = 0;
+        for level in ["m02", "m10", "m02"] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, false) else {
+                return;
+            };
+            sim.set_local_peer_id(Some(102));
+            sim.set_mp_ai_config(2, 1, false, &vfs);
+            let human = pose(&mut sim, peer, false);
+            assert!(tokens.insert(human));
+            for id in bots {
+                assert!(tokens.insert(pose(&mut sim, id, false)));
+            }
+            for host in [true, false, true, false] {
+                assert_eq!(pose(&mut sim, peer, true), human);
+                sim.set_mp_ai_config(2, 1, host, &vfs);
+                for id in bots {
+                    assert_eq!(sim.is_host_bot(id), host);
+                    assert_eq!(sim.remote_peer_generation(id), None);
+                    if !host {
+                        assert!(tokens.insert(pose(&mut sim, id, false)));
+                    }
+                }
+                assert_eq!(pose(&mut sim, peer, false), human);
+                for id in [peer, bots[0], bots[1]] {
+                    let current = sim.remote_peer_generation(id);
+                    let idx = sim.vehicles.iter().position(|v| v.id == id).unwrap();
+                    if let Some(token) = current {
+                        assert!(sim.try_apply_remote_vdf_by_name_for_generation(
+                            id,
+                            token,
+                            "busstock.vdf",
+                            &vfs
+                        ));
+                        assert_eq!(sim.vehicles[idx].spec.cdf_file, "bus.cdf");
+                        assert!(sim.set_remote_custom_vdf_for_generation(id, token, custom, &vfs));
+                        assert_eq!(sim.vehicles[idx].spec.cdf_file, "peer.cdf");
+                    }
+                    let spec = sim.vehicles[idx].spec.cdf_file.clone();
+                    // Replay every retired load and every wrong-ID load.
+                    for &token in &tokens {
+                        if Some(token) == current {
+                            continue;
+                        }
+                        assert!(!sim.try_apply_remote_vdf_by_name_for_generation(
+                            id,
+                            token,
+                            "busstock.vdf",
+                            &vfs
+                        ));
+                        assert!(!sim.set_remote_custom_vdf_for_generation(id, token, custom, &vfs));
+                        rejected += 2;
+                    }
+                    assert_eq!(sim.remote_peer_generation(id), current);
+                    assert_eq!(sim.vehicles[idx].spec.cdf_file, spec);
+                }
+            }
+        }
+        // Per arena one human and three generations of each bot.
+        assert_eq!(tokens.len(), 21);
+        // Each arena adds 3, 5, 5, 7 candidate tokens at its four
+        // checkpoints, plus seven per prior arena. Of 864 attempts
+        // across three IDs and two formats, 48 must succeed.
+        assert_eq!(rejected, 816);
+    }
+
+    #[test]
+    fn wave89_generation_across_host_migration_and_arena_replacement() {
+        let (mut sim, vfs, custom) = remote_vdf_fixture();
+        let id = FIRST_BOT_ID;
+        let pose = |sim: &mut SimSession, wreck| {
+            sim.upsert_remote_vehicle(
+                id,
+                "Bot".into(),
+                0,
+                "litstock.vdf".into(),
+                Vec3::ONE,
+                Quat::IDENTITY,
+                Vec3::X,
+                wreck,
+            );
+            sim.remote_peer_generation(id).unwrap()
+        };
+        let reject = |sim: &mut SimSession, generation| {
+            assert!(!sim.try_apply_remote_vdf_by_name_for_generation(
+                id,
+                generation,
+                "busstock.vdf",
+                &vfs
+            ));
+            assert!(!sim.set_remote_custom_vdf_for_generation(id, generation, custom, &vfs));
+        };
+        sim.set_local_peer_id(Some(102));
+        sim.set_mp_ai_config(1, 1, false, &vfs);
+        let old = pose(&mut sim, false);
+        assert_eq!(pose(&mut sim, true), old);
+        assert_eq!(pose(&mut sim, false), old);
+        assert!(sim.set_remote_custom_vdf_for_generation(id, old, custom, &vfs));
+        sim.set_mp_ai_config(1, 1, true, &vfs);
+        assert!(sim.is_host_bot(id));
+        assert_eq!(sim.remote_peer_generation(id), None);
+        reject(&mut sim, old);
+        sim.set_mp_ai_config(1, 1, false, &vfs);
+        let shadow = pose(&mut sim, false);
+        reject(&mut sim, old);
+        assert!(sim.try_apply_remote_vdf_by_name_for_generation(id, shadow, "busstock.vdf", &vfs));
+
+        // The first occupant of the new arena used to get the first old token again.
+        let mut replacement =
+            SimSession::from_arena("next.msa", &MsaLevel::default(), flat_terrain(), &vfs, None);
+        replacement.set_local_peer_id(Some(102));
+        replacement.set_mp_ai_config(1, 1, false, &vfs);
+        let current = pose(&mut replacement, false);
+        reject(&mut replacement, old);
+        reject(&mut replacement, shadow);
+        assert!(replacement.set_remote_custom_vdf_for_generation(id, current, custom, &vfs));
+        assert_eq!(
+            replacement
+                .vehicles
+                .iter()
+                .find(|v| v.id == id)
+                .unwrap()
+                .spec
+                .cdf_file,
+            "peer.cdf"
+        );
+    }
+
+    #[test]
+    fn wave88_stale_vdf_after_id_reuse() {
+        let (mut sim, vfs, custom) = remote_vdf_fixture();
+        let pose = |sim: &mut SimSession, wreck| {
+            sim.upsert_remote_vehicle(
+                301,
+                "Peer".into(),
+                2,
+                "litstock.vdf".into(),
+                Vec3::ONE,
+                Quat::IDENTITY,
+                Vec3::X,
+                wreck,
+            );
+            sim.remote_peer_generation(301).unwrap()
+        };
+        let old = pose(&mut sim, false);
+        assert_eq!(pose(&mut sim, true), old);
+        assert_eq!(pose(&mut sim, false), old);
+        sim.remove_remote_vehicle(301);
+        assert_eq!(sim.remote_peer_generation(301), None);
+        let stale = |sim: &mut SimSession| {
+            assert!(!sim.try_apply_remote_vdf_by_name_for_generation(
+                301,
+                old,
+                "litstock.vdf",
+                &vfs
+            ));
+            assert!(!sim.set_remote_custom_vdf_for_generation(301, old, custom, &vfs));
+        };
+        stale(&mut sim);
+        let current = pose(&mut sim, false);
+        assert_ne!(old, current);
+        let idx = sim.vehicles.iter().position(|v| v.id == 301).unwrap();
+        stale(&mut sim);
+        assert!(sim.vehicle_weapons[idx].is_empty());
+        assert!(sim.try_apply_remote_vdf_by_name_for_generation(
+            301,
+            current,
+            "busstock.vdf",
+            &vfs
+        ));
+        sim.vehicle_weapons[idx][0].ammo = 37;
+        stale(&mut sim);
+        assert_eq!(sim.vehicles[idx].spec.cdf_file, "bus.cdf");
+        assert_eq!(sim.vehicle_weapons[idx][0].ammo, 37);
+        assert!(sim.set_remote_custom_vdf_for_generation(301, current, custom, &vfs));
+        sim.vehicle_weapons[idx][0].ammo = 7;
+        stale(&mut sim);
+        assert_eq!(sim.vehicles[idx].spec.cdf_file, "peer.cdf");
+        assert_eq!(sim.vehicle_weapons[idx][0].ammo, 7);
+    }
+
+    #[test]
+    fn wave87_remote_deliveries_after_reconnect() {
+        let (mut sim, vfs, custom) = remote_vdf_fixture();
+        let pose = |sim: &mut SimSession, name: &str, wreck| {
+            sim.upsert_remote_vehicle(
+                301,
+                "Peer".into(),
+                2,
+                name.into(),
+                Vec3::ONE,
+                Quat::IDENTITY,
+                Vec3::X,
+                wreck,
+            );
+            sim.vehicles.iter().position(|v| v.id == 301).unwrap()
+        };
+        pose(&mut sim, "litstock.vdf", false);
+        assert!(sim.set_remote_custom_vdf(301, custom, &vfs));
+        sim.remove_remote_vehicle(301);
+        // Deliveries before the first pose must be retryable by the
+        // client, without creating a shadow or attaching to another slot.
+        assert!(!sim.set_remote_custom_vdf(301, custom, &vfs));
+        assert!(!sim.try_apply_remote_vdf_by_name(301, "busstock.vdf", &vfs));
+        assert!(!sim.vehicles.iter().any(|v| v.id == 301));
+        let idx = pose(&mut sim, "busstock.vdf", false);
+        assert!(sim.try_apply_remote_vdf_by_name(301, "busstock.vdf", &vfs));
+        sim.vehicle_weapons[idx][0].ammo = 37;
+        for stale in ["remote_301.vdf", "custom_old.vdf", " "] {
+            pose(&mut sim, stale, false);
+            assert_eq!(sim.vehicles[idx].spec.vdf_file, "busstock.vdf");
+            assert_eq!(sim.vehicles[idx].spec.cdf_file, "bus.cdf");
+            assert_eq!(sim.vehicle_weapons[idx][0].ammo, 37);
+        }
+
+        // A new stock selection can precede its VDF. Its pose must
+        // immediately retire the Bus chassis and machine gun together.
+        pose(&mut sim, "litstock.vdf", false);
+        assert_ne!(sim.vehicles[idx].spec.cdf_file, "bus.cdf");
+        assert!(sim.vehicle_weapons[idx].is_empty());
+        assert!(sim.try_apply_remote_vdf_by_name(301, "litstock.vdf", &vfs));
+        sim.remove_remote_vehicle(301);
+
+        for early in [true, false] {
+            if early {
+                assert!(!sim.set_remote_custom_vdf(301, custom, &vfs));
+            }
+            let idx = pose(&mut sim, "litstock.vdf", false);
+            if !early {
+                assert!(sim.try_apply_remote_vdf_by_name(301, "litstock.vdf", &vfs));
+            }
+            assert!(sim.set_remote_custom_vdf(301, custom, &vfs));
+            sim.vehicle_weapons[idx][0].ammo = 7;
+            sim.vehicles[idx].armor = 23.;
+            pose(&mut sim, "litstock.vdf", false);
+            assert_eq!(sim.vehicles[idx].armor, 23.);
+            assert_eq!(sim.vehicle_weapons[idx][0].ammo, 7);
+            pose(&mut sim, "remote_301.vdf", true);
+            sim.vehicles[idx].internal = 0.;
+            sim.vehicles[idx].wheel_blown = [true; 4];
+            pose(&mut sim, "litstock.vdf", false);
+            let car = &sim.vehicles[idx];
+            assert_eq!(car.spec.cdf_file, "peer.cdf");
+            assert_eq!(car.spec.vdf_file, "remote_301.vdf");
+            assert_eq!(car.armor, car.spec.max_armor);
+            assert_eq!(car.internal, car.spec.max_internal);
+            assert_eq!(car.wheel_blown, [false; 4]);
+            assert_eq!(sim.vehicle_weapons[idx].len(), 1);
+            assert_eq!(sim.vehicle_weapons[idx][0].id, "Rocket_Launcher");
+            assert_eq!(sim.vehicle_weapons[idx][0].ammo, 12);
+            sim.remove_remote_vehicle(301);
+        }
+    }
+
+    #[test]
+    fn wave86_remote_stock_respawn_and_reconnect() {
+        let (mut sim, vfs, custom) = remote_vdf_fixture();
+        let pose = |sim: &mut SimSession, id, name: &str, destroyed| {
+            sim.upsert_remote_vehicle(
+                id,
+                "Peer".into(),
+                2,
+                name.into(),
+                Vec3::ONE,
+                Quat::IDENTITY,
+                Vec3::X,
+                destroyed,
+            );
+            sim.vehicles.iter().position(|v| v.id == id).unwrap()
+        };
+        let idx = pose(&mut sim, 301, "litstock.vdf", false);
+        assert!(sim.set_remote_custom_vdf(301, custom, &vfs));
+        sim.vehicle_weapons[idx][0].ammo = 7;
+        for name in [
+            "",
+            "litstock.vdf",
+            "custom_preconfig a.vdf",
+            "remote_91.vdf",
+        ] {
+            pose(&mut sim, 301, name, false);
+            assert_eq!(sim.vehicles[idx].spec.vdf_file, "remote_301.vdf");
+            assert_eq!(sim.vehicles[idx].spec.cdf_file, "peer.cdf");
+            assert_eq!(sim.vehicle_weapons[idx][0].ammo, 7);
+        }
+        pose(&mut sim, 301, "litstock.vdf", true);
+        sim.vehicles[idx].wheel_blown = [true; 4];
+        sim.vehicles[idx].armor = 0.;
+        pose(&mut sim, 301, " BUSSTOCK.VDF ", false);
+        // The pose can arrive before the stock file is available.
+        assert_ne!(sim.vehicles[idx].spec.cdf_file, "peer.cdf");
+        assert!(sim.vehicle_weapons[idx].is_empty());
+        assert!(sim.try_apply_remote_vdf_by_name(301, "busstock.vdf", &vfs));
+        for wreck in [false, true, false] {
+            pose(&mut sim, 301, "busstock.vdf", wreck);
+            let car = &sim.vehicles[idx];
+            assert_eq!(car.spec.vdf_file, "busstock.vdf");
+            assert_eq!(car.spec.cdf_file, "bus.cdf");
+            assert_eq!(car.spec.weight_lb, 9000.);
+            assert_eq!(car.armor, car.spec.max_armor);
+            assert_eq!(car.wheel_blown, [false; 4]);
+            assert_eq!(sim.vehicle_weapons[idx].len(), 1);
+            assert_eq!(sim.vehicle_weapons[idx][0].id, "Light_Machine_Gun");
+            assert_eq!(sim.vehicle_weapons[idx][0].ammo, 500);
+        }
+        // litstock is ambiguous in a pose. Named application is explicit.
+        assert!(sim.set_remote_custom_vdf(301, custom, &vfs));
+        pose(&mut sim, 301, "litstock.vdf", true);
+        pose(&mut sim, 301, "litstock.vdf", false);
+        assert_eq!(sim.vehicles[idx].spec.vdf_file, "remote_301.vdf");
+        assert!(sim.try_apply_remote_vdf_by_name(301, "litstock.vdf", &vfs));
+        // The first iteration checks the live stock switch. Rejoin
+        // under both IDs with a delayed synthetic pose from the old build.
+        for (id, name) in [
+            (301, "litstock.vdf"),
+            (301, "remote_301.vdf"),
+            (302, "remote_301.vdf"),
+        ] {
+            let idx = pose(&mut sim, id, name, false);
+            assert_eq!(sim.vehicles[idx].spec.vdf_file, "litstock.vdf");
+            assert!(sim.vehicle_weapons[idx].is_empty());
+            assert!(sim.try_apply_remote_vdf_by_name(id, "litstock.vdf", &vfs));
+            assert_eq!(sim.vehicles[idx].spec.cdf_file, "light.cdf");
+            assert_eq!(sim.vehicles[idx].armor, sim.vehicles[idx].spec.max_armor);
+            assert!(sim.set_remote_custom_vdf(id, custom, &vfs));
+            sim.remove_remote_vehicle(id);
+            assert!(!sim.remote_vehicle_ids.contains(&id));
+            assert!(!sim.vehicles.iter().any(|v| v.id == id));
+            assert_eq!(sim.vehicles.len(), sim.vehicle_weapons.len());
+            assert_eq!(sim.vehicles.len(), sim.vehicle_specials.len());
+        }
+    }
+
+    #[test]
     fn wave28_remote_visuals_and_cockpit_eye_alignment() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5126,10 +6948,10 @@ mod tests {
             shooter.forward()
         );
 
-        // W3: Cutting Laser full cell (50 units) recharges in 2.5s (dt-independent)
+        // W3: Cutting Laser full cell (400 samples) recharges in 2.5s (dt-independent)
         let laser_wdf = ctt_sim.catalog.get("glaser").expect("glaser.wdf");
         let mut laser_slot = WeaponSlot::from_wdf(laser_wdf, "Top");
-        assert_eq!(laser_slot.max_ammo, 50);
+        assert_eq!(laser_slot.max_ammo, 400);
         laser_slot.ammo = 0;
         laser_slot.cooldown = 0.0;
         ctt_sim.vehicle_weapons[0] = vec![laser_slot];
@@ -5138,8 +6960,8 @@ mod tests {
             ctt_sim.step(FIXED_DT, &PlayerCommand::default());
         }
         assert_eq!(
-            ctt_sim.vehicle_weapons[0][0].ammo, 50,
-            "Cutting Laser should recharge full 50-unit cell in 2.5 s"
+            ctt_sim.vehicle_weapons[0][0].ammo, 400,
+            "Cutting Laser should recharge full 400-sample cell in 2.5 s"
         );
 
         // R1: retail a01.msa loads exact 4 CheckPoint1..4 Race checkpoints in order
@@ -5505,7 +7327,7 @@ mod tests {
             );
         }
 
-        // W3: m02 spawns 9 unoccupied parked golf carts PLUS ais.cfg roster bots
+        // W3: m02 spawns 9 unoccupied parked golf carts PLUS arena roster bots
         let m02_msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m02.msa").unwrap())).unwrap();
         let m02_mrm = MrmTerrain::parse(&vfs.read_bytes(&m02_msa.terrain_file).unwrap()).unwrap();
         let m02 = SimSession::from_arena_with_mode(
@@ -5632,7 +7454,7 @@ mod tests {
         );
 
         // V2: Cutting Laser resolves as a persistent hitscan beam ending at the target vehicle
-        // and deals exact 480 dmg per 0.1 s tick (4800/s)
+        // and deals exact 60 dmg per 12.5 ms tick (4800/s)
         let mut target_v = sim.vehicles[0].clone();
         target_v.id = 99;
         target_v.is_player = false;
@@ -5691,8 +7513,8 @@ mod tests {
         );
         let dmg_dealt = armor_before - sim.vehicles[target_idx].armor;
         assert!(
-            (dmg_dealt - 480.0).abs() < 1.0,
-            "V2: Cutting Laser tick must deal 480 dmg (4800/s), got {dmg_dealt:.1} (target_idx={target_idx}, n_veh={}, beam={beam:?}, p0={:?}, tgt={:?})",
+            (dmg_dealt - 60.0).abs() < 1.0,
+            "V2: Cutting Laser tick must deal 60 dmg (4800/s), got {dmg_dealt:.1} (target_idx={target_idx}, n_veh={}, beam={beam:?}, p0={:?}, tgt={:?})",
             sim.vehicles.len(),
             sim.vehicles[0].position,
             sim.vehicles[target_idx].position
@@ -5789,7 +7611,18 @@ mod tests {
             "F1: 7 s burn must deal ~6300 dmg (900/s), got {burned:.1}"
         );
 
+        // Repeated f32 subtractions leave about 35 us after 560
+        // ticks. Expire the first status before testing a new attacker.
+        assert!(sim.vehicles[0].threats.fire_timer > 0.);
+        step_vehicle(
+            &mut sim.vehicles[0],
+            VehicleInput::default(),
+            &sim.world,
+            FIXED_DT,
+        );
+        assert_eq!(sim.vehicles[0].threats.fire_timer, 0.);
         sim.vehicles[0].armor = sim.vehicles[0].spec.max_armor;
+        sim.vehicles[0].script_controlled = true;
         weapons::ignite_vehicle(&mut sim.vehicles[0], true, false, &mut evs);
         let armor_self = sim.vehicles[0].armor;
         for _ in 0..ticks_7s {
@@ -5821,6 +7654,8 @@ mod tests {
         sim.vehicles[0].threats.oil_slick_timer = 0.0;
         sim.hazards.clear();
         sim.hazards.push(Hazard {
+            mine_sensor_is_driver: false,
+            source_driver: None,
             id: 7001,
             owner_vehicle_id: 999,
             kind: HazardKind::OilSlick,
@@ -6384,7 +8219,7 @@ mod tests {
             "P2: .45 handgun projectile damage must be 10"
         );
 
-        // P1: on-foot pedestrian takes direct projectile hit damage (200 * 0.25 = 50 hp -> 50 left)
+        // P1: Medium halves a direct hit against the on-foot driver.
         m01.force_exit_to_pedestrian();
         let hp0 = m01.pedestrian.health;
         let ped_p = m01.pedestrian.position;
@@ -6395,7 +8230,7 @@ mod tests {
             position: ped_p + Vec3::Y * 0.95,
             velocity: Vec3::new(0.0, 0.0, 100.0),
             max_speed: 100.0,
-            damage: 200.0,
+            damage: 50.0,
             splash_radius: 0.0,
             remaining_life: 1.0,
             target_vehicle_id: None,
@@ -6404,7 +8239,7 @@ mod tests {
         });
         m01.step(FIXED_DT, &PlayerCommand::default());
         assert!(
-            m01.pedestrian.health < hp0 && m01.pedestrian.health > 0.0,
+            m01.pedestrian.health == hp0 - 25.,
             "P1: non-lethal direct projectile hit must reduce pedestrian health (got {})",
             m01.pedestrian.health
         );
@@ -8209,8 +10044,15 @@ Springs = 0
             cutter.spec.has_carbide_cutters = true;
             cutter.contact_damage_bonus = 10400.0;
             let mut target = car(2, z, 3200.0);
-            let (_, da, db, cut) =
-                resolve_vehicle_contact(&mut cutter, &mut target, pass, dt).unwrap();
+            let (_, da, db, cut) = resolve_vehicle_contact(
+                &mut cutter,
+                &mut target,
+                pass,
+                dt,
+                std::cmp::Ordering::Equal,
+                None,
+            )
+            .unwrap();
             assert_eq!((da, db, cut), (0.0, expected, expected > 0.0));
         }
 
@@ -8924,5 +10766,676 @@ Springs = 0
         assert_eq!(contact, 0.0);
         assert!(!spec.shields.fire_shield && !spec.shields.surge_shield);
         assert!(spec.max_armor <= 10_000.0);
+    }
+
+    #[test]
+    fn wave55_in_car_handgun_side_window_aim() {
+        let Some(mut session) = load_test_session("m10") else {
+            return;
+        };
+        let pidx = session.player_vehicle_index().expect("player car");
+        session.vehicles[pidx].rotation = Quat::IDENTITY;
+        session.vehicles[pidx].velocity = Vec3::ZERO;
+
+        let fire_with_yaw = |sess: &mut SimSession, yaw: f32| -> Vec3 {
+            sess.projectiles.clear();
+            sess.pedestrian.handgun_cooldown = 0.0;
+            let cmd = PlayerCommand {
+                fire_in_car_handgun: true,
+                in_car_handgun_yaw: yaw,
+                ..Default::default()
+            };
+            sess.step(FIXED_DT, &cmd);
+            sess.projectiles
+                .last()
+                .expect("spawned .45 bullet")
+                .velocity
+                .normalize()
+        };
+
+        let fwd = fire_with_yaw(&mut session, 0.0);
+        assert!(fwd.z > 0.99 && fwd.x.abs() < 0.05, "forward aim: {fwd:?}");
+
+        let left = fire_with_yaw(&mut session, std::f32::consts::FRAC_PI_2);
+        assert!(
+            left.x > 0.99 && left.z.abs() < 0.05,
+            "left-window aim: {left:?}"
+        );
+
+        let right = fire_with_yaw(&mut session, -std::f32::consts::FRAC_PI_2);
+        assert!(
+            right.x < -0.99 && right.z.abs() < 0.05,
+            "right-window aim: {right:?}"
+        );
+    }
+
+    #[test]
+    fn wave55_a01_slc_executes_first_objective() {
+        let Some(mut session) = load_test_session_mode("a01", GameMode::KillFest, true) else {
+            return;
+        };
+        assert!(
+            session.mission_runtime.is_some(),
+            "a01.msa must initialize MissionRuntime from a01.slc"
+        );
+
+        assert_eq!(session.player_control, ControlMode::OnFoot);
+
+        let mut seen_vo: Vec<String> = Vec::new();
+        let mut revealed: Vec<(usize, String)> = Vec::new();
+        let mut completed: Vec<usize> = Vec::new();
+
+        for _ in 0..(16 * 80) {
+            let mut cmd = PlayerCommand::default();
+            if revealed.iter().any(|(i, _)| *i == 1) && session.entry_target().is_none() {
+                let d = session.vehicles[0].position - session.pedestrian.position;
+                cmd.pedestrian.turn_yaw = (d.x.atan2(d.z) - session.pedestrian.yaw) / FIXED_DT;
+                cmd.pedestrian.move_forward = 1.;
+            }
+            for ev in session.step(FIXED_DT, &cmd) {
+                match ev {
+                    SimEvent::MissionVo { clip } => seen_vo.push(clip),
+                    SimEvent::MissionObjective {
+                        index,
+                        text,
+                        completed: false,
+                    } => revealed.push((index, text)),
+                    SimEvent::MissionObjective {
+                        index,
+                        completed: true,
+                        ..
+                    } => completed.push(index),
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            seen_vo
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("antrav00.wav")),
+            "expected Training Tape 1 intro VO antrav00.wav, saw {seen_vo:?}"
+        );
+        assert!(
+            seen_vo
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("antrav01.wav")),
+            "expected Training Tape 1 VO antrav01.wav, saw {seen_vo:?}"
+        );
+        assert!(
+            revealed
+                .iter()
+                .any(|(i, t)| *i == 1 && t.contains("Approach the vehicle")),
+            "expected Objective 1 revealed from a01.obx, saw {revealed:?}"
+        );
+        assert!(
+            revealed
+                .iter()
+                .any(|(i, t)| *i == 2 && t.contains("enter the vehicle")),
+            "expected Objective 2 revealed from a01.obx, saw {revealed:?}"
+        );
+
+        assert_eq!(session.entry_target(), Some(0));
+        for tick in 0..(12 * 80) {
+            let cmd = PlayerCommand {
+                toggle_exit_enter: tick == 0,
+                ..Default::default()
+            };
+            for ev in session.step(FIXED_DT, &cmd) {
+                match ev {
+                    SimEvent::MissionVo { clip } => seen_vo.push(clip),
+                    SimEvent::MissionObjective {
+                        index,
+                        text,
+                        completed: false,
+                    } => revealed.push((index, text)),
+                    SimEvent::MissionObjective {
+                        index,
+                        completed: true,
+                        ..
+                    } => completed.push(index),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(session.player_vehicle_index(), Some(0));
+        assert!(
+            completed.contains(&1) && completed.contains(&2),
+            "entering USERcar must unReveal Objectives 1 & 2, completed={completed:?}"
+        );
+        assert!(
+            seen_vo
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("antrav02.wav")),
+            "entering USERcar must trigger antrav02.wav, saw {seen_vo:?}"
+        );
+        assert!(
+            revealed
+                .iter()
+                .any(|(i, t)| *i == 3 && t.contains("orange cones")),
+            "expected Objective 3 revealed after entering car, saw {revealed:?}"
+        );
+        assert_eq!(
+            session.hud_snapshot().mission_objective.as_deref(),
+            Some("Line up with the orange cones")
+        );
+    }
+
+    #[test]
+    fn wave55_corpus_parses_all_21_retail_slc_and_23_obx_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).expect("open game dir");
+        let mut slc_count = 0usize;
+        let mut obx_count = 0usize;
+        for name in vfs.list_files() {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".slc") {
+                let bytes = vfs.read_bytes(&name).expect("read slc");
+                let script = i82_formats::slc::SlcScript::parse(&bytes)
+                    .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
+                assert!(
+                    script.commands.len() == 135 || script.commands.len() == 136,
+                    "{name}: unexpected command count {}",
+                    script.commands.len()
+                );
+                assert!(!script.threads.is_empty());
+                assert!(!script.instructions.is_empty());
+                for inst in &script.instructions {
+                    assert!(
+                        i82_formats::slc::SlcOpcode::from_raw(inst.opcode).is_some(),
+                        "{name}: unknown opcode {}",
+                        inst.opcode
+                    );
+                }
+                slc_count += 1;
+            } else if lower.ends_with(".obx") {
+                let bytes = vfs.read_bytes(&name).expect("read obx");
+                let obx = i82_formats::slc::ObxObjectives::parse(&decode_i82_text(&bytes));
+                assert!(!obx.objectives.is_empty(), "{name}: empty objectives");
+                obx_count += 1;
+            }
+        }
+        assert_eq!(slc_count, 21, "expected all 21 retail .slc files");
+        assert_eq!(obx_count, 23, "expected all 23 retail .obx files");
+    }
+
+    #[test]
+    fn wave56_all_19_trip_and_training_arenas_spawn_and_drive() {
+        let arenas = [
+            "a01", "a02", "t01", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t11", "t12",
+            "t14", "t16", "t17", "t21", "t23", "t24", "t25",
+        ];
+        let mut tested = 0usize;
+        for level in arenas {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            assert!(
+                sim.mission_runtime.is_some(),
+                "{level}: expected MissionRuntime to load from {level}.slc"
+            );
+            let drive_cmd = PlayerCommand {
+                vehicle: VehicleInput {
+                    throttle: 0.65,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for _ in 0..80 {
+                sim.step(FIXED_DT, &drive_cmd);
+            }
+            for v in &sim.vehicles {
+                assert!(
+                    v.position.is_finite() && v.velocity.is_finite(),
+                    "{level}: non-finite vehicle state on {}",
+                    v.driver_name
+                );
+                let gh = sim.world.sample_ground(v.position).height;
+                assert!(
+                    v.position.y >= gh - 8.0,
+                    "{level}: vehicle {} fell below ground ({:.2} vs {:.2})",
+                    v.driver_name,
+                    v.position.y,
+                    gh
+                );
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 19);
+    }
+
+    #[test]
+    fn wave56_a01_mission_beacon_projects_on_radar_and_map() {
+        let Some(mut sim) = load_test_session_mode("a01", GameMode::KillFest, true) else {
+            return;
+        };
+        let idle = PlayerCommand::default();
+        for _ in 0..(20 * 80) {
+            sim.step(FIXED_DT, &idle);
+        }
+        let snap = sim.hud_snapshot();
+        assert!(
+            snap.radar_blips
+                .iter()
+                .any(|b| b.kind == RadarBlipKind::MissionBeacon && b.map_uv.is_some()),
+            "expected active a01 mission beacon on radar & [M] map, got {:?}",
+            snap.radar_blips
+                .iter()
+                .map(|b| (b.kind, b.map_uv))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wave57_tunnel_and_bridge_trip_physics_audit() {
+        for level in ["t07", "t08", "t09", "t23"] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            let start = sim.vehicles[sim.player_vehicle_index().unwrap()].position;
+            let cmd = PlayerCommand {
+                vehicle: VehicleInput {
+                    throttle: 0.75,
+                    steer: 0.12,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for _ in 0..(3 * 80) {
+                sim.step(FIXED_DT, &cmd);
+            }
+            let pv = &sim.vehicles[sim.player_vehicle_index().unwrap()];
+            assert!(
+                pv.position.is_finite() && pv.velocity.is_finite(),
+                "{level}: non-finite player pose"
+            );
+            let moved = pv.position.distance(start);
+            assert!(
+                moved > 3.0,
+                "{level}: player vehicle failed to advance cleanly (moved={moved:.2}m)"
+            );
+        }
+    }
+
+    #[test]
+    fn wave57_a02_and_t01_slc_mission_progression() {
+        for (level, min_vo) in [("a02", 1usize), ("t01", 1usize)] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            let mut vo_count = 0usize;
+            let mut obj_count = 0usize;
+            let idle = PlayerCommand::default();
+            for _ in 0..(12 * 80) {
+                for ev in sim.step(FIXED_DT, &idle) {
+                    match ev {
+                        SimEvent::MissionVo { .. } => vo_count += 1,
+                        SimEvent::MissionObjective {
+                            completed: false, ..
+                        } => obj_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                vo_count >= min_vo || obj_count >= 1,
+                "{level}: expected live .slc progression (vo={vo_count}, obj={obj_count})"
+            );
+        }
+    }
+
+    #[test]
+    fn wave60_remote_prop_break_removes_bridge_deck_support_once() {
+        let Some(mut sim) = load_test_session("t09") else {
+            return;
+        };
+        let span = sim
+            .world
+            .breakables
+            .iter()
+            .find(|b| b.name == "Bridge11")
+            .unwrap();
+        let id = span.prop_id;
+        let mesh = sim
+            .world
+            .mesh_colliders
+            .iter()
+            .find(|m| m.prop_id == Some(id))
+            .unwrap();
+        let deck = mesh
+            .floor_tris
+            .iter()
+            .max_by(|a, b| a.max_y.total_cmp(&b.max_y))
+            .unwrap();
+        let probe = (deck.a + deck.b + deck.c) / 3.0;
+        let before = sim.world.sample_ground(probe);
+        assert!(before.on_driveable_prop);
+        let velocity = Vec3::X * 12.0;
+        sim.apply_remote_prop_broken(id, velocity);
+        sim.apply_remote_prop_broken(id, Vec3::ZERO);
+        sim.apply_remote_prop_broken(u32::MAX, velocity);
+        let after = sim.world.sample_ground(probe);
+        assert!(after.height < before.height - 1.0, "{before:?} {after:?}");
+        assert_eq!(
+            sim.events
+                .iter()
+                .filter(|ev| matches!(ev, SimEvent::PropBroken { prop_id, .. } if *prop_id == id))
+                .count(),
+            1
+        );
+        let prop = sim
+            .world
+            .breakables
+            .iter()
+            .find(|p| p.prop_id == id)
+            .unwrap();
+        assert!(prop.broken && prop.hp == 0.0 && prop.impact_velocity == velocity);
+        assert!(
+            sim.world
+                .mesh_colliders
+                .iter()
+                .all(|m| m.active == (m.prop_id != Some(id)))
+        );
+        let fresh = load_test_session("t09").unwrap();
+        assert_eq!(fresh.world.sample_ground(probe).height, before.height);
+        assert!(fresh.world.mesh_colliders.iter().all(|m| m.active));
+        assert!(fresh.world.breakables.iter().all(|p| !p.broken));
+    }
+
+    #[test]
+    fn wave58_t09_bridge_breakables_linked_to_slc() {
+        let Some(sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
+            return;
+        };
+        let named_breakables: Vec<&str> = sim
+            .world
+            .breakables
+            .iter()
+            .filter(|b| !b.name.is_empty())
+            .map(|b| b.name.as_str())
+            .collect();
+        assert!(
+            !named_breakables.is_empty(),
+            "t09.msa must populate named BreakableProp entries for .slc objective tracking"
+        );
+    }
+
+    #[test]
+    fn wave58_heavy_vehicle_bumpstop_and_hill_hold() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).expect("open game dir");
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m01.msa").unwrap())).unwrap();
+        let mrm_bytes = vfs.read_bytes(&msa.terrain_file).unwrap();
+
+        for vdf in ["busstock.vdf", "semstock.vdf", "t07rank.vdf"] {
+            let mrm = MrmTerrain::parse(&mrm_bytes).unwrap();
+            let mut sim = SimSession::from_arena_with_mode(
+                "m01.msa",
+                &msa,
+                mrm,
+                &vfs,
+                Some(vdf),
+                GameMode::KillFest,
+                false,
+            );
+            let pidx = sim.player_vehicle_index().unwrap();
+            // Drop slightly from 1.2 m to test bump-stop recovery, then drive forward and hold handbrake
+            sim.vehicles[pidx].position.y += 1.2;
+            let drive = PlayerCommand {
+                vehicle: VehicleInput {
+                    throttle: 1.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for _ in 0..(2 * 80) {
+                sim.step(FIXED_DT, &drive);
+            }
+            let speed_after_drive = sim.vehicles[pidx].velocity.length();
+            assert!(
+                speed_after_drive > 4.0 && sim.vehicles[pidx].position.is_finite(),
+                "{vdf}: heavy vehicle failed bump-stop drop + drive (speed={speed_after_drive:.2})"
+            );
+            for _ in 0..(6 * 80) {
+                let fwd_speed = sim.vehicles[pidx]
+                    .velocity
+                    .dot(sim.vehicles[pidx].forward());
+                let stop_cmd = if fwd_speed > 0.5 {
+                    PlayerCommand {
+                        vehicle: VehicleInput {
+                            brake: 1.0,
+                            handbrake: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                } else {
+                    PlayerCommand {
+                        vehicle: VehicleInput {
+                            handbrake: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                };
+                sim.step(FIXED_DT, &stop_cmd);
+            }
+            let speed_after_brake = sim.vehicles[pidx].velocity.length();
+            assert!(
+                speed_after_brake < 1.0 && speed_after_brake < speed_after_drive * 0.2,
+                "{vdf}: heavy vehicle failed to stop (before={speed_after_drive:.2}, after={speed_after_brake:.2}, dmg={:?}, skid={:?}, ground={:?})",
+                sim.vehicles[pidx].internal_damage,
+                sim.vehicles[pidx].wheel_skidding,
+                sim.world.sample_ground(sim.vehicles[pidx].position),
+            );
+        }
+    }
+
+    #[test]
+    fn wave60_shoreline_crossing_and_wake_threshold() {
+        let Some(sim) = load_test_session("t09") else {
+            return;
+        };
+        let world = &sim.world;
+        let car = |pos| {
+            VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                pos,
+                Quat::IDENTITY,
+            )
+        };
+        let idle = VehicleInput::default();
+        let bed = Vec3::new(1616., 0., 2000.);
+        let mut v = car(bed);
+        drive_ticks(&mut v, world, idle, 1);
+        assert!(v.in_water && v.wheel_wakes == [None; 4]);
+        for (distance, wake) in [(1.99, false), (2., false), (2.01, true), (2.02, false)] {
+            v.position = bed + Vec3::Z * distance;
+            v.rotation = Quat::IDENTITY;
+            v.velocity = Vec3::ZERO;
+            drive_ticks(&mut v, world, idle, 1);
+            assert!(
+                v.wheel_wakes.iter().all(|p| p.is_some() == wake),
+                "{distance} {:?}",
+                v.wheel_wakes
+            );
+        }
+        v.reset_at(bed + Vec3::Z * 12., Quat::IDENTITY);
+        drive_ticks(&mut v, world, idle, 1);
+        assert_eq!(v.wheel_wakes, [None; 4]);
+
+        let mut v = car(Vec3::new(640., 0.95, 1971.));
+        v.velocity.z = 10.;
+        let mut wet = false;
+        let mut wakes = 0;
+        let mut edges = Vec::new();
+        let mut shallow = false;
+        let mut deep = false;
+        for _ in 0..480 {
+            drive_ticks(
+                &mut v,
+                world,
+                VehicleInput {
+                    throttle: 0.6,
+                    ..idle
+                },
+                1,
+            );
+            if v.in_water != wet {
+                wet = v.in_water;
+                edges.push(wet);
+            }
+            let depth = world.water_level - world.sample_ground(v.position).height;
+            shallow |= wet && (0.0..0.25).contains(&depth);
+            deep |= wet && depth > 0.49;
+            for p in v.wheel_wakes.into_iter().flatten() {
+                assert!(wet && p.y == world.water_level);
+                wakes += 1;
+            }
+            if v.position.z > 2012. {
+                break;
+            }
+        }
+        assert_eq!(edges, [true, false]);
+        assert!(shallow && deep && wakes > 4 && v.position.z > 2012. && !v.destroyed);
+        for drop in [1., 20., 31.] {
+            let mut v = car(bed + Vec3::Y * drop);
+            for _ in 0..300 {
+                drive_ticks(&mut v, world, idle, 1);
+                if v.destroyed {
+                    break;
+                }
+            }
+            assert_eq!(v.destroyed, drop > 30.);
+            assert_eq!(v.armor < v.spec.max_armor, drop > 1.);
+        }
+    }
+
+    #[test]
+    fn wave59_snow_ice_and_water_physics_audit() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let idle = VehicleInput::default();
+        let throttle = VehicleInput {
+            throttle: 1.0,
+            ..idle
+        };
+        let brake = VehicleInput { brake: 1.0, ..idle };
+        let turn = VehicleInput { steer: 1.0, ..idle };
+        let car = |pos| {
+            VehicleState::spawn(
+                1,
+                1,
+                "Test",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                pos,
+                Quat::IDENTITY,
+            )
+        };
+
+        // Same flat patch and chassis for snow, ice and asphalt. No shipped
+        // MRM quadrant references SL, so remap only the material for controls.
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m13.msa").unwrap())).unwrap();
+        let terrain = MrmTerrain::parse(&vfs.read_bytes(&msa.terrain_file).unwrap()).unwrap();
+        let start = Vec3::new(1968.0, 50.0, 1968.0);
+        let run = |world: &SimWorld, pos: Vec3, mu: f32, rr: f32| {
+            let surface = world.sample_ground(pos);
+            assert!((surface.height - pos.y).abs() < 0.01);
+            assert_eq!((surface.friction, surface.rolling_resistance), (mu, rr));
+            let mut v = car(pos);
+            drive_ticks(&mut v, world, throttle, 80);
+            let speed = v.velocity.z;
+            assert!(speed > 3.0 && v.grounded && !v.destroyed);
+            drive_ticks(&mut v, world, turn, 32);
+            assert!(v.yaw.abs() > 0.01 && v.up().y > 0.85);
+            drive_ticks(&mut v, world, brake, 48);
+            assert!(v.velocity.length() < speed && !v.destroyed);
+
+            // Force both axes into saturation separately at identical speeds.
+            let mut sliding = car(pos);
+            sliding.velocity.x = 15.0;
+            let mut braking = car(pos);
+            braking.velocity.z = 15.0;
+            drive_ticks(&mut sliding, world, idle, 8);
+            drive_ticks(&mut braking, world, brake, 8);
+            (speed, braking.velocity.z, sliding.velocity.x)
+        };
+        let material = |id: &str, mu, rr| {
+            let mut mrm = terrain.clone();
+            if id != "SM" {
+                for t in &mut mrm.textures {
+                    t.name = format!("t{id}_test.bmp");
+                }
+            }
+            let world = SimWorld::from_arena("m13.msa", &msa, mrm, &vfs);
+            run(&world, start, mu, rr)
+        };
+        let snow = material("SM", 1.0, 0.2);
+        let ice = material("SL", 1.0, 0.0);
+        let asphalt = material("AS", 2.1, 0.01);
+        for slick in [snow, ice] {
+            assert!(slick.0 < asphalt.0 && slick.1 > asphalt.1 && slick.2 > asphalt.2);
+        }
+        // A paved road overlay covers the DY tile on t04.
+        let t04 = load_test_session("t04").unwrap();
+        run(&t04.world, Vec3::new(2288.0, 11.48, 1616.0), 2.1, 0.01);
+
+        for (level, bed) in [
+            ("m03", Vec3::new(2032.0, 10.0, 2032.0)),
+            ("t09", Vec3::new(1616.0, 0.0, 2000.0)),
+        ] {
+            let mut world = load_test_session(level).unwrap().world;
+            assert_eq!(world.water_level, 0.5);
+            assert_eq!(world.sample_ground(bed).height, bed.y);
+            if level == "m03" {
+                // Even the lowest retail m03 vertex is above the waterline.
+                assert!(!world.wheel_in_water(bed.with_y(0.0)));
+                world.water_level = bed.y + 0.5;
+            }
+            let mut v = car(bed + Vec3::Y * 0.75);
+            v.velocity.y = -2.0;
+            let mut wet_before_contact = false;
+            for _ in 0..80 {
+                drive_ticks(&mut v, &world, idle, 1);
+                wet_before_contact |= v.in_water && !v.grounded && v.velocity.y < 0.0;
+            }
+            assert!(wet_before_contact && v.in_water && v.grounded && !v.destroyed);
+            assert!((v.position.y - bed.y).abs() < 0.05 && v.velocity.y.abs() < 0.2);
+            assert_eq!(v.armor, v.spec.max_armor);
+            v.velocity.z = 15.0;
+            let mut dry = v.clone();
+            drive_ticks(&mut v, &world, idle, 40);
+            let mut burning = v.clone();
+            burning.threats.fire_timer = 1.0;
+            burning.threats.fire_rate_mult = 0.4;
+            drive_ticks(&mut burning, &world, idle, 1);
+            assert_eq!(burning.threats.fire_timer, 0.0);
+            assert_eq!(burning.threats.fire_rate_mult, 0.0);
+            world.water_level = 0.0;
+            drive_ticks(&mut dry, &world, idle, 40);
+            assert!(v.in_water && !dry.in_water);
+            assert_eq!(v.armor, dry.armor);
+            assert!(v.velocity.z > 0.0 && v.velocity.z < dry.velocity.z);
+            let speed = v.velocity.z;
+            drive_ticks(&mut v, &world, throttle, 24);
+            assert!(!v.in_water && v.velocity.z > speed && !v.destroyed);
+        }
     }
 }

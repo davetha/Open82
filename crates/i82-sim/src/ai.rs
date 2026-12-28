@@ -66,6 +66,7 @@ pub(super) fn compute_bot_goal(
 
 // The retail Tube is one way. A direct path to the elevated H_REGEN
 // marker from the back or side leads into its skirt, below the trigger.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct RegenApproach {
     marker: Vec3,
     entry: Vec3,
@@ -174,6 +175,53 @@ fn usable(slot: &WeaponSlot) -> bool {
     slot.cooldown <= 0.0 && (slot.ammo > 0 || slot.max_ammo == 0)
 }
 
+// Single-precision sin/cos round differently across targets even at
+// ordinary steering angles. Round once when returning to the drive loop.
+fn heading(yaw: f32) -> Vec3 {
+    let (sin, cos) = f64::from(yaw).sin_cos();
+    Vec3::new(sin as f32, 0., cos as f32)
+}
+
+pub(super) fn formation_goal(
+    bot: &VehicleState,
+    leader: &VehicleState,
+    offset: glam::Vec2,
+) -> (Vec3, f32) {
+    // Keep lateral spacing in the leader's yaw frame even on a bank.
+    // Steer toward a point ahead of the slot, but regulate speed against
+    // the current slot so a follower cannot drive through the leader.
+    let forward = heading(leader.yaw);
+    let position = leader.position + forward * offset.y + Vec3::Y.cross(forward) * offset.x;
+    let velocity = leader.velocity.with_y(0.);
+    let gap = (position - bot.position).dot(forward);
+    (
+        position + velocity * 0.65,
+        (velocity.length() + gap * 0.8).max(0.),
+    )
+}
+
+pub(super) fn pace_route(bot: &VehicleState, input: &mut VehicleInput, limit: f32) {
+    if bot.bot_reverse_timer > 0. {
+        return;
+    }
+    input.use_special = bot.threats.fire_timer > 0.;
+    let speed = bot.velocity.with_y(0.).length();
+    input.throttle = input.throttle.min(((limit - speed) * 0.5 + 0.2).max(0.));
+    if speed > limit + 0.5 {
+        input.brake = input.brake.max(((speed - limit) * 0.25).min(0.85));
+    }
+}
+
+// Preserve the authored escape route and arrival point. Bias only the
+// intermediate steering goal away from a nearby pursuer.
+pub(super) fn evade_goal(bot: &VehicleState, point: Vec3, threat: &VehicleState) -> Vec3 {
+    let away = (bot.position - threat.position).with_y(0.);
+    let distance = away.length();
+    let to_point = (point - bot.position).with_y(0.);
+    let bias = (35. - distance).clamp(0., 12.).min(to_point.length() * 0.4);
+    point + away.normalize_or_zero() * bias
+}
+
 pub(super) fn drive(
     bot: &VehicleState,
     goal: (Option<Vec3>, bool),
@@ -185,7 +233,8 @@ pub(super) fn drive(
     let (Some(goal), attack) = goal else {
         return VehicleInput::default();
     };
-    let fwd = Vec3::new(bot.yaw.sin(), 0.0, bot.yaw.cos());
+    let from_vertical = std::f32::consts::FRAC_PI_2 - bot.pitch.abs();
+    let fwd = heading(bot.yaw);
     let right = Vec3::new(-fwd.z, 0.0, fwd.x);
     let blocked = |offset: Vec3| {
         world
@@ -244,7 +293,7 @@ pub(super) fn drive(
     let mut steer = if forward < 0.0 && side.abs() < 0.05 {
         tie_break
     } else {
-        (side.atan2(forward) * 1.8).clamp(-1.0, 1.0)
+        (crate::vehicle::heading_angle(side, forward) * 1.8).clamp(-1.0, 1.0)
     };
 
     // Check the bumper as well as the distant probes. Opposing hits used
@@ -264,6 +313,11 @@ pub(super) fn drive(
             }
         }
         _ => {}
+    }
+    // At vertical pitch the horizontal heading is undefined and YXZ yaw
+    // changes by pi across the pole. Fade steering through that narrow band.
+    if from_vertical < f32::EPSILON.sqrt() {
+        steer *= (from_vertical / f32::EPSILON.sqrt()).max(0.);
     }
     // Brake before the bend, even when the current waypoint is dead ahead.
     let bend = bot.bot_path.get(1).map_or(1.0, |next| {

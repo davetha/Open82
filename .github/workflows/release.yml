@@ -1,0 +1,148 @@
+name: Release Open82 Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v0.1.0); leave blank to upload build artifacts only"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-wasm:
+    name: WebAssembly Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli
+        run: |
+          WBG_VER=$(cargo metadata --format-version=1 --locked | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | head -n1)
+          cargo install --locked wasm-bindgen-cli --version "$WBG_VER"
+      - name: Build release WASM client
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p i82-client
+          wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/i82_client.wasm
+      - name: Package Open82-web-wasm.zip
+        run: |
+          mkdir -p dist
+          zip -r dist/Open82-web-wasm.zip web -x "web/pkg/.gitignore"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: web/pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-web-wasm
+          path: dist/Open82-web-wasm.zip
+
+  build-native:
+    name: Native (${{ matrix.label }})
+    needs: build-wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - label: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - label: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux Bevy/Audio system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev pkg-config
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: web/pkg
+      - name: Build Open82 native client & server
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p i82-client -p i82-server
+      - name: Package ${{ matrix.label }} release bundle
+        shell: bash
+        run: |
+          STAGE="dist/Open82-${{ matrix.label }}"
+          mkdir -p "$STAGE/web"
+          cp "target/${{ matrix.target }}/release/i82-client${{ matrix.ext }}" "$STAGE/open82${{ matrix.ext }}"
+          cp "target/${{ matrix.target }}/release/i82-server${{ matrix.ext }}" "$STAGE/open82-server${{ matrix.ext }}"
+          cp -r web/* "$STAGE/web/"
+          sed 's/^          //' > "$STAGE/QUICKSTART.txt" <<'EOF'
+          Open82 — Clean-Room Engine for Interstate '82 (1999)
+          https://github.com/davetha/Open82
+
+          NO COPYRIGHTED GAME FILES ARE INCLUDED.
+          You must supply your own extracted Interstate '82 folder (containing i82.zfs, mrm.zfs, etc.,
+          such as from the GOG Classic release).
+
+          HOW TO PLAY:
+            1. Full Browser / DynaDyne 8200 / Multiplayer Mode (Recommended):
+               Double-click `open82-server` (`open82-server.exe` on Windows).
+               - Automatically detects GOG/retail installs or opens a folder picker so you can
+                 point Open82 to your Interstate '82 directory once (saved automatically).
+               - Automatically opens Open82 in your browser at http://127.0.0.1:8080.
+
+            2. Native Desktop Client (Vulkan / DX12 / Metal):
+               Double-click `open82` (`open82.exe` on Windows).
+               - Automatically detects or asks for your Interstate '82 folder once.
+               - Pass `--pick-dir` anytime to choose a different Interstate '82 folder.
+               - Pass `--level m05 --enhanced-graphics` for CLI launch options (`--help` for all flags).
+          EOF
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && 7z a -tzip "Open82-${{ matrix.label }}.zip" "Open82-${{ matrix.label }}")
+          else
+            (cd dist && tar -czf "Open82-${{ matrix.label }}.tar.gz" "Open82-${{ matrix.label }}")
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: dist/Open82-${{ matrix.label }}.${{ matrix.archive }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-wasm, build-native]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+          generate_release_notes: true
+          files: artifacts/*

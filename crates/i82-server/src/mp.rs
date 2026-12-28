@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -101,6 +101,10 @@ pub struct PeerPose {
     pub wheel_blown: u8,
     #[serde(default)]
     pub ped_anim: u8,
+    /// Monotonic server-assigned connection epoch (Wave 88B) so clients reject stale delayed
+    /// VDF callbacks from a prior connection even if a `peer_id` is reused.
+    #[serde(default)]
+    pub conn_gen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1222,6 +1226,7 @@ fn all_finite(values: impl IntoIterator<Item = f32>) -> bool {
 #[derive(Debug, Default)]
 pub struct MpHub {
     next_peer_id: AtomicU32,
+    next_conn_gen: AtomicU64,
     rooms: RwLock<HashMap<String, RoomState>>,
     map_rules: HashMap<String, MapWeaponRestrictions>,
     chassis_classes: HashMap<String, String>,
@@ -1324,6 +1329,7 @@ impl MpHub {
 
         Arc::new(Self {
             next_peer_id: AtomicU32::new(100),
+            next_conn_gen: AtomicU64::new(1),
             rooms: RwLock::new(initial),
             map_rules,
             chassis_classes,
@@ -1798,9 +1804,13 @@ impl MpHub {
                                 });
 
                                 if !r.password.is_empty() && r.password != supplied_pw {
-                                    Err("Incorrect room password".to_string())
+                                    Err("You entered the wrong password. Please try again.".to_string())
                                 } else if r.peers.len() + usize::from(r.ai_bots) >= r.max_players {
-                                    Err(format!("Room is full ({}/{})", r.peers.len() + usize::from(r.ai_bots), r.max_players))
+                                    Err(format!(
+                                        "This game is full ({}/{}). Please choose a different game to join.",
+                                        r.peers.len() + usize::from(r.ai_bots),
+                                        r.max_players
+                                    ))
                                 } else if let Err(reason) =
                                     validate_custom_vdf_for_room_with_classes(
                                         custom_vdf.as_deref(),
@@ -1843,6 +1853,9 @@ impl MpHub {
                                         flags: 0,
                                         wheel_blown: 0,
                                         ped_anim: 0,
+                                        conn_gen: self
+                                            .next_conn_gen
+                                            .fetch_add(1, Ordering::Relaxed),
                                     };
                                     let existing: Vec<PeerPose> = r.peers.values().cloned().collect();
                                     let broken_props: Vec<u32> = r.broken_props.iter().copied().collect();
@@ -1959,6 +1972,9 @@ impl MpHub {
                                 let rejection = {
                                     let mut rooms = self.rooms.write().await;
                                     if let Some(r) = rooms.get_mut(rk) {
+                                        let explicit_clear_vdf = custom_vdf
+                                            .as_deref()
+                                            .is_some_and(|v| v.trim().is_empty());
                                         let sanitized_vdf = custom_vdf
                                             .filter(|v| !v.trim().is_empty());
                                         if let Err(reason) =
@@ -1988,22 +2004,45 @@ impl MpHub {
                                             peer.flags = flags;
                                             peer.wheel_blown = wheel_blown & 0x0F;
                                             peer.ped_anim = ped_anim;
+                                            let mut switched_to_other_stock = false;
                                             if let Some(v) = vehicle
                                                 && !v.trim().is_empty()
                                             {
-                                                peer.vehicle = v.trim().to_ascii_lowercase();
+                                                let norm = v.trim().to_ascii_lowercase();
+                                                let synthetic = norm.starts_with("custom_")
+                                                    || norm.starts_with("remote_");
+                                                if sanitized_vdf.is_none()
+                                                    && peer.custom_vdf.is_some()
+                                                    && !synthetic
+                                                    && !norm.eq_ignore_ascii_case(&peer.vehicle)
+                                                {
+                                                    switched_to_other_stock = true;
+                                                }
+                                                peer.vehicle = norm;
                                             }
+                                            let cleared_vdf = explicit_clear_vdf
+                                                || switched_to_other_stock;
                                             if let Some(ref vdf_txt) = sanitized_vdf {
                                                 peer.custom_vdf = Some(vdf_txt.clone());
+                                            } else if cleared_vdf {
+                                                peer.custom_vdf = None;
                                             }
                                             if let Some(p) = paint {
                                                 let trimmed = p.trim();
-                                                if !trimmed.is_empty() {
+                                                if trimmed.is_empty() {
+                                                    if cleared_vdf {
+                                                        peer.paint = None;
+                                                    }
+                                                } else {
                                                     peer.paint = Some(trimmed.to_string());
                                                 }
+                                            } else if cleared_vdf {
+                                                peer.paint = None;
                                             }
                                             // N4: strip unchanged custom_vdf from 20 Hz PeerState broadcasts
                                             // (full VDF stays stored on room.peers for Welcome to late-joiners).
+                                            // Wave 86B: broadcast Some("") when a peer clears their custom VDF
+                                            // so connected peers drop custom_vdf_peers and swap to the stock VDF.
                                             let mut bcast_peer = peer.clone();
                                             // The host alone supplies poses. Keep bots outside the socket roster,
                                             // ready checks, mod tokens and host election.
@@ -2017,7 +2056,11 @@ impl MpHub {
                                             } else {
                                                 Vec::new()
                                             };
-                                            bcast_peer.custom_vdf = sanitized_vdf;
+                                            bcast_peer.custom_vdf = if cleared_vdf {
+                                                Some(String::new())
+                                            } else {
+                                                sanitized_vdf
+                                            };
                                             if let Ok(j) = serde_json::to_string(
                                                 &ServerPacket::PeerState { peer: bcast_peer, bots },
                                             ) {
@@ -3088,6 +3131,7 @@ mod tests {
             flags: 0,
             wheel_blown: 0,
             ped_anim: 0,
+            conn_gen: 1,
         };
         let pose_de: PeerPose =
             serde_json::from_str(&serde_json::to_string(&pose).expect("serialize pose"))
@@ -3362,6 +3406,7 @@ Vehicle_Data {
             flags: 5,
             wheel_blown: 0b0101,
             ped_anim: 1,
+            conn_gen: 2,
         };
         let pose_json = serde_json::to_string(&pose).expect("serialize peer pose");
         let pose_de: PeerPose = serde_json::from_str(&pose_json).expect("deserialize peer pose");
@@ -4935,6 +4980,585 @@ Vehicle_Data {
             }
             other => panic!("unexpected packet: {other:?}"),
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave59_mp_rematch_preserves_ai_bots_and_clears_state() {
+        let hub = MpHub::new();
+        let req = serde_json::from_str(
+            r#"{"name":"Rematch Bot Room","arena":"m10","mode":"killfest","max_players":4,"ai_bots":2,"ai_difficulty":2}"#,
+        )
+        .unwrap();
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut host = Client::connect(addr).await;
+        let (host_id, _) = join(&mut host, &room.room, "killfest", "Host").await;
+        let mut guest = Client::connect(addr).await;
+        let (_guest_id, _) = join(&mut guest, &room.room, "killfest", "Guest").await;
+
+        // Publish bot poses & break a prop before rematch.
+        let mut state_pkt = valid_state_packet();
+        if let ClientPacket::State { bots, .. } = &mut state_pkt {
+            for offset in 0..2 {
+                bots.push(BotPose {
+                    peer_id: FIRST_BOT_ID + offset,
+                    name: format!("Bot {}", offset + 1),
+                    vehicle: "camstock.vdf".into(),
+                    team: 0,
+                    pos: [10.0 + offset as f32, 0.0, 5.0],
+                    vel: [0.0; 3],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    destroyed: false,
+                    steer: 0.0,
+                    flags: 0,
+                    wheel_blown: 0,
+                });
+            }
+        }
+        host.send(&state_pkt).await;
+        guest
+            .expect(
+                "initial bot poses relayed",
+                |p| matches!(p, ServerPacket::PeerState { bots, .. } if bots.len() == 2),
+            )
+            .await;
+
+        // Guest cannot trigger RestartMatch.
+        guest.send(&ClientPacket::RestartMatch).await;
+        guest
+            .expect("guest restart rejected", |p| {
+                matches!(p, ServerPacket::Error { fatal: false, message } if message.contains("host"))
+            })
+            .await;
+
+        // Host restarts match: clears bot_poses/ready while keeping ai_bots=2 & ai_difficulty=2.
+        host.send(&ClientPacket::RestartMatch).await;
+        guest
+            .expect("match_restarted broadcast", |p| {
+                matches!(
+                    p,
+                    ServerPacket::MatchRestarted { by_peer_id, arena, mode, .. }
+                        if *by_peer_id == host_id && arena == "m10" && mode == "killfest"
+                )
+            })
+            .await;
+
+        {
+            let rooms = hub.rooms.read().await;
+            let active = &rooms[&room.room];
+            assert_eq!(active.ai_bots, 2);
+            assert_eq!(active.ai_difficulty, 2);
+            assert!(active.bot_poses.is_empty());
+            assert!(active.broken_props.is_empty());
+            assert!(active.active_hazards.is_empty());
+            assert!(active.peers.values().all(|p| !p.ready));
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave60_mp_prop_broken_late_join_and_rematch_restore() {
+        let hub = MpHub::new();
+        let req = serde_json::from_str(
+            r#"{"name":"Bridge Sync Room","arena":"t09","mode":"killfest","max_players":4}"#,
+        )
+        .unwrap();
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut host = Client::connect(addr).await;
+        let (_host_id, _) = join(&mut host, &room.room, "killfest", "Host").await;
+        let mut peer = Client::connect(addr).await;
+        let (_peer_id, _) = join(&mut peer, &room.room, "killfest", "Peer").await;
+
+        // Host breaks bridge span prop 42; peer receives broadcast once even if repeated.
+        let break_pkt = ClientPacket::BreakProp {
+            prop_id: 42,
+            velocity: [0.0, 4.0, 12.0],
+        };
+        host.send(&break_pkt).await;
+        host.send(&break_pkt).await;
+        peer.expect("bridge prop_broken relayed", |p| {
+            matches!(p, ServerPacket::PropBroken { prop_id: 42, .. })
+        })
+        .await;
+
+        // Late joiner gets prop 42 in Welcome.broken_props.
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room.room, "killfest", "LateJoiner"))
+            .await;
+        match late
+            .expect("late joiner welcome", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { broken_props, .. }) => {
+                assert_eq!(broken_props, vec![42]);
+            }
+            other => panic!("unexpected welcome: {other:?}"),
+        }
+
+        // Host rematch clears broken_props so a new joiner sees an intact bridge again.
+        host.send(&ClientPacket::RestartMatch).await;
+        late.expect("match_restarted received", |p| {
+            matches!(p, ServerPacket::MatchRestarted { .. })
+        })
+        .await;
+
+        let mut fresh = Client::connect(addr).await;
+        fresh
+            .send(&join_packet(&room.room, "killfest", "FreshJoiner"))
+            .await;
+        match fresh
+            .expect("fresh joiner welcome after rematch", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { broken_props, .. }) => {
+                assert!(broken_props.is_empty());
+            }
+            other => panic!("unexpected welcome after rematch: {other:?}"),
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave65_siren_flag_bit3_relayed_to_peers_and_late_joiners() {
+        let hub = MpHub::new();
+        let req = serde_json::from_str(
+            r#"{"name":"Siren Sync Room","arena":"m10","mode":"killfest","max_players":4}"#,
+        )
+        .unwrap();
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut cop = Client::connect(addr).await;
+        let (cop_id, _) = join(&mut cop, &room.room, "killfest", "Officer").await;
+        let mut peer = Client::connect(addr).await;
+        let (_peer_id, _) = join(&mut peer, &room.room, "killfest", "Driver").await;
+
+        let mut pkt = valid_state_packet();
+        if let ClientPacket::State { flags, .. } = &mut pkt {
+            *flags = 2 | 8; // headlights + siren bit 3
+        }
+        cop.send(&pkt).await;
+
+        peer.expect("peer receives siren bit 3", |p| {
+            matches!(p, ServerPacket::PeerState { peer, .. } if peer.peer_id == cop_id && (peer.flags & 8) != 0 && (peer.flags & 2) != 0)
+        })
+        .await;
+
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room.room, "killfest", "LateCop"))
+            .await;
+        match late
+            .expect("late joiner welcome includes siren bit 3", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { peers, .. }) => {
+                let officer = peers.iter().find(|p| p.peer_id == cop_id).unwrap();
+                assert_eq!(officer.flags, 10);
+            }
+            other => panic!("unexpected welcome: {other:?}"),
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave67_same_tick_salvo_prop_breaks_and_late_join_snapshot() {
+        let hub = MpHub::new();
+        let req = serde_json::from_str(
+            r#"{"name":"Salvo Collapse Room","arena":"t09","mode":"killfest","max_players":4}"#,
+        )
+        .unwrap();
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut p1 = Client::connect(addr).await;
+        let (_p1_id, _) = join(&mut p1, &room.room, "killfest", "P1").await;
+        let mut p2 = Client::connect(addr).await;
+        let (_p2_id, _) = join(&mut p2, &room.room, "killfest", "P2").await;
+
+        // Burst overlapping/adjacent bridge span breaks from both peers back-to-back, including
+        // duplicate prop 101 to verify server deduplication & complete late-join snapshots.
+        p1.send(&ClientPacket::BreakProp {
+            prop_id: 101,
+            velocity: [1.0, 2.0, 3.0],
+        })
+        .await;
+        p2.send(&ClientPacket::BreakProp {
+            prop_id: 102,
+            velocity: [4.0, 5.0, 6.0],
+        })
+        .await;
+        p2.send(&ClientPacket::BreakProp {
+            prop_id: 101,
+            velocity: [9.0, 9.0, 9.0],
+        })
+        .await;
+        p1.send(&ClientPacket::BreakProp {
+            prop_id: 103,
+            velocity: [0.0, 3.0, 0.0],
+        })
+        .await;
+
+        p2.expect("final salvo break 103 relayed", |p| {
+            matches!(p, ServerPacket::PropBroken { prop_id: 103, .. })
+        })
+        .await;
+
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room.room, "killfest", "LateSalvo"))
+            .await;
+        match late
+            .expect(
+                "late joiner welcome carries deduplicated salvo snapshot",
+                |p| matches!(p, ServerPacket::Welcome { .. }),
+            )
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome {
+                mut broken_props, ..
+            }) => {
+                broken_props.sort_unstable();
+                assert_eq!(broken_props, vec![101, 102, 103]);
+            }
+            other => panic!("unexpected welcome: {other:?}"),
+        }
+
+        // Rematch clears the entire salvo snapshot cleanly.
+        p1.send(&ClientPacket::RestartMatch).await;
+        late.expect("rematch broadcast", |p| {
+            matches!(p, ServerPacket::MatchRestarted { .. })
+        })
+        .await;
+        let mut after = Client::connect(addr).await;
+        after
+            .send(&join_packet(&room.room, "killfest", "AfterRematch"))
+            .await;
+        match after
+            .expect("post-rematch welcome has empty broken_props", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { broken_props, .. }) => {
+                assert!(broken_props.is_empty());
+            }
+            other => panic!("unexpected welcome after rematch: {other:?}"),
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave74_mp_race_restart_and_mode_switch_host_flow() {
+        let hub = MpHub::new();
+        let req = serde_json::from_str(
+            r#"{"name":"A01 Race Host Flow","arena":"a01","mode":"race","max_players":4,"condition_limit":3}"#,
+        )
+        .unwrap();
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut host = Client::connect(addr).await;
+        let (_host_id, _) = join(&mut host, &room.room, "race", "RaceHost").await;
+        let mut guest = Client::connect(addr).await;
+        let (_guest_id, _) = join(&mut guest, &room.room, "race", "RaceGuest").await;
+
+        // 1) Host restarts the a01 Race match -> guest receives MatchRestarted on a01/race.
+        host.send(&ClientPacket::RestartMatch).await;
+        guest
+            .expect("guest receives a01 race restart", |p| {
+                matches!(
+                    p,
+                    ServerPacket::MatchRestarted { arena, mode, .. }
+                        if arena == "a01" && mode == "race"
+                )
+            })
+            .await;
+
+        // 2) Host switches a01 from Race to KillFest -> guest & late joiner both see killfest.
+        host.send(&ClientPacket::SetMatch {
+            arena: "a01".to_string(),
+            mode: "killfest".to_string(),
+            team_count: Some(0),
+            ai_bots: 0,
+            ai_difficulty: 1,
+        })
+        .await;
+        guest
+            .expect("guest receives switch from race to killfest", |p| {
+                matches!(
+                    p,
+                    ServerPacket::MatchChanged { arena, mode, .. }
+                        if arena == "a01" && mode == "killfest"
+                )
+            })
+            .await;
+
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room.room, "race", "LateRacer"))
+            .await;
+        match late
+            .expect("late joiner welcome reflects updated killfest mode", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { arena, mode, .. }) => {
+                assert_eq!(arena, "a01");
+                assert_eq!(mode, "killfest");
+            }
+            other => panic!("unexpected welcome: {other:?}"),
+        }
+
+        // 3) Host switches back to Race and launches -> guest & late joiner launch into a01/race.
+        host.send(&ClientPacket::SetMatch {
+            arena: "a01".to_string(),
+            mode: "race".to_string(),
+            team_count: Some(0),
+            ai_bots: 0,
+            ai_difficulty: 1,
+        })
+        .await;
+        guest
+            .expect("guest receives switch back to race", |p| {
+                matches!(
+                    p,
+                    ServerPacket::MatchChanged { arena, mode, .. }
+                        if arena == "a01" && mode == "race"
+                )
+            })
+            .await;
+
+        host.send(&ClientPacket::LaunchMatch).await;
+        late.expect("late joiner receives race MatchLaunched", |p| {
+            matches!(
+                p,
+                ServerPacket::MatchLaunched { arena, mode, .. }
+                    if arena == "a01" && mode == "race"
+            )
+        })
+        .await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave86_custom_to_stock_state_clears_stored_vdf_and_notifies_peers_and_late_joiners() {
+        let hub = MpHub::new();
+        let req = CreateRoomRequest {
+            name: "Wave86 Stock Switch".to_string(),
+            description: String::new(),
+            password: String::new(),
+            arena: "m02".to_string(),
+            mode: "killfest".to_string(),
+            max_players: 4,
+            ai_bots: 0,
+            ai_difficulty: 1,
+            time_limit_min: 0,
+            condition_limit: 0,
+            team_count: 0,
+            potato_timer_sec: 60,
+            max_value: 0,
+            max_weight_class: String::new(),
+            restrict_flags: Vec::new(),
+            host: "Host".to_string(),
+        };
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let custom_vdf =
+            "Vehicle_Object\nVehicle_Data {\n\tChassis = colightn.cdf\n\tPaint = lit02.tga\n}"
+                .to_string();
+
+        let mut host = Client::connect(addr).await;
+        host.send(&ClientPacket::Join {
+            room: room.room.clone(),
+            room_name: None,
+            description: None,
+            password: None,
+            max_players: None,
+            name: "GrantHost".to_string(),
+            arena: "m02".to_string(),
+            mode: "killfest".to_string(),
+            vehicle: "litstock.vdf".to_string(),
+            custom_vdf: Some(custom_vdf.clone()),
+            paint: Some("lit02.tga".to_string()),
+        })
+        .await;
+        let host_id = match host
+            .expect("host welcome", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { peer_id, .. }) => peer_id,
+            other => panic!("unexpected host welcome: {other:?}"),
+        };
+
+        let mut guest = Client::connect(addr).await;
+        let (_guest_id, _) = join(&mut guest, &room.room, "killfest", "Guest").await;
+
+        // Host explicitly switches from custom Lightning (lit02.tga) to stock Bus.
+        host.send(&ClientPacket::State {
+            bots: Vec::new(),
+            pos: [2040.0, 20.0, 2040.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0, 0.0, 0.0],
+            destroyed: false,
+            vehicle: Some("busstock.vdf".to_string()),
+            custom_vdf: Some(String::new()),
+            paint: Some(String::new()),
+            on_foot: false,
+            ped_pos: [2040.0, 20.0, 2040.0],
+            ped_yaw: 0.0,
+            ped_vel: [0.0, 0.0, 0.0],
+            ped_grounded: true,
+            ping_ms: 10,
+            steer: 0.0,
+            flags: 0,
+            wheel_blown: 0,
+            ped_anim: 0,
+        })
+        .await;
+
+        guest
+            .expect(
+                "guest receives explicit empty custom_vdf sentinel on stock switch",
+                |p| {
+                    matches!(
+                        p,
+                        ServerPacket::PeerState { peer, .. }
+                            if peer.peer_id == host_id
+                                && peer.vehicle == "busstock.vdf"
+                                && peer.custom_vdf.as_deref() == Some("")
+                                && peer.paint.is_none()
+                    )
+                },
+            )
+            .await;
+
+        // A late joiner must see Host in busstock.vdf with NO stale custom_vdf or lit02.tga paint.
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room.room, "killfest", "LateJoiner"))
+            .await;
+        match late
+            .expect("late joiner welcome", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop()
+        {
+            Some(ServerPacket::Welcome { peers, .. }) => {
+                let h = peers
+                    .iter()
+                    .find(|p| p.peer_id == host_id)
+                    .expect("host in late welcome");
+                assert_eq!(h.vehicle, "busstock.vdf");
+                assert_eq!(
+                    h.custom_vdf, None,
+                    "stale custom_vdf must be cleared on server"
+                );
+                assert_eq!(
+                    h.paint, None,
+                    "stale lit02.tga paint must be cleared on server"
+                );
+            }
+            other => panic!("unexpected late welcome: {other:?}"),
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave88_peer_pose_carries_monotonic_conn_gen_across_rejoins() {
+        let hub = MpHub::new();
+        let req = CreateRoomRequest {
+            name: "Wave88 ConnGen".to_string(),
+            description: String::new(),
+            password: String::new(),
+            arena: "m02".to_string(),
+            mode: "killfest".to_string(),
+            max_players: 4,
+            ai_bots: 0,
+            ai_difficulty: 1,
+            time_limit_min: 0,
+            condition_limit: 0,
+            team_count: 0,
+            potato_timer_sec: 60,
+            max_value: 0,
+            max_weight_class: String::new(),
+            restrict_flags: Vec::new(),
+            host: "Observer".to_string(),
+        };
+        let room = hub.create_room(req).await.unwrap();
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut obs = Client::connect(addr).await;
+        let (_obs_id, _) = join(&mut obs, &room.room, "killfest", "Observer").await;
+
+        // First join of DriverA gets conn_gen g1.
+        let mut p1 = Client::connect(addr).await;
+        let (id1, _) = join(&mut p1, &room.room, "killfest", "DriverA").await;
+        let g1 = match obs
+            .expect(
+                "observer sees first join conn_gen",
+                |p| matches!(p, ServerPacket::PeerJoined { peer } if peer.peer_id == id1),
+            )
+            .await
+            .pop()
+        {
+            Some(ServerPacket::PeerJoined { peer }) => peer.conn_gen,
+            other => panic!("unexpected packet: {other:?}"),
+        };
+        assert!(g1 > 0, "conn_gen must be non-zero");
+
+        // Disconnect DriverA, force next_peer_id back so the same peer_id is reused on rejoin.
+        drop(p1);
+        obs.expect(
+            "observer sees peer left",
+            |p| matches!(p, ServerPacket::PeerLeft { peer_id } if *peer_id == id1),
+        )
+        .await;
+        hub.next_peer_id.store(id1, Ordering::Relaxed);
+
+        let mut p2 = Client::connect(addr).await;
+        let (id2, _) = join(&mut p2, &room.room, "killfest", "DriverA").await;
+        assert_eq!(id2, id1, "rejoined client reuses same peer_id");
+        let g2 = match obs
+            .expect(
+                "observer sees second join conn_gen",
+                |p| matches!(p, ServerPacket::PeerJoined { peer } if peer.peer_id == id2),
+            )
+            .await
+            .pop()
+        {
+            Some(ServerPacket::PeerJoined { peer }) => peer.conn_gen,
+            other => panic!("unexpected packet: {other:?}"),
+        };
+        assert!(
+            g2 > g1,
+            "rejoin with same peer_id must receive strictly higher conn_gen: g1={g1}, g2={g2}"
+        );
+
         server.abort();
     }
 }

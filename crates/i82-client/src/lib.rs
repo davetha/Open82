@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::collections::HashSet;
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Mutex;
@@ -16,11 +18,12 @@ use i82_audio::{
     AnnouncerEvent, event_audio_cue_with_pos_opts, level_ambient_wav, mode_announcer_vo,
 };
 use i82_audio::{
-    EngineAudioMarker, I82AudioBank, MusicAudioMarker, SkidAudioMarker, WeaponLoopAudioMarker,
-    component_damage_wav_opt, engine_wav_for_tier, ensure_level_music, hot_potato_alarm_wav,
-    is_looping_weapon_wav, mode_announcement_wav, ped_footstep_wav_opt, play_one_shot,
-    play_sim_events_audio, radar_warning_wav, rollover_scrape_wav, surface_roll_wav,
-    surface_skid_wav, sync_engine_and_skid_audio,
+    EngineAudioMarker, I82AudioBank, MusicAudioMarker, RoadNoiseAudioMarker, SkidAudioMarker,
+    StickyAudioMarker, TireLoopMix, WeaponLoopAudioMarker, component_damage_wav_opt,
+    engine_wav_for_tier, ensure_level_music, hot_potato_alarm_wav, is_looping_weapon_wav,
+    mode_announcement_wav, ped_footstep_wav_opt, play_one_shot, play_sim_events_audio,
+    radar_warning_wav, resolve_tire_loop_mix, rollover_scrape_wav, select_sticky_loop,
+    sync_engine_and_skid_audio, sync_sticky_audio,
 };
 use i82_formats::ascii::{decode_i82_text, parse_cdf, parse_msa, parse_vdf};
 use i82_formats::image_fmt::{decode_bmp, decode_tga};
@@ -30,19 +33,20 @@ use i82_render::model::{
     HANDGUN_READY, ModelLod, composite_cockpit_radar_panel, composite_cockpit_weapons_panel,
     resolve_sbx_bytes, sample_sbx_clip, sample_sbx_clip_clamped, sample_uv_offsets,
     sample_vehicle_handgun, spawn_sbx_animated_rig, spawn_sbx_damage_shards, spawn_sbx_model,
-    spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun, spawn_vehicle_with_opts,
-    update_cockpit_gauge_mesh,
+    spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun, spawn_vehicle_with_lod,
+    spawn_vehicle_with_opts, update_cockpit_gauge_mesh,
 };
 use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
 use i82_render::texture::TextureCache;
 use i82_render::{
-    AmbientPropAnimNode, AnimatedWater, ArenaRoot, BreakablePropVisual, FirstPersonPedArm,
-    GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig, LoadedArenaSummary,
-    SbxAnimatedNode, SbxUvAnim, SkyFollowCamera, TrafficLightLens, TrafficLightVisual,
-    VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
-    VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    AmbientPropAnimNode, AnimatedWater, ArenaRoot, BreakablePropVisual, BunkerVisual,
+    FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
+    LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode, SbxUvAnim, SkyFollowCamera,
+    TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
+    VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight,
+    VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade,
+    VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
@@ -72,6 +76,7 @@ pub struct ClientLaunchConfig {
     pub look_at: Option<Vec3>,
     pub initial_camera_mode: CameraMode,
     pub initial_game_mode: GameMode,
+    pub initial_keybindings: KeyBindings,
     pub bots_enabled: bool,
     pub render_config: I82RenderConfig,
     pub window_size: (u32, u32),
@@ -86,6 +91,7 @@ impl Default for ClientLaunchConfig {
             look_at: None,
             initial_camera_mode: CameraMode::Chase,
             initial_game_mode: GameMode::CaptureTheTrout,
+            initial_keybindings: KeyBindings::default(),
             bots_enabled: true,
             render_config: I82RenderConfig {
                 spawn_static_vehicles: false,
@@ -110,6 +116,154 @@ pub struct PendingSceneReload {
     pub next_level: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MissionCameraHost {
+    pub active_generation: Option<u64>,
+    pub elapsed: f32,
+}
+
+impl MissionCameraHost {
+    pub const HOLD_SECS: f32 = 0.75;
+
+    /// Drive Wave 66A's opt-in `MissionRuntime` camera acknowledgement lifecycle.
+    /// Interrupted transitions reset the hold timer for the newer generation so a stale
+    /// completion never clears its successor; Space/Enter skips immediately.
+    pub fn sync(
+        &mut self,
+        rt: &mut i82_sim::mission::MissionRuntime,
+        dt: f32,
+        skip_pressed: bool,
+    ) -> Option<u64> {
+        let Some(generation) = rt.pending_camera_transition() else {
+            self.active_generation = None;
+            self.elapsed = 0.0;
+            return None;
+        };
+        if self.active_generation != Some(generation) {
+            self.active_generation = Some(generation);
+            self.elapsed = 0.0;
+        }
+        self.elapsed += dt.max(0.0);
+        if (skip_pressed || self.elapsed >= Self::HOLD_SECS)
+            && rt.complete_camera_transition(generation)
+        {
+            self.active_generation = None;
+            self.elapsed = 0.0;
+            return Some(generation);
+        }
+        None
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct PendingLaserDamage {
+    attacker_id: u32,
+    target_id: u32,
+    is_bot: bool,
+    accumulated: f32,
+    first_time: f32,
+    last_time: f32,
+}
+
+/// Rate-limits 80 Hz Cutting Laser downstream side effects (MP `fire` / `damage`
+/// WebSocket packets and additive muzzle-flare billboards) to retail-grade 10–12 Hz
+/// without losing any accumulated beam damage.
+#[derive(Debug, Default, Clone)]
+pub struct LaserMpCoalescer {
+    last_fire_sent: HashMap<u32, f32>,
+    last_flare_spawned: HashMap<u32, f32>,
+    pending_damage: HashMap<(u32, u32, bool), PendingLaserDamage>,
+}
+
+impl LaserMpCoalescer {
+    pub const MP_INTERVAL_SECS: f32 = 0.10;
+    pub const FLARE_INTERVAL_SECS: f32 = 0.08;
+    const IDLE_FLUSH_SECS: f32 = 0.025;
+
+    pub fn allow_fire(&mut self, vehicle_id: u32, sim_time: f32) -> bool {
+        if let Some(&prev) = self.last_fire_sent.get(&vehicle_id)
+            && sim_time >= prev
+            && (sim_time - prev) < Self::MP_INTERVAL_SECS - 1e-4
+        {
+            return false;
+        }
+        self.last_fire_sent.insert(vehicle_id, sim_time);
+        true
+    }
+
+    pub fn allow_flare(&mut self, vehicle_id: u32, sim_time: f32) -> bool {
+        if let Some(&prev) = self.last_flare_spawned.get(&vehicle_id)
+            && sim_time >= prev
+            && (sim_time - prev) < Self::FLARE_INTERVAL_SECS - 1e-4
+        {
+            return false;
+        }
+        self.last_flare_spawned.insert(vehicle_id, sim_time);
+        true
+    }
+
+    pub fn record_damage(
+        &mut self,
+        attacker_id: u32,
+        target_id: u32,
+        is_bot: bool,
+        damage: f32,
+        sim_time: f32,
+    ) {
+        if damage <= 0.0 {
+            return;
+        }
+        let key = (attacker_id, target_id, is_bot);
+        self.pending_damage
+            .entry(key)
+            .and_modify(|e| {
+                e.accumulated += damage;
+                e.last_time = sim_time;
+            })
+            .or_insert(PendingLaserDamage {
+                attacker_id,
+                target_id,
+                is_bot,
+                accumulated: damage,
+                first_time: sim_time,
+                last_time: sim_time,
+            });
+    }
+
+    /// Flushes accumulated laser damage buckets whose 0.10 s batch window elapsed
+    /// or whose beam contact stopped (>2 ticks idle).
+    pub fn flush_due_damage(&mut self, sim_time: f32) -> Vec<(u32, u32, bool, f32)> {
+        let mut ready_keys = Vec::new();
+        for (&key, entry) in &self.pending_damage {
+            let window_elapsed = sim_time < entry.first_time
+                || (sim_time - entry.first_time) >= Self::MP_INTERVAL_SECS - 1e-4;
+            let beam_stopped = (sim_time - entry.last_time) >= Self::IDLE_FLUSH_SECS;
+            if window_elapsed || beam_stopped {
+                ready_keys.push(key);
+            }
+        }
+        ready_keys.sort_unstable();
+        let mut out = Vec::with_capacity(ready_keys.len());
+        for key in ready_keys {
+            if let Some(entry) = self.pending_damage.remove(&key) {
+                out.push((
+                    entry.attacker_id,
+                    entry.target_id,
+                    entry.is_bot,
+                    entry.accumulated,
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn clear(&mut self) {
+        self.last_fire_sent.clear();
+        self.last_flare_spawned.clear();
+        self.pending_damage.clear();
+    }
+}
+
 #[derive(Resource)]
 pub struct ActiveSim {
     pub session: SimSession,
@@ -128,6 +282,7 @@ pub struct ActiveSim {
     pub pending_sbx_explosions: Vec<(Vec3, f32)>,
     pub pending_muzzle_flashes: Vec<(Vec3, Quat, u8)>,
     pub pending_sbx_props: Vec<(&'static str, Vec3, f32, f32)>,
+    pub pending_water_wakes: Vec<(Vec3, Vec3)>,
     pub last_banner_text: String,
     pub prev_internal_damage: [f32; 4],
     pub prev_in_water: bool,
@@ -139,6 +294,8 @@ pub struct ActiveSim {
     pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool)>,
     pub pending_actions: Vec<String>,
     pub env_sound_timers: Vec<f32>,
+    /// Positional looping `.msa` `Object_Header` `Sticky_Sound` emitters (`(pos, wav, radius)`).
+    pub sticky_sounds: Vec<(Vec3, String, f32)>,
     pub persisted_custom_vdf: Option<String>,
     pub persisted_vehicle_vdf: Option<String>,
     pub persisted_time_limit_min: u32,
@@ -150,6 +307,775 @@ pub struct ActiveSim {
     pub thunder_timer: f32,
     pub thunder_flash_timer: f32,
     pub thunder_sound_delay: f32,
+    pub keybindings: KeyBindings,
+    pub mission_camera: MissionCameraHost,
+    pub subtitles: i82_formats::ascii::SubtitleTable,
+    pub laser_mp: LaserMpCoalescer,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyBindings {
+    pub accelerate: KeyCode,
+    pub brake: KeyCode,
+    pub steer_left: KeyCode,
+    pub steer_right: KeyCode,
+    pub handbrake: KeyCode,
+    pub fire: KeyCode,
+    pub use_special: KeyCode,
+    pub cycle_weapon: KeyCode,
+    pub cycle_special: KeyCode,
+    pub group_weapons: KeyCode,
+    pub target_enemy: KeyCode,
+    pub handgun: KeyCode,
+    pub horn: KeyCode,
+    pub exit_enter: KeyCode,
+    pub map: KeyCode,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            accelerate: KeyCode::KeyW,
+            brake: KeyCode::KeyS,
+            steer_left: KeyCode::KeyA,
+            steer_right: KeyCode::KeyD,
+            handbrake: KeyCode::ShiftLeft,
+            fire: KeyCode::Space,
+            use_special: KeyCode::KeyE,
+            cycle_weapon: KeyCode::Tab,
+            cycle_special: KeyCode::KeyQ,
+            group_weapons: KeyCode::KeyG,
+            target_enemy: KeyCode::KeyT,
+            handgun: KeyCode::KeyK,
+            horn: KeyCode::KeyH,
+            exit_enter: KeyCode::KeyX,
+            map: KeyCode::KeyM,
+        }
+    }
+}
+
+pub fn parse_keycode_name(code: &str) -> Option<KeyCode> {
+    match code.trim() {
+        "KeyA" => Some(KeyCode::KeyA),
+        "KeyB" => Some(KeyCode::KeyB),
+        "KeyC" => Some(KeyCode::KeyC),
+        "KeyD" => Some(KeyCode::KeyD),
+        "KeyE" => Some(KeyCode::KeyE),
+        "KeyF" => Some(KeyCode::KeyF),
+        "KeyG" => Some(KeyCode::KeyG),
+        "KeyH" => Some(KeyCode::KeyH),
+        "KeyI" => Some(KeyCode::KeyI),
+        "KeyJ" => Some(KeyCode::KeyJ),
+        "KeyK" => Some(KeyCode::KeyK),
+        "KeyL" => Some(KeyCode::KeyL),
+        "KeyM" => Some(KeyCode::KeyM),
+        "KeyN" => Some(KeyCode::KeyN),
+        "KeyO" => Some(KeyCode::KeyO),
+        "KeyP" => Some(KeyCode::KeyP),
+        "KeyQ" => Some(KeyCode::KeyQ),
+        "KeyR" => Some(KeyCode::KeyR),
+        "KeyS" => Some(KeyCode::KeyS),
+        "KeyT" => Some(KeyCode::KeyT),
+        "KeyU" => Some(KeyCode::KeyU),
+        "KeyV" => Some(KeyCode::KeyV),
+        "KeyW" => Some(KeyCode::KeyW),
+        "KeyX" => Some(KeyCode::KeyX),
+        "KeyY" => Some(KeyCode::KeyY),
+        "KeyZ" => Some(KeyCode::KeyZ),
+        "Space" => Some(KeyCode::Space),
+        "Tab" => Some(KeyCode::Tab),
+        "Enter" => Some(KeyCode::Enter),
+        "ShiftLeft" => Some(KeyCode::ShiftLeft),
+        "ShiftRight" => Some(KeyCode::ShiftRight),
+        "ControlLeft" => Some(KeyCode::ControlLeft),
+        "ControlRight" => Some(KeyCode::ControlRight),
+        "AltLeft" => Some(KeyCode::AltLeft),
+        "AltRight" => Some(KeyCode::AltRight),
+        "ArrowUp" => Some(KeyCode::ArrowUp),
+        "ArrowDown" => Some(KeyCode::ArrowDown),
+        "ArrowLeft" => Some(KeyCode::ArrowLeft),
+        "ArrowRight" => Some(KeyCode::ArrowRight),
+        "BracketLeft" => Some(KeyCode::BracketLeft),
+        "BracketRight" => Some(KeyCode::BracketRight),
+        _ => None,
+    }
+}
+
+impl KeyBindings {
+    pub fn apply_json(&mut self, json: &str) {
+        let get = |key: &str| -> Option<KeyCode> {
+            let needle = format!("\"{key}\"");
+            let pos = json.find(&needle)?;
+            let rest = &json[pos + needle.len()..];
+            let colon = rest.find(':')?;
+            let after_colon = rest[colon + 1..].trim_start();
+            let quoted = after_colon.strip_prefix('"')?;
+            let end = quoted.find('"')?;
+            parse_keycode_name(&quoted[..end])
+        };
+        if let Some(k) = get("accelerate") {
+            self.accelerate = k;
+        }
+        if let Some(k) = get("brake") {
+            self.brake = k;
+        }
+        if let Some(k) = get("steer_left") {
+            self.steer_left = k;
+        }
+        if let Some(k) = get("steer_right") {
+            self.steer_right = k;
+        }
+        if let Some(k) = get("handbrake") {
+            self.handbrake = k;
+        }
+        if let Some(k) = get("fire") {
+            self.fire = k;
+        }
+        if let Some(k) = get("use_special") {
+            self.use_special = k;
+        }
+        if let Some(k) = get("cycle_weapon") {
+            self.cycle_weapon = k;
+        }
+        if let Some(k) = get("cycle_special") {
+            self.cycle_special = k;
+        }
+        if let Some(k) = get("group_weapons") {
+            self.group_weapons = k;
+        }
+        if let Some(k) = get("target_enemy") {
+            self.target_enemy = k;
+        }
+        if let Some(k) = get("handgun") {
+            self.handgun = k;
+        }
+        if let Some(k) = get("horn") {
+            self.horn = k;
+        }
+        if let Some(k) = get("exit_enter") {
+            self.exit_enter = k;
+        }
+        if let Some(k) = get("map") {
+            self.map = k;
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
+        format!(
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\"\n}}\n",
+            f(self.accelerate),
+            f(self.brake),
+            f(self.steer_left),
+            f(self.steer_right),
+            f(self.handbrake),
+            f(self.fire),
+            f(self.use_special),
+            f(self.cycle_weapon),
+            f(self.cycle_special),
+            f(self.group_weapons),
+            f(self.target_enemy),
+            f(self.handgun),
+            f(self.horn),
+            f(self.exit_enter),
+            f(self.map),
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_from_file(path: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut kb = Self::default();
+        kb.apply_json(&text);
+        Some(kb)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::write(path, self.to_json())
+    }
+}
+
+pub fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
+    match code {
+        KeyCode::KeyA => Some("KeyA"),
+        KeyCode::KeyB => Some("KeyB"),
+        KeyCode::KeyC => Some("KeyC"),
+        KeyCode::KeyD => Some("KeyD"),
+        KeyCode::KeyE => Some("KeyE"),
+        KeyCode::KeyF => Some("KeyF"),
+        KeyCode::KeyG => Some("KeyG"),
+        KeyCode::KeyH => Some("KeyH"),
+        KeyCode::KeyI => Some("KeyI"),
+        KeyCode::KeyJ => Some("KeyJ"),
+        KeyCode::KeyK => Some("KeyK"),
+        KeyCode::KeyL => Some("KeyL"),
+        KeyCode::KeyM => Some("KeyM"),
+        KeyCode::KeyN => Some("KeyN"),
+        KeyCode::KeyO => Some("KeyO"),
+        KeyCode::KeyP => Some("KeyP"),
+        KeyCode::KeyQ => Some("KeyQ"),
+        KeyCode::KeyR => Some("KeyR"),
+        KeyCode::KeyS => Some("KeyS"),
+        KeyCode::KeyT => Some("KeyT"),
+        KeyCode::KeyU => Some("KeyU"),
+        KeyCode::KeyV => Some("KeyV"),
+        KeyCode::KeyW => Some("KeyW"),
+        KeyCode::KeyX => Some("KeyX"),
+        KeyCode::KeyY => Some("KeyY"),
+        KeyCode::KeyZ => Some("KeyZ"),
+        KeyCode::Space => Some("Space"),
+        KeyCode::Tab => Some("Tab"),
+        KeyCode::Enter => Some("Enter"),
+        KeyCode::ShiftLeft => Some("ShiftLeft"),
+        KeyCode::ShiftRight => Some("ShiftRight"),
+        KeyCode::ControlLeft => Some("ControlLeft"),
+        KeyCode::ControlRight => Some("ControlRight"),
+        KeyCode::AltLeft => Some("AltLeft"),
+        KeyCode::AltRight => Some("AltRight"),
+        KeyCode::ArrowUp => Some("ArrowUp"),
+        KeyCode::ArrowDown => Some("ArrowDown"),
+        KeyCode::ArrowLeft => Some("ArrowLeft"),
+        KeyCode::ArrowRight => Some("ArrowRight"),
+        KeyCode::BracketLeft => Some("BracketLeft"),
+        KeyCode::BracketRight => Some("BracketRight"),
+        _ => None,
+    }
+}
+
+/// Keeps a remote peer or MP bot's scoreboard `vehicle_name` in sync with its loaded
+/// `VehiclePhysicsSpec.name` after late-arriving stock/custom `.vdf` + `.cdf` assets resolve.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn sync_remote_score_vehicle_name(session: &mut SimSession, vehicle_id: u32) {
+    let Some(name) = session
+        .vehicles
+        .iter()
+        .find(|v| v.id == vehicle_id)
+        .map(|v| v.spec.name.trim())
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if let Some(row) = session
+        .mode_runtime
+        .scores
+        .iter_mut()
+        .find(|r| r.vehicle_id == vehicle_id)
+    {
+        row.vehicle_name = name;
+    }
+}
+
+/// Retail `simtext.txt` #92: local and remote players running around on foot show `"None"` in
+/// the scoreboard Vehicle column (handling both solo vehicle ID `1` and MP `local_peer_id`).
+pub(crate) fn apply_on_foot_scoreboard_labels(
+    snap: &mut i82_sim::HudSnapshot,
+    remote_peds: &[i82_sim::pedestrian::RemotePedestrian],
+    local_peer_id: Option<u32>,
+) {
+    let local_on_foot = snap.control_mode == ControlMode::OnFoot;
+    if remote_peds.is_empty() && !local_on_foot {
+        return;
+    }
+    for row in &mut snap.scores {
+        let is_local_on_foot =
+            local_on_foot && (row.vehicle_id == 1 || local_peer_id == Some(row.vehicle_id));
+        if is_local_on_foot || remote_peds.iter().any(|rp| rp.peer_id == row.vehicle_id) {
+            row.vehicle_name = "None".to_string();
+        }
+    }
+}
+
+/// Deferred remote peer VDF payload tagged with both the server's monotonic connection epoch
+/// (`conn_gen`) and `SimSession`'s local remote-peer generation (`sim_gen`, Wave 89B).
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug)]
+pub(crate) struct PendingRemoteVdf {
+    pub payload: String,
+    pub is_custom: bool,
+    pub conn_gen: u64,
+    pub sim_gen: Option<u64>,
+}
+
+/// Advances the monotonic high-water connection generation for `peer_id`.
+///
+/// Returns `false` when `conn_gen != 0` is strictly older than the peer's latest known
+/// generation (rejecting stale delayed callbacks from a prior connection that reused `peer_id`).
+/// When `conn_gen` advances strictly forward, any deferred custom/stock VDF state from an older
+/// generation is purged immediately.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn advance_peer_conn_gen(
+    peer_id: u32,
+    conn_gen: u64,
+    peer_conn_gens: &mut HashMap<u32, u64>,
+    pending_remote_vdfs: &mut HashMap<u32, PendingRemoteVdf>,
+    custom_vdf_peers: &mut HashSet<u32>,
+) -> bool {
+    if conn_gen == 0 {
+        return true;
+    }
+    let current = peer_conn_gens.get(&peer_id).copied().unwrap_or(0);
+    if conn_gen < current {
+        return false;
+    }
+    if conn_gen > current {
+        peer_conn_gens.insert(peer_id, conn_gen);
+        custom_vdf_peers.remove(&peer_id);
+        if pending_remote_vdfs
+            .get(&peer_id)
+            .is_some_and(|e| e.conn_gen < conn_gen)
+        {
+            pending_remote_vdfs.remove(&peer_id);
+        }
+    }
+    true
+}
+
+/// Purges stale deferred remote VDF retries for promoted host-owned MP bots (`1000..`) on
+/// host migration so local AI bots are never overwritten or stuck in a per-frame retry loop.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn prune_promoted_bot_retries(
+    bot_count: u8,
+    is_host: bool,
+    pending_remote_vdfs: &mut HashMap<u32, PendingRemoteVdf>,
+    pending_mp_peers: &mut HashMap<u32, PendingRemotePeer>,
+) {
+    if !is_host {
+        return;
+    }
+    let max_bot_id = 1000u32 + u32::from(bot_count);
+    pending_remote_vdfs.retain(|&pid, _| !(1000..max_bot_id).contains(&pid));
+    pending_mp_peers.retain(|&pid, _| !(1000..max_bot_id).contains(&pid));
+}
+
+/// Drops deferred retries that were bound to a previous arena's `SimSession` (`sim_gen.is_some()`),
+/// keeping unbound retries (`sim_gen: None`) that arrived while the new arena was already loading.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn prune_old_arena_bound_retries(
+    pending_remote_vdfs: &mut HashMap<u32, PendingRemoteVdf>,
+) {
+    pending_remote_vdfs.retain(|_, e| e.sim_gen.is_none());
+}
+
+/// Drains deferred remote peer VDF payloads (custom inline text or stock `.vdf` names) into
+/// `session` once their `.vdf`/`.cdf` dependencies exist in `vfs`.
+///
+/// Out-of-order & connection-epoch reconnect safety (Waves 87B + 88B):
+/// - Any deferred payload whose `conn_gen` is strictly older than `peer_conn_gens[pid]` is
+///   dropped immediately so stale same-ID deliveries after reconnect cannot clobber the new peer.
+/// - If a `RemoteCustomVdf` arrives *before* the peer's first `UpsertPeer`, retaining it while
+///   `custom_vdf_peers.contains(&pid)` prevents dropping the build before the peer spawns.
+/// - Any stale stock entry `(vdf, false)` for a peer currently in `custom_vdf_peers` is skipped
+///   instead of clobbering the peer's custom loadout.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn drain_pending_remote_vdfs<F>(
+    session: &mut SimSession,
+    vfs: &dyn i82_vfs::VfsProvider,
+    pending_remote_vdfs: &mut HashMap<u32, PendingRemoteVdf>,
+    custom_vdf_peers: &HashSet<u32>,
+    peer_conn_gens: &HashMap<u32, u64>,
+    pending_mp_peers: &HashMap<u32, PendingRemotePeer>,
+    mut stock_deps_ready: F,
+) where
+    F: FnMut(&str) -> bool,
+{
+    if pending_remote_vdfs.is_empty() {
+        return;
+    }
+    if session.catalog.by_id.len() < 42 {
+        session.catalog = i82_sim::weapons::WeaponCatalog::load_from_vfs(vfs);
+    }
+    let pending_map = std::mem::take(pending_remote_vdfs);
+    for (pid, entry) in pending_map {
+        let cur_gen = peer_conn_gens.get(&pid).copied().unwrap_or(0);
+        if entry.conn_gen != 0 && cur_gen != 0 && entry.conn_gen < cur_gen {
+            continue;
+        }
+        if !entry.is_custom && custom_vdf_peers.contains(&pid) {
+            continue;
+        }
+        let current_sim_gen = session.remote_peer_generation(pid);
+        if let Some(expected_sim_gen) = entry.sim_gen
+            && current_sim_gen != Some(expected_sim_gen)
+        {
+            // Wave 89B: peer was removed, promoted to a host bot, or replaced by a new
+            // SimSession generation since this retry was queued — discard stale callback.
+            continue;
+        }
+        let ok = if let Some(sim_gen) = entry.sim_gen.or(current_sim_gen) {
+            if entry.is_custom {
+                let cdf_ready = parse_vdf(&entry.payload)
+                    .map(|p| {
+                        let cdf = if p.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                            p.chassis.to_ascii_lowercase()
+                        } else {
+                            format!("{}.cdf", p.chassis.to_ascii_lowercase())
+                        };
+                        vfs.exists(&cdf)
+                    })
+                    .unwrap_or(true);
+                cdf_ready
+                    && session.set_remote_custom_vdf_for_generation(
+                        pid,
+                        sim_gen,
+                        &entry.payload,
+                        vfs,
+                    )
+            } else {
+                stock_deps_ready(&entry.payload)
+                    && session.try_apply_remote_vdf_by_name_for_generation(
+                        pid,
+                        sim_gen,
+                        &entry.payload,
+                        vfs,
+                    )
+            }
+        } else {
+            false
+        };
+        if ok {
+            sync_remote_score_vehicle_name(session, pid);
+        } else if current_sim_gen.is_some()
+            || pending_mp_peers.contains_key(&pid)
+            || (entry.is_custom
+                && custom_vdf_peers.contains(&pid)
+                && !session.vehicles.iter().any(|v| v.id == pid))
+        {
+            pending_remote_vdfs.insert(pid, entry);
+        }
+    }
+}
+
+/// Synthetic in-memory VDF names generated by `i82-sim` for inline Garage / remote peer
+/// custom loadouts (`custom_*.vdf`, `remote_*.vdf`); their real `.cdf`/`.sbx`/paint deps
+/// are fetched directly from the parsed VDF text rather than `/assets/file/<synthetic>`.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn is_synthetic_runtime_vdf(name: &str) -> bool {
+    let key = name.trim().to_ascii_lowercase();
+    key.ends_with(".vdf") && (key.starts_with("custom_") || key.starts_with("remote_"))
+}
+
+/// Unshipped 1999 retail asset filenames referenced by retail `.msa`/`.vdf`/`.cdf`/`.stf`
+/// files that were never shipped in `i82.zfs`/`wav.zfs`:
+/// - `bdesertc.wav` (`m06.msa`, `t11.msa` `Global_Env_Sound`)
+/// - `aseweram.wav` (`t23.msa` `Global_Env_Sound`)
+/// - `cccameo1.tga` (`t09crp04.vdf` paint; chassis falls back to `cccameon.tga`)
+/// - `ctpanam1.tga` (`t09crp05.vdf` paint; chassis falls back to `ctpanamn.tga`)
+/// - `bvpitdef.sbx` (`cheliufo.cdf`, `chelicop1.cdf`, `aaebnkr1.cdf` cut cockpit)
+/// - `a_mitnt2.sbx` (`a_mitnt2.stf` cut prop geometry)
+///
+/// Skipping them prevents spurious browser HTTP 404s without synthesizing fake assets.
+pub(crate) fn is_unshipped_retail_asset(file: &str) -> bool {
+    matches!(
+        file.trim().to_ascii_lowercase().as_str(),
+        "bdesertc.wav"
+            | "aseweram.wav"
+            | "cccameo1.tga"
+            | "ctpanam1.tga"
+            | "bvpitdef.sbx"
+            | "a_mitnt2.sbx"
+    )
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) type ModeScoreSyncTuple = (u32, i32, u32, u32, u32, u32, u32, usize, i32, u32, u32, u32);
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct PendingRemotePeer {
+    pub id: u32,
+    pub name: String,
+    pub team: i32,
+    pub vehicle: String,
+    pub paint: Option<String>,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub vel: Vec3,
+    pub destroyed: bool,
+    pub on_foot: bool,
+    pub ped_pos: Vec3,
+    pub ped_yaw: f32,
+    pub ped_vel: Vec3,
+    pub ped_grounded: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct PendingRemoteHazard {
+    pub peer_id: u32,
+    pub kind: i82_sim::weapons::HazardKind,
+    pub pos: Vec3,
+    pub radius: f32,
+    pub damage: f32,
+    pub ttl_sec: Option<f32>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct PendingModeSync {
+    pub team_scores: [i32; 5],
+    pub trouts: Vec<(i32, Option<u32>, [f32; 3], bool)>,
+    pub potato_carrier: Option<u32>,
+    pub potato_timer: f32,
+    pub match_over: bool,
+    pub match_time: Option<f32>,
+    pub scores: Vec<ModeScoreSyncTuple>,
+}
+
+/// Buffers multiplayer `Welcome` / `peer_state` / `mode_sync` / room-option bridge commands
+/// that arrive while WASM is downloading or reloading an arena (`stage != Ready`,
+/// `pending.next_level.is_some()`, or `active_sim.is_none()`), then replays them in exact
+/// dependency order onto the freshly spawned `ActiveSim` on its first ready frame.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct PendingMpWelcomeBuffer {
+    pub local_peer_id: Option<u32>,
+    pub local_team: Option<i32>,
+    pub mp_status: Option<String>,
+    pub mode: Option<GameMode>,
+    pub match_options: Option<(u32, u32)>,
+    pub condition_limit: Option<u32>,
+    pub team_count: Option<u8>,
+    pub mp_ai_config: Option<(u8, u8, bool)>,
+    pub solo_ai_config: Option<(usize, u8)>,
+    pub difficulty_level: Option<u8>,
+    pub peers: HashMap<u32, PendingRemotePeer>,
+    pub peer_visuals: HashMap<u32, (f32, u8, u8, u8)>,
+    pub broken_props: Vec<(u32, Vec3)>,
+    pub hazards: Vec<PendingRemoteHazard>,
+    pub mode_sync: Option<PendingModeSync>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl PendingMpWelcomeBuffer {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.local_peer_id.is_none()
+            && self.local_team.is_none()
+            && self.mp_status.is_none()
+            && self.mode.is_none()
+            && self.match_options.is_none()
+            && self.condition_limit.is_none()
+            && self.team_count.is_none()
+            && self.mp_ai_config.is_none()
+            && self.solo_ai_config.is_none()
+            && self.difficulty_level.is_none()
+            && self.peers.is_empty()
+            && self.peer_visuals.is_empty()
+            && self.broken_props.is_empty()
+            && self.hazards.is_empty()
+            && self.mode_sync.is_none()
+    }
+
+    /// Clears arena-scoped deferred state (`broken_props`, `hazards`, `mode_sync`) when a new
+    /// arena switch starts while keeping room-level peer/config state intact.
+    pub(crate) fn on_arena_switch(&mut self) {
+        self.broken_props.clear();
+        self.hazards.clear();
+        self.mode_sync = None;
+    }
+
+    /// Clears room-scoped peer/hazard/sync state when leaving multiplayer (`peer_id == 0`).
+    pub(crate) fn on_leave_mp(&mut self) {
+        self.peers.clear();
+        self.peer_visuals.clear();
+        self.broken_props.clear();
+        self.hazards.clear();
+        self.mode_sync = None;
+        self.mp_ai_config = None;
+    }
+
+    pub(crate) fn remove_peer(&mut self, id: u32) {
+        self.peers.remove(&id);
+        self.peer_visuals.remove(&id);
+    }
+
+    /// Replays buffered MP room settings, remote peers/bots, visuals, broken props, hazards,
+    /// and authoritative mode sync onto `sim`, returning any `(peer_id, vdf_name)` pairs whose
+    /// stock VDF still needs async WASM download.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn flush_into(
+        &mut self,
+        sim: &mut ActiveSim,
+        vfs: &dyn i82_vfs::VfsProvider,
+        pending_remote_vdfs: &HashMap<u32, PendingRemoteVdf>,
+        custom_vdf_peers: &HashSet<u32>,
+    ) -> Vec<(u32, String)> {
+        if let Some(status) = self.mp_status.take() {
+            sim.mp_status = status;
+        }
+        if let Some((time_limit_min, potato_timer_sec)) = self.match_options {
+            sim.persisted_time_limit_min = time_limit_min;
+            sim.persisted_potato_timer_sec = potato_timer_sec;
+        }
+        if let Some(limit) = self.condition_limit {
+            sim.persisted_condition_limit = limit;
+        }
+        if let Some(tc) = self.team_count {
+            sim.persisted_team_count = tc;
+        }
+        if let Some((bot_count, skill)) = self.solo_ai_config {
+            sim.persisted_ai_skill = skill;
+            sim.persisted_solo_bot_count = Some(bot_count);
+        }
+        if let Some(skill) = self.difficulty_level {
+            sim.persisted_ai_skill = skill;
+        }
+        self.flush_into_session(&mut sim.session, vfs, pending_remote_vdfs, custom_vdf_peers)
+    }
+
+    pub(crate) fn flush_into_session(
+        &mut self,
+        session: &mut SimSession,
+        vfs: &dyn i82_vfs::VfsProvider,
+        pending_remote_vdfs: &HashMap<u32, PendingRemoteVdf>,
+        custom_vdf_peers: &HashSet<u32>,
+    ) -> Vec<(u32, String)> {
+        if let Some(pid) = self.local_peer_id.take() {
+            session.set_local_peer_id(Some(pid));
+        }
+        self.mp_status.take();
+        if let Some(m) = self.mode.take()
+            && session.mode_runtime.mode != m
+        {
+            session.set_game_mode(m);
+        }
+        if let Some((time_limit_min, potato_timer_sec)) = self.match_options.take() {
+            session.set_match_options(time_limit_min, potato_timer_sec);
+        }
+        if let Some(limit) = self.condition_limit.take() {
+            session.set_condition_limit(limit);
+        }
+        if let Some(tc) = self.team_count.take()
+            && session.mission_runtime.is_none()
+        {
+            session.set_team_count(tc);
+        }
+        if let Some(team) = self.local_team.take() {
+            session.set_local_team(team);
+        }
+        if let Some((bot_count, difficulty, is_host)) = self.mp_ai_config.take() {
+            session.set_mp_ai_config(bot_count, difficulty, is_host, vfs);
+        }
+        if let Some((bot_count, skill)) = self.solo_ai_config.take() {
+            session.set_ai_skill(i82_sim::modes::AiSkill::from_u8(skill));
+            if session.mission_runtime.is_none() {
+                session.set_solo_bot_count(bot_count, vfs);
+            }
+        }
+        if let Some(skill) = self.difficulty_level.take() {
+            session.set_ai_skill(i82_sim::modes::AiSkill::from_u8(skill));
+        }
+
+        let mut missing_stock_vdfs = Vec::new();
+        let mut peer_ids: Vec<u32> = self.peers.keys().copied().collect();
+        peer_ids.sort_unstable();
+        for id in peer_ids {
+            if let Some(p) = self.peers.remove(&id) {
+                let veh_norm = p.vehicle.trim().to_ascii_lowercase();
+                let is_custom_guarded = custom_vdf_peers.contains(&p.id)
+                    || pending_remote_vdfs.get(&p.id).is_some_and(|e| e.is_custom);
+                let need_stock_spec = !veh_norm.is_empty()
+                    && !is_synthetic_runtime_vdf(&veh_norm)
+                    && !is_custom_guarded
+                    && session
+                        .vehicles
+                        .iter()
+                        .find(|v| v.id == p.id)
+                        .is_none_or(|v| !v.spec.vdf_file.eq_ignore_ascii_case(&veh_norm));
+                session.upsert_remote_peer_state(
+                    p.id,
+                    p.name,
+                    p.team,
+                    p.vehicle,
+                    p.paint,
+                    p.pos,
+                    p.rot,
+                    p.vel,
+                    p.destroyed,
+                    p.on_foot,
+                    p.ped_pos,
+                    p.ped_yaw,
+                    p.ped_vel,
+                    p.ped_grounded,
+                );
+                if need_stock_spec {
+                    if session.try_apply_remote_vdf_by_name(p.id, &veh_norm, vfs) {
+                        sync_remote_score_vehicle_name(session, p.id);
+                    } else {
+                        missing_stock_vdfs.push((p.id, veh_norm));
+                    }
+                }
+            }
+        }
+        let mut vis_ids: Vec<u32> = self.peer_visuals.keys().copied().collect();
+        vis_ids.sort_unstable();
+        for id in vis_ids {
+            if let Some((steer, flags, wheel_blown, ped_anim)) = self.peer_visuals.remove(&id) {
+                session.set_remote_vehicle_visuals(id, steer, flags, wheel_blown, ped_anim);
+                if let Some(v) = session.vehicles.iter_mut().find(|v| v.id == id) {
+                    v.siren_on = (flags & 8) != 0;
+                }
+            }
+        }
+        for (prop_id, velocity) in std::mem::take(&mut self.broken_props) {
+            session.apply_remote_prop_broken(prop_id, velocity);
+        }
+        for h in std::mem::take(&mut self.hazards) {
+            session.spawn_remote_hazard_with_ttl(
+                h.peer_id, h.kind, h.pos, h.radius, h.damage, h.ttl_sec,
+            );
+        }
+        if let Some(ms) = self.mode_sync.take() {
+            session.apply_authoritative_mode_sync(
+                ms.team_scores,
+                &ms.trouts,
+                ms.potato_carrier,
+                ms.potato_timer,
+                ms.match_over,
+                ms.match_time,
+                &ms.scores,
+            );
+        }
+        missing_stock_vdfs
+    }
+}
+
+/// Returns true when switching modes on a solo Training/Trip arena (`a01`, `a02`, `t*`) crosses
+/// between `GameMode::Race` (in-vehicle Race, no `MissionRuntime`) and a scripted mission mode,
+/// requiring an arena reload so mission actors, objectives, and on-foot vs in-vehicle spawns match.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn mode_switch_requires_mission_reload(
+    level_name: &str,
+    was_mission_active: bool,
+    from_mode: GameMode,
+    to_mode: GameMode,
+    in_multiplayer: bool,
+) -> bool {
+    if in_multiplayer || from_mode == to_mode {
+        return false;
+    }
+    let stem = level_name
+        .trim()
+        .strip_suffix(".msa")
+        .or_else(|| level_name.trim().strip_suffix(".MSA"))
+        .unwrap_or(level_name.trim())
+        .to_ascii_lowercase();
+    let is_mission_arena = stem.starts_with("a0")
+        || (stem.starts_with('t') && stem.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    if !is_mission_arena {
+        return false;
+    }
+    from_mode == GameMode::Race || to_mode == GameMode::Race || was_mission_active
+}
+
+pub fn mission_beacon_dist_m(sim: &SimSession) -> Option<f32> {
+    let beacon = sim.active_mission_beacon()?;
+    let origin = match sim.player_control {
+        ControlMode::OnFoot => sim.pedestrian.position,
+        ControlMode::InVehicle(_) => sim
+            .player_vehicle_index()
+            .map(|i| sim.vehicles[i].position)
+            .unwrap_or(sim.pedestrian.position),
+    };
+    Some((beacon.x - origin.x).hypot(beacon.z - origin.z))
 }
 
 impl ActiveSim {
@@ -189,6 +1115,42 @@ impl ActiveSim {
     }
 }
 
+/// Retail `i82sim.unpacked.dll` surface-spray particle categories (`0x1018da5b..0x1018db70`):
+/// distinguishes light dirt / sand (`tfx_ldrt.tga` at `0x103a6bfc`), dark dirt / mud
+/// (`tfx_dirt.tga` at `0x103a6bf8`), grass (`tfx_gras.tga` + `pfx_leaf.tga`), snow (`tfx_snow.tga`),
+/// acid (`pfx_acid.tga`), and paved dust (`pfx_dust.tga`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceRoostKind {
+    Acid,
+    Snow,
+    Grass,
+    LightDirt,
+    DarkDirt,
+    Dust,
+}
+
+pub(crate) fn classify_surface_roost(surface_name: &str) -> SurfaceRoostKind {
+    let surf = surface_name.to_ascii_lowercase();
+    if surf.contains("acid") || surf.contains("toxic") || surf.contains("slime") {
+        SurfaceRoostKind::Acid
+    } else if surf.contains("snow") || surf.contains("ice") {
+        SurfaceRoostKind::Snow
+    } else if surf.contains("gras") || surf.contains("turf") || surf.contains("lawn") {
+        SurfaceRoostKind::Grass
+    } else if surf.contains("sand")
+        || surf.contains("ldrt")
+        || surf.contains("desert")
+        || surf.contains("grav")
+        || surf.contains("rock")
+    {
+        SurfaceRoostKind::LightDirt
+    } else if surf.contains("dirt") || surf.contains("mud") {
+        SurfaceRoostKind::DarkDirt
+    } else {
+        SurfaceRoostKind::Dust
+    }
+}
+
 #[derive(Resource)]
 pub struct VfxAssets {
     pub billboard_mesh: Handle<Mesh>,
@@ -221,8 +1183,12 @@ pub struct VfxAssets {
     pub havik_fx_mat: Handle<StandardMaterial>,
     pub water_wake_mat: Handle<StandardMaterial>,
     pub water_spray_mat: Handle<StandardMaterial>,
+    pub water_spry_mat: Handle<StandardMaterial>,
+    pub water_drop_mat: Handle<StandardMaterial>,
     pub dirt_roost_mat: Handle<StandardMaterial>,
+    pub light_dirt_roost_mat: Handle<StandardMaterial>,
     pub grass_roost_mat: Handle<StandardMaterial>,
+    pub leaf_burst_mat: Handle<StandardMaterial>,
     pub snow_roost_mat: Handle<StandardMaterial>,
     pub magma_trail_mat: Handle<StandardMaterial>,
     pub havik_trail_mat: Handle<StandardMaterial>,
@@ -237,6 +1203,10 @@ pub struct VfxAssets {
     pub burn_decal_mat: Handle<StandardMaterial>,
     pub bullet_spark_mat: Handle<StandardMaterial>,
     pub acid_spray_mat: Handle<StandardMaterial>,
+    /// Retail `lightning.tga` (DLL `0x1018866b` / `0x101af470`): HaVIK Karpoon sky-to-car bolt.
+    pub lightning_mat: Handle<StandardMaterial>,
+    /// Retail `electric.tga` (DLL `0x1008d281` / `0x1018738c`): Thunderstorm vertical arc streak.
+    pub electric_mat: Handle<StandardMaterial>,
 }
 
 impl VfxAssets {
@@ -274,12 +1244,22 @@ impl VfxAssets {
         let laser_flare_tex = load(&mut tex, images, "lfhlaser.tga").or_else(|| lasr_tex.clone());
         let chip_tex = load(&mut tex, images, "tfx_chip.tga").or_else(|| smoke_tex.clone());
         let havik_tex = load(&mut tex, images, "tfx_havik.tga").or_else(|| lasr_tex.clone());
+        let lightning_tex = load(&mut tex, images, "lightning.tga").or_else(|| havik_tex.clone());
+        let electric_tex = load(&mut tex, images, "electric.tga").or_else(|| lightning_tex.clone());
         let wake_tex = load(&mut tex, images, "wfx_wake.tga")
             .or_else(|| load(&mut tex, images, "pfx_wtrail.tga"))
             .or_else(|| dust_tex.clone());
         let water_spray_tex = load(&mut tex, images, "tfx_watr.tga").or_else(|| wake_tex.clone());
+        let water_spry_tex =
+            load(&mut tex, images, "tfx_spry.tga").or_else(|| water_spray_tex.clone());
+        let water_drop_tex =
+            load(&mut tex, images, "pfx_drop.tga").or_else(|| water_spry_tex.clone());
         let dirt_roost_tex = load(&mut tex, images, "tfx_dirt.tga").or_else(|| dust_tex.clone());
+        let light_dirt_roost_tex =
+            load(&mut tex, images, "tfx_ldrt.tga").or_else(|| dirt_roost_tex.clone());
         let grass_roost_tex = load(&mut tex, images, "tfx_gras.tga").or_else(|| dust_tex.clone());
+        let leaf_burst_tex =
+            load(&mut tex, images, "pfx_leaf.tga").or_else(|| grass_roost_tex.clone());
         let snow_roost_tex = load(&mut tex, images, "tfx_snow.tga").or_else(|| dust_tex.clone());
         let magma_trail_tex = load(&mut tex, images, "tfx_mgma.tga").or_else(|| flam_tex.clone());
         let havik_trail_tex = load(&mut tex, images, "tfx_havk.tga").or_else(|| havik_tex.clone());
@@ -302,8 +1282,8 @@ impl VfxAssets {
         let radar_trail_tex = load(&mut tex, images, "tfx_radm.tga").or_else(|| smoke_tex.clone());
         let chip_gas_tex = load(&mut tex, images, "chipgas.tga").or_else(|| chip_tex.clone());
         let firx_tex = load(&mut tex, images, "pfx_firx.tga").or_else(|| smoke_tex.clone());
-        let rain_tex = load(&mut tex, images, "wfx_rain.tga")
-            .or_else(|| load(&mut tex, images, "pfx_rain.tga"))
+        let rain_tex = load(&mut tex, images, "pfx_rain.tga")
+            .or_else(|| load(&mut tex, images, "wfx_rain.tga"))
             .or_else(|| dust_tex.clone());
         let snow_tex = load(&mut tex, images, "pfx_snow.tga").or_else(|| dust_tex.clone());
         let burn_decal_tex = load(&mut tex, images, "wfx_burn.tga").or_else(|| oil_tex.clone());
@@ -542,6 +1522,24 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
+            water_spry_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.90, 0.97, 1.0, 0.84),
+                base_color_texture: water_spry_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            water_drop_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.92, 0.98, 1.0, 0.88),
+                base_color_texture: water_drop_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
             dirt_roost_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.76, 0.62, 0.44, 0.78),
                 base_color_texture: dirt_roost_tex,
@@ -551,9 +1549,27 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
+            light_dirt_roost_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.90, 0.80, 0.62, 0.78),
+                base_color_texture: light_dirt_roost_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
             grass_roost_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.88, 0.94, 0.82, 0.72),
                 base_color_texture: grass_roost_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            leaf_burst_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.90, 0.96, 0.84, 0.86),
+                base_color_texture: leaf_burst_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -682,6 +1698,26 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
+            lightning_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.76, 0.90, 1.0, 0.96),
+                base_color_texture: lightning_tex,
+                emissive: LinearRgba::new(4.5, 7.2, 11.0, 1.0),
+                alpha_mode: AlphaMode::Add,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            electric_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.84, 0.93, 1.0, 0.96),
+                base_color_texture: electric_tex,
+                emissive: LinearRgba::new(5.5, 8.0, 12.0, 1.0),
+                alpha_mode: AlphaMode::Add,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
         }
     }
 }
@@ -690,9 +1726,19 @@ impl VfxAssets {
 pub struct SimVehicleVisual {
     pub vehicle_id: u32,
     pub vdf_file: String,
+    pub cdf_file: String,
     pub paint_override: Option<String>,
+    pub paint_loaded: bool,
     pub weapon_sig: String,
     pub rendered_destroyed: bool,
+}
+
+fn paint_override_ready_in_vfs(paint_override: Option<&str>, vfs: &dyn VfsProvider) -> bool {
+    match paint_override.map(str::trim).filter(|p| !p.is_empty()) {
+        None => true,
+        Some(p) if is_unshipped_retail_asset(p) => true,
+        Some(p) => vfs.exists(p),
+    }
 }
 
 #[derive(Component)]
@@ -788,6 +1834,11 @@ pub struct ParticleVfx {
     pub end_scale: f32,
     pub gravity: f32,
 }
+
+/// Marker for falling rain streak billboards whose 32x32 retail `pfx_rain.tga` sprite is stored
+/// horizontally and must stay rotated 90 degrees relative to the camera each frame.
+#[derive(Component)]
+pub struct RainStreak;
 
 #[derive(Component)]
 pub struct ScorchDecalVfx {
@@ -1136,7 +2187,9 @@ pub fn spawn_sim_vehicle_mesh(
     commands.entity(entity).insert(SimVehicleVisual {
         vehicle_id,
         vdf_file: actual_vdf.to_string(),
+        cdf_file: cdf_name.to_ascii_lowercase(),
         paint_override: paint_override.map(|s| s.to_string()),
+        paint_loaded: paint_override_ready_in_vfs(paint_override, vfs),
         weapon_sig,
         rendered_destroyed: destroyed,
     });
@@ -1545,6 +2598,23 @@ pub fn spawn_playable_arena(
         })
         .collect();
 
+    let sticky_sounds: Vec<(Vec3, String, f32)> = msa
+        .objects
+        .iter()
+        .flat_map(|obj| {
+            let pos = Vec3::from_array(obj.position);
+            obj.sticky_sounds()
+                .into_iter()
+                .filter(|ss| ss.max_interval <= 0.0 && !is_unshipped_retail_asset(&ss.file))
+                .map(move |ss| (pos, ss.file.to_ascii_lowercase(), ss.radius))
+        })
+        .collect();
+
+    let mut sim = sim;
+    if let Some(rt) = sim.mission_runtime.as_mut() {
+        rt.set_camera_callbacks(true);
+    }
+
     Ok((
         root,
         summary,
@@ -1566,6 +2636,7 @@ pub fn spawn_playable_arena(
             pending_sbx_explosions: Vec::new(),
             pending_muzzle_flashes: Vec::new(),
             pending_sbx_props: Vec::new(),
+            pending_water_wakes: Vec::new(),
             last_banner_text: String::new(),
             prev_internal_damage: [0.0; 4],
             prev_in_water: false,
@@ -1577,6 +2648,7 @@ pub fn spawn_playable_arena(
             gamepad_input: None,
             pending_actions: Vec::new(),
             env_sound_timers: init_env_timers,
+            sticky_sounds,
             persisted_custom_vdf: None,
             persisted_vehicle_vdf: None,
             persisted_time_limit_min: 0,
@@ -1588,6 +2660,21 @@ pub fn spawn_playable_arena(
             thunder_timer: 11.0,
             thunder_flash_timer: 0.0,
             thunder_sound_delay: -1.0,
+            keybindings: KeyBindings::default(),
+            mission_camera: MissionCameraHost::default(),
+            subtitles: if vfs.exists("subtitle.txt") {
+                vfs.read_bytes("subtitle.txt")
+                    .ok()
+                    .map(|b| {
+                        i82_formats::ascii::parse_subtitle_txt(
+                            &i82_formats::ascii::decode_i82_text(&b),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            },
+            laser_mp: LaserMpCoalescer::default(),
         },
         artwork,
     ))
@@ -1612,7 +2699,9 @@ pub fn setup_initial_scene(
         &mut images,
     );
     commands.insert_resource(vfx);
-    commands.insert_resource(I82AudioBank::new());
+    let mut audio_bank = I82AudioBank::new();
+    audio_bank.load_vol_overrides(vfs.provider.as_ref(), &launch.0.level);
+    commands.insert_resource(audio_bank);
 
     let (cam_pos, cam_target, fog, summary, maybe_sim, maybe_art) =
         if let Some(vdf_name) = &launch.0.vehicle_showcase {
@@ -1693,8 +2782,10 @@ pub fn setup_initial_scene(
     if let Some(art) = maybe_art {
         commands.insert_resource(art);
     }
-    if let Some(active_sim) = maybe_sim {
+    if let Some(mut active_sim) = maybe_sim {
+        active_sim.keybindings = launch.0.initial_keybindings.clone();
         let hud_snap = active_sim.session.hud_snapshot();
+        let beacon_dist = mission_beacon_dist_m(&active_sim.session);
         commands.insert_resource(HudState {
             snapshot: hud_snap,
             cam_mode: active_sim.cam_mode,
@@ -1709,6 +2800,9 @@ pub fn setup_initial_scene(
             target_offscreen_dir: None,
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
+            mission_beacon_dist_m: beacon_dist,
+            is_scripted_mission: active_sim.session.mission_runtime.is_some()
+                && active_sim.session.mode_runtime.mode != GameMode::Race,
         });
         commands.insert_resource(active_sim);
     }
@@ -1864,6 +2958,46 @@ pub fn compute_camera_transform(
     (tf, yaw, pitch)
 }
 
+/// Pull a third-person chase camera forward along `pivot -> desired` if a solid wall,
+/// building, or low canopy (such as the `a02` mobile-home awning) obstructs the sightline,
+/// and avoid snapping the camera up onto overhead roofs above the vehicle.
+pub fn clamp_camera_against_world(
+    world: &i82_sim::world::SimWorld,
+    pivot: Vec3,
+    desired: Vec3,
+) -> Vec3 {
+    let delta = desired - pivot;
+    let dist = delta.length();
+    let mut best = desired;
+    if dist > 1.5 {
+        const STEPS: usize = 16;
+        let mut last_clear = pivot + delta * 0.28;
+        for i in 4..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let sample = pivot + delta * t;
+            if world
+                .resolve_horizontal_collision(sample, 0.45, 0.85)
+                .is_some()
+            {
+                // Back off slightly from the obstructing surface so the near clip plane stays clear.
+                best = last_clear;
+                break;
+            }
+            last_clear = sample;
+        }
+    }
+    let ground = world.sample_ground(best).height;
+    let floor_y = if ground <= pivot.y + 1.25 {
+        ground
+    } else {
+        world
+            .terrain
+            .sample_height(best.x, best.z)
+            .unwrap_or(pivot.y - 1.5)
+    };
+    Vec3::new(best.x, best.y.max(floor_y + 0.9), best.z)
+}
+
 pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
     let mode = sim_res.cam_mode;
@@ -1922,20 +3056,32 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
                 (pos + offset, pos + Vec3::Y * 1.1)
             }
             CameraMode::Chase | CameraMode::FreeCam => {
-                // Scale chase pullback & height cleanly for long/tall/wide vehicles (Bus, Semi, UFO, Helicopter, '82rina Robot)
-                // while leaving standard muscle cars unchanged.
+                // Exact 1999 retail DLL CameraController (0x100c2de6): dist_base = min(1.5*R_b, 5.5),
+                // pullback = 1.57 * dist_base (~6.0–6.5 m for standard cars, keeping spawns like a02
+                // strictly clear of the mobile-home carport behind the start line). Scale out only
+                // for oversized chassis (Bus, Semi, UFO, Helicopter, '82rina Giant Robot: span > 3.6 m).
                 let span = v
                     .spec
                     .half_length
                     .max(v.spec.half_width)
                     .max(v.spec.half_height);
-                let dist_base = (1.35 * v.spec.bounding_radius).clamp(3.2, 24.0);
-                let pullback = (1.38 * dist_base)
-                    .max(v.spec.half_length + 3.4)
-                    .max(span * 2.15 + 3.5);
-                let cam_lift = (0.42 * dist_base)
-                    .max(v.spec.bbox_max.y * 0.55)
-                    .max(v.spec.half_height * 0.95 + 1.2);
+                let (pullback, cam_lift) = if span > 3.6 {
+                    let dist_base = (1.35 * v.spec.bounding_radius).clamp(4.5, 24.0);
+                    (
+                        (1.38 * dist_base)
+                            .max(v.spec.half_length + 3.4)
+                            .max(span * 2.15 + 3.5),
+                        (0.42 * dist_base)
+                            .max(v.spec.bbox_max.y * 0.55)
+                            .max(v.spec.half_height * 0.95 + 1.2),
+                    )
+                } else {
+                    let dist_base = (1.5 * v.spec.bounding_radius).clamp(3.2, 4.15);
+                    (
+                        (1.57 * dist_base).max(v.spec.half_length + 3.2),
+                        (0.50 * dist_base).max(v.spec.half_height * 0.95 + 1.0),
+                    )
+                };
                 let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
                 let cam_rot = Quat::from_rotation_y(sim_res.chase_yaw + sim_res.look_yaw_offset)
                     * Quat::from_rotation_x(sim_res.chase_pitch);
@@ -1946,10 +3092,16 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
         };
         if effective_mode == CameraMode::Interior {
             (raw_pos, target)
-        } else {
+        } else if effective_mode == CameraMode::Hood {
             let min_y = sim.world.sample_ground(raw_pos).height + 0.9;
             (
                 Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
+                target,
+            )
+        } else {
+            let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+            (
+                clamp_camera_against_world(&sim.world, pivot, raw_pos),
                 target,
             )
         }
@@ -1961,10 +3113,10 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
             let eye = ppos + Vec3::Y * 1.62 + fwd * 0.12;
             (eye, eye + fwd * 14.0)
         } else {
+            let pivot = ppos + Vec3::Y * 1.45;
             let raw_pos = ppos - fwd * 4.4 + right * 0.65 + Vec3::Y * 2.2;
-            let min_y = sim.world.sample_ground(raw_pos).height + 0.8;
             (
-                Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
+                clamp_camera_against_world(&sim.world, pivot, raw_pos),
                 ppos + fwd * 8.0 + Vec3::Y * 1.45,
             )
         }
@@ -2053,6 +3205,34 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
     }
 }
 
+pub(crate) fn compute_player_tire_loop_mix(
+    session: &SimSession,
+    bank: Option<&I82AudioBank>,
+) -> TireLoopMix {
+    let tire_audio = session.player_tire_audio();
+    let (in_water, speed_3d) = session
+        .player_vehicle_index()
+        .map(|pidx| {
+            let v = &session.vehicles[pidx];
+            (v.in_water, v.velocity.length())
+        })
+        .unwrap_or((false, 0.0));
+    let muted = bank.is_some_and(|b| b.muted);
+    let sfx_volume = bank.map_or(0.65, |b| b.sfx_volume);
+    let mut mix = resolve_tire_loop_mix(tire_audio, in_water, speed_3d, muted, sfx_volume, |idx| {
+        session.world.surface_def(idx).map(|s| s.name.as_str())
+    });
+    if let Some(bank) = bank {
+        if let Some(wav) = mix.skid_wav {
+            mix.skid_vol = (mix.skid_vol * bank.volume_scale(wav)).clamp(0.0, 1.0);
+        }
+        if let Some(wav) = mix.road_wav {
+            mix.road_vol = (mix.road_vol * bank.volume_scale(wav)).clamp(0.0, 1.0);
+        }
+    }
+    mix
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_simulation_system(
     mut commands: Commands,
@@ -2070,34 +3250,71 @@ pub fn step_simulation_system(
     ),
     mut audio_bank: Option<ResMut<I82AudioBank>>,
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
-    mut engine_sinks: Query<(Entity, &mut AudioSink), With<EngineAudioMarker>>,
-    mut skid_sinks: Query<
-        (Entity, &mut AudioSink),
-        (
-            With<SkidAudioMarker>,
-            Without<EngineAudioMarker>,
-            Without<WeaponLoopAudioMarker>,
-            Without<MusicAudioMarker>,
-        ),
-    >,
-    mut weapon_loop_sinks: Query<
-        (Entity, &mut AudioSink),
-        (
-            With<WeaponLoopAudioMarker>,
-            Without<EngineAudioMarker>,
-            Without<SkidAudioMarker>,
-            Without<MusicAudioMarker>,
-        ),
-    >,
-    mut music_sinks: Query<
-        (Entity, &mut AudioSink),
-        (
-            With<MusicAudioMarker>,
-            Without<EngineAudioMarker>,
-            Without<SkidAudioMarker>,
-            Without<WeaponLoopAudioMarker>,
-        ),
-    >,
+    (
+        mut engine_sinks,
+        mut skid_sinks,
+        mut road_noise_sinks,
+        mut sticky_sinks,
+        mut weapon_loop_sinks,
+        mut music_sinks,
+    ): (
+        Query<(Entity, Option<&mut AudioSink>), With<EngineAudioMarker>>,
+        Query<
+            (Entity, Option<&mut AudioSink>),
+            (
+                With<SkidAudioMarker>,
+                Without<EngineAudioMarker>,
+                Without<RoadNoiseAudioMarker>,
+                Without<StickyAudioMarker>,
+                Without<WeaponLoopAudioMarker>,
+                Without<MusicAudioMarker>,
+            ),
+        >,
+        Query<
+            (Entity, Option<&mut AudioSink>),
+            (
+                With<RoadNoiseAudioMarker>,
+                Without<EngineAudioMarker>,
+                Without<SkidAudioMarker>,
+                Without<StickyAudioMarker>,
+                Without<WeaponLoopAudioMarker>,
+                Without<MusicAudioMarker>,
+            ),
+        >,
+        Query<
+            (Entity, Option<&mut AudioSink>),
+            (
+                With<StickyAudioMarker>,
+                Without<EngineAudioMarker>,
+                Without<SkidAudioMarker>,
+                Without<RoadNoiseAudioMarker>,
+                Without<WeaponLoopAudioMarker>,
+                Without<MusicAudioMarker>,
+            ),
+        >,
+        Query<
+            (Entity, Option<&mut AudioSink>),
+            (
+                With<WeaponLoopAudioMarker>,
+                Without<EngineAudioMarker>,
+                Without<SkidAudioMarker>,
+                Without<RoadNoiseAudioMarker>,
+                Without<StickyAudioMarker>,
+                Without<MusicAudioMarker>,
+            ),
+        >,
+        Query<
+            (Entity, Option<&mut AudioSink>),
+            (
+                With<MusicAudioMarker>,
+                Without<EngineAudioMarker>,
+                Without<SkidAudioMarker>,
+                Without<RoadNoiseAudioMarker>,
+                Without<StickyAudioMarker>,
+                Without<WeaponLoopAudioMarker>,
+            ),
+        >,
+    ),
     hud_state: Option<ResMut<HudState>>,
 ) {
     let Some(mut sim_res) = active_sim else {
@@ -2210,7 +3427,9 @@ pub fn step_simulation_system(
         #[cfg(target_arch = "wasm32")]
         {
             // W1: queue audio VO event only (avoid triple-play via duplicate MP poetry drain/JS keydown)
-            wasm_entry::queue_audio_event_json(format!("{{\"vo\":\"{clip}\",\"vol\":0.84}}"));
+            wasm_entry::queue_audio_event_json(format!(
+                "{{\"vo\":\"{clip}\",\"vol\":0.84,\"poetry\":true}}"
+            ));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2230,7 +3449,8 @@ pub fn step_simulation_system(
             }
         }
     }
-    if keys.just_pressed(KeyCode::KeyM) || act("map") {
+    let kb = sim_res.keybindings.clone();
+    if keys.just_pressed(kb.map) || act("map") {
         sim_res.show_wireframe_map = !sim_res.show_wireframe_map;
     }
     if keys.just_pressed(KeyCode::KeyU)
@@ -2246,27 +3466,26 @@ pub fn step_simulation_system(
 
     if !in_freecam {
         if sim_res.session.player_control != ControlMode::OnFoot {
-            if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+            if keys.pressed(kb.accelerate) || keys.pressed(KeyCode::ArrowUp) {
                 cmd.vehicle.throttle = 1.0;
             }
-            if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+            if keys.pressed(kb.brake) || keys.pressed(KeyCode::ArrowDown) {
                 cmd.vehicle.brake = 1.0;
             }
             let mut steer = 0.0_f32;
-            if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+            if keys.pressed(kb.steer_left) || keys.pressed(KeyCode::ArrowLeft) {
                 steer -= 1.0;
             }
-            if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+            if keys.pressed(kb.steer_right) || keys.pressed(KeyCode::ArrowRight) {
                 steer += 1.0;
             }
             cmd.vehicle.steer = steer;
-            cmd.vehicle.handbrake = keys.pressed(KeyCode::ShiftLeft)
+            cmd.vehicle.handbrake = keys.pressed(kb.handbrake)
                 || keys.pressed(KeyCode::ShiftRight)
                 || keys.pressed(KeyCode::KeyZ);
-            cmd.vehicle.fire =
-                keys.pressed(KeyCode::Space) || mouse_buttons.pressed(MouseButton::Left);
+            cmd.vehicle.fire = keys.pressed(kb.fire) || mouse_buttons.pressed(MouseButton::Left);
             cmd.vehicle.use_special =
-                keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::AltRight);
+                keys.just_pressed(kb.use_special) || keys.just_pressed(KeyCode::AltRight);
             if let Some((gt, gb, gs, ghb, gfire, gspec)) = sim_res.gamepad_input {
                 if gt > 0.05 {
                     cmd.vehicle.throttle = cmd.vehicle.throttle.max(gt.clamp(0.0, 1.0));
@@ -2283,13 +3502,14 @@ pub fn step_simulation_system(
                 cmd.vehicle.use_special |= gspec;
             }
             cmd.vehicle.toggle_engine = keys.just_pressed(KeyCode::KeyI);
-            cmd.cycle_weapon = keys.just_pressed(KeyCode::Tab) || act("cycle_weapon");
+            cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
             cycled_wpn = cmd.cycle_weapon;
-            cmd.cycle_special = keys.just_pressed(KeyCode::KeyQ) || act("cycle_special");
-            cmd.toggle_group_weapons = keys.just_pressed(KeyCode::KeyG) || act("group_weapons");
-            cmd.cycle_target_enemy = keys.just_pressed(KeyCode::KeyT) || act("target_enemy");
+            cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
+            cmd.toggle_group_weapons = keys.just_pressed(kb.group_weapons) || act("group_weapons");
+            cmd.cycle_target_enemy = keys.just_pressed(kb.target_enemy) || act("target_enemy");
             cmd.cycle_target_friendly = keys.just_pressed(KeyCode::KeyY);
-            cmd.fire_in_car_handgun = keys.pressed(KeyCode::KeyK);
+            cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
+            cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
             for (slot_i, kc) in [
                 KeyCode::Digit1,
                 KeyCode::Digit2,
@@ -2310,6 +3530,7 @@ pub fn step_simulation_system(
                 KeyCode::Digit8,
                 KeyCode::Digit9,
                 KeyCode::Digit0,
+                KeyCode::Minus,
             ]
             .into_iter()
             .enumerate()
@@ -2318,8 +3539,7 @@ pub fn step_simulation_system(
                     cmd.use_special_slot = Some(spec_i);
                 }
             }
-            horn_pressed =
-                keys.just_pressed(KeyCode::KeyH) || keys.just_pressed(KeyCode::KeyK) || act("horn");
+            horn_pressed = keys.just_pressed(kb.horn) || act("horn");
             if horn_pressed {
                 let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
                     let v = &sim_res.session.vehicles[pi];
@@ -2382,7 +3602,7 @@ pub fn step_simulation_system(
                 cmd.pedestrian.jump |= gspec;
             }
         }
-        cmd.toggle_exit_enter = keys.just_pressed(KeyCode::KeyX) || act("exit_enter");
+        cmd.toggle_exit_enter = keys.just_pressed(kb.exit_enter) || act("exit_enter");
     }
 
     // A render frame can be shorter than one 80 Hz tick. Latch edge
@@ -2394,6 +3614,7 @@ pub fn step_simulation_system(
     pending.fire_handgun |= cmd.pedestrian.fire_handgun;
     pending.interact_vehicle |= cmd.toggle_exit_enter;
 
+    let cam_skip_pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
     let prev_mode = sim_res.session.player_control;
     let prev_locked = sim_res.session.target_lock.locked;
     sim_res.accumulator = (sim_res.accumulator + time.delta_secs()).min(0.1);
@@ -2425,6 +3646,14 @@ pub fn step_simulation_system(
         }
         let was_driving = sim_res.session.player_control != ControlMode::OnFoot;
         let evs = sim_res.session.step(FIXED_DT, &sub_cmd);
+        {
+            let sim_mut = &mut *sim_res;
+            if let Some(rt) = sim_mut.session.mission_runtime.as_mut() {
+                sim_mut
+                    .mission_camera
+                    .sync(rt, FIXED_DT, first_substep && cam_skip_pressed);
+            }
+        }
         // Observe even short airborne or slip breaks between rendered frames.
         if let Some(assets) = vfx.as_deref() {
             sim_res.step_skids(
@@ -2433,6 +3662,18 @@ pub fn step_simulation_system(
                 &assets.skid_mat,
                 time.elapsed_secs(),
             );
+        }
+        {
+            let sim_mut = &mut *sim_res;
+            for v in &sim_mut.session.vehicles {
+                if !v.mission_hidden {
+                    for wake in v.wheel_wakes.into_iter().flatten() {
+                        if sim_mut.pending_water_wakes.len() < 32 {
+                            sim_mut.pending_water_wakes.push((wake, v.velocity));
+                        }
+                    }
+                }
+            }
         }
         if was_driving && sim_res.session.player_control == ControlMode::OnFoot {
             sim_res.prev_ped_pose = (
@@ -2446,15 +3687,22 @@ pub fn step_simulation_system(
                 ControlMode::InVehicle(id) => Some(id),
                 ControlMode::OnFoot => None,
             };
+            let sim_now = sim_res.session.sim_time;
             for ev in &evs {
                 match ev {
                     SimEvent::WeaponFired {
                         vehicle_id,
+                        class,
                         sound,
                         position,
                         projectile_id,
                         ..
                     } if Some(*vehicle_id) == p_vid || sim_res.session.is_host_bot(*vehicle_id) => {
+                        if *class == WeaponClass::Laser
+                            && !sim_res.laser_mp.allow_fire(*vehicle_id, sim_now)
+                        {
+                            continue;
+                        }
                         if let Some(pid) = projectile_id
                             && let Some(p) =
                                 sim_res.session.projectiles.iter().find(|p| p.id == *pid)
@@ -2503,7 +3751,13 @@ pub fn step_simulation_system(
                         };
                         wasm_entry::queue_outbound_mp_json(format!(
                             "{{\"type\":\"decoy\",\"is_flare\":{is_flare},\"pos\":[{:.2},{:.2},{:.2}],\"velocity\":[{:.2},{:.2},{:.2}]{}}}",
-                            position.x, position.y, position.z, velocity.x, velocity.y, velocity.z, bot_json
+                            position.x,
+                            position.y,
+                            position.z,
+                            velocity.x,
+                            velocity.y,
+                            velocity.z,
+                            bot_json
                         ));
                     }
                     SimEvent::HazardDropped {
@@ -2538,7 +3792,18 @@ pub fn step_simulation_system(
                         || sim_res.session.is_host_bot(*attacker_id))
                         && sim_res.session.remote_vehicle_ids.contains(target_id) =>
                     {
-                        let bot_json = if sim_res.session.is_host_bot(*attacker_id) {
+                        let is_bot = sim_res.session.is_host_bot(*attacker_id);
+                        if *weapon_class == WeaponClass::Laser {
+                            sim_res.laser_mp.record_damage(
+                                *attacker_id,
+                                *target_id,
+                                is_bot,
+                                *damage,
+                                sim_now,
+                            );
+                            continue;
+                        }
+                        let bot_json = if is_bot {
                             format!(",\"bot_id\":{attacker_id}")
                         } else {
                             ",\"bot_id\":null".to_string()
@@ -2569,6 +3834,17 @@ pub fn step_simulation_system(
                             "{{\"type\":\"killed\"{att_json}}}"
                         ));
                     }
+                    SimEvent::MissionResult { succeeded, quip } => {
+                        let q_json = match quip {
+                            Some(q) => {
+                                format!("\"{}\"", q.replace('\\', "\\\\").replace('"', "\\\""))
+                            }
+                            None => "null".to_string(),
+                        };
+                        wasm_entry::queue_outbound_mp_json(format!(
+                            "{{\"type\":\"mission_result\",\"succeeded\":{succeeded},\"quip\":{q_json}}}"
+                        ));
+                    }
                     SimEvent::PropBroken { prop_id, .. } => {
                         let vel = sim_res
                             .session
@@ -2585,6 +3861,18 @@ pub fn step_simulation_system(
                     }
                     _ => {}
                 }
+            }
+            for (attacker_id, target_id, is_bot, dmg) in sim_res.laser_mp.flush_due_damage(sim_now)
+            {
+                let bot_json = if is_bot {
+                    format!(",\"bot_id\":{attacker_id}")
+                } else {
+                    ",\"bot_id\":null".to_string()
+                };
+                wasm_entry::queue_outbound_mp_json(format!(
+                    "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"weapon_class\":\"laser\"{}}}",
+                    target_id, dmg, bot_json
+                ));
             }
         }
         step_events.extend(evs);
@@ -2611,7 +3899,7 @@ pub fn step_simulation_system(
         .handgun
         .advance(driver, mode, look, fired, time.delta_secs().min(0.1));
 
-    if let Some(vfx_assets) = vfx {
+    if let Some(vfx_assets) = vfx.as_deref() {
         for ev in &step_events {
             match ev {
                 SimEvent::Explosion { position, radius } => {
@@ -2791,6 +4079,7 @@ pub fn step_simulation_system(
                     }
                 }
                 SimEvent::LarsImpact { position } => {
+                    sim_res.pending_sbx_explosions.push((*position, 18.0));
                     commands.spawn((
                         ExplosionFlash {
                             age: 0.0,
@@ -2802,6 +4091,19 @@ pub fn step_simulation_system(
                         Transform::from_translation(*position + Vec3::Y * 0.4),
                         ChildOf(sim_res.arena_root),
                     ));
+                    // Towering vertical L.A.R.S. orbital strike beam column (tfx_lars.tga)
+                    commands.spawn((
+                        ExplosionFlash {
+                            age: 0.0,
+                            max_age: 1.25,
+                            max_radius: 32.0,
+                        },
+                        Mesh3d(vfx_assets.laser_beam_mesh.clone()),
+                        MeshMaterial3d(vfx_assets.lars_mat.clone()),
+                        Transform::from_translation(*position + Vec3::Y * 72.0)
+                            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                        ChildOf(sim_res.arena_root),
+                    ));
                 }
                 SimEvent::KarpoonHit { class, position } => {
                     if *class == WeaponClass::KarpoonMagma {
@@ -2811,6 +4113,66 @@ pub fn step_simulation_system(
                             4.0,
                             1.0,
                         ));
+                    }
+                    if *class == WeaponClass::KarpoonHavik {
+                        // Retail DLL 0x101af43a..0x101af470 & 0x1018929e:
+                        // 0.35 s sky-to-car jagged lightning.tga bolt (Y + 100 m down to impact)
+                        // plus a 0.7x forked side branch.
+                        let mut prev = *position + Vec3::new(0.0, 100.0, 0.0);
+                        let segs = 6usize;
+                        for seg in 1..=segs {
+                            let frac = seg as f32 / segs as f32;
+                            let jitter = if seg == segs {
+                                Vec3::ZERO
+                            } else {
+                                let ph = sim_res.session.sim_time * 31.0 + seg as f32 * 2.1;
+                                Vec3::new(ph.sin() * 3.8, 0.0, (ph * 1.37).cos() * 3.8)
+                            };
+                            let next = *position + Vec3::Y * (100.0 * (1.0 - frac)) + jitter;
+                            let delta = next - prev;
+                            let len = delta.length().max(0.5);
+                            let mid = (prev + next) * 0.5;
+                            let rot = Quat::from_rotation_arc(Vec3::Z, delta / len);
+                            commands.spawn((
+                                ParticleVfx {
+                                    velocity: Vec3::ZERO,
+                                    age: 0.0,
+                                    max_age: 0.35,
+                                    start_scale: 1.0,
+                                    end_scale: 0.35,
+                                    gravity: 0.0,
+                                },
+                                Mesh3d(vfx_assets.unit_beam_mesh.clone()),
+                                MeshMaterial3d(vfx_assets.lightning_mat.clone()),
+                                Transform::from_translation(mid)
+                                    .with_rotation(rot)
+                                    .with_scale(Vec3::new(0.65, 0.65, len)),
+                                ChildOf(sim_res.arena_root),
+                            ));
+                            if seg == 3 {
+                                let fork_end = next + Vec3::new(11.0, -24.0, -8.5);
+                                let fdelta = fork_end - next;
+                                let flen = fdelta.length().max(0.5);
+                                let frot = Quat::from_rotation_arc(Vec3::Z, fdelta / flen);
+                                commands.spawn((
+                                    ParticleVfx {
+                                        velocity: Vec3::ZERO,
+                                        age: 0.0,
+                                        max_age: 0.245,
+                                        start_scale: 0.7,
+                                        end_scale: 0.2,
+                                        gravity: 0.0,
+                                    },
+                                    Mesh3d(vfx_assets.unit_beam_mesh.clone()),
+                                    MeshMaterial3d(vfx_assets.lightning_mat.clone()),
+                                    Transform::from_translation((next + fork_end) * 0.5)
+                                        .with_rotation(frot)
+                                        .with_scale(Vec3::new(0.45, 0.45, flen)),
+                                    ChildOf(sim_res.arena_root),
+                                ));
+                            }
+                            prev = next;
+                        }
                     }
                     if *class == WeaponClass::KarpoonChip {
                         // W1: emit retail chipgas.tga noxious gas cloud around struck vehicle
@@ -2962,20 +4324,23 @@ pub fn step_simulation_system(
                                 .push((*position, shooter_rot, 2));
                         }
                         WeaponClass::Laser => {
-                            commands.spawn((
-                                ParticleVfx {
-                                    velocity: Vec3::ZERO,
-                                    age: 0.0,
-                                    max_age: 0.14,
-                                    start_scale: 0.9,
-                                    end_scale: 1.5,
-                                    gravity: 0.0,
-                                },
-                                Mesh3d(vfx_assets.billboard_mesh.clone()),
-                                MeshMaterial3d(vfx_assets.laser_flare_mat.clone()),
-                                Transform::from_translation(*position),
-                                ChildOf(sim_res.arena_root),
-                            ));
+                            let flare_now = sim_res.session.sim_time;
+                            if sim_res.laser_mp.allow_flare(*vehicle_id, flare_now) {
+                                commands.spawn((
+                                    ParticleVfx {
+                                        velocity: Vec3::ZERO,
+                                        age: 0.0,
+                                        max_age: 0.14,
+                                        start_scale: 0.9,
+                                        end_scale: 1.5,
+                                        gravity: 0.0,
+                                    },
+                                    Mesh3d(vfx_assets.billboard_mesh.clone()),
+                                    MeshMaterial3d(vfx_assets.laser_flare_mat.clone()),
+                                    Transform::from_translation(*position),
+                                    ChildOf(sim_res.arena_root),
+                                ));
+                            }
                         }
                         WeaponClass::SpecialExtinguisher => {
                             // W1: emit retail pfx_firx.tga extinguisher mist cloud around vehicle
@@ -3047,63 +4412,45 @@ pub fn step_simulation_system(
     {
         let slots = &sim_res.session.vehicle_weapons[pidx];
         let sel = sim_res.session.selected_weapon;
-        slots
-            .get(sel)
-            .filter(|w| w.ammo > 0 || w.max_ammo == 0)
-            .and_then(|w| {
+        let pick_loop = |w: &i82_sim::weapons::WeaponSlot| {
+            if w.ammo > 0 || w.max_ammo == 0 {
                 let s = w.firing_sound.to_ascii_lowercase();
                 if is_looping_weapon_wav(&s) {
-                    Some(s)
-                } else {
-                    None
+                    return Some(s);
                 }
-            })
+            }
+            None
+        };
+        slots.get(sel).and_then(pick_loop).or_else(|| {
+            if sim_res.session.weapons_grouped {
+                slots.iter().find_map(pick_loop)
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
 
     let now_secs = time.elapsed_secs();
     let frame_dt = time.delta_secs();
-    let (
-        eng_wav_opt,
-        skid_wav_opt,
-        roll_wav_opt,
-        rpm_val,
-        speed_val,
-        grounded_val,
-        eng_run_val,
-        skidding_val,
-        on_foot_val,
-    ) = if let Some(pidx) = sim_res.session.player_vehicle_index() {
-        let v = &sim_res.session.vehicles[pidx];
-        let sfc_name = sim_res
-            .session
-            .world
-            .surface_def(v.surface_index)
-            .map(|s| s.name.as_str());
-        let (skid_w, roll_w) = if v.in_water {
-            ("twatslid.wav", "twatroll.wav")
+    let tire_mix = compute_player_tire_loop_mix(&sim_res.session, audio_bank.as_deref());
+    let (eng_wav_opt, rpm_val, eng_run_val, on_foot_val) =
+        if let Some(pidx) = sim_res.session.player_vehicle_index() {
+            let v = &sim_res.session.vehicles[pidx];
+            (
+                Some(engine_wav_for_tier(
+                    v.spec.engine_tier,
+                    v.spec.engine_sound.as_deref(),
+                    v.spec.engine_perf_sound.as_deref(),
+                )),
+                v.rpm,
+                v.engine_running,
+                false,
+            )
         } else {
-            (surface_skid_wav(sfc_name), surface_roll_wav(sfc_name))
+            (None, 0.0, false, true)
         };
-        (
-            Some(engine_wav_for_tier(
-                v.spec.engine_tier,
-                v.spec.engine_sound.as_deref(),
-                v.spec.engine_perf_sound.as_deref(),
-            )),
-            Some(skid_w.to_string()),
-            Some(roll_w.to_string()),
-            v.rpm,
-            v.speed_mps,
-            v.grounded,
-            v.engine_running,
-            v.skidding,
-            false,
-        )
-    } else {
-        (None, None, None, 0.0, 0.0, false, false, false, true)
-    };
 
     // Detect mode banner announcements, internal component damage thresholds, and Hot Potato urgency beeps
     let mut extra_one_shots: Vec<(&'static str, f32, f32)> = Vec::new();
@@ -3156,7 +4503,12 @@ pub fn step_simulation_system(
         }
         let pv = &sim_res.session.vehicles[pidx];
         let now_in_water = pv.in_water;
-        if !pv_destroyed && now_in_water && !sim_res.prev_in_water && pv.speed_mps > 3.0 {
+        // Retail DLL 0x100cb610: water entry effect triggers whenever wheel speed^2 > 4.0 (including vertical drops).
+        if !pv_destroyed
+            && now_in_water
+            && !sim_res.prev_in_water
+            && pv.velocity.length_squared() > 4.0
+        {
             extra_one_shots.push(("twatimpa.wav", 0.72, 0.80));
         }
         if !pv_destroyed && pv.up().y < 0.0 && pv.speed_mps > 2.5 {
@@ -3198,7 +4550,9 @@ pub fn step_simulation_system(
                 let frac =
                     ((now_secs * 17.31 + idx as f32 * 5.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
                 *timer = es.min_interval.max(8.0) + frac * span;
-                env_periodic_wavs.push(es.file.to_ascii_lowercase());
+                if !is_unshipped_retail_asset(&es.file) {
+                    env_periodic_wavs.push(es.file.to_ascii_lowercase());
+                }
             }
         }
         // R11: Weather_Thunderstorm lightning flash + delayed bthunder.wav on m07/m15
@@ -3210,6 +4564,38 @@ pub fn step_simulation_system(
                 sim_mut.thunder_timer = 9.0 + frac * 15.0;
                 sim_mut.thunder_flash_timer = 0.16;
                 sim_mut.thunder_sound_delay = 0.55 + frac * 1.25;
+                // Retail DLL 0x1008d1d0..0x1008d2e4: spawn electric.tga storm bolt (-50 m/s vertical)
+                if let Some(vfx_assets) = vfx.as_deref() {
+                    let origin = sim_mut
+                        .session
+                        .player_vehicle_index()
+                        .map(|i| sim_mut.session.vehicles[i].position)
+                        .unwrap_or(sim_mut.session.pedestrian.position);
+                    let angle = now_secs * 1.9;
+                    let strike = origin + Vec3::new(angle.cos() * 115.0, 0.0, angle.sin() * 115.0);
+                    let ground_y = sim_mut.session.world.sample_ground(strike).height;
+                    let top = Vec3::new(strike.x, ground_y + 110.0, strike.z);
+                    let bot = Vec3::new(strike.x + 8.0, ground_y, strike.z - 6.0);
+                    let delta = bot - top;
+                    let len = delta.length().max(1.0);
+                    let rot = Quat::from_rotation_arc(Vec3::Z, delta / len);
+                    commands.spawn((
+                        ParticleVfx {
+                            velocity: Vec3::new(0.0, -50.0, 0.0),
+                            age: 0.0,
+                            max_age: 0.28,
+                            start_scale: 1.0,
+                            end_scale: 0.25,
+                            gravity: 0.0,
+                        },
+                        Mesh3d(vfx_assets.unit_beam_mesh.clone()),
+                        MeshMaterial3d(vfx_assets.electric_mat.clone()),
+                        Transform::from_translation((top + bot) * 0.5)
+                            .with_rotation(rot)
+                            .with_scale(Vec3::new(1.1, 1.1, len)),
+                        ChildOf(sim_mut.arena_root),
+                    ));
+                }
             }
             if sim_mut.thunder_sound_delay >= 0.0 {
                 sim_mut.thunder_sound_delay -= frame_dt;
@@ -3240,6 +4626,18 @@ pub fn step_simulation_system(
     }
 
     let listener_pos = sim_res.session.player_position();
+    let sticky_muted = audio_bank.as_deref().is_some_and(|b| b.muted);
+    let sticky_sfx_scale = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
+    let (sticky_wav_opt, sticky_vol_raw) = select_sticky_loop(
+        listener_pos,
+        &sim_res.sticky_sounds,
+        sticky_muted,
+        0.52 * sticky_sfx_scale,
+    );
+    let sticky_vol = sticky_wav_opt.map_or(0.0, |w| {
+        let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(w));
+        (sticky_vol_raw * mix).clamp(0.0, 1.0)
+    });
     // Use the main view (never the rear-view mirror), including look-around
     // and orbit cameras. The previous rendered frame has already been propagated.
     let listener_right = camera.single().map_or(Vec3::NEG_X, |tf| {
@@ -3254,17 +4652,9 @@ pub fn step_simulation_system(
         } else {
             (0.20 + (rpm_val / 6500.0) * 0.26) * 0.65
         };
-        let skid_vol = if muted || !skidding_val || on_foot_val {
-            0.0
-        } else {
-            0.32 * 0.65
-        };
-        let road_vol = if muted || !grounded_val || on_foot_val || speed_val < 1.5 {
-            0.0
-        } else {
-            ((speed_val / 32.0).clamp(0.0, 1.0) * 0.24) * 0.65
-        };
-        let road_pitch = (0.72 + (speed_val / 38.0).clamp(0.0, 1.0) * 0.55).clamp(0.70, 1.35);
+        let skid_vol = tire_mix.skid_vol;
+        let road_vol = tire_mix.road_vol;
+        let road_pitch = tire_mix.road_pitch;
         let weather_ambient = match sim_res.session.world.weather {
             i82_formats::ascii::WeatherKind::Thunderstorm
             | i82_formats::ascii::WeatherKind::Raining => Some("envrain2.wav".to_string()),
@@ -3276,7 +4666,11 @@ pub fn step_simulation_system(
                 .world
                 .env_sounds
                 .iter()
-                .find(|s| s.min_interval <= 0.0 && s.max_interval <= 0.0)
+                .find(|s| {
+                    s.min_interval <= 0.0
+                        && s.max_interval <= 0.0
+                        && !is_unshipped_retail_asset(&s.file)
+                })
                 .map(|s| s.file.to_ascii_lowercase())
         });
         let ambient_wav_owned = msa_loop_ambient.unwrap_or_else(|| {
@@ -3292,7 +4686,11 @@ pub fn step_simulation_system(
         };
         if !muted {
             for wav in &env_periodic_wavs {
-                wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":0.28}}"));
+                let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
+                let vol = (0.28 * mix).clamp(0.0, 1.0);
+                wasm_entry::queue_audio_event_json(format!(
+                    "{{\"wav\":\"{wav}\",\"vol\":{vol:.3}}}"
+                ));
             }
         }
         let wpn_str = if muted || on_foot_val {
@@ -3300,10 +4698,29 @@ pub fn step_simulation_system(
         } else {
             active_weapon_loop_wav.as_deref().unwrap_or("")
         };
-        let siren_vol = if muted || !sim_res.siren_active || on_foot_val {
+        let wpn_loop_vol = if wpn_str.is_empty() {
             0.0
         } else {
+            let mix = audio_bank
+                .as_deref()
+                .map_or(1.0, |b| b.volume_scale(wpn_str));
+            (0.42 * mix).clamp(0.0, 1.0)
+        };
+        let siren_vol = if muted {
+            0.0
+        } else if sim_res.siren_active && !on_foot_val {
             0.42
+        } else {
+            let mut best = 0.0_f32;
+            for v in &sim_res.session.vehicles {
+                if v.siren_on && !v.destroyed && !v.mission_hidden {
+                    let dist = v.position.distance(listener_pos);
+                    if dist < 120.0 {
+                        best = best.max(0.40 * (1.0 - dist / 120.0));
+                    }
+                }
+            }
+            best
         };
         let (fire_loop_vol, stall_loop_vol) = if muted || on_foot_val {
             (0.0_f32, 0.0_f32)
@@ -3326,23 +4743,35 @@ pub fn step_simulation_system(
             (0.0, 0.0)
         };
         let eng_name = eng_wav_opt.as_deref().unwrap_or("engxohig.wav");
-        let skid_name = skid_wav_opt.as_deref().unwrap_or("tconskid.wav");
-        let road_name = roll_wav_opt.as_deref().unwrap_or("tconroll.wav");
+        let skid_name = tire_mix.skid_wav.unwrap_or("");
+        let road_name = tire_mix.road_wav.unwrap_or("");
+        let sticky_name = sticky_wav_opt.unwrap_or("");
+        let amb_mix = audio_bank
+            .as_deref()
+            .map_or(1.0, |b| b.volume_scale(ambient_wav));
+        let ambient_vol_mixed = (ambient_vol * amb_mix).clamp(0.0, 1.0);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"muted\":{muted}}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"muted\":{muted}}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
             for ev in &step_events {
+                if let SimEvent::MissionVo { clip } = ev {
+                    wasm_entry::queue_audio_event_json(format!(
+                        "{{\"vo\":\"{clip}\",\"vol\":0.84}}"
+                    ));
+                    continue;
+                }
                 if let Some((wav, vol, min_int, ev_pos)) =
                     event_audio_cue_with_pos_opts(ev, lost_audio)
                 {
                     let (dist_scale, pan) =
                         i82_audio::event_stereo_mix(ev_pos, listener_pos, listener_right);
                     if dist_scale > 0.0 && bank.allow_one_shot(&wav, now_secs, min_int) {
+                        let vol_mix = bank.volume_scale(&wav);
                         wasm_entry::queue_audio_event_json(format!(
                             "{{\"wav\":\"{wav}\",\"vol\":{:.3},\"pan\":{pan:.3}}}",
-                            (vol * 0.65 * dist_scale).clamp(0.0, 1.0)
+                            (vol * 0.65 * dist_scale * vol_mix).clamp(0.0, 1.0)
                         ));
                     }
                 }
@@ -3447,9 +4876,10 @@ pub fn step_simulation_system(
             }
             if !prev_locked && sim_res.session.target_lock.locked {
                 if bank.allow_one_shot("clockon3.wav", now_secs, 0.30) {
-                    wasm_entry::queue_audio_event_json(
-                        "{\"wav\":\"clockon3.wav\",\"vol\":0.56}".to_string(),
-                    );
+                    let vol = (0.56 * bank.volume_scale("clockon3.wav")).clamp(0.0, 1.0);
+                    wasm_entry::queue_audio_event_json(format!(
+                        "{{\"wav\":\"clockon3.wav\",\"vol\":{vol:.3}}}"
+                    ));
                 }
             } else if sim_res.session.target_lock.lock_progress > 0.08
                 && !sim_res.session.target_lock.locked
@@ -3512,15 +4942,24 @@ pub fn step_simulation_system(
             assets,
             frame_dt,
             eng_wav_opt.as_deref(),
-            skid_wav_opt.as_deref(),
+            tire_mix,
             active_weapon_loop_wav.as_deref(),
             rpm_val,
             eng_run_val,
-            skidding_val,
             on_foot_val,
             &mut engine_sinks,
             &mut skid_sinks,
+            &mut road_noise_sinks,
             &mut weapon_loop_sinks,
+        );
+        sync_sticky_audio(
+            &mut commands,
+            bank,
+            vfs.provider.as_ref(),
+            assets,
+            sticky_wav_opt,
+            sticky_vol,
+            &mut sticky_sinks,
         );
         ensure_level_music(
             &mut commands,
@@ -3540,6 +4979,21 @@ pub fn step_simulation_system(
             listener_right,
             now_secs,
         );
+        if !sim_res.subtitles.entries.is_empty() {
+            for ev in &step_events {
+                if let SimEvent::MissionVo { clip } = ev {
+                    let key = clip
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(clip)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if let Some(caption) = sim_res.subtitles.entries.get(&key).cloned() {
+                        sim_res.session.push_feed(caption);
+                    }
+                }
+            }
+        }
         for &(wav, vol, min_int) in &extra_one_shots {
             play_one_shot(
                 &mut commands,
@@ -3552,7 +5006,6 @@ pub fn step_simulation_system(
                 min_int,
             );
         }
-        let _ = (&roll_wav_opt, speed_val, grounded_val);
         if horn_pressed {
             let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
                 let v = &sim_res.session.vehicles[pi];
@@ -3720,7 +5173,15 @@ pub fn step_simulation_system(
     }
 
     let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
-    let snap = sim_res.session.hud_snapshot();
+    let mut snap = sim_res.session.hud_snapshot();
+    apply_on_foot_scoreboard_labels(
+        &mut snap,
+        &sim_res.session.remote_pedestrians,
+        sim_res.session.local_peer_id,
+    );
+    let beacon_dist = mission_beacon_dist_m(&sim_res.session);
+    let is_scripted_mission = sim_res.session.mission_runtime.is_some()
+        && sim_res.session.mode_runtime.mode != GameMode::Race;
     if let Some(mut hud) = hud_state {
         hud.snapshot = snap;
         hud.cam_mode = sim_res.cam_mode;
@@ -3731,6 +5192,8 @@ pub fn step_simulation_system(
         hud.show_scoreboard = sim_res.show_scoreboard;
         hud.show_wireframe_map = sim_res.show_wireframe_map;
         hud.mp_status = sim_res.mp_status.clone();
+        hud.mission_beacon_dist_m = beacon_dist;
+        hud.is_scripted_mission = is_scripted_mission;
     } else {
         commands.insert_resource(HudState {
             snapshot: snap,
@@ -3746,6 +5209,8 @@ pub fn step_simulation_system(
             target_offscreen_dir: None,
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
+            mission_beacon_dist_m: beacon_dist,
+            is_scripted_mission,
         });
     }
 }
@@ -3858,7 +5323,12 @@ pub fn sync_sim_visuals_system(
     vfs: Res<ActiveVfs>,
     vfx: Option<Res<VfxAssets>>,
     mut veh_q: Query<
-        (Entity, &mut Transform, &mut SimVehicleVisual),
+        (
+            Entity,
+            &mut Transform,
+            &mut Visibility,
+            &mut SimVehicleVisual,
+        ),
         (
             Without<PedestrianVisual>,
             Without<ProjectileVisual>,
@@ -3970,13 +5440,18 @@ pub fn sync_sim_visuals_system(
     let mut respawn_mesh: Vec<(Entity, usize, bool)> = Vec::new();
     let mut veh_entity_map: HashMap<Entity, (f32, f32, [f32; 4], [bool; 4])> = HashMap::new();
     let mut seen_vids: HashMap<u32, Entity> = HashMap::new();
-    for (entity, mut tf, vis) in &mut veh_q {
+    for (entity, mut tf, mut visibility, vis) in &mut veh_q {
         if let Some((vi, v)) = sim
             .vehicles
             .iter()
             .enumerate()
             .find(|(_, v)| v.id == vis.vehicle_id)
         {
+            *visibility = if v.mission_hidden {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
             let (interp_pos, interp_rot) =
                 sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
             tf.translation = interp_pos;
@@ -3997,9 +5472,16 @@ pub fn sync_sim_visuals_system(
                         .join(",")
                 })
                 .unwrap_or_default();
+            let paint_now_ready = !vis.paint_loaded
+                && paint_override_ready_in_vfs(
+                    v.spec.paint_override.as_deref(),
+                    vfs.provider.as_ref(),
+                );
             if vis.rendered_destroyed != v.destroyed
                 || !vis.vdf_file.eq_ignore_ascii_case(&v.spec.vdf_file)
+                || !vis.cdf_file.eq_ignore_ascii_case(&v.spec.cdf_file)
                 || vis.paint_override != v.spec.paint_override
+                || paint_now_ready
                 || vis.weapon_sig != wsig
             {
                 let just_exploded = !vis.rendered_destroyed && v.destroyed;
@@ -4198,9 +5680,10 @@ pub fn sync_sim_visuals_system(
             tf.look_to(p.velocity.normalize_or(Vec3::Z), Vec3::Y);
             let sbx_name = match p.class {
                 WeaponClass::Rocket => Some("mrlfirit.sbx"),
-                // Wave 43A (A2): dedicated retail 3D IR / Radar missile meshes
-                WeaponClass::IrMissile => Some("grlirmis.sbx"),
-                WeaponClass::RadarMissile => Some("grradmis.sbx"),
+                // Retail DLL (`i82sim.unpacked.dll` string table): in-flight IR & Radar
+                // missiles use `missile1.sbx` (Body + Fins_Tail + Fins_Head + mrckflam.tga);
+                // `grlirmis.wdf`/`grradmis.wdf` mount `gmaim9.sbx`/`gmdrrdr.sbx` on the hull.
+                WeaponClass::IrMissile | WeaponClass::RadarMissile => Some("missile1.sbx"),
                 WeaponClass::Mortar => Some("mmortar1.sbx"),
                 WeaponClass::Slug => Some("mbullet3.sbx"),
                 WeaponClass::KarpoonChip
@@ -4696,6 +6179,7 @@ pub fn sync_cockpit_lamps_system(
                         i82_sim::RadarBlipKind::TroutGrey => [205, 210, 218],
                         i82_sim::RadarBlipKind::HotPotato => [255, 160, 28],
                         i82_sim::RadarBlipKind::RaceCheckpoint => [255, 240, 48],
+                        i82_sim::RadarBlipKind::MissionBeacon => [90, 255, 150],
                         i82_sim::RadarBlipKind::Enemy => [255, 52, 42],
                     };
                     (b.rel_x, b.rel_z, rgb, b.targeted)
@@ -4722,9 +6206,23 @@ pub fn sync_race_checkpoints_system(
         return;
     };
     let sim = &sim_res.session;
+    let t = time.elapsed_secs();
     let Some(race) = &sim.mode_runtime.race else {
-        for (_, _, mut vis) in &mut cp_q {
-            *vis = Visibility::Hidden;
+        if let Some(beacon) = sim.active_mission_beacon() {
+            for (marker, mut tf, mut vis) in &mut cp_q {
+                if marker.slot == 0 {
+                    *vis = Visibility::Inherited;
+                    let y = sim.world.sample_ground(beacon).height + 5.0 + (t * 2.5).sin() * 0.45;
+                    tf.translation = Vec3::new(beacon.x, y, beacon.z);
+                    tf.rotation = Quat::from_rotation_y(t * 1.8);
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+        } else {
+            for (_, _, mut vis) in &mut cp_q {
+                *vis = Visibility::Hidden;
+            }
         }
         return;
     };
@@ -4748,7 +6246,6 @@ pub fn sync_race_checkpoints_system(
     let next_after = race.checkpoints[(next_idx + 1) % race.checkpoints.len()];
     let tangent = Vec3::new(next_after.x - cp.x, 0.0, next_after.z - cp.z).normalize_or(Vec3::Z);
     let right = Vec3::new(tangent.z, 0.0, -tangent.x).normalize_or(Vec3::X);
-    let t = time.elapsed_secs();
 
     for (marker, mut tf, mut vis) in &mut cp_q {
         *vis = Visibility::Inherited;
@@ -4829,8 +6326,8 @@ pub fn sync_vehicle_lights_system(
 pub fn animate_world_props_and_uvs_system(
     time: Res<Time>,
     mut prop_q: Query<
-        (&SbxAnimatedNode, &mut Transform),
-        (With<AmbientPropAnimNode>, Without<AnimatedWater>),
+        (&SbxAnimatedNode, &AmbientPropAnimNode, &mut Transform),
+        Without<AnimatedWater>,
     >,
     uv_q: Query<&SbxUvAnim>,
     mut water_q: Query<
@@ -4844,8 +6341,12 @@ pub fn animate_world_props_and_uvs_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let t = time.elapsed_secs();
-    for (anim, mut tf) in &mut prop_q {
-        if let Some(clip) = anim.clips.first() {
+    for (anim, ambient, mut tf) in &mut prop_q {
+        if let Some(clip) = anim
+            .clips
+            .get(ambient.clip_index)
+            .or_else(|| anim.clips.first())
+        {
             let target = sample_sbx_clip(clip, t, anim.base_transform);
             tf.translation = target.translation;
             tf.rotation = target.rotation;
@@ -5315,6 +6816,137 @@ fn animate_hidden_chassis_rig_system(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn sync_bunker_visuals_system(
+    mut commands: Commands,
+    active_sim: Option<Res<ActiveSim>>,
+    vfs: Res<ActiveVfs>,
+    render_cfg: Option<Res<I82RenderConfig>>,
+    mut bunker_q: Query<(Entity, &mut Transform, &BunkerVisual)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let Some(sim_res) = active_sim else {
+        return;
+    };
+    let states = sim_res.session.bunker_visual_states();
+    if states.is_empty() {
+        return;
+    }
+    let state_map: HashMap<u32, (f32, bool)> = states
+        .into_iter()
+        .map(|(prop_id, yaw, dead)| (prop_id, (yaw, dead)))
+        .collect();
+    let mut textures: Option<TextureCache> = None;
+
+    for (entity, mut tf, bv) in &mut bunker_q {
+        let Some(&(yaw, is_dead)) = state_map.get(&bv.prop_id) else {
+            continue;
+        };
+        if !bv.rendered_destroyed {
+            tf.rotation = Quat::from_rotation_y(yaw);
+        }
+        if is_dead && !bv.rendered_destroyed {
+            let cache = textures.get_or_insert_with(|| {
+                render_cfg
+                    .as_deref()
+                    .map(TextureCache::from_config)
+                    .unwrap_or_default()
+            });
+            let hulk_tf = Transform::from_translation(bv.initial_transform.translation)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(bv.initial_transform.scale);
+            commands.entity(entity).despawn();
+            if let Ok(vdf_bytes) = vfs.provider.read_bytes(&bv.vdf_file)
+                && let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
+                && let Ok(cdf_bytes) = vfs.provider.read_bytes(&bv.cdf_file)
+                && let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes))
+            {
+                if let Ok(hulk_ent) = spawn_vehicle_with_lod(
+                    &mut commands,
+                    Some(sim_res.arena_root),
+                    hulk_tf,
+                    &vdf,
+                    &cdf,
+                    ModelLod::Hulk,
+                    vfs.provider.as_ref(),
+                    cache,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                ) {
+                    commands.entity(hulk_ent).insert(BunkerVisual {
+                        prop_id: bv.prop_id,
+                        vdf_file: bv.vdf_file.clone(),
+                        cdf_file: bv.cdf_file.clone(),
+                        initial_transform: hulk_tf,
+                        rendered_destroyed: true,
+                    });
+                }
+                if let Ok(chunks) = spawn_vehicle_chunks(
+                    &mut commands,
+                    sim_res.arena_root,
+                    hulk_tf,
+                    &cdf,
+                    None,
+                    vfs.provider.as_ref(),
+                    cache,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                ) {
+                    let floor_y = sim_res
+                        .session
+                        .world
+                        .sample_ground(hulk_tf.translation)
+                        .height;
+                    for (idx, (chunk_ent, chunk_pos)) in chunks.into_iter().enumerate() {
+                        let h = ((bv.prop_id.wrapping_mul(37) ^ (idx as u32).wrapping_mul(19))
+                            & 0xff) as f32
+                            / 255.0;
+                        let radial = (chunk_pos - hulk_tf.translation).normalize_or(Vec3::Y);
+                        commands.entity(chunk_ent).insert(FlyingDebris {
+                            velocity: radial * (6.0 + h * 8.0) + Vec3::Y * (7.5 + h * 7.0),
+                            angular_velocity: Vec3::new(
+                                (h - 0.5) * 14.0,
+                                (0.5 - h) * 12.0,
+                                (h - 0.5) * 14.0,
+                            ),
+                            age: 0.0,
+                            max_age: 3.4 + h,
+                            floor_y,
+                            emit_fire_smoke: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn sync_mission_actors_system(
+    active_sim: Option<Res<ActiveSim>>,
+    mut actors_q: Query<(&MissionActorVisual, &mut Visibility)>,
+) {
+    let Some(sim_res) = active_sim else {
+        return;
+    };
+    let Some(rt) = sim_res.session.mission_runtime.as_ref() else {
+        return;
+    };
+    for (actor, mut vis) in &mut actors_q {
+        let desired = if rt.is_hidden(&actor.name) {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *vis != desired {
+            *vis = desired;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn sync_breakable_props_system(
     mut commands: Commands,
     active_sim: Option<Res<ActiveSim>>,
@@ -5616,7 +7248,7 @@ pub fn step_flying_debris_system(
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
     time: Res<Time>,
-    active_sim: Option<Res<ActiveSim>>,
+    active_sim: Option<ResMut<ActiveSim>>,
     vfx: Option<Res<VfxAssets>>,
     mut hud_state: Option<ResMut<HudState>>,
     cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
@@ -5626,6 +7258,7 @@ pub fn step_vfx_and_extras_system(
             &mut ParticleVfx,
             &mut Transform,
             Option<&AnimatedXplna>,
+            Option<&RainStreak>,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
         ),
         Without<ScorchDecalVfx>,
@@ -5659,7 +7292,7 @@ pub fn step_vfx_and_extras_system(
         ),
     >,
     mut police_light_q: Query<
-        (&VehiclePoliceLight, &mut Visibility),
+        (&ChildOf, &VehiclePoliceLight, &mut Visibility),
         (
             Without<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
@@ -5679,7 +7312,7 @@ pub fn step_vfx_and_extras_system(
         .ok()
         .map(|(_, gtf)| gtf.to_scale_rotation_translation().1)
         .unwrap_or(Quat::IDENTITY);
-    for (e, mut p, mut tf, is_xplna, maybe_mat) in &mut part_q {
+    for (e, mut p, mut tf, is_xplna, is_rain, maybe_mat) in &mut part_q {
         p.age += dt;
         if p.age >= p.max_age {
             commands.entity(e).despawn();
@@ -5687,7 +7320,11 @@ pub fn step_vfx_and_extras_system(
         }
         p.velocity.y -= p.gravity * dt;
         tf.translation += p.velocity * dt;
-        tf.rotation = cam_rot;
+        tf.rotation = if is_rain.is_some() {
+            cam_rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+        } else {
+            cam_rot
+        };
         let t = (p.age / p.max_age).clamp(0.0, 0.999);
         tf.scale = Vec3::splat(p.start_scale + (p.end_scale - p.start_scale) * t);
         if is_xplna.is_some()
@@ -5704,9 +7341,10 @@ pub fn step_vfx_and_extras_system(
         }
     }
 
-    let Some(sim_res) = active_sim else {
+    let Some(mut sim_res) = active_sim else {
         return;
     };
+    let pending_wakes = std::mem::take(&mut sim_res.pending_water_wakes);
     let sim = &sim_res.session;
 
     let show_vpit =
@@ -5761,8 +7399,17 @@ pub fn step_vfx_and_extras_system(
         };
     }
     let red_phase = ((sim.sim_time * 6.0) as u32).is_multiple_of(2);
-    for (pl, mut vis) in &mut police_light_q {
-        *vis = if sim_res.siren_active && (pl.is_red == red_phase) {
+    for (parent, pl, mut vis) in &mut police_light_q {
+        let active = veh_vis_q
+            .get(parent.parent())
+            .ok()
+            .and_then(|(_, sv)| sim.vehicles.iter().find(|v| v.id == sv.vehicle_id))
+            .is_some_and(|v| {
+                !v.destroyed
+                    && !v.mission_hidden
+                    && (v.siren_on || (v.is_player && sim_res.siren_active))
+            });
+        *vis = if active && (pl.is_red == red_phase) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -5873,7 +7520,7 @@ pub fn step_vfx_and_extras_system(
                 let rx = (seed * 3.7).sin() * 28.0;
                 let rz = (seed * 5.3).cos() * 28.0;
                 let ry = 14.0 + (seed * 2.1).sin().abs() * 12.0;
-                commands.spawn((
+                let mut ec = commands.spawn((
                     ParticleVfx {
                         velocity: if is_snow {
                             Vec3::new((seed * 1.9).sin() * 1.6, -4.5, (seed * 2.7).cos() * 1.6)
@@ -5892,14 +7539,48 @@ pub fn step_vfx_and_extras_system(
                     } else {
                         vfx_a.rain_mat.clone()
                     }),
-                    Transform::from_translation(focus + Vec3::new(rx, ry, rz))
-                        .with_rotation(cam_rot),
+                    Transform::from_translation(focus + Vec3::new(rx, ry, rz)).with_rotation(
+                        if is_snow {
+                            cam_rot
+                        } else {
+                            cam_rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                        },
+                    ),
                     ChildOf(sim_res.arena_root),
                 ));
+                if !is_snow {
+                    ec.insert(RainStreak);
+                }
             }
         }
 
+        for (idx, (wake_pos, veh_vel)) in pending_wakes.into_iter().enumerate() {
+            // Retail DLL 0x100cb610 / 0x1019cd34: spawn per-wheel water wakes & spray on the water plane.
+            let mat = if (idx as u32 + tick_phase).is_multiple_of(2) {
+                vfx_a.water_spray_mat.clone()
+            } else {
+                vfx_a.water_wake_mat.clone()
+            };
+            commands.spawn((
+                ParticleVfx {
+                    velocity: -veh_vel * 0.12 + Vec3::Y * 3.2,
+                    age: 0.0,
+                    max_age: 0.58,
+                    start_scale: 0.55,
+                    end_scale: 2.05,
+                    gravity: 9.8,
+                },
+                Mesh3d(vfx_a.billboard_mesh.clone()),
+                MeshMaterial3d(mat),
+                Transform::from_translation(wake_pos + Vec3::Y * 0.15).with_rotation(cam_rot),
+                ChildOf(sim_res.arena_root),
+            ));
+        }
+
         for v in &sim.vehicles {
+            if v.mission_hidden {
+                continue;
+            }
             if tick_phase.is_multiple_of(4)
                 && let Some(track) = sim_res.skid_tracks.get(&v.id)
                 && let Some(sample) = track.samples.last()
@@ -6018,14 +7699,21 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(hood).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
-            } else if v.in_water && v.speed_mps > 3.0 && tick_phase.is_multiple_of(3) {
-                // Wave 43A (A2): retail tfx_watr.tga water spray + wfx_wake.tga wakes from submerged tires
-                let wake_pos =
-                    v.position - v.forward() * (v.spec.half_length * 0.7) + Vec3::Y * 0.35;
-                let mat = if tick_phase.is_multiple_of(6) {
-                    vfx_a.water_spray_mat.clone()
-                } else {
-                    vfx_a.water_wake_mat.clone()
+            } else if sim.world.particle_detail > 0.01
+                && v.in_water
+                && v.velocity.length_squared() > 4.0
+                && tick_phase.is_multiple_of(3)
+            {
+                // Retail DLL 0x100cb610 / 0x1018da5b..0x1018db70: spawn water spray/wakes and
+                // droplets (tfx_watr.tga, tfx_spry.tga, wfx_wake.tga, pfx_drop.tga) at the water
+                // plane height whenever speed^2 > 4.0.
+                let water_y = sim.world.water_level.max(v.position.y + 0.1) + 0.15;
+                let rear = v.position - v.forward() * (v.spec.half_length * 0.7);
+                let wake_pos = Vec3::new(rear.x, water_y, rear.z);
+                let mat = match (tick_phase / 3) % 3 {
+                    0 => vfx_a.water_spray_mat.clone(),
+                    1 => vfx_a.water_spry_mat.clone(),
+                    _ => vfx_a.water_wake_mat.clone(),
                 };
                 commands.spawn((
                     ParticleVfx {
@@ -6041,32 +7729,46 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(wake_pos).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
+                if v.velocity.length_squared() > 16.0 && tick_phase.is_multiple_of(6) {
+                    let side = v.right()
+                        * if (tick_phase / 6).is_multiple_of(2) {
+                            1.1
+                        } else {
+                            -1.1
+                        };
+                    commands.spawn((
+                        ParticleVfx {
+                            velocity: -v.velocity * 0.1 + side * 2.2 + Vec3::Y * 5.2,
+                            age: 0.0,
+                            max_age: 0.55,
+                            start_scale: 0.38,
+                            end_scale: 0.95,
+                            gravity: 14.0,
+                        },
+                        Mesh3d(vfx_a.billboard_mesh.clone()),
+                        MeshMaterial3d(vfx_a.water_drop_mat.clone()),
+                        Transform::from_translation(wake_pos + side * 0.5 + Vec3::Y * 0.25)
+                            .with_rotation(cam_rot),
+                        ChildOf(sim_res.arena_root),
+                    ));
+                }
             } else if v.grounded && v.speed_mps > 12.0 && tick_phase.is_multiple_of(6) {
-                // Wave 43A (A2): retail surface-specific wheel roost (tfx_dirt/gras/snow.tga)
+                // Wave 43A + 89B (DLL 0x1018da5b..0x1018db00): retail surface-specific wheel roost
+                // (tfx_dirt, tfx_ldrt, tfx_gras + pfx_leaf, tfx_snow, pfx_acid, pfx_dust).
                 let ground = sim.world.sample_ground(v.position);
                 let surf = sim
                     .world
                     .surface_def(ground.surface_index)
-                    .map(|d| d.name.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let roost_mat = if surf.contains("acid")
-                    || surf.contains("toxic")
-                    || surf.contains("slime")
-                {
-                    vfx_a.acid_spray_mat.clone()
-                } else if surf.contains("snow") || surf.contains("ice") {
-                    vfx_a.snow_roost_mat.clone()
-                } else if surf.contains("gras") || surf.contains("turf") || surf.contains("lawn") {
-                    vfx_a.grass_roost_mat.clone()
-                } else if surf.contains("dirt")
-                    || surf.contains("mud")
-                    || surf.contains("sand")
-                    || surf.contains("rock")
-                    || surf.contains("grav")
-                {
-                    vfx_a.dirt_roost_mat.clone()
-                } else {
-                    vfx_a.dust_mat.clone()
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("");
+                let roost_kind = classify_surface_roost(surf);
+                let roost_mat = match roost_kind {
+                    SurfaceRoostKind::Acid => vfx_a.acid_spray_mat.clone(),
+                    SurfaceRoostKind::Snow => vfx_a.snow_roost_mat.clone(),
+                    SurfaceRoostKind::Grass => vfx_a.grass_roost_mat.clone(),
+                    SurfaceRoostKind::LightDirt => vfx_a.light_dirt_roost_mat.clone(),
+                    SurfaceRoostKind::DarkDirt => vfx_a.dirt_roost_mat.clone(),
+                    SurfaceRoostKind::Dust => vfx_a.dust_mat.clone(),
                 };
                 let rear = v.position - v.forward() * (v.spec.half_length + 0.3) + Vec3::Y * 0.30;
                 commands.spawn((
@@ -6083,6 +7785,29 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(rear).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
+                if roost_kind == SurfaceRoostKind::Grass && tick_phase.is_multiple_of(12) {
+                    let jitter = v.right()
+                        * if (tick_phase / 12).is_multiple_of(2) {
+                            0.85
+                        } else {
+                            -0.85
+                        };
+                    commands.spawn((
+                        ParticleVfx {
+                            velocity: -v.forward() * 1.2 + jitter * 1.6 + Vec3::Y * 2.8,
+                            age: 0.0,
+                            max_age: 0.65,
+                            start_scale: 0.42,
+                            end_scale: 0.88,
+                            gravity: 5.2,
+                        },
+                        Mesh3d(vfx_a.billboard_mesh.clone()),
+                        MeshMaterial3d(vfx_a.leaf_burst_mat.clone()),
+                        Transform::from_translation(rear + jitter * 0.4 + Vec3::Y * 0.2)
+                            .with_rotation(cam_rot),
+                        ChildOf(sim_res.arena_root),
+                    ));
+                }
             }
         }
         // Flickering flames on active FirePatch ground hazards using pfx_oilfire.tga
@@ -6496,6 +8221,7 @@ pub fn process_pending_reload(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
+    mut audio_bank: Option<ResMut<I82AudioBank>>,
 ) {
     let Some(next_level) = pending.next_level.take() else {
         return;
@@ -6540,21 +8266,48 @@ pub fn process_pending_reload(
                 s.persisted_vehicle_vdf.clone(),
             )
         })
-        .unwrap_or((
-            CameraMode::Chase,
-            GameMode::CaptureTheTrout,
-            "SOLO + BOTS".to_string(),
-            None,
-            1,
-            0,
-            0,
-            0,
-            60,
-            1,
-            None,
-            None,
-            None,
-        ));
+        .unwrap_or_else(|| {
+            let low = next_level.to_ascii_lowercase();
+            let is_mission_arena = (low.starts_with('t') || low.starts_with('a'))
+                && low.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+            #[cfg(target_arch = "wasm32")]
+            let initial_mode =
+                wasm_entry::initial_mode_override(&next_level).unwrap_or(if is_mission_arena {
+                    GameMode::KillFest
+                } else {
+                    GameMode::CaptureTheTrout
+                });
+            #[cfg(not(target_arch = "wasm32"))]
+            let initial_mode = if is_mission_arena {
+                GameMode::KillFest
+            } else {
+                GameMode::CaptureTheTrout
+            };
+            (
+                CameraMode::Chase,
+                initial_mode,
+                "SOLO + BOTS".to_string(),
+                None,
+                1,
+                0,
+                0,
+                0,
+                60,
+                1,
+                None,
+                None,
+                None,
+            )
+        });
+
+    let preserved_keybindings = active_sim
+        .as_ref()
+        .map(|s| s.keybindings.clone())
+        .unwrap_or_default();
+    let preserved_particle_detail = active_sim
+        .as_ref()
+        .map(|s| s.session.world.particle_detail)
+        .unwrap_or(1.0);
 
     let (preserved_mp_ai_bots, preserved_mp_ai_difficulty, preserved_mp_is_host) = active_sim
         .as_ref()
@@ -6597,6 +8350,8 @@ pub fn process_pending_reload(
             }
             commands.insert_resource(fresh_vfx);
             new_sim.mp_status = preserved_mp;
+            new_sim.keybindings = preserved_keybindings;
+            new_sim.session.world.particle_detail = preserved_particle_detail;
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim.session.set_local_team(preserved_team);
             new_sim
@@ -6605,7 +8360,11 @@ pub fn process_pending_reload(
             new_sim
                 .session
                 .set_condition_limit(preserved_condition_limit);
-            new_sim.session.set_team_count(preserved_team_count);
+            if new_sim.session.mission_runtime.is_none()
+                && preserved_team_count != new_sim.session.match_team_count
+            {
+                new_sim.session.set_team_count(preserved_team_count);
+            }
             new_sim.persisted_time_limit_min = preserved_time_limit;
             new_sim.persisted_condition_limit = preserved_condition_limit;
             new_sim.persisted_team_count = preserved_team_count;
@@ -6625,6 +8384,7 @@ pub fn process_pending_reload(
             }
             if let Some(cnt) = preserved_solo_bots
                 && preserved_peer_id.is_none()
+                && new_sim.session.mission_runtime.is_none()
             {
                 new_sim
                     .session
@@ -6653,6 +8413,7 @@ pub fn process_pending_reload(
                 commands.entity(camera).insert(fog);
             }
             let snap = new_sim.session.hud_snapshot();
+            let beacon_dist = mission_beacon_dist_m(&new_sim.session);
             commands.insert_resource(art);
             commands.insert_resource(HudState {
                 snapshot: snap,
@@ -6668,7 +8429,13 @@ pub fn process_pending_reload(
                 target_offscreen_dir: None,
                 target_internal_frac: 1.0,
                 target_armor_frac: 1.0,
+                mission_beacon_dist_m: beacon_dist,
+                is_scripted_mission: new_sim.session.mission_runtime.is_some()
+                    && new_sim.session.mode_runtime.mode != GameMode::Race,
             });
+            if let Some(bank) = audio_bank.as_deref_mut() {
+                bank.load_vol_overrides(vfs.provider.as_ref(), &next_level);
+            }
             commands.insert_resource(new_sim);
             commands.insert_resource(summary);
         }
@@ -6767,6 +8534,27 @@ fn rear_view_viewport(size: UVec2) -> Option<Viewport> {
     })
 }
 
+/// In Interior (F1) 3D cockpit view, cvpitdef.sbx places the live 3D `G_Radar`
+/// on the upper-left and `G_weapons` in the upper-center visor; shift the mirror
+/// into the empty right-hand overhead bay so all three remain unobstructed.
+fn rear_view_viewport_for_mode(size: UVec2, cam_mode: CameraMode) -> Option<Viewport> {
+    if cam_mode != CameraMode::Interior || size.x < 480 {
+        return rear_view_viewport(size);
+    }
+    let height = (size.x / 15).min(size.y / 8);
+    if height < 8 {
+        return None;
+    }
+    let width = height * 4;
+    let margin = (size.x / 40).max(8);
+    let x = ((size.x * 61) / 100).min(size.x.saturating_sub(width + margin));
+    Some(Viewport {
+        physical_position: UVec2::new(x, (size.y / 40).max(4)),
+        physical_size: UVec2::new(width, height),
+        ..default()
+    })
+}
+
 fn rear_view_pose(sim: &ActiveSim) -> Option<Transform> {
     if sim.show_wireframe_map || !matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Chase) {
         return None;
@@ -6805,9 +8593,10 @@ fn sync_rear_view_mirror(
         fog.clone_from(main);
     }
     if enabled.0
-        && let Some(pose) = sim.as_deref().and_then(rear_view_pose)
+        && let Some(sim) = sim.as_deref()
+        && let Some(pose) = rear_view_pose(sim)
         && let Ok(window) = windows.single()
-        && let Some(viewport) = rear_view_viewport(window.physical_size())
+        && let Some(viewport) = rear_view_viewport_for_mode(window.physical_size(), sim.cam_mode)
     {
         camera.viewport = Some(viewport);
         camera.is_active = true;
@@ -6888,6 +8677,8 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             )
                 .after(step_simulation_system),
             animate_world_props_and_uvs_system.after(step_simulation_system),
+            sync_bunker_visuals_system.after(step_simulation_system),
+            sync_mission_actors_system.after(step_simulation_system),
             sync_breakable_props_system.after(step_simulation_system),
             step_flying_debris_system.after(sync_breakable_props_system),
             step_vfx_and_extras_system.after(camera_controller_system),
@@ -6911,7 +8702,7 @@ mod wasm_entry {
     use std::sync::OnceLock;
     use wasm_bindgen::prelude::*;
 
-    type ModeScoreSyncTuple = (u32, i32, u32, u32, u32, u32, u32, usize, i32, u32, u32, u32);
+    use super::ModeScoreSyncTuple;
 
     enum WasmBridgeCmd {
         SetMode(GameMode),
@@ -6919,6 +8710,7 @@ mod wasm_entry {
         ApplyCustomVdf(String),
         InvalidateOverlayAsset(String),
         SetMuted(bool),
+        SetKeybindings(String),
         SetLostFeatures(bool),
         SetRearViewMirror(bool),
         SetGraphicsOptions {
@@ -6927,6 +8719,7 @@ mod wasm_entry {
             lighting: bool,
             extended_fog: bool,
         },
+        SetParticleDetail(f32),
         SetMpStatus(String),
         SetLocalPeerId(u32),
         SetLocalTeam(i32),
@@ -6943,6 +8736,7 @@ mod wasm_entry {
             bot_count: usize,
             skill: u8,
         },
+        SetDifficultyLevel(u8),
         SetMpAiConfig {
             bot_count: u8,
             difficulty: u8,
@@ -7014,9 +8808,18 @@ mod wasm_entry {
             damage: f32,
             ttl_sec: Option<f32>,
         },
+        SetPeerConnGen {
+            peer_id: u32,
+            conn_gen: u64,
+        },
         RemoteCustomVdf {
             peer_id: u32,
+            conn_gen: u64,
             vdf_text: String,
+        },
+        ClearRemoteCustomVdf {
+            peer_id: u32,
+            conn_gen: u64,
         },
         RemoteModeSync {
             team_scores: [i32; 5],
@@ -7032,6 +8835,7 @@ mod wasm_entry {
 
     static WASM_OVERLAY: OnceLock<Arc<MemoryOverlayProvider>> = OnceLock::new();
     static WASM_NEXT_LEVEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    static WASM_REQUESTED_MODE: OnceLock<Mutex<Option<GameMode>>> = OnceLock::new();
     static WASM_BRIDGE_QUEUE: OnceLock<Mutex<Vec<WasmBridgeCmd>>> = OnceLock::new();
     static WASM_PLAYER_POSE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_OUTBOUND_MP: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -7068,8 +8872,10 @@ mod wasm_entry {
         stage: WasmLoadStage,
         pending_vehicle: Option<String>,
         pending_custom_vdf: Option<String>,
-        pending_remote_vdfs: HashMap<u32, (String, bool)>,
-        pending_broken_props: Vec<(u32, Vec3)>,
+        pending_remote_vdfs: HashMap<u32, super::PendingRemoteVdf>,
+        custom_vdf_peers: HashSet<u32>,
+        peer_conn_gens: HashMap<u32, u64>,
+        pending_mp: super::PendingMpWelcomeBuffer,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7101,6 +8907,8 @@ mod wasm_entry {
         if key.is_empty()
             || key == "user.vdf"
             || key == "none"
+            || super::is_synthetic_runtime_vdf(&key)
+            || super::is_unshipped_retail_asset(&key)
             || !loader.requested.insert(key.clone())
         {
             return;
@@ -7120,15 +8928,87 @@ mod wasm_entry {
         });
     }
 
-    fn enqueue_level_radar(loader: &mut WasmAssetLoader, level: &str) {
+    /// Enqueues a stock `.vdf` and its `.cdf` / `.sbx` / wheel / paint dependencies when absent,
+    /// returning `true` once both the `.vdf` and `.cdf` are already present in `vfs`.
+    fn enqueue_stock_vdf_deps(
+        loader: &mut WasmAssetLoader,
+        vfs: &dyn i82_vfs::VfsProvider,
+        vdf_name: &str,
+    ) -> bool {
+        let norm = vdf_name.trim().to_ascii_lowercase();
+        if norm.is_empty() || super::is_synthetic_runtime_vdf(&norm) {
+            return false;
+        }
+        let Ok(vbytes) = vfs.read_bytes(&norm) else {
+            enqueue_fetch(loader, &norm);
+            return false;
+        };
+        let Ok(parsed) = parse_vdf(&decode_i82_text(&vbytes)) else {
+            return false;
+        };
+        if let Some(p) = &parsed.paint
+            && !vfs.exists(p)
+        {
+            enqueue_fetch(loader, p);
+        }
+        let cdf = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
+            parsed.chassis.to_ascii_lowercase()
+        } else {
+            format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
+        };
+        let Ok(cbytes) = vfs.read_bytes(&cdf) else {
+            enqueue_fetch(loader, &cdf);
+            return false;
+        };
+        if let Ok(cdef) = parse_cdf(&decode_i82_text(&cbytes)) {
+            for g in &cdef.entity.geometry_files {
+                let sbx = g.to_ascii_lowercase().replace(".six", ".sbx");
+                if !vfs.exists(&sbx) {
+                    enqueue_fetch(loader, &sbx);
+                }
+            }
+            for w in &cdef.chassis.wheels {
+                let sbx = w.to_ascii_lowercase().replace(".six", ".sbx");
+                if !vfs.exists(&sbx) {
+                    enqueue_fetch(loader, &sbx);
+                }
+            }
+            if let Some(p) = &cdef.chassis.stock_paint
+                && !vfs.exists(&p.file)
+            {
+                enqueue_fetch(loader, &p.file);
+            }
+        }
+        true
+    }
+
+    fn enqueue_level_radar(
+        loader: &mut WasmAssetLoader,
+        overlay: Option<&MemoryOverlayProvider>,
+        level: &str,
+    ) {
         let stem = level
             .trim_end_matches(".msa")
             .trim_end_matches(".MSA")
             .to_ascii_lowercase();
-        enqueue_fetch(loader, &format!("{stem}.map"));
-        enqueue_fetch(loader, &format!("{stem}.tga"));
-        // R7: also try fetching custom <stem>.aim navmesh for custom arenas
-        enqueue_fetch(loader, &format!("{stem}.aim"));
+        let mut fetch_if_missing = |name: String| {
+            if overlay.is_some_and(|ov| ov.exists(&name)) {
+                return;
+            }
+            enqueue_fetch(loader, &name);
+        };
+        fetch_if_missing(format!("{stem}.map"));
+        fetch_if_missing(format!("{stem}.tga"));
+        // Note: `.aim` navmeshes are fetched from `msa.ai_mesh` during `FetchingMsa`
+        // (1:1 match across all 17 retail navmesh arenas and custom maps declaring `AI_Mesh`),
+        // avoiding spurious 404s on the 17 arenas without an `.aim` file.
+        if stem.starts_with("a0") || stem.starts_with('t') {
+            fetch_if_missing(format!("{stem}.slc"));
+            fetch_if_missing(format!("{stem}.obx"));
+        }
+        if matches!(stem.as_str(), "t01" | "t03" | "t06" | "t07" | "t16" | "t23") {
+            fetch_if_missing(format!("{stem}.vol"));
+        }
     }
 
     fn wasm_start_level_fetch(mut loader: ResMut<WasmAssetLoader>) {
@@ -7143,12 +9023,16 @@ mod wasm_entry {
         if let Some(vdf) = startup_vdf {
             enqueue_fetch(&mut loader, &vdf);
         }
-        enqueue_level_radar(&mut loader, &level_copy);
+        enqueue_level_radar(&mut loader, None, &level_copy);
         for starter in [
             "terr_sq.def",
             "sfcaudio.def",
             "simtext.txt",
+            "master.vol",
+            "DLevel.cfg",
             "ais.cfg",
+            "ais00.cfg",
+            "ais04.cfg",
             "mhakarpo.sbx",
             "fptaurus.sbx",
             "l_vshtta.sbx",
@@ -7162,6 +9046,10 @@ mod wasm_entry {
             "lars_wav.tga",
             "tfx_chip.tga",
             "tfx_havik.tga",
+            "lightning.tga",
+            "electric.tga",
+            "textbg.tga",
+            "textbg2.tga",
             "havik_fx.tga",
             "litstock.vdf",
             "camstock.vdf",
@@ -7196,8 +9084,6 @@ mod wasm_entry {
             "muzzle1.tga",
             "mdmine.sbx",
             "mrlfirit.sbx",
-            "grlirmis.sbx",
-            "grradmis.sbx",
             "missile1.sbx",
             "mmortar1.sbx",
             "anim-gmortar.sbx",
@@ -7213,9 +9099,13 @@ mod wasm_entry {
             "skid1.tga",
             "tfx_oil.tga",
             "tfx_dirt.tga",
+            "tfx_ldrt.tga",
             "tfx_gras.tga",
+            "pfx_leaf.tga",
             "tfx_snow.tga",
             "tfx_watr.tga",
+            "tfx_spry.tga",
+            "pfx_drop.tga",
             "wfx_wake.tga",
             "tfx_mgma.tga",
             "tfx_havk.tga",
@@ -7270,6 +9160,9 @@ mod wasm_entry {
             "zlogtmtr.tga",
             "zr8dt001.tga",
             "zr8dt002.tga",
+            "wpselect.tga",
+            "chckm_on.tga",
+            "chckmoff.tga",
             "wpnicon1.bmp",
             "wpnicon2.bmp",
             "shldicon.bmp",
@@ -7361,6 +9254,8 @@ mod wasm_entry {
             "tmetroll.wav",
             "tmudroll.wav",
             "twatroll.wav",
+            "tsnoroll.wav",
+            "ticeroll.wav",
             "wlmgun.wav",
             "wrockfire.wav",
             "wmisfire.wav",
@@ -7408,6 +9303,8 @@ mod wasm_entry {
             "bnitro.wav",
             "succler.wav",
             "exting.wav",
+            "mortar.wav",
+            "wpaidrop.wav",
             "h45chxxx.wav",
             "vhorn4xx.wav",
             "pintocar.wav",
@@ -7427,7 +9324,6 @@ mod wasm_entry {
             "cough.wav",
             "structo.wav",
             "whacfire.wav",
-            "trnsdmg.wav",
             "esmarx.wav",
             "btover.wav",
             "sirenon.wav",
@@ -7466,41 +9362,91 @@ mod wasm_entry {
         mut audio_bank: Option<ResMut<I82AudioBank>>,
         mut active_sim: Option<ResMut<ActiveSim>>,
     ) {
+        // Process arena switches / rematches BEFORE draining bridge commands so same-tick
+        // Welcome.broken_props defer cleanly into the newly loading arena instead of hitting
+        // the old arena and getting lost on respawn.
+        if let Some(lock) = WASM_NEXT_LEVEL.get()
+            && let Some(new_level) = lock.lock().unwrap().take()
+        {
+            loader.level = new_level.clone();
+            loader.pending_mp.on_arena_switch();
+            // R3: always walk FetchingMsa -> FetchingDependencies even when .msa is already in overlay
+            // (so dropped/room custom maps still fetch referenced stock .stf/.sbx/.tga/sky/terrain!).
+            loader.stage = WasmLoadStage::FetchingMsa;
+            let msa_name = if new_level.to_ascii_lowercase().ends_with(".msa") {
+                new_level.clone()
+            } else {
+                format!("{new_level}.msa")
+            };
+            enqueue_level_radar(&mut loader, Some(&vfs.overlay), &new_level);
+            if !vfs.overlay.exists(&msa_name) {
+                enqueue_fetch(&mut loader, &msa_name);
+            }
+        }
+
+        let sim_ready = loader.stage == WasmLoadStage::Ready
+            && pending.next_level.is_none()
+            && active_sim.is_some();
+        if sim_ready
+            && !loader.pending_mp.is_empty()
+            && let Some(sim) = active_sim.as_deref_mut()
+        {
+            let loader_mut = &mut *loader;
+            let missing_vdfs = loader_mut.pending_mp.flush_into(
+                sim,
+                vfs.provider.as_ref(),
+                &loader_mut.pending_remote_vdfs,
+                &loader_mut.custom_vdf_peers,
+            );
+            for (pid, vdf_name) in missing_vdfs {
+                let conn_gen = loader_mut.peer_conn_gens.get(&pid).copied().unwrap_or(0);
+                let sim_gen = sim.session.remote_peer_generation(pid);
+                loader_mut.pending_remote_vdfs.insert(
+                    pid,
+                    super::PendingRemoteVdf {
+                        payload: vdf_name,
+                        is_custom: false,
+                        conn_gen,
+                        sim_gen,
+                    },
+                );
+            }
+        }
+
         if let Some(q_lock) = WASM_BRIDGE_QUEUE.get() {
             let cmds: Vec<WasmBridgeCmd> = std::mem::take(&mut *q_lock.lock().unwrap());
             for c in cmds {
+                let sim_is_ready = loader.stage == WasmLoadStage::Ready
+                    && pending.next_level.is_none()
+                    && active_sim.is_some();
                 match c {
                     WasmBridgeCmd::SetMode(m) => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
-                            sim.session.set_game_mode(m);
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            if sim.session.mode_runtime.mode != m {
+                                let from_mode = sim.session.mode_runtime.mode;
+                                let was_mission = sim.session.mission_runtime.is_some();
+                                let level = sim.session.world.level_name.clone();
+                                let in_mp = sim.session.local_peer_id.is_some();
+                                sim.session.set_game_mode(m);
+                                if super::mode_switch_requires_mission_reload(
+                                    &level,
+                                    was_mission,
+                                    from_mode,
+                                    m,
+                                    in_mp,
+                                ) {
+                                    pending.next_level = Some(level);
+                                }
+                            }
+                        } else {
+                            loader.pending_mp.mode = Some(m);
                         }
                     }
                     WasmBridgeCmd::SetVehicle(vdf) => {
                         let norm = vdf.trim().to_ascii_lowercase();
-                        enqueue_fetch(&mut loader, &norm);
-                        if let Ok(bytes) = vfs.overlay.read_bytes(&norm)
-                            && let Ok(parsed) = parse_vdf(&decode_i82_text(&bytes))
-                        {
-                            let cdf = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
-                                parsed.chassis.to_ascii_lowercase()
-                            } else {
-                                format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
-                            };
-                            enqueue_fetch(&mut loader, &cdf);
-                            if let Some(p) = parsed.paint {
-                                enqueue_fetch(&mut loader, &p);
-                            }
-                            if let Ok(cbytes) = vfs.overlay.read_bytes(&cdf)
-                                && let Ok(cdef) = parse_cdf(&decode_i82_text(&cbytes))
-                            {
-                                for g in &cdef.entity.geometry_files {
-                                    enqueue_fetch(
-                                        &mut loader,
-                                        &g.to_ascii_lowercase().replace(".six", ".sbx"),
-                                    );
-                                }
-                            }
-                        }
+                        loader.pending_custom_vdf = None;
+                        let deps_ready =
+                            enqueue_stock_vdf_deps(&mut loader, vfs.provider.as_ref(), &norm);
                         if let Some(sim) = active_sim.as_deref_mut() {
                             sim.persisted_vehicle_vdf = Some(norm.clone());
                             sim.persisted_custom_vdf = None;
@@ -7508,7 +9454,7 @@ mod wasm_entry {
                         let ready_now = loader.stage == WasmLoadStage::Ready
                             && pending.next_level.is_none()
                             && *loader.in_flight.lock().unwrap() == 0
-                            && vfs.overlay.exists(&norm);
+                            && deps_ready;
                         if ready_now && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.catalog = i82_sim::weapons::WeaponCatalog::load_from_vfs(
                                 vfs.provider.as_ref(),
@@ -7525,19 +9471,37 @@ mod wasm_entry {
                             } else {
                                 format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
                             };
-                            enqueue_fetch(&mut loader, &cdf);
-                            if let Some(p) = &parsed.paint {
-                                enqueue_fetch(&mut loader, p);
+                            let mut waiting_for_assets = false;
+                            if !vfs.provider.exists(&cdf) {
+                                enqueue_fetch(&mut loader, &cdf);
+                                waiting_for_assets = true;
+                            } else if let Ok(cbytes) = vfs.provider.read_bytes(&cdf)
+                                && let Ok(cdef) = parse_cdf(&decode_i82_text(&cbytes))
+                            {
+                                for g in &cdef.entity.geometry_files {
+                                    let sbx = g.to_ascii_lowercase().replace(".six", ".sbx");
+                                    if !vfs.provider.exists(&sbx) {
+                                        enqueue_fetch(&mut loader, &sbx);
+                                        waiting_for_assets = true;
+                                    }
+                                }
                             }
-                            let applied = active_sim.as_deref_mut().is_some_and(|sim| {
-                                sim.session.catalog =
-                                    i82_sim::weapons::WeaponCatalog::load_from_vfs(
-                                        vfs.provider.as_ref(),
-                                    );
-                                sim.persisted_custom_vdf = Some(vdf_text.clone());
-                                sim.session
-                                    .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref())
-                            });
+                            if let Some(p) = &parsed.paint
+                                && !paint_override_ready_in_vfs(Some(p), vfs.provider.as_ref())
+                            {
+                                enqueue_fetch(&mut loader, p);
+                                waiting_for_assets = true;
+                            }
+                            let applied = !waiting_for_assets
+                                && active_sim.as_deref_mut().is_some_and(|sim| {
+                                    sim.session.catalog =
+                                        i82_sim::weapons::WeaponCatalog::load_from_vfs(
+                                            vfs.provider.as_ref(),
+                                        );
+                                    sim.persisted_custom_vdf = Some(vdf_text.clone());
+                                    sim.session
+                                        .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref())
+                                });
                             if !applied {
                                 loader.pending_custom_vdf = Some(vdf_text);
                             }
@@ -7561,6 +9525,11 @@ mod wasm_entry {
                     WasmBridgeCmd::SetMuted(muted) => {
                         if let Some(bank) = audio_bank.as_deref_mut() {
                             bank.muted = muted;
+                        }
+                    }
+                    WasmBridgeCmd::SetKeybindings(json) => {
+                        if let Some(sim) = active_sim.as_deref_mut() {
+                            sim.keybindings.apply_json(&json);
                         }
                     }
                     WasmBridgeCmd::SetLostFeatures(enabled) => {
@@ -7587,19 +9556,36 @@ mod wasm_entry {
                             pending.next_level = Some(loader.level.clone());
                         }
                     }
-                    WasmBridgeCmd::SetMpStatus(s) => {
+                    WasmBridgeCmd::SetParticleDetail(detail) => {
                         if let Some(sim) = active_sim.as_deref_mut() {
+                            sim.session.world.particle_detail = detail.clamp(0.0, 1.0);
+                        }
+                    }
+                    WasmBridgeCmd::SetMpStatus(s) => {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.mp_status = s;
+                        } else {
+                            loader.pending_mp.mp_status = Some(s);
                         }
                     }
                     WasmBridgeCmd::SetLocalPeerId(pid) => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if pid == 0 {
+                            loader.pending_mp.on_leave_mp();
+                            loader.pending_remote_vdfs.clear();
+                            loader.custom_vdf_peers.clear();
+                            loader.peer_conn_gens.clear();
+                        }
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.set_local_peer_id(Some(pid));
+                        } else {
+                            loader.pending_mp.local_peer_id = Some(pid);
                         }
                     }
                     WasmBridgeCmd::SetLocalTeam(team) => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.set_local_team(team);
+                        } else {
+                            loader.pending_mp.local_team = Some(team);
                         }
                     }
                     WasmBridgeCmd::SetLocalPingMs(ms) => {
@@ -7626,33 +9612,56 @@ mod wasm_entry {
                         time_limit_min,
                         potato_timer_sec,
                     } => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.persisted_time_limit_min = time_limit_min;
                             sim.persisted_potato_timer_sec = potato_timer_sec;
                             sim.session
                                 .set_match_options(time_limit_min, potato_timer_sec);
+                        } else {
+                            loader.pending_mp.match_options =
+                                Some((time_limit_min, potato_timer_sec));
                         }
                     }
                     WasmBridgeCmd::SetConditionLimit(limit) => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.persisted_condition_limit = limit;
                             sim.session.set_condition_limit(limit);
+                        } else {
+                            loader.pending_mp.condition_limit = Some(limit);
                         }
                     }
                     WasmBridgeCmd::SetTeamCount(tc) => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.persisted_team_count = tc;
-                            sim.session.set_team_count(tc);
+                            if sim.session.mission_runtime.is_none() {
+                                sim.session.set_team_count(tc);
+                            }
+                        } else {
+                            loader.pending_mp.team_count = Some(tc);
                         }
                     }
                     WasmBridgeCmd::SetSoloAiConfig { bot_count, skill } => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.persisted_ai_skill = skill;
                             sim.persisted_solo_bot_count = Some(bot_count);
                             sim.session
                                 .set_ai_skill(i82_sim::modes::AiSkill::from_u8(skill));
+                            if sim.session.mission_runtime.is_none() {
+                                sim.session
+                                    .set_solo_bot_count(bot_count, vfs.provider.as_ref());
+                            }
+                        } else {
+                            loader.pending_mp.solo_ai_config = Some((bot_count, skill));
+                        }
+                    }
+                    WasmBridgeCmd::SetDifficultyLevel(skill) => {
+                        let clamped = skill.min(2);
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            sim.persisted_ai_skill = clamped;
                             sim.session
-                                .set_solo_bot_count(bot_count, vfs.provider.as_ref());
+                                .set_ai_skill(i82_sim::modes::AiSkill::from_u8(clamped));
+                        } else {
+                            loader.pending_mp.difficulty_level = Some(clamped);
                         }
                     }
                     WasmBridgeCmd::SetMpAiConfig {
@@ -7660,13 +9669,24 @@ mod wasm_entry {
                         difficulty,
                         is_host,
                     } => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        {
+                            let loader_mut = &mut *loader;
+                            super::prune_promoted_bot_retries(
+                                bot_count,
+                                is_host,
+                                &mut loader_mut.pending_remote_vdfs,
+                                &mut loader_mut.pending_mp.peers,
+                            );
+                        }
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.set_mp_ai_config(
                                 bot_count,
                                 difficulty,
                                 is_host,
                                 vfs.provider.as_ref(),
                             );
+                        } else {
+                            loader.pending_mp.mp_ai_config = Some((bot_count, difficulty, is_host));
                         }
                     }
                     WasmBridgeCmd::RemoteBotDamage {
@@ -7701,20 +9721,31 @@ mod wasm_entry {
                         ped_grounded,
                     } => {
                         let veh_norm = vehicle.trim().to_ascii_lowercase();
-                        enqueue_fetch(&mut loader, &veh_norm);
+                        let stock_deps_ready = if !loader.custom_vdf_peers.contains(&id)
+                            && !loader
+                                .pending_remote_vdfs
+                                .get(&id)
+                                .is_some_and(|e| e.is_custom)
+                        {
+                            enqueue_stock_vdf_deps(&mut loader, vfs.provider.as_ref(), &veh_norm)
+                        } else {
+                            false
+                        };
                         if let Some(p) = &paint {
                             enqueue_fetch(&mut loader, p);
                         }
-                        if let Some(sim) = active_sim.as_deref_mut() {
-                            let need_stock_spec = sim
-                                .session
-                                .vehicles
-                                .iter()
-                                .find(|v| v.id == id)
-                                .is_none_or(|v| {
-                                    !v.spec.vdf_file.eq_ignore_ascii_case(&veh_norm)
-                                        && !v.spec.vdf_file.starts_with("remote_")
-                                });
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            let is_custom_guarded = loader.custom_vdf_peers.contains(&id)
+                                || loader
+                                    .pending_remote_vdfs
+                                    .get(&id)
+                                    .is_some_and(|e| e.is_custom);
+                            let need_stock_spec = !veh_norm.is_empty()
+                                && !super::is_synthetic_runtime_vdf(&veh_norm)
+                                && !is_custom_guarded
+                                && sim.session.vehicles.iter().find(|v| v.id == id).is_none_or(
+                                    |v| !v.spec.vdf_file.eq_ignore_ascii_case(&veh_norm),
+                                );
                             sim.session.upsert_remote_peer_state(
                                 id,
                                 name,
@@ -7731,21 +9762,55 @@ mod wasm_entry {
                                 ped_vel,
                                 ped_grounded,
                             );
-                            // M8: load named stock .vdf spec for remote peers, retrying after fetch if missing
-                            if need_stock_spec
-                                && !veh_norm.is_empty()
-                                && !loader
-                                    .pending_remote_vdfs
-                                    .get(&id)
-                                    .is_some_and(|(_, is_custom)| *is_custom)
-                                && !sim.session.try_apply_remote_vdf_by_name(
-                                    id,
-                                    &veh_norm,
-                                    vfs.provider.as_ref(),
-                                )
-                            {
-                                loader.pending_remote_vdfs.insert(id, (veh_norm, false));
+                            // M8 + Wave 86B: load named stock .vdf spec for remote peers (including
+                            // explicit custom-to-stock switches after ClearRemoteCustomVdf), retrying
+                            // after async .vdf/.cdf/.sbx fetch if missing.
+                            if need_stock_spec {
+                                if stock_deps_ready
+                                    && sim.session.try_apply_remote_vdf_by_name(
+                                        id,
+                                        &veh_norm,
+                                        vfs.provider.as_ref(),
+                                    )
+                                {
+                                    super::sync_remote_score_vehicle_name(&mut sim.session, id);
+                                } else {
+                                    let conn_gen =
+                                        loader.peer_conn_gens.get(&id).copied().unwrap_or(0);
+                                    let sim_gen = sim.session.remote_peer_generation(id);
+                                    loader.pending_remote_vdfs.insert(
+                                        id,
+                                        super::PendingRemoteVdf {
+                                            payload: veh_norm,
+                                            is_custom: false,
+                                            conn_gen,
+                                            sim_gen,
+                                        },
+                                    );
+                                }
                             }
+                        } else {
+                            // Wave 81B: defer peers/MP-bots arriving during startup or async arena switch
+                            // so Guest's newly spawned arena immediately shows Host + peers + bots on Frame 1.
+                            loader.pending_mp.peers.insert(
+                                id,
+                                super::PendingRemotePeer {
+                                    id,
+                                    name,
+                                    team,
+                                    vehicle,
+                                    paint,
+                                    pos,
+                                    rot,
+                                    vel,
+                                    destroyed,
+                                    on_foot,
+                                    ped_pos,
+                                    ped_yaw,
+                                    ped_vel,
+                                    ped_grounded,
+                                },
+                            );
                         }
                     }
                     WasmBridgeCmd::SetPeerVisuals {
@@ -7755,7 +9820,7 @@ mod wasm_entry {
                         wheel_blown,
                         ped_anim,
                     } => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.set_remote_vehicle_visuals(
                                 id,
                                 steer,
@@ -7763,6 +9828,14 @@ mod wasm_entry {
                                 wheel_blown,
                                 ped_anim,
                             );
+                            if let Some(v) = sim.session.vehicles.iter_mut().find(|v| v.id == id) {
+                                v.siren_on = (flags & 8) != 0;
+                            }
+                        } else {
+                            loader
+                                .pending_mp
+                                .peer_visuals
+                                .insert(id, (steer, flags, wheel_blown, ped_anim));
                         }
                     }
                     WasmBridgeCmd::RemoteFire {
@@ -7822,13 +9895,11 @@ mod wasm_entry {
                         }
                     }
                     WasmBridgeCmd::RemoteBreakProp { prop_id, velocity } => {
-                        if loader.stage == WasmLoadStage::Ready
-                            && let Some(sim) = active_sim.as_deref_mut()
-                        {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.apply_remote_prop_broken(prop_id, velocity);
                         } else {
                             // M3: defer broken_props received during async arena switch until new arena spawns
-                            loader.pending_broken_props.push((prop_id, velocity));
+                            loader.pending_mp.broken_props.push((prop_id, velocity));
                         }
                     }
                     WasmBridgeCmd::RemoteHazard {
@@ -7839,36 +9910,144 @@ mod wasm_entry {
                         damage,
                         ttl_sec,
                     } => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.spawn_remote_hazard_with_ttl(
                                 peer_id, kind, pos, radius, damage, ttl_sec,
                             );
+                        } else {
+                            loader.pending_mp.hazards.push(super::PendingRemoteHazard {
+                                peer_id,
+                                kind,
+                                pos,
+                                radius,
+                                damage,
+                                ttl_sec,
+                            });
                         }
                     }
-                    WasmBridgeCmd::RemoteCustomVdf { peer_id, vdf_text } => {
+                    WasmBridgeCmd::SetPeerConnGen { peer_id, conn_gen } => {
+                        let loader_mut = &mut *loader;
+                        super::advance_peer_conn_gen(
+                            peer_id,
+                            conn_gen,
+                            &mut loader_mut.peer_conn_gens,
+                            &mut loader_mut.pending_remote_vdfs,
+                            &mut loader_mut.custom_vdf_peers,
+                        );
+                    }
+                    WasmBridgeCmd::RemoteCustomVdf {
+                        peer_id,
+                        conn_gen,
+                        vdf_text,
+                    } => {
+                        let accepted = {
+                            let loader_mut = &mut *loader;
+                            super::advance_peer_conn_gen(
+                                peer_id,
+                                conn_gen,
+                                &mut loader_mut.peer_conn_gens,
+                                &mut loader_mut.pending_remote_vdfs,
+                                &mut loader_mut.custom_vdf_peers,
+                            )
+                        };
+                        if !accepted {
+                            continue;
+                        }
+                        loader.custom_vdf_peers.insert(peer_id);
+                        let mut waiting_for_cdf = false;
                         if let Ok(parsed) = parse_vdf(&vdf_text) {
                             let cdf = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
                                 parsed.chassis.to_ascii_lowercase()
                             } else {
                                 format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
                             };
-                            enqueue_fetch(&mut loader, &cdf);
+                            if !vfs.provider.exists(&cdf) {
+                                enqueue_fetch(&mut loader, &cdf);
+                                waiting_for_cdf = true;
+                            } else if let Ok(cbytes) = vfs.provider.read_bytes(&cdf)
+                                && let Ok(cdef) = parse_cdf(&decode_i82_text(&cbytes))
+                            {
+                                for g in &cdef.entity.geometry_files {
+                                    let sbx = g.to_ascii_lowercase().replace(".six", ".sbx");
+                                    if !vfs.provider.exists(&sbx) {
+                                        enqueue_fetch(&mut loader, &sbx);
+                                    }
+                                }
+                            }
                             if let Some(p) = &parsed.paint {
                                 enqueue_fetch(&mut loader, p);
                             }
                         }
-                        let applied = active_sim.as_deref_mut().is_some_and(|sim| {
-                            sim.session.set_remote_custom_vdf(
-                                peer_id,
-                                &vdf_text,
-                                vfs.provider.as_ref(),
-                            )
-                        });
+                        let applied = sim_is_ready
+                            && !waiting_for_cdf
+                            && active_sim.as_deref_mut().is_some_and(|sim| {
+                                if sim.session.catalog.by_id.len() < 42 {
+                                    sim.session.catalog =
+                                        i82_sim::weapons::WeaponCatalog::load_from_vfs(
+                                            vfs.provider.as_ref(),
+                                        );
+                                }
+                                let ok = sim.session.set_remote_custom_vdf(
+                                    peer_id,
+                                    &vdf_text,
+                                    vfs.provider.as_ref(),
+                                );
+                                if ok {
+                                    super::sync_remote_score_vehicle_name(
+                                        &mut sim.session,
+                                        peer_id,
+                                    );
+                                }
+                                ok
+                            });
                         if applied {
                             loader.pending_remote_vdfs.remove(&peer_id);
                         } else {
-                            // M8: hold pending custom VDF and retry once CDF/assets arrive
-                            loader.pending_remote_vdfs.insert(peer_id, (vdf_text, true));
+                            // M8: hold pending custom VDF and retry once arena & CDF/assets arrive
+                            let effective_gen = if conn_gen != 0 {
+                                conn_gen
+                            } else {
+                                loader.peer_conn_gens.get(&peer_id).copied().unwrap_or(0)
+                            };
+                            let sim_gen = if sim_is_ready {
+                                active_sim
+                                    .as_deref()
+                                    .and_then(|s| s.session.remote_peer_generation(peer_id))
+                            } else {
+                                None
+                            };
+                            loader.pending_remote_vdfs.insert(
+                                peer_id,
+                                super::PendingRemoteVdf {
+                                    payload: vdf_text,
+                                    is_custom: true,
+                                    conn_gen: effective_gen,
+                                    sim_gen,
+                                },
+                            );
+                        }
+                    }
+                    WasmBridgeCmd::ClearRemoteCustomVdf { peer_id, conn_gen } => {
+                        let accepted = {
+                            let loader_mut = &mut *loader;
+                            super::advance_peer_conn_gen(
+                                peer_id,
+                                conn_gen,
+                                &mut loader_mut.peer_conn_gens,
+                                &mut loader_mut.pending_remote_vdfs,
+                                &mut loader_mut.custom_vdf_peers,
+                            )
+                        };
+                        if !accepted {
+                            continue;
+                        }
+                        loader.custom_vdf_peers.remove(&peer_id);
+                        if loader
+                            .pending_remote_vdfs
+                            .get(&peer_id)
+                            .is_some_and(|e| e.is_custom)
+                        {
+                            loader.pending_remote_vdfs.remove(&peer_id);
                         }
                     }
                     WasmBridgeCmd::RemoteModeSync {
@@ -7880,7 +10059,7 @@ mod wasm_entry {
                         match_time,
                         scores,
                     } => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.apply_authoritative_mode_sync(
                                 team_scores,
                                 &trouts,
@@ -7890,10 +10069,23 @@ mod wasm_entry {
                                 match_time,
                                 &scores,
                             );
+                        } else {
+                            loader.pending_mp.mode_sync = Some(super::PendingModeSync {
+                                team_scores,
+                                trouts,
+                                potato_carrier,
+                                potato_timer,
+                                match_over,
+                                match_time,
+                                scores,
+                            });
                         }
                     }
                     WasmBridgeCmd::RemovePeer(id) => {
-                        if let Some(sim) = active_sim.as_deref_mut() {
+                        loader.pending_mp.remove_peer(id);
+                        loader.pending_remote_vdfs.remove(&id);
+                        loader.custom_vdf_peers.remove(&id);
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.remove_remote_vehicle(id);
                         }
                     }
@@ -7972,7 +10164,8 @@ mod wasm_entry {
                     let v = &sim.session.vehicles[pidx];
                     let f: u8 = (if v.braking { 1 } else { 0 })
                         | (if v.headlights_on { 2 } else { 0 })
-                        | (if v.no2_timer > 0.0 { 4 } else { 0 });
+                        | (if v.no2_timer > 0.0 { 4 } else { 0 })
+                        | (if v.siren_on || sim.siren_active { 8 } else { 0 });
                     let mut wb: u8 = 0;
                     for (wi, &b) in v.wheel_blown.iter().enumerate() {
                         if b {
@@ -7993,7 +10186,8 @@ mod wasm_entry {
                 } else if let Some(v) = sim.session.vehicles.first() {
                     let f: u8 = (if v.braking { 1 } else { 0 })
                         | (if v.headlights_on { 2 } else { 0 })
-                        | (if v.no2_timer > 0.0 { 4 } else { 0 });
+                        | (if v.no2_timer > 0.0 { 4 } else { 0 })
+                        | (if v.siren_on || sim.siren_active { 8 } else { 0 });
                     let mut wb: u8 = 0;
                     for (wi, &b) in v.wheel_blown.iter().enumerate() {
                         if b {
@@ -8059,24 +10253,6 @@ mod wasm_entry {
                 bots_json
             );
             *pose_lock.lock().unwrap() = json;
-        }
-
-        if let Some(lock) = WASM_NEXT_LEVEL.get()
-            && let Some(new_level) = lock.lock().unwrap().take()
-        {
-            loader.level = new_level.clone();
-            // R3: always walk FetchingMsa -> FetchingDependencies even when .msa is already in overlay
-            // (so dropped/room custom maps still fetch referenced stock .stf/.sbx/.tga/sky/terrain!).
-            loader.stage = WasmLoadStage::FetchingMsa;
-            let msa_name = if new_level.to_ascii_lowercase().ends_with(".msa") {
-                new_level.clone()
-            } else {
-                format!("{new_level}.msa")
-            };
-            enqueue_level_radar(&mut loader, &new_level);
-            if !vfs.overlay.exists(&msa_name) {
-                enqueue_fetch(&mut loader, &msa_name);
-            }
         }
 
         let arrived: Vec<(String, Vec<u8>)> = {
@@ -8159,6 +10335,16 @@ mod wasm_entry {
                 } else {
                     format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
                 };
+                if let Some(p) = &parsed.paint {
+                    let pn = p.trim().to_ascii_lowercase();
+                    if !pn.is_empty()
+                        && !is_unshipped_retail_asset(&pn)
+                        && !vfs.overlay.exists(&pn)
+                        && !loader.requested.contains(&pn)
+                    {
+                        missing_deps.push(pn);
+                    }
+                }
                 if !vfs.overlay.exists(&cdf_name) && !loader.requested.contains(&cdf_name) {
                     missing_deps.push(cdf_name.clone());
                 } else if let Ok(cbytes) = vfs.overlay.read_bytes(&cdf_name)
@@ -8183,38 +10369,101 @@ mod wasm_entry {
             sim.session.set_player_vehicle(&vdf, vfs.provider.as_ref());
         }
         if loader.stage == WasmLoadStage::Ready
-            && let Some(vdf_text) = loader.pending_custom_vdf.take()
+            && pending.next_level.is_none()
+            && let Some(vdf_text) = loader.pending_custom_vdf.clone()
             && let Some(sim) = active_sim.as_deref_mut()
         {
+            let mut missing_deps = Vec::new();
+            if let Ok(parsed) = parse_vdf(&vdf_text) {
+                let cdf_name = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                    parsed.chassis.to_ascii_lowercase()
+                } else {
+                    format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
+                };
+                if !vfs.overlay.exists(&cdf_name) && !loader.requested.contains(&cdf_name) {
+                    missing_deps.push(cdf_name.clone());
+                } else if let Ok(cbytes) = vfs.overlay.read_bytes(&cdf_name)
+                    && let Ok(cdef) = parse_cdf(&decode_i82_text(&cbytes))
+                {
+                    for g in &cdef.entity.geometry_files {
+                        let sbx = g.to_ascii_lowercase().replace(".six", ".sbx");
+                        if !vfs.overlay.exists(&sbx) && !loader.requested.contains(&sbx) {
+                            missing_deps.push(sbx);
+                        }
+                    }
+                }
+                if let Some(p) = &parsed.paint {
+                    let pn = p.trim().to_ascii_lowercase();
+                    if !pn.is_empty()
+                        && !is_unshipped_retail_asset(&pn)
+                        && !vfs.overlay.exists(&pn)
+                        && !loader.requested.contains(&pn)
+                    {
+                        missing_deps.push(pn);
+                    }
+                }
+            }
+            if !missing_deps.is_empty() {
+                for dep in missing_deps {
+                    enqueue_fetch(&mut loader, &dep);
+                }
+                return;
+            }
+            loader.pending_custom_vdf = None;
+            sim.session.catalog =
+                i82_sim::weapons::WeaponCatalog::load_from_vfs(vfs.provider.as_ref());
+            sim.persisted_custom_vdf = Some(vdf_text.clone());
             sim.session
                 .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref());
         }
         if loader.stage == WasmLoadStage::Ready
             && pending.next_level.is_none()
-            && !loader.pending_broken_props.is_empty()
+            && !loader.pending_mp.is_empty()
             && let Some(sim) = active_sim.as_deref_mut()
         {
-            for (prop_id, velocity) in std::mem::take(&mut loader.pending_broken_props) {
-                sim.session.apply_remote_prop_broken(prop_id, velocity);
+            let loader_mut = &mut *loader;
+            let missing_vdfs = loader_mut.pending_mp.flush_into(
+                sim,
+                vfs.provider.as_ref(),
+                &loader_mut.pending_remote_vdfs,
+                &loader_mut.custom_vdf_peers,
+            );
+            for (pid, vdf_name) in missing_vdfs {
+                let conn_gen = loader_mut.peer_conn_gens.get(&pid).copied().unwrap_or(0);
+                let sim_gen = sim.session.remote_peer_generation(pid);
+                loader_mut.pending_remote_vdfs.insert(
+                    pid,
+                    super::PendingRemoteVdf {
+                        payload: vdf_name,
+                        is_custom: false,
+                        conn_gen,
+                        sim_gen,
+                    },
+                );
             }
         }
         if loader.stage == WasmLoadStage::Ready
+            && pending.next_level.is_none()
             && !loader.pending_remote_vdfs.is_empty()
             && let Some(sim) = active_sim.as_deref_mut()
         {
-            let pending_map = std::mem::take(&mut loader.pending_remote_vdfs);
-            for (pid, (payload, is_custom)) in pending_map {
-                let ok = if is_custom {
-                    sim.session
-                        .set_remote_custom_vdf(pid, &payload, vfs.provider.as_ref())
-                } else {
-                    sim.session
-                        .try_apply_remote_vdf_by_name(pid, &payload, vfs.provider.as_ref())
-                };
-                if !ok && sim.session.vehicles.iter().any(|v| v.id == pid) {
-                    loader.pending_remote_vdfs.insert(pid, (payload, is_custom));
-                }
-            }
+            let mut pending_remote = std::mem::take(&mut loader.pending_remote_vdfs);
+            let custom_peers = std::mem::take(&mut loader.custom_vdf_peers);
+            let peer_gens = std::mem::take(&mut loader.peer_conn_gens);
+            let pending_mp_peers = std::mem::take(&mut loader.pending_mp.peers);
+            super::drain_pending_remote_vdfs(
+                &mut sim.session,
+                vfs.provider.as_ref(),
+                &mut pending_remote,
+                &custom_peers,
+                &peer_gens,
+                &pending_mp_peers,
+                |vdf_name| enqueue_stock_vdf_deps(&mut loader, vfs.provider.as_ref(), vdf_name),
+            );
+            loader.pending_mp.peers = pending_mp_peers;
+            loader.peer_conn_gens = peer_gens;
+            loader.custom_vdf_peers = custom_peers;
+            loader.pending_remote_vdfs = pending_remote;
         }
 
         let msa_name = if loader.level.to_ascii_lowercase().ends_with(".msa") {
@@ -8225,6 +10474,7 @@ mod wasm_entry {
 
         match loader.stage {
             WasmLoadStage::FetchingMsa => {
+                super::prune_old_arena_bound_retries(&mut loader.pending_remote_vdfs);
                 if let Ok(bytes) = vfs.overlay.read_bytes(&msa_name)
                     && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
                 {
@@ -8238,6 +10488,14 @@ mod wasm_entry {
                     if !msa.world.reflection_map.is_empty() {
                         enqueue_fetch(&mut loader, &msa.world.reflection_map);
                     }
+                    if !msa.world.underground_reflection_map.is_empty() {
+                        enqueue_fetch(&mut loader, &msa.world.underground_reflection_map);
+                    }
+                    for es in &msa.env_sounds {
+                        if !es.file.trim().is_empty() && !is_unshipped_retail_asset(&es.file) {
+                            enqueue_fetch(&mut loader, &es.file);
+                        }
+                    }
                     if let Some(aim) = msa.ai_mesh.as_deref() {
                         enqueue_fetch(&mut loader, aim);
                     }
@@ -8246,6 +10504,11 @@ mod wasm_entry {
                     }
                     for obj in &msa.objects {
                         enqueue_fetch(&mut loader, &obj.file);
+                        for ss in obj.sticky_sounds() {
+                            if !is_unshipped_retail_asset(&ss.file) {
+                                enqueue_fetch(&mut loader, &ss.file);
+                            }
+                        }
                     }
                     loader.stage = WasmLoadStage::FetchingDependencies;
                 }
@@ -8367,7 +10630,10 @@ mod wasm_entry {
 
     #[wasm_bindgen]
     pub fn set_game_mode(mode: &str) {
-        push_bridge_cmd(WasmBridgeCmd::SetMode(GameMode::from_str_lossy(mode)));
+        let parsed = GameMode::from_str_lossy(mode);
+        let lock = WASM_REQUESTED_MODE.get_or_init(|| Mutex::new(None));
+        *lock.lock().unwrap() = Some(parsed);
+        push_bridge_cmd(WasmBridgeCmd::SetMode(parsed));
     }
 
     #[wasm_bindgen]
@@ -8394,6 +10660,11 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn set_keybindings_json(json: &str) {
+        push_bridge_cmd(WasmBridgeCmd::SetKeybindings(json.to_string()));
+    }
+
+    #[wasm_bindgen]
     pub fn set_lost_features_mode(enabled: bool) {
         push_bridge_cmd(WasmBridgeCmd::SetLostFeatures(enabled));
     }
@@ -8416,6 +10687,11 @@ mod wasm_entry {
             lighting,
             extended_fog,
         });
+    }
+
+    #[wasm_bindgen]
+    pub fn set_particle_detail(detail: f32) {
+        push_bridge_cmd(WasmBridgeCmd::SetParticleDetail(detail));
     }
 
     #[wasm_bindgen]
@@ -8484,6 +10760,11 @@ mod wasm_entry {
             bot_count: bot_count as usize,
             skill,
         });
+    }
+
+    #[wasm_bindgen]
+    pub fn set_difficulty_level(skill: u8) {
+        push_bridge_cmd(WasmBridgeCmd::SetDifficultyLevel(skill.min(2)));
     }
 
     #[wasm_bindgen]
@@ -8750,13 +11031,64 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn set_remote_peer_conn_gen(peer_id: u32, conn_gen: f64) {
+        let gen_u64 = if conn_gen.is_finite() && conn_gen > 0.0 {
+            conn_gen as u64
+        } else {
+            0
+        };
+        push_bridge_cmd(WasmBridgeCmd::SetPeerConnGen {
+            peer_id,
+            conn_gen: gen_u64,
+        });
+    }
+
+    #[wasm_bindgen]
     pub fn apply_remote_custom_vdf(peer_id: u32, vdf_text: &str) {
         if !vdf_text.trim().is_empty() {
             push_bridge_cmd(WasmBridgeCmd::RemoteCustomVdf {
                 peer_id,
+                conn_gen: 0,
                 vdf_text: vdf_text.to_string(),
             });
         }
+    }
+
+    #[wasm_bindgen]
+    pub fn apply_remote_custom_vdf_gen(peer_id: u32, conn_gen: f64, vdf_text: &str) {
+        if !vdf_text.trim().is_empty() {
+            let gen_u64 = if conn_gen.is_finite() && conn_gen > 0.0 {
+                conn_gen as u64
+            } else {
+                0
+            };
+            push_bridge_cmd(WasmBridgeCmd::RemoteCustomVdf {
+                peer_id,
+                conn_gen: gen_u64,
+                vdf_text: vdf_text.to_string(),
+            });
+        }
+    }
+
+    #[wasm_bindgen]
+    pub fn clear_remote_custom_vdf(peer_id: u32) {
+        push_bridge_cmd(WasmBridgeCmd::ClearRemoteCustomVdf {
+            peer_id,
+            conn_gen: 0,
+        });
+    }
+
+    #[wasm_bindgen]
+    pub fn clear_remote_custom_vdf_gen(peer_id: u32, conn_gen: f64) {
+        let gen_u64 = if conn_gen.is_finite() && conn_gen > 0.0 {
+            conn_gen as u64
+        } else {
+            0
+        };
+        push_bridge_cmd(WasmBridgeCmd::ClearRemoteCustomVdf {
+            peer_id,
+            conn_gen: gen_u64,
+        });
     }
 
     #[wasm_bindgen]
@@ -8844,11 +11176,22 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::RemovePeer(id));
     }
 
+    pub(super) fn initial_mode_override(_level: &str) -> Option<GameMode> {
+        if let Some(lock) = WASM_REQUESTED_MODE.get()
+            && let Some(m) = *lock.lock().unwrap()
+        {
+            return Some(m);
+        }
+        query_param("mode").map(|m| GameMode::from_str_lossy(&m))
+    }
+
     #[wasm_bindgen(start)]
     pub fn wasm_main() {
         console_error_panic_hook::set_once();
 
-        let level = query_param("level").unwrap_or_else(|| "m10".to_string());
+        let level = query_param("level")
+            .or_else(|| query_param("arena"))
+            .unwrap_or_else(|| "m10".to_string());
         let base_url = origin_base_url();
 
         let overlay = Arc::new(MemoryOverlayProvider::new());
@@ -8904,10 +11247,18 @@ mod wasm_entry {
             }),
             pending_custom_vdf: None,
             pending_remote_vdfs: HashMap::new(),
-            pending_broken_props: Vec::new(),
+            custom_vdf_peers: HashSet::new(),
+            peer_conn_gens: HashMap::new(),
+            pending_mp: super::PendingMpWelcomeBuffer::default(),
         })
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
-        .add_systems(Update, fade_skid_ribbons.after(step_simulation_system))
+        .add_systems(
+            Update,
+            (
+                fade_skid_ribbons.after(step_simulation_system),
+                sync_mission_actors_system.after(step_simulation_system),
+            ),
+        )
         .add_systems(
             Update,
             (
@@ -8930,6 +11281,7 @@ mod wasm_entry {
                 )
                     .after(step_simulation_system),
                 animate_world_props_and_uvs_system.after(step_simulation_system),
+                sync_bunker_visuals_system.after(step_simulation_system),
                 sync_breakable_props_system.after(step_simulation_system),
                 step_flying_debris_system.after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
@@ -9079,9 +11431,9 @@ mod tests {
             assert_eq!(mesh.count_vertices(), 66);
             let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
             assert_eq!(indices.len(), 192);
-            for (i, quad) in indices.chunks_exact(6).enumerate() {
+            for (i, quad) in indices.as_chunks::<6>().0.iter().enumerate() {
                 let a = i * 2;
-                assert_eq!(quad, [a, a + 1, a + 2, a + 2, a + 1, a + 3]);
+                assert_eq!(*quad, [a, a + 1, a + 2, a + 2, a + 1, a + 3]);
             }
         }
         let full = pair.mesh(0);
@@ -9194,6 +11546,16 @@ mod tests {
             assert!(pos.y >= 4 && pos.y + size.y < h);
         }
         assert!(rear_view_viewport(UVec2::ZERO).is_none());
+
+        // Wave 76: Interior 3D cockpit places the mirror in the right overhead visor bay,
+        // leaving the center 3D G_weapons display unobstructed.
+        for (w, h) in [(1280, 720), (1920, 1080), (3440, 1440)] {
+            let vp = rear_view_viewport_for_mode(UVec2::new(w, h), CameraMode::Interior).unwrap();
+            assert_eq!(vp.physical_size.x, 4 * vp.physical_size.y);
+            assert!(vp.physical_position.x >= (w * 60) / 100);
+            assert!(vp.physical_position.x + vp.physical_size.x < w);
+            assert!(vp.physical_position.y + vp.physical_size.y < h);
+        }
     }
 
     #[test]
@@ -9214,5 +11576,2512 @@ mod tests {
         assert!(remote.phase < 0.02 && remote.recoil.is_none());
         remote.advance(6, Vec3::ZERO, 0.0, 0.01);
         assert_eq!(remote.clip, 15);
+    }
+
+    #[test]
+    fn wave59_keybindings_json_roundtrip_and_file_persistence() {
+        let kb = KeyBindings {
+            accelerate: KeyCode::ArrowUp,
+            fire: KeyCode::KeyF,
+            exit_enter: KeyCode::KeyE,
+            map: KeyCode::Tab,
+            ..Default::default()
+        };
+        let json = kb.to_json();
+        let mut parsed = KeyBindings::default();
+        parsed.apply_json(&json);
+        assert_eq!(parsed.accelerate, KeyCode::ArrowUp);
+        assert_eq!(parsed.fire, KeyCode::KeyF);
+        assert_eq!(parsed.exit_enter, KeyCode::KeyE);
+        assert_eq!(parsed.map, KeyCode::Tab);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp = std::env::temp_dir().join("open82_wave59_bindings_test.json");
+            kb.save_to_file(&tmp).expect("save bindings_open82.json");
+            let loaded = KeyBindings::load_from_file(&tmp).expect("load bindings_open82.json");
+            let _ = std::fs::remove_file(&tmp);
+            assert_eq!(loaded.accelerate, KeyCode::ArrowUp);
+            assert_eq!(loaded.fire, KeyCode::KeyF);
+            assert_eq!(loaded.exit_enter, KeyCode::KeyE);
+            assert_eq!(loaded.map, KeyCode::Tab);
+        }
+    }
+
+    #[test]
+    fn wave67_mission_camera_host_acks_handles_interruption_and_skip() {
+        use i82_formats::mrm::{MrmBounds, MrmTerrain};
+        use i82_formats::slc::{
+            ObxObjectives, SlcInstruction, SlcOpcode, SlcScript, SlcThreadInit,
+        };
+        use i82_sim::mission::{MissionRuntime, MissionWorldView};
+        use i82_sim::pedestrian::{ControlMode, PedestrianState};
+        use i82_sim::world::SimWorld;
+
+        let make_script = |with_interrupt: bool| {
+            use SlcOpcode::*;
+            let ops: Vec<(SlcOpcode, i32)> = if with_interrupt {
+                vec![
+                    (CallBuiltin, 0), // camTransDir -> gen 1
+                    (YieldJump, 2),
+                    (CallBuiltin, 1), // camTransObj -> interrupts with gen 2
+                    (YieldJump, 4),
+                    (CallBuiltin, 2), // isCamDone
+                    (JumpIfFalse, 4),
+                    (YieldJump, 6),
+                ]
+            } else {
+                vec![
+                    (CallBuiltin, 0), // camTransDir -> gen 1
+                    (YieldJump, 2),
+                    (CallBuiltin, 2), // isCamDone
+                    (JumpIfFalse, 2),
+                    (YieldJump, 4),
+                ]
+            };
+            SlcScript {
+                commands: ["camTransDir", "camTransObj", "isCamDone"]
+                    .map(String::from)
+                    .into(),
+                objects: vec![],
+                strings: vec![],
+                paths: vec![],
+                globals: vec![],
+                threads: vec![SlcThreadInit {
+                    initial_pc: 0,
+                    param_count: 0,
+                    initial_slots: vec![],
+                }],
+                instructions: ops
+                    .into_iter()
+                    .map(|(op, arg)| SlcInstruction {
+                        opcode: op as i32,
+                        arg,
+                    })
+                    .collect(),
+            }
+        };
+
+        let terrain = MrmTerrain {
+            version: 1,
+            bounds: MrmBounds {
+                x0: 0,
+                z0: 0,
+                x1: 4096,
+                z1: 4096,
+            },
+            textures: vec![],
+            tiles: vec![],
+            normal_count: 0,
+            normal_table: vec![],
+            splines: vec![],
+            spline_flags: vec![],
+        };
+        let world = SimWorld::from_arena(
+            "flat",
+            &Default::default(),
+            terrain,
+            &MemoryOverlayProvider::new(),
+        );
+        let mut ped = PedestrianState::default();
+        let mut control = ControlMode::InVehicle(0);
+        let mut vehicles = Vec::new();
+        let mut view = MissionWorldView {
+            vehicles: &mut vehicles,
+            world: &world,
+            pedestrian: &mut ped,
+            control: &mut control,
+            sim_time: 0.0,
+            difficulty: i82_sim::modes::AiSkill::Medium,
+            any_keypress: false,
+            recent_attacks: &[],
+        };
+
+        // 1) Timed completion with mid-hold interruption resets hold timer for newer generation.
+        let mut rt = MissionRuntime::new(make_script(true), ObxObjectives::default());
+        rt.set_camera_callbacks(true);
+        let mut host = MissionCameraHost::default();
+        let _ = rt.step(&mut view, 0.05);
+        let first = rt.pending_camera_transition().expect("camTransDir pending");
+        assert!(host.sync(&mut rt, 0.5, false).is_none());
+        assert_eq!(host.active_generation, Some(first));
+        // Next step interrupts with camTransObj -> new generation replaces first.
+        let _ = rt.step(&mut view, 0.05);
+        let second = rt.pending_camera_transition().expect("camTransObj pending");
+        assert_ne!(first, second);
+        // 0.35s would have expired first (0.5 + 0.35 >= 0.75), but must NOT complete second yet.
+        assert!(host.sync(&mut rt, 0.35, false).is_none());
+        assert_eq!(host.active_generation, Some(second));
+        assert_eq!(rt.pending_camera_transition(), Some(second));
+        // Remaining 0.45s completes second cleanly.
+        assert_eq!(host.sync(&mut rt, 0.45, false), Some(second));
+        assert!(rt.pending_camera_transition().is_none());
+
+        // 2) Explicit Space/Enter skip completes immediately on the first tick.
+        let mut rt_skip = MissionRuntime::new(make_script(false), ObxObjectives::default());
+        rt_skip.set_camera_callbacks(true);
+        let mut host_skip = MissionCameraHost::default();
+        let _ = rt_skip.step(&mut view, 0.05);
+        let gen_id = rt_skip
+            .pending_camera_transition()
+            .expect("camTransDir pending");
+        assert_eq!(host_skip.sync(&mut rt_skip, 0.0125, true), Some(gen_id));
+        assert!(rt_skip.pending_camera_transition().is_none());
+    }
+
+    #[test]
+    fn wave68_chase_camera_pulls_in_front_of_obstructing_wall_and_a02_canopy() {
+        use i82_formats::mrm::{MrmBounds, MrmTerrain};
+        use i82_sim::world::{SimWorld, SolidBoxCollider};
+
+        let terrain = MrmTerrain {
+            version: 1,
+            bounds: MrmBounds {
+                x0: 0,
+                z0: 0,
+                x1: 4096,
+                z1: 4096,
+            },
+            textures: vec![],
+            tiles: vec![],
+            normal_count: 0,
+            normal_table: vec![],
+            splines: vec![],
+            spline_flags: vec![],
+        };
+        let mut world = SimWorld::from_arena(
+            "flat",
+            &Default::default(),
+            terrain,
+            &MemoryOverlayProvider::new(),
+        );
+        // Solid wall 4 m behind the car along -Z, extending from y=0..6 m.
+        world.box_colliders.push(SolidBoxCollider {
+            center: Vec3::new(100.0, 3.0, 96.0),
+            half_extents: Vec3::new(6.0, 3.0, 0.6),
+            rotation: Quat::IDENTITY,
+            inv_rotation: Quat::IDENTITY,
+            bounding_radius_xz: 6.1,
+        });
+        let pivot = Vec3::new(100.0, 1.5, 100.0);
+        let desired = Vec3::new(100.0, 3.0, 91.5);
+        let clamped = clamp_camera_against_world(&world, pivot, desired);
+        assert!(
+            clamped.z > 96.6,
+            "chase camera must pull strictly in front of the obstructing wall at z=96.6, got {clamped:?}"
+        );
+
+        // If local game data is available, verify a02's spawn camera clears the awning behind spawn.
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if game_dir.exists()
+            && let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir)
+            && let Ok(msa_bytes) = vfs.read_bytes("a02.msa")
+            && let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes))
+            && let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file)
+            && let Ok(mrm) = MrmTerrain::parse(&mrm_bytes)
+        {
+            let sim = SimSession::from_arena_with_mode(
+                "a02.msa",
+                &msa,
+                mrm,
+                &vfs,
+                Some("a02car.vdf"),
+                i82_sim::modes::GameMode::KillFest,
+                true,
+            );
+            let v = &sim.vehicles[0];
+            let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+            let fwd = (v.rotation * Vec3::Z).normalize_or(Vec3::Z);
+            let desired = pivot - fwd * 8.0 + Vec3::Y * 2.4;
+            let clamped = clamp_camera_against_world(&sim.world, pivot, desired);
+            assert!(
+                sim.world
+                    .resolve_horizontal_collision(clamped, 0.45, 0.85)
+                    .is_none(),
+                "a02 clamped chase camera eye must not lie inside any building/canopy collider"
+            );
+        }
+    }
+
+    #[test]
+    fn wave68_client_t17_camera_host_replay_and_live_teleport_beacon() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("t17.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut sim = SimSession::from_arena_with_mode(
+            "t17.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            true,
+        );
+        sim.mission_runtime
+            .as_mut()
+            .expect("t17 mission runtime")
+            .set_camera_callbacks(true);
+        let mut host = MissionCameraHost::default();
+        let mut acked_gens = Vec::new();
+        let mut saw_beacon = false;
+        let ufo_idx = sim.vehicles.iter().position(|v| {
+            v.mission_driver.as_deref() == Some("ALEXUFO")
+                || v.spec.name.eq_ignore_ascii_case("ALEXUFO")
+        });
+        for t in 0..4500 {
+            let mut cmd = i82_sim::PlayerCommand::default();
+            // t17 starts on foot; once the intro allows boarding, walk to vehicles[0] and tap [X]
+            // near the door so the script launches the Solarzano UFO encounter and reveals Objective 1.
+            if sim.player_control == ControlMode::OnFoot && !acked_gens.is_empty() {
+                let d = (sim.vehicles[0].position - sim.pedestrian.position).with_y(0.0);
+                cmd.pedestrian.turn_yaw = (d.x.atan2(d.z) - sim.pedestrian.yaw) / i82_sim::FIXED_DT;
+                cmd.pedestrian.move_forward = if d.length() > 2.2 { 1.0 } else { 0.0 };
+                cmd.pedestrian.sprint = true;
+                cmd.toggle_exit_enter = d.length() < 4.5 && t % 8 == 0;
+            }
+            let _ = sim.step(i82_sim::FIXED_DT, &cmd);
+            if let Some(rt) = sim.mission_runtime.as_mut()
+                && let Some(g) = host.sync(rt, i82_sim::FIXED_DT, false)
+            {
+                acked_gens.push(g);
+            }
+            if let Some(beacon) = sim.active_mission_beacon() {
+                saw_beacon = true;
+                assert!(beacon.length() > 10.0 && beacon.is_finite());
+                if let Some(ui) = ufo_idx {
+                    assert!(
+                        beacon.distance(sim.vehicles[ui].position) < 25.0,
+                        "t17 initial mission beacon must track live ALEXUFO target position"
+                    );
+                }
+                if !acked_gens.is_empty() && sim.player_control != ControlMode::OnFoot {
+                    break;
+                }
+            }
+        }
+        assert!(
+            !acked_gens.is_empty(),
+            "MissionCameraHost must acknowledge t17 intro camera transition via delayed timer"
+        );
+        assert!(
+            sim.player_control != ControlMode::OnFoot,
+            "Taurus must walk over and board vehicles[0] during t17 replay"
+        );
+        assert!(
+            saw_beacon,
+            "t17 must expose a live active mission beacon tracking ALEXUFO after boarding"
+        );
+    }
+
+    #[test]
+    fn wave71_unshipped_retail_assets_guarded_and_all_other_msa_deps_exist_in_vfs() {
+        assert!(is_unshipped_retail_asset("bdesertc.wav"));
+        assert!(is_unshipped_retail_asset("ASEWERAM.WAV"));
+        assert!(is_unshipped_retail_asset("cccameo1.tga"));
+        assert!(is_unshipped_retail_asset("ctpanam1.tga"));
+        assert!(is_unshipped_retail_asset("bvpitdef.sbx"));
+        assert!(is_unshipped_retail_asset("a_mitnt2.sbx"));
+        assert!(!is_unshipped_retail_asset("adesertd.wav"));
+
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let mut checked_arenas = 0usize;
+        let mut checked_env_sounds = 0usize;
+        for name in vfs.list_files() {
+            if !name.to_ascii_lowercase().ends_with(".msa") {
+                continue;
+            }
+            let Ok(bytes) = vfs.read_bytes(&name) else {
+                continue;
+            };
+            let Ok(msa) = parse_msa(&decode_i82_text(&bytes)) else {
+                continue;
+            };
+            checked_arenas += 1;
+            for es in &msa.env_sounds {
+                let file = es.file.trim();
+                if file.is_empty() || is_unshipped_retail_asset(file) {
+                    continue;
+                }
+                assert!(
+                    vfs.exists(file),
+                    "Wave 71B: retail {name} env_sound {file} missing from VFS (would 404 in browser)"
+                );
+                checked_env_sounds += 1;
+            }
+        }
+        assert!(
+            checked_arenas >= 34,
+            "expected >= 34 retail .msa arenas, checked {checked_arenas}"
+        );
+        assert!(
+            checked_env_sounds >= 10,
+            "expected >= 10 shipped .msa env_sounds verified, checked {checked_env_sounds}"
+        );
+    }
+
+    #[test]
+    fn wave74_race_restart_and_return_to_tape1_reload_parity() {
+        // Switching a01 between Race and KillFest in solo requires a clean reload so
+        // MissionRuntime + on-foot spawn match the target mode; m10 and MP rooms do not.
+        assert!(mode_switch_requires_mission_reload(
+            "a01.msa",
+            false,
+            GameMode::Race,
+            GameMode::KillFest,
+            false
+        ));
+        assert!(mode_switch_requires_mission_reload(
+            "a01.msa",
+            true,
+            GameMode::KillFest,
+            GameMode::Race,
+            false
+        ));
+        assert!(!mode_switch_requires_mission_reload(
+            "a01.msa",
+            false,
+            GameMode::Race,
+            GameMode::Race,
+            false
+        ));
+        assert!(!mode_switch_requires_mission_reload(
+            "m10.msa",
+            false,
+            GameMode::Race,
+            GameMode::KillFest,
+            false
+        ));
+        assert!(!mode_switch_requires_mission_reload(
+            "a01.msa",
+            false,
+            GameMode::Race,
+            GameMode::KillFest,
+            true
+        ));
+
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("a01.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm_race1) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let Ok(mrm_race2) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let Ok(mrm_tape1) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+
+        // 1) Initial a01 Race session: in vehicle, Race runtime active, no MissionRuntime.
+        let mut race_sim = SimSession::from_arena_with_mode(
+            "a01.msa",
+            &msa,
+            mrm_race1,
+            &vfs,
+            None,
+            GameMode::Race,
+            true,
+        );
+        assert!(race_sim.mission_runtime.is_none());
+        assert!(race_sim.mode_runtime.race.is_some());
+        assert!(matches!(race_sim.player_control, ControlMode::InVehicle(_)));
+        for _ in 0..40 {
+            let _ = race_sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+
+        // 2) Restart Race on a01: fresh Race runtime, still InVehicle, still no MissionRuntime.
+        let restarted = SimSession::from_arena_with_mode(
+            "a01.msa",
+            &msa,
+            mrm_race2,
+            &vfs,
+            None,
+            GameMode::Race,
+            true,
+        );
+        assert!(restarted.mission_runtime.is_none());
+        assert!(restarted.mode_runtime.race.is_some());
+        assert!(matches!(
+            restarted.player_control,
+            ControlMode::InVehicle(_)
+        ));
+        assert_eq!(restarted.sim_time, 0.0);
+
+        // 3) Return to Training Tape 1 (a01 KillFest): MissionRuntime restored & OnFoot beside USERcar.
+        let tape1 = SimSession::from_arena_with_mode(
+            "a01.msa",
+            &msa,
+            mrm_tape1,
+            &vfs,
+            None,
+            GameMode::KillFest,
+            true,
+        );
+        assert!(tape1.mission_runtime.is_some());
+        assert!(tape1.mode_runtime.race.is_none());
+        assert_eq!(tape1.player_control, ControlMode::OnFoot);
+    }
+
+    #[test]
+    fn wave77_paint_loaded_tracks_late_vfs_arrival() {
+        let overlay = i82_vfs::MemoryOverlayProvider::new();
+        assert!(paint_override_ready_in_vfs(None, &overlay));
+        assert!(paint_override_ready_in_vfs(Some(""), &overlay));
+        assert!(
+            paint_override_ready_in_vfs(Some("cccameo1.tga"), &overlay),
+            "unshipped retail paint refs must not loop waiting forever"
+        );
+        assert!(
+            !paint_override_ready_in_vfs(Some("colight2.tga"), &overlay),
+            "alt paint not yet downloaded must report not ready so visuals re-mesh on arrival"
+        );
+        overlay.insert("colight2.tga", vec![0u8; 32]);
+        assert!(paint_override_ready_in_vfs(Some("colight2.tga"), &overlay));
+    }
+
+    #[test]
+    fn wave81_synthetic_vdf_names_skip_http_fetch() {
+        assert!(is_synthetic_runtime_vdf("custom_preconfig a.vdf"));
+        assert!(is_synthetic_runtime_vdf("CUSTOM_MYCAR.VDF"));
+        assert!(is_synthetic_runtime_vdf("remote_107.vdf"));
+        assert!(!is_synthetic_runtime_vdf("litstock.vdf"));
+        assert!(!is_synthetic_runtime_vdf("cusstock.vdf"));
+        assert!(!is_synthetic_runtime_vdf("custom_map.msa"));
+    }
+
+    #[test]
+    fn wave81_pending_mp_welcome_buffer_replays_peers_and_bots_after_arena_switch() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            true,
+        );
+
+        let mut buf = PendingMpWelcomeBuffer {
+            local_peer_id: Some(101),
+            local_team: Some(0),
+            team_count: Some(0),
+            mp_ai_config: Some((2, 1, false)),
+            mp_status: Some("MP: Wave81 Golf MP (2 | 12ms)".to_string()),
+            ..Default::default()
+        };
+        buf.peers.insert(
+            100,
+            PendingRemotePeer {
+                id: 100,
+                name: "HostDriver".to_string(),
+                team: 0,
+                vehicle: "custom_preconfig a.vdf".to_string(),
+                paint: None,
+                pos: Vec3::new(2040.0, 20.0, 2040.0),
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::new(2040.0, 20.0, 2040.0),
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        buf.peers.insert(
+            1001,
+            PendingRemotePeer {
+                id: 1001,
+                name: "Stubbs".to_string(),
+                team: 0,
+                vehicle: "litstock.vdf".to_string(),
+                paint: None,
+                pos: Vec3::new(2060.0, 20.0, 2040.0),
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::new(2060.0, 20.0, 2040.0),
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        buf.peers.insert(
+            102,
+            PendingRemotePeer {
+                id: 102,
+                name: "Leaver".to_string(),
+                team: 0,
+                vehicle: "litstock.vdf".to_string(),
+                paint: None,
+                pos: Vec3::ZERO,
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::ZERO,
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        buf.remove_peer(102);
+        buf.peer_visuals.insert(100, (0.0, 8, 0, 0));
+
+        let missing = buf.flush_into_session(&mut session, &vfs, &HashMap::new(), &HashSet::new());
+        assert!(buf.is_empty());
+        assert!(
+            missing.is_empty(),
+            "synthetic custom_preconfig a.vdf must not queue a stock HTTP VDF fetch: {missing:?}"
+        );
+        assert_eq!(session.local_peer_id, Some(101));
+        let snap = session.hud_snapshot();
+        let names: Vec<&str> = snap.scores.iter().map(|r| r.player_name.as_str()).collect();
+        assert!(
+            names.contains(&"HostDriver"),
+            "Host missing from Guest scoreboard: {names:?}"
+        );
+        assert!(
+            names.contains(&"Stubbs"),
+            "MP Bot missing from Guest scoreboard: {names:?}"
+        );
+        assert!(
+            !names.contains(&"Leaver"),
+            "Removed peer ghost-spawned: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("Greens-Queen")),
+            "Parked golf cart leaked into Guest scoreboard: {names:?}"
+        );
+        assert!(
+            session
+                .vehicles
+                .iter()
+                .find(|v| v.id == 100)
+                .is_some_and(|v| v.siren_on),
+            "buffered peer visual siren flag must replay on flush"
+        );
+    }
+
+    #[test]
+    fn wave81_pending_mp_welcome_buffer_clears_on_leave_and_arena_switch() {
+        let mut buf = PendingMpWelcomeBuffer::default();
+        buf.peers.insert(
+            1,
+            PendingRemotePeer {
+                id: 1,
+                name: "Host".to_string(),
+                team: 0,
+                vehicle: "litstock.vdf".to_string(),
+                paint: None,
+                pos: Vec3::ZERO,
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::ZERO,
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        buf.broken_props.push((7, Vec3::Y));
+        buf.hazards.push(PendingRemoteHazard {
+            peer_id: 1,
+            kind: i82_sim::weapons::HazardKind::OilSlick,
+            pos: Vec3::ZERO,
+            radius: 3.0,
+            damage: 0.0,
+            ttl_sec: Some(10.0),
+        });
+        buf.on_arena_switch();
+        assert!(buf.broken_props.is_empty());
+        assert!(buf.hazards.is_empty());
+        assert!(buf.peers.contains_key(&1));
+
+        buf.on_leave_mp();
+        assert!(buf.peers.is_empty());
+        assert!(buf.peer_visuals.is_empty());
+    }
+
+    #[test]
+    fn wave82_remote_vdf_updates_scoreboard_vehicle_name_and_cdf_remesh_trigger() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        session.set_local_peer_id(Some(101));
+
+        // Simulate Guest upserting two MP bots before their stock VDF/CDF assets finish downloading:
+        // initial upsert falls back to clightng.cdf / Lightning display name while storing vdf_file.
+        session.upsert_remote_peer_state(
+            1000,
+            "Stubbs".to_string(),
+            0,
+            "clystock.vdf".to_string(),
+            None,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        session.upsert_remote_peer_state(
+            1001,
+            "The A Group".to_string(),
+            0,
+            "panstock.vdf".to_string(),
+            None,
+            Vec3::new(2060.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2060.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        let initial_cdf_stubbs = session
+            .vehicles
+            .iter()
+            .find(|v| v.id == 1000)
+            .expect("Stubbs vehicle")
+            .spec
+            .cdf_file
+            .clone();
+
+        // Once stock VDF+CDF arrive, apply & sync scoreboard names.
+        assert!(session.try_apply_remote_vdf_by_name(1000, "clystock.vdf", &vfs));
+        sync_remote_score_vehicle_name(&mut session, 1000);
+        assert!(session.try_apply_remote_vdf_by_name(1001, "panstock.vdf", &vfs));
+        sync_remote_score_vehicle_name(&mut session, 1001);
+
+        let updated_cdf_stubbs = session
+            .vehicles
+            .iter()
+            .find(|v| v.id == 1000)
+            .expect("Stubbs vehicle")
+            .spec
+            .cdf_file
+            .clone();
+        assert_ne!(
+            initial_cdf_stubbs.to_ascii_lowercase(),
+            updated_cdf_stubbs.to_ascii_lowercase(),
+            "late VDF/CDF load must change cdf_file so SimVehicleVisual triggers 3D re-mesh"
+        );
+
+        let snap = session.hud_snapshot();
+        let stubbs_row = snap
+            .scores
+            .iter()
+            .find(|r| r.player_name == "Stubbs")
+            .expect("Stubbs row");
+        let agroup_row = snap
+            .scores
+            .iter()
+            .find(|r| r.player_name == "The A Group")
+            .expect("The A Group row");
+        assert!(
+            stubbs_row.vehicle_name.contains("Clydesdale"),
+            "Stubbs scoreboard vehicle_name must update to Phaedra Clydesdale, got {:?}",
+            stubbs_row.vehicle_name
+        );
+        assert!(
+            agroup_row.vehicle_name.contains("Pan Am"),
+            "The A Group scoreboard vehicle_name must update to Potomac Pan Am, got {:?}",
+            agroup_row.vehicle_name
+        );
+    }
+
+    #[test]
+    fn wave85_custom_vdf_peers_guard_prevents_stock_vdf_weapon_clobber() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        session.set_local_peer_id(Some(101));
+
+        let custom_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tVariant_Name = Preconfig A
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+\tWeapons {
+\t\tTop {
+\t\t\tName = Rocket_Launcher
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t\tTop {
+\t\t\tName = Heavy_Machine_Gun
+\t\t\tX = 2
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+        let mut custom_peers = HashSet::new();
+        custom_peers.insert(100);
+        let mut buf = PendingMpWelcomeBuffer::default();
+        buf.peers.insert(
+            100,
+            PendingRemotePeer {
+                id: 100,
+                name: "GrantHost".to_string(),
+                team: 0,
+                vehicle: "litstock.vdf".to_string(),
+                paint: Some("lit02.tga".to_string()),
+                pos: Vec3::new(2040.0, 20.0, 2040.0),
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::new(2040.0, 20.0, 2040.0),
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        let missing = buf.flush_into_session(&mut session, &vfs, &HashMap::new(), &custom_peers);
+        assert!(
+            missing.is_empty(),
+            "peer in custom_vdf_peers must not queue stock litstock.vdf overwrite: {missing:?}"
+        );
+        assert!(session.set_remote_custom_vdf(100, custom_vdf, &vfs));
+        let host_idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("host vehicle");
+        assert_eq!(
+            session.vehicle_weapons[host_idx].len(),
+            2,
+            "Host's custom roof weapons must remain mounted on Guest"
+        );
+        assert_eq!(
+            session.vehicles[host_idx].spec.paint_override.as_deref(),
+            Some("lit02.tga")
+        );
+    }
+
+    #[test]
+    fn wave86_custom_to_stock_peer_switch_replaces_remote_vdf_after_clear() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        session.set_local_peer_id(Some(101));
+
+        let custom_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tVariant_Name = Preconfig A
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+\tWeapons {
+\t\tTop {
+\t\t\tName = Rocket_Launcher
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t\tTop {
+\t\t\tName = Heavy_Machine_Gun
+\t\t\tX = 2
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+        // Start Host with custom Lightning + lit02.tga + 2 roof weapons
+        let mut custom_peers = HashSet::new();
+        custom_peers.insert(100);
+        let mut buf = PendingMpWelcomeBuffer::default();
+        buf.peers.insert(
+            100,
+            PendingRemotePeer {
+                id: 100,
+                name: "GrantHost".to_string(),
+                team: 0,
+                vehicle: "litstock.vdf".to_string(),
+                paint: Some("lit02.tga".to_string()),
+                pos: Vec3::new(2040.0, 20.0, 2040.0),
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::new(2040.0, 20.0, 2040.0),
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        buf.flush_into_session(&mut session, &vfs, &HashMap::new(), &custom_peers);
+        assert!(session.set_remote_custom_vdf(100, custom_vdf, &vfs));
+        let host_idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("host vehicle");
+        assert_eq!(session.vehicles[host_idx].spec.cdf_file, "colightn.cdf");
+        assert_eq!(
+            session.vehicles[host_idx].spec.paint_override.as_deref(),
+            Some("lit02.tga")
+        );
+        assert_eq!(session.vehicle_weapons[host_idx].len(), 2);
+
+        // Now Host switches to stock Bus (ClearRemoteCustomVdf removes 100 from custom_peers)
+        custom_peers.clear();
+        let mut stock_buf = PendingMpWelcomeBuffer::default();
+        stock_buf.peers.insert(
+            100,
+            PendingRemotePeer {
+                id: 100,
+                name: "GrantHost".to_string(),
+                team: 0,
+                vehicle: "busstock.vdf".to_string(),
+                paint: None,
+                pos: Vec3::new(2040.0, 20.0, 2040.0),
+                rot: Quat::IDENTITY,
+                vel: Vec3::ZERO,
+                destroyed: false,
+                on_foot: false,
+                ped_pos: Vec3::new(2040.0, 20.0, 2040.0),
+                ped_yaw: 0.0,
+                ped_vel: Vec3::ZERO,
+                ped_grounded: true,
+            },
+        );
+        let missing =
+            stock_buf.flush_into_session(&mut session, &vfs, &HashMap::new(), &custom_peers);
+        assert!(missing.is_empty(), "busstock.vdf exists in retail VFS");
+        let host_idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("host vehicle");
+        assert_eq!(session.vehicles[host_idx].spec.vdf_file, "busstock.vdf");
+        assert_eq!(session.vehicles[host_idx].spec.cdf_file, "cxbusn.cdf");
+        assert_eq!(
+            session.vehicles[host_idx].spec.paint_override, None,
+            "stale lit02.tga paint must be cleared on stock switch"
+        );
+        assert_eq!(session.vehicles[host_idx].spec.name, "'82 Moth Dudehauler");
+        let row = session
+            .mode_runtime
+            .scores
+            .iter()
+            .find(|r| r.vehicle_id == 100)
+            .expect("host score row");
+        assert_eq!(row.vehicle_name, "'82 Moth Dudehauler");
+    }
+
+    #[test]
+    fn wave87_out_of_order_custom_vdf_and_remote_on_foot_scoreboard_label() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        session.set_local_peer_id(Some(101));
+
+        let custom_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tVariant_Name = Preconfig A
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+\tWeapons {
+\t\tTop {
+\t\t\tName = Rocket_Launcher
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t\tTop {
+\t\t\tName = Heavy_Machine_Gun
+\t\t\tX = 2
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+        // 1) Out-of-order: RemoteCustomVdf arrives BEFORE peer 100's first UpsertPeer.
+        let mut custom_peers = HashSet::new();
+        custom_peers.insert(100);
+        let mut peer_gens: HashMap<u32, u64> = HashMap::new();
+        peer_gens.insert(100, 1);
+        let mut pending_remote: HashMap<u32, PendingRemoteVdf> = HashMap::new();
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: custom_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 1,
+                sim_gen: None,
+            },
+        );
+        let empty_mp_peers: HashMap<u32, PendingRemotePeer> = HashMap::new();
+
+        drain_pending_remote_vdfs(
+            &mut session,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &empty_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(
+            pending_remote.contains_key(&100),
+            "out-of-order RemoteCustomVdf arriving before UpsertPeer must not be dropped"
+        );
+
+        // 2) Now UpsertPeer spawns peer 100 on foot, then drain mounts custom VDF cleanly.
+        session.upsert_remote_peer_state(
+            100,
+            "GrantHost".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            Some("lit02.tga".to_string()),
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            true,
+            Vec3::new(2042.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        drain_pending_remote_vdfs(
+            &mut session,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &empty_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(pending_remote.is_empty());
+        let host_idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("host vehicle");
+        assert_eq!(session.vehicle_weapons[host_idx].len(), 2);
+        assert_eq!(
+            session.vehicles[host_idx].spec.paint_override.as_deref(),
+            Some("lit02.tga")
+        );
+
+        // Retail simtext.txt #92: remote on-foot peer shows "None" in scoreboard Vehicle column.
+        let mut snap = session.hud_snapshot();
+        apply_on_foot_scoreboard_labels(
+            &mut snap,
+            &session.remote_pedestrians,
+            session.local_peer_id,
+        );
+        let on_foot_row = snap
+            .scores
+            .iter()
+            .find(|r| r.vehicle_id == 100)
+            .expect("peer 100 score row");
+        assert_eq!(on_foot_row.vehicle_name, "None");
+
+        // 3) Peer 100 disconnects and reconnects in stock busstock.vdf (conn_gen advances to 2).
+        session.remove_remote_vehicle(100);
+        assert!(advance_peer_conn_gen(
+            100,
+            2,
+            &mut peer_gens,
+            &mut pending_remote,
+            &mut custom_peers,
+        ));
+        session.upsert_remote_peer_state(
+            100,
+            "GrantHost".to_string(),
+            0,
+            "busstock.vdf".to_string(),
+            None,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: "busstock.vdf".to_string(),
+                is_custom: false,
+                conn_gen: 2,
+                sim_gen: session.remote_peer_generation(100),
+            },
+        );
+        drain_pending_remote_vdfs(
+            &mut session,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &empty_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(pending_remote.is_empty());
+        let host_idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("reconnected host vehicle");
+        assert_eq!(session.vehicles[host_idx].spec.cdf_file, "cxbusn.cdf");
+        assert_eq!(session.vehicles[host_idx].spec.paint_override, None);
+        let mut snap2 = session.hud_snapshot();
+        apply_on_foot_scoreboard_labels(
+            &mut snap2,
+            &session.remote_pedestrians,
+            session.local_peer_id,
+        );
+        let in_bus_row = snap2
+            .scores
+            .iter()
+            .find(|r| r.vehicle_id == 100)
+            .expect("reconnected score row");
+        assert_eq!(in_bus_row.vehicle_name, "'82 Moth Dudehauler");
+
+        // Wave 94B: local MP player stepping on foot also shows "None" (#92).
+        assert!(session.force_exit_to_pedestrian());
+        let mut snap3 = session.hud_snapshot();
+        apply_on_foot_scoreboard_labels(
+            &mut snap3,
+            &session.remote_pedestrians,
+            session.local_peer_id,
+        );
+        let local_on_foot_row = snap3
+            .scores
+            .iter()
+            .find(|r| r.vehicle_id == 1 || Some(r.vehicle_id) == session.local_peer_id)
+            .expect("local MP score row");
+        assert_eq!(local_on_foot_row.vehicle_name, "None");
+    }
+
+    #[test]
+    fn wave88_stale_same_id_vdf_callback_from_prior_conn_gen_is_rejected() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        session.set_local_peer_id(Some(101));
+
+        let stale_custom_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tVariant_Name = Stale Old Connection
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+\tWeapons {
+\t\tTop {
+\t\t\tName = Rocket_Launcher
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+        let mut peer_gens: HashMap<u32, u64> = HashMap::new();
+        let mut pending_remote: HashMap<u32, PendingRemoteVdf> = HashMap::new();
+        let mut custom_peers: HashSet<u32> = HashSet::new();
+        let empty_mp_peers: HashMap<u32, PendingRemotePeer> = HashMap::new();
+
+        // Connection gen 10 queues a custom VDF, then peer 100 reconnects under gen 11 as stock Bus.
+        assert!(advance_peer_conn_gen(
+            100,
+            10,
+            &mut peer_gens,
+            &mut pending_remote,
+            &mut custom_peers,
+        ));
+        custom_peers.insert(100);
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: stale_custom_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 10,
+                sim_gen: None,
+            },
+        );
+
+        // New connection on same peer_id 100 with gen 11 immediately purges gen 10 state.
+        assert!(advance_peer_conn_gen(
+            100,
+            11,
+            &mut peer_gens,
+            &mut pending_remote,
+            &mut custom_peers,
+        ));
+        assert!(pending_remote.is_empty());
+        assert!(!custom_peers.contains(&100));
+
+        session.upsert_remote_peer_state(
+            100,
+            "BusRejoin".to_string(),
+            0,
+            "busstock.vdf".to_string(),
+            None,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        assert!(session.try_apply_remote_vdf_by_name(100, "busstock.vdf", &vfs));
+
+        // Stale delayed callback from gen 10 must be rejected both at advance_peer_conn_gen
+        // and inside drain_pending_remote_vdfs!
+        assert!(!advance_peer_conn_gen(
+            100,
+            10,
+            &mut peer_gens,
+            &mut pending_remote,
+            &mut custom_peers,
+        ));
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: stale_custom_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 10,
+                sim_gen: None,
+            },
+        );
+        drain_pending_remote_vdfs(
+            &mut session,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &empty_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(
+            pending_remote.is_empty(),
+            "stale gen 10 entry must be dropped"
+        );
+        let idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("peer 100 vehicle");
+        assert_eq!(session.vehicles[idx].spec.cdf_file, "cxbusn.cdf");
+        assert_eq!(session.vehicles[idx].spec.paint_override, None);
+        assert!(session.vehicle_weapons[idx].is_empty());
+    }
+
+    #[test]
+    fn wave89_sim_generation_mismatch_and_retail_surface_vfx_textures() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        // 1) All 4 DLL-verified retail particle textures (0x1018da5b..0x1018db70) exist in VFS
+        for tex in [
+            "tfx_ldrt.tga",
+            "tfx_spry.tga",
+            "pfx_leaf.tga",
+            "pfx_drop.tga",
+        ] {
+            assert!(
+                vfs.exists(tex),
+                "retail DLL particle texture {tex} must exist in VFS"
+            );
+        }
+        assert_eq!(classify_surface_roost("Sand"), SurfaceRoostKind::LightDirt);
+        assert_eq!(
+            classify_surface_roost("Gravel"),
+            SurfaceRoostKind::LightDirt
+        );
+        assert_eq!(classify_surface_roost("Dirt"), SurfaceRoostKind::DarkDirt);
+        assert_eq!(classify_surface_roost("Mud"), SurfaceRoostKind::DarkDirt);
+        assert_eq!(classify_surface_roost("Grass"), SurfaceRoostKind::Grass);
+        assert_eq!(classify_surface_roost("Snow"), SurfaceRoostKind::Snow);
+        assert_eq!(classify_surface_roost("Acid"), SurfaceRoostKind::Acid);
+        assert_eq!(classify_surface_roost("Asphalt"), SurfaceRoostKind::Dust);
+
+        // 2) SimSession remote_peer_generation mismatch drops stale client retry even if conn_gen==0
+        let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m02.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        session.set_local_peer_id(Some(101));
+        session.upsert_remote_peer_state(
+            100,
+            "OldPeer".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            None,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        let old_sim_gen = session
+            .remote_peer_generation(100)
+            .expect("peer 100 initial sim_gen");
+
+        // Remove & respawn peer 100 with stock Bus -> new sim_gen
+        session.remove_remote_vehicle(100);
+        session.upsert_remote_peer_state(
+            100,
+            "NewPeer".to_string(),
+            0,
+            "busstock.vdf".to_string(),
+            None,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        let new_sim_gen = session
+            .remote_peer_generation(100)
+            .expect("peer 100 replacement sim_gen");
+        assert_ne!(old_sim_gen, new_sim_gen);
+        assert!(session.try_apply_remote_vdf_by_name_for_generation(
+            100,
+            new_sim_gen,
+            "busstock.vdf",
+            &vfs
+        ));
+
+        let custom_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+}";
+        let mut pending_remote: HashMap<u32, PendingRemoteVdf> = HashMap::new();
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: custom_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 0,
+                sim_gen: Some(old_sim_gen),
+            },
+        );
+        let mut custom_peers = HashSet::new();
+        custom_peers.insert(100);
+        drain_pending_remote_vdfs(
+            &mut session,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &HashMap::new(),
+            &HashMap::new(),
+            |name| vfs.exists(name),
+        );
+        assert!(
+            pending_remote.is_empty(),
+            "stale sim_gen retry must be dropped instead of clobbering replacement Bus"
+        );
+        let idx = session
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("peer 100 vehicle");
+        assert_eq!(session.vehicles[idx].spec.cdf_file, "cxbusn.cdf");
+        assert_eq!(session.vehicles[idx].spec.paint_override, None);
+    }
+
+    #[test]
+    fn wave90_simultaneous_host_migration_and_arena_change_retry_safety() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let make_session = |level: &str| -> Option<SimSession> {
+            let msa_bytes = vfs.read_bytes(level).ok()?;
+            let msa = parse_msa(&decode_i82_text(&msa_bytes)).ok()?;
+            let mrm_bytes = vfs.read_bytes(&msa.terrain_file).ok()?;
+            let mrm = MrmTerrain::parse(&mrm_bytes).ok()?;
+            let mut s = SimSession::from_arena_with_mode(
+                level,
+                &msa,
+                mrm,
+                &vfs,
+                None,
+                i82_sim::modes::GameMode::KillFest,
+                false,
+            );
+            s.set_local_peer_id(Some(101));
+            Some(s)
+        };
+        let Some(mut arena1) = make_session("m02.msa") else {
+            return;
+        };
+        let Some(mut arena2) = make_session("m10.msa") else {
+            return;
+        };
+
+        // Arena 1 (m02): guest sees remote peer 100 + remote bot 1000.
+        arena1.upsert_remote_peer_state(
+            100,
+            "HostA".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            None,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        arena1.upsert_remote_peer_state(
+            1000,
+            "Stubbs".to_string(),
+            0,
+            "clystock.vdf".to_string(),
+            None,
+            Vec3::new(2055.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2055.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        let old_peer_gen = arena1.remote_peer_generation(100).unwrap();
+        let old_bot_gen = arena1.remote_peer_generation(1000).unwrap();
+
+        let mut peer_gens: HashMap<u32, u64> = HashMap::new();
+        peer_gens.insert(100, 5);
+        let mut custom_peers: HashSet<u32> = HashSet::new();
+        custom_peers.insert(100);
+        let mut pending_remote: HashMap<u32, PendingRemoteVdf> = HashMap::new();
+        pending_remote.insert(
+            1000,
+            PendingRemoteVdf {
+                payload: "busstock.vdf".to_string(),
+                is_custom: false,
+                conn_gen: 0,
+                sim_gen: Some(old_bot_gen),
+            },
+        );
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: "Vehicle_Object\nVehicle_Data {\n\tChassis = colightn.cdf\n\tPaint = lit02.tga\n}".to_string(),
+                is_custom: true,
+                conn_gen: 5,
+                sim_gen: Some(old_peer_gen),
+            },
+        );
+
+        // 1) Host migration promotes bot 1000 to a local host-owned AI bot in arena1.
+        arena1.set_mp_ai_config(1, 1, true, &vfs);
+        let mut pending_mp_peers: HashMap<u32, PendingRemotePeer> = HashMap::new();
+        prune_promoted_bot_retries(1, true, &mut pending_remote, &mut pending_mp_peers);
+        assert!(
+            !pending_remote.contains_key(&1000),
+            "promoted host bot 1000 must be pruned from remote VDF retries"
+        );
+        // Even if an unbound stale stock retry arrives for promoted bot 1000, drain must drop it
+        // instead of looping forever while bot 1000 lives in arena1.vehicles as a local bot.
+        pending_remote.insert(
+            1000,
+            PendingRemoteVdf {
+                payload: "busstock.vdf".to_string(),
+                is_custom: false,
+                conn_gen: 0,
+                sim_gen: None,
+            },
+        );
+        drain_pending_remote_vdfs(
+            &mut arena1,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &pending_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(
+            !pending_remote.contains_key(&1000),
+            "promoted host bot must not remain stuck in pending_remote_vdfs"
+        );
+
+        // 2) Simultaneous arena change (m02 -> m10): old arena-bound retries are pruned, while a
+        //    replayed custom VDF queued during reload (sim_gen: None) binds cleanly to arena2.
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: "Vehicle_Object\nVehicle_Data {\n\tChassis = cbus.cdf\n}".to_string(),
+                is_custom: true,
+                conn_gen: 5,
+                sim_gen: Some(old_peer_gen),
+            },
+        );
+        prune_old_arena_bound_retries(&mut pending_remote);
+        assert!(
+            pending_remote.is_empty(),
+            "old-arena sim_gen retries must be pruned on arena reload"
+        );
+
+        // Replay arrives while m10 is loading (sim_gen: None, conn_gen: 5).
+        let replay_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+\tWeapons {
+\t\tTop {
+\t\t\tName = Rocket_Launcher
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: replay_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 5,
+                sim_gen: None,
+            },
+        );
+        arena2.upsert_remote_peer_state(
+            100,
+            "HostA".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            Some("lit02.tga".to_string()),
+            Vec3::new(2040.0, 20.0, 2040.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+            false,
+            Vec3::new(2040.0, 20.0, 2040.0),
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        let new_peer_gen = arena2.remote_peer_generation(100).unwrap();
+        assert_ne!(
+            old_peer_gen, new_peer_gen,
+            "Wave 89A process-wide token must not alias across m02 -> m10 replacement"
+        );
+        drain_pending_remote_vdfs(
+            &mut arena2,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &pending_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(pending_remote.is_empty());
+        let idx = arena2
+            .vehicles
+            .iter()
+            .position(|v| v.id == 100)
+            .expect("peer 100 in m10");
+        assert_eq!(arena2.vehicles[idx].spec.cdf_file, "colightn.cdf");
+        assert_eq!(
+            arena2.vehicles[idx].spec.paint_override.as_deref(),
+            Some("lit02.tga")
+        );
+        assert_eq!(arena2.vehicle_weapons[idx].len(), 1);
+    }
+
+    #[test]
+    fn wave91_player_tire_loop_mix_tracks_dll_skid_and_road_noise_independently() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.is_dir() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m10.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut sim = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            Some("litstock.vdf"),
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        let mut bank = I82AudioBank::new();
+
+        // Find concrete ("Paved-Road") and ice ("Ice") surface indices in m10.
+        let concrete_idx = sim
+            .world
+            .surfaces
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case("Paved-Road"))
+            .expect("Paved-Road surface") as u8;
+        let ice_idx = sim
+            .world
+            .surfaces
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case("Ice"))
+            .expect("Ice surface") as u8;
+
+        let pidx = sim.player_vehicle_index().expect("player vehicle");
+        {
+            let v = &mut sim.vehicles[pidx];
+            v.velocity = Vec3::new(0.0, 0.0, 18.0);
+            v.speed_mps = 18.0;
+            v.grounded = true;
+            v.skidding = true;
+            v.surface_index = concrete_idx;
+            v.in_water = false;
+            // Null/missing WHRF tile -> TireAudio::default() silences BOTH cues despite stale fields.
+            v.tire_audio = i82_sim::vehicle::TireAudio::default();
+        }
+        let null_tile = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert_eq!(null_tile.skid_wav, None);
+        assert_eq!(null_tile.skid_vol, 0.0);
+        assert_eq!(null_tile.road_wav, None);
+        assert_eq!(null_tile.road_vol, 0.0);
+
+        // Engine-off coasting >3 m/s on Ice without skidding -> RoadNoise only.
+        sim.vehicles[pidx].tire_audio = i82_sim::vehicle::TireAudio {
+            skid: None,
+            road_noise: Some(ice_idx),
+        };
+        let coast_ice = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert_eq!(coast_ice.skid_wav, None);
+        assert_eq!(coast_ice.skid_vol, 0.0);
+        assert_eq!(coast_ice.road_wav, Some("ticeroll.wav"));
+        assert!(coast_ice.road_vol > 0.05);
+
+        // Simultaneous Skid + RoadNoise over OL Concrete (mapped to Paved-Road).
+        sim.vehicles[pidx].tire_audio = i82_sim::vehicle::TireAudio {
+            skid: Some(concrete_idx),
+            road_noise: Some(concrete_idx),
+        };
+        let both_ol = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert_eq!(both_ol.skid_wav, Some("tconskid.wav"));
+        assert!(both_ol.skid_vol > 0.2);
+        assert_eq!(both_ol.road_wav, Some("tconroll.wav"));
+        assert!(both_ol.road_vol > 0.05);
+
+        // Water overlay swaps both active cues to water loops.
+        sim.vehicles[pidx].in_water = true;
+        let both_water = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert_eq!(both_water.skid_wav, Some("twatslid.wav"));
+        assert_eq!(both_water.road_wav, Some("twatroll.wav"));
+        sim.vehicles[pidx].in_water = false;
+
+        // Bank .vol override scales the matching loop volume.
+        bank.sound_volumes.insert("tconroll.wav".to_string(), 0.5);
+        let scaled = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert!((scaled.road_vol - both_ol.road_vol * 0.5).abs() < 1e-5);
+        assert!((scaled.skid_vol - both_ol.skid_vol).abs() < 1e-5);
+
+        // Muting silences both loops cleanly.
+        bank.muted = true;
+        let muted = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert_eq!(muted.skid_wav, None);
+        assert_eq!(muted.road_wav, None);
+        bank.muted = false;
+
+        // Stepping on foot silences both continuous tire cues via SimSession::player_tire_audio().
+        assert!(sim.force_exit_to_pedestrian());
+        let on_foot = compute_player_tire_loop_mix(&sim, Some(&bank));
+        assert_eq!(on_foot.skid_wav, None);
+        assert_eq!(on_foot.skid_vol, 0.0);
+        assert_eq!(on_foot.road_wav, None);
+        assert_eq!(on_foot.road_vol, 0.0);
+    }
+
+    #[test]
+    fn wave92_multi_peer_delayed_retries_across_reconnects_migrations_and_arenas() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let make_session = |level: &str| -> Option<SimSession> {
+            let msa_bytes = vfs.read_bytes(level).ok()?;
+            let msa = parse_msa(&decode_i82_text(&msa_bytes)).ok()?;
+            let mrm_bytes = vfs.read_bytes(&msa.terrain_file).ok()?;
+            let mrm = MrmTerrain::parse(&mrm_bytes).ok()?;
+            let mut s = SimSession::from_arena_with_mode(
+                level,
+                &msa,
+                mrm,
+                &vfs,
+                Some("litstock.vdf"),
+                i82_sim::modes::GameMode::KillFest,
+                false,
+            );
+            s.set_local_peer_id(Some(101));
+            Some(s)
+        };
+        let Some(mut m02_a) = make_session("m02.msa") else {
+            return;
+        };
+        let Some(mut m10) = make_session("m10.msa") else {
+            return;
+        };
+        let Some(mut m02_b) = make_session("m02.msa") else {
+            return;
+        };
+
+        let custom_bus_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tChassis = cxbusn.cdf
+\tWeapons {
+\t\tTop {
+\t\t\tName = Heavy_Machine_Gun
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+        let custom_lit_vdf = "\
+Vehicle_Object
+Vehicle_Data {
+\tChassis = colightn.cdf
+\tPaint = lit02.tga
+\tWeapons {
+\t\tTop {
+\t\t\tName = Rocket_Launcher
+\t\t\tX = 0
+\t\t\tY = 1
+\t\t}
+\t}
+}";
+
+        let spawn_remote = |s: &mut SimSession, pid: u32, name: &str, vdf: &str, x: f32| {
+            s.upsert_remote_peer_state(
+                pid,
+                name.to_string(),
+                0,
+                vdf.to_string(),
+                None,
+                Vec3::new(x, 20.0, 2040.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+                false,
+                false,
+                Vec3::new(x, 20.0, 2040.0),
+                0.0,
+                Vec3::ZERO,
+                true,
+            );
+        };
+
+        // Arena 1 (m02): 3 remote humans (100, 102, 103) + 4 MP bot shadows (1000..=1003).
+        for (pid, name, vdf, x) in [
+            (100u32, "Peer100", "litstock.vdf", 2020.0f32),
+            (102, "Peer102", "clystock.vdf", 2030.0),
+            (103, "Peer103", "pacstock.vdf", 2040.0),
+            (1000, "Bot0", "clystock.vdf", 2050.0),
+            (1001, "Bot1", "pacstock.vdf", 2060.0),
+            (1002, "Bot2", "litstock.vdf", 2070.0),
+            (1003, "Bot3", "clystock.vdf", 2080.0),
+        ] {
+            spawn_remote(&mut m02_a, pid, name, vdf, x);
+        }
+
+        let mut pending_remote: HashMap<u32, PendingRemoteVdf> = HashMap::new();
+        let mut pending_mp_peers: HashMap<u32, PendingRemotePeer> = HashMap::new();
+        let mut custom_peers: HashSet<u32> = HashSet::new();
+        let mut peer_gens: HashMap<u32, u64> = HashMap::from([
+            (100, 1),
+            (102, 1),
+            (103, 1),
+            (1000, 1),
+            (1001, 1),
+            (1002, 1),
+            (1003, 1),
+        ]);
+
+        let gen100_a = m02_a.remote_peer_generation(100).unwrap();
+        let gen102_a = m02_a.remote_peer_generation(102).unwrap();
+        let gen103_a = m02_a.remote_peer_generation(103).unwrap();
+
+        // Peer 100 disconnects & rejoins with conn_gen=2, new sim_gen; stale conn_gen=1 custom Bus
+        // retry must be rejected and dropped without altering the rejoined stock Lightning.
+        m02_a.remove_remote_vehicle(100);
+        assert!(m02_a.remote_peer_generation(100).is_none());
+        spawn_remote(&mut m02_a, 100, "Peer100", "litstock.vdf", 2022.0);
+        let gen100_rejoin = m02_a.remote_peer_generation(100).unwrap();
+        assert_ne!(gen100_a, gen100_rejoin);
+        peer_gens.insert(100, 2);
+        pending_remote.insert(
+            100,
+            PendingRemoteVdf {
+                payload: custom_bus_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 1,
+                sim_gen: Some(gen100_a),
+            },
+        );
+        // Peer 102 switches to custom Bus (current conn_gen=1, sim_gen=gen102_a).
+        custom_peers.insert(102);
+        pending_remote.insert(
+            102,
+            PendingRemoteVdf {
+                payload: custom_bus_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 1,
+                sim_gen: Some(gen102_a),
+            },
+        );
+        // Peer 103 has a delayed stock VDF delivery for gen103_a.
+        pending_remote.insert(
+            103,
+            PendingRemoteVdf {
+                payload: "busstock.vdf".to_string(),
+                is_custom: false,
+                conn_gen: 1,
+                sim_gen: Some(gen103_a),
+            },
+        );
+        // Queue retries for all 4 shadow bots before simultaneous host migration promotes them.
+        for bot_id in 1000..=1003u32 {
+            let bgen = m02_a.remote_peer_generation(bot_id).unwrap();
+            pending_remote.insert(
+                bot_id,
+                PendingRemoteVdf {
+                    payload: "litstock.vdf".to_string(),
+                    is_custom: false,
+                    conn_gen: 1,
+                    sim_gen: Some(bgen),
+                },
+            );
+        }
+
+        // Local client becomes host with 4 bots -> all promoted bot retries must be pruned.
+        m02_a.set_mp_ai_config(4, 1, true, &vfs);
+        prune_promoted_bot_retries(4, true, &mut pending_remote, &mut pending_mp_peers);
+        for bot_id in 1000..=1003u32 {
+            assert!(!pending_remote.contains_key(&bot_id));
+        }
+
+        // Drain once -> stale peer 100 dropped, peer 102 becomes custom Bus, peer 103 stock applied.
+        drain_pending_remote_vdfs(
+            &mut m02_a,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &pending_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(pending_remote.is_empty());
+        let p100 = m02_a.vehicles.iter().find(|v| v.id == 100).unwrap();
+        assert_eq!(p100.spec.cdf_file, "colightn.cdf");
+        let p102_idx = m02_a.vehicles.iter().position(|v| v.id == 102).unwrap();
+        assert_eq!(m02_a.vehicles[p102_idx].spec.cdf_file, "cxbusn.cdf");
+        assert_eq!(m02_a.vehicle_weapons[p102_idx].len(), 1);
+        let p103 = m02_a.vehicles.iter().find(|v| v.id == 103).unwrap();
+        assert_eq!(p103.spec.cdf_file, "cxbusn.cdf");
+
+        // Arena switch m02 -> m10: bound retries from m02 are pruned while unbound m10-arrival
+        // retries survive and bind to m10's fresh non-aliasing sim_gen.
+        pending_remote.insert(
+            102,
+            PendingRemoteVdf {
+                payload: custom_lit_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 1,
+                sim_gen: Some(gen102_a),
+            },
+        );
+        prune_old_arena_bound_retries(&mut pending_remote);
+        assert!(pending_remote.is_empty());
+
+        // Peer 103 upgrades to custom Lightning in m10 via unbound retry arriving before UpsertPeer.
+        custom_peers.insert(103);
+        peer_gens.insert(103, 2);
+        pending_remote.insert(
+            103,
+            PendingRemoteVdf {
+                payload: custom_lit_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 2,
+                sim_gen: None,
+            },
+        );
+        // Drain before UpsertPeer -> retained because custom_vdf_peers contains 103.
+        drain_pending_remote_vdfs(
+            &mut m10,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &pending_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(pending_remote.contains_key(&103));
+
+        spawn_remote(&mut m10, 103, "Peer103", "pacstock.vdf", 2040.0);
+        let gen103_m10 = m10.remote_peer_generation(103).unwrap();
+        assert_ne!(gen103_a, gen103_m10);
+        drain_pending_remote_vdfs(
+            &mut m10,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &pending_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(pending_remote.is_empty());
+        let p103_m10 = m10.vehicles.iter().find(|v| v.id == 103).unwrap();
+        assert_eq!(p103_m10.spec.cdf_file, "colightn.cdf");
+        assert_eq!(p103_m10.spec.paint_override.as_deref(), Some("lit02.tga"));
+
+        // Arena switch m10 -> m02_b: verify m10-bound sim_gen cannot match m02_b even on same map!
+        spawn_remote(&mut m02_b, 103, "Peer103", "clystock.vdf", 2040.0);
+        let gen103_m02b = m02_b.remote_peer_generation(103).unwrap();
+        assert_ne!(gen103_m10, gen103_m02b);
+        assert_ne!(gen103_a, gen103_m02b);
+        pending_remote.insert(
+            103,
+            PendingRemoteVdf {
+                payload: custom_bus_vdf.to_string(),
+                is_custom: true,
+                conn_gen: 2,
+                sim_gen: Some(gen103_m10),
+            },
+        );
+        drain_pending_remote_vdfs(
+            &mut m02_b,
+            &vfs,
+            &mut pending_remote,
+            &custom_peers,
+            &peer_gens,
+            &pending_mp_peers,
+            |name| vfs.exists(name),
+        );
+        assert!(
+            pending_remote.is_empty(),
+            "stale m10-bound retry must be dropped on m02_b without re-queueing"
+        );
+        let p103_m02b = m02_b.vehicles.iter().find(|v| v.id == 103).unwrap();
+        assert_ne!(
+            p103_m02b.spec.cdf_file, "cxbusn.cdf",
+            "stale m10 custom Bus must not overwrite Peer103 on m02_b"
+        );
+        assert_eq!(
+            p103_m02b.spec.cdf_file, "colightn.cdf",
+            "Peer103 on m02_b must retain its initial chassis without stale Bus bleed"
+        );
+    }
+
+    #[test]
+    fn wave93_t05_sticky_sound_attenuates_over_35m_radius_and_exists_in_vfs() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let msa_bytes = vfs.read_bytes("t05.msa").expect("read t05.msa");
+        let msa = parse_msa(&decode_i82_text(&msa_bytes)).expect("parse t05.msa");
+        let sticky_sources: Vec<(Vec3, String, f32)> = msa
+            .objects
+            .iter()
+            .flat_map(|obj| {
+                let pos = Vec3::from_array(obj.position);
+                obj.sticky_sounds()
+                    .into_iter()
+                    .filter(|ss| ss.max_interval <= 0.0 && !is_unshipped_retail_asset(&ss.file))
+                    .map(move |ss| (pos, ss.file.to_ascii_lowercase(), ss.radius))
+            })
+            .collect();
+        assert_eq!(sticky_sources.len(), 1);
+        let (pos, ref wav, radius) = sticky_sources[0];
+        assert_eq!(wav, "littled.wav");
+        assert!((radius - 35.0).abs() < 1e-4);
+        assert!(vfs.exists(wav), "littled.wav must exist in wav.zfs");
+
+        let (near_wav, near_vol) = select_sticky_loop(pos, &sticky_sources, false, 0.52 * 0.65);
+        assert_eq!(near_wav, Some("littled.wav"));
+        assert!(near_vol > 0.30);
+
+        let (far_wav, far_vol) = select_sticky_loop(
+            pos + Vec3::new(radius + 1.0, 0.0, 0.0),
+            &sticky_sources,
+            false,
+            0.52 * 0.65,
+        );
+        assert_eq!(far_wav, None);
+        assert_eq!(far_vol, 0.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wave95_native_mixer_captures_exact_tire_handles_across_wet_carjack_swap_wreck_and_respawn() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let msa_bytes = vfs.read_bytes("m10.msa").expect("read m10.msa");
+        let msa = parse_msa(&decode_i82_text(&msa_bytes)).expect("parse m10.msa");
+        let mrm_bytes = vfs.read_bytes(&msa.terrain_file).expect("read m10 mrm");
+        let mrm = MrmTerrain::parse(&mrm_bytes).expect("parse m10 mrm");
+        let mut sim = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            Some("litstock.vdf"),
+            i82_sim::modes::GameMode::KillFest,
+            false,
+        );
+        let concrete_idx = sim
+            .world
+            .surfaces
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case("Paved-Road"))
+            .expect("Paved-Road") as u8;
+        let dirt_idx = sim
+            .world
+            .surfaces
+            .iter()
+            .position(|s| s.name.to_ascii_lowercase().contains("dirt"))
+            .expect("Dirt surface") as u8;
+        let ice_idx = sim
+            .world
+            .surfaces
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case("Ice"))
+            .expect("Ice") as u8;
+
+        let mut world = World::new();
+        world.insert_resource(I82AudioBank::new());
+        world.insert_resource(Assets::<AudioSource>::default());
+
+        type MixerState<'w, 's> = bevy::ecs::system::SystemState<(
+            Commands<'w, 's>,
+            ResMut<'w, I82AudioBank>,
+            ResMut<'w, Assets<AudioSource>>,
+            Query<'w, 's, (Entity, Option<&'static mut AudioSink>), With<EngineAudioMarker>>,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<SkidAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<RoadNoiseAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<WeaponLoopAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                ),
+            >,
+        )>;
+
+        let sync_once = |world: &mut World, session: &SimSession| {
+            let mix = {
+                let bank = world.resource::<I82AudioBank>();
+                compute_player_tire_loop_mix(session, Some(bank))
+            };
+            let (rpm, eng_run, on_foot) = session
+                .player_vehicle_index()
+                .map(|i| {
+                    (
+                        session.vehicles[i].rpm,
+                        session.vehicles[i].engine_running,
+                        false,
+                    )
+                })
+                .unwrap_or((0.0, false, true));
+            let mut state: MixerState = bevy::ecs::system::SystemState::new(world);
+            let (mut commands, mut bank, mut assets, mut eng_q, mut skid_q, mut road_q, mut wpn_q) =
+                state.get_mut(world).expect("mixer state");
+            sync_engine_and_skid_audio(
+                &mut commands,
+                &mut bank,
+                &vfs,
+                &mut assets,
+                1.0 / 60.0,
+                Some("engxohig.wav"),
+                mix,
+                None,
+                rpm,
+                eng_run,
+                on_foot,
+                &mut eng_q,
+                &mut skid_q,
+                &mut road_q,
+                &mut wpn_q,
+            );
+            state.apply(world);
+        };
+
+        let capture_handles =
+            |world: &mut World| -> (Vec<Handle<AudioSource>>, Vec<Handle<AudioSource>>) {
+                let skids = world
+                    .query_filtered::<&AudioPlayer<AudioSource>, With<SkidAudioMarker>>()
+                    .iter(world)
+                    .map(|p| p.0.clone())
+                    .collect();
+                let roads = world
+                    .query_filtered::<&AudioPlayer<AudioSource>, With<RoadNoiseAudioMarker>>()
+                    .iter(world)
+                    .map(|p| p.0.clone())
+                    .collect();
+                (skids, roads)
+            };
+        let expected_handle = |world: &World, wav: &str| -> Handle<AudioSource> {
+            world
+                .resource::<I82AudioBank>()
+                .sources
+                .get(wav)
+                .cloned()
+                .unwrap_or_else(|| panic!("expected cached handle for {wav}"))
+        };
+
+        // 1. Engine-off handbrake skid on Dirt -> simultaneous tdirslid + tdirroll (1+1 entities).
+        let pidx = sim.player_vehicle_index().expect("player vehicle");
+        {
+            let v = &mut sim.vehicles[pidx];
+            v.engine_running = false;
+            v.velocity = Vec3::new(0.0, 0.0, 12.0);
+            v.speed_mps = 12.0;
+            v.in_water = false;
+            v.tire_audio = i82_sim::vehicle::TireAudio {
+                skid: Some(dirt_idx),
+                road_noise: Some(dirt_idx),
+            };
+        }
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert_eq!(skids, vec![expected_handle(&world, "tdirslid.wav")]);
+        assert_eq!(roads, vec![expected_handle(&world, "tdirroll.wav")]);
+
+        // 2. Rapid Dirt -> Ice material swap during active slide -> immediate swap, zero duplicate entities.
+        sim.vehicles[pidx].tire_audio = i82_sim::vehicle::TireAudio {
+            skid: Some(ice_idx),
+            road_noise: Some(ice_idx),
+        };
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert_eq!(skids, vec![expected_handle(&world, "ticeslid.wav")]);
+        assert_eq!(roads, vec![expected_handle(&world, "ticeroll.wav")]);
+
+        // 3. Exit on foot (wet carjack exit) -> both loop entities despawned (0+0).
+        assert!(sim.force_exit_to_pedestrian());
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert!(skids.is_empty(), "on-foot must despawn SkidAudioMarker");
+        assert!(
+            roads.is_empty(),
+            "on-foot must despawn RoadNoiseAudioMarker"
+        );
+
+        // 4. Re-enter vehicle with ignition ON skidding on Concrete -> Skid only, 0 RoadNoise.
+        sim.player_control = ControlMode::InVehicle(sim.vehicles[pidx].id);
+        {
+            let v = &mut sim.vehicles[pidx];
+            v.engine_running = true;
+            v.tire_audio = i82_sim::vehicle::TireAudio {
+                skid: Some(concrete_idx),
+                road_noise: None,
+            };
+        }
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert_eq!(skids, vec![expected_handle(&world, "tconskid.wav")]);
+        assert!(roads.is_empty());
+
+        // 5. Enter water while skidding & coasting engine-off -> twatslid + twatroll.
+        {
+            let v = &mut sim.vehicles[pidx];
+            v.engine_running = false;
+            v.in_water = true;
+            v.tire_audio = i82_sim::vehicle::TireAudio {
+                skid: Some(dirt_idx),
+                road_noise: Some(dirt_idx),
+            };
+        }
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert_eq!(skids, vec![expected_handle(&world, "twatslid.wav")]);
+        assert_eq!(roads, vec![expected_handle(&world, "twatroll.wav")]);
+
+        // 6. Wreck clears TireAudio -> 0 Skid + 0 RoadNoise entities immediately.
+        {
+            let v = &mut sim.vehicles[pidx];
+            v.destroyed = true;
+            v.tire_audio = i82_sim::vehicle::TireAudio::default();
+        }
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert!(skids.is_empty(), "wreck must despawn SkidAudioMarker");
+        assert!(roads.is_empty(), "wreck must despawn RoadNoiseAudioMarker");
+
+        // 7. Manual respawn onto wet slope -> silent while airborne, then Water RoadNoise only.
+        {
+            let v = &mut sim.vehicles[pidx];
+            v.destroyed = false;
+            v.in_water = true;
+            v.tire_audio = i82_sim::vehicle::TireAudio {
+                skid: None,
+                road_noise: Some(dirt_idx),
+            };
+        }
+        sync_once(&mut world, &sim);
+        let (skids, roads) = capture_handles(&mut world);
+        assert!(skids.is_empty());
+        assert_eq!(roads, vec![expected_handle(&world, "twatroll.wav")]);
+    }
+
+    #[test]
+    fn wave99_laser_mp_coalescer_throttles_80hz_packets_and_preserves_exact_damage() {
+        let mut coalescer = LaserMpCoalescer::default();
+        let mut fire_packets = 0usize;
+        let mut flare_spawns = 0usize;
+        let mut damage_packets = 0usize;
+        let mut total_damage = 0.0_f32;
+
+        // Simulate 1.0 s (80 ticks @ 80 Hz) of continuous Cutting Laser fire (60 dmg/tick).
+        for tick in 0..80 {
+            let t = (tick as f32) * (1.0 / 80.0);
+            if coalescer.allow_fire(1, t) {
+                fire_packets += 1;
+            }
+            if coalescer.allow_flare(1, t) {
+                flare_spawns += 1;
+            }
+            coalescer.record_damage(1, 2, false, 60.0, t);
+            for (att, tgt, is_bot, dmg) in coalescer.flush_due_damage(t) {
+                assert_eq!((att, tgt, is_bot), (1, 2, false));
+                damage_packets += 1;
+                total_damage += dmg;
+            }
+        }
+        // Advance 3 idle ticks after release -> remaining partial burst flushes cleanly.
+        for (att, tgt, is_bot, dmg) in coalescer.flush_due_damage(1.0 + 3.0 / 80.0) {
+            assert_eq!((att, tgt, is_bot), (1, 2, false));
+            damage_packets += 1;
+            total_damage += dmg;
+        }
+
+        assert!(
+            (9..=11).contains(&fire_packets),
+            "80 Hz laser fire must throttle to ~10 Hz MP packets, got {fire_packets}"
+        );
+        assert!(
+            (11..=14).contains(&flare_spawns),
+            "80 Hz laser flare must cap to ~12 Hz billboards, got {flare_spawns}"
+        );
+        assert!(
+            (9..=11).contains(&damage_packets),
+            "80 Hz laser damage must coalesce to ~10 Hz MP packets, got {damage_packets}"
+        );
+        assert!(
+            (total_damage - 4800.0).abs() < 1e-3,
+            "coalescing must preserve exact 4800 dmg/s total, got {total_damage}"
+        );
+    }
+
+    #[test]
+    fn wave100_retail_lightning_electric_and_textbg_assets_exist_in_vfs() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.exists() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&dir).expect("retail VFS");
+        for name in ["lightning.tga", "electric.tga", "textbg.tga", "textbg2.tga"] {
+            assert!(
+                vfs.exists(name),
+                "retail asset {name} must exist in tga.zfs"
+            );
+        }
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let vfx = VfxAssets::create(&vfs, &mut meshes, &mut materials, &mut images);
+        assert!(
+            materials
+                .get(&vfx.lightning_mat)
+                .and_then(|m| m.base_color_texture.as_ref())
+                .is_some(),
+            "lightning_mat must bind retail lightning.tga"
+        );
+        assert!(
+            materials
+                .get(&vfx.electric_mat)
+                .and_then(|m| m.base_color_texture.as_ref())
+                .is_some(),
+            "electric_mat must bind retail electric.tga"
+        );
     }
 }

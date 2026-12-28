@@ -644,15 +644,23 @@ export class TetrisGarage {
     const costOver = this.roomRules.max_value > 0 && totals.cost > this.roomRules.max_value;
     if (costOver) {
       violations.push(
-        `COST $${totals.cost.toLocaleString()} EXCEEDS ROOM CAP $${this.roomRules.max_value.toLocaleString()}`,
+        `Your vehicle is valued at $${totals.cost.toLocaleString()} - The limit is $${this.roomRules.max_value.toLocaleString()}.`,
       );
     }
 
     const maxRank = weightClassRank(this.roomRules.max_weight_class);
     const weightOver = Number.isFinite(maxRank) && vehClass.rank > maxRank;
     if (weightOver) {
+      const classHint =
+        maxRank === 0
+          ? "Only Compact cars are allowed."
+          : maxRank === 1
+            ? "Only Compact and Mid-size cars are allowed."
+            : maxRank === 2
+              ? "Trucks/Other type vehicles are not allowed."
+              : `Max ${weightClassLabel(this.roomRules.max_weight_class)} allowed.`;
       violations.push(
-        `CHASSIS ${vehClass.label.toUpperCase()} EXCEEDS MAX ${weightClassLabel(this.roomRules.max_weight_class).toUpperCase()}`,
+        `Your vehicle is over the weight class limit (${classHint})`,
       );
     }
 
@@ -684,10 +692,10 @@ export class TetrisGarage {
     };
   }
 
-  enforceRoomRules(actionLabel = "ACTION BLOCKED") {
+  enforceRoomRules(actionLabel = "CONFIGURATION EXCEEDS GAME LIMITS") {
     const check = this.validateRoomRules();
     if (!check.ok) {
-      this.ruleWarning = `[DYNADYNE 8200 // ${actionLabel}] ${check.violations.join(" | ")}`;
+      this.ruleWarning = `[CONFIGURATION EXCEEDS GAME LIMITS // ${actionLabel}] ${check.violations.join(" | ")}`;
       window.__i82PlaySfx?.("btclick.wav", 0.55);
       this.renderRuleDisplays(check);
       return false;
@@ -1538,15 +1546,27 @@ export class TetrisGarage {
     const capEl = document.getElementById("rp-caption");
     if (!car || !listEl) return;
 
-    const customPaints = (this.getCustomPaints?.() || []).filter((n) => n.endsWith(".tga"));
-    const paints = [...new Set([...(car.paints || []), ...customPaints])];
+    const stockPaints = car.paints || [];
+    const retailCustom = car.custom_paints || [];
+    const userCustom = (this.getCustomPaints?.(car) || []).filter((n) => n.endsWith(".tga"));
+    const entries = [];
+    const seen = new Set();
+    const pushPaint = (file, label) => {
+      const key = String(file || "").trim().toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      entries.push({ file: key, label });
+    };
+    stockPaints.forEach((p, idx) => pushPaint(p, idx === 0 ? "Stock" : `Paint ${idx + 1}`));
+    retailCustom.forEach((p, idx) => pushPaint(p, `Custom ${idx + 1}`));
+    userCustom.forEach((p) => pushPaint(p, "User TGA"));
 
     listEl.replaceChildren(
-      ...paints.map((p, idx) => {
+      ...entries.map(({ file: p, label }) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `dd-pushbtn${this.state.paint === p ? " active" : ""}`;
-        btn.innerHTML = `<span>${idx === 0 ? "Stock" : idx < (car.paints?.length || 0) ? `Paint ${idx + 1}` : "Custom"}</span><small>${p}</small>`;
+        btn.innerHTML = `<span>${label}</span><small>${p}</small>`;
         btn.addEventListener("click", () => {
           this.state.paint = p;
           this.renderRepaintScreen();
@@ -1557,7 +1577,7 @@ export class TetrisGarage {
       }),
     );
 
-    const activePaint = this.state.paint || paints[0] || "";
+    const activePaint = this.state.paint || entries[0]?.file || "";
     if (prevEl && activePaint) {
       const localUrl = window.__i82LocalTgaPreview?.(activePaint);
       prevEl.src = localUrl || `${this.uiAssetUrl(activePaint)}?opaque=true`;

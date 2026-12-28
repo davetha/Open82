@@ -10,6 +10,7 @@ clap.workspace = true
 i82-formats = { path = "../i82-formats" }
 i82-vfs = { path = "../i82-vfs" }
 image.workspace = true
+rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

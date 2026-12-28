@@ -159,6 +159,14 @@ pub struct RoadDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StickySound {
+    pub file: String,
+    pub min_interval: f32,
+    pub max_interval: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectPlacement {
     pub transform: [[f32; 3]; 3],
     pub position: [f32; 3],
@@ -168,6 +176,37 @@ pub struct ObjectPlacement {
     pub name: String,
     pub team: i32,
     pub extra_fields: Vec<(String, String)>,
+}
+
+impl ObjectPlacement {
+    /// Parses retail `Sticky_Sound <file> <min_interval> <max_interval> <radius>`
+    /// directives attached to `.msa` `Object_Header` blocks (e.g. `t05.msa` `littled.wav`).
+    pub fn sticky_sounds(&self) -> Vec<StickySound> {
+        self.extra_fields
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Sticky_Sound"))
+            .filter_map(|(_, v)| {
+                let mut parts = v.split_whitespace();
+                let file = parts.next()?.trim().trim_matches('"');
+                if file.is_empty() {
+                    return None;
+                }
+                let min_interval = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let max_interval = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let radius = parts
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(35.0)
+                    .max(1.0);
+                Some(StickySound {
+                    file: file.to_owned(),
+                    min_interval,
+                    max_interval,
+                    radius,
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

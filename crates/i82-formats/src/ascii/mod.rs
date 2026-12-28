@@ -6,21 +6,22 @@ pub mod stf;
 pub mod vdf;
 pub mod wdf;
 
-pub use cdf::{BBoxOffsets, ChassisData, ChassisDef, PaintOption, parse_cdf};
-pub use common::{EntityData, decode_i82_text};
+pub use cdf::{parse_cdf, BBoxOffsets, ChassisData, ChassisDef, PaintOption};
+pub use common::{decode_i82_text, EntityData};
 pub use def::{
-    CarListDef, ChassisGridDef, GridSpace, MapRadarDef, NetGameCfg, PaintChart, PaintChartEntry,
-    SimTextTable, UpgradeTier, parse_carlist, parse_chassis_grid, parse_map_radar,
-    parse_netgame_cfg, parse_paint_chart, parse_simtext,
+    parse_carlist, parse_chassis_grid, parse_dlevel_cfg, parse_map_radar, parse_netgame_cfg,
+    parse_paint_chart, parse_simtext, parse_subtitle_txt, CarListDef, ChassisGridDef, DLevelCfg,
+    DifficultyScale, GridSpace, MapRadarDef, NetGameCfg, PaintChart, PaintChartEntry, SimTextTable,
+    SubtitleTable, UpgradeTier,
 };
 pub use msa::{
-    EnvSound, FogConfig, LightConfig, LightObject, MapWeaponRestrictions, MsaLevel,
-    ObjectPlacement, PathDef, RoadDef, RoadSegment, SkyConfig, SurfaceDef, WaterFile, WeatherKind,
-    WorldData, parse_msa,
+    parse_msa, EnvSound, FogConfig, LightConfig, LightObject, MapWeaponRestrictions, MsaLevel,
+    ObjectPlacement, PathDef, RoadDef, RoadSegment, SkyConfig, StickySound, SurfaceDef, WaterFile,
+    WeatherKind, WorldData,
 };
-pub use stf::{ObjectClass, ObjectDef, PedestrianData, parse_stf};
-pub use vdf::{MountedItem, VehicleDef, VehicleObjectKind, parse_vdf};
-pub use wdf::{WeaponDef, parse_wdf};
+pub use stf::{parse_stf, ObjectClass, ObjectDef, PedestrianData};
+pub use vdf::{parse_vdf, MountedItem, VehicleDef, VehicleObjectKind};
+pub use wdf::{parse_wdf, WeaponDef};
 
 #[cfg(test)]
 mod tests {
@@ -140,11 +141,17 @@ mod tests {
         assert_eq!(m05.world.mission_description, "Vegas, Baby");
 
         let t05 = t05.expect("t05.msa present");
-        assert!(
-            t05.objects
-                .iter()
-                .any(|o| o.extra_fields.iter().any(|(k, _)| k == "Sticky_Sound"))
-        );
+        assert!(t05
+            .objects
+            .iter()
+            .any(|o| o.extra_fields.iter().any(|(k, _)| k == "Sticky_Sound")));
+        let t05_sticky: Vec<StickySound> =
+            t05.objects.iter().flat_map(|o| o.sticky_sounds()).collect();
+        assert_eq!(t05_sticky.len(), 1);
+        assert_eq!(t05_sticky[0].file, "littled.wav");
+        assert_eq!(t05_sticky[0].min_interval, 0.0);
+        assert_eq!(t05_sticky[0].max_interval, 0.0);
+        assert!((t05_sticky[0].radius - 35.0).abs() < 1e-4);
     }
 
     #[test]
@@ -446,6 +453,23 @@ mod tests {
         assert_eq!(netgame.max_players, 4);
         assert_eq!(netgame.game_type, "Kills");
         assert_eq!(netgame.condition, 10);
+
+        let dlevel_text = decode_i82_text(&std::fs::read(gdir.join("DLevel.cfg")).unwrap());
+        let dlevel = parse_dlevel_cfg(&dlevel_text).unwrap();
+        assert!((dlevel.easy.user_define - 3.0).abs() < 1e-6);
+        assert!((dlevel.easy.ai_define - 0.33).abs() < 1e-6);
+        assert!((dlevel.medium.user_define - 1.75).abs() < 1e-6);
+        assert!((dlevel.medium.ai_define - 0.5).abs() < 1e-6);
+        assert!((dlevel.hard.user_define - 1.0).abs() < 1e-6);
+        assert!((dlevel.hard.ai_define - 1.0).abs() < 1e-6);
+
+        let subs = parse_subtitle_txt(
+            "// retail subtitle.txt sample\nGNTauV00.wav\n\"Never get out of the boat.\"\n",
+        );
+        assert_eq!(
+            subs.entries.get("gntauv00.wav").map(String::as_str),
+            Some("Never get out of the boat.")
+        );
     }
 
     #[test]
@@ -459,5 +483,7 @@ mod tests {
         assert!(parse_map_radar("Map_Data {}").is_err());
         assert!(parse_simtext("not_a_number : text").is_err());
         assert!(parse_netgame_cfg("").is_err());
+        assert!(parse_dlevel_cfg("").is_err());
+        assert!(parse_dlevel_cfg("Easy_Level { User_Define = nope }").is_err());
     }
 }

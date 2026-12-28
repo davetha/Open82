@@ -100,6 +100,8 @@ pub struct VehicleCatalogEntry {
     pub snap_file: String,
     pub silhouette_file: String,
     pub paints: Vec<String>,
+    #[serde(default)]
+    pub custom_paints: Vec<String>,
     pub weapons: Vec<String>,
     pub variants: Vec<VehicleVariantEntry>,
 }
@@ -133,6 +135,12 @@ pub struct InstantPresetEntry {
     pub name: String,
     pub description: String,
     pub arena: String,
+    pub mode: String,
+    pub max_players: u32,
+    pub ai_bots: u32,
+    pub condition_limit: u32,
+    pub time_limit_min: u32,
+    pub ais_file: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,7 +185,7 @@ impl AppState {
         let vfs = Arc::new(LocalDirProvider::open(&game_dir)?);
         let index = Arc::new(vfs.build_index(compute_hashes)?);
         let arenas = Arc::new(scan_arenas(&vfs));
-        let vehicles = Arc::new(scan_vehicles(&vfs));
+        let vehicles = Arc::new(scan_vehicles(&vfs, &game_dir));
         let weapons = Arc::new(scan_weapons(&vfs));
         let grids = Arc::new(scan_chassis_grids(&vfs));
         let instant_presets = Arc::new(scan_instant_presets(&game_dir));
@@ -229,44 +237,123 @@ fn scan_chassis_grids(vfs: &LocalDirProvider) -> BTreeMap<String, ChassisGridDef
     map
 }
 
-fn scan_instant_presets(game_dir: &Path) -> Vec<InstantPresetEntry> {
+fn decode_cstr(slice: &[u8]) -> String {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+fn game_type_byte_to_mode(code: u8) -> &'static str {
+    // Retail strings.ldl gametype0..4: 0=Scored, 1=Kill Fest, 2=Hot Potato, 3=Capture-the-Trout, 4=Race
+    match code {
+        0 => "scored",
+        1 => "killfest",
+        2 => "potato",
+        3 => "ctt",
+        4 => "race",
+        _ => "killfest",
+    }
+}
+
+fn parse_igames_cfg_bytes(bytes: &[u8]) -> Vec<InstantPresetEntry> {
     let mut out = Vec::new();
-    let cfg_path = game_dir.join("igames.cfg");
-    if let Ok(bytes) = std::fs::read(&cfg_path) {
-        let mut strings: Vec<String> = Vec::new();
-        let mut cur = Vec::new();
-        for &b in &bytes {
-            if (0x20..=0x7e).contains(&b) {
-                cur.push(b);
-            } else {
-                if cur.len() >= 5 {
-                    let s = String::from_utf8_lossy(&cur).trim().to_string();
-                    if !s.is_empty() {
-                        strings.push(s);
-                    }
-                }
-                cur.clear();
-            }
+    // Exact Activision ANet dp_session_t (95 bytes, magic 0x5f) + 1-byte userFieldLen + I'82 userField payload.
+    let mut off = 0usize;
+    while off + 96 <= bytes.len() && bytes[off] == 0x5f {
+        let user_len = bytes[off + 95] as usize;
+        let rec_end = off + 96 + user_len;
+        if rec_end > bytes.len() {
+            break;
         }
-        let mut i = 0;
-        while i + 2 < strings.len() {
-            if strings[i + 2].to_ascii_lowercase().ends_with(".msa") {
-                let arena = strings[i + 2]
-                    .to_ascii_lowercase()
-                    .trim_end_matches(".msa")
-                    .to_string();
-                out.push(InstantPresetEntry {
-                    name: strings[i].clone(),
-                    description: strings[i + 1].clone(),
-                    arena,
-                });
-                i += 3;
-            } else {
-                i += 1;
+        let rec = &bytes[off..rec_end];
+        let hdr_max_players = rec[17] as u32;
+        let name = decode_cstr(&rec[23..95]);
+        let user = &rec[96..];
+        let Some(desc_nul) = user.iter().position(|&b| b == 0) else {
+            break;
+        };
+        let description = String::from_utf8_lossy(&user[..desc_nul])
+            .trim()
+            .to_string();
+        let tail = &user[desc_nul + 1..];
+        if tail.len() < 52 {
+            break;
+        }
+        let mode = game_type_byte_to_mode(tail[0]).to_string();
+        let max_players = u32::from_le_bytes([tail[5], tail[6], tail[7], tail[8]])
+            .max(hdr_max_players)
+            .clamp(2, 8);
+        let condition_limit = u32::from_le_bytes([tail[9], tail[10], tail[11], tail[12]]);
+        let time_limit_min = u32::from_le_bytes([tail[13], tail[14], tail[15], tail[16]]);
+        let arena_raw = decode_cstr(&tail[47..]).to_ascii_lowercase();
+        let arena = arena_raw.trim_end_matches(".msa").to_string();
+        if !name.is_empty() && !arena.is_empty() {
+            let idx = out.len();
+            out.push(InstantPresetEntry {
+                name,
+                description,
+                arena,
+                mode,
+                max_players,
+                ai_bots: max_players.saturating_sub(1),
+                condition_limit,
+                time_limit_min,
+                ais_file: format!("ais{idx:02}.cfg"),
+            });
+        }
+        off = rec_end;
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // Fallback for non-binary custom igames.cfg files.
+    let mut strings: Vec<String> = Vec::new();
+    let mut cur = Vec::new();
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) {
+            cur.push(b);
+        } else {
+            if cur.len() >= 5 {
+                let s = String::from_utf8_lossy(&cur).trim().to_string();
+                if !s.is_empty() {
+                    strings.push(s);
+                }
             }
+            cur.clear();
+        }
+    }
+    let mut i = 0;
+    while i + 2 < strings.len() {
+        if strings[i + 2].to_ascii_lowercase().ends_with(".msa") {
+            let arena = strings[i + 2]
+                .to_ascii_lowercase()
+                .trim_end_matches(".msa")
+                .to_string();
+            let idx = out.len();
+            out.push(InstantPresetEntry {
+                name: strings[i].clone(),
+                description: strings[i + 1].clone(),
+                arena,
+                mode: "killfest".to_string(),
+                max_players: 4,
+                ai_bots: 3,
+                condition_limit: 0,
+                time_limit_min: 0,
+                ais_file: format!("ais{idx:02}.cfg"),
+            });
+            i += 3;
+        } else {
+            i += 1;
         }
     }
     out
+}
+
+fn scan_instant_presets(game_dir: &Path) -> Vec<InstantPresetEntry> {
+    let cfg_path = game_dir.join("igames.cfg");
+    match std::fs::read(&cfg_path) {
+        Ok(bytes) => parse_igames_cfg_bytes(&bytes),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn scan_poetry_clips(game_dir: &Path) -> Vec<String> {
@@ -331,7 +418,38 @@ fn open_ui565_archive(game_dir: &Path) -> Option<ZfsArchive> {
     None
 }
 
-fn scan_vehicles(vfs: &LocalDirProvider) -> Vec<VehicleCatalogEntry> {
+/// Scans retail `paint/*.tga` custom paintjobs (indexed by 3-letter `paint/chart.txt` chassis
+/// prefix, e.g. `lit` -> `["lit01.tga", "lit02.tga", "lit03.tga"]`).
+fn scan_retail_custom_paints(game_dir: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in ["paint", "Paint", "PAINT"] {
+        let dir = game_dir.join(rel);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if !ent.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            let Some(stem) = low.strip_suffix(".tga") else {
+                continue;
+            };
+            if stem.len() > 3 && stem[3..].bytes().all(|b| b.is_ascii_digit()) {
+                by_prefix.entry(stem[..3].to_string()).or_default().push(low);
+            }
+        }
+        break;
+    }
+    for list in by_prefix.values_mut() {
+        list.sort();
+        list.dedup();
+    }
+    by_prefix
+}
+
+fn scan_vehicles(vfs: &LocalDirProvider, game_dir: &Path) -> Vec<VehicleCatalogEntry> {
+    let retail_custom_paints = scan_retail_custom_paints(game_dir);
     let mut entries: Vec<(String, String)> = Vec::new();
     if let Ok(bytes) = vfs.read_bytes("carlist.def") {
         let txt = decode_i82_text(&bytes);
@@ -445,6 +563,10 @@ fn scan_vehicles(vfs: &LocalDirProvider) -> Vec<VehicleCatalogEntry> {
         for p in &cdf.chassis.alt_paints {
             paints.push(p.file.clone());
         }
+        let custom_paints = retail_custom_paints
+            .get(&prefix)
+            .cloned()
+            .unwrap_or_default();
         let weapons = vdf.weapons.iter().map(|w| w.name.clone()).collect();
         let variants = all_variants_by_cdf
             .get(&cdf_file)
@@ -471,6 +593,7 @@ fn scan_vehicles(vfs: &LocalDirProvider) -> Vec<VehicleCatalogEntry> {
             snap_file,
             silhouette_file,
             paints,
+            custom_paints,
             weapons,
             variants,
         });
@@ -813,6 +936,7 @@ async fn asset_vo_file(
         return (StatusCode::BAD_REQUEST, "invalid vo name\n").into_response();
     }
     let game_dir = state.game_dir.clone();
+    let vfs = state.vfs.clone();
     let target = clean.to_ascii_lowercase();
     let found = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
         for rel in ["Data/VO", "data/vo"] {
@@ -829,7 +953,10 @@ async fn asset_vo_file(
                 }
             }
         }
-        None
+        // Wave 66B: retail Trip scripts (t03/t23) invoke `playSound` on wav.zfs SFX cues
+        // (`btowfall.wav`, `bdoor49o.wav`, `bguardbk.wav`, `brobsera.wav`, `balarmsb.wav`, etc.)
+        // routed through MissionVo -> `/assets/vo/{name}`. Fall back to VFS when absent from Data/VO.
+        vfs.read_bytes(&target).ok()
     })
     .await;
     match found {
@@ -2170,5 +2297,116 @@ mod tests {
             0,
             "black background corner at (15,0) must be transparent"
         );
+    }
+
+    #[tokio::test]
+    async fn wave66_vo_endpoint_serves_data_vo_and_wav_zfs_mission_sfx() {
+        let Some(state) = real_game() else {
+            return;
+        };
+        let server = TestServer::start(state, true, None).await;
+
+        // Data/VO IMA ADPCM clip transcoded to PCM16 WAV:
+        let vo = get(server.addr, "/assets/vo/antrav00.wav").await;
+        assert_eq!(vo.status, 200);
+        assert_eq!(vo.header("content-type"), Some("audio/wav"));
+        assert!(vo.body.starts_with(b"RIFF") && vo.body.len() > 44);
+        assert_eq!(u16::from_le_bytes([vo.body[20], vo.body[21]]), 1);
+
+        // Retail t03/t23 `.slc` wav.zfs SFX clip routed through MissionVo -> `/assets/vo/`:
+        for sfx in [
+            "btowfall.wav",
+            "bdoor49o.wav",
+            "brobsera.wav",
+            "balarmsb.wav",
+        ] {
+            let res = get(server.addr, &format!("/assets/vo/{sfx}")).await;
+            assert_eq!(
+                res.status, 200,
+                "mission sfx {sfx} must resolve via /assets/vo/"
+            );
+            assert_eq!(res.header("content-type"), Some("audio/wav"));
+            assert!(res.body.starts_with(b"RIFF") && res.body.len() > 44);
+        }
+    }
+
+    #[test]
+    fn wave78_retail_igames_cfg_binary_presets_match_exact_disc_fields() {
+        let Some(state) = real_game() else {
+            return;
+        };
+        let presets = state.instant_presets.as_ref();
+        assert_eq!(presets.len(), 7, "retail igames.cfg ships 7 presets");
+        let expected = [
+            ("Golf Party", "m02", "killfest", 6, 5, 5),
+            ("City Dat Neva Creeps", "m05", "killfest", 4, 3, 6),
+            ("Clown Town", "m06", "killfest", 4, 3, 10),
+            ("Fecal Infraction", "m09", "killfest", 4, 3, 8),
+            ("Bad Area", "m12", "killfest", 6, 5, 6),
+            ("Desert Hills Mall", "m14", "killfest", 5, 4, 10),
+            ("Construction Junction", "m15", "killfest", 5, 4, 8),
+        ];
+        for (idx, (p, &(name, arena, mode, max_p, bots, limit))) in
+            presets.iter().zip(expected.iter()).enumerate()
+        {
+            assert_eq!(p.name, name);
+            assert_eq!(p.arena, arena);
+            assert_eq!(p.mode, mode);
+            assert_eq!(p.max_players, max_p);
+            assert_eq!(p.ai_bots, bots);
+            assert_eq!(p.condition_limit, limit);
+            assert_eq!(p.ais_file, format!("ais{idx:02}.cfg"));
+            assert!(!p.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn wave83_garage_exposes_all_64_retail_paint_dir_custom_skins() {
+        let Some(state) = real_game() else {
+            return;
+        };
+        let total_custom: usize = state.vehicles.iter().map(|v| v.custom_paints.len()).sum();
+        assert_eq!(
+            total_custom, 64,
+            "all 64 official retail paint/*.tga skins from paint/chart.txt must map to the 33 chassis"
+        );
+        let lit = state
+            .vehicles
+            .iter()
+            .find(|v| v.vdf == "litstock.vdf")
+            .expect("Lightning in garage");
+        assert_eq!(
+            lit.custom_paints,
+            vec!["lit01.tga", "lit02.tga", "lit03.tga"],
+            "Lightning must expose retail lit01..03.tga custom paints"
+        );
+        let bus = state
+            .vehicles
+            .iter()
+            .find(|v| v.vdf == "busstock.vdf")
+            .expect("Bus in garage");
+        assert_eq!(bus.custom_paints, vec!["bus01.tga", "bus02.tga"]);
+    }
+
+    #[tokio::test]
+    async fn wave102_retail_loading_screen_assets_serve_exact_dimensions() {
+        let Some(state) = real_game() else {
+            return;
+        };
+        let server = TestServer::start(state, true, None).await;
+        for (asset, dims) in [
+            ("logload1.bmp", (256, 256)),
+            ("logload2.bmp", (256, 256)),
+            ("redbar.tga", (16, 16)),
+        ] {
+            let res = get(server.addr, &format!("/assets/ui/{asset}")).await;
+            assert_eq!(res.status, 200, "loading asset {asset} must serve 200 OK");
+            assert_eq!(res.header("content-type"), Some("image/png"));
+            assert!(res.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let img = image::load_from_memory(&res.body)
+                .unwrap_or_else(|e| panic!("decode {asset} PNG: {e}"))
+                .to_rgba8();
+            assert_eq!(img.dimensions(), dims, "dimensions mismatch for {asset}");
+        }
     }
 }

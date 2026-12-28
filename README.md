@@ -62,7 +62,7 @@ Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliu
 ## Key Features
 
 - **1:1 Original Asset Pipeline (`i82-vfs` + `i82-formats`)**: Reads retail `ZFS3`/`ZFSF` archives, `LZB`-compressed `.mr~` terrains, `.mrm` heightmaps & roads, `.msa` arenas, `.cdf`/`.vdf`/`.wdf` vehicle & weapon specs, `.sbx`/`.six` hierarchical models & skeletal animations, `.aim` 3D navmeshes, `RIMF` UI art, `.tga`/`.bmp` textures, `font.met`, and IMA ADPCM `.wav` / `.ogg` audio directly from your game files.
-- **80 Hz Vehicle & Pedestrian Simulation (`i82-sim`)**: RK2 vehicle physics with retail `terr_sq.def` per-surface rolling resistance, suspension & ramp launches, 42 weapons & specials, turret slew, NO2 boost curve, 44.4° mortar ballistics, continuous oil/fire/mine droppers, shields & flare/chaff countermeasures, all 14 regen-pad arenas, destructible props/glass, animated doors/gates/switches, on-foot pedestrian combat & car-jacking, and `.aim` navmesh bot AI.
+- **80 Hz Vehicle, Pedestrian & Trip Campaign Simulation (`i82-sim`)**: RK2 vehicle physics with retail `terr_sq.def` per-surface rolling resistance, suspension & ramp launches, 42 weapons & specials, turret slew, NO2 boost curve, 44.4° mortar ballistics, continuous oil/fire/mine droppers, shields & flare/chaff countermeasures, all 14 regen-pad arenas, destructible props/glass, animated doors/gates/switches, on-foot pedestrian combat & car-jacking, `.aim` navmesh bot AI, and a full **SLC Mission VM** running the 17-mission Trip Campaign with authentic `subtitle.txt` captions & objective checkmarks.
 - **Modern WebSocket Multiplayer (`i82-server`)**:
   - All classic modes: **Capture the Trout** (2–4 teams), **Hot Potato**, **Kill Fest** (FFA & 2–4 Team Kill Fest), **Scored**, and **Race**.
   - Custom player-hosted rooms (auto-closing at 0 players), password protection, Ready/Launch staging, `editgame.ldl` + `.msa` `No_*` restrictions, host-managed AI bot slots (`0–7` bots with host migration), and live custom map/mod sharing.
@@ -80,10 +80,22 @@ Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliu
 | Drive / Steer / Handbrake | `W A S D` or Arrow Keys · `Space` (Handbrake / Hover Climb) |
 | Fire Weapon / In-Car `.45` | `Ctrl` / `LMB` (Active Weapon) · `K` (In-Car `.45` Side-Window Handgun) |
 | Cycle Weapon / Group Weapons | `Tab` (Next Weapon) · `1–6` (Direct Slot) · `G` (Group All) |
-| Specials & Countermeasures | `E` / `Right Alt` (Activate) · `Q` (Next Special) · `7–0` (Direct Slot) |
-| Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) |
+| Specials & Countermeasures | `E` / `Right Alt` (Activate) · `Q` (Next Special) · `7–0` / `-` (Direct Slot) |
+| Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) · `PgDn` / `End` / `Enter` (Reticle / Target) |
 | Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `F5` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back |
 | Exit / Enter Car & Interact | `Enter` (Exit/Enter Car) · `X` (Use Switch) · `P` (Taurus Poetry VO) · `H` (Horn) · `M` (Wireframe Map) · `Esc` (DynaDyne 8200 Menu) |
+
+---
+
+## Download & Play (Windows, macOS, Linux & Web)
+
+Pre-built binaries are packaged by [`.github/workflows/release.yml`](.github/workflows/release.yml) for **Windows (`.exe`)**, **macOS (Apple Silicon & Intel)**, **Linux**, and **WebAssembly**:
+
+1. **Download & unzip** the release archive for your OS (`Open82-windows-x64.zip`, `Open82-macos-arm64.tar.gz`, `Open82-macos-x64.tar.gz`, or `Open82-linux-x64.tar.gz`).
+2. **Double-click to launch — no terminal required:**
+   - **`open82-server.exe` / `open82-server`** *(Recommended — full DynaDyne 8200 menus, Tetris Garage, Trip Campaign & Multiplayer)*: automatically detects your GOG/retail *Interstate '82* install or opens a **native OS folder picker** so you can point Open82 to your game folder once, remembers it in `open82_config.json`, and opens your browser straight to `http://127.0.0.1:8080`.
+   - **`open82.exe` / `open82`** *(Native Desktop Vulkan / DX12 / Metal client)*: uses the exact same auto-detect + native OS folder picker + saved `open82_config.json` path. Pass `--pick-dir` anytime to pick a different folder.
+3. **Browser-only local folder mode:** Open any hosted Open82 web build and click **Load Custom Local Dir** (or drag-and-drop your extracted *Interstate '82* folder straight onto the window). All files stay 100% local in your browser.
 
 ---
 
@@ -91,9 +103,11 @@ Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliu
 
 Provide your own extracted *Interstate '82* installation directory (containing `i82.zfs`, `mrm.zfs`, `bmp.zfs`, `tga.zfs`, `wav.zfs`, `Data/Shell/ui565.zfs`, `MUSIC/`, etc.):
 
-1. **Browser Local Folder Mode (zero asset hosting):**
+1. **Native Folder Picker (Windows / macOS / Linux):**
+   Just double-click `open82` or `open82-server` — Open82 checks `OPEN82_GAME_DIR`, your saved `open82_config.json`, and common GOG/Activision install directories, and opens a native Explorer/Finder/Portal folder picker if not found. Use `--pick-dir` to change folders later.
+2. **Browser Local Folder Mode (zero asset hosting):**
    Open the web client and click **Load Custom Local Dir** (or drag-and-drop your extracted *Interstate '82* folder straight onto the browser window). All assets stay local in your browser.
-2. **Self-Hosted Server Mode (HTTP Range streaming + WebSocket Multiplayer):**
+3. **Self-Hosted Server Mode (HTTP Range streaming + WebSocket Multiplayer):**
    ```bash
    cargo run --release -p i82-server -- \
      --game-dir /path/to/interstate82 \
@@ -101,7 +115,7 @@ Provide your own extracted *Interstate '82* installation directory (containing `
      --web-dir ./web
    ```
    Then open `http://localhost:8080` in any WebGL2 browser.
-3. **Native Desktop Client:**
+4. **Native Desktop Client (CLI):**
    ```bash
    cargo run --release -p i82-client -- --game-dir /path/to/interstate82 --level m10
    ```
@@ -139,10 +153,10 @@ cargo run -p i82-inspect -- verify /path/to/interstate82
 | Crate | Purpose |
 | --- | --- |
 | `crates/i82-vfs` | `ZFS3`/`ZFSF` archive reader, `LZB` decompressor, `where` overlay, local & HTTP Range providers |
-| `crates/i82-formats` | Pure-Rust parsers for `.msa`, `.mrm`, `.sbx`/`.six`, `.cdf`/`.vdf`/`.wdf`, `.stf`, `.aim`, `RIMF`, `font.met`, `.tga`/`.bmp` |
-| `crates/i82-sim` | 80 Hz vehicle/pedestrian physics, weapons, specials, shields, AI drivers, and game modes |
+| `crates/i82-formats` | Pure-Rust parsers for `.msa`, `.mrm`, `.sbx`/`.six`, `.slc` mission scripts, `.cdf`/`.vdf`/`.wdf`, `.stf`, `.aim`, `RIMF`, `font.met`, `.tga`/`.bmp` |
+| `crates/i82-sim` | 80 Hz vehicle/pedestrian physics, weapons, specials, shields, AI drivers, SLC Trip Campaign VM, and multiplayer game modes |
 | `crates/i82-render` | Bevy terrain, roads, water, sky, SBX models/animations, Rear-View Mirror, VFX, and optional Enhanced Graphics pipeline |
-| `crates/i82-ui` | 1999 HUD renderer (`wpnicon2.bmp`, `shldicon.bmp`, radar, bitmap font banners, `[M]` wireframe map) |
+| `crates/i82-ui` | 1999 HUD renderer (`wpnicon2.bmp`, `shldicon.bmp`, `t_arrow.tga`, `chckm_on/off.tga`, `textbg`/`textbg2`, radar, bitmap font banners, `[M]` wireframe map) |
 | `crates/i82-audio` | Retail WAV/VO/CB-radio audio & native 3D stereo spatialization |
 | `crates/i82-server` | Axum HTTP Range asset server + authoritative WebSocket multiplayer lobby/room hub |
 | `crates/i82-client` | Native desktop & WASM game client and JS/WebAudio/Multiplayer bridge |

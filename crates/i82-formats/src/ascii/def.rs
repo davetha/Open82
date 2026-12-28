@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 use super::common::{
-    Node, parse_bool_int, parse_err, parse_i32, parse_tree, parse_u32, split_kv_colon, split_kv_eq,
-    strip_line_comment,
+    parse_bool_int, parse_err, parse_f32, parse_i32, parse_tree, parse_u32, split_kv_colon,
+    split_kv_eq, strip_line_comment, Node,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -360,4 +360,120 @@ pub fn parse_netgame_cfg(input: &str) -> Result<NetGameCfg> {
         return Err(parse_err(FORMAT, "empty netgame.cfg"));
     }
     Ok(cfg)
+}
+
+/// Retail single-player damage difficulty multipliers from `DLevel.cfg`
+/// (`i82sim.unpacked.dll` `0x100744a0` / `0x10074be0`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DifficultyScale {
+    pub user_define: f32,
+    pub ai_define: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DLevelCfg {
+    pub easy: DifficultyScale,
+    pub medium: DifficultyScale,
+    pub hard: DifficultyScale,
+}
+
+impl Default for DLevelCfg {
+    fn default() -> Self {
+        Self {
+            easy: DifficultyScale {
+                user_define: 3.0,
+                ai_define: 0.33,
+            },
+            medium: DifficultyScale {
+                user_define: 1.75,
+                ai_define: 0.5,
+            },
+            hard: DifficultyScale {
+                user_define: 1.0,
+                ai_define: 1.0,
+            },
+        }
+    }
+}
+
+impl DLevelCfg {
+    pub fn for_level(&self, difficulty: u8) -> DifficultyScale {
+        match difficulty {
+            0 => self.easy,
+            1 => self.medium,
+            2 => self.hard,
+            _ => self.medium,
+        }
+    }
+}
+
+pub fn parse_dlevel_cfg(input: &str) -> Result<DLevelCfg> {
+    const FORMAT: &str = "DLevel.cfg";
+    let nodes = parse_tree(input, FORMAT, true)?;
+    let mut cfg = DLevelCfg::default();
+    let mut saw_any = false;
+
+    for node in &nodes {
+        let Node::Block {
+            header, children, ..
+        } = node
+        else {
+            continue;
+        };
+        let target = match header.to_ascii_lowercase().as_str() {
+            "easy_level" => &mut cfg.easy,
+            "medium_level" => &mut cfg.medium,
+            "hard_level" => &mut cfg.hard,
+            _ => continue,
+        };
+        saw_any = true;
+        for child in children {
+            let Node::Line { text, .. } = child else {
+                continue;
+            };
+            let Some((k, v)) = split_kv_eq(text) else {
+                continue;
+            };
+            match k.to_ascii_lowercase().as_str() {
+                "user_define" => target.user_define = parse_f32(v, FORMAT, k)?,
+                "ai_define" => target.ai_define = parse_f32(v, FORMAT, k)?,
+                _ => {}
+            }
+        }
+    }
+
+    if !saw_any {
+        return Err(parse_err(
+            FORMAT,
+            "no Easy_Level/Medium_Level/Hard_Level blocks found",
+        ));
+    }
+    Ok(cfg)
+}
+
+/// Retail optional `subtitle.txt` audio-clip-to-caption table
+/// (`i82sim.unpacked.dll` `0x1027a814`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SubtitleTable {
+    pub entries: HashMap<String, String>,
+}
+
+pub fn parse_subtitle_txt(input: &str) -> SubtitleTable {
+    let mut entries = HashMap::new();
+    let mut lines = input
+        .lines()
+        .map(|l| strip_line_comment(l, true).trim())
+        .filter(|l| !l.is_empty());
+
+    while let Some(key_line) = lines.next() {
+        let key = key_line.trim_matches('"').to_ascii_lowercase();
+        let Some(caption_line) = lines.next() else {
+            break;
+        };
+        let caption = caption_line.trim_matches('"').to_owned();
+        if !key.is_empty() && !caption.is_empty() {
+            entries.insert(key, caption);
+        }
+    }
+    SubtitleTable { entries }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bevy::audio::{AudioPlayer, AudioSinkPlayback, PlaybackSettings, Volume};
 use bevy::audio::{AudioSink, AudioSource};
 use bevy::prelude::*;
+use i82_sim::vehicle::TireAudio;
 use i82_sim::weapons::{SimEvent, WeaponClass};
 use i82_vfs::VfsProvider;
 
@@ -21,15 +22,25 @@ pub struct I82AudioBank {
     pub sfx_volume: f32,
     pub active_engine_wav: Option<String>,
     pub active_skid_wav: Option<String>,
+    pub active_road_wav: Option<String>,
+    pub active_sticky_wav: Option<String>,
     pub active_weapon_loop_wav: Option<String>,
     pub active_music_track: Option<String>,
     pub skid_spawned: bool,
     pub pending_skid_wav: Option<String>,
     pub pending_skid_timer: f32,
+    pub pending_road_wav: Option<String>,
+    pub pending_road_timer: f32,
     pub last_engine_pitch: f32,
     pub last_engine_vol: f32,
     pub last_skid_vol: f32,
+    pub last_road_vol: f32,
+    pub last_road_pitch: f32,
+    pub last_sticky_vol: f32,
     pub last_played_time: HashMap<String, f32>,
+    /// Retail per-WAV volume overrides (`0.0..=1.0`) parsed from `master.vol`
+    /// and the active level's `<level>.vol` (`Sound_Data { SoundName / SoundVolume }`).
+    pub sound_volumes: HashMap<String, f32>,
 }
 
 impl I82AudioBank {
@@ -43,16 +54,48 @@ impl I82AudioBank {
             sfx_volume: 0.65,
             active_engine_wav: None,
             active_skid_wav: None,
+            active_road_wav: None,
+            active_sticky_wav: None,
             active_weapon_loop_wav: None,
             active_music_track: None,
             skid_spawned: false,
             pending_skid_wav: None,
             pending_skid_timer: 0.0,
+            pending_road_wav: None,
+            pending_road_timer: 0.0,
             last_engine_pitch: -1.0,
             last_engine_vol: -1.0,
             last_skid_vol: -1.0,
+            last_road_vol: -1.0,
+            last_road_pitch: -1.0,
+            last_sticky_vol: -1.0,
             last_played_time: HashMap::new(),
+            sound_volumes: HashMap::new(),
         }
+    }
+
+    pub fn load_vol_overrides(&mut self, vfs: &dyn VfsProvider, level: &str) {
+        self.sound_volumes.clear();
+        if let Ok(bytes) = vfs.read_bytes("master.vol") {
+            let text = String::from_utf8_lossy(&bytes);
+            self.sound_volumes.extend(parse_vol_sound_volumes(&text));
+        }
+        let stem = level
+            .trim()
+            .trim_end_matches(".msa")
+            .trim_end_matches(".MSA")
+            .to_ascii_lowercase();
+        if !stem.is_empty()
+            && let Ok(bytes) = vfs.read_bytes(&format!("{stem}.vol"))
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            self.sound_volumes.extend(parse_vol_sound_volumes(&text));
+        }
+    }
+
+    pub fn volume_scale(&self, wav: &str) -> f32 {
+        let key = wav.trim().to_ascii_lowercase();
+        self.sound_volumes.get(&key).copied().unwrap_or(1.0)
     }
 
     pub fn clear_missing(&mut self) {
@@ -96,11 +139,64 @@ impl I82AudioBank {
     }
 }
 
+/// Parses retail `Sound_Data { SoundName: <file> SoundVolume: <0..=100> }` pairs
+/// from Interstate '82 `.vol` files (`master.vol`, `t01.vol`..`t23.vol`).
+pub fn parse_vol_sound_volumes(text: &str) -> HashMap<String, f32> {
+    let mut out = HashMap::new();
+    let mut in_sound_data = false;
+    let mut depth = 0i32;
+    let mut pending_name: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if !in_sound_data {
+            if low.starts_with("sound_data") {
+                in_sound_data = true;
+                depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            }
+            continue;
+        }
+        depth += line.matches('{').count() as i32;
+        if let Some(rest) = line
+            .strip_prefix("SoundName:")
+            .or_else(|| line.strip_prefix("soundname:"))
+        {
+            let name = rest.trim().trim_matches('"').to_ascii_lowercase();
+            if !name.is_empty() {
+                pending_name = Some(name);
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("SoundVolume:")
+            .or_else(|| line.strip_prefix("soundvolume:"))
+            && let Ok(val) = rest.trim().parse::<f32>()
+            && let Some(name) = pending_name.take()
+        {
+            out.insert(name, (val / 100.0).clamp(0.0, 1.0));
+        }
+        depth -= line.matches('}').count() as i32;
+        if depth <= 0 && line.contains('}') {
+            in_sound_data = false;
+            pending_name = None;
+        }
+    }
+    out
+}
+
 #[derive(Component)]
 pub struct EngineAudioMarker;
 
 #[derive(Component)]
 pub struct SkidAudioMarker;
+
+#[derive(Component)]
+pub struct RoadNoiseAudioMarker;
+
+#[derive(Component)]
+pub struct StickyAudioMarker;
 
 #[derive(Component)]
 pub struct WeaponLoopAudioMarker;
@@ -256,6 +352,16 @@ pub fn surface_roll_wav(surface_name: Option<&str>) -> &'static str {
         "ticeroll.wav"
     } else {
         "tconroll.wav"
+    }
+}
+
+/// Retail `SfcAudio.def` `Impact` mapping: Water maps to `tsnoimpa.wav`, all other surfaces map to `tconimpa.wav`.
+pub fn surface_impact_wav(surface_name: Option<&str>) -> &'static str {
+    let low = surface_name.unwrap_or("").to_ascii_lowercase();
+    if low.contains("water") {
+        "tsnoimpa.wav"
+    } else {
+        "tconimpa.wav"
     }
 }
 
@@ -646,42 +752,113 @@ pub fn event_audio_cue_with_pos_opts(
             Some(("wgrdbnc.wav".to_string(), 0.65, 0.25, Some(*position)))
         }
         SimEvent::DriverEjected { .. } => Some(("poutocar.wav".to_string(), 0.80, 0.35, None)),
-        SimEvent::CountermeasureDeployed {
-            is_flare, position, ..
-        } => {
-            let wav = if *is_flare {
-                "wfiredrp.wav"
-            } else {
-                "wsmodrop.wav"
-            };
-            Some((wav.to_string(), 0.72, 0.20, Some(*position)))
+        SimEvent::CountermeasureDeployed { position, .. } => {
+            // Retail `gspchaf1/2.wdf` and `gspflar1/2.wdf` both specify `Firing_Sound: mortar.wav`
+            // (DLL has no hardcoded override for the 5 specials; `wsmodrop.wav` belongs to cut `gdsmoke.wdf`).
+            Some(("mortar.wav".to_string(), 0.72, 0.20, Some(*position)))
         }
-        SimEvent::FeedMessage(_) => None,
+        SimEvent::MissionVo { clip } => Some((clip.clone(), 0.88, 0.25, None)),
+        SimEvent::MissionObjective { .. }
+        | SimEvent::MissionResult { .. }
+        | SimEvent::FeedMessage(_) => None,
+    }
+}
+
+/// Resolved continuous Skid and RoadNoise loop targets shared by the native
+/// Bevy mixer and the WASM/WebAudio bridge.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TireLoopMix {
+    pub skid_wav: Option<&'static str>,
+    pub skid_vol: f32,
+    pub road_wav: Option<&'static str>,
+    pub road_vol: f32,
+    pub road_pitch: f32,
+}
+
+/// Maps DLL-verified `SimSession::player_tire_audio()` eligibility flags into
+/// independent Skid and RoadNoise loop WAVs, gains, and pitch.
+///
+/// - Both loops may be active simultaneously (e.g., engine-off coast >3 m/s while
+///   skidding over an `OL`/Concrete/Ice tile).
+/// - Either or both loops are silenced (`None`, `0.0`) whenever `TireAudio`
+///   reports `None` (on foot, missing/airborne WHRF tile, engine running for
+///   RoadNoise, or insufficient wheel skid latches / <1 m/s for Skid) or `muted`.
+pub fn resolve_tire_loop_mix<'a>(
+    tire_audio: TireAudio,
+    in_water: bool,
+    speed_3d: f32,
+    muted: bool,
+    sfx_volume: f32,
+    mut surface_name_for: impl FnMut(u8) -> Option<&'a str>,
+) -> TireLoopMix {
+    let speed = speed_3d.max(0.0);
+    let road_pitch = (0.72 + (speed / 38.0).clamp(0.0, 1.0) * 0.55).clamp(0.70, 1.35);
+    if muted {
+        return TireLoopMix {
+            skid_wav: None,
+            skid_vol: 0.0,
+            road_wav: None,
+            road_vol: 0.0,
+            road_pitch,
+        };
+    }
+    let skid_wav = tire_audio.skid.map(|idx| {
+        if in_water {
+            "twatslid.wav"
+        } else {
+            surface_skid_wav(surface_name_for(idx))
+        }
+    });
+    let skid_vol = if skid_wav.is_some() {
+        (0.35 * sfx_volume).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let road_wav = tire_audio.road_noise.map(|idx| {
+        if in_water {
+            "twatroll.wav"
+        } else {
+            surface_roll_wav(surface_name_for(idx))
+        }
+    });
+    let road_vol = if road_wav.is_some() {
+        ((speed / 32.0).clamp(0.10, 1.0) * 0.24 * sfx_volume).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    TireLoopMix {
+        skid_wav,
+        skid_vol,
+        road_wav,
+        road_vol,
+        road_pitch,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn sync_engine_and_skid_audio<F1, F2, F3>(
+pub fn sync_engine_and_skid_audio<F1, F2, F3, F4>(
     commands: &mut Commands,
     bank: &mut I82AudioBank,
     vfs: &dyn VfsProvider,
     audio_assets: &mut Assets<AudioSource>,
     dt: f32,
     engine_wav: Option<&str>,
-    skid_wav: Option<&str>,
+    tire_mix: TireLoopMix,
     weapon_loop_wav: Option<&str>,
     rpm: f32,
     engine_running: bool,
-    skidding: bool,
     on_foot: bool,
-    engine_sinks: &mut Query<(Entity, &mut AudioSink), F1>,
-    skid_sinks: &mut Query<(Entity, &mut AudioSink), F2>,
-    weapon_loop_sinks: &mut Query<(Entity, &mut AudioSink), F3>,
+    engine_sinks: &mut Query<(Entity, Option<&mut AudioSink>), F1>,
+    skid_sinks: &mut Query<(Entity, Option<&mut AudioSink>), F2>,
+    road_noise_sinks: &mut Query<(Entity, Option<&mut AudioSink>), F3>,
+    weapon_loop_sinks: &mut Query<(Entity, Option<&mut AudioSink>), F4>,
 ) where
     F1: bevy::ecs::query::QueryFilter,
     F2: bevy::ecs::query::QueryFilter,
     F3: bevy::ecs::query::QueryFilter,
+    F4: bevy::ecs::query::QueryFilter,
 {
+    let _ = dt;
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (
@@ -689,16 +866,15 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3>(
             bank,
             vfs,
             audio_assets,
-            dt,
             engine_wav,
-            skid_wav,
+            tire_mix,
             weapon_loop_wav,
             rpm,
             engine_running,
-            skidding,
             on_foot,
             engine_sinks,
             skid_sinks,
+            road_noise_sinks,
             weapon_loop_sinks,
         );
     }
@@ -716,7 +892,7 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3>(
                 .or_else(|| bank.load_or_get("engxohig.wav", vfs, audio_assets))
             {
                 let mut settings = PlaybackSettings::LOOP;
-                settings.volume = Volume::Linear(if bank.muted {
+                settings.volume = Volume::Linear(if bank.muted || !engine_running || on_foot {
                     0.0
                 } else {
                     0.28 * bank.sfx_volume
@@ -737,67 +913,128 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3>(
             if (speed_pitch - bank.last_engine_pitch).abs() > 0.02 {
                 bank.last_engine_pitch = speed_pitch;
                 for (_, sink) in engine_sinks.iter_mut() {
-                    sink.set_speed(speed_pitch);
+                    if let Some(sink) = sink {
+                        sink.set_speed(speed_pitch);
+                    }
                 }
             }
             if (target_vol - bank.last_engine_vol).abs() > 0.015 {
                 bank.last_engine_vol = target_vol;
-                for (_, mut sink) in engine_sinks.iter_mut() {
-                    sink.set_volume(Volume::Linear(target_vol));
+                for (_, sink) in engine_sinks.iter_mut() {
+                    if let Some(mut sink) = sink {
+                        sink.set_volume(Volume::Linear(target_vol));
+                    }
                 }
             }
         }
 
-        let desired_skid = skid_wav.unwrap_or("tconskid.wav").to_ascii_lowercase();
-        if bank.active_skid_wav.as_deref() != Some(desired_skid.as_str()) {
-            if bank.active_skid_wav.is_none() {
+        // Independent Skid loop driven directly by DLL-verified `TireAudio::skid`.
+        // Despawns prior marker entities unconditionally (even before `AudioSink` attaches)
+        // so rapid material swaps, wet carjacks, and wrecks never leak duplicate handles.
+        if let Some(desired_skid_raw) = tire_mix.skid_wav
+            && !bank.muted
+            && tire_mix.skid_vol > 0.0
+        {
+            let desired_skid = desired_skid_raw.to_ascii_lowercase();
+            let skid_vol = tire_mix.skid_vol.clamp(0.0, 1.0);
+            bank.pending_skid_wav = None;
+            bank.pending_skid_timer = 0.0;
+            if bank.active_skid_wav.as_deref() != Some(desired_skid.as_str()) {
+                for (entity, _) in skid_sinks.iter() {
+                    commands.entity(entity).despawn();
+                }
                 if let Some(handle) = bank
                     .load_or_get(&desired_skid, vfs, audio_assets)
                     .or_else(|| bank.load_or_get("tconskid.wav", vfs, audio_assets))
                 {
                     let mut settings = PlaybackSettings::LOOP;
-                    settings.volume = Volume::Linear(0.0);
+                    settings.volume = Volume::Linear(skid_vol);
                     commands.spawn((SkidAudioMarker, AudioPlayer::new(handle), settings));
                     bank.active_skid_wav = Some(desired_skid);
                     bank.skid_spawned = true;
+                    bank.last_skid_vol = skid_vol;
                 }
-            } else if bank.pending_skid_wav.as_deref() == Some(desired_skid.as_str()) {
-                bank.pending_skid_timer += dt;
-                if bank.pending_skid_timer >= 0.35 {
-                    for (entity, _) in skid_sinks.iter() {
-                        commands.entity(entity).despawn();
+            } else if (skid_vol - bank.last_skid_vol).abs() > 0.015 {
+                bank.last_skid_vol = skid_vol;
+                for (_, sink) in skid_sinks.iter_mut() {
+                    if let Some(mut sink) = sink {
+                        sink.set_volume(Volume::Linear(skid_vol));
                     }
-                    if let Some(handle) = bank
-                        .load_or_get(&desired_skid, vfs, audio_assets)
-                        .or_else(|| bank.load_or_get("tconskid.wav", vfs, audio_assets))
-                    {
-                        let mut settings = PlaybackSettings::LOOP;
-                        settings.volume = Volume::Linear(0.0);
-                        commands.spawn((SkidAudioMarker, AudioPlayer::new(handle), settings));
-                        bank.active_skid_wav = Some(desired_skid);
-                        bank.last_skid_vol = -1.0;
-                    }
-                    bank.pending_skid_wav = None;
-                    bank.pending_skid_timer = 0.0;
                 }
-            } else {
-                bank.pending_skid_wav = Some(desired_skid);
-                bank.pending_skid_timer = 0.0;
             }
         } else {
             bank.pending_skid_wav = None;
             bank.pending_skid_timer = 0.0;
+            bank.last_skid_vol = 0.0;
+            if bank.active_skid_wav.is_some() || !skid_sinks.is_empty() {
+                for (entity, sink) in skid_sinks.iter_mut() {
+                    if let Some(mut sink) = sink {
+                        sink.set_volume(Volume::Linear(0.0));
+                    }
+                    commands.entity(entity).despawn();
+                }
+                bank.active_skid_wav = None;
+                bank.skid_spawned = false;
+            }
         }
 
-        let skid_vol = if bank.muted || !skidding || on_foot {
-            0.0
+        // Independent RoadNoise loop driven directly by DLL-verified `TireAudio::road_noise`.
+        if let Some(desired_road_raw) = tire_mix.road_wav
+            && !bank.muted
+            && tire_mix.road_vol > 0.0
+        {
+            let desired_road = desired_road_raw.to_ascii_lowercase();
+            let road_vol = tire_mix.road_vol.clamp(0.0, 1.0);
+            let road_pitch = tire_mix.road_pitch.clamp(0.70, 1.35);
+            bank.pending_road_wav = None;
+            bank.pending_road_timer = 0.0;
+            if bank.active_road_wav.as_deref() != Some(desired_road.as_str()) {
+                for (entity, _) in road_noise_sinks.iter() {
+                    commands.entity(entity).despawn();
+                }
+                if let Some(handle) = bank
+                    .load_or_get(&desired_road, vfs, audio_assets)
+                    .or_else(|| bank.load_or_get("tconroll.wav", vfs, audio_assets))
+                {
+                    let mut settings = PlaybackSettings::LOOP;
+                    settings.volume = Volume::Linear(road_vol);
+                    settings.speed = road_pitch;
+                    commands.spawn((RoadNoiseAudioMarker, AudioPlayer::new(handle), settings));
+                    bank.active_road_wav = Some(desired_road);
+                    bank.last_road_vol = road_vol;
+                    bank.last_road_pitch = road_pitch;
+                }
+            } else {
+                if (road_pitch - bank.last_road_pitch).abs() > 0.02 {
+                    bank.last_road_pitch = road_pitch;
+                    for (_, sink) in road_noise_sinks.iter_mut() {
+                        if let Some(sink) = sink {
+                            sink.set_speed(road_pitch);
+                        }
+                    }
+                }
+                if (road_vol - bank.last_road_vol).abs() > 0.015 {
+                    bank.last_road_vol = road_vol;
+                    for (_, sink) in road_noise_sinks.iter_mut() {
+                        if let Some(mut sink) = sink {
+                            sink.set_volume(Volume::Linear(road_vol));
+                        }
+                    }
+                }
+            }
         } else {
-            0.35 * bank.sfx_volume
-        };
-        if (skid_vol - bank.last_skid_vol).abs() > 0.015 {
-            bank.last_skid_vol = skid_vol;
-            for (_, mut sink) in skid_sinks.iter_mut() {
-                sink.set_volume(Volume::Linear(skid_vol));
+            bank.pending_road_wav = None;
+            bank.pending_road_timer = 0.0;
+            bank.last_road_vol = 0.0;
+            if bank.active_road_wav.is_some() || !road_noise_sinks.is_empty() {
+                for (entity, sink) in road_noise_sinks.iter_mut() {
+                    if let Some(mut sink) = sink {
+                        sink.set_volume(Volume::Linear(0.0));
+                    }
+                    commands.entity(entity).despawn();
+                }
+                bank.active_road_wav = None;
+                bank.last_road_pitch = -1.0;
             }
         }
 
@@ -814,10 +1051,108 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3>(
                 && let Some(handle) = bank.load_or_get(&wav, vfs, audio_assets)
             {
                 let mut settings = PlaybackSettings::LOOP;
-                settings.volume = Volume::Linear(0.62 * bank.sfx_volume);
+                let vol_mix = bank.volume_scale(&wav);
+                settings.volume =
+                    Volume::Linear((0.62 * bank.sfx_volume * vol_mix).clamp(0.0, 1.0));
                 commands.spawn((WeaponLoopAudioMarker, AudioPlayer::new(handle), settings));
             }
             bank.active_weapon_loop_wav = desired_wpn;
+        }
+    }
+}
+
+/// Evaluates retail `.msa` `Object_Header` looping `Sticky_Sound` emitters
+/// (`(world_pos, wav_name, radius)`), selecting the loudest emitter within radius
+/// using linear falloff. Returns `(None, 0.0)` when muted or out of range.
+pub fn select_sticky_loop<'a>(
+    listener_pos: Vec3,
+    sources: &'a [(Vec3, String, f32)],
+    muted: bool,
+    base_vol: f32,
+) -> (Option<&'a str>, f32) {
+    if muted || base_vol <= 0.0 {
+        return (None, 0.0);
+    }
+    let mut best: Option<(&'a str, f32)> = None;
+    for (pos, wav, radius) in sources {
+        if *radius <= 0.0 || wav.trim().is_empty() {
+            continue;
+        }
+        let dist = listener_pos.distance(*pos);
+        if dist >= *radius {
+            continue;
+        }
+        let vol = ((1.0 - dist / *radius) * base_vol).clamp(0.0, 1.0);
+        if vol > 0.004 && best.is_none_or(|(_, b)| vol > b) {
+            best = Some((wav.as_str(), vol));
+        }
+    }
+    match best {
+        Some((w, v)) => (Some(w), v),
+        None => (None, 0.0),
+    }
+}
+
+pub fn sync_sticky_audio<F: bevy::ecs::query::QueryFilter>(
+    commands: &mut Commands,
+    bank: &mut I82AudioBank,
+    vfs: &dyn VfsProvider,
+    audio_assets: &mut Assets<AudioSource>,
+    sticky_wav: Option<&str>,
+    sticky_vol: f32,
+    sticky_sinks: &mut Query<(Entity, Option<&mut AudioSink>), F>,
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (
+            commands,
+            bank,
+            vfs,
+            audio_assets,
+            sticky_wav,
+            sticky_vol,
+            sticky_sinks,
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(wav_raw) = sticky_wav
+            && !bank.muted
+            && sticky_vol > 0.004
+        {
+            let desired = wav_raw.to_ascii_lowercase();
+            let vol = (sticky_vol * bank.volume_scale(&desired)).clamp(0.0, 1.0);
+            if bank.active_sticky_wav.as_deref() != Some(desired.as_str()) {
+                for (entity, _) in sticky_sinks.iter() {
+                    commands.entity(entity).despawn();
+                }
+                if let Some(handle) = bank.load_or_get(&desired, vfs, audio_assets) {
+                    let mut settings = PlaybackSettings::LOOP;
+                    settings.volume = Volume::Linear(vol);
+                    commands.spawn((StickyAudioMarker, AudioPlayer::new(handle), settings));
+                    bank.active_sticky_wav = Some(desired);
+                    bank.last_sticky_vol = vol;
+                }
+            } else if (vol - bank.last_sticky_vol).abs() > 0.015 {
+                bank.last_sticky_vol = vol;
+                for (_, sink) in sticky_sinks.iter_mut() {
+                    if let Some(mut sink) = sink {
+                        sink.set_volume(Volume::Linear(vol));
+                    }
+                }
+            }
+        } else {
+            bank.last_sticky_vol = 0.0;
+            if bank.active_sticky_wav.is_some() || !sticky_sinks.is_empty() {
+                for (entity, sink) in sticky_sinks.iter_mut() {
+                    if let Some(mut sink) = sink {
+                        sink.set_volume(Volume::Linear(0.0));
+                    }
+                    commands.entity(entity).despawn();
+                }
+                bank.active_sticky_wav = None;
+            }
         }
     }
 }
@@ -828,7 +1163,7 @@ pub fn ensure_level_music<F: bevy::ecs::query::QueryFilter>(
     vfs: &dyn VfsProvider,
     audio_assets: &mut Assets<AudioSource>,
     track_number: Option<u32>,
-    music_sinks: &mut Query<(Entity, &mut AudioSink), F>,
+    music_sinks: &mut Query<(Entity, Option<&mut AudioSink>), F>,
 ) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -841,13 +1176,18 @@ pub fn ensure_level_music<F: bevy::ecs::query::QueryFilter>(
         let track_name = format!("track{track_idx:02}.ogg");
         if bank.active_music_track.as_deref() == Some(track_name.as_str()) {
             let vol = if bank.muted { 0.0 } else { bank.music_volume };
-            for (_, mut sink) in music_sinks.iter_mut() {
-                sink.set_volume(Volume::Linear(vol));
+            for (_, sink) in music_sinks.iter_mut() {
+                if let Some(mut sink) = sink {
+                    sink.set_volume(Volume::Linear(vol));
+                }
             }
             return;
         }
 
-        for (entity, _) in music_sinks.iter() {
+        for (entity, sink) in music_sinks.iter_mut() {
+            if let Some(mut sink) = sink {
+                sink.set_volume(Volume::Linear(0.0));
+            }
             commands.entity(entity).despawn();
         }
 
@@ -899,8 +1239,10 @@ pub fn play_one_shot(
             return;
         }
         if let Some(handle) = bank.load_or_get(wav, vfs, audio_assets) {
+            let vol_mix = bank.volume_scale(wav);
             let mut settings = PlaybackSettings::DESPAWN;
-            settings.volume = Volume::Linear((bank.sfx_volume * vol_scale).clamp(0.0, 1.0));
+            settings.volume =
+                Volume::Linear((bank.sfx_volume * vol_scale * vol_mix).clamp(0.0, 1.0));
             commands.spawn((AudioPlayer::new(handle), settings));
         }
     }
@@ -1055,7 +1397,8 @@ pub fn play_sim_events_audio(
                 let Some(handle) = bank.load_or_get(&wav, vfs, audio_assets) else {
                     continue;
                 };
-                let volume = (bank.sfx_volume * (vol_scale * gain)).clamp(0.0, 1.0);
+                let vol_mix = bank.volume_scale(&wav);
+                let volume = (bank.sfx_volume * (vol_scale * gain * vol_mix)).clamp(0.0, 1.0);
                 let settings = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume));
                 // Match the browser's center deadband. This also leaves UI
                 // and other non-positional clips in their original channels.
@@ -1229,6 +1572,10 @@ mod tests {
             assert_eq!(surface_skid_wav(surface), expected_skid);
             assert_eq!(surface_roll_wav(surface), expected_roll);
         }
+        assert_eq!(surface_impact_wav(Some("Water")), "tsnoimpa.wav");
+        assert_eq!(surface_impact_wav(Some("Concrete")), "tconimpa.wav");
+        assert_eq!(surface_impact_wav(Some("Snow")), "tconimpa.wav");
+        assert_eq!(surface_impact_wav(None), "tconimpa.wav");
     }
 
     #[test]
@@ -1606,5 +1953,540 @@ mod tests {
                 assert!(!bytes.is_empty(), "{expected} must be non-empty");
             }
         }
+    }
+
+    #[test]
+    fn wave78_master_and_chapter_vol_sound_volumes_parse_from_vfs() {
+        let parsed = parse_vol_sound_volumes(
+            "// comment\nSound_Data {\n  SoundName: wmacfire.wav\n  SoundVolume: 50\n  SoundName: clockon3.wav\n  SoundVolume: 40\n}\nPoetry_Data {\n  SoundName: ignored.wav\n}\n",
+        );
+        assert_eq!(parsed.get("wmacfire.wav").copied(), Some(0.5));
+        assert_eq!(parsed.get("clockon3.wav").copied(), Some(0.4));
+        assert!(!parsed.contains_key("ignored.wav"));
+
+        let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).expect("open game data VFS");
+        let mut bank = I82AudioBank::new();
+        bank.load_vol_overrides(&vfs, "t01.msa");
+        assert!((bank.volume_scale("wmacfire.wav") - 0.50).abs() < 1e-4);
+        assert!((bank.volume_scale("clockon3.wav") - 0.40).abs() < 1e-4);
+        assert!((bank.volume_scale("fkalarm1.wav") - 0.70).abs() < 1e-4);
+        assert!((bank.volume_scale("avegtraf.wav") - 0.35).abs() < 1e-4);
+        assert!((bank.volume_scale("xplosion.wav") - 1.0).abs() < 1e-4);
+
+        bank.load_vol_overrides(&vfs, "t16");
+        assert!((bank.volume_scale("btoxicws.wav") - 0.60).abs() < 1e-4);
+        assert!((bank.volume_scale("blavapit.wav") - 1.0).abs() < 1e-4);
+        assert!(
+            (bank.volume_scale("avegtraf.wav") - 1.0).abs() < 1e-4,
+            "previous chapter .vol override must clear on level reload"
+        );
+    }
+
+    #[test]
+    fn wave91_resolve_tire_loop_mix_independent_and_simultaneous_cues() {
+        let lookup = |idx: u8| match idx {
+            1 => Some("Paved-Road"),
+            2 => Some("Dirt"),
+            10 => Some("Ice"),
+            _ => None,
+        };
+
+        // Both silent (e.g., on foot, null WHRF tile, or engine-on non-skidding).
+        let silent = resolve_tire_loop_mix(TireAudio::default(), false, 18.0, false, 0.65, lookup);
+        assert_eq!(silent.skid_wav, None);
+        assert_eq!(silent.skid_vol, 0.0);
+        assert_eq!(silent.road_wav, None);
+        assert_eq!(silent.road_vol, 0.0);
+
+        // Skid only (engine running, skidding on Ice).
+        let skid_only = resolve_tire_loop_mix(
+            TireAudio {
+                skid: Some(10),
+                road_noise: None,
+            },
+            false,
+            12.0,
+            false,
+            0.65,
+            lookup,
+        );
+        assert_eq!(skid_only.skid_wav, Some("ticeslid.wav"));
+        assert!((skid_only.skid_vol - 0.35 * 0.65).abs() < 1e-5);
+        assert_eq!(skid_only.road_wav, None);
+        assert_eq!(skid_only.road_vol, 0.0);
+
+        // RoadNoise only (engine off, grounded, coasting >3 m/s on Dirt, not skidding).
+        let road_only = resolve_tire_loop_mix(
+            TireAudio {
+                skid: None,
+                road_noise: Some(2),
+            },
+            false,
+            16.0,
+            false,
+            0.65,
+            lookup,
+        );
+        assert_eq!(road_only.skid_wav, None);
+        assert_eq!(road_only.skid_vol, 0.0);
+        assert_eq!(road_only.road_wav, Some("tdirroll.wav"));
+        assert!((road_only.road_vol - 0.5 * 0.24 * 0.65).abs() < 1e-5);
+        assert!(road_only.road_pitch > 0.90 && road_only.road_pitch < 1.05);
+
+        // Simultaneous Skid + RoadNoise (engine off coast >3 m/s while skidding over OL Concrete).
+        let both = resolve_tire_loop_mix(
+            TireAudio {
+                skid: Some(1),
+                road_noise: Some(1),
+            },
+            false,
+            24.0,
+            false,
+            0.65,
+            lookup,
+        );
+        assert_eq!(both.skid_wav, Some("tconskid.wav"));
+        assert!(both.skid_vol > 0.2);
+        assert_eq!(both.road_wav, Some("tconroll.wav"));
+        assert!(both.road_vol > 0.1);
+
+        // Water overrides surface WAV names while preserving eligibility flags.
+        let water = resolve_tire_loop_mix(
+            TireAudio {
+                skid: Some(1),
+                road_noise: Some(1),
+            },
+            true,
+            10.0,
+            false,
+            0.65,
+            lookup,
+        );
+        assert_eq!(water.skid_wav, Some("twatslid.wav"));
+        assert_eq!(water.road_wav, Some("twatroll.wav"));
+
+        // Muted silences both independent loops.
+        let muted = resolve_tire_loop_mix(
+            TireAudio {
+                skid: Some(1),
+                road_noise: Some(1),
+            },
+            false,
+            24.0,
+            true,
+            0.65,
+            lookup,
+        );
+        assert_eq!(muted.skid_wav, None);
+        assert_eq!(muted.skid_vol, 0.0);
+        assert_eq!(muted.road_wav, None);
+        assert_eq!(muted.road_vol, 0.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wave91_native_mixer_drives_independent_skid_and_road_noise_entities() {
+        struct StubWavVfs;
+        impl VfsProvider for StubWavVfs {
+            fn read_bytes(&self, name: &str) -> i82_vfs::VfsResult<Vec<u8>> {
+                if name.to_ascii_lowercase().ends_with(".wav") {
+                    Ok(vec![0u8; 44])
+                } else {
+                    Err(i82_vfs::VfsError::NotFound(name.to_string()))
+                }
+            }
+            fn exists(&self, name: &str) -> bool {
+                name.to_ascii_lowercase().ends_with(".wav")
+            }
+            fn list_files(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn list_by_ext(&self, ext: &str) -> Vec<String> {
+                let _ = ext;
+                Vec::new()
+            }
+            fn entry_info(&self, _name: &str) -> Option<i82_vfs::VfsEntryInfo> {
+                None
+            }
+        }
+
+        let mut world = World::new();
+        world.insert_resource(I82AudioBank::new());
+        world.insert_resource(Assets::<AudioSource>::default());
+        let vfs = StubWavVfs;
+
+        type LoopAudioState<'w, 's> = bevy::ecs::system::SystemState<(
+            Commands<'w, 's>,
+            ResMut<'w, I82AudioBank>,
+            ResMut<'w, Assets<AudioSource>>,
+            Query<'w, 's, (Entity, Option<&'static mut AudioSink>), With<EngineAudioMarker>>,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<SkidAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<RoadNoiseAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<WeaponLoopAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                ),
+            >,
+        )>;
+
+        let run_step = |world: &mut World, mix: TireLoopMix, dt: f32| {
+            let mut state: LoopAudioState = bevy::ecs::system::SystemState::new(world);
+            let (mut commands, mut bank, mut assets, mut eng_q, mut skid_q, mut road_q, mut wpn_q) =
+                state.get_mut(world).expect("system state");
+            sync_engine_and_skid_audio(
+                &mut commands,
+                &mut bank,
+                &vfs,
+                &mut assets,
+                dt,
+                Some("engxohig.wav"),
+                mix,
+                None,
+                1200.0,
+                false,
+                false,
+                &mut eng_q,
+                &mut skid_q,
+                &mut road_q,
+                &mut wpn_q,
+            );
+            state.apply(world);
+        };
+
+        // Step 1: Engine-off coasting (RoadNoise active, Skid silent).
+        let coast = TireLoopMix {
+            skid_wav: None,
+            skid_vol: 0.0,
+            road_wav: Some("tconroll.wav"),
+            road_vol: 0.14,
+            road_pitch: 0.95,
+        };
+        run_step(&mut world, coast, 0.05);
+        {
+            let bank = world.resource::<I82AudioBank>();
+            assert_eq!(bank.active_road_wav.as_deref(), Some("tconroll.wav"));
+            assert!((bank.last_road_vol - 0.14).abs() < 1e-5);
+            assert!((bank.last_road_pitch - 0.95).abs() < 1e-5);
+            assert_eq!(bank.active_skid_wav, None);
+            assert_eq!(bank.last_skid_vol, 0.0);
+        }
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<RoadNoiseAudioMarker>>()
+                .iter(&world)
+                .count(),
+            1
+        );
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<SkidAudioMarker>>()
+                .iter(&world)
+                .count(),
+            0
+        );
+
+        // Step 2: Simultaneous Skid + RoadNoise over Concrete/OL.
+        let both = TireLoopMix {
+            skid_wav: Some("tconskid.wav"),
+            skid_vol: 0.22,
+            road_wav: Some("tconroll.wav"),
+            road_vol: 0.14,
+            road_pitch: 1.02,
+        };
+        run_step(&mut world, both, 0.05);
+        {
+            let bank = world.resource::<I82AudioBank>();
+            assert_eq!(bank.active_skid_wav.as_deref(), Some("tconskid.wav"));
+            assert!((bank.last_skid_vol - 0.22).abs() < 1e-5);
+            assert_eq!(bank.active_road_wav.as_deref(), Some("tconroll.wav"));
+            assert!((bank.last_road_pitch - 1.02).abs() < 1e-5);
+        }
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<SkidAudioMarker>>()
+                .iter(&world)
+                .count(),
+            1
+        );
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<RoadNoiseAudioMarker>>()
+                .iter(&world)
+                .count(),
+            1
+        );
+
+        // Step 3: Skid clears while RoadNoise stays active, then both silence on null tile.
+        run_step(&mut world, coast, 0.05);
+        {
+            let bank = world.resource::<I82AudioBank>();
+            assert_eq!(bank.last_skid_vol, 0.0);
+            assert!((bank.last_road_vol - 0.14).abs() < 1e-5);
+        }
+        run_step(&mut world, TireLoopMix::default(), 0.05);
+        {
+            let bank = world.resource::<I82AudioBank>();
+            assert_eq!(bank.last_skid_vol, 0.0);
+            assert_eq!(bank.last_road_vol, 0.0);
+        }
+
+        // Step 4: Starting fresh skid on Dirt switches immediately from silent Concrete.
+        let dirt_skid = TireLoopMix {
+            skid_wav: Some("tdirslid.wav"),
+            skid_vol: 0.22,
+            road_wav: None,
+            road_vol: 0.0,
+            road_pitch: 0.85,
+        };
+        run_step(&mut world, dirt_skid, 0.016);
+        {
+            let bank = world.resource::<I82AudioBank>();
+            assert_eq!(bank.active_skid_wav.as_deref(), Some("tdirslid.wav"));
+            assert!((bank.last_skid_vol - 0.22).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn wave92_countermeasure_and_special_wdf_firing_sounds_match_retail() {
+        let flare = SimEvent::CountermeasureDeployed {
+            vehicle_id: 1,
+            is_flare: true,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+        };
+        let chaff = SimEvent::CountermeasureDeployed {
+            vehicle_id: 1,
+            is_flare: false,
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+        };
+        assert_eq!(
+            event_audio_cue(&flare).map(|c| c.0),
+            Some("mortar.wav".to_string())
+        );
+        assert_eq!(
+            event_audio_cue(&chaff).map(|c| c.0),
+            Some("mortar.wav".to_string())
+        );
+        let paint_fire = SimEvent::WeaponFired {
+            vehicle_id: 1,
+            class: WeaponClass::DropperPaint,
+            sound: "wpaidrop.wav".to_string(),
+            position: Vec3::ZERO,
+            projectile_id: None,
+        };
+        assert_eq!(
+            event_audio_cue(&paint_fire).map(|c| c.0),
+            Some("wpaidrop.wav".to_string())
+        );
+
+        let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).expect("open game data VFS");
+        for wav in [
+            "mortar.wav",
+            "bnitro.wav",
+            "succler.wav",
+            "exting.wav",
+            "wpaidrop.wav",
+        ] {
+            let bytes = vfs
+                .read_bytes(wav)
+                .unwrap_or_else(|e| panic!("missing retail wav {wav}: {e}"));
+            assert!(!bytes.is_empty(), "{wav} must be non-empty");
+        }
+    }
+
+    #[test]
+    fn wave93_select_sticky_loop_attenuates_and_picks_loudest_in_radius() {
+        let sources = vec![
+            (
+                Vec3::new(771.3, 1.0, 703.8),
+                "littled.wav".to_string(),
+                35.0,
+            ),
+            (
+                Vec3::new(900.0, 1.0, 703.8),
+                "envrain2.wav".to_string(),
+                20.0,
+            ),
+        ];
+
+        // At emitter origin -> full base volume.
+        let (w0, v0) = select_sticky_loop(Vec3::new(771.3, 1.0, 703.8), &sources, false, 0.50);
+        assert_eq!(w0, Some("littled.wav"));
+        assert!((v0 - 0.50).abs() < 1e-5);
+
+        // Halfway to 35 m radius -> half volume.
+        let (w1, v1) = select_sticky_loop(Vec3::new(788.8, 1.0, 703.8), &sources, false, 0.50);
+        assert_eq!(w1, Some("littled.wav"));
+        assert!((v1 - 0.25).abs() < 1e-4);
+
+        // Beyond 35 m radius -> silent.
+        let (w2, v2) = select_sticky_loop(Vec3::new(810.0, 1.0, 703.8), &sources, false, 0.50);
+        assert_eq!(w2, None);
+        assert_eq!(v2, 0.0);
+
+        // Muted -> silent even at origin.
+        let (w3, v3) = select_sticky_loop(Vec3::new(771.3, 1.0, 703.8), &sources, true, 0.50);
+        assert_eq!(w3, None);
+        assert_eq!(v3, 0.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wave96_weapon_loop_respects_master_vol_and_music_switch_despawns_without_sink() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        for name in ["engxohig.wav", "wflamthr.wav", "track02.ogg", "track08.ogg"] {
+            vfs.insert(name, vec![0u8; 64]);
+        }
+        vfs.insert(
+            "master.vol",
+            b"Sound_Data {\n  SoundName: wflamthr.wav\n  SoundVolume: 50\n}\n".to_vec(),
+        );
+
+        let mut world = World::new();
+        let mut bank = I82AudioBank::new();
+        bank.sfx_volume = 0.80;
+        bank.load_vol_overrides(&vfs, "m10");
+        world.insert_resource(bank);
+        world.insert_resource(Assets::<AudioSource>::default());
+
+        type LoopState<'w, 's> = bevy::ecs::system::SystemState<(
+            Commands<'w, 's>,
+            ResMut<'w, I82AudioBank>,
+            ResMut<'w, Assets<AudioSource>>,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<SkidAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<RoadNoiseAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<WeaponLoopAudioMarker>,
+                ),
+            >,
+            Query<
+                'w,
+                's,
+                (Entity, Option<&'static mut AudioSink>),
+                (
+                    With<WeaponLoopAudioMarker>,
+                    Without<EngineAudioMarker>,
+                    Without<SkidAudioMarker>,
+                    Without<RoadNoiseAudioMarker>,
+                ),
+            >,
+        )>;
+
+        {
+            let mut st: LoopState = bevy::ecs::system::SystemState::new(&mut world);
+            let (mut cmds, mut b, mut assets, mut eq, mut sq, mut rq, mut wq) =
+                st.get_mut(&mut world).expect("loop state");
+            sync_engine_and_skid_audio(
+                &mut cmds,
+                &mut b,
+                &vfs,
+                &mut assets,
+                1.0 / 60.0,
+                Some("engxohig.wav"),
+                TireLoopMix::default(),
+                Some("wflamthr.wav"),
+                2000.0,
+                true,
+                false,
+                &mut eq,
+                &mut sq,
+                &mut rq,
+                &mut wq,
+            );
+            st.apply(&mut world);
+        }
+
+        let mut wpn_settings =
+            world.query_filtered::<&PlaybackSettings, With<WeaponLoopAudioMarker>>();
+        let settings: Vec<_> = wpn_settings.iter(&world).collect();
+        assert_eq!(settings.len(), 1);
+        let expected_vol = 0.62 * 0.80 * 0.50;
+        assert!(
+            (settings[0].volume.to_linear() - expected_vol).abs() < 1e-4,
+            "expected wflamthr.wav loop volume {expected_vol}, got {}",
+            settings[0].volume.to_linear()
+        );
+
+        type MusicState<'w, 's> = bevy::ecs::system::SystemState<(
+            Commands<'w, 's>,
+            ResMut<'w, I82AudioBank>,
+            ResMut<'w, Assets<AudioSource>>,
+            Query<'w, 's, (Entity, Option<&'static mut AudioSink>), With<MusicAudioMarker>>,
+        )>;
+        for track in [2u32, 8u32] {
+            let mut st: MusicState = bevy::ecs::system::SystemState::new(&mut world);
+            let (mut cmds, mut b, mut assets, mut mq) =
+                st.get_mut(&mut world).expect("music state");
+            ensure_level_music(&mut cmds, &mut b, &vfs, &mut assets, Some(track), &mut mq);
+            st.apply(&mut world);
+        }
+        let mut music_q = world.query_filtered::<Entity, With<MusicAudioMarker>>();
+        assert_eq!(
+            music_q.iter(&world).count(),
+            1,
+            "switching music tracks before AudioSink attaches must despawn the old entity"
+        );
     }
 }
