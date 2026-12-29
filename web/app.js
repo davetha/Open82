@@ -369,9 +369,28 @@ function loadSubtitleText(text) {
 }
 window.__i82LoadSubtitleText = loadSubtitleText;
 
+const PROFANITY_VO_PAIRS = new Set([
+  "an001a05.wav", "an004a16.wav", "an005a01.wav", "an008a01.wav", "an008a11.wav",
+  "an008a20.wav", "an012a07.wav", "an012a13.wav", "an012a15.wav", "an014a00.wav",
+  "an016a02.wav", "an017a01.wav", "an017a03.wav", "an017a05.wav", "an017a10.wav",
+  "an020a04.wav", "an021a00.wav", "an021a01.wav", "an021a04.wav", "an021a14.wav",
+  "an023a06.wav", "an023a11.wav", "an025a06.wav", "an103a02.wav", "an103a05.wav",
+  "an103a10.wav", "an114a06.wav", "an114a13.wav", "an116a01.wav", "an116a03.wav",
+  "an116a06.wav", "an123a04.wav", "an124a04.wav", "ep006a01.wav", "gntaua63.wav",
+]);
+
+function resolveProfanityVoName(cleanName) {
+  const low = cleanName.toLowerCase();
+  if (shell.profanityVo && PROFANITY_VO_PAIRS.has(low) && low.length >= 10) {
+    return `${cleanName.slice(0, 5)}x${cleanName.slice(6)}`;
+  }
+  return cleanName;
+}
+
 async function playVoClip(clipName, vol = 0.78, onEnded = null) {
   if (shell.musicMuted) return;
-  const clean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
+  const rawClean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
+  const clean = resolveProfanityVoName(rawClean);
   if (!clean || UNSHIPPED_SLC_VO.has(clean.toLowerCase())) return;
   if (!shell.voAudio) {
     shell.voAudio = new Audio();
@@ -2297,6 +2316,8 @@ const LOST_ORPHAN_SBX_MUSEUM = [
 const LOST_ARSENAL_GALLERY = [
   ["gacthro.rim", "Acid Thrower (3x3)"],
   ["gacthrot.rim", "Turret Acid (4x4)"],
+  ["grlirmit.rim", "Turret IR Missile (3x4)"],
+  ["grradmit.rim", "Turret Radar Missile (4x4)"],
   ["gbilmin.rim", "Pop-Up Mine (2x3)"],
   ["gdsmoke.rim", "Smoke Sprayer (1x4)"],
   ["gshacid.rim", "Acid Shield (4x1)"],
@@ -2415,15 +2436,15 @@ const LOST_UNUSED_VO_JUKEBOX = [
 ];
 
 const LOST_DLL_CHEATS = [
-  ["KISS", "Full Armor + Internal Repair"],
-  ["LOVE", "Full Ammo + All Specials"],
-  ["CUDDLE", "Toggle Invincibility (God Mode)"],
-  ["HUGS", "Toggle Unlimited Ammo"],
-  ["CARESS", "Instant Super NO2 Surge"],
-  ["IMLAME", "Complete / Skip Mission"],
-  ["SYRUP", "Toggle Slow-Mo Physics"],
-  ["MRFREEZE", "Toggle Freeze AI Bots"],
-  ["NUKEME", "Detonate All Nearby Enemies"],
+  ["KISS", "Destroy Current Target (DLL 0x100f4c00)"],
+  ["LOVE", "Destroy All Enemies"],
+  ["CUDDLE", "Toggle Player Invincibility (God Mode)"],
+  ["HUGS", "Toggle Teammate Invincibility"],
+  ["CARESS", "Refill All Weapons & Specials"],
+  ["IMLAME", "Win Mission Immediately (\"Cheater!\")"],
+  ["SYRUP", "Strand / Immobilize Other Vehicles"],
+  ["MRFREEZE", "Freeze Other Cars, Bunkers & Peds"],
+  ["NUKEME", "Self-Destruct Player Vehicle"],
 ];
 
 function triggerLostCheatCode(code) {
@@ -2646,7 +2667,83 @@ function populateLostVaultInspector() {
   }
 }
 
+const LOST_TURRET_MISSILE_WDFS = {
+  "grlirmit.wdf": [
+    "Weapon_Name Turreted_IR_Missile_Launcher",
+    "{",
+    "\tMax_Ammo: 10",
+    "\tBullet_Velocity: 100",
+    "\tMax_Range: 1000",
+    "\tFire_Rate: .5",
+    "\tDamages: 7500",
+    "\tFiring_Sound: wlmgun.wav",
+    "\tFire_Deviation: 0.1",
+    "\tYaw_Rate: 2.0",
+    "\tPitch_Rate: 2.0",
+    "\tMission_Available: 1",
+    "\tManuf: Lockwell Global",
+    "\tName: Turreted AIM-nein IR Missile",
+    "\tWeapon_Cockpit_Name: grlirmit",
+    "\tWeight: 2600",
+    "\tPrice: 4295",
+    "\tWidth: 3",
+    "\tHeight: 4",
+    "\tMask: 1073610752",
+    "\tIndex: 9",
+    "\tType: 0",
+    "\tFileName: grlirmit.bmp",
+    "\tImageWidth: 67",
+    "\tImageHeight: 89",
+    "\tGeometry_File",
+    "\t{",
+    "\t\tgmaim9.six",
+    "\t}",
+    "}",
+    "",
+  ].join("\r\n"),
+  "grradmit.wdf": [
+    "Weapon_Name Turreted_Radar_Missile_Launcher",
+    "{",
+    "\tMax_Ammo: 8",
+    "\tBullet_Velocity: 100",
+    "\tMax_Range: 1200",
+    "\tFire_Rate: .5",
+    "\tDamages: 10000",
+    "\tFiring_Sound: wlmgun.wav",
+    "\tFire_Deviation: 0.1",
+    "\tYaw_Rate: 2.0",
+    "\tPitch_Rate: 2.0",
+    "\tMission_Available: 10",
+    "\tManuf: 4U Propulsion",
+    "\tName: Turreted Dr. Radar Missile",
+    "\tWeapon_Cockpit_Name: grradmit",
+    "\tWeight: 4800",
+    "\tPrice: 8495",
+    "\tWidth: 4",
+    "\tHeight: 4",
+    "\tMask: 536805376",
+    "\tIndex: 11",
+    "\tType: 0",
+    "\tFileName: grradmit.bmp",
+    "\tImageWidth: 89",
+    "\tImageHeight: 89",
+    "\tGeometry_File",
+    "\t{",
+    "\t\tgmdrrdr.six",
+    "\t}",
+    "}",
+    "",
+  ].join("\r\n"),
+};
+
+function ensureLostArsenalOverlayWdfs() {
+  for (const [fname, txt] of Object.entries(LOST_TURRET_MISSILE_WDFS)) {
+    addOverlayFile(fname, new TextEncoder().encode(txt));
+  }
+}
+
 function ensureLostBikeOverlayVdf() {
+  ensureLostArsenalOverlayWdfs();
   addOverlayFile("lostbike.vdf", new TextEncoder().encode(LOST_BIKE_VDF_TEXT));
 }
 
@@ -2658,9 +2755,14 @@ async function launchLostFeaturesMod() {
   const bots = Math.max(0, Math.min(7, Number(document.getElementById("lost-bots")?.value ?? 3)));
   const restoreAudio = Boolean(document.getElementById("lost-opt-audio")?.checked ?? true);
   const includeMuseum = Boolean(document.getElementById("lost-opt-museum")?.checked ?? true);
+  const profanityVo = Boolean(document.getElementById("lost-opt-profanity")?.checked ?? false);
 
   shell.lostFeaturesActive = true;
+  ensureLostArsenalOverlayWdfs();
+  shell.profanityVo = profanityVo;
+  try { localStorage.setItem("i82_profanity_vo", profanityVo ? "1" : "0"); } catch {}
   shell.wasm?.set_lost_features_mode?.(restoreAudio);
+  shell.wasm?.set_profanity_vo?.(profanityVo);
   if (vdf.toLowerCase() === "lostbike.vdf") {
     ensureLostBikeOverlayVdf();
   }
@@ -2708,6 +2810,16 @@ async function launchLostFeaturesMod() {
             ["a_49tnst", 14.0, 88.0, 5.4],
             ["ref-road", -10.0, 102.0, 5.4],
             ["a_49swl1", 0.0, 120.0, 5.4],
+            ["sdcfrb00", -10.0, 142.0, 5.4],
+            ["sdcfrr00", 10.0, 142.0, 5.4],
+            ["a_strtn1", 0.0, 165.0, 5.4],
+            ["a_trlog1", -14.0, 178.0, 5.4],
+            ["a_pinet1", -18.0, 160.0, 5.4],
+            ["a_pcypt1", 18.0, 160.0, 5.4],
+            ["lvasgn05", -12.0, 196.0, 5.4],
+            ["a_wsign1", 12.0, 196.0, 5.4],
+            ["a_micry1", -8.0, 212.0, 5.4],
+            ["aabngsgn", 14.0, 224.0, 5.4],
           ];
           const spawnX = 1126.72;
           const spawnZ = 959.77;
@@ -3506,6 +3618,7 @@ async function startClient() {
     shell.wasm.set_rear_view_mirror?.(shell.rearViewMirror);
     shell.wasm.set_auto_respawn?.(Boolean(shell.autoRespawn));
     shell.wasm.set_lens_flares?.(shell.lensFlares !== false);
+    shell.wasm.set_profanity_vo?.(Boolean(shell.profanityVo));
   } catch (err) {
     showFatal(
       "The WebAssembly client did not start.",
@@ -4958,6 +5071,13 @@ function wireUi() {
     ["valon998.vdf", "[LOST] Family Tank (valon998.vdf)"],
     ["val_x999.vdf", "[LOST] Oiler (val_x999.vdf)"],
     ["valle999.vdf", "[LOST] US Army (valle999.vdf)"],
+    ["t12jumper.vdf", "[LOST] Cavera Jumper (t12jumper.vdf)"],
+    ["t24wagon.vdf", "[LOST] 'spaz4' Armored Wagon (t24wagon.vdf)"],
+    ["t01custom.vdf", "[LOST] Opening Mission Custom (t01custom.vdf)"],
+    ["t01palamino.vdf", "[LOST] Opening Mission Palamino (t01palamino.vdf)"],
+    ["t01royal.vdf", "[LOST] Opening Mission Royal (t01royal.vdf)"],
+    ["t05dead1.vdf", "[LOST] Mall Mission Car #1 (t05dead1.vdf)"],
+    ["t05dead2.vdf", "[LOST] Mall Mission Car #2 (t05dead2.vdf)"],
     ["16groov2.vdf", "[LOST] Groove's Custom (Campaign)"],
     ["creep1.vdf", "[LOST] Creeper (Campaign Boss)"],
     ["egg1.vdf", "[LOST] Easter Egg #1 (Structo + HMG)"],
@@ -4988,6 +5108,7 @@ function wireUi() {
     }
     if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
     shell.tetris?.setLostUnlocked?.(enabled);
+    if (enabled) ensureLostArsenalOverlayWdfs();
   }
   window.__i82SyncLostRides = syncLostRidesInPicker;
   document.getElementById("lost-opt-unlock")?.addEventListener("change", (e) => {
@@ -4995,6 +5116,17 @@ function wireUi() {
     syncLostRidesInPicker();
   });
   syncLostRidesInPicker();
+
+  const profanityChk = document.getElementById("lost-opt-profanity");
+  shell.profanityVo = localStorage.getItem("i82_profanity_vo") === "1";
+  if (profanityChk) {
+    profanityChk.checked = shell.profanityVo;
+    profanityChk.addEventListener("change", () => {
+      shell.profanityVo = profanityChk.checked;
+      try { localStorage.setItem("i82_profanity_vo", shell.profanityVo ? "1" : "0"); } catch {}
+      shell.wasm?.set_profanity_vo?.(shell.profanityVo);
+    });
+  }
 
   dom.vehicleSelect.addEventListener("change", () => {
     if (String(dom.vehicleSelect.value || "").toLowerCase() === "lostbike.vdf") {
@@ -5228,10 +5360,16 @@ const DEFAULT_KEYBINDINGS = {
   cycle_special: "KeyQ",
   group_weapons: "KeyG",
   target_enemy: "KeyT",
+  target_friendly: "KeyY",
   handgun: "KeyK",
   horn: "KeyH",
   exit_enter: "KeyX",
   map: "KeyM",
+  start_engine: "KeyI",
+  headlights: "KeyL",
+  poetry: "KeyP",
+  respawn: "KeyR",
+  mute_audio: "KeyU",
 };
 // Exact retail 1999 i82.zfs/bindings.def keyboard defaults (U3).
 const RETAIL_1999_KEYBINDINGS = {
@@ -5246,10 +5384,16 @@ const RETAIL_1999_KEYBINDINGS = {
   cycle_special: "ShiftRight",
   group_weapons: "KeyG",
   target_enemy: "KeyE",
+  target_friendly: "KeyF",
   handgun: "KeyK",
   horn: "KeyH",
   exit_enter: "KeyX",
   map: "KeyM",
+  start_engine: "KeyS",
+  headlights: "KeyL",
+  poetry: "KeyP",
+  respawn: "KeyR",
+  mute_audio: "KeyU",
 };
 const KEYBINDING_LABELS = [
   ["accelerate", "Accelerate"],
@@ -5262,11 +5406,17 @@ const KEYBINDING_LABELS = [
   ["cycle_weapon", "Cycle Weapon"],
   ["cycle_special", "Cycle Special"],
   ["group_weapons", "Group Weapons"],
-  ["target_enemy", "Target Lock"],
+  ["target_enemy", "Target Enemy"],
+  ["target_friendly", "Target Friendly"],
   ["handgun", "In-Car .45"],
   ["horn", "Horn / Siren"],
   ["exit_enter", "Exit / Enter Car"],
   ["map", "Wireframe Map"],
+  ["start_engine", "Start / Stop Engine"],
+  ["headlights", "Headlights"],
+  ["poetry", "Taurus Poetry"],
+  ["respawn", "Respawn"],
+  ["mute_audio", "Mute Audio"],
 ];
 
 function loadKeybindings() {

@@ -51,6 +51,29 @@ pub(crate) struct GateTip {
     local: Vec3,
 }
 
+/// PEDO +0x34c states that override the host's ordinary gait/roll selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PedAnimState {
+    #[default]
+    Locomotion = 0,
+    Falling = 9,
+    Landing = 10,
+    Collapse = 11,
+}
+
+impl PedAnimState {
+    /// Handle clip from rows 16..18 at 0x1026eec8 and its duration in seconds.
+    pub fn clip(self) -> Option<(usize, f32)> {
+        match self {
+            Self::Locomotion => None,
+            Self::Falling => Some((1, 0.8)),
+            Self::Landing => Some((3, 0.733_333)),
+            Self::Collapse => Some((2, 0.466_667)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PedestrianState {
     pub position: Vec3,
@@ -63,6 +86,8 @@ pub struct PedestrianState {
     pub max_health: f32,
     #[serde(default)]
     pub(crate) driver_team: Option<i32>,
+    #[serde(skip)]
+    pub(crate) cheat_invincible: bool,
     // Controller save/restore at 0x10027461 / 0x100276d0.
     #[serde(default)]
     pub(crate) script_controlled: bool,
@@ -73,6 +98,11 @@ pub struct PedestrianState {
     // PEDO +0x358 retains the takeoff support through the airborne state.
     #[serde(default)]
     pub(crate) fall_origin: Option<f32>,
+    #[serde(default)]
+    pub anim_state: PedAnimState,
+    /// Seconds into the override. Loop fall, hold the final collapse pose.
+    #[serde(default)]
+    pub anim_time: f32,
     pub handgun_cooldown: f32,
     pub roll_timer: f32,
     pub roll_dir: f32,
@@ -121,12 +151,15 @@ impl Default for PedestrianState {
             health: 100.0,
             max_health: 100.0,
             driver_team: None,
+            cheat_invincible: false,
             script_controlled: false,
             walk_speed: 1.7,
             jog_speed: 4.62,
             run_speed: 6.84,
             jump_height: 2.0,
             fall_origin: None,
+            anim_state: PedAnimState::Locomotion,
+            anim_time: 0.,
             handgun_cooldown: 0.0,
             roll_timer: 0.0,
             roll_dir: 0.0,
@@ -193,6 +226,33 @@ fn fatal_landing(drop: f32, velocity: Vec3) -> bool {
 type FootHit = (usize, f32, Option<u32>);
 
 impl PedestrianState {
+    fn set_anim(&mut self, state: PedAnimState) {
+        if self.anim_state != state {
+            self.anim_state = state;
+            self.anim_time = 0.;
+        }
+    }
+
+    pub(crate) fn advance_anim(&mut self, dt: f32) {
+        let Some((_, duration)) = self.anim_state.clip() else {
+            return;
+        };
+        self.anim_time += dt;
+        match self.anim_state {
+            PedAnimState::Falling => self.anim_time %= duration,
+            PedAnimState::Landing if self.anim_time >= duration => {
+                self.set_anim(PedAnimState::Locomotion);
+            }
+            PedAnimState::Collapse => self.anim_time = self.anim_time.min(duration),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn survive_landing(&mut self, health: f32) {
+        self.health = health;
+        self.set_anim(PedAnimState::Landing);
+    }
+
     pub(crate) fn collect_blasts(
         &mut self,
         events: &[crate::SimEvent],
@@ -846,6 +906,10 @@ impl PedestrianState {
         speeds: [f32; 2],
     ) {
         if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        self.advance_anim(dt);
+        if self.anim_state == PedAnimState::Collapse {
             return;
         }
         self.handgun_cooldown = (self.handgun_cooldown - dt).max(0.0);
@@ -1509,6 +1573,7 @@ impl PedestrianState {
         let start = self.position;
         if !self.grounded {
             // 0x10096bde..0x10096cb9 integrates and limits velocity first.
+            self.set_anim(PedAnimState::Falling);
             self.fall_origin.get_or_insert(start.y);
             self.velocity.y = (self.velocity.y - PED_GRAVITY * dt).max(-40.);
         }
@@ -1582,15 +1647,23 @@ impl PedestrianState {
         if self.velocity.y <= 0.0 && pos.y <= ground.height + snap {
             if let Some(origin) = self.fall_origin.take()
                 && !supported
-                && fatal_landing(origin - pos.y, self.velocity)
             {
-                self.health = 0.;
+                // 0x100989cc stores the support height before requesting state 10.
+                if !self.cheat_invincible && fatal_landing(origin - ground.height, self.velocity) {
+                    self.health = 0.;
+                    self.velocity = Vec3::ZERO;
+                    self.set_anim(PedAnimState::Collapse);
+                } else {
+                    self.set_anim(PedAnimState::Landing);
+                }
+                self.roll_timer = 0.;
             }
             pos.y = ground.height;
             self.velocity.y = 0.0;
             self.grounded = true;
         } else {
             if supported {
+                self.set_anim(PedAnimState::Falling);
                 self.fall_origin = Some(start.y);
             }
             self.grounded = false;

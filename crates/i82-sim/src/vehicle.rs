@@ -1037,6 +1037,10 @@ pub struct VehicleState {
     pub mission_hidden: bool,
     #[serde(skip)]
     pub(crate) mission_invincible: bool,
+    #[serde(skip)]
+    pub(crate) cheat_invincible: bool,
+    #[serde(skip)]
+    pub(crate) cheat_stranded: bool,
     /// ACTR+0x2dc -> +0x138, cleared by the constructor at 0x10025fb4.
     // Controller save/restore at 0x10027461 / 0x100276d0.
     #[serde(default)]
@@ -1202,6 +1206,10 @@ impl VehicleState {
     // one metre to local Y before the parent transform.
     pub(crate) fn objective_position(&self) -> Vec3 {
         self.position + self.rotation * (self.spec.pov_local + Vec3::Y)
+    }
+
+    pub(crate) fn invincible(&self) -> bool {
+        self.mission_invincible || self.cheat_invincible
     }
 
     /// A hidden mission actor can still be queried by the VM, but cannot
@@ -1412,6 +1420,8 @@ impl VehicleState {
             carjack_allowed: true,
             mission_hidden: false,
             mission_invincible: false,
+            cheat_invincible: false,
+            cheat_stranded: false,
             script_controlled: false,
             damage_scale: 1.,
             ambient: !occupied && !is_player,
@@ -1884,7 +1894,7 @@ impl VehicleState {
     pub fn apply_damage(&mut self, amount: f32, _seed: u32) -> bool {
         if self.destroyed
             || self.regen.is_some()
-            || self.mission_invincible
+            || self.invincible()
             || !amount.is_finite()
             || amount <= 0.0
         {
@@ -2848,6 +2858,13 @@ fn integrate_vehicle(
         v.threats.ir_lock = false;
     }
 
+    // SYRUP, 0x10063ac3..10063b17. Controller and weapon clocks still run.
+    if v.cheat_stranded {
+        v.velocity = Vec3::ZERO;
+        v.angular_velocity = Vec3::ZERO;
+        v.speed_mps = 0.;
+        return ev;
+    }
     if v.spec.locomotion != ChassisLocomotion::Wheeled {
         step_special_chassis(v, input, world, dt, starting, &mut ev);
         return ev;
@@ -4135,7 +4152,7 @@ pub(crate) fn resolve_vehicle_contact(
     let kick_dir = contact_direction(a.position - b.position);
 
     let inverse_mass = |v: &VehicleState| {
-        if v.spec.locomotion == ChassisLocomotion::TurretBunker {
+        if v.cheat_stranded || v.spec.locomotion == ChassisLocomotion::TurretBunker {
             0.0
         } else {
             1.0 / v.spec.mass_kg.max(100.0)

@@ -1,4 +1,5 @@
 mod ai;
+mod cheats;
 mod difficulty;
 mod messages;
 pub mod mission;
@@ -22,9 +23,11 @@ use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::ai::compute_bot_goal;
+pub use crate::mission::resolve_profanity_vo_clip;
 use crate::mission::{ActorOrder, MissionAction, MissionRuntime, MissionWorldView};
 pub use crate::modes::SalvageHud;
 use crate::modes::{AiSkill, GameMode, ModeRuntime, ScoreRow};
+pub use crate::pedestrian::PedAnimState;
 use crate::pedestrian::{ControlMode, PedestrianInput, PedestrianState, RemotePedestrian};
 #[cfg(test)]
 use crate::vehicle::step_vehicle;
@@ -426,9 +429,11 @@ pub struct SimSession {
     pub mission_runtime: Option<MissionRuntime>,
     /// Lost Features classic DLL cheat flags (`0x100f4053`, strictly disabled in online MP).
     pub cheat_god_mode: bool,
-    pub cheat_unlimited_ammo: bool,
-    pub cheat_slow_mo: bool,
+    pub cheat_syrup: bool,
     pub cheat_freeze_ai: bool,
+    /// Retail Profanity 0 is the default.
+    pub profanity_vo: bool,
+    pending_cheats: cheats::PendingCheats,
     next_id: u64,
 }
 
@@ -574,7 +579,7 @@ impl SimSession {
             // A reverse-ordered chain can advance one link per sweep.
             if pass >= vehicle::IMPULSE_PASSES && depth.is_empty() {
                 depth.extend(self.vehicles.iter().map(|v| {
-                    if v.spec.locomotion == ChassisLocomotion::TurretBunker {
+                    if v.cheat_stranded || v.spec.locomotion == ChassisLocomotion::TurretBunker {
                         0
                     } else {
                         usize::MAX
@@ -809,8 +814,13 @@ impl SimSession {
             .map(|i| msa.objects[i].file.as_str())
             .filter(|file| !file.eq_ignore_ascii_case("user.vdf"));
         let player_vdf_name = player_vdf_override.or(parked_vdf).unwrap_or("litstock.vdf");
-        let (mut p_spec, mut p_wpns, mut p_specs, mut p_contact) =
-            load_vehicle_spec_and_loadout(player_vdf_name, vfs, &catalog, true);
+        let (mut p_spec, mut p_wpns, mut p_specs, mut p_contact) = load_session_vehicle(
+            player_vdf_name,
+            vfs,
+            &catalog,
+            true,
+            mission_runtime.is_none(),
+        );
         apply_map_restrictions(
             &world.restrictions,
             &mut p_spec,
@@ -992,11 +1002,12 @@ impl SimSession {
                 .take(starting)
                 .collect();
             for (idx, sp) in extra_spawns.into_iter().enumerate() {
-                let (mut spec, mut wpns, mut specs, mut contact) = load_vehicle_spec_and_loadout(
+                let (mut spec, mut wpns, mut specs, mut contact) = load_session_vehicle(
                     roster::vehicle(retail_roster.get(idx), idx),
                     vfs,
                     &catalog,
                     retail_roster.get(idx).is_none_or(|d| d.vdf.is_none()),
+                    mission_runtime.is_none(),
                 );
                 apply_map_restrictions(
                     &world.restrictions,
@@ -1120,142 +1131,12 @@ impl SimSession {
             mp_auto_respawn: false,
             mission_runtime,
             cheat_god_mode: false,
-            cheat_unlimited_ammo: false,
-            cheat_slow_mo: false,
+            cheat_syrup: false,
+            profanity_vo: false,
+            pending_cheats: Default::default(),
             cheat_freeze_ai: false,
             next_id: 1,
         }
-    }
-
-    /// Execute one of the 9 classic DLL cheat codes (`0x100f4053`: `KISS`, `LOVE`, `CUDDLE`,
-    /// `HUGS`, `CARESS`, `IMLAME`, `SYRUP`, `MRFREEZE`, `NUKEME`). Strictly blocked in online
-    /// multiplayer (`local_peer_id.is_some()`), matching DLL gate `0x100f400e` (`+0x198 && !+0x1ac`).
-    pub fn apply_cheat_code(&mut self, raw_code: &str) -> String {
-        let code = raw_code.trim().to_ascii_uppercase();
-        if self.local_peer_id.is_some() {
-            return "Cheats are disabled in online multiplayer.".to_string();
-        }
-        let msg = match code.as_str() {
-            "KISS" => {
-                if let Some(pidx) = self.player_vehicle_index() {
-                    let v = &mut self.vehicles[pidx];
-                    v.armor = v.spec.max_armor;
-                    v.internal = v.spec.max_internal;
-                    v.internal_damage = Default::default();
-                    v.wheel_blown = [false; 4];
-                    v.clear_threats();
-                    v.destroyed = false;
-                }
-                self.pedestrian.health = self.pedestrian.max_health;
-                "CHEAT [KISS]: Full armor, internal repair & tires restored!".to_string()
-            }
-            "LOVE" => {
-                if let Some(pidx) = self.player_vehicle_index() {
-                    for slot in self.vehicle_weapons[pidx]
-                        .iter_mut()
-                        .chain(&mut self.vehicle_specials[pidx])
-                    {
-                        slot.ammo = slot.max_ammo;
-                        slot.cooldown = 0.0;
-                        slot.recharge_accum = 0.0;
-                    }
-                }
-                "CHEAT [LOVE]: All weapons & specials refilled to max!".to_string()
-            }
-            "CUDDLE" => {
-                self.cheat_god_mode = !self.cheat_god_mode;
-                if let Some(pidx) = self.player_vehicle_index() {
-                    self.vehicles[pidx].mission_invincible = self.cheat_god_mode;
-                }
-                format!(
-                    "CHEAT [CUDDLE]: Invincibility {}",
-                    if self.cheat_god_mode { "ON" } else { "OFF" }
-                )
-            }
-            "HUGS" => {
-                self.cheat_unlimited_ammo = !self.cheat_unlimited_ammo;
-                format!(
-                    "CHEAT [HUGS]: Unlimited Ammo {}",
-                    if self.cheat_unlimited_ammo {
-                        "ON"
-                    } else {
-                        "OFF"
-                    }
-                )
-            }
-            "CARESS" => {
-                if let Some(pidx) = self.player_vehicle_index() {
-                    let v = &mut self.vehicles[pidx];
-                    v.no2_timer = (v.no2_timer + 10.0).min(15.0);
-                    let fwd = v.forward();
-                    v.velocity += fwd * 18.0;
-                }
-                "CHEAT [CARESS]: Super NO2 turbo surge engaged!".to_string()
-            }
-            "IMLAME" => {
-                if self.mission_runtime.is_some() {
-                    self.finish_mission_now(true);
-                    return "CHEAT [IMLAME]: Active mission completed!".to_string();
-                } else {
-                    if let Some(pidx) = self.player_vehicle_index() {
-                        let pid = self.vehicles[pidx].id;
-                        if let Some(row) = self
-                            .mode_runtime
-                            .scores
-                            .iter_mut()
-                            .find(|r| r.vehicle_id == pid)
-                        {
-                            row.kills += 5;
-                            row.cash += 10_000;
-                        }
-                    }
-                    "CHEAT [IMLAME]: Awarded +5 kills / +$10,000 bonus!".to_string()
-                }
-            }
-            "SYRUP" => {
-                self.cheat_slow_mo = !self.cheat_slow_mo;
-                format!(
-                    "CHEAT [SYRUP]: Slow-Mo Physics {}",
-                    if self.cheat_slow_mo { "ON" } else { "OFF" }
-                )
-            }
-            "MRFREEZE" => {
-                self.cheat_freeze_ai = !self.cheat_freeze_ai;
-                format!(
-                    "CHEAT [MRFREEZE]: AI Bot Freeze {}",
-                    if self.cheat_freeze_ai { "ON" } else { "OFF" }
-                )
-            }
-            "NUKEME" => {
-                let p_pos = self.player_position();
-                let p_vid = self.player_vehicle_index().map(|i| self.vehicles[i].id);
-                let mut hits = 0usize;
-                for v in &mut self.vehicles {
-                    if Some(v.id) == p_vid || !v.is_active() {
-                        continue;
-                    }
-                    if v.position.distance(p_pos) <= 160.0 {
-                        let pos = v.position;
-                        v.apply_damage(999_999.0, v.id ^ 0x9999);
-                        self.events.push(SimEvent::Explosion {
-                            position: pos,
-                            radius: 14.0,
-                        });
-                        self.events.push(SimEvent::VehicleDestroyed {
-                            target_id: v.id,
-                            attacker_id: p_vid,
-                            position: pos,
-                            message: format!("{} was nuked!", v.driver_name),
-                        });
-                        hits += 1;
-                    }
-                }
-                format!("CHEAT [NUKEME]: Detonated {hits} enemy vehicle(s)!")
-            }
-            _ => return format!("Unknown cheat code: {code}"),
-        };
-        self.push_feed(msg.clone());
-        msg
     }
 
     /// Host exit from an unfinished standalone mission (0x100f1888).
@@ -1387,8 +1268,13 @@ impl SimSession {
         } else {
             format!("{}.vdf", vdf_file.trim().to_ascii_lowercase())
         };
-        let (mut spec, mut wpns, mut specs, mut contact) =
-            load_vehicle_spec_and_loadout(&normalized, vfs, &self.catalog, true);
+        let (mut spec, mut wpns, mut specs, mut contact) = load_session_vehicle(
+            &normalized,
+            vfs,
+            &self.catalog,
+            true,
+            self.mission_runtime.is_none() && self.local_peer_id.is_none(),
+        );
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -1423,7 +1309,7 @@ impl SimSession {
     }
 
     pub fn set_player_custom_vdf(&mut self, vdf_text: &str, vfs: &dyn VfsProvider) -> bool {
-        let Ok(vdf) = parse_vdf(vdf_text) else {
+        let Ok(mut vdf) = parse_vdf(vdf_text) else {
             return false;
         };
         let cdf_file = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
@@ -1451,6 +1337,10 @@ impl SimSession {
                 .ok()
                 .and_then(|b| i82_formats::sbx::SbxModel::parse(&b).ok())
         });
+        let arena = self.mission_runtime.is_none() && self.local_peer_id.is_none();
+        if arena {
+            limit_arena_shields(&mut vdf);
+        }
         let vdf_tag = format!(
             "custom_{}.vdf",
             vdf.variant_name.trim().to_ascii_lowercase()
@@ -1462,7 +1352,8 @@ impl SimSession {
             &cdf,
             sbx_model.as_ref(),
         );
-        let (mut wpns, mut specs, mut contact) = self.catalog.build_loadout(&vdf, false);
+        let (mut wpns, mut specs, mut contact) =
+            self.catalog.build_session_loadout(&vdf, false, arena);
         number_hidden_mounts(&spec, &mut wpns);
         apply_map_restrictions(
             &self.world.restrictions,
@@ -1599,11 +1490,12 @@ impl SimSession {
         driver: Option<&roster::Driver>,
         vfs: &dyn VfsProvider,
     ) -> (VehiclePhysicsSpec, Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
-        let (mut spec, mut weapons, mut specials, mut contact) = load_vehicle_spec_and_loadout(
+        let (mut spec, mut weapons, mut specials, mut contact) = load_session_vehicle(
             roster::vehicle(driver, slot),
             vfs,
             &self.catalog,
             driver.is_none_or(|d| d.vdf.is_none()),
+            self.mission_runtime.is_none() && self.local_peer_id.is_none(),
         );
         apply_map_restrictions(
             &self.world.restrictions,
@@ -1634,6 +1526,18 @@ impl SimSession {
         self.mp_ai_difficulty = 1;
         self.mp_is_host = false;
         if next.is_some() {
+            self.cheat_syrup = false;
+            self.cheat_freeze_ai = false;
+            self.cheat_god_mode = false;
+            self.pending_cheats = Default::default();
+            for v in &mut self.vehicles {
+                v.cheat_invincible = false;
+                v.cheat_stranded = false;
+            }
+            if let Some(rt) = &mut self.mission_runtime {
+                rt.freeze_actors = false;
+                rt.protect_teammates(None);
+            }
             self.strip_solo_bots();
         }
     }
@@ -2406,6 +2310,9 @@ impl SimSession {
     fn finish_player_respawn(&mut self) {
         self.interaction_delay = 0.;
         self.pedestrian.health = self.pedestrian.max_health;
+        self.pedestrian.anim_time = 0.;
+        self.pedestrian.anim_state = PedAnimState::Locomotion;
+        self.pedestrian.fall_origin = None;
         self.reset_boarding_controls();
         // The manager reuses the PEDO and its +0x398 targeting object.
         // Revalidate from the new position before starting a fresh lock.
@@ -2585,9 +2492,11 @@ impl SimSession {
 
     // The on-foot player has no chassis to carry the mission damage guard.
     fn user_invincible(&self) -> bool {
-        self.mission_runtime
-            .as_ref()
-            .is_some_and(|rt| rt.is_invincible("USER"))
+        (self.local_peer_id.is_none() && self.cheat_god_mode)
+            || self
+                .mission_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.is_invincible("USER"))
     }
 
     pub fn apply_remote_damage(
@@ -2983,6 +2892,7 @@ impl SimSession {
         self.interaction_delay = if forced { 0. } else { 0.5 };
         self.vehicles[idx].occupied = false;
         self.vehicles[idx].is_player = false;
+        self.vehicles[idx].cheat_invincible = false;
         self.pedestrian = ped;
         self.player_control = ControlMode::OnFoot;
         if let Some(rt) = &mut self.mission_runtime {
@@ -3149,32 +3059,8 @@ impl SimSession {
     }
 
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
-        let dt = if self.cheat_slow_mo && self.local_peer_id.is_none() {
-            dt * 0.45
-        } else {
-            dt
-        };
-        if self.local_peer_id.is_none()
-            && let Some(pidx) = self.player_vehicle_index()
-        {
-            if self.cheat_god_mode {
-                let v = &mut self.vehicles[pidx];
-                v.mission_invincible = true;
-                v.armor = v.spec.max_armor;
-                v.internal = v.spec.max_internal;
-                self.pedestrian.health = self.pedestrian.max_health;
-            }
-            if self.cheat_unlimited_ammo {
-                for slot in self.vehicle_weapons[pidx]
-                    .iter_mut()
-                    .chain(&mut self.vehicle_specials[pidx])
-                {
-                    if slot.max_ammo > 0 {
-                        slot.ammo = slot.max_ammo;
-                    }
-                }
-            }
-        }
+        let freeze = self.cheat_freeze_ai && self.local_peer_id.is_none();
+        let syrup = self.cheat_syrup && self.local_peer_id.is_none();
         // Keep the existing public f32 mission clock. Accumulate its
         // rounding error so the special clock sees tick × dt in f64.
         let now = f64::from(self.sim_time) + self.special_time_residual + f64::from(dt);
@@ -3206,8 +3092,13 @@ impl SimSession {
             );
         }
         self.events.clear();
+        let pending = std::mem::take(&mut self.pending_cheats);
+        self.events.extend(pending.events);
         for veh in &mut self.vehicles {
             veh.paint_dents.clear();
+            if freeze && !veh.is_player {
+                continue;
+            }
             veh.init_controller(&mut self.effects_rng);
             for burst in &mut veh.bot_weapon_bursts {
                 *burst = (*burst - dt).max(0.);
@@ -3238,7 +3129,11 @@ impl SimSession {
         let dead_on_foot = self.player_control == ControlMode::OnFoot
             && self.pedestrian.health <= 0.
             && self.mission_runtime.is_none();
+        if dead_on_foot {
+            self.pedestrian.advance_anim(dt);
+        }
         if dead_on_foot
+            && !pending.foot
             && (self.mp_auto_respawn || cmd.vehicle.fire || cmd.pedestrian.fire_handgun)
             && let Some(car) = self.vehicles.first_mut()
         {
@@ -3366,7 +3261,7 @@ impl SimSession {
         };
         for (vi, wlist) in self.vehicle_weapons.iter_mut().enumerate() {
             let shooter = &vehicles_snapshot[vi];
-            if shooter.mission_hidden {
+            if shooter.mission_hidden || (freeze && !shooter.is_player) {
                 continue;
             }
             let tgt_ref = if shooter.is_player {
@@ -3381,7 +3276,9 @@ impl SimSession {
             }
         }
         for (car, slots) in self.vehicles.iter().zip(&mut self.vehicle_specials) {
-            car.special_banks.update(slots, now, dt);
+            if !freeze || car.is_player {
+                car.special_banks.update(slots, now, dt);
+            }
         }
 
         // 0x1009a4a0 spends the pedestrian retry interval even on a
@@ -3457,8 +3354,9 @@ impl SimSession {
 
         // 0x100955b3 -> 0x10049eec subtracts after input.
         self.advance_interaction_delay(dt);
-
         if let Some(pidx) = self.player_vehicle_index() {
+            self.vehicles[pidx].cheat_invincible =
+                self.cheat_god_mode && self.local_peer_id.is_none();
             let selection = &mut self.vehicles[pidx].weapon_selection;
             selection.selected = self.selected_weapon;
             selection.linked = self.weapons_grouped;
@@ -3572,12 +3470,12 @@ impl SimSession {
                     projectile_id: Some(id),
                 });
             }
-        } else if !dead_on_foot {
+        } else if !dead_on_foot && !pending.foot {
             let health = self.pedestrian.health;
             self.pedestrian.step(cmd.pedestrian, &self.world, dt);
             if health > 0. && self.pedestrian.health <= 0. {
                 if self.user_invincible() {
-                    self.pedestrian.health = health;
+                    self.pedestrian.survive_landing(health);
                 } else {
                     fatal_landing = true;
                 }
@@ -3674,7 +3572,7 @@ impl SimSession {
                     ai::pace_route(veh, &mut input, speed);
                     bot_inputs[vi] = input;
                 }
-            } else if drives_bot(veh.id) && veh.occupied && veh.is_active() {
+            } else if !freeze && drives_bot(veh.id) && veh.occupied && veh.is_active() {
                 let order = self
                     .mission_runtime
                     .as_ref()
@@ -3799,70 +3697,62 @@ impl SimSession {
                             )
                         }),
                     };
-                    if self.cheat_freeze_ai && self.local_peer_id.is_none() {
-                        bot_inputs[vi] = VehicleInput {
-                            brake: 1.0,
-                            handbrake: true,
-                            ..Default::default()
-                        };
-                    } else {
-                        if let Some(target) = goal.0
-                            && let Some(waypoint) = self
-                                .regen_approaches
-                                .iter()
-                                .find_map(|r| r.waypoint(veh.position, target))
-                        {
-                            goal.0 = Some(waypoint);
-                        }
-                        let path_goal = match (veh.bot_tactic, bot_targets[vi]) {
-                            (Some(_), Some(enemy)) => Some(enemy.position),
-                            _ => goal.0,
-                        };
-                        ai::refresh_bot_nav_path(veh, path_goal, &self.world, dt);
-                        let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
-                            && veh.spec.locomotion == ChassisLocomotion::Wheeled;
-                        if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
-                            tactic.check_mesh(veh, enemy, &self.world, &vehicles_snapshot);
-                            veh.bot_tactic = Some(tactic);
-                        }
-                        bot_inputs[vi] = ai::plan_drive(
+                    if let Some(target) = goal.0
+                        && let Some(waypoint) = self
+                            .regen_approaches
+                            .iter()
+                            .find_map(|r| r.waypoint(veh.position, target))
+                    {
+                        goal.0 = Some(waypoint);
+                    }
+                    let path_goal = match (veh.bot_tactic, bot_targets[vi]) {
+                        (Some(_), Some(enemy)) => Some(enemy.position),
+                        _ => goal.0,
+                    };
+                    ai::refresh_bot_nav_path(veh, path_goal, &self.world, dt);
+                    let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
+                        && veh.spec.locomotion == ChassisLocomotion::Wheeled;
+                    if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
+                        tactic.check_mesh(veh, enemy, &self.world, &vehicles_snapshot);
+                        veh.bot_tactic = Some(tactic);
+                    }
+                    bot_inputs[vi] = ai::plan_drive(
+                        veh,
+                        goal,
+                        bot_targets[vi],
+                        &self.vehicle_weapons[vi],
+                        &self.world,
+                        self.ai_skill,
+                        tactical.then_some(dt),
+                    );
+                    if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
+                        tactic.interrupt(
                             veh,
-                            goal,
-                            bot_targets[vi],
-                            &self.vehicle_weapons[vi],
+                            enemy,
                             &self.world,
-                            self.ai_skill,
-                            tactical.then_some(dt),
+                            &vehicles_snapshot,
+                            self.sim_time,
+                            &mut bot_inputs[vi],
                         );
-                        if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
-                            tactic.interrupt(
-                                veh,
-                                enemy,
-                                &self.world,
-                                &vehicles_snapshot,
-                                self.sim_time,
-                                &mut bot_inputs[vi],
-                            );
-                            tactic.remember_pedal(bot_inputs[vi]);
-                            veh.bot_tactic = Some(tactic);
-                            if !tactic.track {
-                                bot_targets[vi] = None;
-                                bot_inputs[vi].fire = false;
-                            }
+                        tactic.remember_pedal(bot_inputs[vi]);
+                        veh.bot_tactic = Some(tactic);
+                        if !tactic.track {
+                            bot_targets[vi] = None;
+                            bot_inputs[vi].fire = false;
                         }
-                        if order.is_none() && !bot_inputs[vi].steer_is_analog {
-                            ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
+                    }
+                    if order.is_none() && !bot_inputs[vi].steer_is_analog {
+                        ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
+                    }
+                    if let (Some(arrived), Some(rt)) = (at_follow, &mut self.mission_runtime) {
+                        if arrived {
+                            rt.at_follow.insert(veh.id);
+                        } else {
+                            rt.at_follow.remove(&veh.id);
                         }
-                        if let (Some(arrived), Some(rt)) = (at_follow, &mut self.mission_runtime) {
-                            if arrived {
-                                rt.at_follow.insert(veh.id);
-                            } else {
-                                rt.at_follow.remove(&veh.id);
-                            }
-                        }
-                        if let Some(limit) = speed_limit {
-                            ai::pace_route(veh, &mut bot_inputs[vi], limit);
-                        }
+                    }
+                    if let Some(limit) = speed_limit {
+                        ai::pace_route(veh, &mut bot_inputs[vi], limit);
                     }
                 }
                 // 0x1005f71c selects the local input bank before the
@@ -3875,7 +3765,7 @@ impl SimSession {
         // 0x10026862 walks weapons at +0x20 only. The five specials
         // at +0x58 are activated separately by input or replicated state.
         // Do not synthesize special key presses from AI driving or alarms.
-        if (solo_ai || host_ai) && !(self.cheat_freeze_ai && self.local_peer_id.is_none()) {
+        if (solo_ai || host_ai) && !freeze {
             for (vi, b_in) in bot_inputs.iter().enumerate() {
                 let vid = self.vehicles[vi].id;
                 if Some(vid) != p_vid
@@ -3964,6 +3854,10 @@ impl SimSession {
         };
         let mut player_replaced = false;
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
+            veh.cheat_stranded = (syrup || freeze) && Some(veh.id) != p_vid;
+            if freeze && Some(veh.id) != p_vid {
+                continue;
+            }
             veh.damage_scale = scale(veh.team);
             if veh.mission_hidden && veh.regen.is_none() {
                 veh.reset_wakes();
@@ -4139,7 +4033,7 @@ impl SimSession {
         if player_replaced {
             self.finish_player_respawn();
         }
-        let mut blasts = Vec::new();
+        let mut blasts = pending.blasts;
         let gate_revision = self.world.gate_revision;
         for (sound, position) in self.world.step_gates_and_switches(dt) {
             self.events.push(SimEvent::GateSound { sound, position });
@@ -4182,6 +4076,9 @@ impl SimSession {
             &mut self.events,
         );
         for veh in &mut self.vehicles {
+            if freeze && Some(veh.id) != p_vid {
+                continue;
+            }
             veh.threats.register_damage(&mut self.next_status_id);
             if !veh.mission_hidden && veh.regen.is_none() {
                 if self.remote_vehicle_ids.contains(&veh.id) {
@@ -4330,9 +4227,11 @@ impl SimSession {
         }
         // PEDO +0x38 and +0x3c both precede the mission pass. Hit
         // indices merge direct rounds with blasts in dispatch order.
-        let mut respawn_on_foot = false;
+        let mut respawn_on_foot = pending.foot;
         let mut foot_death = None;
-        if self.player_control == ControlMode::OnFoot && !dead_on_foot {
+        if pending.foot {
+            foot_death = self.foot_death_event(local_vid_for_ped, Some(local_vid_for_ped));
+        } else if self.player_control == ControlMode::OnFoot && !dead_on_foot {
             let ped_pos = self.pedestrian.position;
             self.pedestrian.collect_blasts(
                 &self.events,
@@ -4828,16 +4727,23 @@ impl SimSession {
             .unwrap_or(1)
     }
 
-    fn cycle_target(&mut self, friendly_only: Option<bool>) {
+    fn next_target(&self, friendly_only: Option<bool>, love: bool) -> Option<u32> {
+        let targets = self.vehicles.iter().chain(
+            self.mission_runtime
+                .iter()
+                .filter(|_| love)
+                .flat_map(MissionRuntime::targetable_bunkers),
+        );
         let team = self.player_team();
         let free_for_all = self.local_peer_id.is_some() && self.match_team_count <= 1;
-        let friendly = |v: &VehicleState| v.team == 0 || (!free_for_all && v.team == team);
+        // Solo FFA uses team zero for all drivers, including opponents.
+        let solo_ffa =
+            love && self.mission_runtime.is_none() && team == 0 && self.match_team_count <= 1;
+        let friendly =
+            |v: &VehicleState| !solo_ffa && (v.team == 0 || (!free_for_all && v.team == team));
         let matches = |v: &VehicleState| friendly_only.is_none_or(|side| friendly(v) == side);
         let current = self.target_lock.targeted_vehicle_id;
-        let same_side = self
-            .vehicles
-            .iter()
-            .any(|v| Some(v.id) == current && matches(v));
+        let same_side = targets.clone().any(|v| Some(v.id) == current && matches(v));
         let position = self.player_position();
         let mut past_current = false;
         let mut first = None;
@@ -4845,7 +4751,7 @@ impl SimSession {
         let mut best = 1e10;
         // 0x100b6bc0 scans the PEDO list once. On the same side prefer
         // the next recent entry, then nearest non-recent, then wrap.
-        for (i, v) in self.vehicles.iter().enumerate() {
+        for v in targets {
             if Some(v.id) == current {
                 past_current = true;
                 continue;
@@ -4854,20 +4760,26 @@ impl SimSession {
                 continue;
             }
             if same_side && v.target_age <= 3. {
-                first.get_or_insert(i);
+                first.get_or_insert(v.id);
                 if past_current {
-                    nearest = Some(i);
+                    nearest = Some(v.id);
                     break;
                 }
                 continue;
             }
             let distance = position.distance_squared(v.position);
             if distance < best {
-                nearest = Some(i);
+                nearest = Some(v.id);
                 best = distance;
             }
         }
-        if let Some(i) = nearest.or(first) {
+        nearest.or(first)
+    }
+
+    fn cycle_target(&mut self, friendly_only: Option<bool>) {
+        if let Some(id) = self.next_target(friendly_only, false)
+            && let Some(i) = self.vehicles.iter().position(|v| v.id == id)
+        {
             self.vehicles[i].target_age = 0.;
             self.target_lock = TargetLockState {
                 targeted_vehicle_id: Some(self.vehicles[i].id),
@@ -5384,6 +5296,7 @@ impl SimSession {
         let Some(rt) = self.mission_runtime.as_mut() else {
             return blasts;
         };
+        rt.freeze_actors = self.cheat_freeze_ai && self.local_peer_id.is_none();
         let actions = rt.step(&mut view, dt);
         // t17 teleports the incoming target in the handoff tick. The
         // interpreter saw its old pose before these actions were applied.
@@ -5475,6 +5388,7 @@ impl SimSession {
                     }
                 }
                 MissionAction::PlayVoiceOver { clip } => {
+                    let clip = resolve_profanity_vo_clip(&clip, self.profanity_vo);
                     self.events.push(SimEvent::MissionVo { clip });
                 }
                 MissionAction::TriggerGate { name } => {
@@ -5758,9 +5672,32 @@ fn load_vehicle_spec_and_loadout(
     catalog: &WeaponCatalog,
     ensure_starter_kit: bool,
 ) -> (VehiclePhysicsSpec, Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
+    load_session_vehicle(vdf_file, vfs, catalog, ensure_starter_kit, false)
+}
+
+// Shell 0x1000b52f..1000b573 disables additional non-armor shields.
+// The cut acid shield is outside the shell's seven-item table.
+fn limit_arena_shields(vdf: &mut i82_formats::ascii::VehicleDef) {
+    let mut fitted = false;
+    vdf.shields.retain(|item| {
+        let name = item.name.to_ascii_lowercase();
+        name.contains("armor") || name.contains("acid") || !std::mem::replace(&mut fitted, true)
+    });
+}
+
+fn load_session_vehicle(
+    vdf_file: &str,
+    vfs: &dyn VfsProvider,
+    catalog: &WeaponCatalog,
+    ensure_starter_kit: bool,
+    arena: bool,
+) -> (VehiclePhysicsSpec, Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
     if let Ok(vdf_bytes) = vfs.read_bytes(vdf_file)
-        && let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
+        && let Ok(mut vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
     {
+        if arena {
+            limit_arena_shields(&mut vdf);
+        }
         let cdf_file = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
             vdf.chassis.clone()
         } else {
@@ -5790,7 +5727,8 @@ fn load_vehicle_spec_and_loadout(
                 &cdf,
                 sbx_model.as_ref(),
             );
-            let (mut wpns, specs, contact_bonus) = catalog.build_loadout(&vdf, ensure_starter_kit);
+            let (mut wpns, specs, contact_bonus) =
+                catalog.build_session_loadout(&vdf, ensure_starter_kit, arena);
             number_hidden_mounts(&spec, &mut wpns);
             return (spec, wpns, specs, contact_bonus);
         }
@@ -5820,7 +5758,8 @@ fn load_vehicle_spec_and_loadout(
         shields: Vec::new(),
         extra_fields: Vec::new(),
     };
-    let (wpns, specs, contact_bonus) = catalog.build_loadout(&dummy_vdf, ensure_starter_kit);
+    let (wpns, specs, contact_bonus) =
+        catalog.build_session_loadout(&dummy_vdf, ensure_starter_kit, arena);
     (spec, wpns, specs, contact_bonus)
 }
 
@@ -13092,17 +13031,16 @@ Springs = 0
         // All 9 classic DLL cheat codes work offline and are blocked in online MP
         sim.vehicles[0].armor = 10.0;
         assert!(sim.apply_cheat_code("KISS").contains("KISS"));
-        assert_eq!(sim.vehicles[0].armor, sim.vehicles[0].spec.max_armor);
+        assert_eq!(sim.vehicles[0].armor, 10.);
         assert!(sim.apply_cheat_code("CUDDLE").contains("ON"));
         assert!(sim.cheat_god_mode);
-        assert!(sim.apply_cheat_code("HUGS").contains("ON"));
-        assert!(sim.cheat_unlimited_ammo);
+        assert!(sim.apply_cheat_code("HUGS").contains("Teammate"));
         assert!(sim.apply_cheat_code("SYRUP").contains("ON"));
-        assert!(sim.cheat_slow_mo);
+        assert!(sim.cheat_syrup);
         assert!(sim.apply_cheat_code("MRFREEZE").contains("ON"));
         assert!(sim.cheat_freeze_ai);
         assert!(sim.apply_cheat_code("CARESS").contains("CARESS"));
-        assert!(sim.vehicles[0].no2_timer >= 10.0);
+        assert!(sim.vehicle_weapons[0].iter().all(|s| s.ammo == s.max_ammo));
         assert!(sim.apply_cheat_code("LOVE").contains("LOVE"));
         assert!(sim.apply_cheat_code("IMLAME").contains("IMLAME"));
         assert!(sim.apply_cheat_code("NUKEME").contains("NUKEME"));

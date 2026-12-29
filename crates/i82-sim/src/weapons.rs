@@ -979,6 +979,15 @@ impl WeaponCatalog {
         vdf: &VehicleDef,
         ensure_starter_kit: bool,
     ) -> (Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
+        self.build_session_loadout(vdf, ensure_starter_kit, false)
+    }
+
+    pub(crate) fn build_session_loadout(
+        &self,
+        vdf: &VehicleDef,
+        ensure_starter_kit: bool,
+        arena: bool,
+    ) -> (Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
         let mut weapons: Vec<WeaponSlot> = Vec::new();
         let mut specials = Vec::new();
         let mut contact_bonus = 0.0_f32;
@@ -1106,6 +1115,18 @@ impl WeaponCatalog {
             }
         }
 
+        // The garage counts tiles before duplicate banks are merged. Cut
+        // specials have no retail tile and keep their independent slots.
+        if arena {
+            let mut fitted = 0;
+            specials.retain(|slot| {
+                if slot.class.stock_bank().is_none() {
+                    return true;
+                }
+                fitted += 1;
+                fitted <= 2
+            });
+        }
         // 0x1005d308..0x1005d3a1 counts each NAME, then fills one
         // tank per bank using the fixed WDF table at 0x1027a0f0.
         let mut copies = [0u32; 5];
@@ -2412,6 +2433,7 @@ impl ProjectileWorld<'_> {
 
 // Keep source and damage beside the event index. Cosmetic explosions
 // never enter this list, and the serialized Explosion stays unchanged.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct BlastSource {
     pub event: usize,
     pub owner: Option<u32>,
@@ -3119,7 +3141,7 @@ fn apply_status_at(
         && class == WeaponClass::Slug
         && veh.occupied
         && !veh.destroyed
-        && !veh.mission_invincible
+        && !veh.invincible()
         && veh.headshot_hit.is_none()
     {
         let roll = veh.handgun_roll();
@@ -3293,7 +3315,7 @@ pub(crate) fn apply_projectile_hit(
         // Only the signed outer L.A.R.S. band reaches 0x1006dab0
         // with negative damage. Ordinary and network hits stay positive.
         let killed = if radial && proj.class == WeaponClass::OrbitalUplink && damage < 0. {
-            if !veh.mission_invincible {
+            if !veh.invincible() {
                 veh.armor -= damage * veh.damage_scale;
             }
             false

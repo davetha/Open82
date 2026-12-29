@@ -7,6 +7,28 @@ use glam::{Quat, Vec2, Vec3};
 use i82_formats::slc::{ObxObjectives, SlcOpcode, SlcScript};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+// Recorded pairs only. In particular, an x-only clip does not imply an a variant.
+const VO_PAIRS: [&str; 35] = [
+    "an001a05", "an004a16", "an005a01", "an008a01", "an008a11", "an008a20", "an012a07", "an012a13",
+    "an012a15", "an014a00", "an016a02", "an017a01", "an017a03", "an017a05", "an017a10", "an020a04",
+    "an021a00", "an021a01", "an021a04", "an021a14", "an023a06", "an023a11", "an025a06", "an103a02",
+    "an103a05", "an103a10", "an114a06", "an114a13", "an116a01", "an116a03", "an116a06", "an123a04",
+    "an124a04", "ep006a01", "gntaua63",
+];
+
+/// Resolve an SLC voice token against the shipped VO directory (0x10008eae).
+pub fn resolve_profanity_vo_clip(name: &str, profanity_vo: bool) -> String {
+    let mut clip = name.to_owned();
+    if profanity_vo && matches!(name.as_bytes().get(5), Some(b'a' | b'A')) {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".wav").unwrap_or(&lower);
+        if VO_PAIRS.binary_search(&stem).is_ok() {
+            clip.replace_range(5..6, "x");
+        }
+    }
+    clip
+}
+
 const MAX_STEPS_PER_THREAD_TICK: usize = 1000;
 const TIMER_TICKS_PER_SEC: f32 = 10.0;
 const DEFAULT_CB_CLIP_SECS: f32 = 1.6;
@@ -320,6 +342,7 @@ pub struct MissionRuntime {
     artillery: BTreeMap<i32, Artillery>,
     pedestrians: BTreeMap<i32, PedestrianState>,
     next_walker: i32,
+    pub(crate) freeze_actors: bool,
     placements: HashMap<i32, Vec3>,
     pub(crate) lars_points: HashMap<(u32, usize), Vec3>,
     cb_remaining_secs: f32,
@@ -408,6 +431,7 @@ impl MissionRuntime {
             artillery: BTreeMap::new(),
             pedestrians: BTreeMap::new(),
             next_walker: 0,
+            freeze_actors: false,
             placements: HashMap::new(),
             lars_points: HashMap::new(),
             cb_remaining_secs: 0.0,
@@ -513,6 +537,7 @@ impl MissionRuntime {
                         id,
                         PedestrianState {
                             position,
+                            driver_team: Some(obj.team),
                             yaw: crate::placement_rotation(obj)
                                 .to_euler(glam::EulerRot::YXZ)
                                 .0,
@@ -574,6 +599,41 @@ impl MissionRuntime {
                 );
             }
         }
+    }
+
+    pub(crate) fn targetable_bunkers(&self) -> impl Iterator<Item = &VehicleState> + Clone {
+        self.artillery
+            .iter()
+            .filter(|(id, _)| {
+                !self
+                    .hidden_actors
+                    .contains(&self.script.objects[**id as usize])
+            })
+            .map(|(_, gun)| &gun.shooter)
+    }
+
+    pub(crate) fn bunker_name(&self, owner: u32) -> Option<&str> {
+        self.artillery
+            .iter()
+            .find(|(_, gun)| gun.owner_id() == owner)
+            .map(|(&id, _)| self.script.objects[id as usize].as_str())
+    }
+
+    pub(crate) fn protect_teammates(&mut self, team: Option<i32>) -> usize {
+        let mut protected = 0;
+        for gun in self.artillery.values_mut() {
+            if team.is_none() || team == Some(gun.shooter.team) {
+                gun.shooter.cheat_invincible = team.is_some() && !gun.shooter.cheat_invincible;
+                protected += usize::from(gun.shooter.cheat_invincible);
+            }
+        }
+        for (id, ped) in &mut self.pedestrians {
+            if team.is_none() || team == self.driver_teams.get(id).copied().or(ped.driver_team) {
+                ped.cheat_invincible = team.is_some() && !ped.cheat_invincible;
+                protected += usize::from(ped.cheat_invincible);
+            }
+        }
+        protected
     }
 
     pub(crate) fn bunker_shooter(&self, owner: u32) -> Option<&VehicleState> {
@@ -876,6 +936,7 @@ impl MissionRuntime {
             *view.pedestrian = ped;
             *view.control = ControlMode::OnFoot;
             car.is_player = false;
+            car.cheat_invincible = false;
             self.release_user(car);
         }
         if !self.unseat_driver(car, view.world, false)
@@ -987,6 +1048,7 @@ impl MissionRuntime {
             let name = &self.script.objects[id as usize];
             if gun.is_dead()
                 || self.hidden_actors.contains(name)
+                || gun.shooter.cheat_invincible
                 || self.invincible_actors.contains(name)
             {
                 continue;
@@ -1039,7 +1101,7 @@ impl MissionRuntime {
         dt: f32,
         mut fire: impl FnMut(&VehicleState, &mut WeaponSlot, &ArtilleryAim),
     ) {
-        if self.is_succeeded() || self.is_failed() {
+        if self.freeze_actors || self.is_succeeded() || self.is_failed() {
             return;
         }
         for (&id, gun) in &mut self.artillery {
@@ -1441,16 +1503,18 @@ impl MissionRuntime {
         // Resume after the previous winner. With more walkers than
         // cooldown ticks a fixed iteration order can starve the last IDs.
         let cursor = self.next_walker;
-        for range in [cursor..i32::MAX, 0..cursor] {
-            for (&id, ped) in self.pedestrians.range_mut(range) {
-                let name = &self.script.objects[id as usize];
-                if ped.health > 0.
-                    && let Some(ActorOrder::Goto(goal)) = self.actor_orders.get(name)
-                {
-                    let available = search_available;
-                    ped.walk_with_budget(*goal, view.world, dt, &mut search_available);
-                    if available && !search_available {
-                        self.next_walker = id + 1;
+        if !self.freeze_actors {
+            for range in [cursor..i32::MAX, 0..cursor] {
+                for (&id, ped) in self.pedestrians.range_mut(range) {
+                    let name = &self.script.objects[id as usize];
+                    if ped.health > 0.
+                        && let Some(ActorOrder::Goto(goal)) = self.actor_orders.get(name)
+                    {
+                        let available = search_available;
+                        ped.walk_with_budget(*goal, view.world, dt, &mut search_available);
+                        if available && !search_available {
+                            self.next_walker = id + 1;
+                        }
                     }
                 }
             }
@@ -5384,3 +5448,6 @@ mod wave82;
 
 #[cfg(test)]
 mod wave141;
+
+#[cfg(test)]
+mod wave143;

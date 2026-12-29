@@ -357,10 +357,16 @@ pub struct KeyBindings {
     pub cycle_special: KeyCode,
     pub group_weapons: KeyCode,
     pub target_enemy: KeyCode,
+    pub target_friendly: KeyCode,
     pub handgun: KeyCode,
     pub horn: KeyCode,
     pub exit_enter: KeyCode,
     pub map: KeyCode,
+    pub start_engine: KeyCode,
+    pub headlights: KeyCode,
+    pub poetry: KeyCode,
+    pub respawn: KeyCode,
+    pub mute_audio: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -377,10 +383,16 @@ impl Default for KeyBindings {
             cycle_special: KeyCode::KeyQ,
             group_weapons: KeyCode::KeyG,
             target_enemy: KeyCode::KeyT,
+            target_friendly: KeyCode::KeyY,
             handgun: KeyCode::KeyK,
             horn: KeyCode::KeyH,
             exit_enter: KeyCode::KeyX,
             map: KeyCode::KeyM,
+            start_engine: KeyCode::KeyI,
+            headlights: KeyCode::KeyL,
+            poetry: KeyCode::KeyP,
+            respawn: KeyCode::KeyR,
+            mute_audio: KeyCode::KeyU,
         }
     }
 }
@@ -497,6 +509,9 @@ impl KeyBindings {
         if let Some(k) = get("target_enemy") {
             self.target_enemy = k;
         }
+        if let Some(k) = get("target_friendly") {
+            self.target_friendly = k;
+        }
         if let Some(k) = get("handgun") {
             self.handgun = k;
         }
@@ -509,12 +524,27 @@ impl KeyBindings {
         if let Some(k) = get("map") {
             self.map = k;
         }
+        if let Some(k) = get("start_engine") {
+            self.start_engine = k;
+        }
+        if let Some(k) = get("headlights") {
+            self.headlights = k;
+        }
+        if let Some(k) = get("poetry") {
+            self.poetry = k;
+        }
+        if let Some(k) = get("respawn") {
+            self.respawn = k;
+        }
+        if let Some(k) = get("mute_audio") {
+            self.mute_audio = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -526,10 +556,16 @@ impl KeyBindings {
             f(self.cycle_special),
             f(self.group_weapons),
             f(self.target_enemy),
+            f(self.target_friendly),
             f(self.handgun),
             f(self.horn),
             f(self.exit_enter),
             f(self.map),
+            f(self.start_engine),
+            f(self.headlights),
+            f(self.poetry),
+            f(self.respawn),
+            f(self.mute_audio),
         )
     }
 
@@ -1916,6 +1952,7 @@ pub struct PedRig {
     pub phase: f32,
     clip: usize,
     recoil: Option<f32>,
+    override_duration: Option<f32>,
 }
 
 // i82sim 0x100990e0 dispatches through the table at 0x1026eec8.
@@ -3595,7 +3632,8 @@ pub fn step_simulation_system(
             next.slug()
         ));
     }
-    if keys.just_pressed(KeyCode::KeyR) || act("respawn") {
+    let kb = sim_res.keybindings.clone();
+    if keys.just_pressed(kb.respawn) || act("respawn") {
         let carrying_obj = sim_res.session.player_vehicle_index().is_some_and(|pidx| {
             let pv = &sim_res.session.vehicles[pidx];
             !pv.destroyed
@@ -3625,10 +3663,10 @@ pub fn step_simulation_system(
             sim_res.prev_internal_damage = [0.0; 4];
         }
     }
-    if keys.just_pressed(KeyCode::KeyL) || act("headlights") {
+    if keys.just_pressed(kb.headlights) || act("headlights") {
         sim_res.session.toggle_player_headlights();
     }
-    if keys.just_pressed(KeyCode::KeyP) || act("poetry") {
+    if keys.just_pressed(kb.poetry) || act("poetry") {
         // Exact 23 retail SoundType: Poem clips from i82.zfs:master.vol Poetry_Data
         const RETAIL_POEMS: &[&str] = &[
             "ep001v01.wav",
@@ -3681,11 +3719,10 @@ pub fn step_simulation_system(
             }
         }
     }
-    let kb = sim_res.keybindings.clone();
     if keys.just_pressed(kb.map) || act("map") {
         sim_res.show_wireframe_map = !sim_res.show_wireframe_map;
     }
-    if keys.just_pressed(KeyCode::KeyU)
+    if keys.just_pressed(kb.mute_audio)
         && let Some(bank) = audio_bank.as_deref_mut()
     {
         bank.muted = !bank.muted;
@@ -3758,14 +3795,14 @@ pub fn step_simulation_system(
                     cmd.vehicle.handbrake |= ghb;
                     cmd.vehicle.use_special |= gspec;
                 }
-                cmd.vehicle.toggle_engine = keys.just_pressed(KeyCode::KeyI);
+                cmd.vehicle.toggle_engine = keys.just_pressed(kb.start_engine);
                 cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
                 cycled_wpn = cmd.cycle_weapon;
                 cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
                 cmd.toggle_group_weapons =
                     keys.just_pressed(kb.group_weapons) || act("group_weapons");
                 cmd.cycle_target_enemy = keys.just_pressed(kb.target_enemy) || act("target_enemy");
-                cmd.cycle_target_friendly = keys.just_pressed(KeyCode::KeyY);
+                cmd.cycle_target_friendly = keys.just_pressed(kb.target_friendly);
                 cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
                 cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
                 cmd.target_view = sim_res.cam_mode == CameraMode::Target;
@@ -6491,7 +6528,9 @@ pub fn sync_sim_visuals_system(
     }
 
     if let Ok((mut ptf, mut pvis)) = ped_q.single_mut() {
+        let collapsing = sim.pedestrian.anim_state == i82_sim::PedAnimState::Collapse;
         let fp_ped = sim.player_control == ControlMode::OnFoot
+            && !collapsing
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
         if sim.player_control == ControlMode::OnFoot && !fp_ped {
             *pvis = Visibility::Inherited;
@@ -8350,6 +8389,7 @@ pub fn animate_pedestrian_rig_system(
     for mut rig in &mut rig_q {
         if let Some(id) = rig.peer_id {
             if let Some(rp) = sim.remote_pedestrians.iter().find(|rp| rp.peer_id == id) {
+                rig.override_duration = None;
                 let code = if rp.anim == 0 && !rp.grounded {
                     2
                 } else {
@@ -8358,12 +8398,20 @@ pub fn animate_pedestrian_rig_system(
                 rig.advance(code, rp.velocity, rp.yaw, dt);
             }
         } else if on_foot {
-            rig.advance(ped_animation_code(ped), ped.velocity, ped.yaw, dt);
-            if ped.roll_timer > 0.0 {
-                rig.phase = ROLL_DURATION - ped.roll_timer;
+            if let Some((clip_idx, duration)) = ped.anim_state.clip() {
+                rig.clip = clip_idx;
+                rig.phase = ped.anim_time;
+                rig.override_duration = Some(duration);
+                rig.recoil = None;
+            } else {
+                rig.override_duration = None;
+                rig.advance(ped_animation_code(ped), ped.velocity, ped.yaw, dt);
+                if ped.roll_timer > 0.0 {
+                    rig.phase = ROLL_DURATION - ped.roll_timer;
+                }
+                rig.recoil = (ped.handgun_cooldown > 0.0 && ped.roll_timer <= 0.0)
+                    .then_some(shot * HANDGUN_INTERVAL);
             }
-            rig.recoil = (ped.handgun_cooldown > 0.0 && ped.roll_timer <= 0.0)
-                .then_some(shot * HANDGUN_INTERVAL);
         }
     }
 
@@ -8387,13 +8435,17 @@ pub fn animate_pedestrian_rig_system(
         let Some(clip) = anim.clips.get(rig.clip) else {
             continue;
         };
-        *tf = match rig.clip {
-            4 | 5 => sample_sbx_clip_clamped(clip, rig.phase / ROLL_DURATION, base),
-            9 => {
-                let flight = (8.0 * ped.jump_height / i82_sim::vehicle::GRAVITY).sqrt();
-                sample_sbx_clip_clamped(clip, rig.phase / flight.max(0.01), base)
+        *tf = if let Some(dur) = rig.override_duration {
+            sample_sbx_clip_clamped(clip, (rig.phase / dur.max(0.01)).clamp(0.0, 1.0), base)
+        } else {
+            match rig.clip {
+                4 | 5 => sample_sbx_clip_clamped(clip, rig.phase / ROLL_DURATION, base),
+                9 => {
+                    let flight = (8.0 * ped.jump_height / i82_sim::vehicle::GRAVITY).sqrt();
+                    sample_sbx_clip_clamped(clip, rig.phase / flight.max(0.01), base)
+                }
+                _ => sample_sbx_clip(clip, rig.phase, base),
             }
-            _ => sample_sbx_clip(clip, rig.phase, base),
         };
         // Apply only the recoil delta, preserving the moving arm's pose.
         // 26 is the forward shot in the second (running) aim set.
@@ -10062,6 +10114,10 @@ pub fn process_pending_reload(
         .as_ref()
         .map(|s| s.session.mp_auto_respawn)
         .unwrap_or(false);
+    let preserved_profanity_vo = active_sim
+        .as_ref()
+        .map(|s| s.session.profanity_vo)
+        .unwrap_or(false);
 
     let (preserved_mp_ai_bots, preserved_mp_ai_difficulty, preserved_mp_is_host) = active_sim
         .as_ref()
@@ -10107,6 +10163,7 @@ pub fn process_pending_reload(
             new_sim.keybindings = preserved_keybindings;
             new_sim.session.world.particle_detail = preserved_particle_detail;
             new_sim.session.mp_auto_respawn = preserved_auto_respawn;
+            new_sim.session.profanity_vo = preserved_profanity_vo;
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim
                 .session
@@ -10720,6 +10777,7 @@ mod wasm_entry {
         SetMuted(bool),
         SetKeybindings(String),
         SetLostFeatures(bool),
+        SetProfanityVo(bool),
         ApplyCheat(String),
         EndMissionIncomplete,
         SetRearViewMirror(bool),
@@ -10893,6 +10951,7 @@ mod wasm_entry {
         peer_conn_gens: HashMap<u32, u64>,
         pending_mp: super::PendingMpWelcomeBuffer,
         pending_auto_respawn: Option<bool>,
+        pending_profanity_vo: Option<bool>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11503,6 +11562,12 @@ mod wasm_entry {
             sim.session.mp_auto_respawn = auto_respawn;
         }
         if sim_ready
+            && let Some(profanity) = loader.pending_profanity_vo.take()
+            && let Some(sim) = active_sim.as_deref_mut()
+        {
+            sim.session.profanity_vo = profanity;
+        }
+        if sim_ready
             && !loader.pending_mp.is_empty()
             && let Some(sim) = active_sim.as_deref_mut()
         {
@@ -11670,6 +11735,13 @@ mod wasm_entry {
                     WasmBridgeCmd::SetLostFeatures(enabled) => {
                         if let Some(bank) = audio_bank.as_deref_mut() {
                             bank.lost_features_audio = enabled;
+                        }
+                    }
+                    WasmBridgeCmd::SetProfanityVo(enabled) => {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            sim.session.profanity_vo = enabled;
+                        } else {
+                            loader.pending_profanity_vo = Some(enabled);
                         }
                     }
                     WasmBridgeCmd::ApplyCheat(code) => {
@@ -12875,6 +12947,11 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::SetLostFeatures(enabled));
     }
 
+    #[wasm_bindgen]
+    pub fn set_profanity_vo(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetProfanityVo(enabled));
+    }
+
     fn drain_immediate_mission_results(session: &mut SimSession) {
         let mut remaining = Vec::with_capacity(session.events.len());
         for ev in session.events.drain(..) {
@@ -13515,6 +13592,7 @@ mod wasm_entry {
             peer_conn_gens: HashMap::new(),
             pending_mp: super::PendingMpWelcomeBuffer::default(),
             pending_auto_respawn: None,
+            pending_profanity_vo: None,
         })
         .init_resource::<No2FlameState>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
