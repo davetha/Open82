@@ -671,24 +671,32 @@ mod native {
                 || render_cfg.ultra_post_fx
                 || render_cfg.hardware_raytracing
             {
-                cam.insert((
-                    Bloom {
-                        intensity: 0.16,
-                        low_frequency_boost: 0.55,
-                        prefilter: BloomPrefilter {
-                            threshold: 0.85,
-                            threshold_softness: 0.35,
+                cam.insert(Bloom {
+                    intensity: 0.16,
+                    low_frequency_boost: 0.55,
+                    prefilter: BloomPrefilter {
+                        threshold: 0.85,
+                        threshold_softness: 0.35,
+                    },
+                    composite_mode: BloomCompositeMode::Additive,
+                    ..Bloom::NATURAL
+                });
+                if !render_cfg.hardware_raytracing {
+                    cam.insert((
+                        Fxaa::default(),
+                        ContrastAdaptiveSharpening {
+                            enabled: true,
+                            sharpening_strength: 0.45,
+                            denoise: false,
                         },
-                        composite_mode: BloomCompositeMode::Additive,
-                        ..Bloom::NATURAL
-                    },
-                    Fxaa::default(),
-                    ContrastAdaptiveSharpening {
+                    ));
+                } else {
+                    cam.insert(ContrastAdaptiveSharpening {
                         enabled: true,
-                        sharpening_strength: 0.45,
-                        denoise: false,
-                    },
-                ));
+                        sharpening_strength: 0.20,
+                        denoise: true,
+                    });
+                }
                 if let Some(env_map) = sky_ibl {
                     cam.insert(env_map);
                 }

@@ -260,7 +260,8 @@ pub fn spawn_arena(
     let mut surface_fog = None;
     let baker = if cfg.raytraced_bake || cfg.enhanced_lighting {
         let ground = ground_albedo(&msa, Some(&mrm), vfs);
-        let (env_map, tint) = arena_environment(&msa, vfs, images, ground);
+        let (env_map, tint) =
+            arena_environment(&msa, vfs, images, ground, cfg.hardware_raytracing);
         commands.insert_resource(crate::ArenaSkyEnvironmentMap { env_map });
         if let Some(color) = tint {
             fog.color = color;

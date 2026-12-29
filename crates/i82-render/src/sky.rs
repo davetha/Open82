@@ -345,7 +345,7 @@ pub fn build_arena_sky_environment_map(
         .ok()
         .and_then(|bytes| MrmTerrain::parse(&bytes).ok());
     let ground = ground_albedo(msa, terrain.as_ref(), vfs);
-    arena_environment(msa, vfs, images, ground).0
+    arena_environment(msa, vfs, images, ground, false).0
 }
 
 pub(crate) fn arena_environment(
@@ -353,6 +353,7 @@ pub(crate) fn arena_environment(
     vfs: &dyn VfsProvider,
     images: &mut Assets<Image>,
     ground: Vec3,
+    high_res_specular: bool,
 ) -> (EnvironmentMapLight, Option<Color>) {
     let sky_name = &msa.sky.sky_texture;
     let sky = vfs
@@ -415,13 +416,15 @@ pub(crate) fn arena_environment(
         sum / total
     };
     let diffuse_map = images.add(cube_level(16, diffuse));
-    let mut specular = cube_level(32, radiance);
+    let spec_size: u32 = if high_res_specular { 256 } else { 32 };
+    let spec_mips: u32 = spec_size.trailing_zeros();
+    let mut specular = cube_level(spec_size, radiance);
     // Pack each complete six-face level before the next. Increasing roughness
     // broadens the reflection toward the hemispherical integral.
     specular.data_order = TextureDataOrder::MipMajor;
-    for level in 1..=5 {
-        let smooth = (level as f32 / 5.0).powi(2);
-        let mip = cube_level(32 >> level, |d| radiance(d).lerp(diffuse(d), smooth));
+    for level in 1..=spec_mips {
+        let smooth = (level as f32 / spec_mips as f32).powi(2);
+        let mip = cube_level(spec_size >> level, |d| radiance(d).lerp(diffuse(d), smooth));
         specular.data.as_mut().unwrap().extend(mip.data.unwrap());
         specular.texture_descriptor.mip_level_count += 1;
     }
@@ -706,6 +709,12 @@ mod tests {
             );
             maps.push((sky, horizon, ground));
         }
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m10.msa").unwrap())).unwrap();
+        let mut images = Assets::default();
+        let (rt_env, _) = arena_environment(&msa, &vfs, &mut images, Vec3::splat(0.5), true);
+        let rt_spec = images.get(&rt_env.specular_map).unwrap();
+        assert_eq!(rt_spec.texture_descriptor.size.width, 256);
+        assert_eq!(rt_spec.texture_descriptor.mip_level_count, 9);
     }
 
     #[test]

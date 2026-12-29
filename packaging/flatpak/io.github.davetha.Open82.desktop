@@ -6,7 +6,7 @@ Comment=Play Interstate '82 (1999) with your own retail/GOG game files
 Exec=open82-launcher
 Icon=io.github.davetha.Open82
 Terminal=false
-Categories=Game;ActionGame;Racing;
+Categories=Game;ActionGame;ArcadeGame;
 Keywords=interstate;82;retro;vehicular;combat;open82;
 Actions=NativeClient;NativeEnhanced;NativeRayTracing;PickFolder;
 

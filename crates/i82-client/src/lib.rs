@@ -15,9 +15,7 @@ use bevy::camera::CameraMainTextureUsages;
 use bevy::camera::{CameraOutputMode, Hdr, Viewport};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
-use bevy::light::EnvironmentMapLight;
-#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
-use bevy::light::NotShadowCaster;
+use bevy::light::{EnvironmentMapLight, NotShadowCaster};
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
@@ -1453,11 +1451,12 @@ impl VfxAssets {
                 ..default()
             }),
             oil_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.85, 0.85, 0.95, 0.92),
+                base_color: Color::srgba(0.16, 0.17, 0.22, 0.92),
                 base_color_texture: oil_tex,
                 alpha_mode: AlphaMode::Blend,
-                perceptual_roughness: 0.14,
-                metallic: 0.35,
+                perceptual_roughness: 0.26,
+                reflectance: 0.55,
+                metallic: 0.0,
                 double_sided: true,
                 cull_mode: None,
                 ..default()
@@ -2139,6 +2138,49 @@ pub struct ProjectileVisual {
 #[derive(Component)]
 pub struct HazardVisual {
     pub hazard_id: u64,
+    pub world_baked: bool,
+}
+
+fn build_ground_draped_decal_mesh(
+    world: &i82_sim::world::SimWorld,
+    center: Vec3,
+    trail_dir: Vec3,
+    half_width: f32,
+    half_length: f32,
+    clearance_y: f32,
+) -> Mesh {
+    let fwd = Vec3::new(trail_dir.x, 0.0, trail_dir.z).normalize_or(Vec3::Z);
+    let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
+    let mut positions = Vec::with_capacity(9);
+    let mut normals = Vec::with_capacity(9);
+    let mut uvs = Vec::with_capacity(9);
+    for iv in 0..3 {
+        let v = iv as f32 * 0.5;
+        let along = (v - 0.5) * 2.0 * half_length;
+        for iu in 0..3 {
+            let u = iu as f32 * 0.5;
+            let across = (u - 0.5) * 2.0 * half_width;
+            let wx = center.x + right.x * across + fwd.x * along;
+            let wz = center.z + right.z * across + fwd.z * along;
+            let ground = world.sample_ground(Vec3::new(wx, center.y + 4.0, wz));
+            positions.push([wx, ground.height + clearance_y, wz]);
+            normals.push(ground.normal.normalize_or(Vec3::Y).to_array());
+            uvs.push([u, v]);
+        }
+    }
+    let indices: Vec<u32> = vec![
+        0, 3, 1, 1, 3, 4, 1, 4, 2, 2, 4, 5, 3, 6, 4, 4, 6, 7, 4, 7, 5, 5, 7, 8,
+    ];
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    .with_inserted_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
+    mesh
 }
 
 #[derive(Component)]
@@ -6361,7 +6403,9 @@ pub fn sync_sim_visuals_system(
         let mut existing_haz: HashMap<u64, Entity> = HashMap::new();
         for (e, hv, mut tf) in &mut haz_q {
             if let Some(h) = sim.hazards.iter().find(|h| h.id == hv.hazard_id) {
-                tf.translation = h.position + Vec3::Y * 0.08;
+                if !hv.world_baked {
+                    tf.translation = h.position + Vec3::Y * 0.08;
+                }
                 existing_haz.insert(hv.hazard_id, e);
             } else {
                 commands.entity(e).despawn();
@@ -6388,33 +6432,77 @@ pub fn sync_sim_visuals_system(
                     &mut images,
                 )
             {
-                commands
-                    .entity(ent)
-                    .insert(HazardVisual { hazard_id: h.id });
+                commands.entity(ent).insert(HazardVisual {
+                    hazard_id: h.id,
+                    world_baked: false,
+                });
                 continue;
             }
-            let (mesh, mat, scale) = match h.kind {
-                HazardKind::OilSlick => (
-                    vfx.decal_mesh.clone(),
-                    vfx.oil_mat.clone(),
-                    Vec3::new(h.radius * 2.1, 1.0, h.radius * 2.1),
-                ),
-                HazardKind::FirePatch => (
-                    vfx.decal_mesh.clone(),
-                    vfx.oil_fire_mat.clone(),
-                    Vec3::new(h.radius * 1.9, 1.0, h.radius * 1.9),
-                ),
-                HazardKind::ProximityMine => (
-                    vfx.decal_mesh.clone(),
-                    vfx.mine_mat.clone(),
-                    Vec3::splat(0.75),
-                ),
-            };
+            if matches!(h.kind, HazardKind::OilSlick | HazardKind::FirePatch) {
+                let trail_dir = sim
+                    .hazards
+                    .iter()
+                    .filter(|other| {
+                        other.id < h.id
+                            && other.owner_vehicle_id == h.owner_vehicle_id
+                            && other.kind == h.kind
+                    })
+                    .min_by(|a, b| {
+                        let da = (h.position - a.position).length_squared();
+                        let db = (h.position - b.position).length_squared();
+                        da.total_cmp(&db)
+                    })
+                    .and_then(|prev| {
+                        let d = Vec3::new(
+                            h.position.x - prev.position.x,
+                            0.0,
+                            h.position.z - prev.position.z,
+                        );
+                        let len_sq = d.length_squared();
+                        (len_sq > 0.04 && len_sq < 144.0).then(|| d / len_sq.sqrt())
+                    })
+                    .or_else(|| {
+                        sim.vehicles
+                            .iter()
+                            .find(|v| v.id == h.owner_vehicle_id)
+                            .map(|v| {
+                                let f = v.forward();
+                                Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z)
+                            })
+                    })
+                    .unwrap_or(Vec3::Z);
+                let (half_w, half_l, mat) = match h.kind {
+                    HazardKind::OilSlick => (h.radius * 0.72, h.radius * 1.15, vfx.oil_mat.clone()),
+                    HazardKind::FirePatch => {
+                        (h.radius * 0.95, h.radius * 1.10, vfx.oil_fire_mat.clone())
+                    }
+                    HazardKind::ProximityMine => unreachable!(),
+                };
+                let draped = build_ground_draped_decal_mesh(
+                    &sim.world, h.position, trail_dir, half_w, half_l, 0.055,
+                );
+                commands.spawn((
+                    HazardVisual {
+                        hazard_id: h.id,
+                        world_baked: true,
+                    },
+                    Mesh3d(meshes.add(draped)),
+                    MeshMaterial3d(mat),
+                    NotShadowCaster,
+                    Transform::IDENTITY,
+                    ChildOf(sim_res.arena_root),
+                ));
+                continue;
+            }
             commands.spawn((
-                HazardVisual { hazard_id: h.id },
-                Mesh3d(mesh),
-                MeshMaterial3d(mat),
-                Transform::from_translation(h.position + Vec3::Y * 0.08).with_scale(scale),
+                HazardVisual {
+                    hazard_id: h.id,
+                    world_baked: false,
+                },
+                Mesh3d(vfx.decal_mesh.clone()),
+                MeshMaterial3d(vfx.mine_mat.clone()),
+                Transform::from_translation(h.position + Vec3::Y * 0.08)
+                    .with_scale(Vec3::splat(0.75)),
                 ChildOf(sim_res.arena_root),
             ));
         }
@@ -9522,7 +9610,7 @@ fn sync_enhanced_camera_fx_system(
                     ..Bloom::NATURAL
                 });
             }
-            if existing_fxaa.is_none() {
+            if existing_fxaa.is_none() && !render_cfg.hardware_raytracing {
                 commands.entity(cam_ent).insert(Fxaa::default());
                 // Bevy 0.20's CAS uniform is 4 bytes (requires native/WebGPU
                 // BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED, rejected by WebGL2).
@@ -9531,6 +9619,13 @@ fn sync_enhanced_camera_fx_system(
                     enabled: true,
                     sharpening_strength: 0.45,
                     denoise: false,
+                });
+            } else if render_cfg.hardware_raytracing && existing_bloom.is_none() {
+                #[cfg(not(target_arch = "wasm32"))]
+                commands.entity(cam_ent).insert(ContrastAdaptiveSharpening {
+                    enabled: true,
+                    sharpening_strength: 0.20,
+                    denoise: true,
                 });
             }
             if let Some(ibl) = sky_ibl.as_deref()
@@ -9645,10 +9740,12 @@ pub fn sync_raytracing_meshes_system(
 pub fn i82_solari_lighting() -> SolariLighting {
     SolariLighting {
         restir: true,
-        confidence_weight_cap: 16.0,
-        primary_di_samples: 16,
-        secondary_di_samples: 8,
-        max_bounces: 3,
+        confidence_weight_cap: 32.0,
+        primary_di_samples: 32,
+        secondary_di_samples: 16,
+        max_bounces: 2,
+        world_cache_max_temporal_samples: 64.0,
+        world_cache_direct_light_sample_count: 64,
         world_cache_max_gi_ray_distance: 100.0,
         world_cache_position_base_cell_size: 0.25,
         ..default()

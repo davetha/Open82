@@ -30,8 +30,8 @@ jobs:
           cargo install --locked wasm-bindgen-cli --version "$WBG_VER"
       - name: Build release WASM client
         run: |
-          cargo build --release --target wasm32-unknown-unknown -p i82-client
-          wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/i82_client.wasm
+          cargo build --release --target wasm32-unknown-unknown -p i82-client --lib
+          wasm-bindgen --target web --out-dir web/pkg --no-typescript target/wasm32-unknown-unknown/release/i82_client.wasm
       - name: Package Open82-web-wasm.zip
         run: |
           mkdir -p dist
@@ -86,9 +86,7 @@ jobs:
           sudo apt-get install -y \
             libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev \
             libxrandr-dev libwayland-dev libxkbcommon-dev pkg-config \
-            flatpak flatpak-builder
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y --noninteractive flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+            flatpak ostree
       - uses: actions/download-artifact@v4
         with:
           name: web-bundle
@@ -199,21 +197,54 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="dist/Open82-${{ matrix.label }}"
-          rm -rf dist/flatpak-stage dist/flatpak-build dist/flatpak-repo
-          mkdir -p dist/flatpak-stage/web
-          cp "$STAGE/open82" dist/flatpak-stage/open82
-          cp "$STAGE/open82-server" dist/flatpak-stage/open82-server
-          cp packaging/flatpak/open82-launcher dist/flatpak-stage/open82-launcher
-          chmod +x dist/flatpak-stage/open82 dist/flatpak-stage/open82-server dist/flatpak-stage/open82-launcher
-          cp -r "$STAGE/web/"* dist/flatpak-stage/web/
+          BUILD_DIR="dist/flatpak-build"
+          REPO_DIR="dist/flatpak-repo"
+          rm -rf "$BUILD_DIR" "$REPO_DIR"
+          mkdir -p "$BUILD_DIR/files/bin" \
+                   "$BUILD_DIR/files/share/open82/web" \
+                   "$BUILD_DIR/files/share/applications" \
+                   "$BUILD_DIR/files/share/metainfo" \
+                   "$BUILD_DIR/files/share/icons/hicolor/scalable/apps"
 
-          flatpak-builder --user --force-clean --disable-rofiles-fuse \
-            --repo=dist/flatpak-repo \
-            dist/flatpak-build \
-            packaging/flatpak/io.github.davetha.Open82.yml
-          flatpak build-bundle dist/flatpak-repo \
+          install -m755 "$STAGE/open82" "$BUILD_DIR/files/bin/open82"
+          install -m755 "$STAGE/open82-server" "$BUILD_DIR/files/bin/open82-server"
+          install -m755 packaging/flatpak/open82-launcher "$BUILD_DIR/files/bin/open82-launcher"
+          cp -r "$STAGE/web/"* "$BUILD_DIR/files/share/open82/web/"
+          install -m644 packaging/flatpak/io.github.davetha.Open82.desktop \
+            "$BUILD_DIR/files/share/applications/io.github.davetha.Open82.desktop"
+          install -m644 packaging/flatpak/io.github.davetha.Open82.metainfo.xml \
+            "$BUILD_DIR/files/share/metainfo/io.github.davetha.Open82.metainfo.xml"
+          install -m644 packaging/open82.svg \
+            "$BUILD_DIR/files/share/icons/hicolor/scalable/apps/io.github.davetha.Open82.svg"
+
+          cat > "$BUILD_DIR/metadata" <<'EOF'
+          [Application]
+          name=io.github.davetha.Open82
+          runtime=org.freedesktop.Platform/x86_64/24.08
+          sdk=org.freedesktop.Sdk/x86_64/24.08
+          command=open82-launcher
+          EOF
+          sed -i 's/^          //' "$BUILD_DIR/metadata"
+
+          flatpak build-finish "$BUILD_DIR" \
+            --share=ipc \
+            --share=network \
+            --socket=wayland \
+            --socket=fallback-x11 \
+            --socket=pulseaudio \
+            --device=dri \
+            --talk-name=org.freedesktop.portal.Desktop \
+            --filesystem=home:ro \
+            --filesystem=/run/media:ro \
+            --env=RUST_LOG=warn
+
+          flatpak build-export --disable-sandbox --arch=x86_64 "$REPO_DIR" "$BUILD_DIR" stable
+          flatpak build-bundle --arch=x86_64 \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+            "$REPO_DIR" \
             dist/Open82-linux-x64.flatpak \
-            io.github.davetha.Open82
+            io.github.davetha.Open82 \
+            stable
           ls -lh dist/Open82-linux-x64.flatpak
 
       - uses: actions/upload-artifact@v4
