@@ -293,7 +293,7 @@ fn wave81_t17_borrowed() {
                     ]
                 );
                 for name in ["whoShot", "whoAttacked"] {
-                    assert_eq!(subjects.map(|id| query(&mut sim, name, id)), [-1; 4]);
+                    assert_eq!(subjects.map(|id| query(&mut sim, name, id)), attackers);
                 }
                 assert!(sim.recent_mission_attacks().is_empty());
                 check_scores(&sim);

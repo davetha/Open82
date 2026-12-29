@@ -8,6 +8,7 @@ const OBJECTIVE_INTERVAL: f32 = 5.;
 const HOT_POTATO_MIN_SPIN_RAD_S: f32 = std::f32::consts::TAU / 5.0;
 const HOT_POTATO_MAX_SPIN_RAD_S: f32 = std::f32::consts::TAU * 2.0;
 
+use crate::messages::{self, TroutAction};
 use crate::vehicle::{VehicleInput, VehicleState};
 use crate::weapons::SimEvent;
 use crate::world::{SimWorld, TroutZone};
@@ -352,6 +353,12 @@ impl<'a> Roster<'a> {
         })
     }
 
+    fn viewer(self) -> Option<(u32, i32)> {
+        self.iter()
+            .find(|a| a.car.is_player || (a.foot.is_some() && a.car.id == 1))
+            .map(|a| (a.car.id, a.team()))
+    }
+
     fn find(self, id: u32) -> Option<Actor<'a>> {
         self.iter().find(|a| a.car.id == id)
     }
@@ -688,6 +695,19 @@ impl ModeRuntime {
         simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) {
+        if self.mode == GameMode::KillFest
+            && let Some(table) = simtext
+            && let Some(victim) = vehicles.iter().find(|v| v.id == victim_id)
+            && let Some(line) = messages::death(
+                table,
+                victim,
+                vehicles.iter().find(|v| Some(v.id) == attacker_id),
+                false,
+                vehicles.iter().find(|v| v.is_player).map(|v| v.id),
+            )
+        {
+            events.push(SimEvent::FeedMessage(line));
+        }
         self.record_kill_for_team(
             victim_id,
             attacker_id,
@@ -742,7 +762,14 @@ impl ModeRuntime {
         // the ledger (0x1009aa49..ab00). VHCL scores first (0x100680b1).
         let on_foot = roster.find(victim_id).is_some_and(|a| a.foot.is_some());
         if on_foot {
-            self.carrier_lost(victim_id, attacker_id, roster, &victim_name, events);
+            self.carrier_lost(
+                victim_id,
+                attacker_id,
+                roster,
+                &victim_name,
+                simtext,
+                events,
+            );
         }
         let trout = self
             .trouts
@@ -760,6 +787,19 @@ impl ModeRuntime {
             // Ordinary suicide / environment loss, independent of the
             // detonation loop in step_hot_potato (0x10042550..0x1004260c).
             if self.mode == GameMode::HotPotato && suicide {
+                // 0x100424c0..0x10042541. The fuse itself uses #134/#41.
+                if let Some(table) = simtext
+                    && !self
+                        .potato
+                        .as_ref()
+                        .is_some_and(|p| p.carrier_vehicle_id == Some(victim_id))
+                {
+                    events.push(SimEvent::FeedMessage(messages::suicide(
+                        table,
+                        &row.player_name,
+                        roster.viewer().is_some_and(|(id, _)| id == victim_id),
+                    )));
+                }
                 row.losses = row.losses.wrapping_add(1);
                 row.score = row.points(self.mode);
             }
@@ -805,21 +845,44 @@ impl ModeRuntime {
             }
         }
 
-        if let Some(aname) = attacker_name.filter(|_| !suicide) {
-            let verb = simtext
-                .and_then(|s| s.entries.get(&24))
-                .map(|s| s.as_str())
-                .unwrap_or("roasted");
+        if let Some(table) = simtext {
+            if let Some(team) = trout {
+                let (action, id) = if let Some(id) = attacker_id.filter(|_| !suicide) {
+                    (TroutAction::Save, id)
+                } else {
+                    (TroutAction::Killed, victim_id)
+                };
+                if let Some(actor) = roster.find(id)
+                    && let Some(line) = messages::trout(
+                        table,
+                        action,
+                        team,
+                        actor.car,
+                        roster.viewer(),
+                        Some(victim_id),
+                    )
+                {
+                    events.push(SimEvent::FeedMessage(line));
+                }
+            }
+        } else if let Some(aname) = attacker_name.filter(|_| !suicide) {
             let msg = if is_friendly_kill {
                 format!("BAD FORM! {aname} destroyed teammate {victim_name}!")
             } else {
-                format!("{aname} {verb} {victim_name} in a burning wreck!")
+                format!("{aname} roasted {victim_name} in a burning wreck!")
             };
             events.push(SimEvent::FeedMessage(msg));
         }
 
         if !on_foot {
-            self.carrier_lost(victim_id, attacker_id, roster, &victim_name, events);
+            self.carrier_lost(
+                victim_id,
+                attacker_id,
+                roster,
+                &victim_name,
+                simtext,
+                events,
+            );
         }
     }
 
@@ -829,6 +892,7 @@ impl ModeRuntime {
         attacker_id: Option<u32>,
         roster: Roster<'_>,
         victim_name: &str,
+        simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) {
         if let Some(potato) = &mut self.potato
@@ -841,7 +905,7 @@ impl ModeRuntime {
                 && let Some(car) = roster.find(id).filter(|v| v.active())
             {
                 potato.giveback_timers.remove(&id);
-                potato.assign(car, &mut self.scores, events);
+                potato.assign(car, &mut self.scores, simtext, events);
             }
         }
         for trout in &mut self.trouts {
@@ -850,10 +914,12 @@ impl ModeRuntime {
                     roster.find(victim_id).map(Actor::mount),
                     self.objective_elapsed,
                 );
-                events.push(SimEvent::FeedMessage(format!(
-                    "{victim_name} dropped {}'s trout!",
-                    Self::team_name(trout.team)
-                )));
+                if simtext.is_none() {
+                    events.push(SimEvent::FeedMessage(format!(
+                        "{victim_name} dropped {}'s trout!",
+                        Self::team_name(trout.team)
+                    )));
+                }
             }
         }
     }
@@ -882,6 +948,17 @@ impl ModeRuntime {
         vehicles: &[VehicleState],
         events: &mut Vec<SimEvent>,
     ) {
+        self.localized_collision(a_id, b_id, vehicles, None, events);
+    }
+
+    pub(crate) fn localized_collision(
+        &mut self,
+        a_id: u32,
+        b_id: u32,
+        vehicles: &[VehicleState],
+        simtext: Option<&SimTextTable>,
+        events: &mut Vec<SimEvent>,
+    ) {
         if self.mode != GameMode::HotPotato {
             return;
         }
@@ -890,11 +967,17 @@ impl ModeRuntime {
             pedestrians: &[],
         };
         if let (Some(a), Some(b)) = (roster.find(a_id), roster.find(b_id)) {
-            self.pass_potato(a, b, events);
+            self.pass_potato(a, b, simtext, events);
         }
     }
 
-    fn pass_potato(&mut self, a: Actor<'_>, b: Actor<'_>, events: &mut Vec<SimEvent>) {
+    fn pass_potato(
+        &mut self,
+        a: Actor<'_>,
+        b: Actor<'_>,
+        simtext: Option<&SimTextTable>,
+        events: &mut Vec<SimEvent>,
+    ) {
         let Some(potato) = &mut self.potato else {
             return;
         };
@@ -913,7 +996,7 @@ impl ModeRuntime {
         };
         if !potato.giveback_timers.contains_key(&to.car.id) {
             potato.giveback_timers.insert(holder, 5.);
-            potato.assign(to, &mut self.scores, events);
+            potato.assign(to, &mut self.scores, simtext, events);
         }
     }
 
@@ -939,7 +1022,12 @@ impl ModeRuntime {
     // 0x10044436..0x10044542 and 0x1004457a..0x10044642.
     // Compare running team sums, except for Race which compares each
     // team’s running maximum (0x10044481..bd, 0x10044647..83).
-    fn match_result(&self, limit: i32) -> Option<String> {
+    fn match_result(
+        &self,
+        limit: i32,
+        viewer: Option<(u32, i32)>,
+        simtext: Option<&SimTextTable>,
+    ) -> Option<String> {
         let timed = self.time_expired();
         if !timed && limit == 0 {
             return None;
@@ -986,6 +1074,26 @@ impl ModeRuntime {
             winner = leader;
         }
         let winner = winner?;
+        if let Some(table) = simtext {
+            let id = if tied {
+                11
+            } else if teams {
+                if viewer.is_some_and(|(_, team)| team == winner.team) {
+                    12
+                } else {
+                    13 + winner.team as u32
+                }
+            } else if viewer.is_some_and(|(id, _)| id == winner.vehicle_id) {
+                19
+            } else {
+                return Some(format!(
+                    "{} {}",
+                    winner.player_name,
+                    messages::entry(table, 18)
+                ));
+            };
+            return Some(messages::entry(table, id).into());
+        }
         Some(if tied {
             format!("DRAW - {} tied!", self.mode.label())
         } else if teams {
@@ -1021,7 +1129,7 @@ impl ModeRuntime {
         vehicles: &mut [VehicleState],
         events: &mut Vec<SimEvent>,
     ) {
-        self.step_with_pedestrians(dt, world, vehicles, &[], events);
+        self.step_with_pedestrians(dt, world, vehicles, &[], None, events);
     }
 
     /// Returns the ID of a pedestrian killed by fuse expiry, if any.
@@ -1031,6 +1139,7 @@ impl ModeRuntime {
         world: &SimWorld,
         vehicles: &mut [VehicleState],
         pedestrians: &[FootActor],
+        simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) -> Option<u32> {
         self.sync_ambient_rows(vehicles);
@@ -1069,9 +1178,10 @@ impl ModeRuntime {
             cars: vehicles,
             pedestrians,
         };
+        let viewer = roster.viewer();
         let mut foot_expiry = None;
         match self.mode {
-            GameMode::CaptureTheTrout => self.step_ctt(scan, world, roster, events),
+            GameMode::CaptureTheTrout => self.step_ctt(scan, world, roster, simtext, events),
             GameMode::HotPotato => {
                 for p in pedestrians {
                     if let Some(a) = roster.find(p.id) {
@@ -1080,12 +1190,12 @@ impl ModeRuntime {
                             .filter(|b| b.foot.is_none() || b.car.id > p.id)
                         {
                             if b.touches_pedestrian(*p) {
-                                self.pass_potato(a, b, events);
+                                self.pass_potato(a, b, simtext, events);
                             }
                         }
                     }
                 }
-                if let Some(id) = self.step_hot_potato(dt, scan, roster, events) {
+                if let Some(id) = self.step_hot_potato(dt, scan, roster, simtext, events) {
                     if pedestrians.iter().any(|p| p.id == id) {
                         foot_expiry = Some(id);
                     } else if let Some(v) = vehicles.iter_mut().find(|v| v.id == id) {
@@ -1132,7 +1242,7 @@ impl ModeRuntime {
                 self.status_banner = format!("Scored Salvage | Leader: {leader}");
             }
         }
-        if let Some(result) = self.match_result(limit) {
+        if let Some(result) = self.match_result(limit, viewer, simtext) {
             self.match_over = true;
             self.status_banner = result;
             events.push(SimEvent::FeedMessage(self.status_banner.clone()));
@@ -1154,6 +1264,7 @@ impl ModeRuntime {
         scan: bool,
         world: &SimWorld,
         roster: Roster<'_>,
+        simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) {
         let mut carried_by_team: Vec<(u32, usize)> = Vec::new();
@@ -1205,11 +1316,25 @@ impl ModeRuntime {
                     trout.carrier_vehicle_id = Some(v.car.id);
                     trout.position = v.mount();
                     trout.at_home = false;
-                    events.push(SimEvent::FeedMessage(format!(
-                        "{} has taken {}'s trout!",
-                        v.car.driver_name,
-                        Self::team_name(trout.team)
-                    )));
+                    let line = simtext
+                        .and_then(|t| {
+                            messages::trout(
+                                t,
+                                TroutAction::Take,
+                                trout.team,
+                                v.car,
+                                roster.viewer(),
+                                None,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} has taken {}'s trout!",
+                                v.car.driver_name,
+                                Self::team_name(trout.team)
+                            )
+                        });
+                    events.push(SimEvent::FeedMessage(line));
                     break;
                 }
             }
@@ -1239,11 +1364,25 @@ impl ModeRuntime {
                     r.catches += 1;
                     r.score += 1;
                 }
-                events.push(SimEvent::FeedMessage(format!(
-                    "{} has scored with {}'s trout!",
-                    carrier.car.driver_name,
-                    Self::team_name(scored_team)
-                )));
+                let line = simtext
+                    .and_then(|t| {
+                        messages::trout(
+                            t,
+                            TroutAction::Score,
+                            scored_team,
+                            carrier.car,
+                            roster.viewer(),
+                            None,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} has scored with {}'s trout!",
+                            carrier.car.driver_name,
+                            Self::team_name(scored_team)
+                        )
+                    });
+                events.push(SimEvent::FeedMessage(line));
             }
         }
 
@@ -1270,6 +1409,7 @@ impl ModeRuntime {
         dt: f32,
         scan: bool,
         roster: Roster<'_>,
+        simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) -> Option<u32> {
         let potato = self.potato.as_mut()?;
@@ -1292,7 +1432,15 @@ impl ModeRuntime {
                     target_id: cid,
                     attacker_id: None,
                     position: victim.position(),
-                    message: format!("{} held the hot potato too long!", victim.car.driver_name),
+                    message: match simtext {
+                        Some(table) if roster.viewer().is_some_and(|(id, _)| id == cid) => {
+                            messages::entry(table, 134).into()
+                        }
+                        Some(table) => {
+                            format!("{} {}", victim.car.driver_name, messages::entry(table, 41))
+                        }
+                        None => format!("{} held the hot potato too long!", victim.car.driver_name),
+                    },
                 });
                 for row in &mut self.scores {
                     if row.vehicle_id == cid {
@@ -1321,7 +1469,7 @@ impl ModeRuntime {
         {
             potato.timer = potato.max_timer;
             potato.spin_rate = HOT_POTATO_MIN_SPIN_RAD_S;
-            potato.assign(car, &mut self.scores, events);
+            potato.assign(car, &mut self.scores, simtext, events);
         }
 
         let holder_name = potato
@@ -1457,7 +1605,13 @@ impl HotPotatoState {
         }
     }
 
-    fn assign(&mut self, actor: Actor<'_>, scores: &mut [ScoreRow], events: &mut Vec<SimEvent>) {
+    fn assign(
+        &mut self,
+        actor: Actor<'_>,
+        scores: &mut [ScoreRow],
+        simtext: Option<&SimTextTable>,
+        events: &mut Vec<SimEvent>,
+    ) {
         let car = actor.car;
         self.carrier_vehicle_id = Some(car.id);
         self.position = actor.mount();
@@ -1465,8 +1619,9 @@ impl HotPotatoState {
             row.carries += 1;
         }
         events.push(SimEvent::FeedMessage(format!(
-            "{} has the hot potato!",
-            car.driver_name
+            "{} {}",
+            car.driver_name,
+            simtext.map_or("has the hot potato!", |t| messages::entry(t, 62))
         )));
     }
 

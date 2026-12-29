@@ -1497,7 +1497,13 @@ fn wave78_t17_blast_transfer() {
             sim.pedestrian.health
         );
         for id in [user, bronco, old, third] {
-            let expected = if id == user && !aboard { -1 } else { guard };
+            let expected = if id == user && !aboard {
+                -1
+            } else if id == bronco || id == user {
+                groove
+            } else {
+                guard
+            };
             for builtin in ["whoShot", "whoAttacked"] {
                 assert_eq!(query(&mut sim, builtin, id), expected);
             }
@@ -3358,7 +3364,7 @@ fn wave102_retail_burn_reload() {
     }
 }
 
-fn wave103_roster() -> Vec<VehicleState> {
+pub(super) fn wave103_roster() -> Vec<VehicleState> {
     use crate::vehicle::VehiclePhysicsSpec;
     [(1, 1, "Blue"), (2, 2, "Red"), (3, 1, "Sky"), (4, 2, "Rose")]
         .map(|(id, team, name)| {
@@ -8074,6 +8080,7 @@ fn wave122_potato_boarding() {
         &sim.world,
         &mut sim.vehicles,
         &feet,
+        sim.simtext.as_ref(),
         &mut sim.events,
     );
     let car = &sim.vehicles[0];
@@ -8233,7 +8240,7 @@ fn wave122_missile_lock() {
     }
 }
 
-fn script123() -> crate::SimSession {
+pub(super) fn script123() -> crate::SimSession {
     let mut sim = parked_session();
     sim.vehicles = wave103_roster();
     sim.player_control = ControlMode::InVehicle(1);
@@ -8254,7 +8261,11 @@ fn script123() -> crate::SimSession {
     sim
 }
 
-fn builtin123(sim: &mut crate::SimSession, name: &str, args: &[StackCell]) -> (bool, i32) {
+pub(super) fn builtin123(
+    sim: &mut crate::SimSession,
+    name: &str,
+    args: &[StackCell],
+) -> (bool, i32) {
     let rt = sim.mission_runtime.as_mut().unwrap();
     let mut view = MissionWorldView {
         vehicles: &mut sim.vehicles,
@@ -8414,6 +8425,10 @@ fn wave123_arena_commands() {
             points: vec![(origin + offset).to_array()],
         })
         .collect();
+    sim.mission_runtime
+        .as_mut()
+        .unwrap()
+        .refresh_regen_slots(&sim.world);
     assert!(builtin123(&mut sim, "isNearestRegen", &[]).0);
     assert_eq!(builtin123(&mut sim, "nearestRegen", &args).1, 1);
     sim.mode_runtime = ModeRuntime::new(GameMode::HotPotato, &sim.world, &sim.vehicles);
@@ -9580,13 +9595,7 @@ fn wave127_range() {
     }
 }
 
-#[test]
-fn wave127_mesh() {
-    use crate::{
-        VehicleInput,
-        ai::{Tactic, attack_tactic, mesh_speed, nav_triangle},
-    };
-    let mut world = parked_session().world;
+pub(super) fn triangle_nav() -> i82_formats::aim::AimNavMesh {
     let mut data = b"version:2\0".to_vec();
     data.extend(3u32.to_le_bytes());
     for point in [Vec3::ZERO, Vec3::X * 300., Vec3::Z * 300.] {
@@ -9602,7 +9611,17 @@ fn wave127_mesh() {
     for v in tri {
         data.extend(v.to_le_bytes());
     }
-    world.nav_mesh = Some(i82_formats::aim::AimNavMesh::parse(&data).unwrap());
+    i82_formats::aim::AimNavMesh::parse(&data).unwrap()
+}
+
+#[test]
+fn wave127_mesh() {
+    use crate::{
+        VehicleInput,
+        ai::{Tactic, attack_tactic, mesh_speed, nav_triangle},
+    };
+    let mut world = parked_session().world;
+    world.nav_mesh = Some(triangle_nav());
     let mut cars = wave103_roster();
     let mut enemy = cars.remove(0);
     let mut bot = cars.remove(0);
@@ -12109,6 +12128,10 @@ fn wave140_nav_and_radio() {
     assert!(!builtin123(&mut sim, "isCBEmpty", &[]).0);
     builtin123(&mut sim, "stopCB", &[]);
     assert!(builtin123(&mut sim, "isCBEmpty", &[]).0);
+    sim.mission_runtime
+        .as_mut()
+        .unwrap()
+        .refresh_regen_slots(&sim.world);
     assert!(builtin123(&mut sim, "isNearestRegen", &[]).0);
     let mut inside = Vec::new();
     for x in [-10., -9.99, 9.99, 10.] {

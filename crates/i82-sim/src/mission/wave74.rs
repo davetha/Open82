@@ -385,7 +385,7 @@ fn wave74_delayed_takeover() {
                 sim.active_mission_beacon(),
                 Some(sim.vehicles[ufo].position)
             );
-            assert_eq!(query(&mut sim, "whoShot", loan), -1);
+            assert_eq!(query(&mut sim, "whoShot", loan), bronco);
         }
         return;
     }

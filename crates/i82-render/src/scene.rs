@@ -735,25 +735,24 @@ pub fn spawn_arena(
             tidal_rate: msa.water.tidal_rate,
             enhanced: cfg.enhanced_lighting,
         };
+        // Retail DLL 0x100e5d11..0x100e5d20 (string 0x10270228): water tiles use `hg44sa1.bmp`
+        // when the .msa does not specify an explicit water texture (never the vehicle env map).
         let water_tex_name = msa
             .water
             .texture
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .or(if msa.world.reflection_map.is_empty() {
-                None
-            } else {
-                Some(msa.world.reflection_map.as_str())
-            });
+            .unwrap_or("hg44sa1.bmp");
         let water_role = if textures.world_filtering() {
             TextureRole::Water
         } else {
             TextureRole::Terrain
         };
-        let water_tex =
-            water_tex_name.and_then(|t| textures.load(t, water_role, vfs, images).map(|(h, _)| h));
+        let water_tex = textures
+            .load(water_tex_name, water_role, vfs, images)
+            .map(|(h, _)| h);
         let water_normal =
-            water_tex_name.and_then(|t| textures.load_normal_map(t, water_role, 1.15, vfs, images));
+            textures.load_normal_map(water_tex_name, water_role, 1.15, vfs, images);
         let alpha = f32::from(msa.water.alpha) / 255.0;
         let water_mat = materials.add(StandardMaterial {
             base_color: Color::srgba(0.28, 0.46, 0.56, alpha),

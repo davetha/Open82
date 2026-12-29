@@ -16,13 +16,14 @@ use i82_vfs::VfsProvider;
 
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
-    AmbientPropAnimNode, CockpitGaugeKind, CockpitLampKind, GateAnimNode, HandgunSide, RenderError,
-    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleBrakeLight,
-    VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel,
-    VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
-    VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig,
-    VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
+    AmbientPropAnimNode, BillboardLightFlare, CockpitGaugeKind, CockpitLampKind, GateAnimNode,
+    HandgunSide, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
+    SwitchAnimNode, VehicleBrakeLight, VehicleCockpitArrow, VehicleCockpitGauge,
+    VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
+    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar,
+    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb,
+    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3185,22 +3186,6 @@ pub fn spawn_vehicle_with_opts(
             cull_mode: None,
             ..default()
         });
-        let beam_tex = textures
-            .load("litebeam.tga", TextureRole::Prop, vfs, images)
-            .map(|(h, _)| h);
-        // Retail DLL 0x10057a7e / 0x101136c0 (V1): litebeam.tga headlight light-cone texture.
-        // Exact retail cone dimensions/blend are NR; this crossed-quad frustum approximates the cone.
-        let beam_mesh = meshes.add(build_headlight_beam_mesh());
-        let beam_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.96, 0.84, 0.42),
-            base_color_texture: beam_tex,
-            emissive: LinearRgba::rgb(1.4, 1.32, 1.05),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
         let head_mat = materials.add(StandardMaterial {
             base_color: Color::srgba(1.0, 0.98, 0.90, 0.95),
             base_color_texture: head_tex.clone(),
@@ -3241,6 +3226,7 @@ pub fn spawn_vehicle_with_opts(
             if name_low.contains("blgt") {
                 commands.spawn((
                     VehicleBrakeLight,
+                    BillboardLightFlare { base_scale: 1.0 },
                     Mesh3d(brake_quad.clone()),
                     MeshMaterial3d(brake_mat.clone()),
                     Transform::from_translation(pos - Vec3::Z * 0.05),
@@ -3249,26 +3235,21 @@ pub fn spawn_vehicle_with_opts(
                 ));
             } else if name_low.contains("tlgt") {
                 commands.spawn((
+                    BillboardLightFlare { base_scale: 1.0 },
                     Mesh3d(tail_quad.clone()),
                     MeshMaterial3d(tail_mat.clone()),
                     Transform::from_translation(pos - Vec3::Z * 0.04),
                     ChildOf(car_root),
                 ));
             } else if name_low.contains("hlgt") {
+                // Retail DLL 0x100573c5..0x100575ed: headlights render as camera-facing star flares
+                // plus projected ground illumination (no floating mid-air light cone mesh).
                 commands.spawn((
                     VehicleHeadlightFlare,
+                    BillboardLightFlare { base_scale: 1.15 },
                     Mesh3d(head_quad.clone()),
                     MeshMaterial3d(head_mat.clone()),
                     Transform::from_translation(pos + Vec3::Z * 0.05),
-                    Visibility::Hidden,
-                    ChildOf(car_root),
-                ));
-                commands.spawn((
-                    VehicleHeadlightFlare,
-                    Mesh3d(beam_mesh.clone()),
-                    MeshMaterial3d(beam_mat.clone()),
-                    Transform::from_translation(pos + Vec3::Z * 0.08)
-                        .with_rotation(Quat::from_rotation_x(0.06)),
                     Visibility::Hidden,
                     ChildOf(car_root),
                 ));
@@ -3276,6 +3257,7 @@ pub fn spawn_vehicle_with_opts(
                 let is_red = name_low.ends_with('r');
                 commands.spawn((
                     VehiclePoliceLight { is_red },
+                    BillboardLightFlare { base_scale: 1.25 },
                     Mesh3d(head_quad.clone()),
                     MeshMaterial3d(if is_red {
                         cop_red_mat.clone()
@@ -3617,6 +3599,7 @@ pub fn spawn_cut_motorcycle(
             Transform::from_xyz(0.0, 1.22, 1.38),
             Visibility::Hidden,
             VehicleHeadlightFlare,
+            BillboardLightFlare { base_scale: 1.15 },
             ChildOf(bike_root),
         ));
     }
@@ -3637,6 +3620,7 @@ pub fn spawn_cut_motorcycle(
             Transform::from_xyz(0.0, 0.96, -0.92),
             Visibility::Hidden,
             VehicleBrakeLight,
+            BillboardLightFlare { base_scale: 1.0 },
             ChildOf(bike_root),
         ));
     }
@@ -3741,61 +3725,6 @@ pub fn spawn_vehicle_chunks(
         chunks.push((chunk_root, world_tf.translation));
     }
     Ok(chunks)
-}
-
-/// Crossed-quad forward light cone extending along +Z for retail `litebeam.tga` headlights (V1).
-/// `litebeam.tga` is bright across the vertical midline and tapers toward u=1; vertex colors fade
-/// cleanly to black at the far end so additive blending shows no hard cutoff.
-fn build_headlight_beam_mesh() -> Mesh {
-    let z0 = 0.0_f32;
-    let z1 = 11.5_f32;
-    let w0 = 0.16_f32;
-    let w1 = 1.45_f32;
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(8);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(8);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
-    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(8);
-    let mut indices: Vec<u32> = Vec::with_capacity(12);
-
-    // Horizontal fan quad
-    positions.extend_from_slice(&[[-w0, 0.0, z0], [w0, 0.0, z0], [w1, 0.0, z1], [-w1, 0.0, z1]]);
-    normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 4]);
-    uvs.extend_from_slice(&[[0.05, 0.0], [0.05, 1.0], [0.95, 1.0], [0.95, 0.0]]);
-    colors.extend_from_slice(&[
-        [1.0, 1.0, 1.0, 1.0],
-        [1.0, 1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0],
-    ]);
-    indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-
-    // Vertical fan quad
-    positions.extend_from_slice(&[
-        [0.0, -w0, z0],
-        [0.0, w0, z0],
-        [0.0, w1 * 0.72, z1],
-        [0.0, -w1 * 0.72, z1],
-    ]);
-    normals.extend_from_slice(&[[1.0, 0.0, 0.0]; 4]);
-    uvs.extend_from_slice(&[[0.05, 0.0], [0.05, 1.0], [0.95, 1.0], [0.95, 0.0]]);
-    colors.extend_from_slice(&[
-        [1.0, 1.0, 1.0, 1.0],
-        [1.0, 1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0],
-    ]);
-    indices.extend_from_slice(&[4, 5, 6, 4, 6, 7]);
-
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_indices(Indices::U32(indices));
-    mesh
 }
 
 #[cfg(test)]

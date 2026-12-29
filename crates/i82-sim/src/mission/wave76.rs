@@ -290,11 +290,10 @@ fn wave76_shared_victim() {
                     [0, 0, 1, 0, 0]
                 }
             );
-            // VM queries select the first matching hit. The later, fatal
-            // hit above owns the kill, even after a change of team.
+            // The later, fatal hit overwrites both controller sources.
             for subject in [user, bronco] {
-                assert_eq!(query(&mut sim, "whoShot", subject), order[0].1);
-                assert_eq!(query(&mut sim, "whoAttacked", subject), order[0].1);
+                assert_eq!(query(&mut sim, "whoShot", subject), order[1].1);
+                assert_eq!(query(&mut sim, "whoAttacked", subject), order[1].1);
             }
             assert_clean(&mut sim, &[first, second], [user, bronco, old]);
         }

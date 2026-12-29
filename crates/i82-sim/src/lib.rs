@@ -1,5 +1,6 @@
 mod ai;
 mod difficulty;
+mod messages;
 pub mod mission;
 pub mod modes;
 pub mod pedestrian;
@@ -705,10 +706,11 @@ impl SimSession {
             }
         }
         for (a_id, b_id) in pair_collisions {
-            self.mode_runtime.handle_vehicle_collision(
+            self.mode_runtime.localized_collision(
                 a_id,
                 b_id,
                 &self.vehicles,
+                self.simtext.as_ref(),
                 &mut self.events,
             );
         }
@@ -1007,6 +1009,13 @@ impl SimSession {
         let mode_runtime = ModeRuntime::new(effective_mode, &world, &vehicles);
         if let Some(rt) = &mut mission_runtime {
             let chassis = parked.map(|i| &msa.objects[i]).or(msa.user.as_ref());
+            if let Some(table) = &simtext {
+                for (label, id) in rt.result_labels.iter_mut().zip([80, 82]) {
+                    if let Some(value) = table.entries.get(&id) {
+                        label.clone_from(value);
+                    }
+                }
+            }
             rt.bind_regen_paths(msa, &world);
             rt.bind_vehicles(&mut vehicles, chassis.map_or("USERcar", |o| &o.name));
         }
@@ -1148,11 +1157,8 @@ impl SimSession {
             }
             "IMLAME" => {
                 if self.mission_runtime.is_some() {
-                    self.events.push(SimEvent::MissionResult {
-                        succeeded: true,
-                        quip: Some("Mission completed via IMLAME cheat!".to_string()),
-                    });
-                    "CHEAT [IMLAME]: Active mission completed!".to_string()
+                    self.finish_mission_now(true);
+                    return "CHEAT [IMLAME]: Active mission completed!".to_string();
                 } else {
                     if let Some(pidx) = self.player_vehicle_index() {
                         let pid = self.vehicles[pidx].id;
@@ -1213,6 +1219,39 @@ impl SimSession {
         };
         self.push_feed(msg.clone());
         msg
+    }
+
+    /// Host exit from an unfinished standalone mission (0x100f1888).
+    /// A locked verdict cannot be replaced by a later exit.
+    pub fn end_mission_incomplete(&mut self) -> bool {
+        self.local_peer_id.is_none() && self.finish_mission_now(false)
+    }
+
+    fn finish_mission_now(&mut self, auto_win: bool) -> bool {
+        if !self
+            .mission_runtime
+            .as_mut()
+            .is_some_and(|rt| rt.lock_result(self.sim_time, auto_win))
+        {
+            return false;
+        }
+        let (id, fallback) = if auto_win {
+            (83, "Cheater!")
+        } else {
+            (81, "Mission Incomplete")
+        };
+        let text = self
+            .simtext
+            .as_ref()
+            .and_then(|t| t.entries.get(&id))
+            .cloned()
+            .unwrap_or_else(|| fallback.into());
+        self.push_feed(text.clone());
+        self.events.push(SimEvent::MissionResult {
+            succeeded: auto_win,
+            quip: Some(text),
+        });
+        true
     }
 
     /// MSA placement, world yaw in radians and destruction state for each Trip bunker.
@@ -2553,7 +2592,14 @@ impl SimSession {
                         position: pos,
                         message: "You were gunned down on foot!".to_string(),
                     });
-                    self.record_kill(p_vid, Some(attacker_id));
+                    self.record_kill_for_team(
+                        p_vid,
+                        Some(attacker_id),
+                        modes::KillTeams {
+                            on_foot: true,
+                            ..Default::default()
+                        },
+                    );
                     self.foot_death();
                 }
             }
@@ -2682,21 +2728,37 @@ impl SimSession {
         attacker: Option<u32>,
         teams: modes::KillTeams,
     ) {
-        // The mode's uncredited death path applies the same single suicide
-        // penalty and trout drop, without awarding salvage or a teamkill.
-        if attacker == Some(victim) {
-            let name = self
-                .vehicles
-                .iter()
-                .find(|v| v.id == victim)
-                .map_or("Driver", |v| v.driver_name.as_str());
-            self.events
-                .push(SimEvent::FeedMessage(format!("{name} self-destructed!")));
+        let pedestrians = self.objective_pedestrians();
+        // PEDO, CAR and BUNK call the named formatter only in Melee
+        // mode 1 (0x1009ab0b, 0x10068014, 0x10052804). Objective
+        // deaths have separate ledger messages.
+        let vehicle = |id| self.vehicles.iter().find(|v| v.id == id);
+        if let Some(target) = vehicle(victim) {
+            if let Some(table) = &self.simtext {
+                if self.mission_runtime.is_none() && self.mode_runtime.mode == GameMode::KillFest {
+                    let viewer = self
+                        .player_vehicle_index()
+                        .or_else(|| (self.player_control == ControlMode::OnFoot).then_some(0))
+                        .and_then(|i| self.vehicles.get(i))
+                        .map(|v| v.id);
+                    let foot = teams.on_foot
+                        || self.remote_pedestrians.iter().any(|p| p.peer_id == victim);
+                    if let Some(message) =
+                        messages::death(table, target, attacker.and_then(vehicle), foot, viewer)
+                    {
+                        self.events.push(SimEvent::FeedMessage(message));
+                    }
+                }
+            } else if attacker == Some(victim) {
+                self.events.push(SimEvent::FeedMessage(format!(
+                    "{} self-destructed!",
+                    target.driver_name
+                )));
+            }
         }
         if let Some(killer) = attacker {
             self.score_solo_cash(victim, killer, &teams);
         }
-        let pedestrians = self.objective_pedestrians();
         self.mode_runtime.record_kill_for_team(
             victim,
             attacker.filter(|&id| id != victim),
@@ -4334,6 +4396,9 @@ impl SimSession {
                     position,
                     message: format!("{} burned up!", veh.driver_name),
                 });
+                if veh.spec.is_bunker() {
+                    continue;
+                }
                 weapons::death_blast(
                     position,
                     attacker_id,
@@ -4361,6 +4426,30 @@ impl SimSession {
             {
                 foot_death = self.foot_death_event(local_vid_for_ped, owner);
                 respawn_on_foot = true;
+            }
+        }
+        // BUNK +88 constructs a visual effect at 0x10052b9b, without
+        // CAR's radial damage call. Keep it out of the PEDO splash pass.
+        for event in &self.events {
+            if let SimEvent::VehicleDestroyed {
+                target_id,
+                position,
+                ..
+            } = event
+                && (self
+                    .mission_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.bunker_shooter(*target_id))
+                    .is_some()
+                    || self
+                        .vehicles
+                        .iter()
+                        .any(|v| v.id == *target_id && v.spec.is_bunker()))
+            {
+                visual_explosions.push(SimEvent::Explosion {
+                    position: *position,
+                    radius: 7.5,
+                });
             }
         }
         self.events.extend(visual_explosions);
@@ -4465,11 +4554,13 @@ impl SimSession {
         }
 
         let pedestrians = self.objective_pedestrians();
+        let before_mode = self.events.len();
         let expired = self.mode_runtime.step_with_pedestrians(
             dt,
             &self.world,
             &mut self.vehicles,
             &pedestrians,
+            self.simtext.as_ref(),
             &mut self.events,
         );
         if expired == Some(local_vid_for_ped) && self.player_control == ControlMode::OnFoot {
@@ -4477,16 +4568,22 @@ impl SimSession {
             self.foot_death();
         }
 
+        // Fuse expiry is created by the mode step, after the kill ledger.
+        // Earlier localized kills have already supplied their one feed line.
         let mut eject_player = false;
         let mut new_msgs = Vec::new();
-        for ev in &self.events {
+        for (index, ev) in self.events.iter().enumerate() {
             match ev {
                 SimEvent::VehicleDestroyed {
                     message,
                     target_id,
                     attacker_id,
                     ..
-                } if *attacker_id != Some(*target_id) => new_msgs.push(message.clone()),
+                } if *attacker_id != Some(*target_id)
+                    && (index >= before_mode || self.simtext.is_none()) =>
+                {
+                    new_msgs.push(message.clone())
+                }
                 SimEvent::FeedMessage(m) => new_msgs.push(m.clone()),
                 SimEvent::DriverEjected { vehicle_id } if Some(*vehicle_id) == p_vid => {
                     eject_player = true;
@@ -5133,7 +5230,12 @@ impl SimSession {
             recent_attacks.push(("USER".to_owned(), actor.to_owned(), false));
         }
         let mut record_attack = |target_id, attacker_id, ram, event_index| {
-            let vehicle = |id| self.vehicles.iter().find(|v| v.id == id);
+            let vehicle = |id| {
+                self.vehicles
+                    .iter()
+                    .find(|v| v.id == id)
+                    .or_else(|| self.mission_runtime.as_ref()?.bunker_shooter(id))
+            };
             let (Some(target), Some(attacker)) = (vehicle(target_id), vehicle(attacker_id)) else {
                 return;
             };
@@ -5326,6 +5428,11 @@ impl SimSession {
                 }
                 MissionAction::DestroyActor { name } => {
                     // 0x1000c4da calls the ordinary +0x88 destruction slot.
+                    self.mission_runtime.as_mut().unwrap().destroy_artillery(
+                        &name,
+                        &mut self.world,
+                        &mut self.events,
+                    );
                     for i in 0..self.vehicles.len() {
                         let v = &mut self.vehicles[i];
                         if v.matches_actor(&name) && !v.destroyed {
@@ -5333,6 +5440,15 @@ impl SimSession {
                             v.armor = 0.0;
                             v.internal = 0.0;
                             if !v.mission_hidden {
+                                if v.spec.is_bunker() {
+                                    self.events.push(SimEvent::VehicleDestroyed {
+                                        target_id: v.id,
+                                        attacker_id: None,
+                                        position: v.position,
+                                        message: format!("{name} destroyed!"),
+                                    });
+                                    continue;
+                                }
                                 weapons::death_blast(
                                     v.position,
                                     None,
@@ -12012,7 +12128,7 @@ Springs = 0
         };
         sim.record_kill(2, Some(2));
         assert!(
-            matches!(sim.events.as_slice(), [SimEvent::FeedMessage(m)] if m == "Griffin Farquar self-destructed!")
+            matches!(sim.events.as_slice(), [SimEvent::FeedMessage(m)] if m == "Griffin Farquar was killed by their own stupidity")
         );
         let row = &sim.mode_runtime.scores[1];
         assert_eq!((row.kills, row.deaths, row.score), (0, 1, -1));
@@ -12020,7 +12136,7 @@ Springs = 0
         sim.vehicles[0].team = 2;
         sim.record_kill(2, Some(1));
         assert!(
-            matches!(sim.events.last(), Some(SimEvent::FeedMessage(m)) if m.starts_with("BAD FORM!"))
+            matches!(sim.events.last(), Some(SimEvent::FeedMessage(m)) if m == "You roasted Griffin Farquar in a burning wreck")
         );
     }
 

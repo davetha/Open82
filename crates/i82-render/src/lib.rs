@@ -147,6 +147,14 @@ pub struct VehiclePoliceLight {
     pub is_red: bool,
 }
 
+/// Retail camera-facing light flare billboard (DLL `0x100573c5..0x100575ed`, `0x1008c895`).
+/// Attached to headlight, brake light, tail light, and police lightbar quads so the client
+/// orients them toward the active camera with distance-scaled visibility.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct BillboardLightFlare {
+    pub base_scale: f32,
+}
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleCockpitVpit;
 

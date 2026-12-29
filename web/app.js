@@ -1292,6 +1292,7 @@ function showDynaDyne(screenName) {
   applyDynaDyneSkins();
   syncMenuActiveGameState();
   dom.ddOverlay.hidden = false;
+  document.body.classList.remove("in-game");
   const screens = {
     main: dom.ddScreenMain,
     instant: dom.ddScreenInstant,
@@ -1556,6 +1557,7 @@ function hideDynaDyne() {
   if (!shell.wasm) return;
   stopCreditsScreen();
   if (dom.ddOverlay) dom.ddOverlay.hidden = true;
+  document.body.classList.add("in-game");
   if (shell.gfxOptsDirty) shell.pushGfxOpts?.();
   dom.canvas?.focus();
   syncTouchControlsVisibility();
@@ -5070,6 +5072,24 @@ const DEFAULT_KEYBINDINGS = {
   exit_enter: "KeyX",
   map: "KeyM",
 };
+// Exact retail 1999 i82.zfs/bindings.def keyboard defaults (U3).
+const RETAIL_1999_KEYBINDINGS = {
+  accelerate: "Numpad8",
+  brake: "Numpad2",
+  steer_left: "Numpad4",
+  steer_right: "Numpad6",
+  handbrake: "KeyZ",
+  fire: "Space",
+  use_special: "AltRight",
+  cycle_weapon: "Enter",
+  cycle_special: "ShiftRight",
+  group_weapons: "KeyG",
+  target_enemy: "KeyE",
+  handgun: "KeyK",
+  horn: "KeyH",
+  exit_enter: "KeyX",
+  map: "KeyM",
+};
 const KEYBINDING_LABELS = [
   ["accelerate", "Accelerate"],
   ["brake", "Brake / Reverse"],
@@ -5522,6 +5542,9 @@ function initTripAndTrainingHandlers() {
   document.getElementById("dd-esc-restart")?.addEventListener("click", () => restartActiveMission());
   document.getElementById("dd-esc-options")?.addEventListener("click", () => showDynaDyne("options"));
   document.getElementById("dd-esc-exit")?.addEventListener("click", () => {
+    if (shell.activeFlow === "trip" || shell.activeFlow === "training") {
+      shell.wasm?.end_mission_incomplete?.();
+    }
     shell.activeFlow = null;
     showDynaDyne("main");
   });
@@ -5532,14 +5555,24 @@ function initTripAndTrainingHandlers() {
       vehicle: tape === "a02" ? "a02car.vdf" : "pergen01.vdf",
     });
   });
-  document.getElementById("opt-kb-reset")?.addEventListener("click", () => {
+  document.getElementById("opt-kb-reset-wasd")?.addEventListener("click", () => {
     try {
       localStorage.removeItem(KEYBINDINGS_STORAGE_KEY);
     } catch {}
     shell.rebindingKey = null;
     pushKeybindingsToWasm();
     const st = document.getElementById("opt-kb-status");
-    if (st) st.textContent = "Restored 1999 default keybindings.";
+    if (st) st.textContent = "Restored Modern WASD keybindings.";
+    renderKeyConfigTable();
+  });
+  document.getElementById("opt-kb-reset")?.addEventListener("click", () => {
+    try {
+      localStorage.setItem(KEYBINDINGS_STORAGE_KEY, JSON.stringify(RETAIL_1999_KEYBINDINGS));
+    } catch {}
+    shell.rebindingKey = null;
+    pushKeybindingsToWasm();
+    const st = document.getElementById("opt-kb-status");
+    if (st) st.textContent = "Loaded exact 1999 retail bindings.def (Numpad 8/2/4/6, Z E-Brake, Enter Cycle, E Target).";
     renderKeyConfigTable();
   });
   window.addEventListener("keydown", (e) => {

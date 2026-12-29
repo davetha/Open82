@@ -26,6 +26,9 @@ pub struct TextureCache {
     pub handles: HashMap<(String, TextureRole), (Handle<Image>, bool)>,
     pub normal_handles: HashMap<(String, TextureRole), Handle<Image>>,
     pub roughness_handles: HashMap<(String, TextureRole), Handle<Image>>,
+    /// Retail 1999 car-paint shine masks decoded from the 32-bit TGA alpha channel (`0x10131e00`,
+    /// R3) before alpha is forced opaque on the diffuse texture.
+    pub paint_shine_masks: HashMap<String, (u32, u32, Vec<u8>)>,
     pub missing: Vec<String>,
     pub texture_upscale_2x: bool,
     pub anisotropic_filtering: bool,
@@ -94,8 +97,22 @@ impl TextureCache {
 
         let (width, height, rgba8, has_alpha) = match role {
             TextureRole::VehiclePaint => {
+                // Retail DLL 0x10131e00 (R3): vehicle paint TGAs store the per-texel env-map
+                // reflection/glossiness mask in the alpha channel (0 = matte rubber/trim,
+                // 255 = chrome/glossy paint). Preserve it before making diffuse alpha opaque.
+                let mut has_shine_variation = false;
+                let mut shine = Vec::with_capacity((decoded.width * decoded.height) as usize);
                 for px in decoded.rgba8.as_chunks_mut::<4>().0 {
+                    let a = px[3];
+                    if a < 250 {
+                        has_shine_variation = true;
+                    }
+                    shine.push(a);
                     px[3] = 255;
+                }
+                if has_shine_variation {
+                    self.paint_shine_masks
+                        .insert(key.clone(), (decoded.width, decoded.height, shine));
                 }
                 (decoded.width, decoded.height, decoded.rgba8, false)
             }
@@ -215,10 +232,10 @@ impl TextureCache {
         Some(handle)
     }
 
-    /// Synthesizes a glTF-standard linear metallic-roughness texture (G = roughness, B = metallic)
-    /// directly from the original 1999 diffuse texels when Enhanced Lighting is active:
-    /// bright smooth paint panels stay glossy, dark rubber/grime/cracks go matte, and bright
-    /// neutral-chroma highlights pick up subtle chrome metallic sheen.
+    /// Synthesizes a glTF-standard linear metallic-roughness texture (G = roughness, B = metallic).
+    /// For retail vehicle paints with an alpha-channel shine mask (`0x10131e00`, R3), this runs in
+    /// BOTH Classic 1999 and Enhanced modes so matte rubber/grilles/vents stay matte while painted
+    /// body panels and chrome trim catch real specular/environment shine exactly where authored.
     pub fn load_metallic_roughness_map(
         &mut self,
         name: &str,
@@ -227,9 +244,6 @@ impl TextureCache {
         vfs: &dyn VfsProvider,
         images: &mut Assets<Image>,
     ) -> Option<Handle<Image>> {
-        if !self.enhanced_lighting {
-            return None;
-        }
         let key = name.trim().replace('\\', "/").to_ascii_lowercase();
         if key.is_empty() {
             return None;
@@ -238,10 +252,30 @@ impl TextureCache {
             return Some(cached.clone());
         }
         let (diffuse, _) = self.load(&key, role, vfs, images)?;
+        let shine_mask = if is_vehicle_paint {
+            self.paint_shine_masks.get(&key)
+        } else {
+            None
+        };
+        if !self.enhanced_lighting && shine_mask.is_none() {
+            return None;
+        }
         let source = images.get(&diffuse)?;
         let (w, h) = (source.width(), source.height());
         let rgba = source.data.as_deref()?.get(..w as usize * h as usize * 4)?;
-        let mr_rgba = synthesize_metallic_roughness_map(w, h, rgba, is_vehicle_paint);
+        let mr_rgba = if let Some((sw, sh, mask)) = shine_mask {
+            synthesize_vehicle_shine_metallic_roughness_map(
+                w,
+                h,
+                rgba,
+                *sw,
+                *sh,
+                mask,
+                self.enhanced_lighting,
+            )
+        } else {
+            synthesize_metallic_roughness_map(w, h, rgba, is_vehicle_paint)
+        };
         let edges = TextureEdges::for_texture(&key, role, true);
         let image = build_mipmapped_rgba8_image(
             w,
@@ -864,6 +898,65 @@ fn surface_normals(
 /// Synthesizes a glTF-standard linear metallic-roughness texture (R=1, G=roughness, B=metallic)
 /// strictly from original 1999 diffuse texels: smooth painted areas stay glossy, dark rubber/grime
 /// and high-frequency seams go matte, and bright neutral-chroma chrome highlights gain metallic sheen.
+/// Builds a glTF linear metallic-roughness texture driven directly by the retail 1999 vehicle
+/// paint TGA alpha-channel shine mask (`0x10131e00`, R3):
+/// - alpha = 0 (tires, rubber trim, grilles, vents) -> matte (`roughness ~0.90`, `metallic ~0.04`)
+/// - alpha = 128..190 (painted steel panels) -> glossy automotive sheen
+/// - alpha >= 200 (chrome bumpers, mirrors, glass specular) -> crisp metallic reflection
+pub fn synthesize_vehicle_shine_metallic_roughness_map(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    shine_w: u32,
+    shine_h: u32,
+    shine_mask: &[u8],
+    enhanced: bool,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let sw = shine_w.max(1) as usize;
+    let sh = shine_h.max(1) as usize;
+    let mut out = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let sy = (y * sh / h.max(1)).min(sh - 1);
+        for x in 0..w {
+            let sx = (x * sw / w.max(1)).min(sw - 1);
+            let idx = y * w + x;
+            let shine = shine_mask.get(sy * sw + sx).copied().unwrap_or(128) as f32 / 255.0;
+            let px = &rgba[idx * 4..idx * 4 + 4];
+            let r = px[0] as f32 / 255.0;
+            let g = px[1] as f32 / 255.0;
+            let b = px[2] as f32 / 255.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1e-4 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            let is_chrome = shine > 0.72 && max_c > 0.55 && sat < 0.22;
+            let rough = if is_chrome {
+                if enhanced { 0.10 } else { 0.16 }
+            } else {
+                let min_r = if enhanced { 0.14 } else { 0.20 };
+                (0.92 - shine * (0.92 - min_r)).clamp(min_r, 0.95)
+            };
+            let metal = if is_chrome {
+                if enhanced { 0.88 } else { 0.72 }
+            } else {
+                let max_m = if enhanced { 0.58 } else { 0.42 };
+                (0.04 + shine * max_m).clamp(0.04, 0.85)
+            };
+            let oi = idx * 4;
+            out[oi] = 255;
+            out[oi + 1] = (rough * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[oi + 2] = (metal * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[oi + 3] = 255;
+        }
+    }
+    out
+}
+
 pub fn synthesize_metallic_roughness_map(
     width: u32,
     height: u32,
@@ -959,6 +1052,44 @@ mod tests {
         assert!(
             m_chrome > m_paint && m_paint > m_rubber,
             "expected metallic chrome({m_chrome}) > paint({m_paint}) > rubber({m_rubber})"
+        );
+    }
+
+    #[test]
+    fn vehicle_shine_mask_maps_alpha_to_roughness_and_metallic() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut cache = TextureCache::new();
+        let mut images = Assets::<Image>::default();
+        let mr_h = cache
+            .load_metallic_roughness_map(
+                "colightn.tga",
+                TextureRole::VehiclePaint,
+                true,
+                &vfs,
+                &mut images,
+            )
+            .expect(
+                "colightn.tga alpha shine mask must produce a metallic-roughness map in Classic mode",
+            );
+        assert!(cache.paint_shine_masks.contains_key("colightn.tga"));
+        let mr_img = images.get(&mr_h).unwrap();
+        let data = mr_img.data.as_ref().unwrap();
+        let mut min_r = 255u8;
+        let mut max_r = 0u8;
+        for px in data
+            .chunks_exact(4)
+            .take((mr_img.width() * mr_img.height()) as usize)
+        {
+            min_r = min_r.min(px[1]);
+            max_r = max_r.max(px[1]);
+        }
+        assert!(
+            max_r.saturating_sub(min_r) >= 120,
+            "colightn.tga shine mask should strongly separate matte trim from glossy paint: min_r={min_r} max_r={max_r}"
         );
     }
 

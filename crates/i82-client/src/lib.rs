@@ -58,13 +58,13 @@ use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
 use i82_render::texture::TextureCache;
 use i82_render::{
-    AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
-    BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
-    LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode, SbxUvAnim, SkyFollowCamera,
-    SwitchAnimNode, TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
-    VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight,
-    VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade,
-    VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BillboardLightFlare,
+    BreakablePropVisual, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual,
+    HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode,
+    SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
+    VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
+    VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
+    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
@@ -72,7 +72,8 @@ use i82_sim::vehicle::VehicleState;
 use i82_sim::weapons::{HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
 use i82_ui::{
-    DrivingHudPlugin, HudArtwork, HudState, RearViewMirrorCamera, retail_weapon_icon_slot,
+    DrivingHudPlugin, HudArtwork, HudState, RearViewMirrorCamera, WorldNameLabel, WorldNameLabels,
+    ctt_base_label, retail_weapon_icon_slot, world_label_font_size, world_label_team_color,
 };
 use i82_vfs::{LayeredVfs, MemoryOverlayProvider, VfsProvider};
 
@@ -1980,6 +1981,13 @@ pub struct ParticleVfx {
 /// horizontally and must stay rotated 90 degrees relative to the camera each frame.
 #[derive(Component)]
 pub struct RainStreak;
+
+/// Marker for spinning billboard particles (e.g. ejected brass shell casings, R10).
+#[derive(Component)]
+pub struct SpinningParticle {
+    pub rate: f32,
+    pub phase: f32,
+}
 
 #[derive(Component)]
 pub struct ScorchDecalVfx {
@@ -4541,27 +4549,36 @@ pub fn step_simulation_system(
                     if local_handgun(*vehicle_id, sound) && sim_res.handgun.side.is_some() {
                         continue;
                     }
-                    let shooter_rot = sim_res
+                    let (shooter_rot, shooter_vel) = sim_res
                         .session
                         .vehicles
                         .iter()
                         .find(|v| v.id == *vehicle_id)
-                        .map(|v| v.rotation)
-                        .unwrap_or(Quat::IDENTITY);
+                        .map(|v| (v.rotation, v.velocity))
+                        .unwrap_or((Quat::IDENTITY, Vec3::ZERO));
                     match class {
                         WeaponClass::Slug => {
                             sim_res
                                 .pending_muzzle_flashes
                                 .push((*position, shooter_rot, 0));
-                            let s = ((sim_res.session.sim_time * 97.0).sin()) * 0.5 + 0.5;
+                            let s1 = (sim_res.session.sim_time * 97.0).sin();
+                            let s2 = (sim_res.session.sim_time * 173.3).cos();
+                            // R10: rotate shell ejection velocity into vehicle space and inherit
+                            // vehicle velocity, with randomized spin and 1.1s arc lifetime.
+                            let local_eject =
+                                Vec3::new(2.4 + s1 * 1.4, 3.8 + s2.abs() * 1.8, -1.4 + s2 * 0.9);
                             commands.spawn((
                                 ParticleVfx {
-                                    velocity: Vec3::new(2.2 + s * 1.6, 3.8 + s * 1.5, -1.5),
+                                    velocity: shooter_vel + shooter_rot * local_eject,
                                     age: 0.0,
-                                    max_age: 0.65,
+                                    max_age: 1.1,
                                     start_scale: 0.16,
-                                    end_scale: 0.16,
+                                    end_scale: 0.14,
                                     gravity: 19.6,
+                                },
+                                SpinningParticle {
+                                    rate: 11.0 + s1 * 6.5,
+                                    phase: s2 * std::f32::consts::TAU,
                                 },
                                 Mesh3d(vfx_assets.billboard_mesh.clone()),
                                 MeshMaterial3d(vfx_assets.brass_mat.clone()),
@@ -7322,7 +7339,8 @@ pub fn sync_race_checkpoints_system(
 #[allow(clippy::type_complexity)]
 pub fn sync_vehicle_lights_system(
     active_sim: Option<Res<ActiveSim>>,
-    veh_q: Query<(Entity, &SimVehicleVisual)>,
+    cam_q: Query<&GlobalTransform, (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+    veh_q: Query<(Entity, &SimVehicleVisual, &GlobalTransform)>,
     mut brake_light_q: Query<
         (&ChildOf, &mut Visibility),
         (With<VehicleBrakeLight>, Without<VehicleHeadlightFlare>),
@@ -7331,26 +7349,40 @@ pub fn sync_vehicle_lights_system(
         (&ChildOf, &mut Visibility),
         (With<VehicleHeadlightFlare>, Without<VehicleBrakeLight>),
     >,
+    mut billboard_q: Query<
+        (
+            &ChildOf,
+            &BillboardLightFlare,
+            &mut Transform,
+            &GlobalTransform,
+        ),
+        (Without<Camera3d>, Without<SimVehicleVisual>),
+    >,
 ) {
     let Some(sim_res) = active_sim else {
         return;
     };
-    let mut light_map: HashMap<Entity, (bool, bool)> = HashMap::new();
-    for (ent, vis) in &veh_q {
+    let mut light_map: HashMap<Entity, (bool, bool, Quat)> = HashMap::new();
+    for (ent, vis, gtf) in &veh_q {
         if let Some(v) = sim_res
             .session
             .vehicles
             .iter()
             .find(|v| v.id == vis.vehicle_id)
         {
+            let parent_rot = gtf.to_scale_rotation_translation().1;
             light_map.insert(
                 ent,
-                (v.braking && !v.destroyed, v.headlights_on && !v.destroyed),
+                (
+                    v.braking && !v.destroyed,
+                    v.headlights_on && !v.destroyed,
+                    parent_rot,
+                ),
             );
         }
     }
     for (parent, mut vis) in &mut brake_light_q {
-        if let Some(&(braking, _)) = light_map.get(&parent.parent()) {
+        if let Some(&(braking, _, _)) = light_map.get(&parent.parent()) {
             *vis = if braking {
                 Visibility::Inherited
             } else {
@@ -7359,12 +7391,28 @@ pub fn sync_vehicle_lights_system(
         }
     }
     for (parent, mut vis) in &mut flare_q {
-        if let Some(&(_, lights_on)) = light_map.get(&parent.parent()) {
+        if let Some(&(_, lights_on, _)) = light_map.get(&parent.parent()) {
             *vis = if lights_on {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
             };
+        }
+    }
+    // Retail DLL 0x100573c5..0x100575ed (R5): orient vehicle light flares toward the active camera
+    // and hold a subtle distance-scaled screen presence so headlights/taillights read as star flares
+    // from any angle or range.
+    if let Ok(cam_gtf) = cam_q.single() {
+        let (_, cam_rot, cam_pos) = cam_gtf.to_scale_rotation_translation();
+        for (parent, flare, mut tf, gtf) in &mut billboard_q {
+            let parent_rot = light_map
+                .get(&parent.parent())
+                .map(|v| v.2)
+                .unwrap_or(Quat::IDENTITY);
+            tf.rotation = parent_rot.inverse() * cam_rot;
+            let dist = (gtf.translation() - cam_pos).length();
+            let scale = flare.base_scale * (1.0 + dist * 0.022).clamp(1.0, 4.2);
+            tf.scale = Vec3::splat(scale);
         }
     }
 }
@@ -7893,7 +7941,7 @@ pub fn sync_bunker_visuals_system(
         if !bv.rendered_destroyed {
             tf.rotation = Quat::from_rotation_y(yaw);
         }
-        if is_dead && !bv.rendered_destroyed {
+        if is_dead != bv.rendered_destroyed {
             let cache = textures.get_or_insert_with(|| {
                 render_cfg
                     .as_deref()
@@ -7903,6 +7951,11 @@ pub fn sync_bunker_visuals_system(
             let hulk_tf = Transform::from_translation(bv.initial_transform.translation)
                 .with_rotation(Quat::from_rotation_y(yaw))
                 .with_scale(bv.initial_transform.scale);
+            let target_lod = if is_dead {
+                ModelLod::Hulk
+            } else {
+                ModelLod::Lod1
+            };
             commands.entity(entity).despawn();
             if let Ok(vdf_bytes) = vfs.provider.read_bytes(&bv.vdf_file)
                 && let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes))
@@ -7915,7 +7968,7 @@ pub fn sync_bunker_visuals_system(
                     hulk_tf,
                     &vdf,
                     &cdf,
-                    ModelLod::Hulk,
+                    target_lod,
                     vfs.provider.as_ref(),
                     cache,
                     &mut meshes,
@@ -7927,21 +7980,23 @@ pub fn sync_bunker_visuals_system(
                         vdf_file: bv.vdf_file.clone(),
                         cdf_file: bv.cdf_file.clone(),
                         initial_transform: hulk_tf,
-                        rendered_destroyed: true,
+                        rendered_destroyed: is_dead,
                     });
                 }
-                if let Ok(chunks) = spawn_vehicle_chunks(
-                    &mut commands,
-                    sim_res.arena_root,
-                    hulk_tf,
-                    &cdf,
-                    None,
-                    vfs.provider.as_ref(),
-                    cache,
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                ) {
+                if is_dead
+                    && let Ok(chunks) = spawn_vehicle_chunks(
+                        &mut commands,
+                        sim_res.arena_root,
+                        hulk_tf,
+                        &cdf,
+                        None,
+                        vfs.provider.as_ref(),
+                        cache,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    )
+                {
                     let floor_y = sim_res
                         .session
                         .world
@@ -8355,15 +8410,16 @@ pub fn step_flying_debris_system(
             && let (Some(vfx_a), Some(root)) = (vfx.as_deref(), arena_root)
             && t_tick.is_multiple_of(2)
         {
-            let use_fire = debris.age < 2.2 && t_tick.is_multiple_of(4);
+            // R8: taller, denser retail fire & thick black smoke columns trailing flying wreck chunks.
+            let use_fire = debris.age < 4.5 && t_tick.is_multiple_of(4);
             commands.spawn((
                 ParticleVfx {
-                    velocity: Vec3::new(0.0, 2.8, 0.0),
+                    velocity: Vec3::new(0.0, if use_fire { 4.2 } else { 5.0 }, 0.0),
                     age: 0.0,
-                    max_age: 0.9,
-                    start_scale: 0.65,
-                    end_scale: 2.4,
-                    gravity: -1.2,
+                    max_age: if use_fire { 1.65 } else { 2.4 },
+                    start_scale: if use_fire { 1.15 } else { 1.0 },
+                    end_scale: if use_fire { 3.6 } else { 5.2 },
+                    gravity: -1.4,
                 },
                 Mesh3d(vfx_a.billboard_mesh.clone()),
                 MeshMaterial3d(if use_fire {
@@ -8398,6 +8454,115 @@ pub fn step_flying_debris_system(
     }
 }
 
+/// Retail DLL `0x100c08d0` / `0x10096330` / `0x10075f30` (M1): project floating 3D name labels
+/// over multiplayer/melee vehicles, on-foot pedestrians, and Capture the Trout team bases.
+#[allow(clippy::type_complexity)]
+pub fn sync_world_name_labels_system(
+    active_sim: Option<Res<ActiveSim>>,
+    mut world_labels: Option<ResMut<WorldNameLabels>>,
+    cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+) {
+    let Some(wl) = world_labels.as_deref_mut() else {
+        return;
+    };
+    wl.labels.clear();
+    let (Some(sim_res), Ok((camera, cam_gtf))) = (active_sim, cam_q.single()) else {
+        return;
+    };
+    let sim = &sim_res.session;
+    let show_names = sim.mission_runtime.is_none();
+    if !show_names {
+        return;
+    }
+    let cam_pos = cam_gtf.translation();
+    let mut entries: Vec<(f32, WorldNameLabel)> = Vec::new();
+    let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
+    for v in &sim.vehicles {
+        if v.destroyed || !v.occupied || Some(v.id) == local_veh_id {
+            continue;
+        }
+        let name = v.driver_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let world_pt = v.position + Vec3::Y * (v.spec.half_height * 2.0 + 1.55);
+        let dist = (world_pt - cam_pos).length();
+        if dist > 260.0 {
+            continue;
+        }
+        if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
+            && ndc.z > 0.0
+            && ndc.x.abs() <= 0.96
+            && ndc.y.abs() <= 0.92
+        {
+            entries.push((
+                dist,
+                WorldNameLabel {
+                    text: name.to_string(),
+                    screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
+                    color: world_label_team_color(v.team),
+                    font_size: world_label_font_size(dist),
+                },
+            ));
+        }
+    }
+    for rp in &sim.remote_pedestrians {
+        let name = rp.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let world_pt = rp.position + Vec3::Y * 2.45;
+        let dist = (world_pt - cam_pos).length();
+        if dist > 220.0 {
+            continue;
+        }
+        if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
+            && ndc.z > 0.0
+            && ndc.x.abs() <= 0.96
+            && ndc.y.abs() <= 0.92
+        {
+            entries.push((
+                dist,
+                WorldNameLabel {
+                    text: name.to_string(),
+                    screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
+                    color: world_label_team_color(rp.team),
+                    font_size: world_label_font_size(dist),
+                },
+            ));
+        }
+    }
+    if matches!(sim.mode_runtime.mode, GameMode::CaptureTheTrout) {
+        for base in &sim.world.trout_zones {
+            let Some((label_text, color)) = ctt_base_label(base.team) else {
+                continue;
+            };
+            let world_pt = base.position + Vec3::Y * 6.5;
+            let dist = (world_pt - cam_pos).length();
+            if dist > 380.0 {
+                continue;
+            }
+            if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
+                && ndc.z > 0.0
+                && ndc.x.abs() <= 0.96
+                && ndc.y.abs() <= 0.92
+            {
+                entries.push((
+                    dist,
+                    WorldNameLabel {
+                        text: label_text.to_string(),
+                        screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
+                        color,
+                        font_size: world_label_font_size(dist * 0.75),
+                    },
+                ));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    wl.labels = entries.into_iter().take(16).map(|(_, l)| l).collect();
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
@@ -8413,6 +8578,7 @@ pub fn step_vfx_and_extras_system(
             &mut Transform,
             Option<&AnimatedXplna>,
             Option<&RainStreak>,
+            Option<&SpinningParticle>,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
         ),
         Without<ScorchDecalVfx>,
@@ -8466,7 +8632,7 @@ pub fn step_vfx_and_extras_system(
         .ok()
         .map(|(_, gtf)| gtf.to_scale_rotation_translation().1)
         .unwrap_or(Quat::IDENTITY);
-    for (e, mut p, mut tf, is_xplna, is_rain, maybe_mat) in &mut part_q {
+    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_mat) in &mut part_q {
         p.age += dt;
         if p.age >= p.max_age {
             commands.entity(e).despawn();
@@ -8476,6 +8642,8 @@ pub fn step_vfx_and_extras_system(
         tf.translation += p.velocity * dt;
         tf.rotation = if is_rain.is_some() {
             cam_rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+        } else if let Some(sp) = spin {
+            cam_rot * Quat::from_rotation_z(sp.phase + p.age * sp.rate)
         } else {
             cam_rot
         };
@@ -10079,6 +10247,10 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 process_pending_reload.after(handle_viewer_hotkeys),
                 sync_enhanced_camera_fx_system,
             ),
+        )
+        .add_systems(
+            Update,
+            sync_world_name_labels_system.after(camera_controller_system),
         );
     #[cfg(not(target_arch = "wasm32"))]
     i82_audio::register_stereo_audio(&mut app);
@@ -10163,6 +10335,7 @@ mod wasm_entry {
         SetKeybindings(String),
         SetLostFeatures(bool),
         ApplyCheat(String),
+        EndMissionIncomplete,
         SetRearViewMirror(bool),
         SetGraphicsOptions {
             upscale_2x: bool,
@@ -10623,6 +10796,7 @@ mod wasm_entry {
             "wfx_bul1.tga",
             "pfx_acid.tga",
             "litebeam.tga",
+            "hg44sa1.bmp",
             "font.tga",
             "font.met",
             "lfhbrake.tga",
@@ -11077,6 +11251,14 @@ mod wasm_entry {
                     WasmBridgeCmd::ApplyCheat(code) => {
                         if let Some(sim) = active_sim.as_deref_mut() {
                             let _ = sim.session.apply_cheat_code(&code);
+                            drain_immediate_mission_results(&mut sim.session);
+                        }
+                    }
+                    WasmBridgeCmd::EndMissionIncomplete => {
+                        if let Some(sim) = active_sim.as_deref_mut()
+                            && sim.session.end_mission_incomplete()
+                        {
+                            drain_immediate_mission_results(&mut sim.session);
                         }
                     }
                     WasmBridgeCmd::SetRearViewMirror(enabled) => mirror.0 = enabled,
@@ -12264,11 +12446,34 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::SetLostFeatures(enabled));
     }
 
+    fn drain_immediate_mission_results(session: &mut SimSession) {
+        let mut remaining = Vec::with_capacity(session.events.len());
+        for ev in session.events.drain(..) {
+            if let SimEvent::MissionResult { succeeded, quip } = ev {
+                let q_json = match quip {
+                    Some(q) => format!("\"{}\"", q.replace('\\', "\\\\").replace('"', "\\\"")),
+                    None => "null".to_string(),
+                };
+                queue_outbound_mp_json(format!(
+                    "{{\"type\":\"mission_result\",\"succeeded\":{succeeded},\"quip\":{q_json}}}"
+                ));
+            } else {
+                remaining.push(ev);
+            }
+        }
+        session.events = remaining;
+    }
+
     #[wasm_bindgen]
     pub fn apply_cheat_code(code: &str) -> String {
         let norm = code.trim().to_ascii_uppercase();
         push_bridge_cmd(WasmBridgeCmd::ApplyCheat(norm.clone()));
         format!("DLL cheat [{norm}] queued!")
+    }
+
+    #[wasm_bindgen]
+    pub fn end_mission_incomplete() {
+        push_bridge_cmd(WasmBridgeCmd::EndMissionIncomplete);
     }
 
     #[wasm_bindgen]
@@ -12925,6 +13130,10 @@ mod wasm_entry {
                 process_pending_reload.after(handle_viewer_hotkeys),
                 sync_enhanced_camera_fx_system,
             ),
+        )
+        .add_systems(
+            Update,
+            sync_world_name_labels_system.after(camera_controller_system),
         );
         app.run();
     }

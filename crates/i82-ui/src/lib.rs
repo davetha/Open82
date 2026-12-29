@@ -18,6 +18,7 @@ const MAP_MARGIN_COMPRESSION_PX: f32 = 13.0;
 const MAX_WEAPON_ROWS: usize = 8;
 const MAX_SPECIAL_ROWS: usize = 5;
 const MAX_SHIELD_SLOTS: usize = 6;
+const MAX_WORLD_LABELS: usize = 16;
 
 #[derive(Resource, Default, Clone)]
 pub struct HudArtwork {
@@ -40,6 +41,8 @@ pub struct HudArtwork {
     pub paint_splat: Option<Handle<Image>>,
     pub trout_icon: Option<Handle<Image>>,
     pub bitmap_font_image: Option<Handle<Image>>,
+    /// Decoded top-origin 256×256 RGBA bytes of retail `font.tga` for `font.met` HUD rasterization (H1/M1).
+    pub bitmap_font_rgba: Option<Vec<u8>>,
     pub bitmap_font_metrics: Option<BitmapFontMetrics>,
     pub digits: [Option<Handle<Image>>; 10],
     pub internal_icons: [Option<Handle<Image>>; 4],
@@ -380,6 +383,13 @@ impl HudArtwork {
 
         let gauge_dial = load_ui_image("zlogtmtr.tga", vfs, images, false);
 
+        let bitmap_font_rgba = vfs
+            .read_bytes("font.tga")
+            .ok()
+            .and_then(|b| decode_tga(&b).ok())
+            .filter(|img| img.width == 256 && img.height == 256 && img.rgba8.len() == 256 * 256 * 4)
+            .map(|img| img.rgba8);
+
         Self {
             loaded_level: stem,
             radar_map,
@@ -405,6 +415,7 @@ impl HudArtwork {
                 .or_else(|| load_ui_image("paintdmg.tga", vfs, images, false)),
             trout_icon: load_ui_image("trout.tga", vfs, images, false),
             bitmap_font_image: load_ui_image("font.tga", vfs, images, false),
+            bitmap_font_rgba,
             bitmap_font_metrics: vfs
                 .read_bytes("font.met")
                 .ok()
@@ -436,6 +447,158 @@ impl HudArtwork {
     }
 }
 
+/// A single projected world-space floating label for multiplayer/melee cars, pedestrians,
+/// and Capture the Trout bases (retail DLL `0x100c08d0`, `0x10096330`, `0x10075f30`).
+#[derive(Clone, Debug)]
+pub struct WorldNameLabel {
+    pub text: String,
+    pub screen_norm: [f32; 2],
+    pub color: Color,
+    pub font_size: f32,
+}
+
+#[derive(Resource, Default, Clone)]
+pub struct WorldNameLabels {
+    pub labels: Vec<WorldNameLabel>,
+}
+
+#[derive(Resource, Default)]
+struct BitmapFontLineCache {
+    entries: HashMap<String, (Handle<Image>, f32, f32)>,
+}
+
+/// Retail distance-scaled floating label height (approximating DLL `0x100c0b5d..0x100c0b73` clamp).
+pub fn world_label_font_size(distance_m: f32) -> f32 {
+    let d = distance_m.clamp(12.0, 220.0);
+    let t = (d - 12.0) / (220.0 - 12.0);
+    (17.0 - t * 6.5).clamp(10.5, 17.0)
+}
+
+/// Retail `simtext.txt` #64–#67 Capture the Trout base label & team color (`0x10075f30`).
+pub fn ctt_base_label(team: i32) -> Option<(&'static str, Color)> {
+    match team {
+        1 => Some(("Blue Base", Color::srgb(0.32, 0.72, 1.0))),
+        2 => Some(("Red Base", Color::srgb(1.0, 0.36, 0.32))),
+        3 => Some(("Gold Base", Color::srgb(1.0, 0.86, 0.24))),
+        4 => Some(("Grey Base", Color::srgb(0.82, 0.84, 0.88))),
+        _ => None,
+    }
+}
+
+/// Team tint color for floating vehicle/pedestrian name labels (`0x100c08d0`).
+pub fn world_label_team_color(team: i32) -> Color {
+    match team {
+        1 => Color::srgb(0.36, 0.78, 1.0),
+        2 => Color::srgb(1.0, 0.40, 0.34),
+        3 => Color::srgb(1.0, 0.86, 0.26),
+        4 => Color::srgb(0.84, 0.86, 0.90),
+        _ => Color::srgb(0.42, 1.0, 0.52),
+    }
+}
+
+/// Rasterize one line of ASCII text using the retail 1999 `font.tga` (256×256 top-origin RGBA)
+/// and `font.met` metrics (`0x10142e9a`), adding a crisp 1px dark drop shadow.
+/// Returns `(Image, width_px, height_px)`.
+pub fn rasterize_retail_font_line(
+    text: &str,
+    metrics: &BitmapFontMetrics,
+    atlas_rgba: &[u8],
+) -> Option<(Image, f32, f32)> {
+    if atlas_rgba.len() != 256 * 256 * 4 {
+        return None;
+    }
+    let clean = sanitize_hud_ascii(text);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut total_w = 2.0_f32;
+    for &b in trimmed.as_bytes() {
+        let adv = metrics.glyph(b).map(|g| g.width.max(3.0)).unwrap_or(6.0);
+        total_w += adv;
+    }
+    let out_w = (total_w.ceil() as usize).clamp(4, 1024);
+    let out_h: usize = 18;
+    let mut buf = vec![0u8; out_w * out_h * 4];
+
+    let mut cursor_x = 1.0_f32;
+    for &b in trimmed.as_bytes() {
+        let Some(g) = metrics.glyph(b) else {
+            cursor_x += 6.0;
+            continue;
+        };
+        let adv = g.width.max(3.0);
+        if b != b' ' {
+            // Verified empirically against retail `font.tga`: `font.met` v0..v1 map directly to
+            // top-origin RGBA rows (`'A'` is at v=[0.6875, 0.75] -> rows 176..191, upright).
+            let sx0 = ((g.u0 * 256.0).floor() as i32).clamp(0, 255) as usize;
+            let sy0 = ((g.v0 * 256.0).floor() as i32).clamp(0, 255) as usize;
+            let sx1 = ((g.u1 * 256.0).ceil() as i32).clamp(0, 256) as usize;
+            let sy1 = ((g.v1 * 256.0).ceil() as i32).clamp(0, 256) as usize;
+            let gw = sx1.saturating_sub(sx0).min(16);
+            let gh = sy1.saturating_sub(sy0).min(16);
+            let base_x = (cursor_x + g.x_offset.clamp(-2.0, 2.0)).round() as i32;
+            for py in 0..gh {
+                let dy = py + 1;
+                if dy >= out_h {
+                    break;
+                }
+                for px in 0..gw {
+                    let dx = base_x + px as i32;
+                    if dx < 0 || (dx as usize) >= out_w {
+                        continue;
+                    }
+                    let src_off = ((sy0 + py) * 256 + (sx0 + px)) * 4;
+                    let r = atlas_rgba[src_off];
+                    let gr = atlas_rgba[src_off + 1];
+                    let bl = atlas_rgba[src_off + 2];
+                    let a = atlas_rgba[src_off + 3];
+                    let lum = r.max(gr).max(bl);
+                    let alpha = a.min(lum);
+                    if alpha < 16 {
+                        continue;
+                    }
+                    // 1px dark drop shadow at (dx+1, dy+1)
+                    let sh_x = (dx as usize) + 1;
+                    let sh_y = dy + 1;
+                    if sh_x < out_w && sh_y < out_h {
+                        let sh_off = (sh_y * out_w + sh_x) * 4;
+                        let sh_a = ((alpha as u16 * 210) / 255) as u8;
+                        if buf[sh_off + 3] < sh_a {
+                            buf[sh_off] = 0;
+                            buf[sh_off + 1] = 0;
+                            buf[sh_off + 2] = 0;
+                            buf[sh_off + 3] = sh_a;
+                        }
+                    }
+                    let dst_off = (dy * out_w + dx as usize) * 4;
+                    // Pure white glyph so ImageNode::color tints cleanly to any HUD/team color.
+                    buf[dst_off] = 255;
+                    buf[dst_off + 1] = 255;
+                    buf[dst_off + 2] = 255;
+                    buf[dst_off + 3] = buf[dst_off + 3].max(alpha);
+                }
+            }
+        }
+        cursor_x += adv;
+    }
+
+    let mut image = Image::new(
+        Extent3d {
+            width: out_w as u32,
+            height: out_h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        buf,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = bevy::image::ImageSampler::nearest();
+    Some((image, out_w as f32, out_h as f32))
+}
+
 #[derive(Resource, Clone)]
 pub struct HudState {
     pub snapshot: HudSnapshot,
@@ -461,12 +624,17 @@ pub struct DrivingHudPlugin;
 impl Plugin for DrivingHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudArtwork>()
+            .init_resource::<WorldNameLabels>()
+            .init_resource::<BitmapFontLineCache>()
             .add_systems(Startup, setup_driving_hud_system)
             .add_systems(
                 PostUpdate,
                 (
                     update_driving_hud_panels_and_bars,
                     update_driving_hud_images_and_radar,
+                    sync_retail_bitmap_hud_system
+                        .after(update_driving_hud_panels_and_bars)
+                        .after(update_driving_hud_images_and_radar),
                     sync_cockpit_duplicate_visibility,
                     sync_shield_hud_icons_system,
                     sync_compact_hud_scale_system,
@@ -749,6 +917,21 @@ struct TargetOverheadBox;
 
 #[derive(Component)]
 struct LockOnContainer;
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+enum HudBitmapBanner {
+    FeedTop,
+    ModeSub,
+}
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct HudWorldLabelRoot(usize);
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct HudWorldLabelImage(usize);
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct HudWorldLabelText(usize);
 
 #[derive(Component)]
 struct TimerBadgePanel;
@@ -1117,6 +1300,14 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             },
             children![
                 (
+                    HudBitmapBanner::FeedTop,
+                    ImageNode::default(),
+                    Node {
+                        display: Display::None,
+                        ..default()
+                    },
+                ),
+                (
                     HudTextRole::FeedTop,
                     Text::new(""),
                     TextFont {
@@ -1148,6 +1339,14 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                             Node {
                                 width: Val::Px(13.0),
                                 height: Val::Px(13.0),
+                                display: Display::None,
+                                ..default()
+                            },
+                        ),
+                        (
+                            HudBitmapBanner::ModeSub,
+                            ImageNode::default(),
+                            Node {
                                 display: Display::None,
                                 ..default()
                             },
@@ -2322,7 +2521,237 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         )],
     ));
 
+    // Retail DLL 0x100c08d0 / 0x10096330 / 0x10075f30 (M1): pooled floating 3D world name labels
+    // over multiplayer/melee cars, pedestrians, and Capture the Trout bases.
+    for idx in 0..MAX_WORLD_LABELS {
+        commands.spawn((
+            ChildOf(root),
+            HudWorldLabelRoot(idx),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                top: Val::Percent(50.0),
+                display: Display::None,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            children![
+                (
+                    HudWorldLabelImage(idx),
+                    ImageNode::default(),
+                    Node {
+                        display: Display::None,
+                        ..default()
+                    },
+                ),
+                (
+                    HudWorldLabelText(idx),
+                    Text::new(""),
+                    TextFont {
+                        font_size: FontSize::Px(13.0),
+                        ..default()
+                    },
+                    TextLayout::no_wrap(),
+                    TextColor(Color::WHITE),
+                    TextShadow {
+                        offset: Vec2::new(1.0, 1.0),
+                        color: Color::srgba(0.0, 0.0, 0.0, 0.92),
+                    },
+                    Node {
+                        display: Display::None,
+                        ..default()
+                    },
+                ),
+            ],
+        ));
+    }
+
     root
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_retail_bitmap_hud_system(
+    state: Option<Res<HudState>>,
+    art: Res<HudArtwork>,
+    world_labels: Res<WorldNameLabels>,
+    mut cache: ResMut<BitmapFontLineCache>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    mut banner_text_q: Query<
+        (&HudTextRole, &Text, &TextColor, &mut Node),
+        (
+            Without<HudBitmapBanner>,
+            Without<HudWorldLabelRoot>,
+            Without<HudWorldLabelImage>,
+            Without<HudWorldLabelText>,
+        ),
+    >,
+    mut banner_img_q: Query<
+        (&HudBitmapBanner, &mut ImageNode, &mut Node),
+        (
+            Without<HudTextRole>,
+            Without<HudWorldLabelRoot>,
+            Without<HudWorldLabelImage>,
+            Without<HudWorldLabelText>,
+        ),
+    >,
+    mut wl_root_q: Query<
+        (&HudWorldLabelRoot, &mut Node),
+        (
+            Without<HudTextRole>,
+            Without<HudBitmapBanner>,
+            Without<HudWorldLabelImage>,
+            Without<HudWorldLabelText>,
+        ),
+    >,
+    mut wl_img_q: Query<
+        (&HudWorldLabelImage, &mut ImageNode, &mut Node),
+        (
+            Without<HudTextRole>,
+            Without<HudBitmapBanner>,
+            Without<HudWorldLabelRoot>,
+            Without<HudWorldLabelText>,
+        ),
+    >,
+    mut wl_txt_q: Query<
+        (
+            &HudWorldLabelText,
+            &mut Text,
+            &mut TextColor,
+            &mut TextFont,
+            &mut Node,
+        ),
+        (
+            Without<HudTextRole>,
+            Without<HudBitmapBanner>,
+            Without<HudWorldLabelRoot>,
+            Without<HudWorldLabelImage>,
+        ),
+    >,
+) {
+    let Some(state) = state else {
+        return;
+    };
+    let font_ready =
+        images.is_some() && art.bitmap_font_rgba.is_some() && art.bitmap_font_metrics.is_some();
+
+    let mut get_or_rasterize = |line: &str| -> Option<(Handle<Image>, f32, f32)> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(hit) = cache.entries.get(trimmed) {
+            return Some(hit.clone());
+        }
+        let images = images.as_deref_mut()?;
+        let metrics = art.bitmap_font_metrics.as_ref()?;
+        let atlas = art.bitmap_font_rgba.as_deref()?;
+        let (img, w, h) = rasterize_retail_font_line(trimmed, metrics, atlas)?;
+        if cache.entries.len() >= 160 {
+            cache.entries.clear();
+        }
+        let handle = images.add(img);
+        cache
+            .entries
+            .insert(trimmed.to_string(), (handle.clone(), w, h));
+        Some((handle, w, h))
+    };
+
+    // H1: render FeedTop & ModeSub banners with the real 1999 font.tga + font.met bitmap font
+    // whenever loaded, keeping fallback Text only when font assets are absent.
+    let mut feed_top_val: Option<(String, Color)> = None;
+    let mut mode_sub_val: Option<(String, Color)> = None;
+    for (role, text, color, mut node) in &mut banner_text_q {
+        match role {
+            HudTextRole::FeedTop => {
+                feed_top_val = Some((text.0.clone(), color.0));
+                node.display = if font_ready {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            HudTextRole::ModeSub => {
+                mode_sub_val = Some((text.0.clone(), color.0));
+                node.display = if font_ready {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            _ => {}
+        }
+    }
+    for (kind, mut img_node, mut node) in &mut banner_img_q {
+        let (raw, tint, scale) = match kind {
+            HudBitmapBanner::FeedTop => (
+                feed_top_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
+                feed_top_val.as_ref().map(|v| v.1).unwrap_or(Color::WHITE),
+                1.05_f32,
+            ),
+            HudBitmapBanner::ModeSub => (
+                mode_sub_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
+                mode_sub_val
+                    .as_ref()
+                    .map(|v| v.1)
+                    .unwrap_or(Color::srgba(0.75, 0.98, 0.80, 0.88)),
+                0.86_f32,
+            ),
+        };
+        if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw) {
+            img_node.image = handle;
+            img_node.color = tint;
+            node.width = Val::Px(w * scale);
+            node.height = Val::Px(h * scale);
+            node.display = Display::Flex;
+        } else {
+            node.display = Display::None;
+        }
+    }
+
+    // M1: update pooled floating world-space name labels for cars, pedestrians, and CTT bases.
+    let show_world = state.visible && !state.show_scoreboard;
+    for (HudWorldLabelRoot(idx), mut node) in &mut wl_root_q {
+        if show_world && let Some(lbl) = world_labels.labels.get(*idx) {
+            node.left = Val::Percent((lbl.screen_norm[0] * 100.0).clamp(2.0, 96.0));
+            node.top = Val::Percent((lbl.screen_norm[1] * 100.0).clamp(2.0, 94.0));
+            node.display = Display::Flex;
+        } else {
+            node.display = Display::None;
+        }
+    }
+    for (HudWorldLabelImage(idx), mut img_node, mut node) in &mut wl_img_q {
+        if show_world
+            && font_ready
+            && let Some(lbl) = world_labels.labels.get(*idx)
+            && let Some((handle, w, h)) = get_or_rasterize(&lbl.text)
+        {
+            let scale = (lbl.font_size / 16.0).clamp(0.62, 1.15);
+            let sw = w * scale;
+            let sh = h * scale;
+            img_node.image = handle;
+            img_node.color = lbl.color;
+            node.width = Val::Px(sw);
+            node.height = Val::Px(sh);
+            node.margin = UiRect::left(Val::Px(-sw * 0.5));
+            node.display = Display::Flex;
+        } else {
+            node.display = Display::None;
+        }
+    }
+    for (HudWorldLabelText(idx), mut text, mut color, mut font, mut node) in &mut wl_txt_q {
+        if show_world
+            && !font_ready
+            && let Some(lbl) = world_labels.labels.get(*idx)
+        {
+            text.0 = sanitize_hud_ascii(&lbl.text);
+            color.0 = lbl.color;
+            font.font_size = FontSize::Px(lbl.font_size);
+            node.display = Display::Flex;
+        } else {
+            node.display = Display::None;
+        }
+    }
 }
 
 fn scoreboard_vehicle_label<'a>(snap: &HudSnapshot, row: &'a i82_sim::modes::ScoreRow) -> &'a str {
@@ -5092,5 +5521,40 @@ mod tests {
             .ignition_delay = 0.0;
         app.update();
         assert_eq!(caption(&mut app).0, "ENG\nOFF");
+    }
+
+    #[test]
+    fn wave141_retail_font_rasterizer_and_world_name_labels() {
+        assert_eq!(ctt_base_label(1).map(|(s, _)| s), Some("Blue Base"));
+        assert_eq!(ctt_base_label(2).map(|(s, _)| s), Some("Red Base"));
+        assert_eq!(ctt_base_label(3).map(|(s, _)| s), Some("Gold Base"));
+        assert_eq!(ctt_base_label(4).map(|(s, _)| s), Some("Grey Base"));
+        assert!(ctt_base_label(0).is_none());
+        assert!(world_label_font_size(20.0) > world_label_font_size(180.0));
+
+        let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).unwrap();
+        let metrics = BitmapFontMetrics::parse(&vfs.read_bytes("font.met").unwrap()).unwrap();
+        let font_tga = decode_tga(&vfs.read_bytes("font.tga").unwrap()).unwrap();
+        let (img, w, h) =
+            rasterize_retail_font_line("A", &metrics, &font_tga.rgba8).expect("rasterize 'A'");
+        assert!(w >= 10.0 && h == 18.0);
+        let data = img.data.as_ref().expect("rgba bytes");
+        // Verify top apex of upright 'A' has opaque white pixels (rows 3..5), proving top-origin V.
+        let iw = w as usize;
+        let top_white = (2..6)
+            .flat_map(|y| (0..iw).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let o = (y * iw + x) * 4;
+                data[o] == 255 && data[o + 3] > 128
+            })
+            .count();
+        assert!(
+            top_white >= 4,
+            "expected upright 'A' apex white pixels in rows 2..6, got {top_white}"
+        );
     }
 }

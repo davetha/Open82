@@ -2370,7 +2370,15 @@ impl ProjectileWorld<'_> {
         if shot.cosmetic {
             return;
         }
+        // Include BUNK impacts in the firing-identity snapshot before
+        // retiring the projectile, even after its launcher changes hands.
         if let Some(rt) = mission {
+            if shot.class != WeaponClass::AcidThrower
+                && let Some((position, prop)) = impact
+                && (prop.is_none() || shot.splash_radius > 0.)
+            {
+                rt.hit_artillery(world, shot, position, events);
+            }
             rt.finish_shot(shot, events, first);
         }
         // 0x1019ea12..0x1019ea71 damages VHCL only.
@@ -2384,11 +2392,6 @@ impl ProjectileWorld<'_> {
         // at hit +0x24. 0x1019eff1 and 0x101c4108 forward it unchanged.
         if let Some((id, normal)) = prop {
             world.damage_direct_prop(id, shot.class.contact_damage(shot.damage), normal, events);
-        }
-        if (prop.is_none() || shot.splash_radius > 0.)
-            && let Some(rt) = mission
-        {
-            rt.hit_artillery(world, shot, position, events);
         }
         if shot.splash_radius > 0. {
             // As for vehicles, only IRMS supplies a null exclusion.
@@ -2818,7 +2821,9 @@ fn detonate(
                 weapon_class: class,
             });
             if killed {
-                death_blasts.push((v_splash.position, Some(howner)));
+                if !v_splash.spec.is_bunker() {
+                    death_blasts.push((v_splash.position, Some(howner)));
+                }
                 events.push(SimEvent::VehicleDestroyed {
                     target_id: v_splash.id,
                     attacker_id: Some(howner),
@@ -3057,7 +3062,9 @@ pub(crate) fn death_blast(
                     weapon_class: WeaponClass::Rocket,
                 });
                 if killed {
-                    queue.push((veh.position, att));
+                    if !veh.spec.is_bunker() {
+                        queue.push((veh.position, att));
+                    }
                     events.push(SimEvent::VehicleDestroyed {
                         target_id: veh.id,
                         attacker_id: att,
@@ -3316,7 +3323,9 @@ pub(crate) fn apply_projectile_hit(
             weapon_class: proj.class,
         });
         if killed {
-            death_blasts.push(veh.position);
+            if !veh.spec.is_bunker() {
+                death_blasts.push(veh.position);
+            }
             events.push(SimEvent::VehicleDestroyed {
                 target_id: veh.id,
                 attacker_id: Some(proj.owner_vehicle_id),

@@ -652,6 +652,7 @@ fn wave75_delayed_splash() {
 }
 
 pub(super) fn assert_clean(sim: &mut SimSession, shots: &[u64], subjects: [i32; 3]) {
+    let sources = subjects.map(|id| [query(sim, "whoShot", id), query(sim, "whoAttacked", id)]);
     for _ in 0..20 {
         sim.step(FIXED_DT, &PlayerCommand::default());
         let rt = sim.mission_runtime.as_ref().unwrap();
@@ -666,9 +667,9 @@ pub(super) fn assert_clean(sim: &mut SimSession, shots: &[u64], subjects: [i32; 
                 .iter()
                 .any(|e| matches!(e, SimEvent::MissionObjective { index: 99, .. }))
         );
-        for id in subjects {
-            assert_eq!(query(sim, "whoShot", id), -1);
-            assert_eq!(query(sim, "whoAttacked", id), -1);
+        for (id, [shot, attacked]) in subjects.into_iter().zip(sources) {
+            assert_eq!(query(sim, "whoShot", id), shot);
+            assert_eq!(query(sim, "whoAttacked", id), attacked);
         }
     }
 }

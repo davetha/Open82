@@ -344,6 +344,15 @@ fn extract_sbx_weapon_hardpoints(model: &SbxModel) -> Vec<(String, Vec3)> {
 }
 
 impl VehiclePhysicsSpec {
+    // Both hidden aircraft VDFs are Bunker_Object. Their locomotion
+    // differs from static emplacements, but the dispatch table is BUNK.
+    pub(crate) fn is_bunker(&self) -> bool {
+        matches!(
+            self.locomotion,
+            ChassisLocomotion::TurretBunker | ChassisLocomotion::HoverAircraft
+        )
+    }
+
     // 0x10058adf..0x10058cc1. The lower plane replaces the model's
     // minimum Y before applying the CDF bottom offset.
     fn contact_bounds(&self) -> (Vec3, Vec3) {
@@ -475,9 +484,17 @@ impl VehiclePhysicsSpec {
         // CDF initializes the pool (0x1006db00). VDF Armor adds to it
         // (0x1005cc2d -> 0x1006db30). The seven shield names at
         // 0x1005d11c..0x1005d232 do not include the garage Armor tile.
-        let max_armor =
-            (cdf.chassis.armor as f32 + vdf.armor.unwrap_or_default() as f32).max(2000.);
-        let max_internal = cdf.chassis.internal.max(2000) as f32;
+        // BUNK calls the same setters at 0x1004e79f/0x1004e7d7 and
+        // adder at 0x1004dd57. None imposes a minimum hit point pool.
+        let max_armor = cdf.chassis.armor as f32 + vdf.armor.unwrap_or_default() as f32;
+        // Internal is an unmodeled VDF key in the shared parser. Both
+        // 0x1004dd8f and 0x1005cc65 add it to the current maximum.
+        let max_internal = vdf
+            .extra_fields
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("Internal"))
+            .filter_map(|(_, value)| value.parse::<i32>().ok())
+            .fold(cdf.chassis.internal as f32, |hp, delta| hp + delta as f32);
 
         let (
             wheel_offsets,
@@ -505,6 +522,19 @@ impl VehiclePhysicsSpec {
                 Vec3::new(0.35, 1.65, 1.85),
                 Vec3::new(1.55, 0.0, -0.3),
             ));
+        // BUNK initializes +0x350 before loading its model and only copies
+        // H_PED's local translation if found (0x1004c2f7, 0x1004c51a).
+        let ped_door_local = match locomotion {
+            ChassisLocomotion::TurretBunker | ChassisLocomotion::HoverAircraft => sbx
+                .and_then(|model| {
+                    model
+                        .find_node("H_PED")
+                        .map(|i| model.nodes[i].local_transform[3])
+                })
+                .map(|[x, y, z, _]| Vec3::new(x, y, z))
+                .unwrap_or(Vec3::new(0.4, 0.1, -4.5)),
+            _ => ped_door_local,
+        };
         let weapon_hardpoints = sbx.map(extract_sbx_weapon_hardpoints).unwrap_or_default();
         if robot && sbx.is_none() {
             bbox_min = Vec3::new(-3.0, 0.0, -2.7);
@@ -1827,6 +1857,11 @@ impl VehicleState {
         // without clamping. Overkill crosses signed bands before death.
         if amount <= self.armor {
             self.armor -= amount;
+            // Both branches converge at the internal check (0x100794b4).
+            if self.internal <= 0. {
+                self.destroy();
+                return true;
+            }
             return false;
         }
         self.internal -= amount - self.armor;

@@ -46,6 +46,9 @@ body {
 }
 #bar-body { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; }
 body.bar-collapsed #bar-body { display: none; }
+/* Retail U1: live gameplay runs full-screen without the web toolbar covering the top of the HUD.
+   Pressing [Esc] opens the DynaDyne 8200 menu and reveals the toolbar automatically. */
+body.in-game .topbar { display: none; }
 .brand {
   margin: 0 4px 0 2px;
   font-size: 14px;
@@ -1772,22 +1775,17 @@ body.touch-hud-active .ingame-chat {
                 <div style="color:var(--amber);font:600 10px var(--mono);letter-spacing:0.06em;margin-bottom:5px;">VEHICLE RESTRICTIONS (EDITGAME.LDL)</div>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
                   <div class="dd-form-row" style="margin-bottom:4px;">
-                    <label for="host-max-value">Max Cost ($)</label>
-                    <select id="host-max-value">
-                      <option value="0" selected>Unlimited</option>
-                      <option value="6000">$6,000</option>
-                      <option value="10000">$10,000</option>
-                      <option value="18000">$18,000</option>
-                    </select>
+                    <label for="host-max-value">Max Cost (0 = Unlim, $4k&ndash;$80k)</label>
+                    <input id="host-max-value" type="number" min="0" max="80000" step="500" value="0" placeholder="0 = Unlimited">
                   </div>
                   <div class="dd-form-row" style="margin-bottom:4px;">
                     <label for="host-max-weight">Max Weight Class</label>
                     <select id="host-max-weight">
-                      <option value="any" selected>Any</option>
-                      <option value="light">Light</option>
+                      <option value="any" selected>No Limit</option>
+                      <option value="light">Small</option>
                       <option value="medium">Medium</option>
-                      <option value="heavy">Heavy</option>
-                      <option value="bus">Super Heavy / Bus</option>
+                      <option value="heavy">Large</option>
+                      <option value="bus">Other (Bus / Truck)</option>
                     </select>
                   </div>
                 </div>
@@ -1830,14 +1828,8 @@ body.touch-hud-active .ingame-chat {
                   </select>
                 </div>
                 <div class="dd-form-row">
-                  <label for="host-time-limit">Time Limit</label>
-                  <select id="host-time-limit">
-                    <option value="0" selected>Unlimited</option>
-                    <option value="5">5 Minutes</option>
-                    <option value="10">10 Minutes</option>
-                    <option value="15">15 Minutes</option>
-                    <option value="30">30 Minutes</option>
-                  </select>
+                  <label for="host-time-limit">Time Limit (0 = Unlim, 1&ndash;999m)</label>
+                  <input id="host-time-limit" type="number" min="0" max="999" value="0" placeholder="0 = Unlimited">
                 </div>
               </div>
               <div class="dd-ai-controls">
@@ -2234,9 +2226,12 @@ body.touch-hud-active .ingame-chat {
               </div>
             </div>
             <div id="opt-kb-bay" class="dd-bay" style="font:11.5px/1.5 var(--mono);color:#c7d8e8;display:flex;flex-direction:column;gap:6px;min-height:0;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
                 <span style="color:var(--amber);font-weight:700;">KEY CONFIGURATION (I82.LDL)</span>
-                <button id="opt-kb-reset" class="dd-mp-stage-btn" type="button" style="height:22px;font-size:10px;">Reset 1999 Defaults</button>
+                <div style="display:flex;gap:4px;">
+                  <button id="opt-kb-reset-wasd" class="dd-mp-stage-btn" type="button" style="height:22px;font-size:10px;">Modern WASD</button>
+                  <button id="opt-kb-reset" class="dd-mp-stage-btn" type="button" style="height:22px;font-size:10px;">1999 Retail (Numpad)</button>
+                </div>
               </div>
               <div id="opt-kb-status" style="font-size:10.5px;color:#9ce6b0;">Click any binding to remap. 1&ndash;6 Weapons, 7&ndash;0/&minus; Specials, X Exit/Switch, PgDn/End Chat, Arrow keys &amp; F1&ndash;F7 stay active.</div>
               <div id="opt-kb-list" style="flex:1;overflow-y:auto;display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;min-height:0;"></div>

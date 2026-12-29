@@ -318,7 +318,7 @@ fn wave77_t17_three_shooters() {
             }
             for id in [user, bronco] {
                 for builtin in ["whoShot", "whoAttacked"] {
-                    assert_eq!(query(&mut sim, builtin, id), actors[order[0]]);
+                    assert_eq!(query(&mut sim, builtin, id), actors[order[2]]);
                 }
             }
             assert_clean(&mut sim, &ids, [user, bronco, old]);

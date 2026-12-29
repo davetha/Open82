@@ -109,6 +109,13 @@ impl ArtilleryAim {
 }
 
 impl Artillery {
+    fn retire(&mut self, world: &mut SimWorld) {
+        self.enabled = false;
+        self.guard_target = None;
+        self.burst_end = 0.;
+        world.bunker_colliders.remove(&self.owner_id());
+    }
+
     pub fn is_dead(&self) -> bool {
         self.shooter.destroyed
     }
@@ -256,8 +263,19 @@ struct AttackFlags {
     attacked: bool,
 }
 
+// 0x10026ba0..0x10026bf3 read these independently of the timestamps.
+// Keep the last writer for each field, even after an is* consumes a hit.
+#[derive(Debug, Default, Clone)]
+struct AttackSources {
+    shot: Option<i32>,
+    ram: Option<i32>,
+    attacked: Option<i32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MissionRuntime {
+    attack_sources: BTreeMap<i32, AttackSources>,
+    regen_available: [bool; 8],
     attacks: [BTreeMap<i32, AttackFlags>; 2],
     pub(crate) at_follow: BTreeSet<u32>,
     script: SlcScript,
@@ -307,6 +325,7 @@ pub struct MissionRuntime {
     cb_remaining_secs: f32,
     rng_state: u32,
     ending: Option<MissionEnding>,
+    pub(crate) result_labels: [String; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +377,8 @@ impl MissionRuntime {
             aggression: HashMap::new(),
             actor_orders: HashMap::new(),
             attacks: Default::default(),
+            attack_sources: BTreeMap::new(),
+            regen_available: [false; 8],
             at_follow: BTreeSet::new(),
             routes: HashMap::new(),
             invincible_actors: BTreeSet::new(),
@@ -392,6 +413,8 @@ impl MissionRuntime {
             cb_remaining_secs: 0.0,
             rng_state: 0x51a7_1982,
             ending: None,
+            // Archive-backed sessions replace these standalone VM fallbacks.
+            result_labels: ["MISSION FAILED".into(), "MISSION ACCOMPLISHED!".into()],
         }
     }
 
@@ -519,7 +542,7 @@ impl MissionRuntime {
                     crate::load_vehicle_spec_and_loadout(&file, vfs, catalog, false)
                 });
                 let position = Vec3::from_array(obj.position);
-                let shooter = VehicleState::spawn(
+                let mut shooter = VehicleState::spawn(
                     crate::world::bunker_id(placement),
                     obj.team,
                     driver,
@@ -529,6 +552,7 @@ impl MissionRuntime {
                     position,
                     crate::placement_rotation(obj),
                 );
+                shooter.mission_driver = Some(driver.clone());
                 // 0x1004c39b..0x1004c405 constructor defaults.
                 self.artillery.insert(
                     id as i32,
@@ -552,6 +576,13 @@ impl MissionRuntime {
         }
     }
 
+    pub(crate) fn bunker_shooter(&self, owner: u32) -> Option<&VehicleState> {
+        self.artillery
+            .values()
+            .find(|gun| gun.owner_id() == owner)
+            .map(|gun| &gun.shooter)
+    }
+
     pub(crate) fn bunker_visual_states(&self) -> Vec<(u32, f32, bool)> {
         self.artillery
             .values()
@@ -569,7 +600,10 @@ impl MissionRuntime {
     pub(crate) fn remember_shot(&mut self, shot: &Projectile, vehicles: &[VehicleState]) {
         if !shot.cosmetic
             && !self.projectile_sources.contains_key(&shot.id)
-            && let Some(v) = vehicles.iter().find(|v| v.id == shot.owner_vehicle_id)
+            && let Some(v) = vehicles
+                .iter()
+                .find(|v| v.id == shot.owner_vehicle_id)
+                .or_else(|| self.bunker_shooter(shot.owner_vehicle_id))
             && let Some(actor) = self.object_id(v.mission_attack_source())
         {
             self.projectile_sources.insert(
@@ -592,7 +626,7 @@ impl MissionRuntime {
     }
 
     pub(crate) fn user_attacker(&self) -> Option<&str> {
-        self.actor_name(self.user_hits.first()?.1.actor)
+        self.actor_name(self.user_hits.last()?.1.actor)
     }
 
     pub(crate) fn credit_user_death(&mut self, event: usize, attacker: Option<u32>) {
@@ -916,6 +950,32 @@ impl MissionRuntime {
         }
     }
 
+    pub(crate) fn destroy_artillery(
+        &mut self,
+        name: &str,
+        world: &mut SimWorld,
+        events: &mut Vec<SimEvent>,
+    ) {
+        let Some(id) = self.object_id(name) else {
+            return;
+        };
+        let Some(gun) = self.artillery.get_mut(&id) else {
+            return;
+        };
+        if gun.is_dead() {
+            return;
+        }
+        gun.shooter.destroy();
+        gun.retire(world);
+        self.actor_orders.remove(name);
+        events.push(SimEvent::VehicleDestroyed {
+            target_id: gun.owner_id(),
+            attacker_id: None,
+            position: gun.position,
+            message: format!("{name} destroyed!"),
+        });
+    }
+
     pub(crate) fn hit_artillery(
         &mut self,
         world: &mut SimWorld,
@@ -942,7 +1002,8 @@ impl MissionRuntime {
                 shot.damage
             } else {
                 shot.damage
-                    * crate::weapons::quadratic_splash_falloff(
+                    * crate::weapons::splash_falloff(
+                        shot.class,
                         position.distance(body.center),
                         shot.splash_radius,
                     )
@@ -958,13 +1019,8 @@ impl MissionRuntime {
                 weapon_class: shot.class,
             });
             if gun.shooter.apply_actor_damage(damage, shot.id as u32) {
-                gun.enabled = false;
+                gun.retire(world);
                 self.actor_orders.remove(name);
-                world.bunker_colliders.remove(&gun.owner_id());
-                events.push(SimEvent::Explosion {
-                    position: gun.position,
-                    radius: 7.5,
-                });
                 events.push(SimEvent::VehicleDestroyed {
                     target_id: gun.owner_id(),
                     attacker_id: Some(shot.owner_vehicle_id),
@@ -993,6 +1049,7 @@ impl MissionRuntime {
             let name = &self.script.objects[id as usize];
             if !gun.enabled
                 || !gun.shooter.occupied
+                || gun.shooter.havik_count() != 0
                 || gun.is_dead()
                 || self.hidden_actors.contains(name)
             {
@@ -1030,11 +1087,6 @@ impl MissionRuntime {
                 continue;
             };
             let offset = pos - gun.position;
-            // The VM retains the guard through 210 m. 0x1004f4a2 uses
-            // a separate strict 200 m horizontal fire check.
-            if offset.with_y(0.0).length_squared() >= 40_000.0 {
-                continue;
-            }
             let distance = offset.length();
             let pivot = gun.pivot();
             // Laser vtable +0xb4 at 0x101a54f0 tests a target raised by
@@ -1047,7 +1099,7 @@ impl MissionRuntime {
             };
             // 0x1004fc59, 0x1004fef5: one selected speed drives the shared
             // controller. Keep it stable during ordinary cooldowns.
-            let Some(primary) = gun.weapons.iter().take(6).find(|s| eligible(s)) else {
+            let Some(primary) = gun.weapons.first() else {
                 continue;
             };
             let flight = if matches!(
@@ -1060,7 +1112,9 @@ impl MissionRuntime {
             };
             let point = pos + Vec3::Y * height + rotation * gun.offset;
             let predicted = point + velocity * flight;
-            if !gun.track(predicted, now, dt) {
+            // Tracking at 0x1004fd2c has no 200 m test. The separate
+            // firing loop at 0x1004f4a2 tests the horizontal distance.
+            if !gun.track(predicted, now, dt) || offset.with_y(0.0).length_squared() >= 40_000.0 {
                 continue;
             }
             let error = Quat::from_rotation_arc(
@@ -1126,6 +1180,22 @@ impl MissionRuntime {
         self.ending.as_ref().is_some_and(|e| e.locked)
     }
 
+    // Host exits and auto-win call 0x100f0130 directly. The VM must
+    // not dispatch a second verdict on the next pass.
+    pub(crate) fn lock_result(&mut self, now: f32, succeeded: bool) -> bool {
+        if self.result_locked() {
+            return false;
+        }
+        self.pending_camera = None;
+        self.ending = Some(MissionEnding {
+            deadline: now,
+            succeeded,
+            quip: None,
+            locked: true,
+        });
+        true
+    }
+
     fn announce(
         &mut self,
         now: f32,
@@ -1134,13 +1204,11 @@ impl MissionRuntime {
         quip: Option<String>,
         actions: &mut Vec<MissionAction>,
     ) {
-        let text = if succeeded {
-            "MISSION ACCOMPLISHED!".to_owned()
-        } else if let Some(q) = &quip {
-            format!("MISSION FAILED — {q}")
-        } else {
-            "MISSION FAILED".to_owned()
-        };
+        let mut text = self.result_labels[usize::from(succeeded)].clone();
+        if let Some(q) = &quip {
+            text.push_str(" — ");
+            text.push_str(q);
+        }
         actions.push(MissionAction::MissionAnnounced(text));
         // 0x100f0136 guards the host verdict, not the script dispatcher.
         // A later announcement still runs its UI and objective side effects.
@@ -1312,12 +1380,20 @@ impl MissionRuntime {
     fn begin_attacks(&mut self, events: &[(String, String, bool)]) {
         self.attacks.swap(0, 1);
         self.attacks[0].clear();
-        for (victim, _, ram) in events {
+        for (victim, source, ram) in events {
             if let Some(id) = self.object_id(victim) {
                 let flags = self.attacks[0].entry(id).or_default();
                 flags.attacked = true;
                 flags.ram |= ram;
                 flags.shot |= !ram;
+                let actor = self.object_id(source);
+                let sources = self.attack_sources.entry(id).or_default();
+                sources.attacked = actor;
+                if *ram {
+                    sources.ram = actor;
+                } else {
+                    sources.shot = actor;
+                }
             }
         }
     }
@@ -1714,17 +1790,23 @@ impl MissionRuntime {
                 let axis = crate::placement_rotation(tube) * Vec3::Z;
                 path.points
                     .extend((0..5).map(|i| (base + axis * (12. * i as f32 - 38.)).to_array()));
-                // 0x10008cc3 rejects the entire slot if any point fails.
-                if let Some(nav) = &world.nav_mesh
-                    && path
-                        .points
-                        .iter()
-                        .any(|&p| nav.find_nearest_tri(p).is_none())
-                {
-                    path.points.clear();
-                }
             }
         }
+        self.refresh_regen_slots(world);
+    }
+
+    // 0x10008be0 validates all points once after binding. A failed triangle
+    // disables a slot without erasing the VM path or renumbering later slots.
+    fn refresh_regen_slots(&mut self, world: &SimWorld) {
+        self.regen_available = std::array::from_fn(|i| {
+            self.script.paths.get(i).is_some_and(|path| {
+                !path.points.is_empty()
+                    && (world.nav_mesh.is_none()
+                        || path.points.iter().all(|&p| {
+                            crate::ai::nav_triangle(world, Vec3::from_array(p), None).is_some()
+                        }))
+            })
+        });
     }
 
     fn regen_paths(&self) -> impl Iterator<Item = (i32, Vec3)> + '_ {
@@ -1733,12 +1815,8 @@ impl MissionRuntime {
             .iter()
             .take(8)
             .enumerate()
-            .filter_map(|(i, path)| {
-                let point = Vec3::from_array(*path.points.first()?);
-                path.name
-                    .eq_ignore_ascii_case(REGEN_NAMES[i])
-                    .then_some((i as i32, point))
-            })
+            .filter(|(i, _)| self.regen_available[*i])
+            .map(|(i, path)| (i as i32, Vec3::from_array(path.points[0])))
     }
 
     fn potato_holder(&self, view: &MissionWorldView<'_>) -> Option<i32> {
@@ -1928,7 +2006,7 @@ impl MissionRuntime {
                 }
             }
             "isNearestRegen" => {
-                let available = self.regen_paths().next().is_some();
+                let available = self.regen_available.contains(&true);
                 self.threads[tidx].cond = available;
             }
             "nearestRegen" => {
@@ -2579,7 +2657,11 @@ impl MissionRuntime {
             "isAirborne" | "isFlipped" | "isVehicleDrivable" | "isVehicleUsable" => {
                 self.threads[tidx].cond = self.predicate_car(arg_val(0), view).is_some_and(|car| {
                     match name.as_str() {
-                        "isAirborne" => !car.grounded || car.body_support_only,
+                        // BUNK starts with +19c = 0x400001. Death changes bit 29,
+                        // never the airborne bit read by shared virtual +120.
+                        "isAirborne" => {
+                            !car.spec.is_bunker() && (!car.grounded || car.body_support_only)
+                        }
                         "isFlipped" => Self::flipped(car),
                         // CAR +0xbc reads the magnitude of the full velocity.
                         "isVehicleUsable" => {
@@ -2675,24 +2757,17 @@ impl MissionRuntime {
                 self.threads[tidx].cond = hit;
             }
             "whoAttacked" | "whoShot" | "whoRammed" => {
-                let actor = self.actor_name(arg_val(0)).unwrap_or("");
-                if let Some(&dst) = args.get(1)
-                    && let Some((_, attacker, _)) =
-                        view.recent_attacks.iter().find(|(victim, _, ram)| {
-                            victim.eq_ignore_ascii_case(actor)
-                                && match name.as_str() {
-                                    "whoShot" => !ram,
-                                    "whoRammed" => *ram,
-                                    _ => true,
-                                }
-                        })
-                    && let Some(idx) = self
-                        .script
-                        .objects
-                        .iter()
-                        .position(|o| o.eq_ignore_ascii_case(attacker))
-                {
-                    self.write_cell(tidx, dst, idx as i32);
+                if let Some(&dst) = args.get(1) {
+                    let source =
+                        self.attack_sources
+                            .get(&arg_val(0))
+                            .and_then(|s| match name.as_str() {
+                                "whoShot" => s.shot,
+                                "whoRammed" => s.ram,
+                                _ => s.attacked,
+                            });
+                    // 0x10009729 returns -1 for null, overwriting the destination.
+                    self.write_cell(tidx, dst, source.unwrap_or(-1));
                 }
             }
             "nearestEnemy" => {
@@ -3603,7 +3678,7 @@ mod tests {
                 assert!(
                     events
                         .iter()
-                        .any(|e| matches!(e,SimEvent::FeedMessage(m) if m.starts_with("MISSION ")))
+                        .any(|e| matches!(e,SimEvent::FeedMessage(m) if m.starts_with(if success { "Mission Successful" } else { "Mission Failed" })))
                 );
                 if level == "t21" && !success {
                     assert!(
@@ -5306,3 +5381,6 @@ mod wave81;
 
 #[cfg(test)]
 mod wave82;
+
+#[cfg(test)]
+mod wave141;

@@ -602,10 +602,8 @@ pub(crate) fn spawn_sky_with_fog(
             unlit: true,
             fog_enabled: false,
             cull_mode: None,
-            alpha_mode: if cfg.hardware_raytracing {
+            alpha_mode: if has_alpha || cfg.hardware_raytracing {
                 AlphaMode::Blend
-            } else if has_alpha {
-                AlphaMode::Mask(0.45)
             } else {
                 AlphaMode::Opaque
             },

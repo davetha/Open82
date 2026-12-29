@@ -498,6 +498,7 @@ fn wave73_t17_displaced_driver() {
         }
         let attacks = sim.recent_mission_attacks();
         let mut rt = rt.clone();
+        rt.begin_attacks(&attacks);
         let mut view = MissionWorldView {
             vehicles: &mut sim.vehicles,
             world: &sim.world,
@@ -529,7 +530,7 @@ fn wave73_t17_displaced_driver() {
             rt.globals[dst]
         };
         for id in [user, taken] {
-            assert_eq!(query("whoAttacked", id), rammer);
+            assert_eq!(query("whoAttacked", id), guard);
             assert_eq!(query("whoShot", id), guard);
             assert_eq!(query("whoRammed", id), rammer);
         }
