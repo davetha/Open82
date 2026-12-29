@@ -4081,12 +4081,14 @@ fn wave105_shields() {
         "Dropper1",
     );
     assert_eq!(paint.class, DropperPaint);
-    assert_eq!(paint.max_ammo, 280);
+    assert_eq!(paint.max_ammo, 560);
     car.velocity = Vec3::new(4., 2., 10.);
     let mut shots = Vec::new();
     let mut next = 1;
+    let mut emitters = weapons::Emitters::default();
     for step in 0..80 {
-        let fired = weapons::fire_weapon_slot(
+        emitters.begin_tick(FIXED_DT);
+        let fired = emitters.fire(
             &mut paint,
             &car,
             None,
@@ -4101,7 +4103,7 @@ fn wave105_shields() {
         paint.step_cooldown(FIXED_DT);
     }
     assert_eq!(shots.len(), 20);
-    assert_eq!(paint.ammo, 260);
+    assert_eq!(paint.ammo, 520);
     assert_eq!(shots[0].velocity, car.velocity - car.forward() * 8.);
     assert_eq!((shots[0].damage, shots[0].splash_radius), (0., 0.));
     println!("DAMAGE paint {} {}", shots.len(), paint.ammo);
@@ -6043,9 +6045,12 @@ fn wave110_ai() {
     sim.vehicle_weapons[0] = ["Front1", "Back1", "Front2"]
         .map(|mount| weapon108("Machine_Gun", 5, 5., 100., mount))
         .into();
+    // Three passing CRT trials isolate the bore check on every mount.
+    sim.ai_gun_rng = 904946;
     sim.fire_bot_weapons(0, &cars[1], input, false);
     assert_eq!(sim.projectiles.len(), 2);
     cars[1].position = base - Vec3::Z * 20.;
+    sim.ai_gun_rng = 904946;
     sim.fire_bot_weapons(0, &cars[1], input, false);
     assert_eq!(sim.projectiles.len(), 3);
     assert!(sim.vehicle_weapons[0].iter().all(|s| s.ammo == 4));
@@ -6069,13 +6074,16 @@ fn wave110_ai() {
     sim.vehicles[0].position.y = 0.1;
     cars[1].position.y = 0.1;
     cars[1].speed_mps = 4.;
+    cars[1].velocity = Vec3::Z * 4.;
     sim.vehicle_weapons[0] = vec![weapon108("Oil_Dropper", 14, 0.25, 0., "Dropper1")];
+    sim.vehicles[0].bot_weapon_bursts.clear();
     sim.emitters.begin_tick(FIXED_DT);
     sim.fire_bot_weapons(0, &cars[1], input, false);
-    assert_eq!(sim.vehicles[0].bot_drop_bursts, [0.8]);
+    assert_eq!(sim.vehicles[0].bot_weapon_bursts, [0.8]);
     assert_eq!(sim.hazards.len(), 2);
     let rng = sim.effects_rng;
     cars[1].speed_mps = 0.;
+    cars[1].velocity = Vec3::ZERO;
     sim.emitters.begin_tick(FIXED_DT);
     sim.vehicle_weapons[0][0].step_cooldown(FIXED_DT);
     sim.vehicles[0].position.z += 2.;
@@ -6088,5 +6096,247 @@ fn wave110_ai() {
         input.steer,
         sim.projectiles.len(),
         sim.events.len()
+    );
+}
+
+#[test]
+fn wave112_impulses() {
+    use super::wave66::wall;
+    use crate::vehicle::{resolve_vehicle_pair, step_vehicle};
+    let mut sim = wave107_session();
+    let mut a = sim.vehicles[0].clone();
+    let mut b = wave103_roster().remove(1);
+    b.position += Vec3::new(1., 0., 5.);
+    a.velocity = Vec3::new(7., 0., 25.);
+    a.angular_velocity.y = 2.;
+    let (speed, da, db) = resolve_vehicle_pair(&mut a, &mut b).unwrap();
+    let inertia = a.spec.inertia_col.y;
+    let j = 1.6 * 24. / (2. / a.spec.mass_kg + 0.5 / inertia);
+    let arm = 1.48 * 0.5 / (0.25 + (2.53025_f32 - 0.08).powi(2)).sqrt();
+    assert_eq!((speed, a.velocity.x, b.velocity.x), (24., 7., 0.));
+    assert!((b.velocity.z - j / b.spec.mass_kg).abs() < 1e-5);
+    assert!((a.angular_velocity.y - 2. - arm * j / inertia).abs() < 1e-5);
+    assert_eq!(da, db);
+
+    let base = sim.vehicles[0].position;
+    sim.world
+        .box_colliders
+        .push(wall(base + Vec3::Z * 2.9 - Vec3::Y, 5., 0.25));
+    let walls = [false, true].map(|bumper| {
+        let mut car = sim.vehicles[0].clone();
+        car.spec.coef_drag = 0.;
+        car.spec.has_front_bumper = bumper;
+        car.damage_scale = if bumper { 0.33 } else { 1. };
+        car.velocity = Vec3::new(7., 0., 24.);
+        let ev = step_vehicle(&mut car, Default::default(), &sim.world, FIXED_DT);
+        assert_eq!(ev.wall_impact_speed, 24.);
+        assert!((car.velocity.x - 7.).abs() < 1e-5);
+        let effective = 1.2 * 24. * (1. + car.spec.mass_kg / 100000.);
+        let loss = sim.vehicles[0].armor - car.armor;
+        assert!((loss - 5. * effective * (effective - 20.)).abs() < 0.01);
+        loss
+    });
+    assert_eq!(walls[0], walls[1]);
+    sim.world.box_colliders.clear();
+    sim.vehicles[0].spec.has_carbide_cutters = true;
+    sim.vehicles[0]
+        .spec
+        .weapon_hardpoints
+        .push(("bumpl".into(), Vec3::new(0., 0.6, 2.5)));
+    sim.vehicles[0].contact_damage_bonus = 10400.;
+    let mut victim = wave103_roster().remove(1);
+    victim.position.z += 5.5;
+    let armor = victim.armor;
+    sim.vehicles.push(victim);
+    for (blocked, expected) in [(false, 130.), (false, 260.), (true, 260.)] {
+        if blocked {
+            sim.world
+                .box_colliders
+                .push(wall(base + Vec3::Z * 2.7, 2., 0.05));
+        }
+        sim.resolve_vehicle_collisions(FIXED_DT);
+        assert_eq!(armor - sim.vehicles[1].armor, expected);
+    }
+    assert_eq!(sim.events.len(), 2);
+    println!(
+        "DAMAGE w112 impulses {speed} {da} {} {} {walls:?} {}",
+        b.velocity.z, a.angular_velocity.y, sim.vehicles[1].armor
+    );
+}
+
+#[test]
+fn wave112_spray_cash() {
+    use crate::WeaponClass;
+    use crate::modes::{GameMode, ModeRuntime};
+    let mut sim = wave107_session();
+    let mut paint = weapon108("Paint_Sprayer", 14, 0.25, 0., "Dropper1");
+    assert_eq!(paint.max_ammo, 560);
+    assert!(fire108(&mut sim, &mut paint, None));
+    assert_eq!((paint.ammo, paint.recharge_accum), (559, 0.5));
+    assert!(!fire108(&mut sim, &mut paint, None));
+    assert_eq!((paint.ammo, paint.recharge_accum), (559, 0.));
+    sim.emitters.begin_tick(FIXED_DT);
+    assert!(fire108(&mut sim, &mut paint, None));
+    assert_eq!((paint.ammo, paint.recharge_accum), (558, 0.5));
+    let mut smoke = weapon108("Smoke_Sprayer", 2, 0.25, 999., "Dropper1");
+    assert!(fire108(&mut sim, &mut smoke, None));
+    assert_eq!((smoke.ammo, smoke.damage), (1, 0.));
+    assert_eq!(smoke.firing_sound, "wsmodrop.wav");
+    let mut empty = weapon108("Smoke_Sprayer", 0, 0., 0., "Dropper1");
+    assert!(!fire108(&mut sim, &mut empty, None));
+    assert_eq!(sim.projectiles.len(), 2);
+    assert!(
+        sim.projectiles
+            .iter()
+            .all(|p| p.class == WeaponClass::DropperPaint)
+    );
+    assert!(sim.hazards.is_empty());
+
+    sim.vehicles = wave103_roster();
+    sim.mode_runtime = ModeRuntime::new(GameMode::Scored, &sim.world, &sim.vehicles);
+    let balances = [(None, 99), (Some(1), 1), (None, 1), (None, 1)].map(|(peer, killer)| {
+        sim.local_peer_id = peer;
+        sim.record_kill(2, Some(killer));
+        sim.mode_runtime
+            .scores
+            .iter()
+            .find(|row| row.vehicle_id == 1)
+            .unwrap()
+            .cash
+    });
+    assert_eq!(balances, [0, 0, 100, 100]);
+    println!(
+        "MISSION w112 spray {} {} {} {} {balances:?}",
+        paint.ammo,
+        paint.recharge_accum,
+        smoke.ammo,
+        sim.projectiles.len()
+    );
+}
+
+#[test]
+fn wave112_weather() {
+    use i82_formats::ascii::WeatherKind::*;
+    let mut control = Option::None;
+    let winds = [None, Windy, Raining, Snowing, Thunderstorm, Bugs].map(|kind| {
+        let mut sim = wave107_session();
+        sim.world.weather = kind;
+        let p = sim.vehicles[0].position + Vec3::Y * 10.;
+        sim.vehicles[0].position.y = 0.01;
+        sim.vehicles[0].velocity = Vec3::Z * 4.;
+        sim.spawn_remote_decoy(1, true, p, Vec3::ZERO);
+        sim.spawn_remote_decoy(1, false, p, Vec3::ZERO);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert_eq!(sim.wind, Vec3::ZERO);
+        let mut flare = p;
+        for _ in 0..18 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+            assert!((sim.wind.length() - if kind == None { 0. } else { 1.5 }).abs() < 1e-6);
+            flare += sim.wind * FIXED_DT;
+            assert_eq!(sim.decoys[0].position, flare);
+            assert_eq!(sim.decoys[1].position.with_y(p.y), p);
+        }
+        let state = (sim.vehicles[0].position, sim.vehicles[0].velocity);
+        assert_eq!(state, *control.get_or_insert(state));
+        (sim.wind.x.to_bits(), sim.wind.z.to_bits(), sim.effects_rng)
+    });
+    assert_eq!(winds[1], winds[5]);
+    assert_eq!(winds[1], winds[4]);
+    assert_ne!(winds[1], winds[3]);
+    assert_ne!(winds[1], winds[2]);
+    println!("MISSION w112 wind {winds:08x?}");
+}
+
+#[test]
+fn wave112_tactics() {
+    use crate::ai;
+    use crate::vehicle::VehicleInput;
+    let mut sim = wave107_session();
+    sim.vehicles[0].is_player = false;
+    let base = sim.vehicles[0].position;
+    let mut enemy = wave103_roster().remove(1);
+    enemy.position += Vec3::Z * 50.;
+    let drive = |sim: &crate::SimSession, offset| {
+        ai::plan_drive(
+            &sim.vehicles[0],
+            (Some(base + offset), false),
+            Some(&enemy),
+            &[],
+            &sim.world,
+            sim.ai_skill,
+            Some(FIXED_DT),
+        )
+    };
+    let right = drive(&sim, -Vec3::X * 25.);
+    assert!(right.steer_is_analog);
+    assert_eq!((right.throttle, right.steer), (0.9999, 0.5));
+    sim.vehicles[0].velocity.z = 32.;
+    let straight = drive(&sim, Vec3::Z * 50.);
+    assert_eq!((straight.brake, straight.throttle), (0.5, 0.));
+    sim.vehicles[0].velocity = Vec3::ZERO;
+    sim.world
+        .box_colliders
+        .push(super::wave66::wall(base + Vec3::Z * 4., 2., 0.1));
+    assert!(ai::blocked_at_rest(
+        &sim.vehicles[0],
+        right,
+        &sim.world,
+        &[]
+    ));
+    sim.world.box_colliders.clear();
+    assert!(!ai::blocked_at_rest(
+        &sim.vehicles[0],
+        right,
+        &sim.world,
+        &[]
+    ));
+    let mut obstacle = enemy.clone();
+    obstacle.position = base + Vec3::Z * 6.;
+    assert!(ai::blocked_at_rest(
+        &sim.vehicles[0],
+        right,
+        &sim.world,
+        &[obstacle]
+    ));
+    let mut tipped = sim.vehicles[0].clone();
+    tipped.rotation = Quat::from_rotation_z(0.7);
+    assert!(ai::blocked_at_rest(&tipped, straight, &sim.world, &[]));
+    tipped.velocity.z = 0.801;
+    assert!(!ai::blocked_at_rest(&tipped, straight, &sim.world, &[]));
+    let mut gun = weapon108("Light_Machine_Gun", 40, 5., 100., "Front1");
+    gun.bullet_velocity = 150.;
+    sim.vehicle_weapons[0] = vec![gun];
+    let trigger = VehicleInput {
+        fire: true,
+        ..Default::default()
+    };
+    sim.fire_bot_weapons(0, &enemy, trigger, false);
+    assert!(sim.projectiles.is_empty());
+    sim.ai_gun_rng = 904946;
+    enemy.velocity.x = 50.;
+    sim.fire_bot_weapons(0, &enemy, trigger, false);
+    assert!(sim.projectiles.is_empty());
+    sim.vehicles[0].velocity = enemy.velocity;
+    sim.world
+        .box_colliders
+        .push(super::wave66::wall(base + Vec3::Z * 25., 2., 0.1));
+    sim.fire_bot_weapons(0, &enemy, trigger, false);
+    assert!(sim.projectiles.is_empty());
+    assert_eq!(sim.vehicles[0].bot_weapon_bursts, [0.]);
+    sim.world.box_colliders.clear();
+    sim.fire_bot_weapons(0, &enemy, trigger, false);
+    assert_eq!(sim.vehicles[0].bot_weapon_bursts, [1.3]);
+    let rng = sim.ai_gun_rng;
+    enemy.position = base - Vec3::Z * 50.;
+    sim.vehicle_weapons[0][0].step_cooldown(0.2);
+    sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+    assert_eq!(rng, sim.ai_gun_rng);
+    assert_eq!(sim.projectiles.len(), 2);
+    println!(
+        "MISSION w112 tactics {} {} {rng:08x} {} {:?}",
+        right.steer,
+        straight.brake,
+        sim.vehicle_weapons[0][0].ammo,
+        sim.vehicles[0].bot_weapon_bursts
     );
 }

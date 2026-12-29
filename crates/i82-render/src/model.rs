@@ -18,10 +18,10 @@ use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AmbientPropAnimNode, CockpitGaugeKind, CockpitLampKind, GateAnimNode, HandgunSide, RenderError,
     RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleBrakeLight,
-    VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit,
-    VehicleCockpitWeaponPanel, VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar,
-    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotLimb, VehicleRotorBlade,
-    VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel,
+    VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
+    VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +220,82 @@ pub fn composite_cockpit_weapons_panel(
             };
             for x in 121..=124 {
                 put_px(dst, x, y, rgb);
+            }
+        }
+    }
+}
+
+/// Pure CPU compositor for `cvpitdef.sbx` `Windshield` (64x64 `vp_wndsh.tga` base +
+/// 16x16 `splat1.tga` paint splatter, DLL `0x1018cc05` / `0x100be054`).
+/// Full splatter opacity from 10.0s..5.0s (512..256 units), linear fade 5.0s..0.0s.
+pub fn composite_cockpit_windshield(
+    dst: &mut [u8],
+    base_64: &[u8],
+    splat_16: &[u8],
+    paint_blind_timer: f32,
+) {
+    const W: usize = 64;
+    const H: usize = 64;
+    if dst.len() < W * H * 4 {
+        return;
+    }
+    if base_64.len() >= W * H * 4 {
+        dst[..W * H * 4].copy_from_slice(&base_64[..W * H * 4]);
+    } else {
+        for px in dst[..W * H * 4].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[18, 26, 30, 36]);
+        }
+    }
+
+    let opacity = if !paint_blind_timer.is_finite() || paint_blind_timer <= 0.0 {
+        0.0
+    } else if paint_blind_timer >= 5.0 {
+        1.0
+    } else {
+        (paint_blind_timer / 5.0).clamp(0.0, 1.0)
+    };
+    if opacity <= 0.0 || splat_16.len() < 16 * 16 * 4 {
+        return;
+    }
+
+    // 5 classic splatter stamps across the 64x64 windshield glass
+    const STAMPS: [(usize, usize, usize); 5] = [
+        (12, 14, 26),
+        (32, 10, 24),
+        (4, 26, 20),
+        (38, 28, 22),
+        (22, 28, 20),
+    ];
+    for &(ox, oy, size) in &STAMPS {
+        for dy in 0..size {
+            let ty = oy + dy;
+            if ty >= H {
+                break;
+            }
+            let sy = (dy * 16) / size;
+            for dx in 0..size {
+                let tx = ox + dx;
+                if tx >= W {
+                    break;
+                }
+                let sx = (dx * 16) / size;
+                let si = (sy * 16 + sx) * 4;
+                let sa = (splat_16[si + 3] as f32 / 255.0) * opacity;
+                if sa <= 0.004 {
+                    continue;
+                }
+                let di = (ty * W + tx) * 4;
+                let da = dst[di + 3] as f32 / 255.0;
+                let out_a = sa + da * (1.0 - sa);
+                if out_a > 1e-4 {
+                    for c in 0..3 {
+                        let sc = splat_16[si + c] as f32;
+                        let dc = dst[di + c] as f32;
+                        dst[di + c] =
+                            ((sc * sa + dc * da * (1.0 - sa)) / out_a).clamp(0.0, 255.0) as u8;
+                    }
+                    dst[di + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -984,6 +1060,8 @@ pub fn spawn_sbx_model_opts(
         };
         let is_cockpit_weapons = node_low == "g_weapons";
         let is_cockpit_radar = node_low == "g_radar";
+        let is_cockpit_arrow = node_low == "g_arrow";
+        let is_cockpit_windshield = node_low == "windshield";
 
         for (mat_idx, faces) in by_mat {
             let usage = if gauge_kind.is_some() {
@@ -994,9 +1072,10 @@ pub fn spawn_sbx_model_opts(
             let Some(bevy_mesh) = build_submesh_with_usage(mesh, &faces, usage) else {
                 continue;
             };
-            // K2 / H1: dedicated dynamic textures for G_dammeter, G_weapons, and G_Radar
+            // K2 / H1: dedicated dynamic textures for G_dammeter, G_weapons, G_Radar, and Windshield
             let mut cockpit_wpn_img: Option<Handle<Image>> = None;
             let mut cockpit_rdr_img: Option<Handle<Image>> = None;
+            let mut cockpit_wnd_img: Option<Handle<Image>> = None;
             let mat_handle = if gauge_kind == Some(CockpitGaugeKind::Damage) {
                 let bar_tex = textures
                     .load("life_bar.bmp", TextureRole::Prop, vfs, images)
@@ -1069,6 +1148,50 @@ pub fn spawn_sbx_model_opts(
                     cull_mode: None,
                     ..default()
                 })
+            } else if is_cockpit_arrow {
+                let arrow_tex = textures
+                    .load("pvpgarrw.bmp", TextureRole::Prop, vfs, images)
+                    .map(|(h, _)| h);
+                materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: arrow_tex,
+                    unlit: true,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                })
+            } else if is_cockpit_windshield {
+                let mut rgba = vec![0u8; 64 * 64 * 4];
+                let base = vfs
+                    .read_bytes("vp_wndsh.tga")
+                    .ok()
+                    .and_then(|b| decode_tga(&b).ok())
+                    .filter(|d| d.width == 64 && d.height == 64)
+                    .map(|d| d.rgba8)
+                    .unwrap_or_default();
+                composite_cockpit_windshield(&mut rgba, &base, &[], 0.0);
+                let img = Image::new(
+                    Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+                );
+                let h = images.add(img);
+                cockpit_wnd_img = Some(h.clone());
+                materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(h),
+                    alpha_mode: AlphaMode::Blend,
+                    unlit: true,
+                    double_sided: true,
+                    cull_mode: None,
+                    ..default()
+                })
             } else {
                 mat_handles
                     .get(mat_idx as usize)
@@ -1092,6 +1215,20 @@ pub fn spawn_sbx_model_opts(
             }
             if let Some(img) = cockpit_rdr_img {
                 submesh.insert(VehicleCockpitRadarPanel { image: img });
+            }
+            if let Some(img) = cockpit_wnd_img {
+                submesh.insert(VehicleCockpitWindshield {
+                    image: img,
+                    last_quant: 0,
+                });
+            }
+            if is_cockpit_arrow {
+                submesh.insert((
+                    VehicleCockpitArrow {
+                        base_scale: node_tf.scale,
+                    },
+                    Visibility::Hidden,
+                ));
             }
             if let Some(kind) = gauge_kind {
                 let mut x_left = f32::NEG_INFINITY;
@@ -1263,7 +1400,11 @@ fn mat4_from_d3d_rows(rows: &[[f32; 4]; 4]) -> Mat4 {
 /// Sample an SBX animation clip clamped to `[0.0, 1.0]` progress (no wrap-around at `1.0`),
 /// used by `Gate_Object` doors and `Switch_Object` levers (`t = 0` closed/off -> `t = duration` open/on).
 pub fn sample_sbx_clip_clamped(clip: &SbxAnimClip, progress: f32, base: Transform) -> Transform {
-    sample_sbx_at(clip, progress.clamp(0.0, 1.0) * sbx_clip_duration(clip), base)
+    sample_sbx_at(
+        clip,
+        progress.clamp(0.0, 1.0) * sbx_clip_duration(clip),
+        base,
+    )
 }
 
 /// Effective duration in seconds across all channels of an SBX clip.
@@ -3119,6 +3260,101 @@ mod tests {
         assert!(
             found_moving_clip,
             "at least one SwitchAnimNode clip 0 must move between closed (0.0) and open (1.0)"
+        );
+    }
+
+    #[test]
+    fn cvpitdef_tags_g_arrow_as_vehicle_cockpit_arrow() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("cvpitdef.sbx").unwrap()).unwrap();
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        let mut textures = TextureCache::new();
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                    let mut commands = world.commands();
+                    spawn_sbx_model(
+                        &mut commands,
+                        None,
+                        Transform::IDENTITY,
+                        &model,
+                        ModelLod::Lod1,
+                        None,
+                        &vfs,
+                        &mut textures,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    )
+                    .expect("spawn cvpitdef.sbx should succeed");
+                });
+            });
+        });
+        world.flush();
+
+        let arrows: Vec<(VehicleCockpitArrow, Visibility)> = world
+            .query::<(&VehicleCockpitArrow, &Visibility)>()
+            .iter(&world)
+            .map(|(a, v)| (*a, *v))
+            .collect();
+        assert_eq!(
+            arrows.len(),
+            1,
+            "cvpitdef.sbx must tag G_ARROW as VehicleCockpitArrow"
+        );
+        assert_eq!(
+            arrows[0].1,
+            Visibility::Hidden,
+            "G_ARROW must start hidden until an off-axis target or beacon is active"
+        );
+        let windshields: Vec<VehicleCockpitWindshield> = world
+            .query::<&VehicleCockpitWindshield>()
+            .iter(&world)
+            .cloned()
+            .collect();
+        assert_eq!(
+            windshields.len(),
+            1,
+            "cvpitdef.sbx must tag Windshield as VehicleCockpitWindshield"
+        );
+    }
+
+    #[test]
+    fn composite_cockpit_windshield_clean_full_and_fade_curve() {
+        let base = [20u8, 30, 40, 20].repeat(64 * 64);
+        let splat = [240u8, 220, 30, 255].repeat(16 * 16);
+
+        let mut clean = vec![0u8; 64 * 64 * 4];
+        composite_cockpit_windshield(&mut clean, &base, &splat, 0.0);
+        assert_eq!(clean, base, "timer=0 must preserve clean vp_wndsh.tga base");
+
+        let mut full_10 = vec![0u8; 64 * 64 * 4];
+        let mut full_5 = vec![0u8; 64 * 64 * 4];
+        composite_cockpit_windshield(&mut full_10, &base, &splat, 10.0);
+        composite_cockpit_windshield(&mut full_5, &base, &splat, 5.0);
+        assert_eq!(
+            full_10, full_5,
+            "DLL 0x100be054 holds full splatter opacity from 10.0s..5.0s"
+        );
+        // Center of stamp 0 (12..38, 14..40) at (24, 24) should be fully painted yellow
+        let idx = (24 * 64 + 24) * 4;
+        assert_eq!(&full_10[idx..idx + 4], &[240, 220, 30, 255]);
+
+        let mut half = vec![0u8; 64 * 64 * 4];
+        composite_cockpit_windshield(&mut half, &base, &splat, 2.5);
+        assert!(
+            half[idx + 3] > base[idx + 3] && half[idx + 3] < full_10[idx + 3],
+            "timer=2.5s must linearly fade splatter alpha ({} vs base {} and full {})",
+            half[idx + 3],
+            base[idx + 3],
+            full_10[idx + 3]
         );
     }
 }

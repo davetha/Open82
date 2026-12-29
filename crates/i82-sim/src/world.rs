@@ -4,7 +4,7 @@ use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 use i82_formats::aim::AimNavMesh;
 use i82_formats::ascii::{
     MapRadarDef, MsaLevel, ObjectClass, ObjectDef, ObjectPlacement, RoadSegment, SurfaceDef,
-    decode_i82_text, parse_map_radar, parse_stf,
+    WeatherKind, decode_i82_text, parse_map_radar, parse_stf,
 };
 use i82_formats::mrm::MrmTerrain;
 use i82_formats::sbx::{SbxModel, SbxNodeAnim};
@@ -376,6 +376,76 @@ fn configured_gravity(vfs: &dyn VfsProvider) -> f32 {
         }
     }
     gravity
+}
+
+// State of the weather object, separate from terrain and tire materials.
+#[derive(Default, Clone)]
+pub(crate) struct WeatherState {
+    kind: WeatherKind,
+    heading: f32,
+    particle_delay: f32,
+    storm_delay: f32,
+    flash: bool,
+}
+
+impl WeatherState {
+    pub(crate) fn advance(
+        &mut self,
+        kind: WeatherKind,
+        player: Option<(Vec3, Vec3)>,
+        dt: f32,
+        rng: &mut u32,
+    ) -> Vec3 {
+        // 0x100c9554, 0x100c97cf. The first update belongs to the
+        // weather object, even when it is created after simulation start.
+        if kind != self.kind {
+            *self = Self {
+                kind,
+                storm_delay: 13.,
+                ..Default::default()
+            };
+            return Vec3::ZERO;
+        }
+        if kind == WeatherKind::None {
+            return Vec3::ZERO;
+        }
+        let mut draw = || crate::vehicle::retail_draw(rng) & 0x7fff;
+        let elapsed = dt.min(1.);
+        if kind == WeatherKind::Thunderstorm {
+            // 0x100c991b..0x100c9a7d. A flash cannot stay on for two ticks.
+            self.storm_delay -= elapsed;
+            if self.storm_delay <= 0. {
+                self.storm_delay = 3. + f32::from(draw() % 1000) / 1000. * 10.;
+            }
+            self.flash = self.storm_delay <= 1. && !self.flash && draw() & 1 != 0;
+        }
+        if kind != WeatherKind::Snowing {
+            // 0x100c9a83..0x100c9c86 spends two screen coordinates per
+            // type-40 particle before drawing the wind heading.
+            self.particle_delay -= elapsed;
+            if let Some((velocity, forward)) = player {
+                let speed = if velocity.dot(forward) < 0. {
+                    1.
+                } else {
+                    velocity.length().clamp(1., 1000.)
+                };
+                let period = if kind == WeatherKind::Raining {
+                    0.7
+                } else {
+                    1.
+                } / speed;
+                while self.particle_delay < 0. {
+                    draw();
+                    draw();
+                    self.particle_delay += period;
+                }
+            }
+        }
+        let rate = (f32::from(draw() % 1000) - 500.) * 0.002 * 0.5;
+        self.heading += dt * rate;
+        let (sin, cos) = f64::from(self.heading).sin_cos();
+        Vec3::new((1.5 * sin) as f32, 0., (1.5 * cos) as f32)
+    }
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -2498,4 +2568,60 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let v = vb * denom;
     let w = vc * denom;
     a + ab * v + ac * w
+}
+
+#[test]
+fn wave112_weather_clocks_and_draw_order() {
+    use crate::vehicle::{RETAIL_SEED, retail_draw};
+    let forward = Some((Vec3::Z * 4., Vec3::Z));
+    let reverse = Some((-Vec3::Z * 4., Vec3::Z));
+    for (kind, player, draws) in [
+        (WeatherKind::None, forward, 0),
+        (WeatherKind::Snowing, forward, 1),
+        (WeatherKind::Windy, forward, 5),
+        (WeatherKind::Raining, forward, 7),
+        (WeatherKind::Bugs, reverse, 3),
+        (WeatherKind::Thunderstorm, None, 1),
+    ] {
+        let mut state = WeatherState::default();
+        let mut rng = RETAIL_SEED;
+        assert_eq!(state.advance(kind, player, 0.5, &mut rng), Vec3::ZERO);
+        assert_eq!(rng, RETAIL_SEED);
+        let wind = state.advance(kind, player, 0.5, &mut rng);
+        let mut expected = RETAIL_SEED;
+        let mut roll = 0;
+        for _ in 0..draws {
+            roll = (retail_draw(&mut expected) & 0x7fff) % 1000;
+        }
+        assert_eq!(rng, expected);
+        if draws > 0 {
+            let angle = (f32::from(roll) - 500.) * 0.0005;
+            assert!((wind.x - 1.5 * angle.sin()).abs() < 1e-6);
+        }
+    }
+    let mut storm = WeatherState::default();
+    let mut rng = RETAIL_SEED;
+    let mut tick = |state: &mut WeatherState, dt| {
+        state.advance(WeatherKind::Thunderstorm, None, dt, &mut rng);
+    };
+    tick(&mut storm, 1.);
+    for _ in 0..11 {
+        tick(&mut storm, 2.);
+        assert!(!storm.flash);
+    }
+    assert_eq!(storm.storm_delay, 2.);
+    let mut flashes = 0;
+    for _ in 0..159 {
+        let previous = storm.flash;
+        tick(&mut storm, crate::FIXED_DT);
+        assert!(!previous || !storm.flash);
+        flashes += u32::from(storm.flash);
+    }
+    assert!(flashes > 0);
+    tick(&mut storm, 0.1);
+    assert!((3.0..13.0).contains(&storm.storm_delay) && !storm.flash);
+    assert_eq!(
+        storm.advance(WeatherKind::Snowing, forward, 0.5, &mut rng),
+        Vec3::ZERO
+    );
 }

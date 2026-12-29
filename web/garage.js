@@ -221,7 +221,7 @@ function partViolatesRestrictFlags(part, restrictFlags) {
     } else if (flag === "no_mortars") {
       if (part.item_type === 0 && low.includes("mortar")) return flag;
     } else if (flag === "no_liquid_throwers") {
-      if (part.item_type === 0 && (low.includes("flame") || low.includes("fire-fry"))) return flag;
+      if (part.item_type === 0 && (low.includes("flame") || low.includes("fire-fry") || low.includes("acid"))) return flag;
     } else if (flag === "no_weapons") {
       if (
         part.item_type === 0 &&
@@ -593,6 +593,371 @@ const LOST_VAULT_GARAGE_VEHICLES = [
       },
     ],
   },
+  {
+    vdf: "valon998.vdf",
+    name: "[LOST] Family Tank (Unreferenced valon998.vdf)",
+    class: "Lost",
+    grid_key: "Large",
+    chassis: "cfwagonn.cdf",
+    cost: 95605,
+    weight_lb: 22230,
+    armor: 27000,
+    internal: 12000,
+    engine_power: 246,
+    engine_power_tiers: [246, 300, 323, 380],
+    coef_drag: 50.0,
+    snap_file: "wgnsnap.rim",
+    silhouette_file: "svcwcr01.rim",
+    paints: ["cfwagon2.tga", "cfwagonn.tga"],
+    weapons: [],
+    variants: [
+      {
+        vdf: "valon998.vdf",
+        variant_name: "Family Tank",
+        cost: 95605,
+        engine: 0,
+        transmission: 0,
+        suspension: 0,
+        brakes: 0,
+        paint: "cfwagon2.tga",
+        weapons: [
+          { mount: "Front", name: "Radar_Missile_Launcher", x: 1, y: 0, extra_fields: [] },
+          { mount: "Top", name: "Mortar", x: 2, y: 1, extra_fields: [] },
+        ],
+        specials: [
+          { mount: "Back1", name: "NO2_Special_1", x: 0, y: 0, extra_fields: [] },
+          { mount: "Back1", name: "NO2_Special_1", x: 0, y: 1, extra_fields: [] },
+          { mount: "Back1", name: "NO2_Special_1", x: 0, y: 2, extra_fields: [] },
+          { mount: "Back2", name: "Chaff_Special_1", x: 0, y: 0, extra_fields: [] },
+          { mount: "Back2", name: "Flare_Special_1", x: 0, y: 1, extra_fields: [] },
+        ],
+        shields: [
+          { mount: "Front", name: "Armor", x: 0, y: 0, extra_fields: [] },
+          { mount: "Front", name: "Armor", x: 0, y: 1, extra_fields: [] },
+          { mount: "Front", name: "Armor", x: 4, y: 0, extra_fields: [] },
+          { mount: "IntSpace1", name: "Radar_Missile_Shielding", x: 0, y: 0, extra_fields: [] },
+          { mount: "IntSpace2", name: "Heat_Missile_Shielding", x: 0, y: 0, extra_fields: [] },
+          { mount: "IntSpace3", name: "Armor", x: 0, y: 0, extra_fields: [] },
+          { mount: "IntSpace3", name: "Armor", x: 1, y: 0, extra_fields: [] },
+          { mount: "Back1", name: "Armor", x: 1, y: 3, extra_fields: [] },
+          { mount: "Back2", name: "Armor", x: 0, y: 3, extra_fields: [] },
+          { mount: "Back2", name: "Armor", x: 0, y: 2, extra_fields: [] },
+        ],
+      },
+    ],
+  },
+  {
+    vdf: "val_x999.vdf",
+    name: "[LOST] Oiler (Unreferenced val_x999.vdf)",
+    class: "Lost",
+    grid_key: "Large",
+    chassis: "colightn.cdf",
+    cost: 32920,
+    weight_lb: 12000,
+    armor: 15500,
+    internal: 10000,
+    engine_power: 380,
+    engine_power_tiers: [246, 300, 323, 380],
+    coef_drag: 10.0,
+    snap_file: "litsnap.rim",
+    silhouette_file: "svcwcr01.rim",
+    paints: ["colightn.tga", "coligh2.tga"],
+    weapons: [],
+    variants: [
+      {
+        vdf: "val_x999.vdf",
+        variant_name: "Oiler",
+        cost: 32920,
+        engine: 3,
+        transmission: 3,
+        suspension: 0,
+        brakes: 0,
+        paint: "colightn.tga",
+        weapons: [
+          { mount: "Bumper", name: "Carbide_Cutters", x: 0, y: 0, extra_fields: [] },
+          { mount: "Front", name: "Light_Machine_Gun", x: 2, y: 1, extra_fields: [] },
+          { mount: "Dropper1", name: "Oil_Dropper", x: 0, y: 0, extra_fields: [] },
+          { mount: "Dropper2", name: "Oil_Dropper", x: 1, y: 0, extra_fields: [] },
+        ],
+        specials: [
+          { mount: "Top", name: "NO2_Special_1", x: 0, y: 1, extra_fields: [] },
+          { mount: "Top", name: "NO2_Special_1", x: 2, y: 1, extra_fields: [] },
+          { mount: "Top", name: "Chaff_Special_1", x: 0, y: 2, extra_fields: [] },
+          { mount: "Top", name: "Flare_Special_1", x: 2, y: 2, extra_fields: [] },
+          { mount: "Top", name: "Fire-X_Special_1", x: 2, y: 3, extra_fields: [] },
+          { mount: "Back2", name: "Fire-X_Special_2", x: 0, y: 0, extra_fields: [] },
+        ],
+        shields: [
+          { mount: "Top", name: "Armor", x: 1, y: 3, extra_fields: [] },
+          { mount: "IntSpace1", name: "Heat_Missile_Shielding", x: 0, y: 0, extra_fields: [] },
+          { mount: "Back2", name: "Armor", x: 0, y: 2, extra_fields: [] },
+        ],
+      },
+    ],
+  },
+  {
+    vdf: "valle999.vdf",
+    name: "[LOST] US Army (Unreferenced valle999.vdf)",
+    class: "Lost",
+    grid_key: "Large",
+    chassis: "cfdclydn.cdf",
+    cost: 19745,
+    weight_lb: 14100,
+    armor: 15500,
+    internal: 10000,
+    engine_power: 380,
+    engine_power_tiers: [246, 300, 323, 380],
+    coef_drag: 10.0,
+    snap_file: "clysnap.rim",
+    silhouette_file: "svcwcr01.rim",
+    paints: ["cfdclyd2.tga", "cfdclydn.tga"],
+    weapons: [],
+    variants: [
+      {
+        vdf: "valle999.vdf",
+        variant_name: "US Army",
+        cost: 19745,
+        engine: 3,
+        transmission: 1,
+        suspension: 1,
+        brakes: 1,
+        paint: "cfdclyd2.tga",
+        weapons: [
+          { mount: "Front", name: "IR_Missile_Launcher", x: 2, y: 0, extra_fields: [] },
+          { mount: "Top", name: "Heavy_Machine_Gun", x: 2, y: 1, extra_fields: [] },
+          { mount: "Top", name: "Light_Machine_Gun", x: 0, y: 1, extra_fields: [] },
+        ],
+        specials: [],
+        shields: [
+          { mount: "IntSpace1", name: "Flame_Shielding", x: 0, y: 0, extra_fields: [] },
+          { mount: "Back2", name: "Armor", x: 0, y: 0, extra_fields: [] },
+          { mount: "Back2", name: "Armor", x: 1, y: 0, extra_fields: [] },
+        ],
+      },
+    ],
+  },
+];
+
+// Cut 1999 Garage arsenal items whose authentic RGB565 .rim icons shipped inside
+// Data/Shell/ui565.zfs (and wacidthr.wav / pfx_acid.tga / pfx_boil.tga / G_alacid),
+// strictly gated behind Lost Features mode so stock play stays 1:1 retail.
+const LOST_VAULT_GARAGE_PARTS = [
+  {
+    id: "Acid_Thrower",
+    file_stem: "gacthro",
+    name: "[LOST] Acid Thrower (gacthro.rim)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut corrosive liquid projector recovered from ui565.zfs (gacthro.rim 3x3), wav.zfs (wacidthr.wav), and tga.zfs (pfx_acid.tga / pfx_boil.tga). Coats targets in persistent acid corrosion that lights the cvpitdef G_alacid warning lamp.",
+    kind: "Weapon_Name",
+    mount_point: "Weapon",
+    width: 3,
+    height: 3,
+    mask: 0xff800000 >>> 0,
+    item_type: 0,
+    turreted: false,
+    sprite_file: "gacthro.rim",
+    image_width: 67,
+    image_height: 67,
+    damage: 1450,
+    ammo: 18,
+    armor_points: 0,
+    cost: 4295,
+    weight: 1100,
+    is_lost: true,
+  },
+  {
+    id: "Turreted_Acid_Thrower",
+    file_stem: "gacthrot",
+    name: "[LOST] Turreted Acid Thrower (gacthrot.rim)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut 360-degree roof-mounted Acid Thrower recovered from ui565.zfs (gacthrot.rim 4x4). Fires corrosive streams with wacidthr.wav audio and pfx_acid/pfx_boil particle bursts.",
+    kind: "Weapon_Name",
+    mount_point: "Roof",
+    width: 4,
+    height: 4,
+    mask: 0xffff0000 >>> 0,
+    item_type: 0,
+    turreted: true,
+    sprite_file: "gacthrot.rim",
+    image_width: 89,
+    image_height: 89,
+    damage: 1450,
+    ammo: 18,
+    armor_points: 0,
+    cost: 6895,
+    weight: 1650,
+    is_lost: true,
+  },
+  {
+    id: "PopUp_Mine_Dropper",
+    file_stem: "gbilmin",
+    name: "[LOST] Pop-Up Bouncing Mine (gbilmin.rim)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut 2x3 bouncing anti-vehicle mine dropper recovered from ui565.zfs (gbilmin.rim). Launches upward before airbursting when a vehicle or pedestrian enters its sensor radius.",
+    kind: "Weapon_Name",
+    mount_point: "Dropper",
+    width: 2,
+    height: 3,
+    mask: 0xfc000000 >>> 0,
+    item_type: 0,
+    turreted: false,
+    sprite_file: "gbilmin.rim",
+    image_width: 45,
+    image_height: 67,
+    damage: 9000,
+    ammo: 12,
+    armor_points: 0,
+    cost: 2495,
+    weight: 850,
+    is_lost: true,
+  },
+  {
+    id: "Smoke_Sprayer",
+    file_stem: "gdsmoke",
+    name: "[LOST] Smoke Sprayer (gdsmoke.rim)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut rear smokescreen dropper recovered from ui565.zfs (gdsmoke.rim 1x4) and i82sim.dll (0x101c0621). Blanks pursuers' radar locks with dense obscuring smoke clouds.",
+    kind: "Weapon_Name",
+    mount_point: "Dropper",
+    width: 1,
+    height: 4,
+    mask: 0xf0000000 >>> 0,
+    item_type: 0,
+    turreted: false,
+    sprite_file: "gdsmoke.rim",
+    image_width: 23,
+    image_height: 89,
+    damage: 0,
+    ammo: 14,
+    armor_points: 0,
+    cost: 1495,
+    weight: 500,
+    is_lost: true,
+  },
+  {
+    id: "Acid_Shielding",
+    file_stem: "gshacid",
+    name: "[LOST] Acid Shielding (gshacid.rim)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut corrosive-resistant chassis coating recovered from ui565.zfs (gshacid.rim 4x1). Blocks Acid Thrower corrosion and neutralizes acid damage-over-time.",
+    kind: "Weapon_Name",
+    mount_point: "Shield",
+    width: 4,
+    height: 1,
+    mask: 0xf0000000 >>> 0,
+    item_type: 2,
+    turreted: false,
+    sprite_file: "gshacid.rim",
+    image_width: 89,
+    image_height: 23,
+    damage: 0,
+    ammo: 0,
+    armor_points: 0,
+    cost: 1995,
+    weight: 2600,
+    is_lost: true,
+  },
+  {
+    id: "Acid-X_Special_1",
+    file_stem: "gspacid1",
+    name: "[LOST] Acid-X Neutralizer (2x1)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut horizontal 2x1 Acid-X countermeasure recovered from ui565.zfs (gspacid1.rim). Instantly neutralizes active acid corrosion and clears the G_alacid warning lamp.",
+    kind: "Weapon_Name",
+    mount_point: "Special",
+    width: 2,
+    height: 1,
+    mask: 0xc0000000 >>> 0,
+    item_type: 1,
+    turreted: false,
+    sprite_file: "gspacid1.rim",
+    image_width: 45,
+    image_height: 23,
+    damage: 0,
+    ammo: 5,
+    armor_points: 0,
+    cost: 795,
+    weight: 350,
+    is_lost: true,
+  },
+  {
+    id: "Acid-X_Special_2",
+    file_stem: "gspacid2",
+    name: "[LOST] Acid-X Neutralizer (1x2)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut vertical 1x2 Acid-X countermeasure recovered from ui565.zfs (gspacid2.rim). Instantly neutralizes active acid corrosion and clears the G_alacid warning lamp.",
+    kind: "Weapon_Name",
+    mount_point: "Special",
+    width: 1,
+    height: 2,
+    mask: 0xc0000000 >>> 0,
+    item_type: 1,
+    turreted: false,
+    sprite_file: "gspacid2.rim",
+    image_width: 23,
+    image_height: 45,
+    damage: 0,
+    ammo: 5,
+    armor_points: 0,
+    cost: 795,
+    weight: 350,
+    is_lost: true,
+  },
+  {
+    id: "Radar-X_Special_1",
+    file_stem: "gspcloa1",
+    name: "[LOST] Radar-X Stealth Cloak (2x1)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut horizontal 2x1 Radar-X electronic stealth cloak recovered from ui565.zfs (gspcloa1.rim). Hides your vehicle from enemy radar blips and breaks IR/Radar missile locks for 8 seconds.",
+    kind: "Weapon_Name",
+    mount_point: "Special",
+    width: 2,
+    height: 1,
+    mask: 0xc0000000 >>> 0,
+    item_type: 1,
+    turreted: false,
+    sprite_file: "gspcloa1.rim",
+    image_width: 45,
+    image_height: 23,
+    damage: 0,
+    ammo: 3,
+    armor_points: 0,
+    cost: 1895,
+    weight: 420,
+    is_lost: true,
+  },
+  {
+    id: "Radar-X_Special_2",
+    file_stem: "gspcloa2",
+    name: "[LOST] Radar-X Stealth Cloak (1x2)",
+    manuf: "1999 Disc Vault",
+    description:
+      "Cut vertical 1x2 Radar-X electronic stealth cloak recovered from ui565.zfs (gspcloa2.rim). Hides your vehicle from enemy radar blips and breaks IR/Radar missile locks for 8 seconds.",
+    kind: "Weapon_Name",
+    mount_point: "Special",
+    width: 1,
+    height: 2,
+    mask: 0xc0000000 >>> 0,
+    item_type: 1,
+    turreted: false,
+    sprite_file: "gspcloa2.rim",
+    image_width: 23,
+    image_height: 45,
+    damage: 0,
+    ammo: 3,
+    armor_points: 0,
+    cost: 1895,
+    weight: 420,
+    is_lost: true,
+  },
 ];
 
 export class TetrisGarage {
@@ -605,16 +970,13 @@ export class TetrisGarage {
     this.onStateChange = onStateChange;
 
     this.baseVehicles = catalog.vehicles || [];
+    this.baseWeapons = catalog.weapons || [];
     this.lostUnlocked = false;
     this.vehicles = [...this.baseVehicles];
-    this.weapons = catalog.weapons || [];
+    this.weapons = [...this.baseWeapons];
     this.grids = { Bike: CUT_MOTORCYCLE_GRID_DEF, ...(catalog.grids || {}) };
     this.weaponByKey = new Map();
-    for (const w of this.weapons) {
-      this.weaponByKey.set(w.id.toLowerCase(), w);
-      this.weaponByKey.set(w.file_stem.toLowerCase(), w);
-      this.weaponByKey.set(w.name.toLowerCase(), w);
-    }
+    this._rebuildWeaponIndex();
 
     this.savedVariants = loadSavedVariants();
     this.classFilter = "All";
@@ -648,12 +1010,28 @@ export class TetrisGarage {
     return this.vehicles.find((v) => v.vdf === this.state.vehicleVdf) || this.vehicles[0];
   }
 
+  _rebuildWeaponIndex() {
+    this.weaponByKey = new Map();
+    for (const w of this.weapons) {
+      this.weaponByKey.set(w.id.toLowerCase(), w);
+      this.weaponByKey.set(w.file_stem.toLowerCase(), w);
+      this.weaponByKey.set(w.name.toLowerCase(), w);
+    }
+  }
+
   setLostUnlocked(enabled) {
     const next = Boolean(enabled);
     this.lostUnlocked = next;
     this.vehicles = next
       ? [...this.baseVehicles, ...LOST_VAULT_GARAGE_VEHICLES]
       : [...this.baseVehicles];
+    this.weapons = next
+      ? [...this.baseWeapons, ...LOST_VAULT_GARAGE_PARTS]
+      : [...this.baseWeapons];
+    this._rebuildWeaponIndex();
+    if (!next && this.selectedPart?.is_lost) {
+      this.selectedPart = null;
+    }
     if (!next && this.classFilter === "Lost") {
       this.classFilter = "All";
     }
@@ -661,6 +1039,7 @@ export class TetrisGarage {
       const lostTab = document.querySelector('[data-pc-class="Lost"]');
       if (lostTab) lostTab.style.display = next ? "" : "none";
       this.renderChassisScreen();
+      this.renderCustomizer();
     }
   }
 

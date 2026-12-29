@@ -2250,11 +2250,28 @@ const LOST_ORPHAN_SBX_MUSEUM = [
   "sd16txc00",
 ];
 
+const LOST_ARSENAL_GALLERY = [
+  ["gacthro.rim", "Acid Thrower (3x3)"],
+  ["gacthrot.rim", "Turret Acid (4x4)"],
+  ["gbilmin.rim", "Pop-Up Mine (2x3)"],
+  ["gdsmoke.rim", "Smoke Sprayer (1x4)"],
+  ["gshacid.rim", "Acid Shield (4x1)"],
+  ["gspacid1.rim", "Acid-X (2x1)"],
+  ["gspcloa1.rim", "Radar-X (2x1)"],
+];
+
 const LOST_ORPHAN_VFX_GALLERY = [
+  ["pfx_acid.tga", "pfx_acid.tga (Cut Acid)"],
   ["pfx_boil.tga", "pfx_boil.tga (Cut Boil)"],
   ["pfx_dirt.tga", "pfx_dirt.tga (Orphan Dirt)"],
   ["wfx_burn.tga", "wfx_burn.tga (Orphan Scorch)"],
   ["grdfir01.bmp", "GrdFir01..16 (Retail NO2)"],
+  ["exitbg.rim", "exitbg.rim (Cut Exit)"],
+  ["sgvctibg.rim", "sgvctibg.rim (Cut Banner)"],
+  ["logo0.rim", "logo0.rim (Cut Logo)"],
+  ["siapcr01.rim", "siapcr01.rim (Cut IA Card)"],
+  ["smansm12.rim", "smansm12.rim (Cut Manual)"],
+  ["smanstuf.rim", "smanstuf.rim (Cut Manual Art)"],
 ];
 
 const LOST_UNUSED_WAV_JUKEBOX = [
@@ -2272,6 +2289,52 @@ const LOST_UNUSED_WAV_JUKEBOX = [
   ["bguardbk.wav", "Guard Break"],
   ["brobsera.wav", "Robot Servo"],
 ];
+
+const LOST_UNUSED_VO_JUKEBOX = [
+  ["ep006v00.wav", "Cut Epilogue 06"],
+  ["ep013x00.wav", "Cut Epilogue 13"],
+  ["ep014x00.wav", "Cut Epilogue 14"],
+  ["gngrov04.wav", "Groove Cut Line"],
+  ["gnskyv09.wav", "Skeeter Cut #1"],
+  ["gnskyx24.wav", "Skeeter Cut #2"],
+  ["gntauv31.wav", "Taurus Cut #1"],
+  ["gntauv34.wav", "Taurus Cut #2"],
+  ["an001x05.wav", "Announcer Cut #1"],
+  ["an014x00.wav", "Announcer Cut #2"],
+];
+
+const LOST_DLL_CHEATS = [
+  ["KISS", "Full Armor + Internal Repair"],
+  ["LOVE", "Full Ammo + All Specials"],
+  ["CUDDLE", "Toggle Invincibility (God Mode)"],
+  ["HUGS", "Toggle Unlimited Ammo"],
+  ["CARESS", "Instant Super NO2 Surge"],
+  ["IMLAME", "Complete / Skip Mission"],
+  ["SYRUP", "Toggle Slow-Mo Physics"],
+  ["MRFREEZE", "Toggle Freeze AI Bots"],
+  ["NUKEME", "Detonate All Nearby Enemies"],
+];
+
+function triggerLostCheatCode(code) {
+  const norm = String(code || "").trim().toUpperCase();
+  if (!norm) return false;
+  const entry = LOST_DLL_CHEATS.find(([c]) => c === norm);
+  if (!entry) return false;
+  const st = document.getElementById("lost-status");
+  if (typeof shell.wasm?.apply_cheat_code === "function") {
+    const msg = shell.wasm.apply_cheat_code(norm);
+    playWebAudioOneShot("btclick.wav", 0.55);
+    if (st) st.textContent = msg || `Cheat ${norm} activated: ${entry[1]}`;
+    return true;
+  }
+  shell.pendingLostCheats = shell.pendingLostCheats || [];
+  if (!shell.pendingLostCheats.includes(norm)) shell.pendingLostCheats.push(norm);
+  playWebAudioOneShot("btclick.wav", 0.55);
+  if (st) {
+    st.textContent = `Queued DLL cheat ${norm} (${entry[1]}) — launches with Lost Features!`;
+  }
+  return true;
+}
 
 const LOST_BIKE_VDF_TEXT = [
   "Vehicle_Object",
@@ -2317,6 +2380,55 @@ const LOST_BIKE_VDF_TEXT = [
 ].join("\r\n");
 
 function populateLostVaultInspector() {
+  const cheatEl = document.getElementById("lost-cheat-deck");
+  if (cheatEl && !cheatEl.dataset.populated) {
+    cheatEl.dataset.populated = "1";
+    for (const [code, desc] of LOST_DLL_CHEATS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dd-pushbtn";
+      btn.style.cssText = "padding:3px 7px;font-size:10px;color:#ffd066;";
+      btn.title = `DLL 0x100f4053 Cheat: ${code} — ${desc}`;
+      btn.textContent = code;
+      btn.addEventListener("click", () => {
+        triggerLostCheatCode(code);
+      });
+      cheatEl.appendChild(btn);
+    }
+  }
+  const arsenalEl = document.getElementById("lost-arsenal-gallery");
+  if (arsenalEl && !arsenalEl.dataset.populated) {
+    arsenalEl.dataset.populated = "1";
+    for (const [fname, label] of LOST_ARSENAL_GALLERY) {
+      const card = document.createElement("div");
+      card.style.cssText =
+        "display:flex;flex-direction:column;align-items:center;gap:2px;background:#08101c;border:1px solid rgba(110,235,160,0.45);border-radius:3px;padding:3px 4px;width:78px;cursor:pointer;";
+      card.title = `${label} — click to unlock & customize in Lost Garage`;
+      const img = document.createElement("img");
+      img.src = uiAssetUrl(fname);
+      img.alt = label;
+      img.style.cssText = "width:38px;height:38px;object-fit:contain;background:#000;border-radius:2px;";
+      const cap = document.createElement("span");
+      cap.textContent = label;
+      cap.style.cssText = "font:9px/1.15 var(--mono);color:#9ce6b0;text-align:center;";
+      card.append(img, cap);
+      card.addEventListener("click", () => {
+        localStorage.setItem("i82_lost_unlock", "1");
+        window.__i82SyncLostRides?.();
+        if (shell.tetris) {
+          shell.tetris.setLostUnlocked(true);
+          shell.tetris.activeTab = fname.startsWith("gsh")
+            ? "shields"
+            : fname.startsWith("gsp")
+              ? "specials"
+              : "weapons";
+          shell.tetris.renderCustomizer();
+        }
+        showDynaDyne("garage");
+      });
+      arsenalEl.appendChild(card);
+    }
+  }
   const vfxEl = document.getElementById("lost-vfx-gallery");
   if (vfxEl && !vfxEl.dataset.populated) {
     vfxEl.dataset.populated = "1";
@@ -2351,6 +2463,24 @@ function populateLostVaultInspector() {
         if (st) st.textContent = `Playing original 1999 disc clip: wav.zfs/${wav}`;
       });
       jukeEl.appendChild(btn);
+    }
+  }
+  const voEl = document.getElementById("lost-vo-jukebox");
+  if (voEl && !voEl.dataset.populated) {
+    voEl.dataset.populated = "1";
+    for (const [wav, label] of LOST_UNUSED_VO_JUKEBOX) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dd-pushbtn";
+      btn.style.cssText = "padding:3px 7px;font-size:10px;color:#8ad4ff;";
+      btn.title = `Play unreferenced original Data/VO/${wav}`;
+      btn.textContent = `▶ ${label}`;
+      btn.addEventListener("click", () => {
+        playWebAudioOneShot(wav, 0.95);
+        const st = document.getElementById("lost-status");
+        if (st) st.textContent = `Playing unreferenced 1999 voice clip: Data/VO/${wav}`;
+      });
+      voEl.appendChild(btn);
     }
   }
 }
@@ -2464,6 +2594,12 @@ async function launchLostFeaturesMod() {
     shell.wasm.apply_custom_vdf(LOST_BIKE_VDF_TEXT);
   } else {
     shell.wasm?.set_player_vehicle?.(vdf);
+  }
+  if (Array.isArray(shell.pendingLostCheats) && shell.pendingLostCheats.length && shell.wasm?.apply_cheat_code) {
+    for (const code of shell.pendingLostCheats) {
+      shell.wasm.apply_cheat_code(code);
+    }
+    shell.pendingLostCheats = [];
   }
   if (dom.vehicleSelect) {
     const low = String(vdf).toLowerCase();
@@ -4563,6 +4699,9 @@ function wireUi() {
     ["t07rank.vdf", "[LOST] Rank's Rig ('80 MoleMaster Drill)"],
     ["bnkgen01.vdf", "[LOST] Area 49 Armored Turret Bunker"],
     ["t24bnkr.vdf", "[LOST] Police Armored Turret Bunker"],
+    ["valon998.vdf", "[LOST] Family Tank (valon998.vdf)"],
+    ["val_x999.vdf", "[LOST] Oiler (val_x999.vdf)"],
+    ["valle999.vdf", "[LOST] US Army (valle999.vdf)"],
     ["16groov2.vdf", "[LOST] Groove's Custom (Campaign)"],
     ["creep1.vdf", "[LOST] Creeper (Campaign Boss)"],
     ["egg1.vdf", "[LOST] Easter Egg #1 (Structo + HMG)"],
@@ -5318,6 +5457,26 @@ function initTripAndTrainingHandlers() {
     if (st) st.textContent = `Bound "${target}" to ${formatKeyCodeLabel(e.code)}.`;
     renderKeyConfigTable();
   }, true);
+  // Wave 113A: Live keyboard detector for the 9 classic DLL cheat codes (0x100f4053),
+  // strictly gated behind Lost Features mode so normal play remains 1:1 retail.
+  let lostCheatBuf = "";
+  window.addEventListener("keydown", (e) => {
+    if (!shell.lostFeaturesActive || shell.rebindingKey) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = (e.target?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (dom.ddOverlay && !dom.ddOverlay.hidden) return;
+    if (e.key && e.key.length === 1 && /^[a-zA-Z]$/.test(e.key)) {
+      lostCheatBuf = (lostCheatBuf + e.key.toUpperCase()).slice(-12);
+      for (const [code] of LOST_DLL_CHEATS) {
+        if (lostCheatBuf.endsWith(code)) {
+          lostCheatBuf = "";
+          triggerLostCheatCode(code);
+          break;
+        }
+      }
+    }
+  });
 }
 
 if (typeof document !== "undefined") {

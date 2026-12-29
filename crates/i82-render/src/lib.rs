@@ -150,6 +150,19 @@ pub struct VehicleCockpitRadarPanel {
     pub image: Handle<Image>,
 }
 
+/// Retail `cvpitdef.sbx` `G_ARROW` (`pvpgarrw.bmp`) 3D dashboard directional chevron indicator.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleCockpitArrow {
+    pub base_scale: Vec3,
+}
+
+/// Retail `cvpitdef.sbx` `Windshield` (`vp_wndsh.tga` + `splat1.tga` paint splatter, DLL `0x1018cc05`).
+#[derive(Component, Debug, Clone)]
+pub struct VehicleCockpitWindshield {
+    pub image: Handle<Image>,
+    pub last_quant: i16,
+}
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleExteriorBody;
 

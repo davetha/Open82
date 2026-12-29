@@ -319,7 +319,8 @@ pub struct SimSession {
     pub decoys: Vec<CountermeasureDecoy>,
     effects_rng: u32,
     spawn_rng: u32,
-    wind_angle: f32,
+    ai_gun_rng: u32,
+    weather_state: world::WeatherState,
     wind: Vec3,
     pub remote_vehicle_ids: Vec<u32>,
     remote_generations: std::collections::HashMap<u32, u64>,
@@ -412,11 +413,46 @@ fn pick_team_spawn(
 }
 
 impl SimSession {
+    // 0x101a130e..0x101a13ea traces once per blade per update, before
+    // requiring any chassis overlap. A hit blocks the fallback ray even
+    // when the first obstruction is scenery or a wreck.
+    fn cutter_strikes(&self) -> Vec<(usize, usize)> {
+        let mut strikes = Vec::new();
+        for (i, car) in self.vehicles.iter().enumerate() {
+            car.cutter_hits(|from, delta| {
+                let mut first = self.world.weapon_ray_fraction(from, from + delta, car.id);
+                let mut victim = None;
+                for (j, other) in self.vehicles.iter().enumerate() {
+                    if i != j
+                        && !other.mission_hidden
+                        && other.regen.is_none()
+                        && let Some(t) = other.hull_intersection(from, delta)
+                        && first.is_none_or(|best| t < best)
+                    {
+                        first = Some(t);
+                        victim = Some(j);
+                    }
+                }
+                if let Some(j) = victim {
+                    strikes.push((i, j));
+                }
+                first.is_some()
+            });
+        }
+        strikes
+    }
+
     fn resolve_vehicle_collisions(&mut self, dt: f32) {
         // Each positional correction can push a car into another pair. Rebuild
         // contacts from the updated positions, with no retry state across ticks.
         let mut pair_collisions = Vec::new();
         let mut emitted = std::collections::HashSet::new();
+        let strikes = self.cutter_strikes();
+        for &(i, j) in &strikes {
+            let damage = self.vehicles[i].contact_damage_bonus * dt;
+            let seed = self.vehicles[j].id ^ (self.vehicles[i].id << 1);
+            self.vehicles[j].apply_actor_damage(damage, seed);
+        }
         // Four impulse passes, then at most eight position-only sweeps.
         const MAX_PASSES: usize = vehicle::IMPULSE_PASSES + 8;
         let mut pass = 0;
@@ -451,11 +487,10 @@ impl SimSession {
                         .copied()
                         .flatten()
                         .or_else(|| headings.get(j).copied().flatten());
-                    let Some((impact, _, _, carbide_cutters)) = resolve_vehicle_contact(
+                    let Some(contact) = resolve_vehicle_contact(
                         a,
                         b,
                         pass,
-                        dt,
                         depth.get(i).cmp(&depth.get(j)),
                         anchor.or(row),
                     ) else {
@@ -514,13 +549,13 @@ impl SimSession {
                     if !pair_collisions.contains(&pair) {
                         pair_collisions.push(pair);
                     }
-                    if (impact > 3.5 || carbide_cutters) && emitted.insert(pair) {
+                    if contact.audible && emitted.insert(pair) {
                         self.events.push(SimEvent::VehicleCollision {
                             a_id: a.id,
                             b_id: b.id,
-                            impact_speed: impact,
+                            impact_speed: contact.impact,
                             position: (a.position + b.position) * 0.5,
-                            carbide_cutters,
+                            carbide_cutters: strikes.contains(&(i, j)) || strikes.contains(&(j, i)),
                         });
                     }
                 }
@@ -551,6 +586,19 @@ impl SimSession {
                 break;
             }
             pass = (pass + 1).max(vehicle::IMPULSE_PASSES);
+        }
+        // A ray alone can play the cutter cue, but cannot transfer a potato.
+        for (i, j) in strikes {
+            let (a, b) = (&self.vehicles[i.min(j)], &self.vehicles[i.max(j)]);
+            if emitted.insert((a.id, b.id)) {
+                self.events.push(SimEvent::VehicleCollision {
+                    a_id: a.id,
+                    b_id: b.id,
+                    impact_speed: 0.,
+                    position: (a.position + b.position) * 0.5,
+                    carbide_cutters: true,
+                });
+            }
         }
         for (a_id, b_id) in pair_collisions {
             self.mode_runtime.handle_vehicle_collision(
@@ -869,7 +917,8 @@ impl SimSession {
             decoys: Vec::new(),
             effects_rng: vehicle::RETAIL_SEED,
             spawn_rng: 1,
-            wind_angle: 0.,
+            ai_gun_rng: 1,
+            weather_state: Default::default(),
             wind: Vec3::ZERO,
             remote_vehicle_ids: Vec::new(),
             remote_generations: Default::default(),
@@ -2631,20 +2680,26 @@ impl SimSession {
         self.events.clear();
         for veh in &mut self.vehicles {
             veh.init_controller(&mut self.effects_rng);
-            for burst in &mut veh.bot_drop_bursts {
+            for burst in &mut veh.bot_weapon_bursts {
                 *burst = (*burst - dt).max(0.);
             }
         }
-        // 0x100c97cf skips wind on the first weather update. Particles
-        // with bit 0x20 receive this displacement separately from velocity.
-        if self.world.weather != i82_formats::ascii::WeatherKind::None && self.sim_time > dt {
-            let roll = (vehicle::retail_draw(&mut self.effects_rng) & 0x7fff) % 1000;
-            self.wind_angle += dt * ((f32::from(roll) - 500.) * 0.002 * 0.5);
-            let (sin, cos) = f64::from(self.wind_angle).sin_cos();
-            self.wind = Vec3::new((1.5 * sin) as f32, 0., (1.5 * cos) as f32);
-        } else {
-            self.wind = Vec3::ZERO;
-        }
+        let player_motion = match self.player_control {
+            ControlMode::InVehicle(_) => self.player_vehicle_index().map(|i| {
+                let car = &self.vehicles[i];
+                (car.velocity, car.forward())
+            }),
+            ControlMode::OnFoot => Some((
+                self.pedestrian.velocity,
+                Quat::from_rotation_y(self.pedestrian.yaw) * Vec3::Z,
+            )),
+        };
+        self.wind = self.weather_state.advance(
+            self.world.weather,
+            player_motion,
+            dt,
+            &mut self.effects_rng,
+        );
         if let Some(rt) = &mut self.mission_runtime {
             rt.clear_hit_sources();
         }
@@ -3144,15 +3199,18 @@ impl SimSession {
                         goal.0 = Some(waypoint);
                     }
                     ai::refresh_bot_nav_path(veh, goal.0, &self.world, dt);
-                    bot_inputs[vi] = ai::drive(
+                    let tactical = self.mission_runtime.is_none()
+                        && veh.spec.locomotion == ChassisLocomotion::Wheeled;
+                    bot_inputs[vi] = ai::plan_drive(
                         veh,
                         goal,
                         bot_targets[vi],
                         &self.vehicle_weapons[vi],
                         &self.world,
                         self.ai_skill,
+                        tactical.then_some(dt),
                     );
-                    if order.is_none() {
+                    if order.is_none() && !bot_inputs[vi].steer_is_analog {
                         ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
                     }
                     if let Some(limit) = speed_limit {
@@ -3394,7 +3452,20 @@ impl SimSession {
                 } else {
                     veh.bot_overturned_timer = 0.0;
                 }
-                ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
+                if self.mission_runtime.is_none()
+                    && veh.bot_reverse_timer <= 0.
+                    && veh.spec.locomotion == ChassisLocomotion::Wheeled
+                    && veh.grounded
+                    && !veh.overturned
+                    && ai::blocked_at_rest(veh, bot_inputs[vi], &self.world, &vehicles_snapshot)
+                {
+                    veh.bot_reverse_timer = 1.2;
+                    veh.bot_stuck_timer = 0.;
+                    veh.bot_path.clear();
+                    veh.bot_path_timer = 0.;
+                } else {
+                    ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
+                }
             }
             if ev.regen_started && self.local_peer_id.is_some() {
                 // +0x198, wreck, pending and ownership gates at 0x100a0629.
@@ -4675,6 +4746,7 @@ pub fn apply_map_restrictions(
                     | WeaponClass::DropperFire
                     | WeaponClass::DropperMine
                     | WeaponClass::DropperPaint
+                    | WeaponClass::DropperSmoke
             )
         {
             return false;
@@ -7220,6 +7292,7 @@ mod tests {
             WeaponClass::DropperFire,
             WeaponClass::DropperMine,
             WeaponClass::DropperPaint,
+            WeaponClass::DropperSmoke,
             WeaponClass::ContactBumper,
             WeaponClass::ContactCutters,
             WeaponClass::Mortar,
@@ -10404,16 +10477,37 @@ Springs = 0
             cutter.spec.has_carbide_cutters = true;
             cutter.contact_damage_bonus = 10400.0;
             let mut target = car(2, z, 3200.0);
-            let (_, da, db, cut) = resolve_vehicle_contact(
-                &mut cutter,
-                &mut target,
-                pass,
-                dt,
-                std::cmp::Ordering::Equal,
+            if pass > 0 {
+                let (_, da, db) =
+                    resolve_vehicle_pair_with_iter(&mut cutter, &mut target, pass).unwrap();
+                assert_eq!((da, db), (0., expected));
+                continue;
+            }
+            let mut sim = SimSession::from_arena(
+                "empty",
+                &MsaLevel::default(),
+                flat_terrain(),
+                &i82_vfs::MemoryOverlayProvider::new(),
                 None,
-            )
-            .unwrap();
-            assert_eq!((da, db, cut), (0.0, expected, expected > 0.0));
+            );
+            cutter.position += Vec3::splat(80.);
+            target.position += Vec3::splat(80.);
+            let armor = target.armor;
+            sim.vehicles = vec![cutter, target];
+            sim.resolve_vehicle_collisions(dt);
+            let cut = sim.events.iter().any(|event| {
+                matches!(
+                    event,
+                    SimEvent::VehicleCollision {
+                        carbide_cutters: true,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(
+                (armor - sim.vehicles[1].armor, cut),
+                (expected, expected > 0.)
+            );
         }
 
         // A banked car hit off-center must respond in all inertia axes.
@@ -10919,6 +11013,8 @@ Springs = 0
         let ammo: Vec<_> = sim.vehicle_weapons[1].iter().map(|w| w.ammo).collect();
         sim.vehicles[1].bot_lock_target = Some(1);
         sim.vehicles[1].bot_lock_progress = 1.0;
+        // Force accepted trigger rolls so this still exercises blast safety.
+        sim.ai_gun_rng = 904946;
         let events = sim.step(FIXED_DT, &PlayerCommand::default());
         let fired: Vec<_> = events
             .iter()
@@ -10991,6 +11087,7 @@ Springs = 0
             ..Default::default()
         };
         let shoot = |s: &mut SimSession, weapon: &str, range: f32| {
+            s.ai_gun_rng = 904946;
             s.vehicles[0].position = origin + Vec3::Z * range;
             s.vehicle_weapons[1] =
                 vec![WeaponSlot::from_wdf(s.catalog.get(weapon).unwrap(), "Top1")];

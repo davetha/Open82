@@ -213,7 +213,7 @@ fn wave72_t09_sweep() {
                     }
                 }
                 if front_first && delay == 5 && ds == 0. {
-                    assert!((peak[1] - 0.508416).abs() < 0.00001);
+                    assert!((peak[1] - 0.758713).abs() < 0.00001);
                 }
                 println!(
                     "sweep front_first={front_first} {delay} {speed:.6} {contacts:?} peak={peak:.6?} jump={jump:.5?} settled={settled:?} clips={clips:?}"

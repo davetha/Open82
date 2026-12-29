@@ -39,6 +39,7 @@ pub enum WeaponClass {
     SpecialExtinguisher,
     SpecialSuccler,
     Shield,
+    DropperSmoke,
 }
 
 impl WeaponClass {
@@ -72,7 +73,12 @@ impl WeaponClass {
             Self::DropperFire
         } else if low.contains("mine") {
             Self::DropperMine
-        } else if low.contains("paint") || low.contains("spray") {
+        } else if low.contains("smoke_sprayer")
+            || low.contains("smoke sprayer")
+            || low.contains("gdsmoke")
+        {
+            Self::DropperSmoke
+        } else if low.contains("paint") || low.contains("gdpspray") {
             Self::DropperPaint
         } else if low.contains("bumper") {
             Self::ContactBumper
@@ -120,6 +126,7 @@ impl WeaponClass {
             Self::DropperFire => "dropper_fire",
             Self::DropperMine => "dropper_mine",
             Self::DropperPaint => "dropper_paint",
+            Self::DropperSmoke => "dropper_smoke",
             Self::ContactBumper => "bumper",
             Self::ContactCutters => "cutters",
             Self::Mortar => "mortar",
@@ -148,6 +155,7 @@ impl WeaponClass {
             "dropper_fire" => Self::DropperFire,
             "dropper_mine" => Self::DropperMine,
             "dropper_paint" => Self::DropperPaint,
+            "dropper_smoke" => Self::DropperSmoke,
             "bumper" => Self::ContactBumper,
             "cutters" => Self::ContactCutters,
             "mortar" => Self::Mortar,
@@ -239,8 +247,9 @@ impl WeaponSlot {
             WeaponClass::Laser
             | WeaponClass::Flame
             | WeaponClass::DropperOil
+            | WeaponClass::DropperPaint
             | WeaponClass::DropperFire => (wdf.max_ammo.max(0) as u32).saturating_mul(40),
-            WeaponClass::DropperPaint => (wdf.max_ammo.max(14) as u32) * 20,
+            WeaponClass::DropperSmoke => wdf.max_ammo.max(0) as u32,
             _ if wdf.max_ammo > 0 => wdf.max_ammo as u32,
             _ => 50,
         };
@@ -278,7 +287,7 @@ impl WeaponSlot {
             WeaponClass::Laser => "wcutlase.wav",
             WeaponClass::OrbitalUplink => "wlarfira.wav",
             WeaponClass::Mortar => "wmortarx.wav",
-            WeaponClass::DropperOil => "wsmodrop.wav",
+            WeaponClass::DropperOil | WeaponClass::DropperSmoke => "wsmodrop.wav",
             WeaponClass::DropperMine => "wminedrp.wav",
             WeaponClass::DropperFire => "wfiredrp.wav",
             WeaponClass::DropperPaint => "wpaidrop.wav",
@@ -336,7 +345,9 @@ impl WeaponSlot {
                 300.0
             },
             fire_rate,
-            damage: if wdf.damages > 0.0 {
+            damage: if matches!(class, WeaponClass::DropperSmoke | WeaponClass::DropperPaint) {
+                0.
+            } else if wdf.damages > 0.0 {
                 wdf.damages
             } else if matches!(
                 class,
@@ -344,7 +355,6 @@ impl WeaponSlot {
                     | WeaponClass::KarpoonHavik
                     | WeaponClass::KarpoonMagma
                     | WeaponClass::DropperOil
-                    | WeaponClass::DropperPaint
             ) {
                 0.0
             } else if class.is_special() {
@@ -371,6 +381,7 @@ impl WeaponSlot {
             WeaponClass::Laser
                 | WeaponClass::Flame
                 | WeaponClass::DropperOil
+                | WeaponClass::DropperPaint
                 | WeaponClass::DropperFire
         )
     }
@@ -991,7 +1002,24 @@ impl Emitters {
         if slot.cooldown > 0. {
             return false;
         }
-        if slot.continuous() {
+        // 0x101c0c46 exits on zero even for a missing smoke definition.
+        if slot.class == WeaponClass::DropperSmoke && slot.ammo == 0 {
+            return false;
+        }
+        let mut paint_count = 0;
+        if slot.class == WeaponClass::DropperPaint {
+            // 0x101bb827 tests the charge before draining. Even the last
+            // fraction of a unit can start a new stream.
+            if slot.ammo == 0 && slot.recharge_accum <= 0. {
+                return false;
+            }
+            slot.cooldown = self.dt;
+            slot.adjust_charge(-40. * self.dt.min(1.));
+            paint_count = self.paint_emissions(shooter.id, &slot.mount);
+            if paint_count == 0 {
+                return false;
+            }
+        } else if slot.continuous() {
             // All four test for strictly positive charge AFTER the drain.
             // A held empty laser stays empty and does not enter click cooldown.
             slot.cooldown = self.dt;
@@ -1101,27 +1129,35 @@ impl Emitters {
                     });
                 }
             }
+            // Class 14 jumps straight to the particle manager at
+            // 0x101c1dc8..0x101c1df9. No shot, hazard or status effect.
+            WeaponClass::DropperSmoke => {
+                sound_position = drop_mount(shooter, slot);
+            }
             WeaponClass::DropperPaint => {
-                let id = *next_id;
-                *next_id += 1;
-                spawned_proj_id = Some(id);
-                projectiles.push(Projectile {
-                    id,
-                    owner_vehicle_id: shooter.id,
-                    class: slot.class,
-                    position: shooter.position - fwd * 2.8 + Vec3::Y * 0.85,
-                    // 0x101bb874..0x101bb8d6 adds the full carrier
-                    // velocity to the sprayer axis scaled by eight.
-                    velocity: shooter.velocity - fwd * 8.,
-                    max_speed: 8.,
-                    damage: 0.0,
-                    splash_radius: 0.,
-                    remaining_life: 1.2,
-                    target_vehicle_id: None,
-                    cosmetic: false,
-                    from_handgun: false,
-                    flight: Default::default(),
-                });
+                sound_position = drop_mount(shooter, slot);
+                for _ in 0..paint_count {
+                    let id = *next_id;
+                    *next_id += 1;
+                    spawned_proj_id = Some(id);
+                    projectiles.push(Projectile {
+                        id,
+                        owner_vehicle_id: shooter.id,
+                        class: slot.class,
+                        position: sound_position,
+                        // 0x101bb874..0x101bb8d6 adds the full carrier
+                        // velocity to the sprayer axis scaled by eight.
+                        velocity: shooter.velocity - fwd * 8.,
+                        max_speed: 8.,
+                        damage: 0.0,
+                        splash_radius: 0.,
+                        remaining_life: 1.2,
+                        target_vehicle_id: None,
+                        cosmetic: false,
+                        from_handgun: false,
+                        flight: Default::default(),
+                    });
+                }
             }
             WeaponClass::Mortar => {
                 let id = *next_id;
@@ -1327,7 +1363,7 @@ pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
 
 // The mode-2 weapons share a finite, first-contact segment.
 // Test in each car's local frame so a parallel near miss is not a hit.
-fn weapon_ray(
+pub(crate) fn weapon_ray(
     world: &SimWorld,
     vehicles: &[VehicleState],
     owner: u32,
@@ -1345,16 +1381,10 @@ fn weapon_ray(
         if car.id == owner || !car.is_active() {
             continue;
         }
-        let inv = car.rotation.inverse();
-        if let Some((enter, exit)) = crate::world::box_interval(
-            inv * (from - car.position) - car.spec.bbox_center,
-            inv * delta,
-            (car.spec.bbox_max - car.spec.bbox_min) * 0.5,
-        ) && exit >= 0.
-            && enter <= 1.
-            && first.is_none_or(|(t, _)| enter.max(0.) < t)
+        if let Some(enter) = car.hull_intersection(from, delta)
+            && first.is_none_or(|(t, _)| enter < t)
         {
-            first = Some((enter.max(0.), Some(i)));
+            first = Some((enter, Some(i)));
         }
     }
     first.map(|(t, actor)| (from + delta * t, actor))

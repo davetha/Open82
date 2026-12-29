@@ -126,12 +126,12 @@ impl Landing {
         let s = samples[index];
         let case = usize::from(lead > 1.2) * 3 + delay / 5 - 1;
         let (peak, depth, count, first_load, first_roof) = [
-            (98, 1.4230556, 6, 94, 97),
-            (96, 1.2105284, 2, 87, 87),
-            (92, 1.259675, 3, 88, 92),
-            (97, 1.5642433, 6, 93, 96),
-            (96, 1.3133564, 2, 87, 87),
-            (92, 1.587369, 4, 88, 245),
+            (98, 1.4397306, 7, 94, 97),
+            (96, 1.2101097, 2, 87, 87),
+            (91, 1.2933168, 3, 88, 91),
+            (97, 1.5203791, 6, 93, 96),
+            (96, 1.219883, 2, 87, 87),
+            (92, 1.5821371, 4, 88, 92),
         ][case];
         assert_eq!(replay.peaks[0], s.raw);
         assert!(replay.peaks.iter().all(|&d| d > 1.15));
@@ -139,7 +139,7 @@ impl Landing {
         assert_eq!(s.peak_tick, peak);
         assert!((s.raw - depth).abs() < 1e-5);
         assert_eq!(s.bank_ticks, count);
-        assert_eq!(s.flat_ticks, usize::from(case == 0));
+        assert_eq!(s.flat_ticks, 0);
         assert!(samples[1 - index].raw < 1.15);
         assert_eq!((s.first_load, s.first_roof), (first_load, first_roof));
         assert!(s.penetration < 2. && s.roof > 0. && s.loads_at_peak[0] > 0.);

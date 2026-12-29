@@ -31,10 +31,11 @@ use i82_formats::mrm::MrmTerrain;
 use i82_formats::sbx::SbxModel;
 use i82_render::model::{
     HANDGUN_READY, ModelLod, composite_cockpit_radar_panel, composite_cockpit_weapons_panel,
-    resolve_sbx_bytes, sample_sbx_clip, sample_sbx_clip_clamped, sample_uv_offsets,
-    sample_vehicle_handgun, sbx_clip_duration, spawn_sbx_animated_rig, spawn_sbx_damage_shards,
-    spawn_sbx_model, spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun,
-    spawn_vehicle_with_lod, spawn_vehicle_with_opts, update_cockpit_gauge_mesh,
+    composite_cockpit_windshield, resolve_sbx_bytes, sample_sbx_clip, sample_sbx_clip_clamped,
+    sample_uv_offsets, sample_vehicle_handgun, sbx_clip_duration, spawn_sbx_animated_rig,
+    spawn_sbx_damage_shards, spawn_sbx_model, spawn_vehicle, spawn_vehicle_chunks,
+    spawn_vehicle_pov_handgun, spawn_vehicle_with_lod, spawn_vehicle_with_opts,
+    update_cockpit_gauge_mesh,
 };
 use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
@@ -5493,10 +5494,12 @@ pub fn sync_no2_flames_system(
                 PrimitiveTopology::TriangleList,
                 RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
             );
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
-            mesh.insert_indices(Indices::U32(Vec::new()));
+            // Seed one zero-area degenerate triangle so Bevy's mesh allocator does not warn
+            // about empty meshes while NO2 is inactive.
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; 3]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32, 0.0]; 3]);
+            mesh.insert_indices(Indices::U32(vec![0, 0, 0]));
             let mesh_h = meshes.add(mesh);
             let ent = commands
                 .spawn((
@@ -6267,6 +6270,8 @@ pub struct CockpitPanelSpriteCache {
     loaded: bool,
     weapons_base: Vec<u8>,
     radar_base: Vec<u8>,
+    windshield_base: Vec<u8>,
+    windshield_splat: Vec<u8>,
     weapon_icons: HashMap<u8, (Vec<u8>, usize, usize)>,
     special_icons: HashMap<u8, (Vec<u8>, usize, usize)>,
 }
@@ -6290,6 +6295,20 @@ impl CockpitPanelSpriteCache {
             && d.height == 64
         {
             self.radar_base = d.rgba8;
+        }
+        if let Ok(b) = vfs.read_bytes("vp_wndsh.tga")
+            && let Ok(d) = decode_tga(&b)
+            && d.width == 64
+            && d.height == 64
+        {
+            self.windshield_base = d.rgba8;
+        }
+        if let Ok(b) = vfs.read_bytes("splat1.tga")
+            && let Ok(d) = decode_tga(&b)
+            && d.width == 16
+            && d.height == 16
+        {
+            self.windshield_splat = d.rgba8;
         }
         let crop_bmp = |rgba: &[u8], sw: usize, sh: usize, rect: [usize; 4]| -> Vec<u8> {
             let [x0, y0, cw, ch] = rect;
@@ -6434,6 +6453,36 @@ fn cockpit_special_icon_key(class: WeaponClass) -> u8 {
     }
 }
 
+/// Compute horizontal turn direction (`-1` left, `+1` right, `0` centered ahead)
+/// for the `cvpitdef.sbx` `G_ARROW` (`pvpgarrw.bmp`) cockpit dashboard indicator.
+pub fn cockpit_arrow_direction(
+    player_pos: Vec3,
+    player_right: Vec3,
+    player_forward: Vec3,
+    target_pos: Vec3,
+) -> i8 {
+    let delta = Vec3::new(
+        target_pos.x - player_pos.x,
+        0.0,
+        target_pos.z - player_pos.z,
+    );
+    let dist = delta.length();
+    if dist < 1.0 {
+        return 0;
+    }
+    let dir = delta / dist;
+    let right_dot = dir.dot(Vec3::new(player_right.x, 0.0, player_right.z).normalize_or(Vec3::X));
+    let fwd_dot = dir.dot(Vec3::new(player_forward.x, 0.0, player_forward.z).normalize_or(Vec3::Z));
+    // Centered within ±8.6° directly ahead -> hide arrow; behind or off-axis -> point toward shorter turn.
+    if fwd_dot > 0.0 && right_dot.abs() < 0.15 {
+        0
+    } else if right_dot >= 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn sync_cockpit_lamps_system(
     time: Res<Time>,
@@ -6445,7 +6494,10 @@ pub fn sync_cockpit_lamps_system(
     mut images: ResMut<Assets<Image>>,
     mut lamp_q: Query<
         (&i82_render::VehicleCockpitLamp, &mut Visibility),
-        Without<i82_render::VehicleCockpitGauge>,
+        (
+            Without<i82_render::VehicleCockpitGauge>,
+            Without<i82_render::VehicleCockpitArrow>,
+        ),
     >,
     mut gauge_q: Query<
         (
@@ -6454,10 +6506,26 @@ pub fn sync_cockpit_lamps_system(
             &MeshMaterial3d<StandardMaterial>,
             &mut Visibility,
         ),
-        Without<i82_render::VehicleCockpitLamp>,
+        (
+            Without<i82_render::VehicleCockpitLamp>,
+            Without<i82_render::VehicleCockpitArrow>,
+        ),
+    >,
+    mut arrow_q: Query<
+        (
+            &i82_render::VehicleCockpitArrow,
+            &MeshMaterial3d<StandardMaterial>,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (
+            Without<i82_render::VehicleCockpitLamp>,
+            Without<i82_render::VehicleCockpitGauge>,
+        ),
     >,
     mut wpn_panel_q: Query<&mut i82_render::VehicleCockpitWeaponPanel>,
     rdr_panel_q: Query<&i82_render::VehicleCockpitRadarPanel>,
+    mut wnd_panel_q: Query<&mut i82_render::VehicleCockpitWindshield>,
 ) {
     let Some(sim_res) = active_sim else {
         return;
@@ -6638,6 +6706,70 @@ pub fn sync_cockpit_lamps_system(
                 {
                     composite_cockpit_radar_panel(data, &cache.radar_base, sweep_angle, &blips);
                 }
+            }
+        }
+
+        // Wave 113B: retail 3D cockpit Windshield paint splatter (vp_wndsh.tga + splat1.tga,
+        // DLL 0x1018cc05 / 0x100be054) matching paint_blind_timer fade curve.
+        if !wnd_panel_q.is_empty() {
+            let paint_timer = pv.map_or(0.0, |v| v.threats.paint_blind_timer);
+            let quant = (paint_timer.clamp(0.0, 10.0) * 20.0).round() as i16;
+            for mut panel in &mut wnd_panel_q {
+                if panel.last_quant != quant {
+                    panel.last_quant = quant;
+                    if let Some(mut img) = images.get_mut(&panel.image)
+                        && let Some(data) = img.data.as_mut()
+                    {
+                        composite_cockpit_windshield(
+                            data,
+                            &cache.windshield_base,
+                            &cache.windshield_splat,
+                            paint_timer,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Wave 112B: animate retail cvpitdef.sbx G_ARROW (pvpgarrw.bmp) dashboard directional chevrons
+    // toward the active locked target, scripted mission beacon, or next Race checkpoint.
+    let arrow_target: Option<Vec3> = sim
+        .target_lock
+        .targeted_vehicle_id
+        .and_then(|tid| sim.vehicles.iter().find(|v| v.id == tid && !v.destroyed))
+        .map(|v| v.position)
+        .or_else(|| sim.active_mission_beacon())
+        .or_else(|| {
+            let race = sim.mode_runtime.race.as_ref()?;
+            if race.checkpoints.is_empty() {
+                return None;
+            }
+            let pid = pv.map(|v| v.id)?;
+            let idx = sim
+                .mode_runtime
+                .scores
+                .iter()
+                .find(|r| r.vehicle_id == pid)
+                .map(|r| r.next_checkpoint)
+                .unwrap_or(0)
+                % race.checkpoints.len();
+            Some(race.checkpoints[idx])
+        });
+    for (arrow, mat_handle, mut tf, mut vis) in &mut arrow_q {
+        let dir = if in_cockpit && let (Some(v), Some(tgt)) = (pv, arrow_target) {
+            cockpit_arrow_direction(v.position, v.right(), v.forward(), tgt)
+        } else {
+            0
+        };
+        if dir == 0 {
+            *vis = Visibility::Hidden;
+        } else {
+            *vis = Visibility::Inherited;
+            tf.scale.x = arrow.base_scale.x.abs() * f32::from(dir);
+            if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
+                let scroll = (t * 1.8).fract();
+                mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(-scroll, 0.0));
             }
         }
     }
@@ -9704,6 +9836,7 @@ mod wasm_entry {
             "a_chaf1.tga",
             "paintdmg.tga",
             "splat1.tga",
+            "vp_wndsh.tga",
             "targshld.tga",
             "taurus.sbx",
             "skye.sbx",
@@ -14957,6 +15090,38 @@ Vehicle_Data {
         assert!(
             flames.ribbons.is_empty(),
             "all NO2 ribbons must expire within 0.64 s after boost ends"
+        );
+    }
+
+    #[test]
+    fn wave112_cockpit_arrow_direction_points_left_right_or_centered() {
+        let origin = Vec3::ZERO;
+        let right = Vec3::X;
+        let fwd = Vec3::Z;
+        // Straight ahead within deadzone -> centered (0)
+        assert_eq!(
+            cockpit_arrow_direction(origin, right, fwd, Vec3::new(0.5, 0.0, 40.0)),
+            0
+        );
+        // To the right -> +1
+        assert_eq!(
+            cockpit_arrow_direction(origin, right, fwd, Vec3::new(20.0, 0.0, 20.0)),
+            1
+        );
+        // To the left -> -1
+        assert_eq!(
+            cockpit_arrow_direction(origin, right, fwd, Vec3::new(-20.0, 0.0, 20.0)),
+            -1
+        );
+        // Directly behind -> non-zero turn cue
+        assert_ne!(
+            cockpit_arrow_direction(origin, right, fwd, Vec3::new(0.0, 0.0, -30.0)),
+            0
+        );
+        // Very close (< 1 m) -> hidden (0)
+        assert_eq!(
+            cockpit_arrow_direction(origin, right, fwd, Vec3::new(0.3, 0.0, 0.3)),
+            0
         );
     }
 }

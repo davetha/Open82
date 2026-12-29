@@ -9,6 +9,7 @@ pub(crate) struct Emitters {
     pub(super) gun_rng: u32,
     jets: Vec<Jet>,
     trails: Vec<Trail>,
+    paint: Vec<PaintStream>,
 }
 
 impl Default for Emitters {
@@ -18,6 +19,7 @@ impl Default for Emitters {
             gun_rng: RETAIL_SEED,
             jets: vec![],
             trails: vec![],
+            paint: vec![],
         }
     }
 }
@@ -28,6 +30,7 @@ impl Emitters {
         // Releasing the trigger drops the writer's reference. The actual
         // patches remain in the world until their own clock expires.
         self.trails.retain_mut(|t| std::mem::take(&mut t.held));
+        self.paint.retain_mut(|p| std::mem::take(&mut p.held));
         self.jets.retain_mut(|jet| {
             if jet.shot.take().is_none() {
                 jet.phase = 0.;
@@ -35,6 +38,34 @@ impl Emitters {
             }
             !jet.particles.is_empty()
         });
+    }
+
+    // 0x101bb8ee..0x101bb9fb. Reset the phase on a fresh press and
+    // emit as long as the accumulator is strictly negative.
+    pub(super) fn paint_emissions(&mut self, owner: u32, mount: &str) -> usize {
+        let stream = if let Some(p) = self
+            .paint
+            .iter_mut()
+            .find(|p| p.owner == owner && p.mount == mount)
+        {
+            p
+        } else {
+            self.paint.push(PaintStream {
+                owner,
+                mount: mount.to_owned(),
+                held: false,
+                phase: 0.,
+            });
+            self.paint.last_mut().unwrap()
+        };
+        stream.held = true;
+        stream.phase -= self.dt.min(1.);
+        let mut count = 0;
+        while stream.phase < 0. {
+            stream.phase += 0.05;
+            count += 1;
+        }
+        count
     }
 
     pub(super) fn jet(
@@ -151,6 +182,14 @@ pub(crate) fn drop_mount(shooter: &VehicleState, slot: &WeaponSlot) -> Vec3 {
         "Dropper1"
     };
     shooter.position + shooter.rotation * shooter.spec.muzzle_local_for_mount(mount, false)
+}
+
+#[derive(Clone)]
+struct PaintStream {
+    owner: u32,
+    mount: String,
+    held: bool,
+    phase: f32,
 }
 
 #[derive(Clone)]
@@ -278,4 +317,28 @@ mod tests {
         };
         assert!(!p.advance(0.6, 1.));
     }
+}
+
+#[test]
+fn wave112_spray_classes_and_per_mount_phase() {
+    for (id, class) in [
+        ("gdpspray.wdf", WeaponClass::DropperPaint),
+        ("gdsmoke.wdf", WeaponClass::DropperSmoke),
+        ("Acid_Shielding", WeaponClass::Shield),
+    ] {
+        assert_eq!(WeaponClass::classify(id, ""), class);
+        assert_eq!(WeaponClass::from_slug(class.slug()), class);
+    }
+    let mut jets = Emitters::default();
+    jets.begin_tick(0.05);
+    assert_eq!(jets.paint_emissions(1, "Dropper1"), 1);
+    jets.begin_tick(crate::FIXED_DT);
+    assert_eq!(jets.paint_emissions(1, "Dropper1"), 1);
+    jets.begin_tick(crate::FIXED_DT);
+    assert_eq!(jets.paint_emissions(1, "Dropper1"), 0);
+    assert_eq!(jets.paint_emissions(1, "Dropper2"), 1);
+    assert_eq!(jets.paint_emissions(2, "Dropper1"), 1);
+    jets.begin_tick(crate::FIXED_DT);
+    jets.begin_tick(0.125);
+    assert_eq!(jets.paint_emissions(1, "Dropper1"), 3);
 }

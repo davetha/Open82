@@ -947,8 +947,8 @@ pub struct VehicleState {
     #[serde(skip)]
     pub bot_lock_progress: f32,
     // Per mount, in the same order as SimSession::vehicle_weapons.
-    #[serde(default)]
-    pub(crate) bot_drop_bursts: Vec<f32>,
+    #[serde(default, rename = "bot_drop_bursts")]
+    pub(crate) bot_weapon_bursts: Vec<f32>,
     pub overturned: bool,
     pub braking: bool,
     pub gear: i8,
@@ -1033,7 +1033,7 @@ impl VehicleState {
         self.bot_lock_target = None;
         self.bot_seeker = None;
         self.bot_lock_progress = 0.;
-        self.bot_drop_bursts.clear();
+        self.bot_weapon_bursts.clear();
     }
 
     pub(crate) fn has_forward_drive(&self) -> bool {
@@ -1210,7 +1210,7 @@ impl VehicleState {
             bot_lock_target: None,
             bot_seeker: None,
             bot_lock_progress: 0.0,
-            bot_drop_bursts: Vec::new(),
+            bot_weapon_bursts: Vec::new(),
             overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
             gear: 1,
@@ -1395,16 +1395,14 @@ impl VehicleState {
         }))
     }
 
-    fn cuts_vehicle(&self, target: &Self) -> u8 {
-        self.cutter_hits(|from, delta| {
-            let inv = target.rotation.inverse();
-            crate::world::box_interval(
-                inv * (from - target.position) - target.spec.bbox_center,
-                inv * delta,
-                (target.spec.bbox_max - target.spec.bbox_min) * 0.5,
-            )
-            .is_some_and(|(lo, hi)| lo <= 1. && hi >= 0.)
-        })
+    pub(crate) fn hull_intersection(&self, from: Vec3, delta: Vec3) -> Option<f32> {
+        let inv = self.rotation.inverse();
+        let (lo, hi) = crate::world::box_interval(
+            inv * (from - self.position) - self.spec.bbox_center,
+            inv * delta,
+            (self.spec.bbox_max - self.spec.bbox_min) * 0.5,
+        )?;
+        (lo <= 1. && hi >= 0.).then_some(lo.max(0.))
     }
 
     pub(crate) fn attach_havik(&mut self) {
@@ -1503,7 +1501,7 @@ impl VehicleState {
         self.bot_lock_target = None;
         self.bot_seeker = None;
         self.bot_lock_progress = 0.;
-        self.bot_drop_bursts.clear();
+        self.bot_weapon_bursts.clear();
     }
 
     pub fn reset_at(&mut self, pos: Vec3, rot: Quat) {
@@ -2970,15 +2968,15 @@ fn integrate_vehicle(
         resolve_pill_world_collision(v.position, v.rotation, &v.spec, world)
     {
         // Use the CG at the contact pose, before translating the entire
-        // body out of penetration. A rotating nose can strike a wall even
-        // when the CG travels parallel to it (0x10102941..0x10102a35).
+        // body out of penetration. 0x10080480 uses the entire contact
+        // offset for point velocity even on the single-body path.
         let arm = collision_arm(v, contact_pt);
-        let into = (v.velocity + v.angular_velocity.cross(arm)).dot(hit.normal);
+        let into = contact_velocity(v, contact_pt).dot(hit.normal);
         v.position += hit.push_out;
         if into < 0.0 {
             let impact = -into;
             let dw = angular_response(v, arm, hit.normal);
-            let j_mag = -1.20 * into / (inv_mass + arm.cross(hit.normal).dot(dw));
+            let j_mag = 1.20 * closing_speed(into) / (inv_mass + arm.cross(hit.normal).dot(dw));
             v.velocity += hit.normal * (j_mag * inv_mass);
             v.angular_velocity =
                 (v.angular_velocity + dw * j_mag).clamp_length_max(MAX_OMEGA_RAD_S);
@@ -2989,10 +2987,9 @@ fn integrate_vehicle(
                 ev.wall_impact_speed = impact;
             }
             let damage = impact_damage(effective);
-            if damage > 0. {
-                let factor = if v.bumper_hit(contact_pt) { 0.2 } else { 1. };
-                v.apply_actor_damage(damage * factor, 1);
-            }
+            // 0x101d14e5..0x101d1509 passes the unsplit original
+            // [ebp-0x20] and a zero difficulty flag for a missing actor.
+            v.apply_damage(damage, 1);
         }
     }
 
@@ -3029,15 +3026,46 @@ pub fn resolve_vehicle_pair_with_iter(
     b: &mut VehicleState,
     pass: usize,
 ) -> Option<(f32, f32, f32)> {
-    resolve_vehicle_contact(
+    let cuts = |source: &VehicleState, target: &VehicleState| {
+        if pass != 0 {
+            return 0.;
+        }
+        let hits =
+            source.cutter_hits(|from, delta| target.hull_intersection(from, delta).is_some());
+        f32::from(hits) * source.contact_damage_bonus * crate::FIXED_DT * target.damage_scale
+    };
+    let (cut_a, cut_b) = (cuts(b, a), cuts(a, b));
+    let contact = resolve_vehicle_contact(
         a,
         b,
         pass.min(IMPULSE_PASSES - 1),
-        crate::FIXED_DT,
         std::cmp::Ordering::Equal,
         None,
-    )
-    .map(|(impact, da, db, _)| (impact, da, db))
+    )?;
+    a.apply_damage(cut_a, a.id ^ b.id);
+    b.apply_damage(cut_b, b.id ^ (a.id << 1));
+    Some((
+        contact.impact,
+        contact.damage_a + cut_a,
+        contact.damage_b + cut_b,
+    ))
+}
+
+// 0x100a1db8..0x100a1dda biases an accepted, slowly closing contact.
+fn closing_speed(separation: f32) -> f32 {
+    if separation > -0.001 {
+        0.001 - separation
+    } else {
+        -separation
+    }
+}
+
+fn contact_offset(v: &VehicleState, point: Vec3) -> Vec3 {
+    (point - v.position) - v.rotation * v.spec.cg_local
+}
+
+fn contact_velocity(v: &VehicleState, point: Vec3) -> Vec3 {
+    v.velocity + v.angular_velocity.cross(contact_offset(v, point))
 }
 
 // 0x10102941..0x10102a35: remove the vertical arm in body space,
@@ -3159,14 +3187,21 @@ fn project_supported(pos: Vec3, n: Vec3, depth: f32, row: Option<Vec3>) -> Vec3 
     target
 }
 
+#[derive(Default)]
+pub(crate) struct VehicleContact {
+    pub impact: f32,
+    pub audible: bool,
+    damage_a: f32,
+    damage_b: f32,
+}
+
 pub(crate) fn resolve_vehicle_contact(
     a: &mut VehicleState,
     b: &mut VehicleState,
     pass: usize,
-    dt: f32,
     support_order: std::cmp::Ordering,
     support_forward: Option<Vec3>,
-) -> Option<(f32, f32, f32, bool)> {
+) -> Option<VehicleContact> {
     if a.mission_hidden || b.mission_hidden || a.regen.is_some() || b.regen.is_some() {
         return None;
     }
@@ -3360,7 +3395,7 @@ pub(crate) fn resolve_vehicle_contact(
     // A chain can still overlap after the four impulse passes. Further
     // projections must not add kicks, cutter damage or angular momentum.
     if pass >= IMPULSE_PASSES {
-        return Some((0., 0., 0., false));
+        return Some(VehicleContact::default());
     }
 
     let n = contact_normal;
@@ -3389,32 +3424,30 @@ pub(crate) fn resolve_vehicle_contact(
     let r_vec_a = collision_arm(a, p_contact);
     let r_vec_b = collision_arm(b, p_contact);
 
-    let (cuts_a, cuts_b) = if pass == 0 {
-        (b.cuts_vehicle(a), a.cuts_vehicle(b))
-    } else {
-        (0, 0)
-    };
-
-    let vel_a_pt = a.velocity + a.angular_velocity.cross(r_vec_a);
-    let vel_b_pt = b.velocity + b.angular_velocity.cross(r_vec_b);
+    let vel_a_pt = contact_velocity(a, p_contact);
+    let vel_b_pt = contact_velocity(b, p_contact);
     let sep_vel = (vel_b_pt - vel_a_pt).dot(n);
 
-    let mut impact = 0.0_f32;
-    let mut dmg_to_a = 0.0_f32;
-    let mut dmg_to_b = 0.0_f32;
+    let mut contact = VehicleContact::default();
 
     if sep_vel < 0.0 {
         let dw_a = angular_response(a, r_vec_a, n);
         let dw_b = angular_response(b, r_vec_b, n);
-        let denom = inv_sum + r_vec_a.cross(n).dot(dw_a) + r_vec_b.cross(n).dot(dw_b);
-
-        impact = -sep_vel;
-        let restitution = if inv_a == 0.0 || inv_b == 0.0 {
-            0.2
-        } else {
-            0.6
+        contact.impact = -sep_vel;
+        // 0x100a1ded..0x100a21d0 uses full arms in the paired denominator.
+        // Only the static denominator and the applied kicks use 1.48 m.
+        let fixed = inv_a == 0. || inv_b == 0.;
+        let resistance = |v: &VehicleState| {
+            let arm = contact_offset(v, p_contact);
+            arm.cross(n).dot(angular_response(v, arm, n))
         };
-        let impulse = -(1.0 + restitution) * sep_vel / denom * ((pass + 5) as f32 * 0.2);
+        let denom = if fixed {
+            inv_sum + r_vec_a.cross(n).dot(dw_a) + r_vec_b.cross(n).dot(dw_b)
+        } else {
+            inv_sum + resistance(a) + resistance(b)
+        };
+        let impulse = (if fixed { 1.2 } else { 1.6 }) * closing_speed(sep_vel) / denom
+            * ((pass + 5) as f32 * 0.2);
         a.velocity -= n * (impulse * inv_a);
         b.velocity += n * (impulse * inv_b);
 
@@ -3425,7 +3458,13 @@ pub(crate) fn resolve_vehicle_contact(
 
         // Apply collision damage only on initial contact pass so wedge escalation doesn't multiply damage
         if pass == 0 {
-            let base_dmg = impact_damage(impulse * inv_sum);
+            let effective = if fixed {
+                wall_effective_speed(impulse, 1. / inv_sum)
+            } else {
+                impulse * inv_sum
+            };
+            contact.audible = effective > 5.;
+            let base_dmg = impact_damage(effective);
             if base_dmg > 0. {
                 let mut mul_a = inv_a / inv_sum;
                 let mut mul_b = inv_b / inv_sum;
@@ -3439,22 +3478,14 @@ pub(crate) fn resolve_vehicle_contact(
                     mul_a *= 3.0;
                 }
 
-                dmg_to_a = base_dmg * mul_a;
-                dmg_to_b = base_dmg * mul_b;
+                contact.damage_a = base_dmg * mul_a;
+                contact.damage_b = base_dmg * mul_b;
             }
         }
     }
 
-    // 0x101a13b4..0x101a13ea: cutter damage = WDF Damages * dt.
-    // This contact weapon works even below the ram threshold.
-    if cuts_a > 0 {
-        dmg_to_a += b.contact_damage_bonus * dt * a.damage_scale * f32::from(cuts_a);
-    }
-    if cuts_b > 0 {
-        dmg_to_b += a.contact_damage_bonus * dt * b.damage_scale * f32::from(cuts_b);
-    }
-    a.apply_damage(dmg_to_a, a.id ^ b.id);
-    b.apply_damage(dmg_to_b, b.id ^ (a.id << 1));
+    a.apply_damage(contact.damage_a, a.id ^ b.id);
+    b.apply_damage(contact.damage_b, b.id ^ (a.id << 1));
 
     // 0x101d0e2b: each live body receives the full kick, independent of mass.
     if pass > 0 && !a.destroyed && !b.destroyed {
@@ -3467,7 +3498,7 @@ pub(crate) fn resolve_vehicle_contact(
         }
     }
 
-    Some((impact, dmg_to_a, dmg_to_b, cuts_a + cuts_b > 0))
+    Some(contact)
 }
 
 #[cfg(test)]
@@ -3475,6 +3506,41 @@ mod tests {
     use super::*;
     use crate::FIXED_DT;
     use i82_formats::mrm::{MrmBounds, MrmTerrain, MrmTile};
+
+    #[test]
+    fn wave112_contact_bias_bumper_cone_and_audio_gate() {
+        assert_eq!(closing_speed(-0.001), 0.001);
+        assert_eq!(closing_speed(-0.0005), 0.0015);
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Bumper",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        car.spec.has_front_bumper = true;
+        for z in [0.8319_f32, 0.8321] {
+            assert_eq!(
+                car.bumper_hit(Vec3::new((1. - z * z).sqrt(), 0., z)),
+                z > 0.832
+            );
+        }
+        for (speed, pass, audible) in [(3.125, 0, false), (3.13, 0, true), (25., 1, false)] {
+            let mut a = car.clone();
+            a.velocity.z = speed;
+            let mut b = car.clone();
+            b.id = 2;
+            b.position.z = 5.;
+            let hit =
+                resolve_vehicle_contact(&mut a, &mut b, pass, std::cmp::Ordering::Equal, None)
+                    .unwrap();
+            assert_eq!(hit.audible, audible);
+            assert_eq!((hit.damage_a, hit.damage_b), (0., 0.));
+        }
+    }
 
     #[test]
     fn wave110_landing_roll_is_conditional_and_sequential() {

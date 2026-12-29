@@ -258,6 +258,11 @@ impl crate::SimSession {
         let Some(car) = self.vehicles.iter().find(|v| v.id == victim) else {
             return;
         };
+        // 0x10042208..0x10042226 requires both actors before the
+        // one-shot balance reads. An unresolved owner cannot spend them.
+        let Some(killer) = self.vehicles.iter().find(|v| v.id == attacker) else {
+            return;
+        };
         let cash = &mut self.solo_cash;
         let victim_team = teams.victim.unwrap_or_else(|| cash.team(car));
         // 0x10042099..0x100420c8 and 0x1007eeef. Consume both values
@@ -271,9 +276,6 @@ impl crate::SimSession {
                 .unwrap_or_else(|| format!("@{victim}"));
             delta += cash.drivers.remove(&driver).unwrap_or_default();
         }
-        let Some(killer) = self.vehicles.iter().find(|v| v.id == attacker) else {
-            return;
-        };
         let user = self.vehicles.iter().find(|v| v.is_player);
         let user_team = user.map_or(cash.user_team, |v| cash.team(v));
         let user_kill = killer.is_player || (user.is_none() && attacker == 1);

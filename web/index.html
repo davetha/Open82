@@ -1904,6 +1904,9 @@ body.touch-hud-active .ingame-chat {
                   <option value="t07rank.vdf">Rank's Rig ('80 Drill King MoleMaster Boss &mdash; cxmindr2.cdf)</option>
                   <option value="bnkgen01.vdf">Area 49 Armored Turret Bunker (aaebnkr1.cdf)</option>
                   <option value="t24bnkr.vdf">Police Armored Turret Bunker (aaepbkr1.cdf)</option>
+                  <option value="valon998.vdf">Family Tank (Unreferenced valon998.vdf &mdash; $95k Armored Wagon)</option>
+                  <option value="val_x999.vdf">Oiler (Unreferenced val_x999.vdf &mdash; Cutters + Dual Oil Lightning)</option>
+                  <option value="valle999.vdf">US Army (Unreferenced valle999.vdf &mdash; IR Missile + HMG Clydesdale)</option>
                   <option value="16groov2.vdf">Campaign Hero Ride: Groove's Custom (16groov2.vdf)</option>
                   <option value="creep1.vdf">Campaign Boss: Creeper (creep1.vdf)</option>
                   <option value="egg1.vdf">Easter Egg #1 (egg1.vdf &mdash; Structo Bumper + Turret HMG)</option>
@@ -1949,26 +1952,32 @@ body.touch-hud-active .ingame-chat {
                 </div>
               </div>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
-                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-unlock" type="checkbox" style="margin-top:2px;"><span>Unlock Lost Features rides (Cut Bike, UFO, Helicopter, '82rina Robot, Rank's Rig, Bunkers, Egg 1&ndash;5) in Ride picker &amp; Garage</span></label>
+                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-unlock" type="checkbox" style="margin-top:2px;"><span>Unlock Lost Features rides &amp; cut Garage arsenal (Acid Thrower/Shield/Acid-X, Radar-X Cloak, Pop-Up Mine, Smoke Sprayer, Cut Bike, UFO/Heli/Robot, Family Tank/Oiler/US Army)</span></label>
                 <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-museum" type="checkbox" checked style="margin-top:2px;"><span>Spawn 3D Orphan Model Museum Row on <code>m07a.mrm</code> (all 10 unplaced <code>i82.zfs</code> <code>.sbx</code> props lined up right ahead of spawn)</span></label>
                 <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-audio" type="checkbox" checked style="margin-top:2px;"><span>Restore 11 unshipped DLL WAV slots (trnsdmg/engndmg/regen/ppushcar) + orphan <code>wfx_burn.tga</code> scorch decals</span></label>
               </div>
+              <div style="color:var(--amber);font:700 10.5px var(--mono);margin:8px 0 3px;">9 CLASSIC DLL CHEAT CODES (0x100f4053 &mdash; CLICK OR TYPE IN-GAME)</div>
+              <div id="lost-cheat-deck" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;"></div>
               <div id="lost-status" style="font:11.5px/1.4 var(--mono);color:#9ce6b0;margin-top:6px;">
-                Pick any ride + arena above and click <b>Launch Lost Features!</b> (or click <b>Cut Bike &amp; Boss Garage</b> below to customize weapons on the cut <code>cftbik01/02.rim</code> Tetris grid).
+                Pick any ride + arena above and click <b>Launch Lost Features!</b> (or click <b>Cut Bike &amp; Boss Garage</b> below to equip cut weapons &amp; the <code>cftbik01/02.rim</code> Tetris grid).
               </div>
             </div>
             <div class="dd-bay" style="font:11px/1.5 var(--mono);color:#c7d8e8;overflow:auto;">
-              <div style="color:var(--amber);font-weight:700;margin-bottom:4px;">1999 DISC VAULT &mdash; CUT ART, ORPHAN VFX &amp; UNUSED AUDIO</div>
-              <div>&bull; <b>All 39/39 Disc Chassis Playable:</b> 33 stock + UFO, Heli, <code>'82rina</code> Robot, Rank's Drill Rig, 2 Bunkers, plus <b>Cut Bike Prototype</b> (<code>cftbik01/02.rim</code> 2&times;3 &amp; 2&times;2 grids; no 3D bike <code>.sbx</code> shipped on disc).</div>
+              <div style="color:var(--amber);font-weight:700;margin-bottom:4px;">1999 DISC VAULT &mdash; CUT ARSENAL, ART, VFX &amp; UNUSED AUDIO</div>
+              <div>&bull; <b>All 39/39 Disc Chassis Playable:</b> 33 stock + UFO, Heli, <code>'82rina</code> Robot, Rank's Drill Rig, 2 Bunkers, 3 unreferenced VDF builds (<code>valon998</code>/<code>val_x999</code>/<code>valle999</code>), plus <b>Cut Bike Prototype</b> (<code>cftbik01/02.rim</code>).</div>
               <div style="display:flex;gap:8px;margin:5px 0;align-items:center;flex-wrap:wrap;">
                 <img id="lost-bike-art-1" alt="Cut motorcycle UI cftbik01.rim" title="cftbik01.rim (2x3 front bike grid)" style="height:48px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
                 <img id="lost-bike-art-2" alt="Cut motorcycle UI cftbik02.rim" title="cftbik02.rim (2x2 rear bike grid)" style="height:48px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
-                <button type="button" class="dd-pushbtn" data-dd-action="open-lost-bike-garage" style="color:#ffd066;padding:6px 10px;font-size:11px;">Customize Cut Bike Grid &rarr;</button>
+                <button type="button" class="dd-pushbtn" data-dd-action="open-lost-bike-garage" style="color:#ffd066;padding:6px 10px;font-size:11px;">Open Cut Arsenal &amp; Bike Garage &rarr;</button>
               </div>
-              <div style="color:var(--amber);font-weight:700;margin:6px 0 3px;">ORPHAN VFX &amp; RETAIL NO2 FLAME GALLERY (ORIGINAL ARCHIVES)</div>
+              <div style="color:var(--amber);font-weight:700;margin:6px 0 3px;">CUT GARAGE ARSENAL ICONS (ORIGINAL <code>ui565.zfs</code>)</div>
+              <div id="lost-arsenal-gallery" style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px;"></div>
+              <div style="color:var(--amber);font-weight:700;margin:6px 0 3px;">ORPHAN VFX &amp; CUT UI SCREENS (ORIGINAL ARCHIVES)</div>
               <div id="lost-vfx-gallery" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;"></div>
               <div style="color:var(--amber);font-weight:700;margin:4px 0 3px;">UNUSED / RARE <code>wav.zfs</code> AUDIO JUKEBOX (CLICK TO PLAY)</div>
               <div id="lost-wav-jukebox" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;"></div>
+              <div style="color:var(--amber);font-weight:700;margin:4px 0 3px;">UNUSED <code>Data/VO</code> VOICE VAULT (73 UNREFERENCED CLIPS)</div>
+              <div id="lost-vo-jukebox" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;"></div>
               <div>&bull; <b>10 Unplaced Orphan <code>.sbx</code> Models</b> (lined up in 3D on <code>m07a.mrm</code>): <code>a_49swl1</code>, <code>a_49tnst</code>, <code>a_bmdno1</code>, <code>a_frzro1</code>, <code>a_mlstrt</code>, <code>a_swsts1</code>, <code>mfcannon</code>, <code>ped_arm1</code>, <code>ref-road</code>, <code>sd16txc00</code>.</div>
             </div>
           </div>
