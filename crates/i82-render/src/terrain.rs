@@ -466,6 +466,20 @@ fn quad_indices(base: usize, stride: usize, diagonal: bool) -> [usize; 6] {
     }
 }
 
+/// Maximum vertical smoothing offset (in meters) allowed between the subdivided
+/// visual terrain mesh and the exact retail `.mrm` physics triangle surface.
+/// Keeping this <= 0.08 m (well under tire sidewall height) preserves smooth
+/// hill rounding and 2x2 area-weighted normals while making it impossible for
+/// visual ground to bulge through roads, cliff rims, wheels, or pedestrians.
+const MAX_SMOOTH_HEIGHT_OFFSET: f32 = 0.08;
+/// Height range (meters) within a single 16 m MRM cell above which the cell
+/// and its immediate rim neighbors are locked to exact `.mrm` heights.
+const CLIFF_LOCK_DELTA: f32 = 4.0;
+/// Diagonal non-planarity threshold (meters) above which a cell center stays
+/// locked to the retail `.mrm` diagonal edge so visual dirt never bridges over
+/// a sharp crater/ramp crease.
+const DIAGONAL_CREASE_LOCK_DELTA: f32 = 0.25;
+
 fn cubic_midpoint(a: f32, b: f32, c: f32, d: f32) -> f32 {
     // Catmull-Rom at t = 1/2.
     (9.0 * (b + c) - (a + d)) * (1.0 / 16.0)
@@ -518,11 +532,16 @@ impl SmoothTerrain {
         let mut locked = vec![false; stride * stride];
         let mut road_vertex = vec![false; stride * stride];
         let mut road_cells = vec![false; width * width];
+        let mut road_margin_cells = vec![false; width * width];
+        let mut cliff_cells = vec![false; width * width];
 
         // Mark the full width of each retail spline (including the gaps
         // between consecutive 2 m samples), even on unpaved dirt tracks.
+        // Also lock a +2 m shoulder margin so terrain right beside a curb can
+        // never bulge over the 0.04 m road overlay.
         for road in &msa.roads {
             let radius = road.lanes.max(1) as f32 * 2.5;
+            let margin_radius = radius + 2.0;
             let cell = |x: f32| ((x / step) as usize).min(width - 1);
             for segment in &road.segments {
                 for pair in road_samples(segment).windows(2) {
@@ -531,6 +550,11 @@ impl SmoothTerrain {
                     for z in cell(lo.z - radius)..=cell(hi.z + radius) {
                         for x in cell(lo.x - radius)..=cell(hi.x + radius) {
                             road_cells[z * width + x] = true;
+                        }
+                    }
+                    for z in cell(lo.z - margin_radius)..=cell(hi.z + margin_radius) {
+                        for x in cell(lo.x - margin_radius)..=cell(hi.x + margin_radius) {
+                            road_margin_cells[z * width + x] = true;
                         }
                     }
                 }
@@ -560,6 +584,9 @@ impl SmoothTerrain {
                 let lo = h.into_iter().fold(f32::INFINITY, f32::min);
                 let hi = h.into_iter().fold(f32::NEG_INFINITY, f32::max);
                 min_y = min_y.min(lo);
+                if hi - lo > CLIFF_LOCK_DELTA {
+                    cliff_cells[i] = true;
+                }
                 let quad = (z % cells * 2 / cells) * 2 + x % cells * 2 / cells;
                 let road = road_cells[i]
                     || paved
@@ -567,11 +594,39 @@ impl SmoothTerrain {
                         .copied()
                         .unwrap_or(false);
                 // Clamping a constant patch always yields the same height.
-                if hi == lo || road || has_prop || hi - lo > 6.0 {
+                if hi == lo
+                    || road
+                    || road_margin_cells[i]
+                    || has_prop
+                    || hi - lo > CLIFF_LOCK_DELTA
+                {
                     for row in [base, base + stride, base + stride * 2] {
                         for j in row..row + 3 {
                             locked[j] = true;
                             road_vertex[j] |= road;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Lock the immediate 1-cell rim around steep cliffs/craters (such as
+        // Circle of Death's central pit on m10) so Catmull-Rom taps never
+        // bulge upward on the flat/sloped rim adjacent to a cliff drop.
+        for z in 0..width {
+            for x in 0..width {
+                if !cliff_cells[z * width + x] {
+                    continue;
+                }
+                let z0 = z.saturating_sub(1);
+                let z1 = (z + 1).min(width - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(width - 1);
+                for nz in z0..=z1 {
+                    for nx in x0..=x1 {
+                        let base = (nz * stride + nx) * 2;
+                        for row in [base, base + stride, base + stride * 2] {
+                            locked[row..row + 3].fill(true);
                         }
                     }
                 }
@@ -619,7 +674,7 @@ impl SmoothTerrain {
             let (odd_x, odd_z) = (!x.is_multiple_of(2), !z.is_multiple_of(2));
             let y = if !odd_x && !odd_z {
                 positions[i].y
-            } else if locked[i] {
+            } else {
                 let delta = match (odd_x, odd_z) {
                     (true, true) => {
                         if baker.cell_data(z / 2 * width + x / 2).1 {
@@ -631,31 +686,44 @@ impl SmoothTerrain {
                     (true, false) => 1,
                     _ => stride,
                 };
-                (positions[i - delta].y + positions[i + delta].y) * 0.5
-            } else {
-                let at = |dx: isize, dz: isize| {
-                    let xx = x.saturating_add_signed(dx).min(stride - 1);
-                    let zz = z.saturating_add_signed(dz).min(stride - 1);
-                    positions[zz * stride + xx].y
-                };
-                let row = |dz| {
-                    if odd_x {
-                        cubic_midpoint(at(-3, dz), at(-1, dz), at(1, dz), at(3, dz))
+                let y0 = positions[i - delta].y;
+                let y1 = positions[i + delta].y;
+                let linear_y = (y0 + y1) * 0.5;
+                let diagonal_crease = odd_x && odd_z && {
+                    let other_delta = if delta == stride + 1 {
+                        stride - 1
                     } else {
-                        at(0, dz)
-                    }
+                        stride + 1
+                    };
+                    let other_y =
+                        (positions[i - other_delta].y + positions[i + other_delta].y) * 0.5;
+                    (linear_y - other_y).abs() > DIAGONAL_CREASE_LOCK_DELTA
                 };
-                let height = if odd_z {
-                    cubic_midpoint(row(-3), row(-1), row(1), row(3))
+                if locked[i] || diagonal_crease {
+                    linear_y
                 } else {
-                    row(0)
-                };
-                let (dx, dz) = (isize::from(odd_x), isize::from(odd_z));
-                let corners = [at(-dx, -dz), at(dx, -dz), at(-dx, dz), at(dx, dz)];
-                height.clamp(
-                    corners.into_iter().fold(f32::INFINITY, f32::min),
-                    corners.into_iter().fold(f32::NEG_INFINITY, f32::max),
-                )
+                    let at = |dx: isize, dz: isize| {
+                        let xx = x.saturating_add_signed(dx).min(stride - 1);
+                        let zz = z.saturating_add_signed(dz).min(stride - 1);
+                        positions[zz * stride + xx].y
+                    };
+                    let row = |dz| {
+                        if odd_x {
+                            cubic_midpoint(at(-3, dz), at(-1, dz), at(1, dz), at(3, dz))
+                        } else {
+                            at(0, dz)
+                        }
+                    };
+                    let height = if odd_z {
+                        cubic_midpoint(row(-3), row(-1), row(1), row(3))
+                    } else {
+                        row(0)
+                    };
+                    height.clamp(y0.min(y1), y0.max(y1)).clamp(
+                        linear_y - MAX_SMOOTH_HEIGHT_OFFSET,
+                        linear_y + MAX_SMOOTH_HEIGHT_OFFSET,
+                    )
+                }
             };
             positions[i] = Vec3::new(x as f32 * step * 0.5, y, z as f32 * step * 0.5);
         }
@@ -1002,20 +1070,21 @@ mod tests {
     fn smooth_grid_uses_cubic_heights_area_normals_and_indexed_uv_islands() {
         use bevy::mesh::VertexAttributeValues;
         let mut terrain = crate::rt_bake::test_terrain();
-        terrain.tiles[0].heights = vec![0, 400, 600, 0, 400, 600, 0, 400, 600];
+        terrain.tiles[0].heights = vec![0, 200, 300, 0, 200, 300, 0, 200, 300];
         terrain.tiles[0].tex_flip_u = 1;
         terrain.tiles[0].tex_rotations[0] = 1;
         terrain.tiles[0].diagonal_mask = 1;
         let mut neighbor = terrain.tiles[0].clone();
-        neighbor.heights.fill(600);
+        neighbor.heights.fill(300);
         terrain.tiles.push(neighbor);
         let msa = MsaLevel::default();
         let baker = ArenaRtBaker::new(&msa, &terrain, vec![], Vec3::ONE);
         let grid = SmoothTerrain::new(&msa, &terrain, &baker);
         let i = grid.stride + 1;
-        assert!((grid.positions[i].y - 1.875).abs() < 1e-5);
-        assert!((grid.positions[i + 2].y - 5.25).abs() < 1e-5);
-        assert!((grid.normals[i] - Vec3::new(-0.25, 1.0, 0.0).normalize()).length() < 1e-5);
+        // Exact cubic midpoints (0.9375 and 2.58 clamped by MAX_SMOOTH_HEIGHT_OFFSET=0.08)
+        assert!((grid.positions[i].y - 0.9375).abs() < 1e-5);
+        assert!((grid.positions[i + 2].y - 2.58).abs() < 1e-5);
+        assert!((grid.normals[i] - Vec3::new(-0.125, 1.0, 0.0).normalize()).length() < 1e-5);
         let bucket = grid.chunk(&terrain, 0, 0, 1).remove(&0).unwrap();
         assert_eq!(bucket.mesh.positions.len(), 36);
         assert_eq!(bucket.mesh.triangle_count(), 32);
@@ -1206,6 +1275,56 @@ mod tests {
                 frac >= 0.98,
                 "expected >=98% of m10 road triangles to hug terrain tightly, got {:.1}% ({tight}/{total})",
                 frac * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn smooth_terrain_never_bulges_above_m10_physics_surface() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        for arena in ["m10", "m05", "m01"] {
+            let mrm = MrmTerrain::parse(&vfs.read_bytes(&format!("{arena}.mrm")).unwrap()).unwrap();
+            let msa = parse_msa(&decode_i82_text(
+                &vfs.read_bytes(&format!("{arena}.msa")).unwrap(),
+            ))
+            .unwrap();
+            let props = crate::scene::collect_static_props(
+                &msa,
+                &vfs,
+                &mut Default::default(),
+                &mut Default::default(),
+            );
+            let baker = ArenaRtBaker::new(
+                &msa,
+                &mrm,
+                props,
+                crate::sky::ground_albedo(&msa, Some(&mrm), &vfs),
+            );
+            let grid = SmoothTerrain::new(&msa, &mrm, &baker);
+            let mut max_pos = 0.0_f32;
+            let mut max_neg = 0.0_f32;
+            for p in &grid.positions {
+                if let Some(orig) = mrm.sample_height(p.x, p.z) {
+                    let delta = p.y - orig;
+                    max_pos = max_pos.max(delta);
+                    max_neg = max_neg.min(delta);
+                    assert!(
+                        delta.abs() <= MAX_SMOOTH_HEIGHT_OFFSET + 1e-3,
+                        "{arena}: smooth terrain vertex at ({:.1}, {:.1}) deviates by {delta:+.4}m from MRM physics surface ({orig:.2}m vs {:.2}m)",
+                        p.x,
+                        p.z,
+                        p.y
+                    );
+                }
+            }
+            assert!(
+                max_pos <= MAX_SMOOTH_HEIGHT_OFFSET + 1e-3
+                    && max_neg >= -(MAX_SMOOTH_HEIGHT_OFFSET + 1e-3),
+                "{arena}: unexpected deviation range [{max_neg:+.4}, {max_pos:+.4}]"
             );
         }
     }
