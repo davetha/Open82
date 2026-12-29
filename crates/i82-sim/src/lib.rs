@@ -417,15 +417,23 @@ fn pick_team_spawn(
     (Vec3::new(2048.0, h, 2048.0), Quat::IDENTITY)
 }
 
+#[derive(Default)]
+struct CutterStrikes {
+    vehicles: Vec<(usize, usize)>,
+    pedestrian: Vec<usize>,
+    props: Vec<(usize, u32)>,
+}
+
 impl SimSession {
     // 0x101a130e..0x101a13ea traces once per blade per update, before
     // requiring any chassis overlap. A hit blocks the fallback ray even
     // when the first obstruction is scenery or a wreck.
-    fn cutter_strikes(&self) -> Vec<(usize, usize)> {
-        let mut strikes = Vec::new();
+    fn cutter_strikes(&self) -> CutterStrikes {
+        let mut strikes = CutterStrikes::default();
         for (i, car) in self.vehicles.iter().enumerate() {
             car.cutter_hits(|from, delta| {
-                let mut first = self.world.weapon_ray_fraction(from, from + delta, car.id);
+                let world = self.world.weapon_contact(from, from + delta, car.id);
+                let mut first = world.map(|(t, _)| t);
                 let mut victim = None;
                 for (j, other) in self.vehicles.iter().enumerate() {
                     if i != j
@@ -438,8 +446,20 @@ impl SimSession {
                         victim = Some(j);
                     }
                 }
+                // One actor per blade. A separate pedestrian pass would
+                // cut through solid geometry or hit two actors on one ray.
+                if self.player_control == ControlMode::OnFoot
+                    && self.pedestrian.health > 0.
+                    && let Some(t) = self.pedestrian.cutter_entry(from, delta)
+                    && first.is_none_or(|best| t < best)
+                {
+                    strikes.pedestrian.push(i);
+                    return true;
+                }
                 if let Some(j) = victim {
-                    strikes.push((i, j));
+                    strikes.vehicles.push((i, j));
+                } else if let Some((_, Some(id))) = world {
+                    strikes.props.push((i, id));
                 }
                 first.is_some()
             });
@@ -447,12 +467,24 @@ impl SimSession {
         strikes
     }
 
-    fn resolve_vehicle_collisions(&mut self, dt: f32) {
+    fn resolve_vehicle_collisions(&mut self, dt: f32) -> Vec<usize> {
         // Each positional correction can push a car into another pair. Rebuild
         // contacts from the updated positions, with no retry state across ticks.
         let mut pair_collisions = Vec::new();
         let mut emitted = std::collections::HashSet::new();
-        let strikes = self.cutter_strikes();
+        let CutterStrikes {
+            vehicles: strikes,
+            pedestrian,
+            props,
+        } = self.cutter_strikes();
+        for (i, id) in props {
+            self.world.damage_direct_prop(
+                id,
+                self.vehicles[i].contact_damage_bonus * dt,
+                Vec3::ZERO,
+                &mut self.events,
+            );
+        }
         for &(i, j) in &strikes {
             let damage = self.vehicles[i].contact_damage_bonus * dt;
             let seed = self.vehicles[j].id ^ (self.vehicles[i].id << 1);
@@ -613,6 +645,7 @@ impl SimSession {
                 &mut self.events,
             );
         }
+        pedestrian
     }
 
     pub fn from_arena(
@@ -2755,15 +2788,15 @@ impl SimSession {
         }
     }
 
-    fn push_target(&self) -> Option<usize> {
+    fn push_target(&self) -> Option<(usize, f32)> {
         self.interaction_target(true)
     }
 
     fn entry_target(&self) -> Option<usize> {
-        self.interaction_target(false)
+        self.interaction_target(false).map(|(i, _)| i)
     }
 
-    fn interaction_target(&self, push: bool) -> Option<usize> {
+    fn interaction_target(&self, push: bool) -> Option<(usize, f32)> {
         self.vehicles
             .iter()
             .enumerate()
@@ -2776,11 +2809,11 @@ impl SimSession {
             })
             .filter_map(|(i, v)| {
                 self.pedestrian
-                    .entry_distance(v, &self.world)
-                    .map(|d| (i, d))
+                    .entry_door(v, &self.world)
+                    .map(|(distance, sign)| (i, distance, sign))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
+            .map(|(i, _, sign)| (i, sign))
     }
 
     pub fn push_feed(&mut self, msg: String) {
@@ -3073,9 +3106,9 @@ impl SimSession {
                         }
                     }
                     ControlMode::OnFoot => {
-                        if let Some(vi) = self.push_target() {
+                        if let Some((vi, sign)) = self.push_target() {
                             let car = &mut self.vehicles[vi];
-                            self.pedestrian.push_car(car);
+                            PedestrianState::push_from_door(car, sign);
                             self.events.push(SimEvent::VehiclePushed {
                                 position: car.position,
                             });
@@ -3689,10 +3722,8 @@ impl SimSession {
             #[cfg(test)]
             mission::wave72::trace_vehicle(veh, bot_inputs[vi]);
             if Some(veh.id) != p_vid && !veh.destroyed {
-                // Port policy, not retail: no shipped script uses `isFlipped` (PARITY_AUDIT_WAVE43.md F3),
-                // so the 4.5 s bot self-right timer has no retail counterpart. `overturned` is the exact
-                // retail predicate (up.y <= 0, no speed term), so a fast rolling car mid-barrel-roll only
-                // starts counting down once it has slowed below 4 m/s.
+                // Bot recovery uses the port's horizontal speed and timer.
+                // Mission isFlipped has its own 3D speed gate (0x1001122d).
                 if veh.overturned && veh.speed_mps < 4.0 {
                     veh.bot_overturned_timer += dt;
                     if veh.bot_overturned_timer > 4.5 {
@@ -3809,7 +3840,7 @@ impl SimSession {
                 }
             }
         }
-        self.resolve_vehicle_collisions(dt);
+        let pedestrian_cuts = self.resolve_vehicle_collisions(dt);
         #[cfg(test)]
         mission::wave75::trace_pairs(self);
 
@@ -3833,7 +3864,11 @@ impl SimSession {
                 return None;
             }
             let p_end = beam_end.unwrap_or_else(|| shot.position_after(dt));
-            if shot.class == WeaponClass::Laser {
+            // Keep a hit at fraction zero when a ray starts inside an
+            // obstruction. Only a stationary shell needs the point test.
+            if matches!(shot.class, WeaponClass::Laser | WeaponClass::Flame)
+                || (shot.class == WeaponClass::Mortar && shot.velocity != Vec3::ZERO)
+            {
                 let local = (self.player_control == ControlMode::OnFoot
                     && self.pedestrian.health > 0.
                     && shot.owner_vehicle_id != local_vid_for_ped)
@@ -3991,16 +4026,16 @@ impl SimSession {
                 attacker_for_ped = Some(h.owner_vehicle_id);
             }
 
+            for i in pedestrian_cuts {
+                let v = &self.vehicles[i];
+                ped_dmg += ped_hit(v.contact_damage_bonus * dt);
+                attacker_for_ped = Some(v.id);
+                self.events.push(SimEvent::GateSound {
+                    sound: "wcarbcut.wav".into(),
+                    position: ped_pos,
+                });
+            }
             for v in &mut self.vehicles {
-                let cuts = self.pedestrian.cut_by(v);
-                if cuts > 0 {
-                    ped_dmg += ped_hit(v.contact_damage_bonus * dt) * f32::from(cuts);
-                    attacker_for_ped = Some(v.id);
-                    self.events.push(SimEvent::GateSound {
-                        sound: "wcarbcut.wav".into(),
-                        position: ped_pos,
-                    });
-                }
                 if let Some((damage, bumper)) = self.pedestrian.car_impact(v) {
                     self.events.push(if bumper {
                         SimEvent::GateSound {
@@ -4510,7 +4545,7 @@ impl SimSession {
 
         let nearby_car_prompt = if self.player_control == ControlMode::OnFoot {
             self.push_target()
-                .map(|i| format!("[X] Push {}", self.vehicles[i].spec.name))
+                .map(|(i, _)| format!("[X] Push {}", self.vehicles[i].spec.name))
                 .or_else(|| {
                     self.entry_target()
                         .map(|i| format!("[X] Enter {}", self.vehicles[i].spec.name))
@@ -9939,7 +9974,7 @@ mod tests {
             return;
         };
 
-        // F1: retail `isFlipped` (DLL 0x100111c0) is up.y <= 0.0 with no speed term.
+        // The chassis orientation flag is independent of the mission speed gate.
         let hover = sim.player_position() + Vec3::Y * 50.0;
         // Unit 120 deg turn about (1,1,1): maps up to +Z with exact float math, so up.y == 0.0.
         let boundary = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
@@ -10050,7 +10085,7 @@ mod tests {
             "F1: bot self-right must fire at the 4.5 s port-policy timer, got {secs:.2} s"
         );
 
-        // The push predicate is stricter than isFlipped. A car with
+        // The push predicate uses a strict orientation test. A car with
         // up.y == 0 takes the regular entry branch (0x1009e0de).
         sim.force_exit_to_pedestrian();
         let car = &mut sim.vehicles[0];

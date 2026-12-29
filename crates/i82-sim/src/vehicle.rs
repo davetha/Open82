@@ -1418,10 +1418,7 @@ impl VehicleState {
     // the damage split and sound, never the contact impulse.
     pub(crate) fn bumper_hit(&self, point: Vec3) -> bool {
         self.spec.has_front_bumper
-            && (point - self.position)
-                .normalize_or_zero()
-                .dot(self.forward())
-                > 0.832
+            && contact_direction(point - self.position).dot(self.forward()) > 0.832
     }
 
     // 0x1005c700..0x1005c81a installs a separate weapon on each bumper
@@ -2279,8 +2276,8 @@ fn integrate_vehicle(
     let prev_speed = v.velocity.length();
     let up_world = v.up();
     let fwd_world = v.forward();
-    // Retail FSM `isFlipped` predicate (DLL 0x100111c0): `[obj+0x2c] <= 0.0f`, the up.y element of the
-    // orientation matrix. No speed term, and exactly-horizontal (up.y == 0.0) counts as flipped.
+    // Chassis orientation only. The mission isFlipped predicate
+    // additionally tests linear velocity at 0x1001120d..0x10011238.
     v.overturned = up_world.y <= 0.0;
 
     // Engine +0x64 (health), +0x61 (disable) and +0x68 (ignition)
@@ -3154,7 +3151,7 @@ fn wall_effective_speed(impulse: f32, mass: f32) -> f32 {
 }
 
 // 0x101cffa1..0x101cfffb. Terrain bottom-out has its own uncapped law.
-fn impact_damage(effective: f32) -> f32 {
+pub(crate) fn impact_damage(effective: f32) -> f32 {
     let speed = effective.min(60.);
     if speed > 20. {
         5. * speed * (speed - 20.)
@@ -3200,7 +3197,7 @@ pub fn resolve_vehicle_pair_with_iter(
 }
 
 // 0x100a1db8..0x100a1dda biases an accepted, slowly closing contact.
-fn closing_speed(separation: f32) -> f32 {
+pub(crate) fn closing_speed(separation: f32) -> f32 {
     if separation > -0.001 {
         0.001 - separation
     } else {
@@ -3208,11 +3205,27 @@ fn closing_speed(separation: f32) -> f32 {
     }
 }
 
+// Both the boarding and bumper cones scale to just under unit length
+// before testing the strict dot thresholds (0x1009e075, 0x101d030a).
+pub(crate) fn contact_direction(offset: Vec3) -> Vec3 {
+    let length = offset.length();
+    if length > 0. {
+        offset * (f32::from_bits(0x3f7f_fffe) / length)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+pub(crate) fn contact_resistance(v: &VehicleState, point: Vec3, normal: Vec3) -> f32 {
+    let arm = contact_offset(v, point);
+    arm.cross(normal).dot(angular_response(v, arm, normal))
+}
+
 fn contact_offset(v: &VehicleState, point: Vec3) -> Vec3 {
     (point - v.position) - v.rotation * v.spec.cg_local
 }
 
-fn contact_velocity(v: &VehicleState, point: Vec3) -> Vec3 {
+pub(crate) fn contact_velocity(v: &VehicleState, point: Vec3) -> Vec3 {
     v.velocity + v.angular_velocity.cross(contact_offset(v, point))
 }
 
@@ -3585,14 +3598,10 @@ pub(crate) fn resolve_vehicle_contact(
         // 0x100a1ded..0x100a21d0 uses full arms in the paired denominator.
         // Only the static denominator and the applied kicks use 1.48 m.
         let fixed = inv_a == 0. || inv_b == 0.;
-        let resistance = |v: &VehicleState| {
-            let arm = contact_offset(v, p_contact);
-            arm.cross(n).dot(angular_response(v, arm, n))
-        };
         let denom = if fixed {
             inv_sum + r_vec_a.cross(n).dot(dw_a) + r_vec_b.cross(n).dot(dw_b)
         } else {
-            inv_sum + resistance(a) + resistance(b)
+            inv_sum + contact_resistance(a, p_contact, n) + contact_resistance(b, p_contact, n)
         };
         let impulse = (if fixed { 1.2 } else { 1.6 }) * closing_speed(sep_vel) / denom
             * ((pass + 5) as f32 * 0.2);

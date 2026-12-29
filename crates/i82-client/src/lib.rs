@@ -1830,12 +1830,12 @@ pub struct VehicleHeadlight {
 
 #[derive(Component)]
 pub struct LaserBeamVisual {
-    pub owner_vehicle_id: u32,
+    pub beam_index: usize,
 }
 
 #[derive(Component)]
 pub struct LaserImpactVisual {
-    pub owner_vehicle_id: u32,
+    pub beam_index: usize,
 }
 
 #[derive(Component)]
@@ -5877,28 +5877,22 @@ pub fn sync_laser_beams_system(
     let beams = &sim_res.session.active_laser_beams;
     let cam_pos = cam_q.iter().next().map(|g| g.translation());
 
-    let mut existing_beams: HashMap<u32, Entity> = HashMap::new();
+    let mut existing_beams: HashMap<usize, Entity> = HashMap::new();
     for (ent, bv, mut tf) in &mut beam_q {
-        if let Some(b) = beams
-            .iter()
-            .find(|b| b.owner_vehicle_id == bv.owner_vehicle_id)
-        {
+        if let Some(b) = beams.get(bv.beam_index) {
             let diff = b.end_point - b.origin;
             let len = diff.length().max(0.2);
             tf.translation = (b.origin + b.end_point) * 0.5;
             tf.look_to(diff / len, Vec3::Y);
-            tf.scale = Vec3::new(0.20, 0.20, len);
-            existing_beams.insert(bv.owner_vehicle_id, ent);
+            tf.scale = Vec3::new(0.12, 0.12, len);
+            existing_beams.insert(bv.beam_index, ent);
         } else {
             commands.entity(ent).despawn();
         }
     }
-    let mut existing_impacts: HashMap<u32, Entity> = HashMap::new();
+    let mut existing_impacts: HashMap<usize, Entity> = HashMap::new();
     for (ent, iv, mut tf, mut vis) in &mut impact_q {
-        if let Some(b) = beams
-            .iter()
-            .find(|b| b.owner_vehicle_id == iv.owner_vehicle_id)
-        {
+        if let Some(b) = beams.get(iv.beam_index) {
             tf.translation = b.end_point;
             if let Some(cp) = cam_pos {
                 let to_cam = (cp - b.end_point).normalize_or(Vec3::Z);
@@ -5910,39 +5904,35 @@ pub fn sync_laser_beams_system(
             } else {
                 Visibility::Hidden
             };
-            existing_impacts.insert(iv.owner_vehicle_id, ent);
+            existing_impacts.insert(iv.beam_index, ent);
         } else {
             commands.entity(ent).despawn();
         }
     }
 
-    for b in beams {
-        if !existing_beams.contains_key(&b.owner_vehicle_id) {
+    for (beam_index, b) in beams.iter().enumerate() {
+        if !existing_beams.contains_key(&beam_index) {
             let diff = b.end_point - b.origin;
             let len = diff.length().max(0.2);
             let mut tf = Transform::from_translation((b.origin + b.end_point) * 0.5);
             tf.look_to(diff / len, Vec3::Y);
-            tf.scale = Vec3::new(0.20, 0.20, len);
+            tf.scale = Vec3::new(0.12, 0.12, len);
             commands.spawn((
-                LaserBeamVisual {
-                    owner_vehicle_id: b.owner_vehicle_id,
-                },
+                LaserBeamVisual { beam_index },
                 Mesh3d(vfx.unit_beam_mesh.clone()),
                 MeshMaterial3d(vfx.laser_mat.clone()),
                 tf,
                 ChildOf(sim_res.arena_root),
             ));
         }
-        if !existing_impacts.contains_key(&b.owner_vehicle_id) {
+        if !existing_impacts.contains_key(&beam_index) {
             let mut tf = Transform::from_translation(b.end_point);
             if let Some(cp) = cam_pos {
                 tf.look_to((cp - b.end_point).normalize_or(Vec3::Z), Vec3::Y);
             }
             tf.scale = Vec3::splat(1.85);
             commands.spawn((
-                LaserImpactVisual {
-                    owner_vehicle_id: b.owner_vehicle_id,
-                },
+                LaserImpactVisual { beam_index },
                 Mesh3d(vfx.billboard_mesh.clone()),
                 MeshMaterial3d(vfx.laser_flare_mat.clone()),
                 tf,
@@ -6474,14 +6464,14 @@ pub fn sync_sim_visuals_system(
                     })
                     .unwrap_or(Vec3::Z);
                 let (half_w, half_l, mat) = match h.kind {
-                    HazardKind::OilSlick => (h.radius * 0.72, h.radius * 1.15, vfx.oil_mat.clone()),
+                    HazardKind::OilSlick => (h.radius * 0.92, h.radius * 0.85, vfx.oil_mat.clone()),
                     HazardKind::FirePatch => {
-                        (h.radius * 0.95, h.radius * 1.10, vfx.oil_fire_mat.clone())
+                        (h.radius * 1.05, h.radius * 0.88, vfx.oil_fire_mat.clone())
                     }
                     HazardKind::ProximityMine => unreachable!(),
                 };
                 let draped = build_ground_draped_decal_mesh(
-                    &sim.world, h.position, trail_dir, half_w, half_l, 0.055,
+                    &sim.world, h.position, trail_dir, half_w, half_l, 0.09,
                 );
                 commands.spawn((
                     HazardVisual {
@@ -10212,7 +10202,10 @@ mod wasm_entry {
         enqueue_level_radar(&mut loader, None, &level_copy);
         for starter in [
             "terr_sq.def",
+            "ldm_sq.def",
             "sfcaudio.def",
+            "entaudio.def",
+            "carlist.def",
             "simtext.txt",
             "master.vol",
             "DLevel.cfg",

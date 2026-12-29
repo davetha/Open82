@@ -1727,6 +1727,7 @@ impl SimWorld {
         first.is_finite().then_some((first, prop))
     }
 
+    #[cfg(test)]
     pub(crate) fn weapon_ray_fraction(&self, from: Vec3, to: Vec3, owner: u32) -> Option<f32> {
         self.weapon_contact(from, to, owner).map(|h| h.0)
     }
@@ -2346,7 +2347,7 @@ impl SimWorld {
         }
     }
 
-    pub(crate) fn damage_laser_prop(
+    pub(crate) fn damage_direct_prop(
         &mut self,
         id: u32,
         damage: f32,

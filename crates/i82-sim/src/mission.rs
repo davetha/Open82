@@ -577,6 +577,12 @@ impl MissionRuntime {
         self.object_id(v.mission_car.as_deref()?)
     }
 
+    // 0x100111c0..0x10011240. CAR +0xb0 (0x1022d560) reads the
+    // linear velocity through 0x10080710 -> 0x10101b50, including Y.
+    fn flipped(v: &VehicleState) -> bool {
+        v.up().y <= 0. && v.velocity.length_squared() <= 1.
+    }
+
     fn drivable(v: &VehicleState) -> bool {
         v.is_active() && v.condition_fraction() >= 0.15 && v.has_forward_drive()
     }
@@ -2153,7 +2159,7 @@ impl MissionRuntime {
             "isFlipped" => {
                 self.threads[tidx].cond = self
                     .vehicle_index(arg_val(0), view)
-                    .is_some_and(|i| view.vehicles[i].up().y <= 0.);
+                    .is_some_and(|i| Self::flipped(&view.vehicles[i]));
             }
             "isVehicleDrivable" | "isVehicleUsable" => {
                 self.threads[tidx].cond = self.vehicle_index(arg_val(0), view).is_some_and(|i| {

@@ -1262,6 +1262,18 @@ impl Emitters {
                 return false;
             }
         } else if slot.continuous() {
+            // 0x101ab934..0x101ab989 requests the local empty cue before
+            // draining. The final half-unit is silent even though it cannot fire.
+            if slot.class == WeaponClass::Flame
+                && slot.ammo == 0
+                && slot.recharge_accum <= 0.
+                && shooter.is_player
+                && shooter.seeker_powered()
+            {
+                events.push(SimEvent::WeaponEmptyClick {
+                    vehicle_id: shooter.id,
+                });
+            }
             // All four test for strictly positive charge AFTER the drain.
             // A held empty laser stays empty and does not enter click cooldown.
             slot.cooldown = self.dt;
@@ -1714,14 +1726,9 @@ pub(crate) fn beam_pedestrian(
     let mut hit = None;
     for (peer, feet) in candidates {
         let offset = feet + Vec3::Y * 0.95 - from;
-        let along = offset.dot(axis);
-        let chord_sq = 1.15 * 1.15 - (offset - axis * along).length_squared();
-        if chord_sq < 0. {
-            continue;
-        }
-        let half = chord_sq.sqrt();
-        let entry = (along - half).max(0.);
-        if along + half >= 0. && entry < nearest {
+        if let Some(entry) = crate::pedestrian::ray_sphere_entry(offset, axis, 1.15)
+            && entry < nearest
+        {
             nearest = entry;
             hit = Some((from + axis * entry, peer));
         }
@@ -2187,31 +2194,33 @@ pub(crate) fn step_with_decoys(
                 environment.finish_shot(proj, None, events, first);
             } else if hit_something {
                 apply_projectile_hit(proj, end_point, hit_target_idx, vehicles, events, blasts);
-                // 0x101b3983..0x101b39e8 submits one actor. Do not
-                // damage nearby props through a shield or a thin wall.
-                if laser {
-                    if !proj.cosmetic
-                        && hit_target_idx.is_none()
-                        && let ProjectileWorld::Live { world, mission, .. } = &mut environment
-                    {
-                        if let Some(id) = prop {
-                            world.damage_laser_prop(id, proj.damage, proj.velocity * 0.25, events);
-                        } else if let Some(rt) = mission {
-                            rt.hit_artillery(world, proj, end_point, events);
-                        }
+                // 0x10185bf4..0x10185ce2 and 0x101b3983..0x101b39e8
+                // dispatch only the selected actor, even for adjacent props.
+                if !proj.cosmetic
+                    && hit_target_idx.is_none()
+                    && let ProjectileWorld::Live { world, mission, .. } = &mut environment
+                {
+                    if let Some(id) = prop {
+                        world.damage_direct_prop(id, proj.damage, proj.velocity * 0.25, events);
+                    } else if let Some(rt) = mission {
+                        rt.hit_artillery(world, proj, end_point, events);
                     }
-                    environment.finish_shot(proj, None, events, first);
-                } else {
-                    environment.finish_shot(proj, Some(end_point), events, first);
                 }
+                environment.finish_shot(proj, None, events, first);
             }
             return false;
         }
 
         let impact = if round {
             proj.position = end;
-            if mortar && !expired {
+            if mortar && !expired && world.gravity != 0. {
+                // 0x101bc802, 0x101bd603..0x101bd752. Only acceleration
+                // enables the speed limit, after advancing the position.
                 proj.velocity.y -= world.gravity * dt;
+                let speed = proj.velocity.length();
+                if speed > 1000. {
+                    proj.velocity *= 1000. / speed;
+                }
             }
             shell_hit
         } else {

@@ -132,12 +132,12 @@ fn wave68_t11_parked_van_approach() {
             let goal = ped.approach_door(car, &sim.world).unwrap();
             ped.walk_to(goal, &sim.world, FIXED_DT);
             excursion = excursion.max((ped.position.x - p.x).abs());
-            if ped.entry_distance(car, &sim.world).is_some() {
+            if ped.entry_door(car, &sim.world).is_some() {
                 break;
             }
         }
         assert!(
-            ped.entry_distance(car, &sim.world).is_some(),
+            ped.entry_door(car, &sim.world).is_some(),
             "{start:?} {:?}",
             ped.position
         );

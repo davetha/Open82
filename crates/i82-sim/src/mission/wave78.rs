@@ -4125,14 +4125,14 @@ fn wave105_pedestrian() {
     let door = car.position + car.rotation * car.spec.ped_door_local;
     ped.position = door + Vec3::X * 1.7;
     ped.yaw = -std::f32::consts::FRAC_PI_2;
-    assert!(ped.entry_distance(car, &sim.world).is_some());
+    assert!(ped.entry_door(car, &sim.world).is_some());
     ped.position.y += 6.;
-    assert!(ped.entry_distance(car, &sim.world).is_none());
+    assert!(ped.entry_door(car, &sim.world).is_none());
     ped.position = door + Vec3::Z;
     ped.yaw = std::f32::consts::PI;
-    assert!(ped.entry_distance(car, &sim.world).is_some());
+    assert!(ped.entry_door(car, &sim.world).is_some());
     ped.yaw = 0.;
-    assert!(ped.entry_distance(car, &sim.world).is_none());
+    assert!(ped.entry_door(car, &sim.world).is_none());
     assert!(ped.scripted_entry(car, &sim.world));
     for side in [-1., 1.] {
         car.rotation = Quat::from_xyzw(0., 0., 1., 0.);
@@ -4158,7 +4158,8 @@ fn wave105_pedestrian() {
         let mut car = wave103_roster().remove(1);
         car.speed_mps = speed;
         car.velocity.z = speed;
-        ped.position = car.position + Vec3::Z * 3.;
+        // Align the walker center with the CG for a zero-torque hit.
+        ped.position = car.position + Vec3::new(0., car.spec.cg_local.y - 0.85, 3.);
         ped.velocity = Vec3::ZERO;
         assert_eq!(ped.car_impact(&mut car), Some((damage, false)));
         assert_eq!(ped.car_impact(&mut car), None);
@@ -4174,7 +4175,7 @@ fn wave105_pedestrian() {
         toggle_exit_enter: true,
         ..Default::default()
     };
-    assert_eq!(inverted.push_target(), Some(0));
+    assert_eq!(inverted.push_target().map(|(i, _)| i), Some(0));
     assert!(
         inverted
             .step(FIXED_DT, &cmd)
@@ -4518,7 +4519,7 @@ fn wave106_handgun() {
 fn wave106_ram() {
     let mut car = wave103_roster().remove(1);
     let mut ped = PedestrianState {
-        position: car.position + Vec3::Z * 3.,
+        position: car.position + Vec3::new(0., car.spec.cg_local.y - 0.85, 3.),
         ..Default::default()
     };
     car.velocity.z = 15.;
@@ -4549,10 +4550,10 @@ fn wave106_ram() {
     car.contact_damage_bonus = 10400.;
     car.velocity = Vec3::ZERO;
     ped.position = car.position + Vec3::new(0.56, 0., 3.);
-    assert_eq!(ped.cut_by(&car), 1);
+    assert_eq!(car.cutter_hits(|p, d| ped.cutter_entry(p, d).is_some()), 1);
     assert_eq!(ped.car_impact(&mut car), None);
     ped.position.z -= 6.;
-    assert_eq!(ped.cut_by(&car), 0);
+    assert_eq!(car.cutter_hits(|p, d| ped.cutter_entry(p, d).is_some()), 0);
 
     for (mount, x, expected) in [("h_bumpl", 0.56, 130.), ("h_bumpr", -0.56, 260.)] {
         car.spec
@@ -5947,7 +5948,7 @@ fn wave110_pedestrian() {
     ped.yaw = std::f32::consts::PI;
     for (speed, enter) in [(5., true), (5.001, false)] {
         car.velocity = Vec3::Y * speed;
-        assert_eq!(ped.entry_distance(car, &sim.world).is_some(), enter);
+        assert_eq!(ped.entry_door(car, &sim.world).is_some(), enter);
         assert_eq!(ped.scripted_entry(car, &sim.world), enter);
         println!("MISSION w110 board {speed} {enter}");
     }
@@ -7264,32 +7265,37 @@ fn wave119_laser_turret() {
     assert!(sim.active_laser_beams.is_empty());
 }
 
+fn wave120_glass(id: u32, center: Vec3) -> crate::world::BreakableProp {
+    crate::world::BreakableProp {
+        prop_id: id,
+        team: 0,
+        name: "glass".into(),
+        center,
+        half_extents: Vec3::new(1., 1., 0.01),
+        rotation: Quat::IDENTITY,
+        inv_rotation: Quat::IDENTITY,
+        bounding_radius_xz: 2.,
+        is_window: true,
+        weapon_only: false,
+        explodes: false,
+        hp: 100.,
+        max_hp: 100.,
+        sound: String::new(),
+        broken: false,
+        impact_velocity: Vec3::ZERO,
+    }
+}
+
 #[test]
 fn wave119_first_contact() {
-    use crate::world::BreakableProp;
     let mut sim = wave107_session();
     let mut laser = weapon108("Cutting_Laser", 5, 0.5, 4800., "Front1");
     assert!(fire108(&mut sim, &mut laser, None));
     let from = sim.projectiles[0].position;
     for (id, z) in [(2, 10.2), (1, 10.)] {
-        sim.world.breakables.push(BreakableProp {
-            prop_id: id,
-            team: 0,
-            name: "glass".into(),
-            center: from + Vec3::Z * z,
-            half_extents: Vec3::new(1., 1., 0.01),
-            rotation: Quat::IDENTITY,
-            inv_rotation: Quat::IDENTITY,
-            bounding_radius_xz: 2.,
-            is_window: true,
-            weapon_only: false,
-            explodes: false,
-            hp: 100.,
-            max_hp: 100.,
-            sound: String::new(),
-            broken: false,
-            impact_velocity: Vec3::ZERO,
-        });
+        sim.world
+            .breakables
+            .push(wave120_glass(id, from + Vec3::Z * z));
     }
     sim.step(FIXED_DT, &Default::default());
     assert_eq!(sim.world.breakables[0].hp, 100.);
@@ -7395,4 +7401,239 @@ fn wave119_strip_priority() {
         sim.vehicles[0].threats.fire_owner,
         oil.ammo
     );
+}
+
+#[test]
+fn wave120_flame_trigger_and_slew() {
+    let mut sim = wave107_session();
+    let mut fixed = weapon108("Flame_Thrower", 12, 1000., 1200., "Front1");
+    let mut turret = WeaponSlot::from_wdf(
+        &i82_formats::ascii::WeaponDef {
+            id: "Turreted_Flame_Thrower".into(),
+            max_ammo: 12,
+            fire_rate: 1000.,
+            bullet_velocity: 12.,
+            max_range: 10.,
+            damages: 1200.,
+            yaw_rate: Some(2.),
+            pitch_rate: Some(2.),
+            ..Default::default()
+        },
+        "Top1",
+    );
+    let mut target = wave103_roster().remove(1);
+    target.position += Vec3::new(8., 8., 8.);
+    sim.vehicles[0].engine_running = true;
+    for slot in [&mut fixed, &mut turret] {
+        let car = &sim.vehicles[0];
+        crate::weapons::step_turret_slew(slot, car, Some(&target), FIXED_DT);
+        let turn = if slot.turreted { 0.025 } else { 0. };
+        assert_eq!((slot.turret_yaw, slot.turret_pitch), (turn, turn));
+        assert_eq!(slot.ammo, 480);
+        for tick in 1..=960 {
+            sim.events.clear();
+            assert_eq!(fire108(&mut sim, slot, None), tick < 960);
+            if tick == 960 {
+                assert!(sim.events.is_empty());
+            }
+            sim.projectiles.clear();
+        }
+        assert_eq!((slot.ammo, slot.recharge_accum), (0, 0.));
+        assert!(!fire108(&mut sim, slot, None));
+        assert!(matches!(
+            sim.events.as_slice(),
+            [SimEvent::WeaponEmptyClick { vehicle_id: 1 }]
+        ));
+        slot.step_cooldown(FIXED_DT);
+        slot.finish_trigger(FIXED_DT);
+        assert_eq!((slot.ammo, slot.recharge_accum), (0, 0.));
+        println!(
+            "DAMAGE w120 fuel {} {} {}",
+            slot.turreted, slot.turret_pitch, slot.ammo
+        );
+    }
+    sim.events.clear();
+    sim.vehicles[0].engine_running = false;
+    assert!(!fire108(&mut sim, &mut fixed, None));
+    assert!(sim.events.is_empty());
+}
+
+#[test]
+fn wave120_flame_first_actor() {
+    let mut sim = wave107_session();
+    let mut slot = weapon108("Flame_Thrower", 12, 1000., 1200., "Front1");
+    assert!(fire108(&mut sim, &mut slot, None));
+    let ray = &mut sim.projectiles[0];
+    let origin = ray.position;
+    // Isolate the clip callback from the evolving particle reach.
+    ray.velocity = Vec3::Z * 8.;
+    for (id, z) in [(1, 5.), (2, 5.2)] {
+        sim.world
+            .breakables
+            .push(wave120_glass(id, origin + Vec3::Z * z));
+    }
+    sim.step(FIXED_DT, &Default::default());
+    let panes = &sim.world.breakables;
+    assert_eq!((panes[0].hp, panes[1].hp), (85., 100.));
+    println!("DAMAGE w120 flame {} {}", panes[0].hp, panes[1].hp);
+
+    // A pane at the origin leaves no earlier point for a walker to win.
+    assert!(fire108(&mut sim, &mut slot, None));
+    let ray = &mut sim.projectiles[0];
+    ray.velocity = Vec3::Z * 8.;
+    sim.world.breakables.push(wave120_glass(3, ray.position));
+    sim.remote_pedestrians.push(crate::RemotePedestrian {
+        peer_id: 7,
+        name: "walker".into(),
+        team: 2,
+        position: ray.position - Vec3::Y * 0.95,
+        velocity: Vec3::ZERO,
+        yaw: 0.,
+        grounded: true,
+        anim: 0,
+    });
+    let events = sim.step(FIXED_DT, &Default::default());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, SimEvent::VehicleHit { target_id: 7, .. }))
+    );
+    assert_eq!(sim.world.breakables[2].hp, 85.);
+}
+
+#[test]
+fn wave120_mortar_cap_and_blast() {
+    let mut sim = wave107_session();
+    let mut slot = weapon108("Mortar", 25, 1.5, 7000., "Top1");
+    assert!(fire108(&mut sim, &mut slot, None));
+    let shell = sim.projectiles[0].clone();
+    assert_eq!((shell.remaining_life, shell.splash_radius), (15., 17.5));
+    assert_eq!((slot.ammo, slot.cooldown), (24, 1. / 1.5));
+    for gravity in [0., 19.6] {
+        sim.world.gravity = gravity;
+        let shot = &mut sim.projectiles[0];
+        shot.velocity = Vec3::new(1200., 0., 900.);
+        let end = shot.position + shot.velocity * FIXED_DT;
+        step108(&mut sim);
+        let shot = &sim.projectiles[0];
+        assert_eq!(shot.position, end);
+        let limit = if gravity == 0. { 1500. } else { 1000. };
+        assert!((shot.velocity.length() - limit).abs() < 0.001);
+        assert!((shot.velocity.y + gravity * FIXED_DT * limit / 1500.).abs() < 1e-5);
+        println!(
+            "MISSION w120 mortar {gravity} {:08x?}",
+            shot.velocity.to_array().map(f32::to_bits)
+        );
+    }
+    // First live segment hits a car. Its neighbor at half radius takes
+    // 75%, while the direct victim receives no second radial hit.
+    let mut shot = shell;
+    shot.position = Vec3::new(100., 20., 100.);
+    shot.velocity = Vec3::Z * 25.;
+    sim.vehicles = wave103_roster();
+    let impact = shot.position + Vec3::Z * 0.125;
+    for (car, offset) in sim.vehicles.iter_mut().zip([
+        Vec3::X * 25.,
+        Vec3::new(0., -0.9, 2.65),
+        Vec3::X * 8.75,
+        Vec3::X * 17.5,
+    ]) {
+        car.position = impact + offset;
+    }
+    sim.projectiles[0] = shot;
+    step108(&mut sim);
+    assert!(sim.projectiles.is_empty());
+    let losses = sim
+        .vehicles
+        .iter()
+        .map(|v| v.spec.max_armor - v.armor)
+        .collect::<Vec<_>>();
+    assert_eq!(losses, [0., 7000., 5250., 0.]);
+    println!("DAMAGE w120 blast {losses:?}");
+}
+
+#[test]
+fn wave120_cutter_occlusion() {
+    let mut sim = wave107_session();
+    sim.player_control = ControlMode::OnFoot;
+    let car = &mut sim.vehicles[0];
+    let base = car.position;
+    car.spec.has_carbide_cutters = true;
+    car.spec
+        .weapon_hardpoints
+        .push(("bumpl".into(), Vec3::new(0., 0.6, 2.5)));
+    car.contact_damage_bonus = 10400.;
+    sim.pedestrian.position = base + Vec3::Z * 3.1;
+    let mut victim = wave103_roster().remove(1);
+    victim.position.z += 5.5;
+    let armor = victim.armor;
+    sim.vehicles.push(victim);
+    sim.world
+        .breakables
+        .push(wave120_glass(1, base + Vec3::new(0., 0.8, 2.4)));
+    assert!(sim.resolve_vehicle_collisions(FIXED_DT).is_empty());
+    assert!(sim.world.breakables[0].broken);
+    assert_eq!(sim.resolve_vehicle_collisions(FIXED_DT), [0]);
+    assert_eq!(sim.vehicles[1].armor, armor);
+    sim.pedestrian.position.z += 0.6;
+    for tick in 1..=2 {
+        assert!(sim.resolve_vehicle_collisions(FIXED_DT).is_empty());
+        assert_eq!(armor - sim.vehicles[1].armor, 130. * tick as f32);
+    }
+    println!("DAMAGE w120 blade {}", armor - sim.vehicles[1].armor);
+}
+
+#[test]
+fn wave120_rollover_and_ram() {
+    let mut sim = parked_session();
+    let car = &mut sim.vehicles[0];
+    car.rotation = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
+    assert_eq!(car.up().y, 0.);
+    for speed in [1., 1.001, 5.] {
+        car.velocity = Vec3::Y * speed;
+        assert_eq!(MissionRuntime::flipped(car), speed <= 1.);
+    }
+    car.rotation = Quat::IDENTITY;
+    car.velocity = Vec3::ZERO;
+    assert!(!MissionRuntime::flipped(car));
+    for speed in [5., 5.001] {
+        car.velocity = Vec3::Y * speed;
+        assert_eq!(
+            sim.pedestrian.entry_door(car, &sim.world).is_some(),
+            speed <= 5.
+        );
+    }
+
+    car.rotation = Quat::from_xyzw(0., 0., 1., 0.);
+    car.velocity = Vec3::ZERO;
+    for (side, sign) in [(1., -1.), (-1., 1.)] {
+        let mut pushed = car.clone();
+        let ped = &mut sim.pedestrian;
+        ped.position = car.position - Vec3::X * (side * 2.);
+        ped.yaw = side * std::f32::consts::FRAC_PI_2;
+        let (_, door_sign) = ped.entry_door(car, &sim.world).unwrap();
+        assert_eq!(door_sign, sign);
+        PedestrianState::push_from_door(&mut pushed, door_sign);
+        assert_eq!(pushed.velocity, Vec3::new(-2. * sign, 4.5, 0.));
+        assert_eq!(pushed.angular_velocity.z, 3. * sign);
+    }
+
+    let mut car = wave103_roster().remove(1);
+    car.velocity.z = 16.;
+    car.angular_velocity.y = 2.;
+    car.spec.cg_local.y = 0.25;
+    let mut ped = PedestrianState {
+        position: car.position + Vec3::new(0.5, -0.1, 3.),
+        ..Default::default()
+    };
+    let inverse_mass = 1. / car.spec.mass_kg + 0.01;
+    let inertia = car.spec.inertia_col;
+    let impulse = 1.6 * 15. / (inverse_mass + 0.25 / inertia.x + 0.25 / inertia.y);
+    let speed = impulse * inverse_mass;
+    let damage = (5. * speed * (speed - 20.)).round_ties_even();
+    assert_eq!(ped.car_impact(&mut car), Some((damage, false)));
+    assert!((ped.velocity.z - impulse / 100.).abs() < 1e-5);
+    assert_eq!(car.angular_velocity.x, 0.);
+    assert!(car.angular_velocity.y > 2.);
+    println!("DAMAGE w120 ram {damage} {:08x}", ped.velocity.z.to_bits());
 }

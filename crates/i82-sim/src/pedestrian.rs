@@ -171,6 +171,17 @@ pub(crate) fn window_interval(yaw: f32, dt: f32) -> f32 {
     end - 0.666_667 - 0.0001 + 2. * dt
 }
 
+// Distance to the first intersection on a unit ray, including starts inside.
+pub(crate) fn ray_sphere_entry(offset: Vec3, axis: Vec3, radius: f32) -> Option<f32> {
+    let along = offset.dot(axis);
+    let chord_sq = radius * radius - (offset - axis * along).length_squared();
+    if chord_sq < 0. {
+        return None;
+    }
+    let half = chord_sq.sqrt();
+    (along + half >= 0.).then_some((along - half).max(0.))
+}
+
 fn fatal_landing(drop: f32, velocity: Vec3) -> bool {
     // 0x10099258..0x1009930e tests the entire velocity before the snap.
     drop > 6. || velocity.length_squared() > 100.
@@ -348,7 +359,9 @@ impl PedestrianState {
                 .is_some_and(|door| Self::passage_clear(self.position, door, world))
     }
 
-    pub(crate) fn entry_distance(&self, car: &VehicleState, world: &SimWorld) -> Option<f32> {
+    // 0x1009dfab / 0x1009e140 test H_PED before its mirror. Each
+    // successful door supplies a fixed push sign, even in overlapping reach.
+    pub(crate) fn entry_door(&self, car: &VehicleState, world: &SimWorld) -> Option<(f32, f32)> {
         let to_car = car.position - self.position;
         if self.health <= 0.
             || car.velocity.length_squared() > 25.
@@ -359,23 +372,21 @@ impl PedestrianState {
         // 0x1009e01b / 0x1009e08d: weight only the door's vertical
         // offset. Facing always uses the full vector to the chassis.
         let fwd = Vec3::new(self.yaw.sin(), 0., self.yaw.cos());
-        if fwd.dot(to_car.normalize_or_zero()) <= 0.3 {
+        if fwd.dot(crate::vehicle::contact_direction(to_car)) <= 0.3 {
             return None;
         }
         let local = car.spec.ped_door_local;
-        [local, local.with_x(-local.x)]
+        [(local, -1.), (local.with_x(-local.x), 1.)]
             .into_iter()
-            .filter_map(|offset| {
+            .find_map(|(offset, sign)| {
                 let door = car.position + car.rotation * offset;
                 let delta = door - self.position;
                 let d2 = delta.with_y(delta.y * 0.1).length_squared();
                 (d2 < 1.8_f32 * 1.8
                     && Self::passage_clear(self.position, door, world)
                     && Self::passage_clear(door, car.position, world))
-                .then_some(d2)
+                .then_some((d2, sign))
             })
-            .min_by(f32::total_cmp)
-            .map(f32::sqrt)
     }
 
     // PEDO +0x758 is the push sound. The preceding +0xc4 dispatch
@@ -387,7 +398,11 @@ impl PedestrianState {
         } else {
             1.
         };
-        car.velocity = side * (2. * sign) - car.up() * 4.5;
+        Self::push_from_door(car, sign);
+    }
+
+    pub(crate) fn push_from_door(car: &mut VehicleState, sign: f32) {
+        car.velocity = (car.rotation * Vec3::X) * (2. * sign) - car.up() * 4.5;
         car.angular_velocity = Vec3::Z * (3. * sign);
     }
 
@@ -416,16 +431,19 @@ impl PedestrianState {
                 .with_y(0.)
                 .normalize_or(car.forward()),
         );
-        let arm = crate::vehicle::collision_arm(car, point);
-        let closing = (car.velocity + car.angular_velocity.cross(arm) - self.velocity).dot(n);
-        if closing <= 0. {
+        // 0x100a1c00..0x100a21d0 uses the full CG offset for both
+        // point velocity and resistance. Only the angular kick shortens it.
+        let separation = (self.velocity - crate::vehicle::contact_velocity(car, point)).dot(n);
+        if separation >= 0. {
             return None;
         }
+        let arm = crate::vehicle::collision_arm(car, point);
         let dw = crate::vehicle::angular_response(car, arm, n);
         let inv_car = 1. / car.spec.mass_kg.max(1.);
         let inv_ped = 1. / 100.;
         let inv_sum = inv_car + inv_ped;
-        let impulse = 1.6 * closing / (inv_sum + arm.cross(n).dot(dw));
+        let impulse = 1.6 * crate::vehicle::closing_speed(separation)
+            / (inv_sum + crate::vehicle::contact_resistance(car, point, n));
         self.velocity += n * (impulse * inv_ped);
         self.grounded &= self.velocity.y <= 0.;
         car.velocity -= n * (impulse * inv_car);
@@ -441,7 +459,7 @@ impl PedestrianState {
         if !moving {
             return Some((0., false));
         }
-        let mut damage = 5. * speed * (speed - 20.).max(0.);
+        let mut damage = crate::vehicle::impact_damage(speed);
         let bumper = speed > 20. && car.bumper_hit(point);
         if bumper {
             damage *= 3.;
@@ -449,12 +467,13 @@ impl PedestrianState {
         Some((crate::difficulty::pedestrian_damage(damage, 1.), bumper))
     }
 
-    pub(crate) fn cut_by(&self, car: &VehicleState) -> u8 {
-        let center = self.position + Vec3::Y * HALF_HEIGHT;
-        car.cutter_hits(|from, delta| {
-            let t = ((center - from).dot(delta) / delta.length_squared()).clamp(0., 1.);
-            (from + delta * t).distance_squared(center) <= RADIUS * RADIUS
-        })
+    pub(crate) fn cutter_entry(&self, from: Vec3, delta: Vec3) -> Option<f32> {
+        let offset = self.position + Vec3::Y * HALF_HEIGHT - from;
+        let length = delta.length();
+        let axis = delta.try_normalize()?;
+        ray_sphere_entry(offset, axis, RADIUS)
+            .filter(|&entry| entry <= length)
+            .map(|entry| entry / length)
     }
 
     // Search only after a blocked approach. A short four-connected grid can
