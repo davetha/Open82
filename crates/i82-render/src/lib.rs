@@ -1,4 +1,5 @@
 pub mod model;
+pub mod rt_bake;
 pub mod scene;
 pub mod sky;
 pub mod terrain;
@@ -6,6 +7,7 @@ pub mod texture;
 
 pub use model::{composite_vegas_facade_lightmap, vegas_facade_lightmap};
 
+use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
@@ -39,6 +41,16 @@ pub struct I82RenderConfig {
     /// Optional Enhanced Graphics: directional sun shadow maps, glossy metallic car clearcoat,
     /// and subtle HDR bloom on flames/headlights/lasers/explosions (default `false` = Classic 1999).
     pub enhanced_lighting: bool,
+    /// Optional Enhanced Graphics v4: map-load CPU ray-traced sun shadows, hemisphere RTAO,
+    /// 1-bounce indirect GI, 2x2 smooth terrain subdivision, anti-tiling variation, and per-arena
+    /// sky reflection IBL cubemap (default `false` = strict Classic 1999).
+    pub raytraced_bake: bool,
+    /// Optional Enhanced Graphics v4: crease-aware Loop/PN mesh subdivision smoothing boxy 1999
+    /// pedestrians, wheels, and curved vehicle fenders while locking hard creases (default `false`).
+    pub mesh_subdivision: bool,
+    /// Optional Native-Desktop ULTRA mode: real-time SSAO, Screen-Space Reflections (SSR),
+    /// Contact Shadows, Auto-Exposure, and speed-sensitive Motion Blur (default `false`).
+    pub ultra_post_fx: bool,
 }
 
 impl Default for I82RenderConfig {
@@ -53,8 +65,18 @@ impl Default for I82RenderConfig {
             texture_upscale_2x: false,
             anisotropic_filtering: false,
             enhanced_lighting: false,
+            raytraced_bake: false,
+            mesh_subdivision: false,
+            ultra_post_fx: false,
         }
     }
+}
+
+/// Per-arena sky reflection IBL cubemap synthesized at map load from the arena's actual 1999
+/// sky dome + `htXXsl00.tga` horizon panorama + sun/ground bounce colors.
+#[derive(Clone, Resource)]
+pub struct ArenaSkyEnvironmentMap {
+    pub env_map: EnvironmentMapLight,
 }
 
 #[derive(Debug, Clone, Default, Resource, Serialize)]
@@ -338,11 +360,7 @@ impl AnimatedWater {
     const SPAN: f32 = 4096.0;
 
     fn repeats(&self) -> f32 {
-        if self.enhanced {
-            96.0
-        } else {
-            64.0
-        }
+        if self.enhanced { 96.0 } else { 64.0 }
     }
 }
 

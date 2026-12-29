@@ -5,9 +5,10 @@ use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use i82_formats::ascii::{MsaLevel, RoadDef, RoadSegment};
-use i82_formats::mrm::{GRID_TILES, HEIGHT_SCALE, MrmTerrain, TILE_SIZE};
+use i82_formats::mrm::{GRID_TILES, HEIGHT_SCALE, MrmTerrain, MrmTile, TILE_SIZE};
 use i82_vfs::VfsProvider;
 
+use crate::rt_bake::ArenaRtBaker;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult};
 
@@ -106,6 +107,10 @@ impl MeshAccumulator {
                 tangents[idx] = [t.x, t.y, t.z, w];
             }
         }
+        self.with_tangents(tangents)
+    }
+
+    fn with_tangents(self, tangents: Vec<[f32; 4]>) -> Mesh {
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::RENDER_WORLD,
@@ -259,6 +264,27 @@ fn eval_cubic_bezier(p: &[Vec3; 4], t: f32) -> Vec3 {
     p[0] * (u * u * u) + p[1] * (3.0 * u * u * t) + p[2] * (3.0 * u * t * t) + p[3] * (t * t * t)
 }
 
+fn road_samples(seg: &RoadSegment) -> Vec<Vec3> {
+    match seg {
+        RoadSegment::Curved(ctrl) => {
+            let chord = (ctrl[1] - ctrl[0]).length()
+                + (ctrl[2] - ctrl[1]).length()
+                + (ctrl[3] - ctrl[2]).length();
+            let steps = ((chord / 2.0).ceil() as usize).clamp(16, 192);
+            (0..=steps)
+                .map(|i| eval_cubic_bezier(ctrl, i as f32 / steps as f32))
+                .collect()
+        }
+        RoadSegment::Straight(pts) => {
+            let len = (pts[1] - pts[0]).length();
+            let steps = ((len / 2.0).ceil() as usize).clamp(4, 192);
+            (0..=steps)
+                .map(|i| pts[0].lerp(pts[1], i as f32 / steps as f32))
+                .collect()
+        }
+    }
+}
+
 fn build_road_mesh(road: &RoadDef, mrm: &MrmTerrain) -> Option<Mesh> {
     // Retail DLL 0x100a5975: full road width is lanes * 5.0 m
     let half_width = (road.lanes.max(1) as f32 * 5.0) * 0.5;
@@ -270,24 +296,7 @@ fn build_road_mesh(road: &RoadDef, mrm: &MrmTerrain) -> Option<Mesh> {
     let mut acc = MeshAccumulator::default();
 
     for seg in &road.segments {
-        let samples: Vec<Vec3> = match seg {
-            RoadSegment::Curved(ctrl) => {
-                let chord = (ctrl[1] - ctrl[0]).length()
-                    + (ctrl[2] - ctrl[1]).length()
-                    + (ctrl[3] - ctrl[2]).length();
-                let steps = ((chord / 2.0).ceil() as usize).clamp(16, 192);
-                (0..=steps)
-                    .map(|i| eval_cubic_bezier(ctrl, i as f32 / steps as f32))
-                    .collect()
-            }
-            RoadSegment::Straight(pts) => {
-                let len = (pts[1] - pts[0]).length();
-                let steps = ((len / 2.0).ceil() as usize).clamp(4, 192);
-                (0..=steps)
-                    .map(|i| pts[0].lerp(pts[1], i as f32 / steps as f32))
-                    .collect()
-            }
-        };
+        let samples = road_samples(seg);
 
         if samples.len() < 2 {
             continue;
@@ -397,7 +406,7 @@ fn build_road_mesh(road: &RoadDef, mrm: &MrmTerrain) -> Option<Mesh> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct GroundFinish {
     roughness: f32,
     reflectance: f32,
@@ -445,6 +454,335 @@ impl GroundFinish {
     }
 }
 
+// The same winding and diagonal apply to both the normal accumulation and
+// the index buffer. Four children preserve the original split exactly when
+// their midpoints are locked to the parent triangles.
+fn quad_indices(base: usize, stride: usize, diagonal: bool) -> [usize; 6] {
+    let (a, b, c, d) = (base, base + 1, base + stride, base + stride + 1);
+    if diagonal {
+        [a, c, d, a, d, b]
+    } else {
+        [a, c, b, b, c, d]
+    }
+}
+
+fn cubic_midpoint(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    // Catmull-Rom at t = 1/2.
+    (9.0 * (b + c) - (a + d)) * (1.0 / 16.0)
+}
+
+struct BakedBucket {
+    mesh: MeshAccumulator,
+    tangents: Vec<[f32; 4]>,
+    colors: Vec<[f32; 4]>,
+}
+
+impl BakedBucket {
+    fn with_capacity(cells: usize) -> Self {
+        let vertices = cells * 9;
+        Self {
+            mesh: MeshAccumulator {
+                positions: Vec::with_capacity(vertices),
+                normals: Vec::with_capacity(vertices),
+                uvs: Vec::with_capacity(vertices),
+                indices: Vec::with_capacity(cells * 24),
+            },
+            tangents: Vec::with_capacity(vertices),
+            colors: Vec::with_capacity(vertices),
+        }
+    }
+
+    fn into_mesh(self) -> Mesh {
+        self.mesh
+            .with_tangents(self.tangents)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+    }
+}
+
+struct SmoothTerrain {
+    cells: usize,
+    stride: usize,
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    colors: Vec<[f32; 4]>,
+    min_y: f32,
+}
+
+impl SmoothTerrain {
+    fn new(msa: &MsaLevel, mrm: &MrmTerrain, baker: &ArenaRtBaker) -> Self {
+        let cells = baker.cells_per_tile();
+        let width = GRID_TILES * cells;
+        let stride = width * 2 + 1;
+        let step = TILE_SIZE / cells as f32;
+        let mut positions = vec![Vec3::ZERO; stride * stride];
+        let mut locked = vec![false; stride * stride];
+        let mut road_vertex = vec![false; stride * stride];
+        let mut road_cells = vec![false; width * width];
+
+        // Mark the full width of each retail spline (including the gaps
+        // between consecutive 2 m samples), even on unpaved dirt tracks.
+        for road in &msa.roads {
+            let radius = road.lanes.max(1) as f32 * 2.5;
+            let cell = |x: f32| ((x / step) as usize).min(width - 1);
+            for segment in &road.segments {
+                for pair in road_samples(segment).windows(2) {
+                    let lo = pair[0].min(pair[1]);
+                    let hi = pair[0].max(pair[1]);
+                    for z in cell(lo.z - radius)..=cell(hi.z + radius) {
+                        for x in cell(lo.x - radius)..=cell(hi.x + radius) {
+                            road_cells[z * width + x] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let paved: Vec<_> = mrm
+            .textures
+            .iter()
+            .map(|t| GroundFinish::from_texture(&t.name, false) == GroundFinish::PAVED)
+            .collect();
+        let mut min_y = f32::INFINITY;
+        for z in 0..width {
+            for x in 0..width {
+                let Some(tile) = mrm.tile_at(x / cells, z / cells) else {
+                    continue;
+                };
+                let i = z * width + x;
+                let (h, _, has_prop) = baker.cell_data(i);
+                let base = (z * stride + x) * 2;
+                for (index, y) in [base, base + 2, base + stride * 2, base + stride * 2 + 2]
+                    .into_iter()
+                    .zip(h)
+                {
+                    positions[index].y = y;
+                }
+                let lo = h.into_iter().fold(f32::INFINITY, f32::min);
+                let hi = h.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                min_y = min_y.min(lo);
+                let quad = (z % cells * 2 / cells) * 2 + x % cells * 2 / cells;
+                let road = road_cells[i]
+                    || paved
+                        .get(tile.texture_indices[quad] as usize)
+                        .copied()
+                        .unwrap_or(false);
+                // Clamping a constant patch always yields the same height.
+                if hi == lo || road || has_prop || hi - lo > 6.0 {
+                    for row in [base, base + stride, base + stride * 2] {
+                        for j in row..row + 3 {
+                            locked[j] = true;
+                            road_vertex[j] |= road;
+                        }
+                    }
+                }
+            }
+        }
+
+        // One grid for the whole arena: the adjacent cell sees the same
+        // midpoint even when only one of the two cells is locked.
+        for z in 0..stride {
+            Self::subdivide_row(&mut positions, &locked, baker, z, stride, step);
+        }
+        let mut normals = vec![Vec3::ZERO; stride * stride];
+        for z in 0..width * 2 {
+            Self::accumulate_row(&positions, &mut normals, baker, z, stride);
+        }
+        let mut colors = Vec::with_capacity(positions.len());
+        for (i, normal) in normals.iter_mut().enumerate() {
+            *normal = normal.normalize_or(Vec3::Y);
+            colors.push(baker.sample_vertex_color(positions[i], *normal, road_vertex[i]));
+        }
+        Self {
+            cells,
+            stride,
+            positions,
+            normals,
+            colors,
+            min_y,
+        }
+    }
+
+    // Keep the hot row and cell loops separate on WASM. This allows the VM
+    // to tier them up during the very first map load.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn subdivide_row(
+        positions: &mut [Vec3],
+        locked: &[bool],
+        baker: &ArenaRtBaker,
+        z: usize,
+        stride: usize,
+        step: f32,
+    ) {
+        let width = stride / 2;
+        for x in 0..stride {
+            let i = z * stride + x;
+            let (odd_x, odd_z) = (!x.is_multiple_of(2), !z.is_multiple_of(2));
+            let y = if !odd_x && !odd_z {
+                positions[i].y
+            } else if locked[i] {
+                let delta = match (odd_x, odd_z) {
+                    (true, true) => {
+                        if baker.cell_data(z / 2 * width + x / 2).1 {
+                            stride + 1
+                        } else {
+                            stride - 1
+                        }
+                    }
+                    (true, false) => 1,
+                    _ => stride,
+                };
+                (positions[i - delta].y + positions[i + delta].y) * 0.5
+            } else {
+                let at = |dx: isize, dz: isize| {
+                    let xx = x.saturating_add_signed(dx).min(stride - 1);
+                    let zz = z.saturating_add_signed(dz).min(stride - 1);
+                    positions[zz * stride + xx].y
+                };
+                let row = |dz| {
+                    if odd_x {
+                        cubic_midpoint(at(-3, dz), at(-1, dz), at(1, dz), at(3, dz))
+                    } else {
+                        at(0, dz)
+                    }
+                };
+                let height = if odd_z {
+                    cubic_midpoint(row(-3), row(-1), row(1), row(3))
+                } else {
+                    row(0)
+                };
+                let (dx, dz) = (isize::from(odd_x), isize::from(odd_z));
+                let corners = [at(-dx, -dz), at(dx, -dz), at(-dx, dz), at(dx, dz)];
+                height.clamp(
+                    corners.into_iter().fold(f32::INFINITY, f32::min),
+                    corners.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                )
+            };
+            positions[i] = Vec3::new(x as f32 * step * 0.5, y, z as f32 * step * 0.5);
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn accumulate_row(
+        positions: &[Vec3],
+        normals: &mut [Vec3],
+        baker: &ArenaRtBaker,
+        z: usize,
+        stride: usize,
+    ) {
+        let width = stride / 2;
+        for x in 0..width * 2 {
+            let diag = baker.cell_data(z / 2 * width + x / 2).1;
+            let indices = quad_indices(z * stride + x, stride, diag);
+            for &[a, b, c] in indices.as_chunks::<3>().0 {
+                // Keep the cross product unnormalized to weight by area.
+                let face = (positions[b] - positions[a]).cross(positions[c] - positions[a]);
+                normals[a] += face;
+                normals[b] += face;
+                normals[c] += face;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_mesh_heap(&self) {
+        // On the first arena, growing WASM memory separately for hundreds of
+        // chunk buffers can take longer than the entire bake. Ask dlmalloc for
+        // their combined capacity once, then immediately return the untouched
+        // block for reuse by the individual Bevy Vecs. This is only a hint:
+        // fragmented heaps can still satisfy the smaller allocations.
+        static FIRST_ARENA: std::sync::Once = std::sync::Once::new();
+        FIRST_ARENA.call_once(|| {
+            let cells = (GRID_TILES * self.cells).pow(2);
+            let vertex_bytes = size_of::<[f32; 3 + 3 + 2 + 4 + 4]>();
+            let bytes = cells * (9 * vertex_bytes + 24 * size_of::<u32>());
+            let mut block = Vec::<u8>::new();
+            if block.try_reserve_exact(bytes).is_ok() {
+                drop(std::hint::black_box(block));
+            }
+        });
+    }
+
+    fn chunk(
+        &self,
+        mrm: &MrmTerrain,
+        tx: usize,
+        tz: usize,
+        size: usize,
+    ) -> BTreeMap<i32, BakedBucket> {
+        // Group first to allocate each output buffer exactly once. Growing
+        // six Vecs per material repeatedly is costly on a cold WASM heap.
+        let mut groups = BTreeMap::<i32, Vec<_>>::new();
+        let n = self.cells;
+        for z in tz..(tz + size).min(GRID_TILES) {
+            for x in tx..(tx + size).min(GRID_TILES) {
+                let Some(tile) = mrm.tile_at(x, z) else {
+                    continue;
+                };
+                for cz in 0..n {
+                    for cx in 0..n {
+                        let quad = cz * 2 / n * 2 + cx * 2 / n;
+                        let group = groups.entry(tile.texture_indices[quad]).or_default();
+                        let start = ((z * n + cz) * self.stride + x * n + cx) * 2;
+                        group.push((tile, quad, cz * n + cx, start));
+                    }
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(texture, group)| {
+                let mut bucket = BakedBucket::with_capacity(group.len());
+                for (tile, quad, cell, start) in group {
+                    self.write_cell(&mut bucket, tile, quad, cell, start);
+                }
+                (texture, bucket)
+            })
+            .collect()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_cell(
+        &self,
+        bucket: &mut BakedBucket,
+        tile: &MrmTile,
+        quad: usize,
+        cell: usize,
+        start: usize,
+    ) {
+        let base = bucket.mesh.positions.len();
+        let diag = tile.diagonal_mask & (1 << (cell)) != 0;
+        let flip_u = tile.tex_flip_u & (1 << quad) != 0;
+        let flip_v = tile.tex_flip_v & (1 << quad) != 0;
+        let uv = |u, v| transform_quad_uv(u, v, flip_u, flip_v, tile.tex_rotations[quad]);
+        // The UV transform is orthogonal. Its first row gives the
+        // XZ direction of increasing U, shared by all eight triangles.
+        let du = uv(0.0, 0.0)[0];
+        let tx = uv(1.0, 0.0)[0] - du;
+        let tz = uv(0.0, 1.0)[0] - du;
+        let hand = if flip_u ^ flip_v { 1.0 } else { -1.0 };
+        // Keep nine indexed vertices per original UV island.
+        for v in 0..3 {
+            for u in 0..3 {
+                let i = start + v * self.stride + u;
+                bucket.mesh.positions.push(self.positions[i].to_array());
+                let n = self.normals[i];
+                bucket.mesh.normals.push(n.to_array());
+                bucket.colors.push(self.colors[i]);
+                bucket.mesh.uvs.push(uv(u as f32 * 0.5, v as f32 * 0.5));
+                let tangent =
+                    Vec3::new(tx * n.y, -tx * n.x - tz * n.z, tz * n.y).normalize_or(Vec3::X);
+                bucket.tangents.push(tangent.extend(hand).to_array());
+            }
+        }
+        for child in [0, 1, 3, 4] {
+            bucket
+                .mesh
+                .indices
+                .extend(quad_indices(base + child, 3, diag).map(|i| i as u32));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_terrain_and_roads(
     commands: &mut Commands,
@@ -457,6 +795,49 @@ pub fn spawn_terrain_and_roads(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     cfg: &I82RenderConfig,
+) -> RenderResult<TerrainSpawnStats> {
+    let baker = cfg.raytraced_bake.then(|| {
+        let props = crate::scene::collect_static_props(
+            msa,
+            vfs,
+            &mut Default::default(),
+            &mut Default::default(),
+        );
+        ArenaRtBaker::new(
+            msa,
+            mrm,
+            props,
+            crate::sky::ground_albedo(msa, Some(mrm), vfs),
+        )
+    });
+    spawn_terrain_with_baker(
+        commands,
+        parent,
+        msa,
+        mrm,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+        cfg,
+        baker.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_terrain_with_baker(
+    commands: &mut Commands,
+    parent: Entity,
+    msa: &MsaLevel,
+    mrm: &MrmTerrain,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    cfg: &I82RenderConfig,
+    baker: Option<&ArenaRtBaker>,
 ) -> RenderResult<TerrainSpawnStats> {
     let mut stats = TerrainSpawnStats::default();
 
@@ -502,26 +883,18 @@ pub fn spawn_terrain_and_roads(
     let chunk_tiles = cfg.terrain_chunk_tiles.clamp(4, GRID_TILES);
     let mut min_terrain_y = f32::INFINITY;
 
+    let smooth = baker.map(|b| SmoothTerrain::new(msa, mrm, b));
+    #[cfg(target_arch = "wasm32")]
+    if let Some(grid) = &smooth {
+        grid.prepare_mesh_heap();
+    }
     let mut tz = 0;
     while tz < GRID_TILES {
         let mut tx = 0;
         while tx < GRID_TILES {
-            let (buckets, chunk_min_y) = build_terrain_chunk_buckets(mrm, tx, tz, chunk_tiles);
-            min_terrain_y = min_terrain_y.min(chunk_min_y);
-            if !buckets.is_empty() {
-                stats.chunk_count += 1;
-            }
-            for (tex_idx, acc) in buckets {
-                let tris = acc.triangle_count();
-                if tris == 0 {
-                    continue;
-                }
+            let mut spawn_bucket = |tex_idx: i32, mesh: Mesh, tris: usize| {
                 stats.triangle_count += tris;
-                let mesh_handle = meshes.add(if cfg.enhanced_lighting {
-                    acc.into_mesh::<true>()
-                } else {
-                    acc.into_mesh::<false>()
-                });
+                let mesh_handle = meshes.add(mesh);
                 let mat_handle = if tex_idx >= 0 && (tex_idx as usize) < terrain_mats.len() {
                     terrain_mats[tex_idx as usize].clone()
                 } else {
@@ -533,6 +906,30 @@ pub fn spawn_terrain_and_roads(
                     Transform::IDENTITY,
                     ChildOf(parent),
                 ));
+            };
+            if let Some(grid) = &smooth {
+                let buckets = grid.chunk(mrm, tx, tz, chunk_tiles);
+                min_terrain_y = min_terrain_y.min(grid.min_y);
+                stats.chunk_count += usize::from(!buckets.is_empty());
+                for (tex_idx, bucket) in buckets {
+                    let tris = bucket.mesh.triangle_count();
+                    spawn_bucket(tex_idx, bucket.into_mesh(), tris);
+                }
+            } else {
+                let (buckets, chunk_min_y) = build_terrain_chunk_buckets(mrm, tx, tz, chunk_tiles);
+                min_terrain_y = min_terrain_y.min(chunk_min_y);
+                stats.chunk_count += usize::from(!buckets.is_empty());
+                for (tex_idx, acc) in buckets {
+                    let tris = acc.triangle_count();
+                    if tris > 0 {
+                        let mesh = if cfg.enhanced_lighting {
+                            acc.into_mesh::<true>()
+                        } else {
+                            acc.into_mesh::<false>()
+                        };
+                        spawn_bucket(tex_idx, mesh, tris);
+                    }
+                }
             }
             tx += chunk_tiles;
         }
@@ -600,6 +997,87 @@ mod tests {
     use i82_formats::ascii::{decode_i82_text, parse_msa};
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
+
+    #[test]
+    fn smooth_grid_uses_cubic_heights_area_normals_and_indexed_uv_islands() {
+        use bevy::mesh::VertexAttributeValues;
+        let mut terrain = crate::rt_bake::test_terrain();
+        terrain.tiles[0].heights = vec![0, 400, 600, 0, 400, 600, 0, 400, 600];
+        terrain.tiles[0].tex_flip_u = 1;
+        terrain.tiles[0].tex_rotations[0] = 1;
+        terrain.tiles[0].diagonal_mask = 1;
+        let mut neighbor = terrain.tiles[0].clone();
+        neighbor.heights.fill(600);
+        terrain.tiles.push(neighbor);
+        let msa = MsaLevel::default();
+        let baker = ArenaRtBaker::new(&msa, &terrain, vec![], Vec3::ONE);
+        let grid = SmoothTerrain::new(&msa, &terrain, &baker);
+        let i = grid.stride + 1;
+        assert!((grid.positions[i].y - 1.875).abs() < 1e-5);
+        assert!((grid.positions[i + 2].y - 5.25).abs() < 1e-5);
+        assert!((grid.normals[i] - Vec3::new(-0.25, 1.0, 0.0).normalize()).length() < 1e-5);
+        let bucket = grid.chunk(&terrain, 0, 0, 1).remove(&0).unwrap();
+        assert_eq!(bucket.mesh.positions.len(), 36);
+        assert_eq!(bucket.mesh.triangle_count(), 32);
+        assert_eq!(&bucket.mesh.indices[..6], &[0, 3, 4, 0, 4, 1]);
+        assert_eq!(&bucket.mesh.indices[24..30], &[9, 12, 10, 10, 12, 13]);
+        assert_eq!(bucket.mesh.uvs[0], [0.0, 0.0]);
+        assert_eq!(bucket.mesh.uvs[4], [0.5, 0.5]);
+        for (a, b) in [(2, 9), (5, 12), (8, 15)] {
+            assert_eq!(bucket.mesh.positions[a], bucket.mesh.positions[b]);
+            assert_eq!(bucket.mesh.normals[a], bucket.mesh.normals[b]);
+            assert_eq!(bucket.colors[a], bucket.colors[b]);
+        }
+        let mesh = bucket.into_mesh();
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("missing RT colors")
+        };
+        assert_eq!(colors.len(), 36);
+        assert!(colors.iter().flatten().all(|c| c.is_finite()));
+        let Some(VertexAttributeValues::Float32x4(tangents)) =
+            mesh.attribute(Mesh::ATTRIBUTE_TANGENT)
+        else {
+            panic!("missing RT tangents")
+        };
+        assert!(tangents.iter().flatten().all(|c| c.is_finite()));
+        assert_eq!(tangents[0][3], 1.0);
+        assert_eq!(tangents[9][3], -1.0);
+        let classic = build_terrain_chunk_buckets(&terrain, 0, 0, 1)
+            .0
+            .remove(&0)
+            .unwrap()
+            .into_mesh::<false>();
+        assert_eq!(classic.count_vertices(), 24);
+        assert!(classic.attribute(Mesh::ATTRIBUTE_COLOR).is_none());
+    }
+
+    #[test]
+    fn spline_and_cliff_locks_follow_the_retail_diagonal_without_cracks() {
+        let mut terrain = crate::rt_bake::test_terrain();
+        let mut msa = MsaLevel::default();
+        msa.roads.push(RoadDef {
+            lanes: 1,
+            segments: vec![RoadSegment::Straight([
+                Vec3::new(2.0, 0.0, 8.0),
+                Vec3::new(10.0, 0.0, 8.0),
+            ])],
+            ..default()
+        });
+        terrain.tiles[0].heights = vec![0, 400, 0, 400, 0, 1200, 0, 0, 0];
+        for diagonal in [0, 3] {
+            terrain.tiles[0].diagonal_mask = diagonal;
+            let baker = ArenaRtBaker::new(&msa, &terrain, vec![], Vec3::ONE);
+            let grid = SmoothTerrain::new(&msa, &terrain, &baker);
+            for z in 0..3 {
+                for x in 0..4 {
+                    let p = grid.positions[z * grid.stride + x];
+                    let original = terrain.sample_height(p.x, p.z).unwrap();
+                    assert!((p.y - original).abs() < 1e-4, "{p:?} vs {original}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn retail_ground_finishes_distinguish_snow_asphalt_and_dirt() {

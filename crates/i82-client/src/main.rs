@@ -3,9 +3,13 @@ mod native {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
+    use bevy::anti_alias::fxaa::Fxaa;
     use bevy::asset::RenderAssetUsages;
     use bevy::camera::RenderTarget;
     use bevy::core_pipeline::tonemapping::Tonemapping;
+    use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
+    use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
     use bevy::prelude::*;
     use bevy::render::RenderPlugin;
     use bevy::render::render_resource::TextureFormat;
@@ -23,7 +27,7 @@ mod native {
         sync_mission_actors_system, sync_no2_flames_system, sync_race_checkpoints_system,
         sync_sim_visuals_system, sync_sky_to_camera,
     };
-    use i82_render::I82RenderConfig;
+    use i82_render::{ArenaSkyEnvironmentMap, I82RenderConfig};
     use i82_sim::modes::GameMode;
     use i82_sim::{CameraMode, FIXED_DT, PlayerCommand};
     use i82_ui::{DrivingHudPlugin, HudState};
@@ -118,6 +122,11 @@ mod native {
 
         #[arg(long)]
         enhanced_graphics: bool,
+
+        /// Native Desktop ULTRA preset (Enhanced Graphics v4 + real-time SSAO, Screen-Space
+        /// Reflections, Contact Shadows, and Motion Blur).
+        #[arg(long)]
+        ultra_graphics: bool,
 
         #[arg(long)]
         markers: bool,
@@ -561,6 +570,9 @@ mod native {
             } else {
                 (65.0_f32.to_radians(), 0.2)
             };
+            let sky_ibl = world
+                .get_resource::<ArenaSkyEnvironmentMap>()
+                .map(|r| r.env_map.clone());
             let mut cam = world.spawn((
                 Camera3d::default(),
                 IsDefaultUiCamera,
@@ -576,6 +588,38 @@ mod native {
             ));
             if let Some(fog_comp) = fog {
                 cam.insert(fog_comp);
+            }
+            if render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx
+            {
+                cam.insert((
+                    Bloom {
+                        intensity: 0.16,
+                        low_frequency_boost: 0.55,
+                        prefilter: BloomPrefilter {
+                            threshold: 0.85,
+                            threshold_softness: 0.35,
+                        },
+                        composite_mode: BloomCompositeMode::Additive,
+                        ..Bloom::NATURAL
+                    },
+                    Fxaa::default(),
+                    ContrastAdaptiveSharpening {
+                        enabled: true,
+                        sharpening_strength: 0.45,
+                        denoise: false,
+                    },
+                ));
+                if let Some(env_map) = sky_ibl {
+                    cam.insert(env_map);
+                }
+            }
+            if render_cfg.ultra_post_fx {
+                cam.insert((
+                    Msaa::Off,
+                    ScreenSpaceAmbientOcclusion::default(),
+                    ScreenSpaceReflections::default(),
+                    ContactShadows::default(),
+                ));
             }
         }
 
@@ -652,6 +696,7 @@ mod native {
             .and_then(|dir| KeyBindings::load_from_file(&dir.join("bindings_open82.json")))
             .unwrap_or_default();
 
+        let enhanced = cli.enhanced_graphics || cli.ultra_graphics;
         let launch = ClientLaunchConfig {
             level: cli.level,
             vehicle_showcase: cli.vehicle,
@@ -665,9 +710,12 @@ mod native {
                 authentic_1999_fog: cli.authentic_fog,
                 show_markers: cli.markers,
                 spawn_static_vehicles: false,
-                texture_upscale_2x: cli.enhanced_graphics,
-                anisotropic_filtering: cli.enhanced_graphics,
-                enhanced_lighting: cli.enhanced_graphics,
+                texture_upscale_2x: enhanced,
+                anisotropic_filtering: enhanced,
+                enhanced_lighting: enhanced,
+                raytraced_bake: enhanced,
+                mesh_subdivision: enhanced,
+                ultra_post_fx: cli.ultra_graphics,
                 ..default()
             },
             window_size: cli.size,

@@ -5,13 +5,21 @@ use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Mutex;
 
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
+use bevy::anti_alias::fxaa::Fxaa;
 use bevy::asset::RenderAssetUsages;
 use bevy::audio::{AudioSink, AudioSource};
 use bevy::camera::{CameraOutputMode, Hdr, Viewport};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::light::EnvironmentMapLight;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::post_process::motion_blur::MotionBlur;
 use bevy::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use i82_audio::{
@@ -41,8 +49,8 @@ use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
 use i82_render::texture::TextureCache;
 use i82_render::{
-    AmbientPropAnimNode, AnimatedWater, ArenaRoot, BreakablePropVisual, BunkerVisual,
-    FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
+    AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
+    BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
     LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode, SbxUvAnim, SkyFollowCamera,
     SwitchAnimNode, TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
     VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight,
@@ -1205,6 +1213,8 @@ pub struct VfxAssets {
     pub chip_gas_mat: Handle<StandardMaterial>,
     pub firx_mat: Handle<StandardMaterial>,
     pub rain_mat: Handle<StandardMaterial>,
+    /// Retail `wfx_rain.tga` (DLL `0x1019cb20`, `arg2 == 0`): 0.4 s expanding water raindrop ripple.
+    pub rain_ripple_mat: Handle<StandardMaterial>,
     pub snow_mat: Handle<StandardMaterial>,
     pub burn_decal_mat: Handle<StandardMaterial>,
     pub bullet_spark_mat: Handle<StandardMaterial>,
@@ -1314,9 +1324,8 @@ impl VfxAssets {
         let radar_trail_tex = load(&mut tex, images, "tfx_radm.tga").or_else(|| smoke_tex.clone());
         let chip_gas_tex = load(&mut tex, images, "chipgas.tga").or_else(|| chip_tex.clone());
         let firx_tex = load(&mut tex, images, "pfx_firx.tga").or_else(|| smoke_tex.clone());
-        let rain_tex = load(&mut tex, images, "pfx_rain.tga")
-            .or_else(|| load(&mut tex, images, "wfx_rain.tga"))
-            .or_else(|| dust_tex.clone());
+        let rain_tex = load(&mut tex, images, "pfx_rain.tga").or_else(|| dust_tex.clone());
+        let rain_ripple_tex = load(&mut tex, images, "wfx_rain.tga").or_else(|| wake_tex.clone());
         let snow_tex = load(&mut tex, images, "pfx_snow.tga").or_else(|| dust_tex.clone());
         let burn_decal_tex = load(&mut tex, images, "wfx_burn.tga").or_else(|| oil_tex.clone());
         let bullet_spark_tex = load(&mut tex, images, "wfx_bul1.tga").or_else(|| flam_tex.clone());
@@ -1698,6 +1707,15 @@ impl VfxAssets {
             rain_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.76, 0.84, 0.95, 0.62),
                 base_color_texture: rain_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            rain_ripple_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.84, 0.92, 1.0, 0.72),
+                base_color_texture: rain_ripple_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -8413,6 +8431,28 @@ pub fn step_vfx_and_extras_system(
                 ));
                 if !is_snow {
                     ec.insert(RainStreak);
+                    // Retail `0x1019cb20` (`arg2 == 0`): 0.4 s expanding `wfx_rain.tga` ripple on water surfaces.
+                    if k < 2 && sim.world.water_level > 0.01 {
+                        let water_y = sim.world.water_level;
+                        let wp =
+                            Vec3::new(focus.x + rx * 0.75, water_y + 0.06, focus.z + rz * 0.75);
+                        if sim.world.sample_ground(wp).height <= water_y + 0.15 {
+                            commands.spawn((
+                                ParticleVfx {
+                                    velocity: Vec3::ZERO,
+                                    gravity: 0.0,
+                                    age: 0.0,
+                                    max_age: 0.4,
+                                    start_scale: 0.25,
+                                    end_scale: 1.15,
+                                },
+                                Mesh3d(vfx_a.decal_mesh.clone()),
+                                MeshMaterial3d(vfx_a.rain_ripple_mat.clone()),
+                                Transform::from_translation(wp),
+                                ChildOf(sim_res.arena_root),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -9014,7 +9054,7 @@ pub fn handle_viewer_hotkeys(
             && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
             && let Ok(mut fog) = fog_q.single_mut()
         {
-            *fog = build_distance_fog(&msa, &render_cfg);
+            fog.falloff = build_distance_fog(&msa, &render_cfg).falloff;
         }
     }
 
@@ -9435,29 +9475,97 @@ fn sync_rear_view_mirror(
     }
 }
 
-/// Toggle HDR Bloom on the active 3D camera on the fly when Enhanced Lighting is toggled.
-/// Classic 1999 mode (default) stays pure SDR without Bloom; Enhanced mode adds subtle
-/// prefiltered glow to headlights, brake lights, police lightbars, traffic signals, lasers, NO2 & explosions.
+/// Toggle Enhanced Graphics v4 post-FX (HDR Bloom, FXAA, native-resolution CAS sharpening,
+/// per-arena sky IBL cubemap reflections) and Native Desktop ULTRA effects (SSAO, SSR,
+/// Contact Shadows, Motion Blur) on the active 3D camera.
+/// Classic 1999 mode (default) stays pure SDR with zero post-FX overhead.
+#[allow(clippy::type_complexity)]
 fn sync_enhanced_camera_fx_system(
     mut commands: Commands,
     render_cfg: Res<I82RenderConfig>,
-    cam_q: Query<(Entity, Option<&Bloom>), With<FlyCamera>>,
+    sky_ibl: Option<Res<ArenaSkyEnvironmentMap>>,
+    cam_q: Query<
+        (
+            Entity,
+            Option<&Bloom>,
+            Option<&Fxaa>,
+            Option<&EnvironmentMapLight>,
+        ),
+        With<FlyCamera>,
+    >,
 ) {
-    let want_bloom = render_cfg.enhanced_lighting;
-    for (cam_ent, existing_bloom) in &cam_q {
-        if want_bloom && existing_bloom.is_none() {
-            commands.entity(cam_ent).insert(Bloom {
-                intensity: 0.16,
-                low_frequency_boost: 0.55,
-                prefilter: BloomPrefilter {
-                    threshold: 0.85,
-                    threshold_softness: 0.35,
-                },
-                composite_mode: BloomCompositeMode::Additive,
-                ..Bloom::NATURAL
-            });
-        } else if !want_bloom && existing_bloom.is_some() {
-            commands.entity(cam_ent).remove::<(Bloom, Hdr)>();
+    let want_enhanced =
+        render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx;
+    let ibl_changed = sky_ibl.as_ref().is_some_and(|r| r.is_changed());
+    for (cam_ent, existing_bloom, existing_fxaa, existing_ibl) in &cam_q {
+        if want_enhanced {
+            if existing_bloom.is_none() {
+                commands.entity(cam_ent).insert(Bloom {
+                    intensity: 0.16,
+                    low_frequency_boost: 0.55,
+                    prefilter: BloomPrefilter {
+                        threshold: 0.85,
+                        threshold_softness: 0.35,
+                    },
+                    composite_mode: BloomCompositeMode::Additive,
+                    ..Bloom::NATURAL
+                });
+            }
+            if existing_fxaa.is_none() {
+                commands.entity(cam_ent).insert(Fxaa::default());
+                // Bevy 0.20's CAS uniform is 4 bytes (requires native/WebGPU
+                // BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED, rejected by WebGL2).
+                #[cfg(not(target_arch = "wasm32"))]
+                commands.entity(cam_ent).insert(ContrastAdaptiveSharpening {
+                    enabled: true,
+                    sharpening_strength: 0.45,
+                    denoise: false,
+                });
+            }
+            if let Some(ibl) = sky_ibl.as_deref()
+                && (existing_ibl.is_none() || ibl_changed)
+            {
+                commands.entity(cam_ent).insert(ibl.env_map.clone());
+            }
+        } else {
+            if existing_bloom.is_some() {
+                commands.entity(cam_ent).remove::<(Bloom, Hdr)>();
+            }
+            if existing_fxaa.is_some() {
+                commands.entity(cam_ent).remove::<Fxaa>();
+                #[cfg(not(target_arch = "wasm32"))]
+                commands
+                    .entity(cam_ent)
+                    .remove::<ContrastAdaptiveSharpening>();
+            }
+            if existing_ibl.is_some() {
+                commands.entity(cam_ent).remove::<EnvironmentMapLight>();
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if render_cfg.ultra_post_fx {
+                if existing_bloom.is_none() || render_cfg.is_changed() {
+                    commands.entity(cam_ent).insert((
+                        Msaa::Off,
+                        ScreenSpaceAmbientOcclusion::default(),
+                        ScreenSpaceReflections::default(),
+                        ContactShadows::default(),
+                        MotionBlur {
+                            shutter_angle: 0.30,
+                            samples: 4,
+                        },
+                    ));
+                }
+            } else if render_cfg.is_changed() {
+                commands.entity(cam_ent).remove::<(
+                    ScreenSpaceAmbientOcclusion,
+                    ScreenSpaceReflections,
+                    ContactShadows,
+                    MotionBlur,
+                )>();
+            }
         }
     }
 }
@@ -9619,6 +9727,9 @@ mod wasm_entry {
             anisotropic: bool,
             lighting: bool,
             extended_fog: bool,
+            raytraced_bake: bool,
+            mesh_subdivision: bool,
+            ultra_post_fx: bool,
         },
         SetParticleDetail(f32),
         SetMpStatus(String),
@@ -10511,14 +10622,22 @@ mod wasm_entry {
                         anisotropic,
                         lighting,
                         extended_fog,
+                        raytraced_bake,
+                        mesh_subdivision,
+                        ultra_post_fx,
                     } => {
                         let needs_reload = render_cfg.texture_upscale_2x != upscale_2x
                             || render_cfg.anisotropic_filtering != anisotropic
-                            || render_cfg.enhanced_lighting != lighting;
+                            || render_cfg.enhanced_lighting != lighting
+                            || render_cfg.raytraced_bake != raytraced_bake
+                            || render_cfg.mesh_subdivision != mesh_subdivision;
                         render_cfg.texture_upscale_2x = upscale_2x;
                         render_cfg.anisotropic_filtering = anisotropic;
                         render_cfg.enhanced_lighting = lighting;
                         render_cfg.authentic_1999_fog = !extended_fog;
+                        render_cfg.raytraced_bake = raytraced_bake;
+                        render_cfg.mesh_subdivision = mesh_subdivision;
+                        render_cfg.ultra_post_fx = ultra_post_fx;
                         let _ = &mut sun_q;
                         if needs_reload && active_sim.is_some() && !loader.level.is_empty() {
                             pending.next_level = Some(loader.level.clone());
@@ -11678,12 +11797,18 @@ mod wasm_entry {
         anisotropic: bool,
         lighting: bool,
         extended_fog: bool,
+        raytraced_bake: Option<bool>,
+        mesh_subdivision: Option<bool>,
+        ultra_post_fx: Option<bool>,
     ) {
         push_bridge_cmd(WasmBridgeCmd::SetGraphicsOptions {
             upscale_2x,
             anisotropic,
             lighting,
             extended_fog,
+            raytraced_bake: raytraced_bake.unwrap_or(lighting),
+            mesh_subdivision: mesh_subdivision.unwrap_or(lighting),
+            ultra_post_fx: ultra_post_fx.unwrap_or(false),
         });
     }
 

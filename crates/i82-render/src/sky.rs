@@ -1,10 +1,19 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use crate::rt_bake::linear_rgb;
+use crate::texture::unpack_two_strip_horizon;
 use bevy::asset::RenderAssetUsages;
-use bevy::light::CascadeShadowConfigBuilder;
+use bevy::image::ImageSampler;
+use bevy::light::{CascadeShadowConfigBuilder, EnvironmentMapLight};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::render::render_resource::{
+    Extent3d, TextureDataOrder, TextureDimension, TextureFormat, TextureViewDescriptor,
+    TextureViewDimension,
+};
 use i82_formats::ascii::{MsaLevel, WeatherKind};
+use i82_formats::image_fmt::{DecodedImage, decode_texture_by_ext, decode_tga};
+use i82_formats::mrm::MrmTerrain;
 use i82_vfs::VfsProvider;
 
 use crate::texture::{TextureCache, TextureRole};
@@ -206,6 +215,225 @@ fn build_horizon_ring_mesh(
     .with_inserted_indices(Indices::U32(indices))
 }
 
+fn average_opaque(rgba: &[u8]) -> Option<Vec3> {
+    // Sample the source pixels in linear light. A prime stride avoids
+    // repeatedly sampling the same column on power-of-two retail textures.
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut sum = Vec3::ZERO;
+    let mut count = 0;
+    for &[r, g, b, alpha] in pixels
+        .iter()
+        .step_by(if pixels.len() > 4096 { 17 } else { 1 })
+    {
+        if alpha >= 115 {
+            sum += linear_rgb([r, g, b]);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f32)
+}
+
+pub(crate) fn texture_average(name: &str, vfs: &dyn VfsProvider) -> Option<Vec3> {
+    let image = decode_texture_by_ext(name, &vfs.read_bytes(name).ok()?).ok()?;
+    average_opaque(&image.rgba8)
+}
+
+pub(crate) fn ground_albedo(
+    msa: &MsaLevel,
+    mrm: Option<&MrmTerrain>,
+    vfs: &dyn VfsProvider,
+) -> Vec3 {
+    let [r, g, b, _] = msa.world.fog.color_rgba;
+    let fallback = linear_rgb([r, g, b]);
+    let Some(mrm) = mrm else { return fallback };
+    let mut counts = vec![0_u32; mrm.textures.len()];
+    for tile in &mrm.tiles {
+        for index in tile.texture_indices {
+            if let Some(count) = counts.get_mut(index as usize) {
+                *count += 1;
+            }
+        }
+    }
+    let mut sum = Vec3::ZERO;
+    let mut total = 0;
+    for (count, texture) in counts.into_iter().zip(&mrm.textures) {
+        if count > 0
+            && let Some(rgb) = texture_average(&texture.name, vfs)
+        {
+            sum += rgb * count as f32;
+            total += count;
+        }
+    }
+    if total > 0 {
+        sum / total as f32
+    } else {
+        fallback
+    }
+}
+
+fn panorama(msa: &MsaLevel, vfs: &dyn VfsProvider) -> Option<DecodedImage> {
+    let name = msa.sky.horizon_texture.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("hblacksl.tga") {
+        return None;
+    }
+    let mut image = decode_tga(&vfs.read_bytes(name).ok()?).ok()?;
+    (image.width, image.height, image.rgba8) =
+        unpack_two_strip_horizon(image.width, image.height, image.rgba8);
+    Some(image)
+}
+
+fn sample_image(image: &DecodedImage, u: f32, v: f32) -> (Vec3, f32) {
+    let x = (u.rem_euclid(1.0) * image.width as f32) as usize % image.width as usize;
+    let y = ((v * image.height as f32) as usize).min(image.height as usize - 1);
+    let [r, g, b, a] = image.rgba8.as_chunks::<4>().0[y * image.width as usize + x];
+    (linear_rgb([r, g, b]), a as f32 / 255.0)
+}
+
+fn cube_direction(face: u32, x: u32, y: u32, size: u32) -> Vec3 {
+    let u = (2 * x + 1) as f32 / size as f32 - 1.0;
+    let v = (2 * y + 1) as f32 / size as f32 - 1.0;
+    match face {
+        0 => Vec3::new(1.0, -v, -u),
+        1 => Vec3::new(-1.0, -v, u),
+        2 => Vec3::new(u, 1.0, v),
+        3 => Vec3::new(u, -1.0, -v),
+        4 => Vec3::new(u, -v, 1.0),
+        _ => Vec3::new(-u, -v, -1.0),
+    }
+    .normalize()
+}
+
+fn cube_level(size: u32, sample: impl Fn(Vec3) -> Vec3) -> Image {
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        &[0; 8],
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    image.sampler = ImageSampler::linear();
+    for face in 0..6 {
+        for y in 0..size {
+            for x in 0..size {
+                let c = sample(cube_direction(face, x, y, size));
+                image
+                    .set_color_at_3d(x, y, face, Color::linear_rgb(c.x, c.y, c.z))
+                    .expect("valid RGBA16F cubemap texel");
+            }
+        }
+    }
+    image
+}
+
+/// Standalone entry point. The scene loader already has the MRM in memory
+/// and shares its palette estimate with the ray tracer.
+pub fn build_arena_sky_environment_map(
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+) -> EnvironmentMapLight {
+    let terrain = vfs
+        .read_bytes(&msa.terrain_file)
+        .ok()
+        .and_then(|bytes| MrmTerrain::parse(&bytes).ok());
+    let ground = ground_albedo(msa, terrain.as_ref(), vfs);
+    arena_environment(msa, vfs, images, ground).0
+}
+
+pub(crate) fn arena_environment(
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+    ground: Vec3,
+) -> (EnvironmentMapLight, Option<Color>) {
+    let sky_name = &msa.sky.sky_texture;
+    let sky = vfs
+        .read_bytes(sky_name)
+        .ok()
+        .and_then(|bytes| decode_texture_by_ext(sky_name, &bytes).ok());
+    let horizon = panorama(msa, vfs);
+    let light = &msa.world.lighting;
+    let sun = Vec3::from_array(light.dir).normalize_or(Vec3::Y);
+    let sun_color = linear_rgb(light.color_rgb);
+    let [r, g, b, _] = msa.world.fog.color_rgba;
+    let fog = linear_rgb([r, g, b]);
+    let fog_color = horizon.as_ref().and_then(|image| {
+        let row = image.width as usize * 4;
+        let h = image.height as usize;
+        let band = average_opaque(&image.rgba8[(h * 3 / 8) * row..(h * 5 / 8) * row])?;
+        let mixed = fog.lerp(band, 0.18);
+        Some(Color::linear_rgb(mixed.x, mixed.y, mixed.z))
+    });
+    let ground = ground * sun_color * (light.ambient + light.diffuse).clamp(0.1, 1.0);
+    let radiance = |dir: Vec3| {
+        // Match the four wraps and elevation mapping of the retail dome and
+        // ring. Alpha-hole pixels in the panorama expose the dome behind it.
+        let u = dir.z.atan2(dir.x) * (4.0 / TAU);
+        let dome = sky
+            .as_ref()
+            .map_or(fog, |image| sample_image(image, u, 1.0 - dir.y.max(0.0)).0);
+        let glow = sun_color * (dir.dot(sun).max(0.0).powi(384) * 5.0 * light.diffuse);
+        let mut rgb = (dome + glow).lerp(ground, (-dir.y * 6.0).clamp(0.0, 1.0));
+        if let Some(image) = &horizon {
+            let v = 0.5
+                - dir.y / (dir.xz().length().max(0.001) * msa.sky.horizon_height.clamp(0.15, 0.95));
+            if (0.0..=1.0).contains(&v) {
+                let (band, alpha) = sample_image(image, u, v);
+                rgb = rgb.lerp(band, alpha);
+            }
+        }
+        rgb
+    };
+
+    // Integrate a cosine-weighted hemisphere over equal-solid-angle samples.
+    // Convolving in world space avoids seams along cube face boundaries.
+    let samples: Vec<_> = (0..192)
+        .map(|i| {
+            let y = 1.0 - (i as f32 + 0.5) / 96.0;
+            let radius = (1.0 - y * y).sqrt();
+            let (s, c) = (i as f32 * 2.3999631).sin_cos();
+            let dir = Vec3::new(c * radius, y, s * radius);
+            (dir, radiance(dir))
+        })
+        .collect();
+    let diffuse = |dir: Vec3| {
+        let mut sum = Vec3::ZERO;
+        let mut total = 0.0;
+        for &(incoming, color) in &samples {
+            let w = incoming.dot(dir).max(0.0);
+            sum += color * w;
+            total += w;
+        }
+        sum / total
+    };
+    let diffuse_map = images.add(cube_level(16, diffuse));
+    let mut specular = cube_level(32, radiance);
+    // Pack each complete six-face level before the next. Increasing roughness
+    // broadens the reflection toward the hemispherical integral.
+    specular.data_order = TextureDataOrder::MipMajor;
+    for level in 1..=5 {
+        let smooth = (level as f32 / 5.0).powi(2);
+        let mip = cube_level(32 >> level, |d| radiance(d).lerp(diffuse(d), smooth));
+        specular.data.as_mut().unwrap().extend(mip.data.unwrap());
+        specular.texture_descriptor.mip_level_count += 1;
+    }
+    let env = EnvironmentMapLight {
+        diffuse_map,
+        specular_map: images.add(specular),
+        intensity: 1800.0 * (light.ambient + light.diffuse).clamp(0.1, 1.0),
+        ..default()
+    };
+    (env, fog_color)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sky_and_lighting(
     commands: &mut Commands,
@@ -218,10 +446,31 @@ pub fn spawn_sky_and_lighting(
     images: &mut Assets<Image>,
     cfg: &I82RenderConfig,
 ) -> RenderResult<()> {
+    spawn_sky_with_fog(
+        commands, parent, msa, vfs, textures, meshes, materials, images, cfg, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_sky_with_fog(
+    commands: &mut Commands,
+    parent: Entity,
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    cfg: &I82RenderConfig,
+    surface_fog: Option<Color>,
+) -> RenderResult<()> {
     let light = &msa.world.lighting;
 
     let sun_dir = Vec3::from_array(light.dir).normalize_or(Vec3::new(0.41, 0.82, 0.41));
     let mut lighting = UndergroundLightingConfig::from_msa(msa);
+    if let Some(color) = surface_fog {
+        lighting.surface_fog_color = color;
+    }
     let mut sun = DirectionalLight {
         color: lighting.surface_sun_color,
         illuminance: lighting.surface_sun_illuminance,
@@ -370,11 +619,77 @@ pub fn build_distance_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> DistanceFog 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::texture::unpack_two_strip_horizon;
     use i82_formats::ascii::{decode_i82_text, parse_msa};
-    use i82_formats::image_fmt::decode_tga;
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
+
+    #[test]
+    fn retail_ibl_cubes_are_finite_directional_and_arena_specific() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut maps = Vec::new();
+        for level in ["m10", "m05", "m13", "m09"] {
+            let msa = parse_msa(&decode_i82_text(
+                &vfs.read_bytes(&format!("{level}.msa")).unwrap(),
+            ))
+            .unwrap();
+            let mut images = Assets::default();
+            let env = build_arena_sky_environment_map(&msa, &vfs, &mut images);
+            assert!(env.intensity.is_finite() && env.intensity > 0.0);
+            assert_ne!(env.diffuse_map, env.specular_map);
+            for (handle, size, levels) in [(&env.specular_map, 32, 6), (&env.diffuse_map, 16, 1)] {
+                let image = images.get(handle).unwrap();
+                assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba16Float);
+                assert_eq!(
+                    image.texture_descriptor.size,
+                    Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: 6
+                    }
+                );
+                assert_eq!(
+                    image.texture_view_descriptor.as_ref().unwrap().dimension,
+                    Some(TextureViewDimension::Cube)
+                );
+                assert_eq!(image.texture_descriptor.mip_level_count, levels);
+                let data = image.data.as_ref().unwrap();
+                let len: usize = (0..levels)
+                    .map(|i| 6 * 8 * ((size >> i) as usize).pow(2))
+                    .sum();
+                assert_eq!(data.len(), len);
+                // All half-floats, including the roughness mip chain, must
+                // have a finite exponent. Alpha is exactly one.
+                assert!(
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&b| u16::from_le_bytes(b) & 0x7c00 != 0x7c00)
+                );
+                assert!(data.as_chunks::<8>().0.iter().all(|b| b[6..] == [0, 0x3c]));
+            }
+            let spec = images.get(&env.specular_map).unwrap();
+            let center = |face| spec.get_color_at_3d(16, 16, face).unwrap().to_linear();
+            let (sky, horizon, ground) = (center(2), center(0), center(3));
+            assert_ne!(sky, ground, "{level}");
+            if level != "m09" {
+                assert_ne!(sky, horizon, "{level}");
+                assert_ne!(ground, horizon, "{level}");
+            } else {
+                assert!(panorama(&msa, &vfs).is_none());
+            }
+            let diffuse = images.get(&env.diffuse_map).unwrap();
+            assert_ne!(sky, diffuse.get_color_at_3d(8, 8, 2).unwrap().to_linear());
+            assert!(
+                !maps.contains(&(sky, horizon, ground)),
+                "identical IBL on {level}"
+            );
+            maps.push((sky, horizon, ground));
+        }
+    }
 
     #[test]
     fn fog_scales_between_authentic_and_extended() {

@@ -25,10 +25,12 @@ pub enum TextureRole {
 pub struct TextureCache {
     pub handles: HashMap<(String, TextureRole), (Handle<Image>, bool)>,
     pub normal_handles: HashMap<(String, TextureRole), Handle<Image>>,
+    pub roughness_handles: HashMap<(String, TextureRole), Handle<Image>>,
     pub missing: Vec<String>,
     pub texture_upscale_2x: bool,
     pub anisotropic_filtering: bool,
     pub enhanced_lighting: bool,
+    pub mesh_subdivision: bool,
     /// Additional level-zero texels allocated by upscaling in this cache.
     pub extra_texels: usize,
 }
@@ -43,6 +45,7 @@ impl TextureCache {
             texture_upscale_2x: cfg.texture_upscale_2x,
             anisotropic_filtering: cfg.anisotropic_filtering,
             enhanced_lighting: cfg.enhanced_lighting,
+            mesh_subdivision: cfg.mesh_subdivision,
             ..Self::default()
         }
     }
@@ -207,6 +210,46 @@ impl TextureCache {
         );
         let handle = images.add(image);
         self.normal_handles.insert((key, role), handle.clone());
+        Some(handle)
+    }
+
+    /// Synthesizes a glTF-standard linear metallic-roughness texture (G = roughness, B = metallic)
+    /// directly from the original 1999 diffuse texels when Enhanced Lighting is active:
+    /// bright smooth paint panels stay glossy, dark rubber/grime/cracks go matte, and bright
+    /// neutral-chroma highlights pick up subtle chrome metallic sheen.
+    pub fn load_metallic_roughness_map(
+        &mut self,
+        name: &str,
+        role: TextureRole,
+        is_vehicle_paint: bool,
+        vfs: &dyn VfsProvider,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        if !self.enhanced_lighting {
+            return None;
+        }
+        let key = name.trim().replace('\\', "/").to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.roughness_handles.get(&(key.clone(), role)) {
+            return Some(cached.clone());
+        }
+        let (diffuse, _) = self.load(&key, role, vfs, images)?;
+        let source = images.get(&diffuse)?;
+        let (w, h) = (source.width(), source.height());
+        let rgba = source.data.as_deref()?.get(..w as usize * h as usize * 4)?;
+        let mr_rgba = synthesize_metallic_roughness_map(w, h, rgba, is_vehicle_paint);
+        let edges = TextureEdges::for_texture(&key, role, true);
+        let image = build_mipmapped_rgba8_image(
+            w,
+            h,
+            mr_rgba,
+            TextureFormat::Rgba8Unorm,
+            edges.sampler(self.anisotropic_filtering),
+        );
+        let handle = images.add(image);
+        self.roughness_handles.insert((key, role), handle.clone());
         Some(handle)
     }
 
@@ -816,11 +859,106 @@ fn surface_normals(
     out
 }
 
+/// Synthesizes a glTF-standard linear metallic-roughness texture (R=1, G=roughness, B=metallic)
+/// strictly from original 1999 diffuse texels: smooth painted areas stay glossy, dark rubber/grime
+/// and high-frequency seams go matte, and bright neutral-chroma chrome highlights gain metallic sheen.
+pub fn synthesize_metallic_roughness_map(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    is_vehicle_paint: bool,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut lum = vec![0.0_f32; w * h];
+    for (dst, px) in lum.iter_mut().zip(rgba.chunks_exact(4)) {
+        *dst = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+    }
+    let mut out = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let idx = y * w + x;
+            let px = &rgba[idx * 4..idx * 4 + 4];
+            let r = px[0] as f32 / 255.0;
+            let g = px[1] as f32 / 255.0;
+            let b = px[2] as f32 / 255.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1e-4 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            let l = lum[idx];
+            let gx = (lum[y * w + xp] - lum[y * w + xm]).abs();
+            let gy = (lum[yp * w + x] - lum[ym * w + x]).abs();
+            let detail = (gx + gy).clamp(0.0, 1.0);
+
+            let (rough, metal) = if is_vehicle_paint {
+                // Dark vents/tires/trim are matte; smooth paint panels stay glossy; bright neutral pixels read as chrome.
+                let is_chrome = l > 0.62 && sat < 0.18;
+                let rough = if is_chrome {
+                    (0.14 + detail * 0.25).clamp(0.10, 0.55)
+                } else if l < 0.16 {
+                    (0.76 + detail * 0.20).clamp(0.65, 0.96)
+                } else {
+                    (0.24 + detail * 0.45 + (1.0 - l) * 0.18).clamp(0.16, 0.85)
+                };
+                let metal = if is_chrome {
+                    0.85
+                } else if l < 0.16 {
+                    0.06
+                } else {
+                    (0.32 + sat * 0.22).clamp(0.20, 0.60)
+                };
+                (rough, metal)
+            } else {
+                let rough = (0.68 + detail * 0.28 - l * 0.12).clamp(0.38, 0.96);
+                let metal = if l > 0.68 && sat < 0.16 { 0.35 } else { 0.02 };
+                (rough, metal)
+            };
+
+            let oi = idx * 4;
+            out[oi] = 255;
+            out[oi + 1] = (rough * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[oi + 2] = (metal * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[oi + 3] = 255;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
+
+    #[test]
+    fn metallic_roughness_map_separates_chrome_paint_and_matte_rubber() {
+        // 3x1: dark rubber, bright blue paint, bright silver chrome
+        let src = [
+            18, 18, 18, 255, // matte dark rubber
+            25, 95, 220, 255, // blue glossy paint
+            225, 228, 232, 255, // bright chrome
+        ];
+        let mr = synthesize_metallic_roughness_map(3, 1, &src, true);
+        let (r_rubber, m_rubber) = (mr[1], mr[2]);
+        let (r_paint, m_paint) = (mr[5], mr[6]);
+        let (r_chrome, m_chrome) = (mr[9], mr[10]);
+        assert!(
+            r_rubber > r_paint && r_paint >= r_chrome,
+            "expected roughness rubber({r_rubber}) > paint({r_paint}) >= chrome({r_chrome})"
+        );
+        assert!(
+            m_chrome > m_paint && m_paint > m_rubber,
+            "expected metallic chrome({m_chrome}) > paint({m_paint}) > rubber({m_rubber})"
+        );
+    }
 
     #[test]
     fn mip_chain_packs_odd_rectangles_and_filters_in_linear_light() {

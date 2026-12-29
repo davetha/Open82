@@ -2091,14 +2091,16 @@ body.touch-hud-active .ingame-chat {
                   <label for="opt-gfx-preset">Graphics Preset</label>
                   <select id="opt-gfx-preset">
                     <option value="classic">Classic 1999 (1:1 Default)</option>
-                    <option value="enhanced">Enhanced v3 (4x World Remaster + Mipmaps + 16x AF + Normals + Shadows + Bloom)</option>
+                    <option value="enhanced">Enhanced v4 (RT Bake GI/AO + Smooth Terrain + Rounded Peds/Cars + Sky IBL + FXAA/CAS + Bloom)</option>
                     <option value="custom">Custom</option>
                   </select>
                 </div>
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-upscale" type="checkbox"> 4&times; World Texture Remastering &amp; 2&times; Edge-Preserving Upscaling</label>
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-aniso" type="checkbox"> Full GPU Mipmaps &amp; 16&times; Anisotropic Texture Filtering</label>
-                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-lighting" type="checkbox"> Multi-Scale Normal Maps, Dynamic Sun Shadows, Sky Fill &amp; HDR Bloom</label>
-                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-extfog" type="checkbox" checked> Extended Draw Distance (Modern Fog)</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-lighting" type="checkbox"> Multi-Scale Normals, Automotive Clearcoat, FXAA + CAS Sharpening &amp; Bloom</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-rtbake" type="checkbox"> Map-Load Ray-Traced Shadows/RTAO, 1-Bounce GI, Smooth Terrain &amp; Arena Sky IBL</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-subdiv" type="checkbox"> Crease-Aware Mesh Subdivision (Rounded Peds, Wheels &amp; Curved Car Fenders)</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-extfog" type="checkbox" checked> Extended Draw Distance (Horizon-Matched Fog)</label>
                 <div class="dd-form-row" style="margin-top:2px;margin-bottom:0;">
                   <label for="opt-particle-detail">Particle Detail</label>
                   <select id="opt-particle-detail">

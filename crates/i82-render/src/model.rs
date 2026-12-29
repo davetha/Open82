@@ -678,6 +678,321 @@ fn build_submesh(mesh: &SbxMesh, faces: &[(usize, &SbxFace)]) -> Option<Mesh> {
     build_submesh_with_usage(mesh, faces, RenderAssetUsages::RENDER_WORLD)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubdivisionMode {
+    /// Smooths across all edges (including 90° corners) so boxy 1999 pedestrian heads, limbs,
+    /// and octagonal wheels curve into genuinely round organic silhouettes with zero joint shrinkage.
+    Organic,
+    /// Smooths across curved joins (< 48°) while keeping sharp architectural/door/bumper creases crisp.
+    CreaseAware,
+}
+
+fn quantize_pos(p: Vec3) -> (i32, i32, i32) {
+    (
+        (p.x * 500.0).round() as i32,
+        (p.y * 500.0).round() as i32,
+        (p.z * 500.0).round() as i32,
+    )
+}
+
+/// Curved PN-Triangle (Vlachos et al. 2001) mesh tessellation for Enhanced Graphics v4.
+/// Welds coincident positions across UV seams to compute smooth/crease-aware normals, lifts each
+/// triangle onto a cubic Bézier surface patch, and subdivides it into `level * level` sub-triangles
+/// with interpolated UVs, colors, smooth normals, and orthonormal tangents.
+pub fn build_submesh_subdivided(
+    mesh: &SbxMesh,
+    faces: &[(usize, &SbxFace)],
+    mode: SubdivisionMode,
+    level: usize,
+    usage: RenderAssetUsages,
+) -> Option<Mesh> {
+    let n = level.clamp(1, 4);
+    if n <= 1 || faces.is_empty() {
+        return build_submesh_with_usage(mesh, faces, usage);
+    }
+
+    // 1. Collect area-weighted face normals across the whole SBX node mesh (not just one material)
+    // so multi-material seams stay crack-free!
+    let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
+    let mut pos_incidents: std::collections::HashMap<(i32, i32, i32), Vec<Vec3>> =
+        std::collections::HashMap::new();
+    for f in &mesh.faces {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.vertices.get(f.vertex_indices[0] as usize),
+            mesh.vertices.get(f.vertex_indices[1] as usize),
+            mesh.vertices.get(f.vertex_indices[2] as usize),
+        ) else {
+            face_normals.push(Vec3::Y);
+            continue;
+        };
+        let va = Vec3::from_array(a);
+        let vb = Vec3::from_array(b);
+        let vc = Vec3::from_array(c);
+        let raw = (vb - va).cross(vc - va);
+        let fn_unit = raw.normalize_or(Vec3::Y);
+        face_normals.push(fn_unit);
+        for v in [va, vb, vc] {
+            pos_incidents.entry(quantize_pos(v)).or_default().push(raw);
+        }
+    }
+
+    let crease_cos = 48.0_f32.to_radians().cos();
+    let smooth_normal_for = |p: Vec3, ref_fn: Vec3| -> Vec3 {
+        let Some(list) = pos_incidents.get(&quantize_pos(p)) else {
+            return ref_fn;
+        };
+        let mut acc = Vec3::ZERO;
+        for &raw in list {
+            let unit = raw.normalize_or(ref_fn);
+            match mode {
+                SubdivisionMode::Organic => acc += raw,
+                SubdivisionMode::CreaseAware => {
+                    if unit.dot(ref_fn) >= crease_cos {
+                        acc += raw;
+                    }
+                }
+            }
+        }
+        acc.normalize_or(ref_fn)
+    };
+
+    let use_colors = !mesh.vertex_colors.is_empty();
+    let total_tris = faces.len() * n * n;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(total_tris * 3);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(total_tris * 3);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(total_tris * 3);
+    let mut colors: Vec<[f32; 4]> = if use_colors {
+        Vec::with_capacity(total_tris * 3)
+    } else {
+        Vec::new()
+    };
+
+    // Project edge control point onto the tangent plane of `p` with normal `np`, scaled gently
+    // so curved organic limbs look round without ballooning past silhouette bounds.
+    let proj_weight = match mode {
+        SubdivisionMode::Organic => 0.92_f32,
+        SubdivisionMode::CreaseAware => 0.78_f32,
+    };
+    let project_ctrl = |p: Vec3, q: Vec3, np: Vec3| -> Vec3 {
+        let w = (q - p).dot(np) * proj_weight;
+        (2.0 * p + q - w * np) / 3.0
+    };
+
+    let inv_n = 1.0 / n as f32;
+    let mut grid_pos = Vec::with_capacity((n + 1) * (n + 2) / 2);
+    let mut grid_nrm = Vec::with_capacity((n + 1) * (n + 2) / 2);
+    let mut grid_uv = Vec::with_capacity((n + 1) * (n + 2) / 2);
+    let mut grid_col = Vec::with_capacity((n + 1) * (n + 2) / 2);
+
+    for &(fi, face) in faces {
+        let (Some(&p0a), Some(&p1a), Some(&p2a)) = (
+            mesh.vertices.get(face.vertex_indices[0] as usize),
+            mesh.vertices.get(face.vertex_indices[1] as usize),
+            mesh.vertices.get(face.vertex_indices[2] as usize),
+        ) else {
+            continue;
+        };
+        let p0 = Vec3::from_array(p0a);
+        let p1 = Vec3::from_array(p1a);
+        let p2 = Vec3::from_array(p2a);
+        let ref_fn = face_normals.get(fi).copied().unwrap_or(Vec3::Y);
+        let n0 = smooth_normal_for(p0, ref_fn);
+        let n1 = smooth_normal_for(p1, ref_fn);
+        let n2 = smooth_normal_for(p2, ref_fn);
+
+        let uv0 = Vec2::from_array(
+            mesh.uvs
+                .get(face.uv_indices[0] as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]),
+        );
+        let uv1 = Vec2::from_array(
+            mesh.uvs
+                .get(face.uv_indices[1] as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]),
+        );
+        let uv2 = Vec2::from_array(
+            mesh.uvs
+                .get(face.uv_indices[2] as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]),
+        );
+
+        let col_of = |vi: u16| -> Vec4 {
+            let c = mesh
+                .vertex_colors
+                .get(vi as usize)
+                .copied()
+                .unwrap_or([255, 255, 255]);
+            Vec4::new(
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+                1.0,
+            )
+        };
+        let c0 = col_of(face.vertex_indices[0]);
+        let c1 = col_of(face.vertex_indices[1]);
+        let c2 = col_of(face.vertex_indices[2]);
+
+        // Cubic Bézier PN-Triangle control points
+        let b300 = p0;
+        let b030 = p1;
+        let b003 = p2;
+        let b210 = project_ctrl(p0, p1, n0);
+        let b120 = project_ctrl(p1, p0, n1);
+        let b021 = project_ctrl(p1, p2, n1);
+        let b012 = project_ctrl(p2, p1, n2);
+        let b102 = project_ctrl(p2, p0, n2);
+        let b201 = project_ctrl(p0, p2, n0);
+        let e = (b210 + b120 + b021 + b012 + b102 + b201) / 6.0;
+        let v = (p0 + p1 + p2) / 3.0;
+        let b111 = e + (e - v) * 0.5;
+
+        // Quadratic Bézier normal control points
+        let edge_nrm = |pa: Vec3, pb: Vec3, na: Vec3, nb: Vec3| -> Vec3 {
+            let d = pb - pa;
+            let len_sq = d.length_squared();
+            if len_sq < 1e-8 {
+                return (na + nb).normalize_or(ref_fn);
+            }
+            let v12 = 2.0 * d.dot(na + nb) / len_sq;
+            (na + nb - v12 * d).normalize_or(ref_fn)
+        };
+        let n110 = edge_nrm(p0, p1, n0, n1);
+        let n011 = edge_nrm(p1, p2, n1, n2);
+        let n101 = edge_nrm(p2, p0, n2, n0);
+
+        // Evaluate triangular barycentric grid (row i = 0..=n, col j = 0..=n-i)
+        grid_pos.clear();
+        grid_nrm.clear();
+        grid_uv.clear();
+        grid_col.clear();
+        for i in 0..=n {
+            for j in 0..=(n - i) {
+                let k = n - i - j;
+                let w = i as f32 * inv_n; // p0 weight
+                let u = j as f32 * inv_n; // p1 weight
+                let vv = k as f32 * inv_n; // p2 weight
+
+                let pos = b300 * (w * w * w)
+                    + b030 * (u * u * u)
+                    + b003 * (vv * vv * vv)
+                    + b210 * (3.0 * w * w * u)
+                    + b120 * (3.0 * w * u * u)
+                    + b201 * (3.0 * w * w * vv)
+                    + b021 * (3.0 * u * u * vv)
+                    + b102 * (3.0 * w * vv * vv)
+                    + b012 * (3.0 * u * vv * vv)
+                    + b111 * (6.0 * w * u * vv);
+                let nrm = (n0 * (w * w)
+                    + n1 * (u * u)
+                    + n2 * (vv * vv)
+                    + n110 * (2.0 * w * u)
+                    + n011 * (2.0 * u * vv)
+                    + n101 * (2.0 * w * vv))
+                    .normalize_or(ref_fn);
+                let uv = uv0 * w + uv1 * u + uv2 * vv;
+                grid_pos.push(pos.to_array());
+                grid_nrm.push(nrm.to_array());
+                grid_uv.push(uv.to_array());
+                if use_colors {
+                    grid_col.push((c0 * w + c1 * u + c2 * vv).to_array());
+                }
+            }
+        }
+
+        let row_start = |r: usize| -> usize { r * (n + 1) - r * r.saturating_sub(1) / 2 };
+        let mut push_tri = |a: usize, b: usize, c: usize| {
+            for idx in [a, b, c] {
+                positions.push(grid_pos[idx]);
+                normals.push(grid_nrm[idx]);
+                uvs.push(grid_uv[idx]);
+                if use_colors {
+                    colors.push(grid_col[idx]);
+                }
+            }
+        };
+        for i in 0..n {
+            let r0 = row_start(i);
+            let r1 = row_start(i + 1);
+            let cols = n - i;
+            for j in 0..cols {
+                // Keep exact original winding: (w, u, v) = (i, j, n-i-j) -> p0 is at i=n, p1 at j=n, p2 at (0,0)
+                // Verify triangle (p0, p1, p2) = ((n,0), (0,n), (0,0)):
+                // For n=1: r0=0 -> (0,0)=p2 [idx 0], (0,1)=p1 [idx 1]; r1=2 -> (1,0)=p0 [idx 2].
+                // Original winding is (p0, p1, p2) = (r1+0, r0+1, r0+0).
+                push_tri(r1 + j, r0 + j + 1, r0 + j);
+                if j + 1 < cols {
+                    push_tri(r1 + j, r1 + j + 1, r0 + j + 1);
+                }
+            }
+        }
+    }
+
+    if positions.len() < 3 {
+        return None;
+    }
+
+    let mut tangents: Vec<[f32; 4]> = vec![[1.0, 0.0, 0.0, 1.0]; positions.len()];
+    for tri in (0..positions.len()).step_by(3) {
+        if tri + 2 >= positions.len() {
+            break;
+        }
+        let p0 = Vec3::from_array(positions[tri]);
+        let p1 = Vec3::from_array(positions[tri + 1]);
+        let p2 = Vec3::from_array(positions[tri + 2]);
+        let uv0 = Vec2::from_array(uvs[tri]);
+        let uv1 = Vec2::from_array(uvs[tri + 1]);
+        let uv2 = Vec2::from_array(uvs[tri + 2]);
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let duv1 = uv1 - uv0;
+        let duv2 = uv2 - uv0;
+        let det = duv1.x * duv2.y - duv1.y * duv2.x;
+        let raw_t = if det.abs() > 1e-6 {
+            (e1 * duv2.y - e2 * duv1.y) / det
+        } else {
+            Vec3::X
+        };
+        let raw_b = if det.abs() > 1e-6 {
+            (e2 * duv1.x - e1 * duv2.x) / det
+        } else {
+            Vec3::Z
+        };
+        for k in 0..3 {
+            let nrm = Vec3::from_array(normals[tri + k]).normalize_or(Vec3::Y);
+            let t = (raw_t - nrm * nrm.dot(raw_t)).normalize_or_zero();
+            let t = if t.length_squared() > 0.25 {
+                t
+            } else {
+                let fb = if nrm.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+                (fb - nrm * nrm.dot(fb)).normalize_or(Vec3::X)
+            };
+            let w = if nrm.cross(t).dot(raw_b) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            tangents[tri + k] = [t.x, t.y, t.z, w];
+        }
+    }
+
+    let indices: Vec<u32> = (0..positions.len() as u32).collect();
+    let mut out = Mesh::new(PrimitiveTopology::TriangleList, usage)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
+        .with_inserted_indices(Indices::U32(indices));
+
+    if use_colors && colors.len() == out.count_vertices() {
+        out.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sbx_model(
     commands: &mut Commands,
@@ -941,6 +1256,7 @@ pub fn spawn_sbx_model_opts(
         let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
 
         let mut vegas_emissive: Option<Handle<Image>> = None;
+        let mut mr_tex: Option<Handle<Image>> = None;
         let (tex_handle, has_alpha, normal_tex) = if is_vehicle_paint {
             let paint_name = paint_override.unwrap();
             let (h, a) = textures
@@ -952,6 +1268,15 @@ pub fn spawn_sbx_model_opts(
             } else {
                 None
             };
+            if !is_self_lit {
+                mr_tex = textures.load_metallic_roughness_map(
+                    paint_name,
+                    TextureRole::VehiclePaint,
+                    true,
+                    vfs,
+                    images,
+                );
+            }
             (h, a, nm)
         } else if let Some(tex_name) = &mat.texture_name {
             if let Some((tga_name, light_name)) = vegas_facade_lightmap(tex_name)
@@ -978,6 +1303,15 @@ pub fn spawn_sbx_model_opts(
                 } else {
                     None
                 };
+                if !is_self_lit && !is_glass_mat && !is_wheel_lod {
+                    mr_tex = textures.load_metallic_roughness_map(
+                        tex_name,
+                        role,
+                        is_gloss_surface,
+                        vfs,
+                        images,
+                    );
+                }
                 (h, a, nm)
             }
         } else {
@@ -1007,17 +1341,21 @@ pub fn spawn_sbx_model_opts(
 
         let double_sided = is_glass_mat || (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
         let enhanced = textures.enhanced_lighting;
+        let has_mr = mr_tex.is_some();
         let std_mat = StandardMaterial {
             base_color,
             base_color_texture: tex_handle,
             normal_map_texture: normal_tex,
+            metallic_roughness_texture: mr_tex,
             emissive: if vegas_emissive.is_some() {
                 LinearRgba::new(2.2, 1.95, 1.55, 1.0)
             } else {
                 LinearRgba::BLACK
             },
             emissive_texture: vegas_emissive,
-            perceptual_roughness: if is_glass_mat {
+            perceptual_roughness: if has_mr {
+                1.0
+            } else if is_glass_mat {
                 if enhanced { 0.10 } else { 0.18 }
             } else if is_gloss_surface {
                 if enhanced { 0.20 } else { 0.34 }
@@ -1026,7 +1364,9 @@ pub fn spawn_sbx_model_opts(
             } else {
                 0.78
             },
-            metallic: if is_glass_mat {
+            metallic: if has_mr {
+                1.0
+            } else if is_glass_mat {
                 if enhanced { 0.22 } else { 0.15 }
             } else if is_gloss_surface {
                 if enhanced { 0.42 } else { 0.22 }
@@ -1035,8 +1375,20 @@ pub fn spawn_sbx_model_opts(
             } else {
                 0.05
             },
+            clearcoat: if enhanced && is_gloss_surface && !is_self_lit {
+                0.85
+            } else if enhanced && is_glass_mat {
+                0.90
+            } else {
+                0.0
+            },
+            clearcoat_perceptual_roughness: if enhanced && (is_gloss_surface || is_glass_mat) {
+                0.08
+            } else {
+                0.5
+            },
             reflectance: if enhanced && (is_gloss_surface || is_glass_mat) {
-                0.70
+                0.78
             } else {
                 0.50
             },
@@ -1238,7 +1590,18 @@ pub fn spawn_sbx_model_opts(
             } else {
                 RenderAssetUsages::RENDER_WORLD
             };
-            let Some(bevy_mesh) = build_submesh_with_usage(mesh, &faces, usage) else {
+            let built_mesh = if textures.mesh_subdivision && gauge_kind.is_none() {
+                if is_wheel_lod {
+                    build_submesh_subdivided(mesh, &faces, SubdivisionMode::Organic, 2, usage)
+                } else if paint_override.is_some() && lod == ModelLod::Lod1 {
+                    build_submesh_subdivided(mesh, &faces, SubdivisionMode::CreaseAware, 2, usage)
+                } else {
+                    build_submesh_with_usage(mesh, &faces, usage)
+                }
+            } else {
+                build_submesh_with_usage(mesh, &faces, usage)
+            };
+            let Some(bevy_mesh) = built_mesh else {
                 continue;
             };
             // K2 / H1: dedicated dynamic textures for G_dammeter, G_weapons, G_Radar, and Windshield
@@ -2032,18 +2395,20 @@ fn spawn_sbx_animated_rig_inner(
             }
         } else {
             let wants_alpha_test = (mat.flags & MAT_FLAG_ALPHA_TEST) != 0;
-            let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
+            let (tex_handle, has_alpha, ped_normal) = if let Some(tex_name) = &mat.texture_name {
                 let role = if wants_alpha_test {
                     TextureRole::Prop
                 } else {
                     TextureRole::VehiclePaint
                 };
-                textures
+                let (h, a) = textures
                     .load(tex_name, role, vfs, images)
                     .map(|(h, a)| (Some(h), a))
-                    .unwrap_or((None, false))
+                    .unwrap_or((None, false));
+                let nm = textures.load_normal_map(tex_name, role, 0.9, vfs, images);
+                (h, a, nm)
             } else {
-                (None, false)
+                (None, false, None)
             };
             let alpha_mode = if wants_alpha_test && has_alpha {
                 AlphaMode::Mask(0.45)
@@ -2053,7 +2418,12 @@ fn spawn_sbx_animated_rig_inner(
             StandardMaterial {
                 base_color: Color::WHITE,
                 base_color_texture: tex_handle,
-                perceptual_roughness: 0.72,
+                normal_map_texture: ped_normal,
+                perceptual_roughness: if textures.enhanced_lighting {
+                    0.64
+                } else {
+                    0.72
+                },
                 metallic: 0.05,
                 alpha_mode,
                 double_sided: (mat.flags & MAT_FLAG_TWO_SIDED) != 0,
@@ -2152,7 +2522,19 @@ fn spawn_sbx_animated_rig_inner(
                     .push((fi, face));
             }
             for (mat_idx, faces) in by_mat {
-                let Some(bevy_mesh) = build_submesh(mesh, &faces) else {
+                let built = if textures.mesh_subdivision && matches!(prop_anim, PropAnimKind::None)
+                {
+                    build_submesh_subdivided(
+                        mesh,
+                        &faces,
+                        SubdivisionMode::Organic,
+                        3,
+                        RenderAssetUsages::RENDER_WORLD,
+                    )
+                } else {
+                    build_submesh(mesh, &faces)
+                };
+                let Some(bevy_mesh) = built else {
                     continue;
                 };
                 let mat_handle = mat_handles
@@ -4091,5 +4473,163 @@ mod tests {
                 "DLL 0x1005f1fe overwrites wheel root matrix with WHL* dummy, discarding H_TOTAL/WAUTO export X-offsets"
             );
         }
+    }
+
+    #[test]
+    fn pn_triangle_subdivision_rounds_organic_box_and_preserves_creases_and_ped_head() {
+        let cube_verts = vec![
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ];
+        let tris: &[[u16; 3]] = &[
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ];
+        let faces: Vec<SbxFace> = tris
+            .iter()
+            .map(|&vi| SbxFace {
+                vertex_indices: vi,
+                normal_indices: [0, 0, 0],
+                uv_indices: [0, 0, 0],
+                material_index: 0,
+            })
+            .collect();
+        let sbx_mesh = SbxMesh {
+            vertices: cube_verts,
+            normals: vec![[0.0, 1.0, 0.0]],
+            uvs: vec![[0.0, 0.0]],
+            vertex_colors: vec![],
+            faces,
+        };
+        let face_refs: Vec<(usize, &SbxFace)> = sbx_mesh.faces.iter().enumerate().collect();
+        let organic = build_submesh_subdivided(
+            &sbx_mesh,
+            &face_refs,
+            SubdivisionMode::Organic,
+            3,
+            RenderAssetUsages::MAIN_WORLD,
+        )
+        .expect("organic subdivision");
+        assert_eq!(organic.count_vertices(), 12 * 9 * 3);
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(org_pos)) =
+            organic.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing positions");
+        };
+        let max_face_bulge = org_pos
+            .iter()
+            .map(|p| p[0].abs().max(p[1].abs()).max(p[2].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_face_bulge > 1.08,
+            "Organic PN-triangles must curve flat 90° box faces outward into a rounded silhouette (got max coord {max_face_bulge})"
+        );
+
+        let creased = build_submesh_subdivided(
+            &sbx_mesh,
+            &face_refs,
+            SubdivisionMode::CreaseAware,
+            2,
+            RenderAssetUsages::MAIN_WORLD,
+        )
+        .expect("crease-aware subdivision");
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(cr_pos)) =
+            creased.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing creased positions");
+        };
+        let max_creased = cr_pos
+            .iter()
+            .map(|p| p[0].abs().max(p[1].abs()).max(p[2].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_creased - 1.0).abs() < 1e-4,
+            "CreaseAware must keep 90° architectural corners flat (got {max_creased})"
+        );
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let ped_bytes = vfs.read_bytes("taurus.sbx").expect("read taurus.sbx");
+        let ped_model = SbxModel::parse(&ped_bytes).expect("parse taurus.sbx");
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut classic_tex = TextureCache::new();
+        let mut enhanced_tex = TextureCache::new();
+        enhanced_tex.mesh_subdivision = true;
+        enhanced_tex.enhanced_lighting = true;
+
+        let mut q1 = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut cmds = Commands::new(&mut q1, &world);
+            spawn_sbx_animated_rig(
+                &mut cmds,
+                None,
+                Transform::IDENTITY,
+                &ped_model,
+                ModelLod::Lod1,
+                &vfs,
+                &mut classic_tex,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .expect("classic taurus");
+        }
+        q1.apply(&mut world);
+        let classic_tris: usize = world
+            .query::<&Mesh3d>()
+            .iter(&world)
+            .filter_map(|m| meshes.get(&m.0).map(|mesh| mesh.count_vertices() / 3))
+            .sum();
+
+        let mut world2 = World::new();
+        let mut q2 = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut cmds = Commands::new(&mut q2, &world2);
+            spawn_sbx_animated_rig(
+                &mut cmds,
+                None,
+                Transform::IDENTITY,
+                &ped_model,
+                ModelLod::Lod1,
+                &vfs,
+                &mut enhanced_tex,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .expect("enhanced rounded taurus");
+        }
+        q2.apply(&mut world2);
+        let enhanced_tris: usize = world2
+            .query::<&Mesh3d>()
+            .iter(&world2)
+            .filter_map(|m| meshes.get(&m.0).map(|mesh| mesh.count_vertices() / 3))
+            .sum();
+        assert_eq!(
+            enhanced_tris,
+            classic_tris * 9,
+            "Organic n=3 subdivision must 9x-tessellate Taurus pedestrian rig ({classic_tris} -> {enhanced_tris})"
+        );
     }
 }

@@ -4545,11 +4545,13 @@ function wireUi() {
     dom.ddQuickSkill.addEventListener("change", () => applyDifficulty(dom.ddQuickSkill.value));
   }
 
-  // Wave 48B: Optional Enhanced Graphics Mode (Classic 1999 1:1 default vs Enhanced)
+  // Wave 48B / Wave 116B: Optional Enhanced Graphics v4 (Classic 1999 1:1 default vs Enhanced v4)
   const gfxPreset = document.getElementById("opt-gfx-preset");
   const gfxUpscale = document.getElementById("opt-gfx-upscale");
   const gfxAniso = document.getElementById("opt-gfx-aniso");
   const gfxLighting = document.getElementById("opt-gfx-lighting");
+  const gfxRtBake = document.getElementById("opt-gfx-rtbake");
+  const gfxSubdiv = document.getElementById("opt-gfx-subdiv");
   const gfxExtFog = document.getElementById("opt-gfx-extfog");
   const particleDetailSel = document.getElementById("opt-particle-detail");
   const readGfxFlag = (k, def) => {
@@ -4595,6 +4597,8 @@ function wireUi() {
     upscale: readGfxFlag("i82_gfx_upscale", false),
     aniso: readGfxFlag("i82_gfx_aniso", false),
     lighting: readGfxFlag("i82_gfx_lighting", false),
+    rtBake: readGfxFlag("i82_gfx_rtbake", false),
+    subdiv: readGfxFlag("i82_gfx_subdiv", false),
     extFog: readGfxFlag("i82_gfx_extfog", true),
   };
   const syncGfxUiFromState = () => {
@@ -4602,11 +4606,17 @@ function wireUi() {
     if (gfxUpscale) gfxUpscale.checked = g.upscale;
     if (gfxAniso) gfxAniso.checked = g.aniso;
     if (gfxLighting) gfxLighting.checked = g.lighting;
+    if (gfxRtBake) gfxRtBake.checked = g.rtBake;
+    if (gfxSubdiv) gfxSubdiv.checked = g.subdiv;
     if (gfxExtFog) gfxExtFog.checked = g.extFog;
     if (gfxPreset) {
-      if (!g.upscale && !g.aniso && !g.lighting && g.extFog) gfxPreset.value = "classic";
-      else if (g.upscale && g.aniso && g.lighting && g.extFog) gfxPreset.value = "enhanced";
-      else gfxPreset.value = "custom";
+      if (!g.upscale && !g.aniso && !g.lighting && !g.rtBake && !g.subdiv && g.extFog) {
+        gfxPreset.value = "classic";
+      } else if (g.upscale && g.aniso && g.lighting && g.rtBake && g.subdiv && g.extFog) {
+        gfxPreset.value = "enhanced";
+      } else {
+        gfxPreset.value = "custom";
+      }
     }
   };
   const pushGfxOpts = () => {
@@ -4614,8 +4624,10 @@ function wireUi() {
     localStorage.setItem("i82_gfx_upscale", g.upscale ? "1" : "0");
     localStorage.setItem("i82_gfx_aniso", g.aniso ? "1" : "0");
     localStorage.setItem("i82_gfx_lighting", g.lighting ? "1" : "0");
+    localStorage.setItem("i82_gfx_rtbake", g.rtBake ? "1" : "0");
+    localStorage.setItem("i82_gfx_subdiv", g.subdiv ? "1" : "0");
     localStorage.setItem("i82_gfx_extfog", g.extFog ? "1" : "0");
-    shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog);
+    shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog, g.rtBake, g.subdiv, false);
     shell.wasm?.set_particle_detail?.(shell.particleDetail ?? 1.0);
     shell.wasm?.set_difficulty_level?.(shell.difficultyLevel ?? 1);
   };
@@ -4623,9 +4635,9 @@ function wireUi() {
   syncGfxUiFromState();
   gfxPreset?.addEventListener("change", () => {
     if (gfxPreset.value === "classic") {
-      shell.gfxOpts = { upscale: false, aniso: false, lighting: false, extFog: true };
+      shell.gfxOpts = { upscale: false, aniso: false, lighting: false, rtBake: false, subdiv: false, extFog: true };
     } else if (gfxPreset.value === "enhanced") {
-      shell.gfxOpts = { upscale: true, aniso: true, lighting: true, extFog: true };
+      shell.gfxOpts = { upscale: true, aniso: true, lighting: true, rtBake: true, subdiv: true, extFog: true };
     }
     syncGfxUiFromState();
     pushGfxOpts();
@@ -4634,6 +4646,8 @@ function wireUi() {
     [gfxUpscale, "upscale"],
     [gfxAniso, "aniso"],
     [gfxLighting, "lighting"],
+    [gfxRtBake, "rtBake"],
+    [gfxSubdiv, "subdiv"],
     [gfxExtFog, "extFog"],
   ]) {
     el?.addEventListener("change", () => {

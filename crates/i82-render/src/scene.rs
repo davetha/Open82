@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 use i82_formats::ascii::{
-    ObjectClass, ObjectDef, ObjectPlacement, decode_i82_text, parse_cdf, parse_msa, parse_stf,
-    parse_vdf,
+    MsaLevel, ObjectClass, ObjectDef, ObjectPlacement, decode_i82_text, parse_cdf, parse_msa,
+    parse_stf, parse_vdf,
 };
 use i82_formats::mrm::MrmTerrain;
-use i82_formats::sbx::SbxModel;
+use i82_formats::sbx::{MAT_FLAG_ADDITIVE, MAT_FLAG_UNLIT, SbxModel};
 use i82_vfs::VfsProvider;
 
 use crate::model::{
@@ -14,8 +14,11 @@ use crate::model::{
     spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
     spawn_sbx_switch_prop, spawn_vehicle,
 };
-use crate::sky::{build_distance_fog, spawn_sky_and_lighting};
-use crate::terrain::spawn_terrain_and_roads;
+use crate::rt_bake::{ArenaRtBaker, StaticProp};
+use crate::sky::{
+    arena_environment, build_distance_fog, ground_albedo, spawn_sky_with_fog, texture_average,
+};
+use crate::terrain::spawn_terrain_with_baker;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AnimatedWater, ArenaRoot, BreakablePropVisual, BunkerVisual, GatePropVisual, I82RenderConfig,
@@ -105,6 +108,125 @@ pub fn placement_to_transform(placement: &ObjectPlacement) -> Transform {
     safe_transform_from_mat4(mat)
 }
 
+fn cached_stf<'a>(
+    cache: &'a mut HashMap<String, Option<ObjectDef>>,
+    name: &str,
+    vfs: &dyn VfsProvider,
+) -> Option<&'a ObjectDef> {
+    if !cache.contains_key(name) {
+        let parsed = vfs
+            .read_bytes(name)
+            .ok()
+            .and_then(|b| parse_stf(&decode_i82_text(&b)).ok());
+        cache.insert(name.to_owned(), parsed);
+    }
+    cache.get(name)?.as_ref()
+}
+
+fn cached_model<'a>(
+    cache: &'a mut HashMap<String, Option<SbxModel>>,
+    geom: &str,
+    vfs: &dyn VfsProvider,
+) -> Option<&'a SbxModel> {
+    let key = geom.trim().to_ascii_lowercase();
+    cache
+        .entry(key)
+        .or_insert_with(|| {
+            resolve_sbx_bytes(geom, vfs)
+                .ok()
+                .and_then(|b| SbxModel::parse(&b).ok())
+        })
+        .as_ref()
+}
+
+pub(crate) fn collect_static_props(
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+    definitions: &mut HashMap<String, Option<ObjectDef>>,
+    models: &mut HashMap<String, Option<SbxModel>>,
+) -> Vec<StaticProp> {
+    let mut props = Vec::new();
+    let mut palette = HashMap::new();
+    for placement in &msa.objects {
+        let name = placement.file.trim().to_ascii_lowercase();
+        if !name.ends_with(".stf")
+            || ["spawn", "marker", "invis"]
+                .iter()
+                .any(|s| name.contains(s))
+        {
+            continue;
+        }
+        let Some(def) = cached_stf(definitions, &name, vfs) else {
+            continue;
+        };
+        if def.window
+            || !matches!(
+                def.class,
+                ObjectClass::Structure | ObjectClass::TrafficLight | ObjectClass::AspenTree
+            )
+        {
+            continue;
+        }
+        let Some(model) = def
+            .entity
+            .geometry_files
+            .first()
+            .and_then(|g| cached_model(models, g, vfs))
+        else {
+            continue;
+        };
+        let world = placement_to_transform(placement).to_matrix();
+        let emissions: Vec<_> = model
+            .materials
+            .iter()
+            .map(|mat| {
+                let Some(tex) = mat.texture_name.as_deref() else {
+                    return Vec3::ZERO;
+                };
+                let source = if let Some((_, lights)) = crate::vegas_facade_lightmap(tex) {
+                    lights
+                } else if mat.flags & (MAT_FLAG_ADDITIVE | MAT_FLAG_UNLIT) != 0 {
+                    tex
+                } else {
+                    return Vec3::ZERO;
+                };
+                let rgb = *palette
+                    .entry(source.to_owned())
+                    .or_insert_with(|| texture_average(source, vfs).unwrap_or_default());
+                rgb / rgb.max_element().max(0.2)
+            })
+            .collect();
+        // Keep separate bounds for decks, piers, and lamp arms instead of
+        // filling all the air beneath a bridge with a single solid box.
+        for (i, node) in model.nodes.iter().enumerate() {
+            let Some(mesh) = &node.mesh else { continue };
+            if mesh.faces.is_empty() || !crate::model::should_render_node(model, i, ModelLod::Lod1)
+            {
+                continue;
+            }
+            let transform = world * safe_transform_from_mat4(model.world_transform(i)).to_matrix();
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for &vertex in &mesh.vertices {
+                let p = transform.transform_point3(Vec3::from_array(vertex));
+                min = min.min(p);
+                max = max.max(p);
+            }
+            if !min.is_finite() || !max.is_finite() || (max - min).max_element() < 2.0 {
+                continue;
+            }
+            let emission = mesh
+                .faces
+                .iter()
+                .filter_map(|face| emissions.get(face.material_index as usize))
+                .copied()
+                .fold(Vec3::ZERO, Vec3::max);
+            props.push(StaticProp { min, max, emission });
+        }
+    }
+    props
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_arena(
     commands: &mut Commands,
@@ -132,7 +254,28 @@ pub fn spawn_arena(
 
     let mut textures = TextureCache::from_config(cfg);
 
-    let terrain_stats = spawn_terrain_and_roads(
+    let mut stf_cache = HashMap::new();
+    let mut sbx_cache = HashMap::new();
+    let mut fog = build_distance_fog(&msa, cfg);
+    let mut surface_fog = None;
+    let baker = if cfg.raytraced_bake || cfg.enhanced_lighting {
+        let ground = ground_albedo(&msa, Some(&mrm), vfs);
+        let (env_map, tint) = arena_environment(&msa, vfs, images, ground);
+        commands.insert_resource(crate::ArenaSkyEnvironmentMap { env_map });
+        if let Some(color) = tint {
+            fog.color = color;
+            surface_fog = tint;
+        }
+        cfg.raytraced_bake.then(|| {
+            let props = collect_static_props(&msa, vfs, &mut stf_cache, &mut sbx_cache);
+            ArenaRtBaker::new(&msa, &mrm, props, ground)
+        })
+    } else {
+        // Arena reloads reuse the same world.
+        commands.remove_resource::<crate::ArenaSkyEnvironmentMap>();
+        None
+    };
+    let terrain_stats = spawn_terrain_with_baker(
         commands,
         root,
         &msa,
@@ -143,9 +286,11 @@ pub fn spawn_arena(
         materials,
         images,
         cfg,
+        baker.as_ref(),
     )?;
+    drop(baker);
 
-    spawn_sky_and_lighting(
+    spawn_sky_with_fog(
         commands,
         root,
         &msa,
@@ -155,9 +300,8 @@ pub fn spawn_arena(
         materials,
         images,
         cfg,
+        surface_fog,
     )?;
-
-    let fog = build_distance_fog(&msa, cfg);
 
     // Retail A1 (PARITY_AUDIT_WAVE34.md): spawn `.msa` `Light_Object_Header` point lights
     // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap at
@@ -208,21 +352,7 @@ pub fn spawn_arena(
         ..default()
     };
 
-    let mut stf_cache: HashMap<String, Option<ObjectDef>> = HashMap::new();
-    let mut sbx_cache: HashMap<String, Option<SbxModel>> = HashMap::new();
     let mut traffic_lens_assets: Option<TrafficLightLensAssets> = None;
-
-    let mut get_sbx = |geom: &str| -> Option<SbxModel> {
-        let key = geom.trim().to_ascii_lowercase();
-        if let Some(cached) = sbx_cache.get(&key) {
-            return cached.clone();
-        }
-        let parsed = resolve_sbx_bytes(&key, vfs)
-            .ok()
-            .and_then(|b| SbxModel::parse(&b).ok());
-        sbx_cache.insert(key, parsed.clone());
-        parsed
-    };
 
     let mut ctf_positions: Vec<Vec3> = Vec::new();
     let mut obj_positions: Vec<Vec3> = Vec::new();
@@ -255,27 +385,16 @@ pub fn spawn_arena(
             {
                 continue;
             }
-            let stf = if let Some(cached) = stf_cache.get(&file_low) {
-                cached.clone()
-            } else {
-                let parsed = vfs
-                    .read_bytes(&file_low)
-                    .ok()
-                    .and_then(|b| parse_stf(&decode_i82_text(&b)).ok());
-                stf_cache.insert(file_low.clone(), parsed.clone());
-                parsed
-            };
-
-            if let Some(stf_def) = stf
+            if let Some(stf_def) = cached_stf(&mut stf_cache, &file_low, vfs)
                 && let Some(geom) = stf_def.entity.geometry_files.first()
-                && let Some(model) = get_sbx(geom)
+                && let Some(model) = cached_model(&mut sbx_cache, geom, vfs)
             {
                 let is_animated_gate = stf_def.class == ObjectClass::Gate
                     && !stf_def.window
-                    && sbx_has_moving_animation(&model);
+                    && sbx_has_moving_animation(model);
                 let is_animated_switch = stf_def.class == ObjectClass::Switch
                     && !stf_def.window
-                    && sbx_has_moving_animation(&model);
+                    && sbx_has_moving_animation(model);
                 let is_node_animated_prop = !stf_def.window
                     && !is_animated_gate
                     && !is_animated_switch
@@ -286,7 +405,7 @@ pub fn spawn_arena(
                         commands,
                         Some(root),
                         tf,
-                        &model,
+                        model,
                         ModelLod::Lod1,
                         placement_idx as u32,
                         vfs,
@@ -300,7 +419,7 @@ pub fn spawn_arena(
                         commands,
                         Some(root),
                         tf,
-                        &model,
+                        model,
                         ModelLod::Lod1,
                         placement_idx as u32,
                         vfs,
@@ -322,7 +441,7 @@ pub fn spawn_arena(
                         commands,
                         Some(root),
                         tf,
-                        &model,
+                        model,
                         ModelLod::Lod1,
                         ambient_clip,
                         vfs,
@@ -336,7 +455,7 @@ pub fn spawn_arena(
                         commands,
                         Some(root),
                         tf,
-                        &model,
+                        model,
                         ModelLod::Lod1,
                         None,
                         stf_def.window,
@@ -457,7 +576,7 @@ pub fn spawn_arena(
                             &TRAFFIC_LIGHT_LENS_SPECS
                         {
                             let pos =
-                                traffic_light_lens_position(&model, head_name, lens_name, fallback);
+                                traffic_light_lens_position(model, head_name, lens_name, fallback);
                             let mat = match signal_state {
                                 0 => lens_assets.green.clone(),
                                 1 => lens_assets.yellow.clone(),
@@ -493,7 +612,9 @@ pub fn spawn_arena(
                         4 => ("a_cptflb.sbx", Some([0.75, 0.78, 0.82])),
                         _ => ("a_cptflb.sbx", None),
                     };
-                    if let Some(mut trout_model) = get_sbx(trout_geom) {
+                    if let Some(mut trout_model) =
+                        cached_model(&mut sbx_cache, trout_geom, vfs).cloned()
+                    {
                         if let Some(rgb) = tint_rgb {
                             tint_sbx_model(&mut trout_model, rgb);
                         }
@@ -724,6 +845,186 @@ mod tests {
     use super::*;
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
+
+    #[test]
+    fn retail_rt_bake_and_headless_spawn_are_deterministic() {
+        use bevy::mesh::VertexAttributeValues;
+        use std::time::Instant;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let cfg = I82RenderConfig {
+            raytraced_bake: true,
+            ..default()
+        };
+
+        // Collect only direct terrain children. Their immutable color stream
+        // includes every split UV island, in deterministic chunk order.
+        let colors = |world: &mut World, root: Entity, meshes: &Assets<Mesh>| {
+            let mut out = Vec::new();
+            for (handle, parent) in world.query::<(&Mesh3d, &ChildOf)>().iter(world) {
+                if parent.parent() == root
+                    && let Some(VertexAttributeValues::Float32x4(rgb)) = meshes
+                        .get(&handle.0)
+                        .unwrap()
+                        .attribute(Mesh::ATTRIBUTE_COLOR)
+                {
+                    out.extend_from_slice(rgb);
+                }
+            }
+            out
+        };
+        for level in ["m10", "m05"] {
+            let msa = parse_msa(&decode_i82_text(
+                &vfs.read_bytes(&format!("{level}.msa")).unwrap(),
+            ))
+            .unwrap();
+            let terrain = MrmTerrain::parse(&vfs.read_bytes(&msa.terrain_file).unwrap()).unwrap();
+            let (reference, elapsed) = {
+                let mut world = World::new();
+                let root = world.spawn_empty().id();
+                let mut meshes = Assets::default();
+                let start = Instant::now();
+                let props =
+                    collect_static_props(&msa, &vfs, &mut HashMap::new(), &mut HashMap::new());
+                assert!(!props.is_empty());
+                if level == "m05" {
+                    assert!(props.iter().any(|p| p.emission.max_element() > 0.0));
+                }
+                let ground = ground_albedo(&msa, Some(&terrain), &vfs);
+                let baker = ArenaRtBaker::new(&msa, &terrain, props, ground);
+                let stats = spawn_terrain_with_baker(
+                    &mut world.commands(),
+                    root,
+                    &msa,
+                    &terrain,
+                    &vfs,
+                    &mut TextureCache::from_config(&cfg),
+                    &mut meshes,
+                    &mut Assets::default(),
+                    &mut Assets::default(),
+                    &cfg,
+                    Some(&baker),
+                )
+                .unwrap();
+                world.flush();
+                let elapsed = start.elapsed();
+                assert_eq!(stats.triangle_count, 524_288);
+                (colors(&mut world, root, &meshes), elapsed)
+            };
+            let mut world = World::new();
+            let mut images = Assets::default();
+            let mut meshes = Assets::default();
+            let mut materials = Assets::default();
+            let start = Instant::now();
+            let (root, summary, fog) = spawn_arena(
+                &mut world.commands(),
+                level,
+                &vfs,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &cfg,
+            )
+            .unwrap();
+            world.flush();
+            let full = start.elapsed();
+            eprintln!(
+                "{level} RT + terrain + roads {elapsed:?}, full headless spawn including RT {full:?}"
+            );
+            assert_eq!(summary.terrain_triangles, 524_288);
+            assert_eq!(summary.road_meshes, msa.roads.len());
+            assert!(summary.static_objects_spawned > 0);
+            let env = &world.resource::<crate::ArenaSkyEnvironmentMap>().env_map;
+            assert!(images.contains(&env.specular_map) && images.contains(&env.diffuse_map));
+            assert_eq!(
+                world
+                    .resource::<crate::sky::UndergroundLightingConfig>()
+                    .surface_fog_color,
+                fog.color
+            );
+            let original = build_distance_fog(&msa, &I82RenderConfig::default());
+            assert_ne!(original.color.to_linear(), fog.color.to_linear());
+            let actual = colors(&mut world, root, &meshes);
+            assert_eq!(actual.len(), 589_824);
+            assert!(
+                actual == reference,
+                "{level}: RT colors changed between bakes"
+            );
+            assert!(
+                actual
+                    .iter()
+                    .all(|c| c.iter().all(|v| v.is_finite() && *v > 0.0))
+            );
+            assert!(actual.iter().any(|c| c[0] < 0.65));
+
+            let (_, classic, fog) = spawn_arena(
+                &mut world.commands(),
+                level,
+                &vfs,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &I82RenderConfig::default(),
+            )
+            .unwrap();
+            world.flush();
+            assert_eq!(classic.terrain_triangles, 131_072);
+            assert_eq!(fog.color, original.color);
+            assert!(!world.contains_resource::<crate::ArenaSkyEnvironmentMap>());
+        }
+    }
+
+    #[test]
+    fn enhanced_lighting_alone_matches_horizon_and_preserves_black_tunnels() {
+        use crate::sky::UndergroundLightingConfig;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let cfg = I82RenderConfig {
+            enhanced_lighting: true,
+            ..default()
+        };
+        for level in ["m01", "m09"] {
+            let mut world = World::new();
+            let mut images = Assets::default();
+            let msa = parse_msa(&decode_i82_text(
+                &vfs.read_bytes(&format!("{level}.msa")).unwrap(),
+            ))
+            .unwrap();
+            let original = UndergroundLightingConfig::from_msa(&msa);
+            let (_, summary, fog) = spawn_arena(
+                &mut world.commands(),
+                level,
+                &vfs,
+                &mut Assets::default(),
+                &mut Assets::default(),
+                &mut images,
+                &cfg,
+            )
+            .unwrap();
+            world.flush();
+            assert_eq!(summary.terrain_triangles, 131_072);
+            assert!(world.contains_resource::<crate::ArenaSkyEnvironmentMap>());
+            let lighting = world.resource::<UndergroundLightingConfig>();
+            assert!(lighting.enabled);
+            assert_eq!(
+                lighting.underground_fog_color,
+                original.underground_fog_color
+            );
+            assert_eq!(
+                lighting.underground_fog_color.to_linear(),
+                Color::BLACK.to_linear()
+            );
+            assert_eq!(lighting.surface_fog_color, fog.color);
+            assert_eq!(original.surface_fog_color == fog.color, level == "m09");
+        }
+    }
 
     #[test]
     fn water_keeps_retail_level_and_scales_enhanced_drift_by_map_rate() {

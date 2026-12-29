@@ -22,6 +22,7 @@ axum = { version = "0.8", features = ["ws"] }
 bevy = { version = "0.20", default-features = false, features = [
     "std",
     "async_executor",
+    "bevy_anti_alias",
     "bevy_asset",
     "bevy_audio",
     "bevy_color",
