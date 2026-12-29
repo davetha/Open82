@@ -1348,7 +1348,7 @@ fn wave78_t17_blast_transfer() {
                 survivor.vehicles[victim].armor = 6000.;
                 survivor.step(FIXED_DT, &PlayerCommand::default());
                 let v = &survivor.vehicles[victim];
-                assert_eq!(v.armor, 6000.0_f32 - 1310.3234 - 1788.8889 - 2600.);
+                assert_eq!(v.armor, 6000.0_f32 - 1310.3235 - 1788.8889 - 2600.);
                 assert_eq!(v.internal, 100.);
                 assert!(!v.destroyed);
                 assert_eq!(score(&survivor, launcher), (0, 1, 2));
@@ -1428,7 +1428,7 @@ fn wave78_t17_blast_transfer() {
             hits,
             [
                 guard_hit(wreck, 2600.),
-                guard_hit(car, 1310.3234),
+                guard_hit(car, 1310.3235),
                 guard_hit(car, 1788.8889),
                 guard_hit(nearby, 201.29538),
                 (car, 2600., Some("Groove"), Some(1)),
@@ -10237,4 +10237,103 @@ fn wave131_wreck_chain() {
         21
     );
     println!("DAMAGE w131 chain {kills:?}");
+}
+
+#[test]
+fn wave132_controller_fire_and_tip_history() {
+    let mut sim = wave107_session();
+    let mut cars = wave103_roster();
+    let origin = cars[0].position;
+    cars[1].position += Vec3::Z * 30.;
+    cars[3].position += Vec3::X * 30.;
+    let mut bot = cars[0].clone();
+    bot.bot_lock_target = Some(cars[3].id);
+    let selected = |cars: &[VehicleState]| {
+        crate::ai::combat_target(&bot, cars, &sim.mode_runtime).map(|v| v.id)
+    };
+    assert_eq!(selected(&cars), Some(4));
+    cars[1].position.z -= 1.;
+    assert_eq!(selected(&cars), Some(2));
+    cars[1].mission_hidden = true;
+    assert_eq!(selected(&cars), Some(4));
+    cars[3].destroyed = true;
+    assert_eq!(selected(&cars), None);
+
+    let enemy = &mut cars[1];
+    sim.vehicle_weapons[0] = vec![weapon108("Light_Machine_Gun", 40, 5., 400., "Front1")];
+    sim.ai_gun_rng = 904946;
+    sim.fire_bot_weapons(0, enemy, Default::default(), false);
+    enemy.mission_hidden = false;
+    sim.vehicles[0].engine_running = false;
+    sim.fire_bot_weapons(0, enemy, Default::default(), false);
+    assert_eq!(sim.ai_gun_rng, 904946);
+    assert!(sim.projectiles.is_empty());
+    sim.vehicles[0].engine_running = true;
+    sim.fire_bot_weapons(0, enemy, Default::default(), false);
+    assert_eq!(sim.projectiles.len(), 1);
+    assert_eq!(sim.vehicles[0].bot_weapon_bursts, [1.3]);
+
+    let mut flame = wave107_session();
+    flame.vehicle_weapons[0] = vec![weapon108("Flame_Thrower", 12, 1000., 1200., "Front1")];
+    let muzzle = flame.vehicles[0]
+        .spec
+        .muzzle_local_for_mount("Front1", false);
+    enemy.position = origin + muzzle + Vec3::Z * 24.85 - Vec3::Y * 0.3;
+    flame.fire_bot_weapons(0, enemy, Default::default(), false);
+    assert_eq!(flame.vehicles[0].bot_weapon_bursts, [0.]);
+    // A 25 cm move shifts the filtered tip 12.5 cm in 1/80 s.
+    // A stationary target now crosses the sphere in relative motion.
+    flame.vehicles[0].position.z += 0.25;
+    flame.emitters.begin_tick(FIXED_DT);
+    flame.fire_bot_weapons(0, enemy, Default::default(), false);
+    assert_eq!(flame.vehicles[0].bot_weapon_bursts, [0.9]);
+    assert!(flame.projectiles.is_empty());
+    flame.emitters.begin_tick(FIXED_DT);
+    flame.fire_bot_weapons(0, enemy, Default::default(), false);
+    assert_eq!(flame.projectiles.len(), 1);
+    println!(
+        "MISSION w132 trigger {:08x} {:?}",
+        sim.ai_gun_rng, flame.vehicles[0].bot_weapon_bursts
+    );
+}
+
+#[test]
+fn wave132_blast_and_solid_ram() {
+    let mut car = wave103_roster().remove(0);
+    car.spec.mass_kg = 1500.;
+    let source = car.position - Vec3::new(0., 1.7, 4.);
+    crate::weapons::apply_explosion_knockback(&mut car, source, 20000.);
+    assert!((car.velocity - Vec3::new(0., 12., 32.)).length() < 0.00002);
+    assert!((car.angular_velocity - Vec3::X * 9.6).length() < 0.00002);
+    let impulse = (car.velocity, car.angular_velocity);
+    crate::weapons::apply_explosion_knockback(&mut car, source, 0.);
+    assert_eq!((car.velocity, car.angular_velocity), impulse);
+    let mut losses = vec![];
+    for (speed, bumper) in [(10., false), (25., false), (25., true), (90., false)] {
+        let mut sim = wave107_session();
+        let v = &mut sim.vehicles[0];
+        v.spec.has_front_bumper = bumper;
+        v.velocity = Vec3::Z * speed;
+        let point = v.position + Vec3::Z * (v.spec.half_length + speed * FIXED_DT);
+        let mut prop = wave120_glass(132, point);
+        prop.is_window = false;
+        prop.weapon_only = true;
+        prop.hp = 12000.;
+        prop.max_hp = prop.hp;
+        sim.world.breakables.push(prop);
+        sim.world
+            .breakable_boxes
+            .insert(132, vec![super::wave66::wall(point, 4., 0.1)]);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let hit = &sim.world.breakables[0];
+        losses.push(hit.max_hp - hit.hp);
+        if speed == 90. {
+            assert!(hit.broken);
+            assert_eq!(hit.impact_velocity, Vec3::Z);
+        }
+    }
+    assert_eq!(losses[0], 0.);
+    assert!(losses[1] > 0. && (losses[2] - losses[1] * 3.).abs() <= 1.);
+    assert_eq!(losses[3], 12000.);
+    println!("DAMAGE w132 blast {impulse:?} ram {losses:?}");
 }

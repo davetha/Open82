@@ -119,7 +119,7 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
                     cmd.vehicle.brake = 0.55;
                 }
                 cmd.vehicle.steer_is_analog = true;
-                cmd.vehicle.steer = (-lateral * 4.5).clamp(-0.75, 0.75);
+                cmd.vehicle.steer = (-lateral * 2.).clamp(-0.75, 0.75);
             } else {
                 cmd.vehicle.handbrake = true;
             }
@@ -373,8 +373,8 @@ fn wave67_overlapping_span_salvo() {
         })
         .collect();
     assert_eq!(ids, [43, 44]);
-    assert_eq!(sim.world.breakables[0].impact_velocity, -Vec3::Y * 20.);
-    assert_eq!(sim.world.breakables[1].impact_velocity, -Vec3::Y * 100.);
+    assert_eq!(sim.world.breakables[0].impact_velocity, Vec3::ZERO);
+    assert_eq!(sim.world.breakables[1].impact_velocity, Vec3::Y);
     assert_eq!(sim.projectiles.len(), 2);
     assert!(sim.projectiles[0].position.y > p.y && sim.projectiles[1].position.y < p.y);
     assert!(sim.active_laser_beams[0].end_point.y < p.y - 5.);

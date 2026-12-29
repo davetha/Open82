@@ -3132,6 +3132,26 @@ impl SimSession {
                     .find(|v| v.matches_actor(name) && v.is_active())
             }
         };
+        // Both turret and trigger consume the command target. A dead
+        // scripted target must not silently fall back to a nearby car.
+        let solo_ai =
+            self.local_peer_id.is_none() && self.bots_enabled && self.remote_vehicle_ids.is_empty();
+        let mut bot_targets = vec![None; self.vehicles.len()];
+        let controller_target = |v: &VehicleState| match self
+            .mission_runtime
+            .as_ref()
+            .filter(|_| solo_ai)
+            .and_then(|rt| rt.vehicle_order(v))
+        {
+            Some((ActorOrder::Attack(name), _)) => mission_target(name),
+            Some((ActorOrder::Goto(_), _)) => self
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.path_target(v))
+                .and_then(mission_target),
+            Some((ActorOrder::Sit | ActorOrder::Follow(_), _)) => None,
+            _ => ai::combat_target(v, &vehicles_snapshot, &self.mode_runtime),
+        };
         for (vi, wlist) in self.vehicle_weapons.iter_mut().enumerate() {
             let shooter = &vehicles_snapshot[vi];
             if shooter.mission_hidden {
@@ -3139,14 +3159,9 @@ impl SimSession {
             }
             let tgt_ref = if shooter.is_player {
                 player_tgt_clone.as_ref()
-            } else if let Some(target) = self
-                .mission_runtime
-                .as_ref()
-                .and_then(|rt| rt.path_target(shooter))
-            {
-                mission_target(target)
             } else {
-                ai::combat_target(shooter, &vehicles_snapshot, &self.mode_runtime)
+                bot_targets[vi] = controller_target(shooter);
+                bot_targets[vi]
             };
             for w in wlist {
                 w.step_cooldown(dt);
@@ -3429,15 +3444,12 @@ impl SimSession {
             ControlMode::OnFoot => None,
         };
 
-        let solo_ai =
-            self.local_peer_id.is_none() && self.bots_enabled && self.remote_vehicle_ids.is_empty();
         let host_ai = self.mp_is_host && self.mp_ai_bots > 0;
         let bot_ids = FIRST_BOT_ID..FIRST_BOT_ID + u32::from(self.mp_ai_bots);
         let drives_bot = |id: u32| solo_ai || (host_ai && bot_ids.contains(&id));
         // Plan against a single frame before mutating path caches. Keep
         // goals separate from waypoints so a bend never becomes a fire target.
         let mut bot_inputs = vec![VehicleInput::default(); self.vehicles.len()];
-        let mut bot_targets = vec![None; self.vehicles.len()];
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             if Some(veh.id) == p_vid {
                 bot_inputs[vi] = cmd.vehicle;
@@ -3462,32 +3474,7 @@ impl SimSession {
                     .mission_runtime
                     .as_ref()
                     .filter(|_| solo_ai)
-                    .and_then(|rt| {
-                        veh.mission_driver
-                            .as_deref()
-                            .and_then(|id| rt.drive_order(id))
-                            .or_else(|| rt.drive_order(&veh.driver_name))
-                    });
-                // A convoy can have team zero. Never let free-for-all target
-                // selection fire through the next car or its bridge deck.
-                bot_targets[vi] = match order {
-                    Some((
-                        ActorOrder::Goto(_),
-                        Some(mission::Route::Path {
-                            intent: mission::PathIntent::Target(id),
-                            ..
-                        }),
-                    )) => self
-                        .mission_runtime
-                        .as_ref()
-                        .and_then(|rt| rt.actor_name(id))
-                        .and_then(mission_target),
-                    Some((ActorOrder::Attack(name), _)) => mission_target(name),
-                    Some((ActorOrder::Sit | ActorOrder::Goto(_) | ActorOrder::Follow(_), _)) => {
-                        None
-                    }
-                    _ => ai::combat_target(veh, &vehicles_snapshot, &self.mode_runtime),
-                };
+                    .and_then(|rt| rt.vehicle_order(veh));
                 // setAgg changes the tactic row, not gun accuracy or damage.
                 // Unprofiled controllers start at row 4 (0x100256ea).
                 veh.bot_tactic = match (order, bot_targets[vi], &self.mission_runtime) {
@@ -3857,6 +3844,10 @@ impl SimSession {
                 }
             }
             let ev = vehicle::step_chassis(veh, bot_inputs[vi], &self.world, dt);
+            if let Some((id, damage, normal)) = ev.structure_hit {
+                self.world
+                    .damage_direct_prop(id, damage, normal, &mut self.events);
+            }
             #[cfg(test)]
             mission::wave72::trace_vehicle(veh, bot_inputs[vi]);
             if Some(veh.id) != p_vid && !veh.destroyed {

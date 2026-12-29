@@ -344,6 +344,28 @@ fn extract_sbx_weapon_hardpoints(model: &SbxModel) -> Vec<(String, Vec3)> {
 }
 
 impl VehiclePhysicsSpec {
+    // 0x10058adf..0x10058cc1. The lower plane replaces the model's
+    // minimum Y before applying the CDF bottom offset.
+    fn contact_bounds(&self) -> (Vec3, Vec3) {
+        let min = self.bbox_min.with_y(0.5 + self.bbox_bottom_offset);
+        (
+            min + Vec3::new(0.06, 0., 0.16),
+            self.bbox_max - Vec3::new(0.06, 0., 0.08),
+        )
+    }
+
+    // 0x100594e5..0x1005987c copies these eight points to the springs.
+    fn scrape_corners(&self) -> [Vec3; 8] {
+        let (min, max) = self.contact_bounds();
+        std::array::from_fn(|i| {
+            Vec3::new(
+                if i & 1 == 0 { min.x } else { max.x },
+                if i & 4 == 0 { min.y } else { max.y },
+                if i & 2 == 0 { min.z } else { max.z },
+            )
+        })
+    }
+
     // 0x100caf7f..0x100cb030: radius is the individual mount's Y.
     fn wheel_radii(&self) -> [f32; 4] {
         self.wheel_offsets
@@ -1856,14 +1878,7 @@ impl VehicleState {
     // actor, independently of the old car's fade (0x100610a0).
     pub(crate) fn enter_regen_pad(&mut self, world: &SimWorld) -> bool {
         let inside = self.is_active() && !world.regen_pads.is_empty() && {
-            // 0x10058adf..0x10058d68 and 0x101d7b9f. The parsed box
-            // already includes the CDF offsets, but not the fixed trim.
-            let min = self
-                .spec
-                .bbox_min
-                .with_y(0.5 + self.spec.bbox_bottom_offset)
-                + Vec3::new(0.06, 0., 0.16);
-            let max = self.spec.bbox_max - Vec3::new(0.06, 0., 0.08);
+            let (min, max) = self.spec.contact_bounds();
             let (local, radius) = crate::world::pad_sphere(min, max);
             world.touches_regen_pad(self.position + self.rotation * local, radius)
         };
@@ -1976,6 +1991,7 @@ pub(crate) struct PairStep {
 pub struct VehicleStepEvents {
     pub regen_started: bool,
     pub wall_impact_speed: f32,
+    pub(crate) structure_hit: Option<(u32, f32, Vec3)>,
     pub surface_damage: f32,
     pub burned_out: bool,
     /// Source of the lethal status tick, including the final tick before expiry.
@@ -2018,7 +2034,7 @@ fn resolve_pill_world_collision(
     rot: Quat,
     spec: &VehiclePhysicsSpec,
     world: &SimWorld,
-) -> Option<(crate::world::CollisionHit, Vec3)> {
+) -> Option<(crate::world::CollisionHit, Vec3, Option<u32>)> {
     // Use true 3D chassis orientation so nose/tail collision spheres follow pitch & roll on ramps
     let fwd = rot * Vec3::Z;
     let right = rot * Vec3::X;
@@ -2041,11 +2057,11 @@ fn resolve_pill_world_collision(
         .iter()
         .filter_map(|&fraction| {
             let sample = center + fwd * (fraction * nose_tail);
-            let hit = world.resolve_horizontal_collision(sample, radius, spec.half_height)?;
+            let (hit, prop) = world.vehicle_wall_hit(sample, radius, spec.half_height)?;
             let point = sample - hit.normal * radius;
-            Some((hit, point))
+            Some((hit, point, prop))
         })
-        .max_by(|(a, _), (b, _)| {
+        .max_by(|(a, ..), (b, ..)| {
             a.push_out
                 .length_squared()
                 .total_cmp(&b.push_out.length_squared())
@@ -2200,7 +2216,8 @@ fn step_special_chassis(
         v.in_water = world.water_level > 0.01 && v.position.y < world.water_level;
     }
     if !anchored
-        && let Some((hit, _)) = resolve_pill_world_collision(v.position, v.rotation, &v.spec, world)
+        && let Some((hit, ..)) =
+            resolve_pill_world_collision(v.position, v.rotation, &v.spec, world)
     {
         v.position += hit.push_out;
         let closing = (-v.velocity.dot(hit.normal)).max(0.0);
@@ -2294,6 +2311,29 @@ fn approach_rpm(rpm: f32, target: f32, dt: f32) -> f32 {
     } else {
         rpm + (target - rpm) * weight
     }
+}
+
+// Wheel +0x190 and corner +0x5e0 share the same history update
+// (0x100cc682, 0x10064974). Keep the signed result for rebound and
+// deep-contact rejection. No derivative clamp precedes this store.
+fn spring_load(k: f32, c: f32, depth: f32, previous: &mut f32, dt: f32) -> f32 {
+    let rate = if dt > 0.0001 {
+        (depth - *previous) / dt
+    } else {
+        0.
+    };
+    *previous = depth;
+    k * depth + c * rate
+}
+
+// 0x10064717..27, 0x100cce32..88. At low slip the DLL uses the
+// grip coefficient even when skid sets the saturation limit. Open82
+// additionally limits each of four explicit impulses to a quarter of
+// the speed correction to prevent alternating slip at rest.
+fn lateral_force(slip: f32, grip: f32, limit: f32, player: bool, step_inverse_mass: f32) -> f32 {
+    let gain = grip * if player { 12. } else { 1. };
+    let stable_gain = gain.min(0.25 / step_inverse_mass);
+    (-stable_gain * slip).clamp(-limit, limit)
 }
 
 // 0x100cbefa..0x100cbff9. Only lateral slip starts a new latch here.
@@ -2455,6 +2495,7 @@ fn integrate_vehicle(
     let mut ev = VehicleStepEvents {
         regen_started: false,
         wall_impact_speed: 0.0,
+        structure_hit: None,
         surface_damage: 0.0,
         burned_out: false,
         burn_attacker: None,
@@ -2829,7 +2870,10 @@ fn integrate_vehicle(
             *origin = tire_base;
         }
         let raw_comp = contact.height - full_droop_probe.y;
-        let comp = raw_comp.clamp(0.0, max_compression + 0.35);
+        // 0x100cc584 stores compression separately from capped visual
+        // travel. Open82 allows 35 cm of additional stroke in the
+        // solver before treating a support jump as a discontinuity.
+        let comp = raw_comp.clamp(0., max_compression + 0.35);
 
         if raw_comp > 0.0 && up_world.y > 0.15 {
             let travel = (comp - rest_droop).min(max_up_travel);
@@ -2838,13 +2882,10 @@ fn integrate_vehicle(
             // Compression history is continuous across terrain/prop boundaries.
             v.prev_wheel_on_prop[i] = contact.on_driveable_prop;
 
-            let v_comp = if dt > 0.0001 {
-                ((comp - v.prev_wheel_comp[i]) / dt).clamp(-12.0, 12.0)
-            } else {
-                0.0
-            };
-            let mut f_spring = k_wheel * comp + c_wheel * v_comp;
-            v.prev_wheel_comp[i] = comp;
+            // The explicit solver bounds a compression spike at 12 m/s
+            // of damping. Rebound uses the signed, unbounded derivative.
+            let mut f_spring = spring_load(k_wheel, c_wheel, comp, &mut v.prev_wheel_comp[i], dt)
+                .min(k_wheel * comp + c_wheel * 12.);
 
             if f_spring > 0.0 {
                 wheels_on_ground += 1;
@@ -2966,18 +3007,7 @@ fn integrate_vehicle(
     {
         v.surface_index = surface;
     }
-    let bmin = v.spec.bbox_min + Vec3::new(0.06, 0.0, 0.16);
-    let bmax = v.spec.bbox_max - Vec3::new(0.06, 0.0, 0.08);
-    let corners = [
-        Vec3::new(bmin.x, 0.0, bmin.z),
-        Vec3::new(bmax.x, 0.0, bmin.z),
-        Vec3::new(bmin.x, 0.0, bmax.z),
-        Vec3::new(bmax.x, 0.0, bmax.z),
-        Vec3::new(bmin.x, bmax.y, bmin.z),
-        Vec3::new(bmax.x, bmax.y, bmin.z),
-        Vec3::new(bmin.x, bmax.y, bmax.z),
-        Vec3::new(bmax.x, bmax.y, bmax.z),
-    ];
+    let corners = v.spec.scrape_corners();
     let k_bump = 1.22 * GRAVITY * v.spec.mass_kg;
     let c_bump = 3.0 * (v.spec.mass_kg * k_bump).sqrt();
     // Exact 0x1006081c: underbody corners 0..3 only active when destroyed; roof corners 4..7 always active
@@ -3007,13 +3037,7 @@ fn integrate_vehicle(
             }
             // 0x10064974..0x10064b5a updates the history even when the
             // unloading spring would pull the car back into the ground.
-            let v_pen = if dt > 0.0001 {
-                ((pen - v.prev_bumper_pen[ci]) / dt).clamp(-15.0, 15.0)
-            } else {
-                0.
-            };
-            v.prev_bumper_pen[ci] = pen;
-            let load = k_bump * pen + c_bump * v_pen;
+            let load = spring_load(k_bump, c_bump, pen, &mut v.prev_bumper_pen[ci], dt);
             if load < 0. {
                 continue;
             }
@@ -3021,6 +3045,8 @@ fn integrate_vehicle(
             if pen > 2.0 && vn < 0.0 {
                 v.velocity = (v.velocity - cg.normal * (2.0 * vn)) * 0.2;
             } else {
+                // Open82 impulse budget for a sudden change of supporting
+                // surface. The DLL only rejects negative load here.
                 let f_n = load.min(v.spec.mass_kg * GRAVITY * 6.0);
                 #[cfg(test)]
                 {
@@ -3145,15 +3171,15 @@ fn integrate_vehicle(
         } else {
             gw.f_grip_lat
         };
-        let corner_k = if v.is_player { 12.0 } else { 1.0 };
-
-        // Guard against reversing small slip in one explicit solver step.
-        // 0x100cce32 uses grip for the gain even during a skid.
-        // The current latch limits the result, then the combined force.
         let lever = gw.torque_arm.cross(gw.wheel_local_rot * Vec3::X);
         let inv_contact_mass = inv_mass + lever.dot(lever * inv_i_body);
-        let damping = (gw.f_grip_lat * corner_k).min(0.25 / (dt * inv_contact_mass));
-        let mut f_lat = (-damping * v_loc_x).clamp(-f_active_lat, f_active_lat);
+        let mut f_lat = lateral_force(
+            v_loc_x,
+            gw.f_grip_lat,
+            f_active_lat,
+            v.is_player,
+            dt * inv_contact_mass,
+        );
 
         (f_lat, f_brake_wheel) = friction_circle(f_lat, f_brake_wheel, f_active_lat);
 
@@ -3347,7 +3373,7 @@ fn integrate_vehicle(
     v.pitch = pitch;
     v.roll = roll;
 
-    if let Some((hit, contact_pt)) =
+    if let Some((hit, contact_pt, prop)) =
         resolve_pill_world_collision(v.position, v.rotation, &v.spec, world)
     {
         // Use the CG at the contact pose, before translating the entire
@@ -3355,6 +3381,7 @@ fn integrate_vehicle(
         // offset for point velocity even on the single-body path.
         let arm = collision_arm(v, contact_pt);
         let into = contact_velocity(v, contact_pt).dot(hit.normal);
+        let bumper = prop.is_some() && v.bumper_hit(contact_pt);
         v.position += hit.push_out;
         if into < 0.0 {
             let impact = -into;
@@ -3369,6 +3396,14 @@ fn integrate_vehicle(
                 ev.wall_impact_speed = impact;
             }
             let damage = impact_damage(effective);
+            // 0x101d0395 / 0x101d1b14. The opposite actor gets the
+            // original contact normal and the bumper multiplier, once.
+            if let Some(id) = prop
+                && damage > 0.
+            {
+                ev.structure_hit =
+                    Some((id, if bumper { 3. * damage } else { damage }, -hit.normal));
+            }
             // 0x101d14e5..0x101d1509 passes the unsplit original
             // [ebp-0x20] and a zero difficulty flag for a missing actor.
             v.apply_damage(damage, 1);
@@ -3997,6 +4032,45 @@ mod tests {
             (-clipped.0 * 0.5, -clipped.1 * 0.5)
         );
         assert_eq!(friction_circle(0., 0., 0.), (0., 0.));
+    }
+
+    #[test]
+    fn wave132_springs_and_scrape_box() {
+        let mut spec = VehiclePhysicsSpec::fallback_muscle();
+        spec.bbox_min = Vec3::new(-2., -0.8, -3.);
+        spec.bbox_max = Vec3::new(1., 1.75, 4.);
+        spec.bbox_bottom_offset = 0.125;
+        let corners = spec.scrape_corners();
+        assert_eq!(corners[0], Vec3::new(-1.94, 0.625, -2.84));
+        assert_eq!(corners[7], Vec3::new(0.94, 1.75, 3.92));
+        for i in 0..4 {
+            assert_eq!(corners[i].with_y(1.75), corners[i + 4]);
+        }
+        let mut history = 0.;
+        let strike = spring_load(100., 10., 0.5, &mut history, 0.0125);
+        assert_eq!(strike, 450.);
+        assert_eq!(spring_load(100., 10., 0.25, &mut history, 0.0125), -175.);
+        assert_eq!(history, 0.25);
+        assert_eq!(spring_load(100., 10., 0.5, &mut history, 0.0001), 50.);
+        assert_eq!(spring_load(100., 10., 0.5, &mut history, 0.0125), 50.);
+        // A skidding tire still uses grip for gain. The active limit
+        // applies to both signs, with zero demand at exact rest.
+        for sign in [-1., 1.] {
+            assert_eq!(lateral_force(sign * 0.01, 100., 50., false, 0.0001), -sign);
+            assert_eq!(
+                lateral_force(sign * 0.01, 100., 50., true, 0.0001),
+                -12. * sign
+            );
+            assert_eq!(lateral_force(sign, 100., 50., true, 0.0001), -50. * sign);
+            let slip = sign * 0.001;
+            let residual = slip + 4. * 0.01 * lateral_force(slip, 100., 50., true, 0.01);
+            assert!(residual.abs() < 1e-9);
+        }
+        assert_eq!(lateral_force(0., 100., 50., true, 0.01), 0.);
+        println!(
+            "DAMAGE w132 suspension {strike} {:?} {:?}",
+            corners[0], corners[7]
+        );
     }
 
     #[test]

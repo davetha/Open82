@@ -38,7 +38,21 @@ pub(super) fn combat_target<'a>(
     {
         return Some(recipient);
     }
-    modes::find_nearest_enemy(bot, cars)
+    // +0x15c is an actor reference, replaced on an identity change
+    // (0x10024ab0, 0x100265fa). No distance margin was found. Keep
+    // the current eligible target on an exact tie in the free-play scan.
+    let closest = modes::find_nearest_enemy(bot, cars)?;
+    if let Some(current) = cars.iter().find(|v| Some(v.id) == bot.bot_lock_target)
+        && current.id != bot.id
+        && current.occupied
+        && current.is_active()
+        && (current.team == 0 || bot.team == 0 || current.team != bot.team)
+        && current.position.distance_squared(bot.position)
+            == closest.position.distance_squared(bot.position)
+    {
+        return Some(current);
+    }
+    Some(closest)
 }
 
 // 0x100260d4 / 0x10026ced -> 0x10103910. The controller supplies
@@ -969,20 +983,24 @@ fn drop_trigger(
     if bot.velocity.length() < minimum || enemy.velocity.length() < 4. {
         return false;
     }
-    let mut draw = || f32::from(crate::vehicle::retail_draw(rng) & 0x7fff);
+    let mut draw = || f64::from(crate::vehicle::retail_draw(rng) & 0x7fff);
     let fwd = bot.forward();
     let spray = matches!(
         slot.class,
         WeaponClass::DropperPaint | WeaponClass::DropperSmoke
     );
-    if (slot.ammo as f32 + slot.recharge_accum) < draw() * fraction * slot.max_ammo as f32 / 33000.
-        || (!spray && fwd.dot(bot.velocity) < 0.)
+    // 0x101b4d1c..37 and 0x101b4fdf..f1 round only after division.
+    let required = (draw() * f64::from(fraction as f32) * f64::from(slot.max_ammo) / 33000.) as f32;
+    if (slot.ammo as f32 + slot.recharge_accum) < required || (!spray && fwd.dot(bot.velocity) < 0.)
     {
         return false;
     }
     let delta = bot.position - enemy.position;
     let d2 = delta.length_squared();
-    if (delta - 20. * fwd).length_squared() > 6400. || d2 > 6400. || d2 > draw() * 6400. / 33000. {
+    if (delta - 20. * fwd).length_squared() > 6400.
+        || d2 > 6400.
+        || d2 > (draw() * 6400. / 33000.) as f32
+    {
         return false;
     }
     let pursuit = enemy.forward();
@@ -992,7 +1010,9 @@ fn drop_trigger(
         6. + 8. * (1. - pursuit.dot(fwd).abs())
     };
     let along = pursuit.dot(delta.with_y(0.));
-    along >= 0. && d2 - along * along <= width * width
+    // The vertical component is cleared only for the projection. The
+    // squared range still includes it (0x101b5056..0x101b50c9).
+    along >= 0. && f64::from(d2) - f64::from(along).powi(2) <= f64::from(width).powi(2)
 }
 
 // 0x1020ec40 is the CRT generator, independent of the effect register.
@@ -1909,13 +1929,13 @@ fn laser_burst(
     Some(0.5 + jitter)
 }
 
-// 0x101abe55..101ac149. The effect copies +0x1a8 to +0x1e4 at
-// 0x10185813, so its sampled tip velocity after that update is zero.
-// Test both crossings of the 5 m sphere, not closest approach.
-fn flame_crossing(tip: Vec3, enemy: &VehicleState) -> bool {
+// 0x101abe55..101ac149. Either root in [0,1] arms the next
+// decision, including a jet exiting the sphere from inside it.
+fn flame_crossing(tip: Vec3, velocity: Vec3, enemy: &VehicleState) -> bool {
     let delta = tip - enemy.position;
-    let a = enemy.velocity.length_squared();
-    let b = -2. * delta.dot(enemy.velocity);
+    let relative = velocity - enemy.velocity;
+    let a = relative.length_squared();
+    let b = 2. * delta.dot(relative);
     let c = delta.length_squared() - 25.;
     let disc = b * b - 4. * a * c;
     if a == 0. || disc < 0. {
@@ -1936,6 +1956,11 @@ impl SimSession {
         input: VehicleInput,
         locked: bool,
     ) {
+        // 0x10026690..0x1002672c gates the entire inventory before
+        // the first trial, including a weapon with a live burst.
+        if !self.vehicles[vi].seeker_powered() || !enemy.is_active() {
+            return;
+        }
         let offset = enemy.position - self.vehicles[vi].position;
         let fire_dot = match self.ai_skill {
             AiSkill::Easy => 0.94,
@@ -2004,7 +2029,7 @@ impl SimSession {
             } else if slot.class == WeaponClass::Flame {
                 let tip = self.emitters.flame_tip(slot, bot);
                 if bot.bot_weapon_bursts[index] <= 0. {
-                    if tip.is_some_and(|tip| flame_crossing(tip, enemy)) {
+                    if tip.is_some_and(|(tip, velocity)| flame_crossing(tip, velocity, enemy)) {
                         self.vehicles[vi].bot_weapon_bursts[index] = 0.9;
                     }
                     // Both successful paths set the latch, then return false.
@@ -2022,9 +2047,8 @@ impl SimSession {
                 if bot.bot_weapon_bursts[index] <= 0. {
                     // The controller's +0x1c profile defaults to skill 1
                     // at +0xc (0x100256fd), distinct from damage difficulty.
-                    if !input.fire {
-                        continue;
-                    }
+                    // +0xb4 decides first. +0xac then sets the trigger
+                    // (0x100268b3..cc), independent of the drive bank.
                     let Some(mount) = gun_trigger(bot, enemy, slot, &mut self.ai_gun_rng, 1.)
                     else {
                         continue;
@@ -2144,6 +2168,59 @@ mod tests {
         assert!(shot_passes(Vec3::Z * 40., Vec3::Z * 10., -0.01, false));
         assert!(!shot_passes(Vec3::Z, Vec3::Z * 0.09, 0., false));
         assert!(!shot_passes(Vec3::Z * 10., -Vec3::Z * 10., 0., false));
+    }
+
+    #[test]
+    fn wave132_pursuit_and_relative_tip() {
+        let mut bot = VehicleState::spawn(
+            1,
+            1,
+            "Bot",
+            true,
+            false,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        let mut target = bot.clone();
+        let mut slot = WeaponSlot::from_wdf(&Default::default(), "Back1");
+        let mut decisions = Vec::new();
+        for (class, minimum) in [
+            (WeaponClass::DropperPaint, 3.),
+            (WeaponClass::DropperOil, 7.),
+            (WeaponClass::DropperFire, 7.),
+            (WeaponClass::DropperMine, 8.),
+        ] {
+            slot.class = class;
+            target.position = Vec3::new(0., 6., -20.);
+            target.velocity = Vec3::Z * 3.999;
+            bot.velocity = Vec3::Z * minimum;
+            let mut rng = RETAIL_SEED;
+            assert!(!drop_trigger(&bot, &target, &slot, &mut rng));
+            assert_eq!(rng, RETAIL_SEED);
+            target.velocity.z = 4.;
+            assert!(drop_trigger(&bot, &target, &slot, &mut rng));
+            target.position.y = 6.01;
+            rng = RETAIL_SEED;
+            assert!(!drop_trigger(&bot, &target, &slot, &mut rng));
+            target.position.y = 0.;
+            bot.velocity = -bot.velocity;
+            rng = RETAIL_SEED;
+            let reverse = drop_trigger(&bot, &target, &slot, &mut rng);
+            assert_eq!(reverse, class == WeaponClass::DropperPaint);
+            decisions.push((reverse, rng));
+        }
+        target.position = Vec3::Z * 10.;
+        assert!(!flame_crossing(Vec3::ZERO, target.velocity, &target));
+        assert!(!flame_crossing(Vec3::ZERO, Vec3::Z * 8.99, &target));
+        assert!(flame_crossing(Vec3::ZERO, Vec3::Z * 9., &target));
+        assert!(flame_crossing(target.position, -Vec3::Z, &target));
+        assert!(flame_crossing(
+            target.position + 5. * Vec3::X,
+            Vec3::X,
+            &target
+        ));
+        println!("MISSION w132 pursuit {decisions:?}");
     }
 
     #[test]

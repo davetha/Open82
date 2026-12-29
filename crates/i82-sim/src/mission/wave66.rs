@@ -493,11 +493,14 @@ fn wave66_irregular_prop_blast_and_late_join() {
     };
     assert!(blast(&mut sim, Vec3::new(11., 2., 11.), Vec3::X).is_empty());
     assert_eq!(sim.world.breakables[0].hp, 100.);
-    // Both walls are 2 m away. Each placement takes 75 damage once.
-    let at = Vec3::new(2., 2., 2.);
+    // Two metres from both faces, outside the actor sphere.
+    assert!(blast(&mut sim, Vec3::splat(2.), Vec3::X).is_empty());
+    assert_eq!(sim.world.breakables[0].hp, 100.);
+    // 1.25 eighths from each actor. The uplink band rounds 75.625 to 76.
+    let at = Vec3::new(6.625, 2., 6.);
     assert!(blast(&mut sim, at, Vec3::X).is_empty());
-    assert_eq!(sim.world.breakables[0].hp, 25.);
-    assert_eq!(sim.world.breakables[1].hp, 125.);
+    assert_eq!(sim.world.breakables[0].hp, 24.);
+    assert_eq!(sim.world.breakables[1].hp, 124.);
     assert_eq!(blast(&mut sim, at, Vec3::Y * 4.), [42]);
     assert!(!sim.world.mesh_colliders[0].active && sim.world.mesh_colliders[1].active);
     assert_eq!(blast(&mut sim, at, Vec3::Z * 4.), [43]);
@@ -506,8 +509,8 @@ fn wave66_irregular_prop_blast_and_late_join() {
         join.apply_remote_prop_broken(prop.prop_id, prop.impact_velocity);
         join.apply_remote_prop_broken(prop.prop_id, Vec3::ZERO);
     }
-    for (i, expected) in [Vec3::Y, Vec3::Z].into_iter().enumerate() {
-        assert_eq!(join.world.breakables[i].impact_velocity, expected);
+    for i in 0..2 {
+        assert_eq!(join.world.breakables[i].impact_velocity, Vec3::ZERO);
         assert_eq!(join.world.breakables[i].hp, 0.);
         assert!(!join.world.mesh_colliders[i].active);
     }

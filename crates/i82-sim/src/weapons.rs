@@ -2088,7 +2088,7 @@ impl ProjectileWorld<'_> {
     fn finish_shot(
         &mut self,
         shot: &Projectile,
-        impact: Option<(Vec3, Option<u32>)>,
+        impact: Option<(Vec3, Option<(u32, Vec3)>)>,
         events: &mut Vec<SimEvent>,
         first: usize,
     ) {
@@ -2108,31 +2108,30 @@ impl ProjectileWorld<'_> {
         let Some((position, prop)) = impact else {
             return;
         };
-        // 0x101bd9fd -> 0x1019f017 / 0x1019f639 dispatch the actor
-        // selected by the sweep. An adjacent pane gets no second hit.
-        if shot.splash_radius <= 0. {
-            if let Some(id) = prop {
-                world.damage_direct_prop(
-                    id,
-                    shot.class.contact_damage(shot.damage),
-                    shot.velocity * 0.25,
-                    events,
-                );
-            } else if let Some(rt) = mission {
-                rt.hit_artillery(world, shot, position, events);
-            }
-            return;
+        // 0x10133861 and 0x100ebec7 store the rotated face normal
+        // at hit +0x24. 0x1019eff1 and 0x101c4108 forward it unchanged.
+        if let Some((id, normal)) = prop {
+            world.damage_direct_prop(id, shot.class.contact_damage(shot.damage), normal, events);
         }
-        if let Some(rt) = mission {
+        if (prop.is_none() || shot.splash_radius > 0.)
+            && let Some(rt) = mission
+        {
             rt.hit_artillery(world, shot, position, events);
         }
-        world.damage_props(
-            position,
-            shot.damage,
-            shot.splash_radius,
-            shot.velocity * 0.25,
-            events,
-        );
+        if shot.splash_radius > 0. {
+            // As for vehicles, only IRMS supplies a null exclusion.
+            let exclude = prop
+                .map(|(id, _)| id)
+                .filter(|_| shot.class != WeaponClass::IrMissile);
+            world.blast_props(
+                position,
+                shot.class,
+                shot.damage,
+                shot.splash_radius,
+                exclude,
+                events,
+            );
+        }
     }
 }
 
@@ -2265,7 +2264,7 @@ pub(crate) fn step_with_decoys(
                 }
             }
             let hit = trace_weapon(world, vehicles, proj.owner_vehicle_id, start, end).map(|h| {
-                prop = h.prop;
+                prop = h.prop.zip(h.normal);
                 (h.point, h.vehicle)
             });
             // 0x101ae8dd..0x101ae962 substitutes the new point for a
@@ -2327,7 +2326,7 @@ pub(crate) fn step_with_decoys(
             };
             let hit = trace_weapon(world, vehicles, proj.owner_vehicle_id, origin, origin + ray)
                 .map(|h| {
-                    prop = h.prop;
+                    prop = h.prop.zip(h.normal);
                     (h.point, h.vehicle)
                 });
             let mut hit_something = hit.is_some();
@@ -2393,8 +2392,8 @@ pub(crate) fn step_with_decoys(
                     && hit_target_idx.is_none()
                     && let ProjectileWorld::Live { world, mission, .. } = &mut environment
                 {
-                    if let Some(id) = prop {
-                        world.damage_direct_prop(id, proj.damage, proj.velocity * 0.25, events);
+                    if let Some((id, normal)) = prop {
+                        world.damage_direct_prop(id, proj.damage, normal, events);
                     } else if let Some(rt) = mission {
                         rt.hit_artillery(world, proj, end_point, events);
                     }
@@ -2422,7 +2421,7 @@ pub(crate) fn step_with_decoys(
         if impact.is_some() || (!round && proj.remaining_life <= 0.) {
             if let Some((hit_pos, hit_target_idx)) = impact {
                 if proj.class == WeaponClass::Slug && hit_target_idx.is_none() {
-                    events.push(world.bullet_impact(prop, hit_pos));
+                    events.push(world.bullet_impact(prop.map(|(id, _)| id), hit_pos));
                 }
                 if proj.class == WeaponClass::OrbitalUplink {
                     events.push(SimEvent::LarsImpact { position: hit_pos });
@@ -2526,11 +2525,11 @@ fn detonate(
         if !v_splash.is_active() {
             continue;
         }
-        let dist = v_splash.position.distance(blast_pos);
-        if dist < mine_blast_r {
+        let dist_sq = v_splash.position.distance_squared(blast_pos);
+        if dist_sq < mine_blast_r * mine_blast_r {
             // 0x101b71dc -> 0x10083a83 selects ordinary
             // quadratic falloff, including the owner in range.
-            let falloff = quadratic_splash_falloff(dist, mine_blast_r);
+            let falloff = blast_factor(class, dist_sq, mine_blast_r);
             let mult = if v_splash.script_controlled && owner_scripted {
                 0.4
             } else {
@@ -2685,7 +2684,9 @@ pub fn apply_explosion_knockback(veh: &mut VehicleState, blast_pos: Vec3, dealt_
     if dealt_damage == 0.0 || !veh.is_active() {
         return;
     }
-    let dir = (veh.position - blast_pos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
+    // 0x10079eba uses 0x3f7ffffe. A degenerate lifted offset has
+    // no direction, so leave both velocities unchanged.
+    let dir = crate::vehicle::contact_direction(veh.position - blast_pos + Vec3::Y * 1.3);
     let impulse = dir * dealt_damage.min(15_000.0);
     apply_impulse(veh, impulse);
 }
@@ -2695,7 +2696,13 @@ fn apply_impulse(veh: &mut VehicleState, impulse: Vec3) {
     let dv = impulse * scale;
     veh.velocity += dv.with_z(2. * dv.z);
     let up = veh.up();
-    veh.angular_velocity += up.cross(impulse) * (up.dot(impulse.normalize_or_zero()) * scale);
+    let length = impulse.length();
+    if length > 0. {
+        // 0x1006998f divides the dot by the length, then scales the
+        // cross product by this signed cosine before applying 2/m.
+        let cosine = up.dot(impulse) / length;
+        veh.angular_velocity += (up.cross(impulse) * cosine) * scale;
+    }
 }
 
 /// Exact DLL 0x1006846f..0x10068489 (X3): a destroyed vehicle explodes with radius 7.5 m and
@@ -2745,8 +2752,8 @@ pub(crate) fn death_blast(
             if !veh.is_active() {
                 continue;
             }
-            let dist = veh.position.distance(blast_pos);
-            let falloff = quadratic_splash_falloff(dist, DEATH_BLAST_RADIUS);
+            let dist_sq = veh.position.distance_squared(blast_pos);
+            let falloff = blast_factor(WeaponClass::Rocket, dist_sq, DEATH_BLAST_RADIUS);
             if falloff > 0.0 {
                 let raw = DEATH_BLAST_DAMAGE * falloff;
                 let dmg = if scripted && veh.script_controlled {
@@ -2918,8 +2925,20 @@ pub fn quadratic_splash_falloff(dist: f32, radius: f32) -> f32 {
     if radius <= 0.0 || dist >= radius {
         return 0.0;
     }
+    blast_factor(WeaponClass::Rocket, dist * dist, radius)
+}
+
+// 0x10079c7f..8f retains the squared distance through the ordinary
+// falloff. Only the banded uplink path takes a square root.
+pub(crate) fn blast_factor(class: WeaponClass, d2: f32, radius: f32) -> f32 {
     let r2 = radius * radius;
-    ((r2 - dist * dist) / r2).clamp(0.0, 1.0)
+    if radius <= 0. || d2 > r2 {
+        0.
+    } else if class == WeaponClass::OrbitalUplink {
+        lars_banded_falloff(d2.sqrt(), radius)
+    } else {
+        (r2 - d2) / r2
+    }
 }
 
 pub(crate) fn splash_falloff(class: WeaponClass, distance: f32, radius: f32) -> f32 {
@@ -3036,9 +3055,9 @@ pub(crate) fn apply_projectile_hit(
             {
                 continue;
             }
-            let distance = veh.position.distance(hit_pos);
-            if distance <= proj.splash_radius {
-                let falloff = splash_falloff(proj.class, distance, proj.splash_radius);
+            let dist_sq = veh.position.distance_squared(hit_pos);
+            if dist_sq <= proj.splash_radius * proj.splash_radius {
+                let falloff = blast_factor(proj.class, dist_sq, proj.splash_radius);
                 if falloff != 0.
                     || (proj.class == WeaponClass::OrbitalUplink && veh.spec.shields.reflect_shield)
                 {

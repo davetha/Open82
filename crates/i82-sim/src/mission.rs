@@ -1215,6 +1215,13 @@ impl MissionRuntime {
         Some((order, self.routes.get(key).copied()))
     }
 
+    pub(crate) fn vehicle_order(&self, v: &VehicleState) -> Option<(&ActorOrder, Option<Route>)> {
+        v.mission_driver
+            .as_deref()
+            .and_then(|id| self.drive_order(id))
+            .or_else(|| self.drive_order(&v.driver_name))
+    }
+
     pub(crate) fn path_target(&self, v: &VehicleState) -> Option<&str> {
         let (
             ActorOrder::Goto(_),
@@ -1222,7 +1229,7 @@ impl MissionRuntime {
                 intent: PathIntent::Target(id),
                 ..
             }),
-        ) = self.drive_order(v.mission_driver.as_deref().unwrap_or(&v.driver_name))?
+        ) = self.vehicle_order(v)?
         else {
             return None;
         };

@@ -418,6 +418,26 @@ pub fn parse_keycode_name(code: &str) -> Option<KeyCode> {
         "ArrowRight" => Some(KeyCode::ArrowRight),
         "BracketLeft" => Some(KeyCode::BracketLeft),
         "BracketRight" => Some(KeyCode::BracketRight),
+        "Numpad0" => Some(KeyCode::Numpad0),
+        "Numpad1" => Some(KeyCode::Numpad1),
+        "Numpad2" => Some(KeyCode::Numpad2),
+        "Numpad3" => Some(KeyCode::Numpad3),
+        "Numpad4" => Some(KeyCode::Numpad4),
+        "Numpad5" => Some(KeyCode::Numpad5),
+        "Numpad6" => Some(KeyCode::Numpad6),
+        "Numpad7" => Some(KeyCode::Numpad7),
+        "Numpad8" => Some(KeyCode::Numpad8),
+        "Numpad9" => Some(KeyCode::Numpad9),
+        "NumpadEnter" => Some(KeyCode::NumpadEnter),
+        "NumpadAdd" => Some(KeyCode::NumpadAdd),
+        "NumpadSubtract" => Some(KeyCode::NumpadSubtract),
+        "NumpadDecimal" => Some(KeyCode::NumpadDecimal),
+        "Semicolon" => Some(KeyCode::Semicolon),
+        "Quote" => Some(KeyCode::Quote),
+        "Comma" => Some(KeyCode::Comma),
+        "Period" => Some(KeyCode::Period),
+        "Slash" => Some(KeyCode::Slash),
+        "Backslash" => Some(KeyCode::Backslash),
         _ => None,
     }
 }
@@ -560,6 +580,26 @@ pub fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::ArrowRight => Some("ArrowRight"),
         KeyCode::BracketLeft => Some("BracketLeft"),
         KeyCode::BracketRight => Some("BracketRight"),
+        KeyCode::Numpad0 => Some("Numpad0"),
+        KeyCode::Numpad1 => Some("Numpad1"),
+        KeyCode::Numpad2 => Some("Numpad2"),
+        KeyCode::Numpad3 => Some("Numpad3"),
+        KeyCode::Numpad4 => Some("Numpad4"),
+        KeyCode::Numpad5 => Some("Numpad5"),
+        KeyCode::Numpad6 => Some("Numpad6"),
+        KeyCode::Numpad7 => Some("Numpad7"),
+        KeyCode::Numpad8 => Some("Numpad8"),
+        KeyCode::Numpad9 => Some("Numpad9"),
+        KeyCode::NumpadEnter => Some("NumpadEnter"),
+        KeyCode::NumpadAdd => Some("NumpadAdd"),
+        KeyCode::NumpadSubtract => Some("NumpadSubtract"),
+        KeyCode::NumpadDecimal => Some("NumpadDecimal"),
+        KeyCode::Semicolon => Some("Semicolon"),
+        KeyCode::Quote => Some("Quote"),
+        KeyCode::Comma => Some("Comma"),
+        KeyCode::Period => Some("Period"),
+        KeyCode::Slash => Some("Slash"),
+        KeyCode::Backslash => Some("Backslash"),
         _ => None,
     }
 }
@@ -3639,17 +3679,29 @@ pub fn step_simulation_system(
 
     if !in_freecam {
         if sim_res.session.player_control != ControlMode::OnFoot {
-            if keys.pressed(kb.accelerate) || keys.pressed(KeyCode::ArrowUp) {
+            if keys.pressed(kb.accelerate)
+                || keys.pressed(KeyCode::ArrowUp)
+                || keys.pressed(KeyCode::Numpad8)
+            {
                 cmd.vehicle.throttle = 1.0;
             }
-            if keys.pressed(kb.brake) || keys.pressed(KeyCode::ArrowDown) {
+            if keys.pressed(kb.brake)
+                || keys.pressed(KeyCode::ArrowDown)
+                || keys.pressed(KeyCode::Numpad2)
+            {
                 cmd.vehicle.brake = 1.0;
             }
             let mut steer = 0.0_f32;
-            if keys.pressed(kb.steer_left) || keys.pressed(KeyCode::ArrowLeft) {
+            if keys.pressed(kb.steer_left)
+                || keys.pressed(KeyCode::ArrowLeft)
+                || keys.pressed(KeyCode::Numpad4)
+            {
                 steer -= 1.0;
             }
-            if keys.pressed(kb.steer_right) || keys.pressed(KeyCode::ArrowRight) {
+            if keys.pressed(kb.steer_right)
+                || keys.pressed(KeyCode::ArrowRight)
+                || keys.pressed(KeyCode::Numpad6)
+            {
                 steer += 1.0;
             }
             cmd.vehicle.steer = steer;
@@ -3726,19 +3778,31 @@ pub fn step_simulation_system(
                 }
             }
         } else {
-            if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+            if keys.pressed(kb.accelerate)
+                || keys.pressed(KeyCode::ArrowUp)
+                || keys.pressed(KeyCode::Numpad8)
+            {
                 cmd.pedestrian.move_forward += 1.0;
             }
-            if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+            if keys.pressed(kb.brake)
+                || keys.pressed(KeyCode::ArrowDown)
+                || keys.pressed(KeyCode::Numpad2)
+            {
                 cmd.pedestrian.move_forward -= 1.0;
             }
             let mouse_look = mouse_buttons.pressed(MouseButton::Right);
-            let left = keys.pressed(KeyCode::KeyA);
-            let right = keys.pressed(KeyCode::KeyD);
-            if keys.pressed(KeyCode::ArrowLeft) || (left && !mouse_look) {
+            let left = keys.pressed(kb.steer_left);
+            let right = keys.pressed(kb.steer_right);
+            if keys.pressed(KeyCode::ArrowLeft)
+                || keys.pressed(KeyCode::Numpad4)
+                || (left && !mouse_look)
+            {
                 cmd.pedestrian.turn_yaw += 2.4;
             }
-            if keys.pressed(KeyCode::ArrowRight) || (right && !mouse_look) {
+            if keys.pressed(KeyCode::ArrowRight)
+                || keys.pressed(KeyCode::Numpad6)
+                || (right && !mouse_look)
+            {
                 cmd.pedestrian.turn_yaw -= 2.4;
             }
             if mouse_look {
@@ -3810,6 +3874,7 @@ pub fn step_simulation_system(
             sub_cmd.cycle_special = false;
             sub_cmd.toggle_group_weapons = false;
             sub_cmd.cycle_target_enemy = false;
+            sub_cmd.cycle_target_friendly = false;
             sub_cmd.vehicle.use_special = false;
             sub_cmd.use_special_slot = None;
             sub_cmd.vehicle.toggle_engine = false;
@@ -4026,9 +4091,9 @@ pub fn step_simulation_system(
                             .iter()
                             .find(|b| b.prop_id == *prop_id)
                             .map(|b| b.impact_velocity)
-                            .unwrap_or(Vec3::new(0.0, 4.0, 14.0));
+                            .unwrap_or(Vec3::ZERO);
                         wasm_entry::queue_outbound_mp_json(format!(
-                            "{{\"type\":\"break_prop\",\"prop_id\":{prop_id},\"velocity\":[{:.2},{:.2},{:.2}]}}",
+                            "{{\"type\":\"break_prop\",\"prop_id\":{prop_id},\"velocity\":[{:.4},{:.4},{:.4}]}}",
                             vel.x, vel.y, vel.z
                         ));
                     }
@@ -7988,11 +8053,7 @@ pub fn sync_breakable_props_system(
         };
 
         let floor_y = sim_res.session.world.sample_ground(prop.center).height;
-        let base_vel = if prop.impact_velocity.length_squared() > 4.0 {
-            prop.impact_velocity
-        } else {
-            Vec3::new(0.0, 4.0, 14.0)
-        };
+        let base_vel = debris_launch_velocity(prop.impact_velocity);
 
         if bp.is_window
             && let Ok(bytes) = resolve_sbx_bytes(&bp.geom_file, vfs.provider.as_ref())
@@ -12778,6 +12839,17 @@ fn queue_wasm_one_shot(
     }
 }
 
+pub(crate) fn debris_launch_velocity(impact_velocity: Vec3) -> Vec3 {
+    let len_sq = impact_velocity.length_squared();
+    if len_sq > 4.0 {
+        impact_velocity
+    } else if len_sq > 1e-4 {
+        impact_velocity.normalize() * 14.0 + Vec3::Y * 4.0
+    } else {
+        Vec3::new(0.0, 6.0, 0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13033,6 +13105,20 @@ mod tests {
     }
 
     #[test]
+    fn wave132_debris_launch_velocity_preserves_face_normals_and_zero_splash() {
+        let face_normal = debris_launch_velocity(Vec3::new(-1.0, 0.0, 0.0));
+        assert!((face_normal.x - (-14.0)).abs() < 1e-4);
+        assert!((face_normal.y - 4.0).abs() < 1e-4);
+        assert!(face_normal.z.abs() < 1e-4);
+
+        let zero_splash = debris_launch_velocity(Vec3::ZERO);
+        assert_eq!(zero_splash, Vec3::new(0.0, 6.0, 0.0));
+
+        let fast_vec = Vec3::new(3.0, 5.0, -18.0);
+        assert_eq!(debris_launch_velocity(fast_vec), fast_vec);
+    }
+
+    #[test]
     fn wave59_keybindings_json_roundtrip_and_file_persistence() {
         let kb = KeyBindings {
             accelerate: KeyCode::ArrowUp,
@@ -13048,6 +13134,23 @@ mod tests {
         assert_eq!(parsed.fire, KeyCode::KeyF);
         assert_eq!(parsed.exit_enter, KeyCode::KeyE);
         assert_eq!(parsed.map, KeyCode::Tab);
+
+        // Retail bindings.def Numpad driving/combat keys round-trip cleanly.
+        let numpad_kb = KeyBindings {
+            accelerate: KeyCode::Numpad8,
+            brake: KeyCode::Numpad2,
+            steer_left: KeyCode::Numpad4,
+            steer_right: KeyCode::Numpad6,
+            cycle_weapon: KeyCode::NumpadEnter,
+            ..Default::default()
+        };
+        let mut parsed_np = KeyBindings::default();
+        parsed_np.apply_json(&numpad_kb.to_json());
+        assert_eq!(parsed_np.accelerate, KeyCode::Numpad8);
+        assert_eq!(parsed_np.brake, KeyCode::Numpad2);
+        assert_eq!(parsed_np.steer_left, KeyCode::Numpad4);
+        assert_eq!(parsed_np.steer_right, KeyCode::Numpad6);
+        assert_eq!(parsed_np.cycle_weapon, KeyCode::NumpadEnter);
 
         #[cfg(not(target_arch = "wasm32"))]
         {

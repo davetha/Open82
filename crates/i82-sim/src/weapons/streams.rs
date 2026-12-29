@@ -9,7 +9,7 @@ pub(crate) struct Emitters {
     pub(super) gun_rng: u32,
     pub(crate) laser_targets: Vec<(u32, Vec3)>,
     jets: Vec<Jet>,
-    flame_sights: Vec<(u32, String, Vec3)>,
+    flame_sights: Vec<(u32, String, Vec3, bool)>,
     trails: Vec<Trail>,
     paint: Vec<PaintStream>,
 }
@@ -39,6 +39,9 @@ impl Emitters {
     pub(crate) fn begin_tick(&mut self, dt: f32) {
         self.dt = dt;
         self.laser_targets.clear();
+        // Never differentiate across a gap in the controller samples.
+        self.flame_sights
+            .retain_mut(|(_, _, _, sampled)| std::mem::take(sampled));
         // Releasing the trigger drops the writer's reference. The actual
         // patches remain in the world until their own clock expires.
         self.trails.retain_mut(|t| std::mem::take(&mut t.held));
@@ -82,7 +85,11 @@ impl Emitters {
 
     // The retail flame effect is allocated even with the trigger
     // released (0x101aba57..abafb). Track its idle tip for AI tests.
-    pub(crate) fn flame_tip(&mut self, slot: &WeaponSlot, shooter: &VehicleState) -> Option<Vec3> {
+    pub(crate) fn flame_tip(
+        &mut self,
+        slot: &WeaponSlot,
+        shooter: &VehicleState,
+    ) -> Option<(Vec3, Vec3)> {
         let axis = slot.bore(shooter);
         let origin = shooter.position
             + shooter.rotation
@@ -94,13 +101,22 @@ impl Emitters {
         let sample = self
             .flame_sights
             .iter_mut()
-            .find(|(owner, mount, _)| *owner == shooter.id && *mount == slot.mount);
-        if let Some((_, _, tip)) = sample {
-            *tip = (*tip + goal) * 0.5;
-            Some(*tip)
+            .find(|(owner, mount, _, _)| *owner == shooter.id && *mount == slot.mount);
+        if let Some((_, _, tip, sampled)) = sample {
+            // 0x101abe55..0x101abf6f uses (+1a8 - +1e4) / frame time.
+            // Sample before copying the new endpoint to history.
+            let previous = *tip;
+            *tip = (previous + goal) * 0.5;
+            *sampled = true;
+            let velocity = if self.dt > 0. {
+                (*tip - previous) * self.dt.recip()
+            } else {
+                Vec3::ZERO
+            };
+            Some((*tip, velocity))
         } else {
             self.flame_sights
-                .push((shooter.id, slot.mount.clone(), goal));
+                .push((shooter.id, slot.mount.clone(), goal, true));
             None
         }
     }

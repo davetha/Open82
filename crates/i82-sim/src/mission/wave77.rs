@@ -283,7 +283,7 @@ fn wave77_t17_three_shooters() {
                 hits,
                 order.map(|i| (
                     sources[i],
-                    [2600., 1310.3234, 2600.][i],
+                    [2600., 1310.3235, 2600.][i],
                     Some(names[i]),
                     Some(teams[i])
                 ))
@@ -496,9 +496,7 @@ impl LandingLoads {
         }
         let mass = f64::from(v.spec.mass_kg);
         let weight = mass * 19.6;
-        let rate = |current: f32, last: f32, limit: f64| {
-            ((f64::from(current) - f64::from(last)) * 80.).clamp(-limit, limit)
-        };
+        let rate = |current: f32, last: f32| (f64::from(current) - f64::from(last)) * 80.;
         let mut wheel = 0.;
         for (i, c) in v.prev_wheel_comp.into_iter().enumerate() {
             if c <= 0. {
@@ -513,7 +511,7 @@ impl LandingLoads {
             } else {
                 1.
             };
-            wheel += ((k * f64::from(c) + damper * rate(c, self.wheels[i], 12.)) * scale)
+            wheel += ((k * f64::from(c) + damper * rate(c, self.wheels[i]).min(12.)) * scale)
                 .clamp(0., 4.5 * weight);
         }
         let mut roof = 0.;
@@ -523,7 +521,7 @@ impl LandingLoads {
             }
             assert!(d <= 2.);
             let k = 1.22 * weight;
-            roof += (k * f64::from(d) + 3. * (mass * k).sqrt() * rate(d, self.corners[i], 15.))
+            roof += (k * f64::from(d) + 3. * (mass * k).sqrt() * rate(d, self.corners[i]))
                 .clamp(0., 6. * weight);
         }
         self.wheels = v.prev_wheel_comp;

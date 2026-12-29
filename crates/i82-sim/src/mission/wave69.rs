@@ -208,7 +208,7 @@ fn wave69_bridge11_moving_convoy_and_delayed_break() {
     assert_released(&host, i);
     assert_eq!(breaks(&host), 1);
     let impact = host.world.breakables[bi].impact_velocity;
-    assert!(impact.y < 0. && host.world.sample_ground(center).height < center.y - 20.);
+    assert!(impact.y > 0. && host.world.sample_ground(center).height < center.y - 20.);
     // Integrate the impact tick on the peer, then delay delivery by 6 ticks.
     for t in 0..=6 {
         if t > 0 {

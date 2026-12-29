@@ -4831,10 +4831,14 @@ function wireUi() {
   });
   dom.ddResultChatForm?.addEventListener("submit", (e) => {
     e.preventDefault();
-    const text = dom.ddResultChatInput?.value?.trim();
-    if (!text) return;
+    const raw = dom.ddResultChatInput?.value?.trim();
+    if (!raw) return;
     if (shell.mpWs?.readyState === WebSocket.OPEN) {
-      shell.mpWs.send(JSON.stringify({ type: "chat", text, team_only: false }));
+      const isTeam = /^\/t\s+/i.test(raw);
+      const text = isTeam ? raw.replace(/^\/t\s+/i, "") : raw;
+      if (text) {
+        shell.mpWs.send(JSON.stringify({ type: "chat", text, channel: isTeam ? "team" : "all" }));
+      }
     }
     if (dom.ddResultChatInput) dom.ddResultChatInput.value = "";
   });

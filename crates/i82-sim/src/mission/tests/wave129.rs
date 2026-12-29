@@ -216,7 +216,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             assert_eq!(kills, [(225, 4, Some(1)), (302, 5, Some(1))]);
         }
         "t08" => {
-            assert!(kills.is_empty());
+            assert_eq!(kills, [(803, 4, Some(6)), (3173, 5, Some(6))]);
             assert_eq!(rt.globals[145], 4);
         }
         "t21" => {

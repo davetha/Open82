@@ -169,8 +169,8 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
         assert_eq!(sim.world.breakables[0].hp, 0.);
         match source {
             "ram" => assert!(first.z > 8.),
-            "direct" => assert_eq!(first, Vec3::Z * 80.),
-            "splash" => assert_eq!(first, -Vec3::Y * 30.),
+            "direct" => assert_eq!(first, -Vec3::Z),
+            "splash" => assert_eq!(first, Vec3::ZERO),
             "remote" => assert_eq!(first, Vec3::X * 8.),
             _ => assert_eq!(first, Vec3::ZERO),
         }

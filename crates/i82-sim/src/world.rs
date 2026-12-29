@@ -477,6 +477,8 @@ pub struct SimWorld {
     pub nav_mesh: Option<AimNavMesh>,
     pub box_colliders: Vec<SolidBoxCollider>,
     tower_effects: BTreeMap<u32, Vec3>,
+    // STRU actor origins differ from the centers of aggregate collision boxes.
+    prop_origins: BTreeMap<u32, Vec3>,
     pub(crate) breakable_boxes: BTreeMap<u32, Vec<SolidBoxCollider>>,
     pub(crate) bunker_colliders: BTreeMap<u32, SolidBoxCollider>,
     pub mesh_colliders: Vec<MeshCollider>,
@@ -1319,6 +1321,15 @@ impl SimWorld {
             nav_mesh,
             box_colliders,
             tower_effects,
+            prop_origins: breakables
+                .iter()
+                .map(|p| {
+                    (
+                        p.prop_id,
+                        Vec3::from_array(msa.objects[p.prop_id as usize].position),
+                    )
+                })
+                .collect(),
             breakable_boxes,
             bunker_colliders,
             mesh_colliders,
@@ -1970,13 +1981,29 @@ impl SimWorld {
         radius: f32,
         half_height: f32,
     ) -> Option<CollisionHit> {
-        Self::horizontal_in(
-            pos,
-            radius,
-            half_height,
-            self.mesh_colliders.iter(),
-            self.solid_boxes(),
-        )
+        self.vehicle_wall_hit(pos, radius, half_height)
+            .map(|(hit, _)| hit)
+    }
+
+    // Keep the winning placement with the normal. Looking it up from
+    // the displaced car position could hit a different adjacent panel.
+    pub(crate) fn vehicle_wall_hit(
+        &self,
+        pos: Vec3,
+        radius: f32,
+        half_height: f32,
+    ) -> Option<(CollisionHit, Option<u32>)> {
+        let boxes = self
+            .box_colliders
+            .iter()
+            .map(|b| (b, None))
+            .chain(
+                self.breakable_boxes
+                    .iter()
+                    .flat_map(|(&id, boxes)| boxes.iter().map(move |b| (b, Some(id)))),
+            )
+            .chain(self.bunker_colliders.values().map(|b| (b, None)));
+        Self::horizontal_in(pos, radius, half_height, self.mesh_colliders.iter(), boxes)
     }
 
     // The swept leaves already have time-dependent support planes.
@@ -1992,8 +2019,9 @@ impl SimWorld {
             radius,
             half_height,
             self.fixed_meshes(),
-            self.solid_boxes(),
+            self.solid_boxes().map(|b| (b, None)),
         )
+        .map(|(hit, _)| hit)
     }
 
     fn fixed_meshes(&self) -> impl Iterator<Item = &MeshCollider> {
@@ -2118,7 +2146,7 @@ impl SimWorld {
                 radius,
                 half_height,
                 meshes.iter().copied(),
-                boxes.iter().copied(),
+                boxes.iter().map(|&b| (b, None)),
             )
             .is_some()
             {
@@ -2153,11 +2181,11 @@ impl SimWorld {
         radius: f32,
         half_height: f32,
         meshes: impl Iterator<Item = &'a MeshCollider>,
-        boxes: impl Iterator<Item = &'a SolidBoxCollider>,
-    ) -> Option<CollisionHit> {
+        boxes: impl Iterator<Item = (&'a SolidBoxCollider, Option<u32>)>,
+    ) -> Option<(CollisionHit, Option<u32>)> {
         let mut best_push = Vec3::ZERO;
         let mut best_normal = Vec3::ZERO;
-        let mut hit = false;
+        let mut owner = None;
 
         let sphere_center = pos + Vec3::Y * half_height;
         let min_y = pos.y + 0.35;
@@ -2219,13 +2247,13 @@ impl SimWorld {
                     if push.length_squared() > best_push.length_squared() {
                         best_push = push;
                         best_normal = n;
-                        hit = true;
+                        owner = mc.prop_id;
                     }
                 }
             }
         }
 
-        for col in boxes {
+        for (col, id) in boxes {
             let dx = pos.x - col.center.x;
             let dz = pos.z - col.center.z;
             let max_r = col.bounding_radius_xz + radius;
@@ -2272,18 +2300,17 @@ impl SimWorld {
             if flat_push.length_squared() > best_push.length_squared() {
                 best_push = flat_push;
                 best_normal = Vec3::new(world_n.x, 0.0, world_n.z).normalize_or(Vec3::X);
-                hit = true;
+                owner = id;
             }
         }
 
-        if hit {
-            Some(CollisionHit {
+        (best_push != Vec3::ZERO).then_some((
+            CollisionHit {
                 push_out: best_push,
                 normal: best_normal,
-            })
-        } else {
-            None
-        }
+            },
+            owner,
+        ))
     }
 
     fn solid_boxes(&self) -> impl Iterator<Item = &SolidBoxCollider> {
@@ -2507,6 +2534,34 @@ impl SimWorld {
         }
     }
 
+    // 0x10079c02..8f tests the actor origin. Only a direct ray uses
+    // the nearest face. +0x18 of the damage call receives a zero vector.
+    pub(crate) fn blast_props(
+        &mut self,
+        pos: Vec3,
+        class: crate::WeaponClass,
+        damage: f32,
+        radius: f32,
+        exclude: Option<u32>,
+        events: &mut Vec<crate::SimEvent>,
+    ) {
+        for i in 0..self.breakables.len() {
+            let prop = &self.breakables[i];
+            if prop.broken || Some(prop.prop_id) == exclude {
+                continue;
+            }
+            let origin = self
+                .prop_origins
+                .get(&prop.prop_id)
+                .copied()
+                .unwrap_or(prop.center);
+            let factor = crate::weapons::blast_factor(class, origin.distance_squared(pos), radius);
+            self.damage_prop(i, damage * factor, Vec3::ZERO, events);
+        }
+    }
+
+    // Standalone proximity query used by damage_breakables_near. Its
+    // radius measures clearance from geometry, unlike actor explosions.
     pub(crate) fn damage_props(
         &mut self,
         pos: Vec3,

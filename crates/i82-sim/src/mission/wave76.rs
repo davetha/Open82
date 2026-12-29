@@ -210,9 +210,9 @@ fn wave76_shared_victim() {
             // hit alone can exhaust the 3000 points of armor and internal HP.
             let mut order = [(first, groove, "Groove", 1), (second, guard, "Bronco1", 2)];
             let mut damage = if splash_first {
-                [1309.9302, 2600.]
+                [1309.9303, 2600.]
             } else {
-                [2600., 1310.3234]
+                [2600., 1310.3235]
             };
             if reverse {
                 sim.projectiles.reverse();
@@ -273,7 +273,7 @@ fn wave76_shared_victim() {
             );
             assert_eq!(
                 hits[0].0 + hits[1].0,
-                if splash_first { 3909.9302 } else { 3910.3232 }
+                if splash_first { 3909.9302 } else { 3910.3235 }
             );
             assert_eq!(deaths, [(Some(order[1].2), Some(order[1].3))]);
             assert!(sim.vehicles[victim].destroyed && !sim.vehicles[0].destroyed);

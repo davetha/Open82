@@ -613,7 +613,7 @@ fn wave75_delayed_splash() {
             hits,
             [
                 (sim.vehicles[0].id, 2600.),
-                (sim.vehicles[player].id, 1309.9302),
+                (sim.vehicles[player].id, 1309.9303),
                 (sim.vehicles[0].id, 1788.8889)
             ]
         );
