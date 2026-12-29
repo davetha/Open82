@@ -1739,6 +1739,7 @@ impl SimSession {
         self.next_id += 1;
         let gy = self.world.sample_ground(position + Vec3::Y * 1.5).height;
         self.hazards.push(Hazard {
+            fire_strip: None,
             mine_sensor_is_driver: false,
             source_driver: None,
             id,
@@ -2892,6 +2893,30 @@ impl SimSession {
         }
         self.sim_time += dt;
         self.emitters.begin_tick(dt);
+        // 0x101a4a0d scans the actor list, independently of target lock.
+        // Capture current centers before any vehicle integrates this step.
+        if self
+            .vehicle_weapons
+            .iter()
+            .flatten()
+            .any(|w| w.class == WeaponClass::Laser && !w.turreted)
+        {
+            let targets = &mut self.emitters.laser_targets;
+            targets.extend(
+                self.vehicles
+                    .iter()
+                    .filter(|v| v.is_active())
+                    .map(weapons::laser_target),
+            );
+            if self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0. {
+                targets.push((u32::MAX, self.pedestrian.position));
+            }
+            targets.extend(
+                self.remote_pedestrians
+                    .iter()
+                    .map(|p| (p.peer_id, p.position)),
+            );
+        }
         self.events.clear();
         for veh in &mut self.vehicles {
             veh.init_controller(&mut self.effects_rng);
@@ -3011,19 +3036,7 @@ impl SimSession {
             };
             for w in wlist {
                 w.step_cooldown(dt);
-                if w.turreted
-                    && shooter.spec.is_hidden()
-                    && let Some(target) = tgt_ref
-                {
-                    // The standard turret solver assumes a muzzle 1.55 m up.
-                    // Offset the target by the difference for the arm/chest guns.
-                    let mut adjusted = target.clone();
-                    let gun = shooter.spec.mount_local(&w.mount, true);
-                    adjusted.position += Vec3::Y * 1.55 - shooter.rotation * gun;
-                    weapons::step_turret_slew(w, shooter, Some(&adjusted), dt);
-                } else {
-                    weapons::step_turret_slew(w, shooter, tgt_ref, dt);
-                }
+                weapons::step_turret_slew(w, shooter, tgt_ref, dt);
             }
         }
         for slist in &mut self.vehicle_specials {
@@ -3820,6 +3833,34 @@ impl SimSession {
                 return None;
             }
             let p_end = beam_end.unwrap_or_else(|| shot.position_after(dt));
+            if shot.class == WeaponClass::Laser {
+                let local = (self.player_control == ControlMode::OnFoot
+                    && self.pedestrian.health > 0.
+                    && shot.owner_vehicle_id != local_vid_for_ped)
+                    .then_some((None, self.pedestrian.position));
+                let peers = self
+                    .remote_pedestrians
+                    .iter()
+                    .filter(|p| p.peer_id != shot.owner_vehicle_id)
+                    .map(|p| (Some(p.peer_id), p.position));
+                let (position, peer) =
+                    weapons::beam_pedestrian(p_start, p_end, local.into_iter().chain(peers))?;
+                if !shot.cosmetic {
+                    if let Some(target_id) = peer {
+                        events.push(SimEvent::VehicleHit {
+                            target_id,
+                            attacker_id: shot.owner_vehicle_id,
+                            damage: shot.damage,
+                            position,
+                            weapon_class: shot.class,
+                        });
+                    } else {
+                        ped_dmg_total += ped_hit(shot.damage);
+                        ped_last_attacker = Some(shot.owner_vehicle_id);
+                    }
+                }
+                return Some((position, peer.is_none()));
+            }
             let seg = p_end - p_start;
             let seg_len_sq = seg.length_squared();
             let closest_on_seg = |target: Vec3| -> Vec3 {
@@ -3945,15 +3986,9 @@ impl SimSession {
 
             // PEDO calls its death slot directly for a patch contact
             // (0x100955db..0x100955fa), bypassing status and HP scaling.
-            for h in &self.hazards {
-                if h.kind == HazardKind::FirePatch
-                    && !h.cosmetic
-                    && h.arm_delay <= 0.0
-                    && h.position.distance_squared(ped_pos) < h.radius * h.radius
-                {
-                    ped_dmg = self.pedestrian.health;
-                    attacker_for_ped = Some(h.owner_vehicle_id);
-                }
+            if let Some(h) = weapons::fire_contact(&self.hazards, ped_pos) {
+                ped_dmg = self.pedestrian.health;
+                attacker_for_ped = Some(h.owner_vehicle_id);
             }
 
             for v in &mut self.vehicles {
@@ -3973,7 +4008,7 @@ impl SimSession {
                             position: ped_pos,
                         }
                     } else {
-                        SimEvent::PedestrianRammed { position: ped_pos }
+                        self.world.pedestrian_impact(ped_pos)
                     });
                     if damage > 0. {
                         ped_dmg += damage;
@@ -6117,6 +6152,7 @@ mod tests {
 
         // W-4: Expiring proximity mine detonates with Explosion event
         sim.hazards.push(Hazard {
+            fire_strip: None,
             mine_sensor_is_driver: false,
             source_driver: None,
             id: 777,
@@ -8197,6 +8233,7 @@ mod tests {
         sim.vehicles[0].threats.oil_slick_timer = 0.0;
         sim.hazards.clear();
         sim.hazards.push(Hazard {
+            fire_strip: None,
             mine_sensor_is_driver: false,
             source_driver: None,
             id: 7001,

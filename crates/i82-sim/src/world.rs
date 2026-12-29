@@ -1,4 +1,7 @@
+mod surfaces;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+pub use surfaces::SurfaceQuality;
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 use i82_formats::aim::AimNavMesh;
@@ -39,6 +42,8 @@ impl Default for GroundContact {
 
 #[derive(Debug, Clone)]
 pub struct MeshTri {
+    /// SBX texture quality at 0x1013df48. Wheels still read terrain/road.
+    pub surface: Option<Arc<SurfaceQuality>>,
     pub a: Vec3,
     pub b: Vec3,
     pub c: Vec3,
@@ -226,34 +231,19 @@ struct Material {
 // index the world's surface names separately from the MRM texture slots.
 fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], Material)> {
     let mut records = Vec::new();
-    for block in text
-        .split('}')
-        .filter_map(|b| b.split_once('{').map(|(_, body)| body))
+    for SurfaceQuality {
+        id,
+        friction,
+        resistance,
+        damage,
+        audio,
+        ..
+    } in surfaces::qualities(text)
     {
-        let mut id = None;
-        let mut friction = None;
-        let mut resistance = None;
-        let mut damage = 0.0;
-        let mut audio = "Concrete";
-        for (key, value) in block.lines().filter_map(|line| line.split_once(':')) {
-            let value = value.trim().trim_matches('"');
-            match key.trim().to_ascii_lowercase().as_str() {
-                "id" => id = value.as_bytes().first_chunk::<2>().copied(),
-                "friction" => friction = value.parse::<f32>().ok(),
-                "rolling_resistance" => resistance = value.parse::<f32>().ok(),
-                "damage" => damage = value.parse().unwrap_or(0.0),
-                "surface_audio_type" => audio = value,
-                _ => {}
-            }
-        }
-        let (Some(mut id), Some(friction), Some(resistance)) = (id, friction, resistance) else {
-            continue;
-        };
-        id.make_ascii_uppercase();
-        let name = match audio {
+        let name = match audio.as_str() {
             "Concrete" => "Paved-Road",
             "Dirt" => "Packed-Dirt",
-            _ => audio,
+            _ => audio.as_str(),
         };
         let audio_index = surfaces
             .iter()
@@ -450,6 +440,9 @@ impl WeatherState {
 
 #[cfg_attr(test, derive(Clone))]
 pub struct SimWorld {
+    entity_audio: surfaces::EntityAudio,
+    prop_audio: HashMap<u32, String>,
+    box_props: Vec<u32>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
     pub level_name: String,
@@ -587,6 +580,7 @@ pub(crate) fn make_mesh_collider(
 #[allow(clippy::type_complexity)]
 fn extract_mesh_tris_and_coll_boxes(
     model: &SbxModel,
+    qualities: &[Arc<SurfaceQuality>],
     world_pos: Vec3,
     world_rot: Quat,
     extract_tris: bool,
@@ -604,6 +598,11 @@ fn extract_mesh_tris_and_coll_boxes(
     let mut wall_tris: Vec<MeshTri> = Vec::new();
     let mut leaf_floor_tris: Vec<MeshTri> = Vec::new();
     let mut leaf_wall_tris: Vec<MeshTri> = Vec::new();
+    let materials: Vec<_> = model
+        .materials
+        .iter()
+        .map(|m| surfaces::object_quality(qualities, m.texture_name.as_deref()))
+        .collect();
     let has_lod1 = model.find_node("H_LOD1").is_some();
     let world_mat = Mat4::from_rotation_translation(world_rot, world_pos);
 
@@ -690,6 +689,10 @@ fn extract_mesh_tris_and_coll_boxes(
                 }
                 let n = raw_n.normalize();
                 let tri = MeshTri {
+                    surface: materials
+                        .get(face.material_index as usize)
+                        .cloned()
+                        .flatten(),
                     a,
                     b,
                     c,
@@ -776,6 +779,20 @@ impl SimWorld {
         let mut stf_cache: HashMap<String, Option<ObjectDef>> = HashMap::new();
         let mut sbx_cache: HashMap<String, Option<SbxModel>> = HashMap::new();
 
+        let qualities = vfs
+            .read_bytes("ldm_sq.def")
+            .map(|b| {
+                surfaces::qualities(&decode_i82_text(&b))
+                    .map(Arc::new)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let entity_audio = vfs
+            .read_bytes("entaudio.def")
+            .map(|b| surfaces::EntityAudio::parse(&decode_i82_text(&b)))
+            .unwrap_or_default();
+        let mut prop_audio = HashMap::new();
+        let mut box_props = Vec::new();
         let mut box_colliders = Vec::new();
         let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
@@ -855,6 +872,9 @@ impl SimWorld {
                 continue;
             };
 
+            if let Some(name) = &stf_def.entity.surface_audio_type {
+                prop_audio.insert(placement_idx as u32, name.to_ascii_lowercase());
+            }
             let Some(geom) = stf_def.entity.geometry_files.first() else {
                 continue;
             };
@@ -908,7 +928,7 @@ impl SimWorld {
 
             if stf_def.window || stf_def.breakaway {
                 let (boxes, _, _, _, _) =
-                    extract_mesh_tris_and_coll_boxes(&model, pos, rot, false, false);
+                    extract_mesh_tris_and_coll_boxes(&model, &[], pos, rot, false, false);
                 let mut min_p = Vec3::splat(f32::INFINITY);
                 let mut max_p = Vec3::splat(f32::NEG_INFINITY);
                 for (lc, he) in &boxes {
@@ -1016,6 +1036,7 @@ impl SimWorld {
             let (boxes, floor_tris, wall_tris, leaf_floor_tris, leaf_wall_tris) =
                 extract_mesh_tris_and_coll_boxes(
                     &model,
+                    &qualities,
                     pos,
                     rot,
                     use_mesh_collision,
@@ -1149,6 +1170,7 @@ impl SimWorld {
             let destination = if stf_def.destructible || stf_def.explodes {
                 breakable_boxes.entry(placement_idx as u32).or_default()
             } else {
+                box_props.extend(std::iter::repeat_n(placement_idx as u32, boxes.len()));
                 &mut box_colliders
             };
             for (local_center, half_extents) in boxes {
@@ -1239,6 +1261,9 @@ impl SimWorld {
         }
 
         Self {
+            prop_audio,
+            box_props,
+            entity_audio,
             texture_materials,
             road_tiles,
             level_name: level_str,
@@ -1628,20 +1653,32 @@ impl SimWorld {
     // 0x100ea910 mode 2. A finite segment can cross a thin wall,
     // hit the underside of a bridge or start inside a solid.
     pub(crate) fn solid_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        self.solid_ray_except(from, to, None)
+        self.solid_ray_except(from, to, None).map(|h| h.0)
     }
 
-    fn solid_ray_except(&self, from: Vec3, to: Vec3, owner: Option<u32>) -> Option<f32> {
+    fn solid_ray_except(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        owner: Option<u32>,
+    ) -> Option<(f32, Option<u32>)> {
         let delta = to - from;
         let mut first = f32::INFINITY;
-        for b in self
+        let mut prop = None;
+        for (b, id) in self
             .box_colliders
             .iter()
-            .chain(self.breakable_boxes.values().flatten())
+            .enumerate()
+            .map(|(i, b)| (b, self.box_props.get(i).copied()))
+            .chain(
+                self.breakable_boxes
+                    .iter()
+                    .flat_map(|(&id, boxes)| boxes.iter().map(move |b| (b, Some(id)))),
+            )
             .chain(
                 self.bunker_colliders
                     .iter()
-                    .filter_map(|(&id, b)| (Some(id) != owner).then_some(b)),
+                    .filter_map(|(&id, b)| (Some(id) != owner).then_some((b, None))),
             )
         {
             if let Some((lo, hi)) = box_interval(
@@ -1650,8 +1687,10 @@ impl SimWorld {
                 b.half_extents,
             ) && lo <= 1.
                 && hi >= 0.
+                && lo.max(0.) < first
             {
-                first = first.min(lo.max(0.));
+                first = lo.max(0.);
+                prop = id;
             }
         }
         let lo = from.min(to);
@@ -1681,18 +1720,29 @@ impl SimWorld {
                     < 1e-6
                 {
                     first = t;
+                    prop = mesh.prop_id;
                 }
             }
         }
-        first.is_finite().then_some(first)
+        first.is_finite().then_some((first, prop))
     }
 
     pub(crate) fn weapon_ray_fraction(&self, from: Vec3, to: Vec3, owner: u32) -> Option<f32> {
+        self.weapon_contact(from, to, owner).map(|h| h.0)
+    }
+
+    pub(crate) fn weapon_contact(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        owner: u32,
+    ) -> Option<(f32, Option<u32>)> {
         let mut first = self.solid_ray_except(from, to, Some(owner));
         let delta = to - from;
-        if let Some(p) = self.breakaway_hit(from, to) {
-            let t = (p - from).dot(delta) / delta.length_squared().max(f32::EPSILON);
-            first = Some(t.min(first.unwrap_or(1.)));
+        if let Some((t, id)) = self.breakaway_contact(from, to)
+            && first.is_none_or(|h| t < h.0)
+        {
+            first = Some((t, Some(id)));
         }
         // Retail MRM tiles have two 16 m cells per axis. Between cell edges
         // and diagonals, the height difference along the ray is linear.
@@ -1702,9 +1752,9 @@ impl SimWorld {
             p.y <= self.terrain.sample_height(p.x, p.z).unwrap_or_default()
         };
         if below(0.) {
-            return Some(0.);
+            return Some((0., None));
         }
-        let mut hi = first.unwrap_or(1.);
+        let mut hi = first.map_or(1., |h| h.0);
         let mut terrain_hit = below(hi);
         let x = from.x - self.terrain.bounds.x0 as f32;
         let z = from.z - self.terrain.bounds.z0 as f32;
@@ -1743,7 +1793,7 @@ impl SimWorld {
                 lo = mid;
             }
         }
-        Some(hi)
+        Some((hi, None))
     }
 
     // A roof approaching a polygon from below must meet its underside. Keep
@@ -2197,6 +2247,11 @@ impl SimWorld {
     // Windows and breakaways have no solid collider. Sweep the shot through
     // their local bounds so a fast bullet cannot pass between tick samples.
     pub(crate) fn breakaway_hit(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
+        self.breakaway_contact(from, to)
+            .map(|(t, _)| from.lerp(to, t))
+    }
+
+    fn breakaway_contact(&self, from: Vec3, to: Vec3) -> Option<(f32, u32)> {
         let delta = to - from;
         let reach = delta.xz().length();
         self.breakables
@@ -2214,10 +2269,9 @@ impl SimWorld {
                     p.inv_rotation * delta,
                     p.half_extents,
                 )?;
-                (exit >= 0. && enter <= 1.).then_some(enter.max(0.))
+                (exit >= 0. && enter <= 1.).then_some((enter.max(0.), p.prop_id))
             })
-            .min_by(f32::total_cmp)
-            .map(|t| from.lerp(to, t))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     pub fn damage_breakables_near(
@@ -2292,6 +2346,42 @@ impl SimWorld {
         }
     }
 
+    pub(crate) fn damage_laser_prop(
+        &mut self,
+        id: u32,
+        damage: f32,
+        impulse: Vec3,
+        events: &mut Vec<crate::SimEvent>,
+    ) {
+        if let Some(i) = self
+            .breakables
+            .iter()
+            .position(|p| p.prop_id == id && !p.broken)
+        {
+            self.damage_prop(i, damage, impulse, events);
+        }
+    }
+
+    fn damage_prop(
+        &mut self,
+        i: usize,
+        amount: f32,
+        impulse: Vec3,
+        events: &mut Vec<crate::SimEvent>,
+    ) -> bool {
+        // 0x100794ed adds 1.5 * 2^52 before the integer dispatch.
+        let amount = amount.round_ties_even();
+        if amount <= 0. {
+            return false;
+        }
+        if self.breakables[i].hp > amount {
+            self.breakables[i].hp -= amount;
+            false
+        } else {
+            self.break_prop(i, impulse, events).is_some()
+        }
+    }
+
     pub(crate) fn damage_props(
         &mut self,
         pos: Vec3,
@@ -2313,14 +2403,7 @@ impl SimWorld {
             } else {
                 damage * crate::weapons::quadratic_splash_falloff(distance, splash_radius)
             };
-            // 0x100794ed adds 1.5 * 2^52 before the integer dispatch.
-            let amount = amount.round_ties_even();
-            if amount <= 0. {
-                continue;
-            }
-            if prop.hp > amount {
-                self.breakables[i].hp -= amount;
-            } else if self.break_prop(i, impact_vel, events).is_some() {
+            if self.damage_prop(i, amount, impact_vel, events) {
                 broken.push(i);
             }
         }

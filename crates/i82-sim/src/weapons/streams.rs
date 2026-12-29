@@ -7,6 +7,7 @@ use glam::Vec3;
 pub(crate) struct Emitters {
     pub(super) dt: f32,
     pub(super) gun_rng: u32,
+    pub(crate) laser_targets: Vec<(u32, Vec3)>,
     jets: Vec<Jet>,
     trails: Vec<Trail>,
     paint: Vec<PaintStream>,
@@ -17,6 +18,7 @@ impl Default for Emitters {
         Self {
             dt: crate::FIXED_DT,
             gun_rng: RETAIL_SEED,
+            laser_targets: vec![],
             jets: vec![],
             trails: vec![],
             paint: vec![],
@@ -24,9 +26,17 @@ impl Default for Emitters {
     }
 }
 
+pub(super) struct StripRows<'a> {
+    pub centers: Vec<Vec3>,
+    pub first_id: u64,
+    pub life: f32,
+    pub previous: Option<&'a Hazard>,
+}
+
 impl Emitters {
     pub(crate) fn begin_tick(&mut self, dt: f32) {
         self.dt = dt;
+        self.laser_targets.clear();
         // Releasing the trigger drops the writer's reference. The actual
         // patches remain in the world until their own clock expires.
         self.trails.retain_mut(|t| std::mem::take(&mut t.held));
@@ -117,14 +127,14 @@ impl Emitters {
         }
     }
 
-    pub(super) fn lay(
+    pub(super) fn lay<'a>(
         &mut self,
         slot: &WeaponSlot,
         shooter: &VehicleState,
         world: &SimWorld,
-        hazards: &[Hazard],
+        hazards: &'a [Hazard],
         next_id: u64,
-    ) -> (Vec<Vec3>, f32) {
+    ) -> StripRows<'a> {
         let outlet = drop_mount(shooter, slot) - shooter.forward() * 0.5;
         // A transverse pair of terrain samples forms one row of the strip.
         let row = |point| {
@@ -136,22 +146,29 @@ impl Emitters {
             .trails
             .iter_mut()
             .find(|t| t.owner == shooter.id && t.mount == slot.mount && t.class == slot.class);
+        let mut previous = None;
         if let Some(t) = active {
             t.held = true;
-            if let Some(first) = hazards.iter().find(|h| h.id == t.first)
+            previous = hazards.iter().find(|h| h.id == t.first);
+            if let Some(first) = previous
                 && first.remaining_life >= 10.
                 && t.rows < 16
             {
                 // 0x101a8b2e / 0x101b9621. Only one new row per update,
                 // even if the car has travelled several row widths.
-                if t.last.distance_squared(outlet) < 3.61 {
-                    return (vec![], first.remaining_life);
+                let mut centers = Vec::new();
+                if t.last.distance_squared(outlet) >= 3.61 {
+                    let next = row(outlet);
+                    centers.push((t.last + next) * 0.5);
+                    t.last = next;
+                    t.rows += 1;
                 }
-                let next = row(outlet);
-                let center = (t.last + next) * 0.5;
-                t.last = next;
-                t.rows += 1;
-                return (vec![center], first.remaining_life);
+                return StripRows {
+                    centers,
+                    first_id: t.first,
+                    life: first.remaining_life,
+                    previous,
+                };
             }
             t.held = false;
         }
@@ -171,7 +188,12 @@ impl Emitters {
             last: c,
             rows: 3,
         });
-        (vec![(a + b) * 0.5, (b + c) * 0.5], 15.)
+        StripRows {
+            centers: vec![(a + b) * 0.5, (b + c) * 0.5],
+            first_id: next_id,
+            life: 15.,
+            previous,
+        }
     }
 }
 

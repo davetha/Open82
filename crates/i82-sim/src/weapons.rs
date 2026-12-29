@@ -910,6 +910,10 @@ pub struct Hazard {
     /// instead of the chassis. Live drops and older records exclude the chassis.
     #[serde(default)]
     pub mine_sensor_is_driver: bool,
+    /// First center of the strip. Appending a row does not move the
+    /// strip to the head of the retail fire list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_strip: Option<u64>,
     /// Damage ACTR retained independently of the sensor.
     #[serde(default)]
     pub source_driver: Option<String>,
@@ -921,6 +925,20 @@ pub struct Hazard {
     pub arm_delay: f32,
     #[serde(default)]
     pub cosmetic: bool,
+}
+
+// 0x101a8526 -> 0x101aafd0 inserts at the head. 0x101a7396..0x101a73c0
+// returns just the first contacting strip. Keep legacy ties in input order.
+pub(crate) fn fire_contact(hazards: &[Hazard], position: Vec3) -> Option<&Hazard> {
+    hazards
+        .iter()
+        .filter(|h| {
+            h.kind == HazardKind::FirePatch
+                && !h.cosmetic
+                && h.arm_delay <= 0.
+                && position.distance_squared(h.position) < h.radius * h.radius
+        })
+        .min_by_key(|h| std::cmp::Reverse(h.fire_strip))
 }
 
 impl Hazard {
@@ -1093,28 +1111,32 @@ pub fn step_turret_slew(
     if !slot.turreted || !dt.is_finite() || dt <= 0. {
         return;
     }
-    const MIN_PITCH: f32 = -0.261_799_4;
-    const MAX_PITCH: f32 = std::f32::consts::FRAC_PI_4;
+    // 0x101c8421 / 0x101c8426 pass these exact single-precision limits.
+    const MIN_PITCH: f32 = f32::from_bits(0xbe86_0a90);
+    const MAX_PITCH: f32 = f32::from_bits(0x3f49_0fd9);
 
-    let (des_yaw, des_pitch) = if let Some(tgt) = target
-        && tgt.is_active()
-    {
-        let to_tgt_world = (tgt.position + Vec3::Y * 0.9) - (shooter.position + Vec3::Y * 1.55);
-        let local = (shooter.rotation.inverse() * to_tgt_world).normalize_or(Vec3::Z);
-        let y = local.x.atan2(local.z);
-        let p = local.y.clamp(-1.0, 1.0).asin().clamp(MIN_PITCH, MAX_PITCH);
-        (y, p)
+    // 0x100898c9..0x100899ab transforms the target's +0x5c center
+    // into the current turret frame. Use the hull center and mount dummy
+    // as proxies for the retail bounding sphere and turret pivot.
+    let (dy, dp) = if let Some(tgt) = target.filter(|t| t.is_active()) {
+        let center = tgt.hull_center();
+        let pivot = shooter.spec.mount_local(&slot.mount, true);
+        let direction = shooter.rotation.inverse() * (center - shooter.position) - pivot;
+        let local = (glam::Quat::from_rotation_x(slot.turret_pitch)
+            * glam::Quat::from_rotation_y(-slot.turret_yaw)
+            * direction)
+            .normalize_or_zero();
+        // 0x100899ab..0x100899bf skips the aligned cone. The DLL
+        // limits pitch by the normalized vertical component itself
+        // (0x10089a46..0x10089a7b), before adding to the current pitch.
+        if 1. - local.z <= 1e-5 {
+            return;
+        }
+        (local.x.atan2(local.z), local.y)
     } else {
-        (0.0, 0.0)
+        (-slot.turret_yaw, -slot.turret_pitch)
     };
 
-    let mut dy = des_yaw - slot.turret_yaw;
-    while dy > std::f32::consts::PI {
-        dy -= std::f32::consts::TAU;
-    }
-    while dy < -std::f32::consts::PI {
-        dy += std::f32::consts::TAU;
-    }
     let max_dy = slot.yaw_rate.max(0.) * dt;
     slot.turret_yaw += dy.clamp(-max_dy, max_dy);
     while slot.turret_yaw > std::f32::consts::PI {
@@ -1124,7 +1146,6 @@ pub fn step_turret_slew(
         slot.turret_yaw += std::f32::consts::TAU;
     }
 
-    let dp = des_pitch - slot.turret_pitch;
     let max_dp = slot.pitch_rate.max(0.) * dt;
     slot.turret_pitch = (slot.turret_pitch + dp.clamp(-max_dp, max_dp)).clamp(MIN_PITCH, MAX_PITCH);
 }
@@ -1215,6 +1236,16 @@ impl Emitters {
             return false;
         }
         if slot.cooldown > 0. {
+            // 0x101b1c63..0x101b1d0d calls the local empty-cue handler
+            // only after the first half second of an uplink recharge.
+            if slot.class == WeaponClass::OrbitalUplink
+                && shooter.is_player
+                && slot.cooldown < 1. / slot.fire_rate - 0.5
+            {
+                events.push(SimEvent::WeaponEmptyClick {
+                    vehicle_id: shooter.id,
+                });
+            }
             return false;
         }
         let mut paint_count = 0;
@@ -1289,34 +1320,41 @@ impl Emitters {
                 };
                 let is_pop = slot.class == WeaponClass::DropperPopUpMine;
                 let damage = slot.damage;
-                let (positions, life, radius) = if kind == HazardKind::ProximityMine {
-                    // 0x101b67c0..0x101b6814. The transform is projected
-                    // straight down once. No rear kick, flight or bounce.
-                    let p = drop_mount(shooter, slot);
-                    (
-                        vec![p.with_y(world.sample_ground(p).height)],
-                        if is_pop { POP_UP_LIFE } else { 10. },
-                        if is_pop { POP_UP_RADIUS } else { 3. },
-                    )
+                let (positions, life, radius, first, fire_strip) =
+                    if kind == HazardKind::ProximityMine {
+                        // 0x101b67c0..0x101b6814. The transform is projected
+                        // straight down once. No rear kick, flight or bounce.
+                        let p = drop_mount(shooter, slot);
+                        (
+                            vec![p.with_y(world.sample_ground(p).height)],
+                            if is_pop { POP_UP_LIFE } else { 10. },
+                            if is_pop { POP_UP_RADIUS } else { 3. },
+                            None,
+                            None,
+                        )
+                    } else {
+                        let rows = self.lay(slot, shooter, world, hazards, *next_id);
+                        let strip = (kind == HazardKind::FirePatch).then_some(rows.first_id);
+                        (rows.centers, rows.life, 1.5, rows.previous, strip)
+                    };
+                // 0x101a84ea retains the driver on the strip, including
+                // across driver changes. Rollover copies it at 0x101a893d.
+                let source_driver = if let Some(h) = first {
+                    h.source_driver.clone()
+                } else if !shooter.occupied || kind == HazardKind::OilSlick {
+                    None
+                } else if shooter.is_player {
+                    Some("USER".to_owned())
                 } else {
-                    let (points, life) = self.lay(slot, shooter, world, hazards, *next_id);
-                    (points, life, 1.5)
+                    shooter.mission_driver.clone()
                 };
                 for drop_pos in positions {
                     let id = *next_id;
                     *next_id += 1;
-                    // 0x101b48ad / 0x101b69c7 -> 0x1004c600. Capture
-                    // identity now, but read its controller at damage time.
-                    let source_driver = if !shooter.occupied || kind == HazardKind::OilSlick {
-                        None
-                    } else if shooter.is_player {
-                        Some("USER".to_owned())
-                    } else {
-                        shooter.mission_driver.clone()
-                    };
                     hazards.push(Hazard {
+                        fire_strip,
                         mine_sensor_is_driver: false,
-                        source_driver,
+                        source_driver: source_driver.clone(),
                         id,
                         owner_vehicle_id: shooter.id,
                         kind,
@@ -1398,7 +1436,22 @@ impl Emitters {
                 *next_id += 1;
                 spawned_proj_id = Some(id);
                 let ray = if slot.class == WeaponClass::Laser {
-                    aim_dir * 100.
+                    let axis = if slot.turreted {
+                        aim_dir
+                    } else {
+                        // The standalone weapon API supplies only one candidate.
+                        let fallback = target
+                            .filter(|v| self.laser_targets.is_empty() && v.is_active())
+                            .map(laser_target);
+                        assisted_laser(
+                            muzzle,
+                            aim_dir,
+                            shooter.up(),
+                            shooter.id,
+                            self.laser_targets.iter().copied().chain(fallback),
+                        )
+                    };
+                    axis * 100.
                 } else {
                     self.jet(slot, shooter, id, muzzle, aim_dir)
                 };
@@ -1558,6 +1611,46 @@ pub(crate) const LARS_DELAY: f32 =
 
 pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
 
+pub(crate) fn laser_target(car: &VehicleState) -> (u32, Vec3) {
+    (car.id, car.hull_center())
+}
+
+// 0x101a49a2 skips this entire search for the turret. Candidates are
+// scored in the firing frame before any obstruction test or range clip.
+fn assisted_laser(
+    origin: Vec3,
+    bore: Vec3,
+    up: Vec3,
+    owner: u32,
+    candidates: impl Iterator<Item = (u32, Vec3)>,
+) -> Vec3 {
+    let right = up.cross(bore);
+    let mut best = 1.;
+    let mut axis = bore;
+    for (id, center) in candidates {
+        let offset = center - origin;
+        let d2 = offset.length_squared();
+        let forward = bore.dot(offset);
+        if id == owner
+            || !(0.001..=22_500.).contains(&d2)
+            || forward < 0.
+            || forward * forward < 0.5 * d2
+        {
+            continue;
+        }
+        let x = right.dot(offset);
+        let y = up.dot(offset);
+        // 0x101a4d3b..0x101a4dad accepts equal scores, so later
+        // candidates win ties. 0x101a4f4c lifts VHCL and PEDO in world Y.
+        let score = (57.7 * x * x + 3. * y * y) / (forward * forward);
+        if score <= best {
+            best = score;
+            axis = offset * (1. - score) + bore * (score * d2.sqrt()) + Vec3::Y * 0.6;
+        }
+    }
+    axis.normalize_or(bore)
+}
+
 // The mode-2 weapons share a finite, first-contact segment.
 // Test in each car's local frame so a parallel near miss is not a hit.
 pub(crate) fn weapon_ray(
@@ -1567,24 +1660,73 @@ pub(crate) fn weapon_ray(
     from: Vec3,
     to: Vec3,
 ) -> Option<(Vec3, Option<usize>)> {
+    trace_weapon(world, vehicles, owner, from, to).map(|h| (h.point, h.vehicle))
+}
+
+struct RayHit {
+    point: Vec3,
+    vehicle: Option<usize>,
+    prop: Option<u32>,
+}
+
+fn trace_weapon(
+    world: &SimWorld,
+    vehicles: &[VehicleState],
+    owner: u32,
+    from: Vec3,
+    to: Vec3,
+) -> Option<RayHit> {
     let delta = to - from;
     if delta.length_squared() < 1e-12 {
         return None;
     }
     let mut first = world
-        .weapon_ray_fraction(from, to, owner)
-        .map(|t| (t, None));
+        .weapon_contact(from, to, owner)
+        .map(|(t, id)| (t, None, id));
     for (i, car) in vehicles.iter().enumerate() {
         if car.id == owner || !car.is_active() {
             continue;
         }
         if let Some(enter) = car.hull_intersection(from, delta)
-            && first.is_none_or(|(t, _)| enter < t)
+            && first.is_none_or(|(t, _, _)| enter < t)
         {
-            first = Some((enter, Some(i)));
+            first = Some((enter, Some(i), None));
         }
     }
-    first.map(|(t, actor)| (from + delta * t, actor))
+    first.map(|(t, vehicle, prop)| RayHit {
+        point: from + delta * t,
+        vehicle,
+        prop,
+    })
+}
+
+// 0x100ec075..0x100ec085 keeps only a strictly earlier intersection.
+// The pedestrian sphere remains a proxy for retail actor geometry.
+pub(crate) fn beam_pedestrian(
+    from: Vec3,
+    to: Vec3,
+    candidates: impl Iterator<Item = (Option<u32>, Vec3)>,
+) -> Option<(Vec3, Option<u32>)> {
+    let delta = to - from;
+    let length = delta.length();
+    let axis = delta.try_normalize()?;
+    let mut nearest = length;
+    let mut hit = None;
+    for (peer, feet) in candidates {
+        let offset = feet + Vec3::Y * 0.95 - from;
+        let along = offset.dot(axis);
+        let chord_sq = 1.15 * 1.15 - (offset - axis * along).length_squared();
+        if chord_sq < 0. {
+            continue;
+        }
+        let half = chord_sq.sqrt();
+        let entry = (along - half).max(0.);
+        if along + half >= 0. && entry < nearest {
+            nearest = entry;
+            hit = Some((from + axis * entry, peer));
+        }
+    }
+    hit
 }
 
 fn advance_projectile(
@@ -1796,6 +1938,17 @@ pub(crate) enum ProjectileWorld<'a> {
 }
 
 impl ProjectileWorld<'_> {
+    fn source_scripted(&self, driver: Option<&str>, owner: u32, vehicles: &[VehicleState]) -> bool {
+        match self {
+            Self::Live {
+                mission,
+                user_scripted,
+                ..
+            } => source_scripted(driver, owner, vehicles, mission.as_deref(), *user_scripted),
+            Self::ReadOnly(_) => source_scripted(driver, owner, vehicles, None, false),
+        }
+    }
+
     fn finish_shot(
         &mut self,
         shot: &Projectile,
@@ -1878,7 +2031,9 @@ pub(crate) fn step_with_decoys(
     for beam in active_laser_beams.iter_mut() {
         beam.remaining_life -= dt;
     }
-    active_laser_beams.retain(|b| b.remaining_life > 0.0);
+    // 0x101b2c25 seeds one step. A held mount adds dt at 0x101b3410,
+    // and 0x101b33ac..0x101b33f0 retires the visual below -0.001.
+    active_laser_beams.retain(|b| b.remaining_life > -0.001);
 
     // Stable order matters when a shot opens a hole for the next shot.
     projectiles.retain_mut(|proj| {
@@ -1901,6 +2056,7 @@ pub(crate) fn step_with_decoys(
             || (proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events));
         let mut start = proj.position;
         let mut end = proj.position;
+        let mut prop = None;
         let shell_hit = if burst {
             Some((proj.position, None))
         } else if round {
@@ -1913,7 +2069,10 @@ pub(crate) fn step_with_decoys(
                     start -= delta * (f32::from_bits(0x3f7f_fffe) / delta.length()) * 1.7;
                 }
             }
-            let hit = weapon_ray(world, vehicles, proj.owner_vehicle_id, start, end);
+            let hit = trace_weapon(world, vehicles, proj.owner_vehicle_id, start, end).map(|h| {
+                prop = h.prop;
+                (h.point, h.vehicle)
+            });
             // 0x101ae8dd..0x101ae962 substitutes the new point for a
             // mode-1 hit whose root is the tracked vehicle.
             match hit {
@@ -1971,7 +2130,11 @@ pub(crate) fn step_with_decoys(
             } else {
                 proj.velocity
             };
-            let hit = weapon_ray(world, vehicles, proj.owner_vehicle_id, origin, origin + ray);
+            let hit = trace_weapon(world, vehicles, proj.owner_vehicle_id, origin, origin + ray)
+                .map(|h| {
+                    prop = h.prop;
+                    (h.point, h.vehicle)
+                });
             let mut hit_something = hit.is_some();
             let (mut end_point, hit_target_idx) = hit.unwrap_or((origin + ray, None));
             // Both damage callbacks multiply the WDF rate by this update's dt.
@@ -2004,19 +2167,19 @@ pub(crate) fn step_with_decoys(
                 }
             } else if let Some(existing) = active_laser_beams
                 .iter_mut()
-                .find(|b| b.owner_vehicle_id == proj.owner_vehicle_id)
+                .find(|b| b.owner_vehicle_id == proj.owner_vehicle_id && b.remaining_life <= 0.)
             {
                 existing.origin = origin;
                 existing.end_point = end_point;
                 existing.hit_something = hit_something;
-                existing.remaining_life = 0.14;
+                existing.remaining_life = dt;
             } else {
                 active_laser_beams.push(ActiveLaserBeam {
                     owner_vehicle_id: proj.owner_vehicle_id,
                     origin,
                     end_point,
                     hit_something,
-                    remaining_life: 0.14,
+                    remaining_life: dt,
                 });
             }
 
@@ -2024,7 +2187,23 @@ pub(crate) fn step_with_decoys(
                 environment.finish_shot(proj, None, events, first);
             } else if hit_something {
                 apply_projectile_hit(proj, end_point, hit_target_idx, vehicles, events, blasts);
-                environment.finish_shot(proj, Some(end_point), events, first);
+                // 0x101b3983..0x101b39e8 submits one actor. Do not
+                // damage nearby props through a shield or a thin wall.
+                if laser {
+                    if !proj.cosmetic
+                        && hit_target_idx.is_none()
+                        && let ProjectileWorld::Live { world, mission, .. } = &mut environment
+                    {
+                        if let Some(id) = prop {
+                            world.damage_laser_prop(id, proj.damage, proj.velocity * 0.25, events);
+                        } else if let Some(rt) = mission {
+                            rt.hit_artillery(world, proj, end_point, events);
+                        }
+                    }
+                    environment.finish_shot(proj, None, events, first);
+                } else {
+                    environment.finish_shot(proj, Some(end_point), events, first);
+                }
             }
             return false;
         }
@@ -2041,7 +2220,7 @@ pub(crate) fn step_with_decoys(
         if impact.is_some() || (!round && proj.remaining_life <= 0.) {
             if let Some((hit_pos, hit_target_idx)) = impact {
                 if proj.class == WeaponClass::Slug && hit_target_idx.is_none() {
-                    events.push(SimEvent::BulletRicochet { position: hit_pos });
+                    events.push(world.bullet_impact(prop, hit_pos));
                 }
                 if proj.class == WeaponClass::OrbitalUplink {
                     events.push(SimEvent::LarsImpact { position: hit_pos });
@@ -2073,10 +2252,35 @@ pub(crate) fn step_with_decoys(
         }
     });
 
+    hazards.retain_mut(|h| {
+        h.remaining_life -= dt;
+        h.arm_delay = (h.arm_delay - dt).max(0.);
+        h.kind == HazardKind::ProximityMine || h.remaining_life >= 0.
+    });
+    if hazards.iter().any(|h| h.kind == HazardKind::FirePatch) {
+        for i in 0..vehicles.len() {
+            if !vehicles[i].is_active() {
+                continue;
+            }
+            if let Some(h) = fire_contact(hazards, vehicles[i].position) {
+                let driver = h.source_driver.as_deref();
+                let scripted = environment.source_scripted(driver, h.owner_vehicle_id, vehicles);
+                ignite_from(
+                    &mut vehicles[i],
+                    h.owner_vehicle_id,
+                    driver,
+                    scripted,
+                    events,
+                );
+            }
+        }
+    }
     let mut hi = 0;
     while hi < hazards.len() {
-        hazards[hi].remaining_life -= dt;
-        hazards[hi].arm_delay = (hazards[hi].arm_delay - dt).max(0.0);
+        if hazards[hi].kind == HazardKind::FirePatch {
+            hi += 1;
+            continue;
+        }
         let mut consumed = false;
         let hpos = hazards[hi].position;
         let hrad = hazards[hi].radius;
@@ -2089,65 +2293,33 @@ pub(crate) fn step_with_decoys(
         let expired_mine = hkind == HazardKind::ProximityMine && hazards[hi].remaining_life < 0.0;
         let mine_blast_r = hdmg * 0.0025;
 
-        if hkind != HazardKind::ProximityMine && hazards[hi].remaining_life < 0. {
-            hazards.remove(hi);
-            continue;
-        }
         if hazards[hi].arm_delay <= 0.0 || expired_mine {
-            let driver = hazards[hi].source_driver.as_deref();
-            let owner_scripted = match &environment {
-                ProjectileWorld::Live {
-                    mission,
-                    user_scripted,
-                    ..
-                } => source_scripted(driver, howner, vehicles, mission.as_deref(), *user_scripted),
-                ProjectileWorld::ReadOnly(_) => {
-                    source_scripted(driver, howner, vehicles, None, false)
-                }
-            };
             if expired_mine {
                 consumed = true;
             } else {
-                for veh in vehicles.iter_mut() {
-                    if !veh.is_active() {
-                        continue;
-                    }
-                    let delta = veh.position - hpos;
-                    let in_range = match hkind {
-                        // 0x101a889c..0x101a88bd sums all three squares.
-                        HazardKind::OilSlick | HazardKind::FirePatch => {
-                            delta.length_squared() < hrad * hrad
+                for veh in vehicles.iter_mut().filter(|v| v.is_active()) {
+                    let d2 = veh.position.distance_squared(hpos);
+                    if hkind == HazardKind::OilSlick {
+                        // 0x101b93b2 and 0x100616ce. Strict 3D contact.
+                        if d2 < hrad * hrad {
+                            veh.threats.oil_slick_timer = 4.5;
                         }
-                        HazardKind::ProximityMine => {
-                            // VHCL 0x100616bc -> 0x101803dd passes zero extra
-                            // radius. 0x10180233..77 compares the 3D origin
-                            // inclusively. 0x101b75cd compares actor pointers,
-                            // so a restored driver cannot equal this VHCL.
-                            (hazards[hi].mine_sensor_is_driver || veh.id != howner)
-                                && delta.length_squared() <= hrad * hrad
-                        }
-                    };
-                    if in_range {
-                        match hkind {
-                            HazardKind::OilSlick => {
-                                // Exact DLL 0x100616ce (O1): 4.5 s oil timer on rear wheels
-                                veh.threats.oil_slick_timer = 4.5;
-                            }
-                            HazardKind::FirePatch if hcosmetic => {}
-                            HazardKind::FirePatch => {
-                                // Exact DLL 0x10061880 / 0x10079620 (F1): refreshes 7.0 s / 900 dps
-                                // Type 4 burn without extra direct patch DPS (blocked by Flame Shield).
-                                ignite_from(veh, howner, driver, owner_scripted, events);
-                            }
-                            HazardKind::ProximityMine => {
-                                consumed = true;
-                                break;
-                            }
-                        }
+                    } else if (hazards[hi].mine_sensor_is_driver || veh.id != howner)
+                        && d2 <= hrad * hrad
+                    {
+                        // 0x10180233..77 inclusive mine sensor. A restored
+                        // driver cannot equal this VHCL (0x101b75cd).
+                        consumed = true;
+                        break;
                     }
                 }
             }
-            if consumed && hkind == HazardKind::ProximityMine {
+            if consumed {
+                let owner_scripted = environment.source_scripted(
+                    hazards[hi].source_driver.as_deref(),
+                    howner,
+                    vehicles,
+                );
                 // The cut Pop-Up shares the wire kind with a BM21. The
                 // launcher gives its sensor a distinct 4.2 m radius.
                 let (class, blast_pos) = if hrad == POP_UP_RADIUS {

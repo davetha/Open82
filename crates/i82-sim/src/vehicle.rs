@@ -1053,6 +1053,10 @@ fn unit_damage_scale() -> f32 {
 }
 
 impl VehicleState {
+    pub(crate) fn hull_center(&self) -> Vec3 {
+        self.position + self.rotation * self.spec.bbox_center
+    }
+
     /// A hidden mission actor can still be queried by the VM, but cannot
     /// drive, acquire targets or take part in combat.
     pub fn is_active(&self) -> bool {
@@ -1751,7 +1755,7 @@ impl VehicleState {
         let rotation = Quat::from_rotation_y(self.yaw);
         let lo = self.spec.bbox_min;
         let hi = self.spec.bbox_max;
-        let center = self.position + self.rotation * self.spec.bbox_center;
+        let center = self.hull_center();
         let (drop, mut floor) = world.roof_limits(self.position, rotation, lo, hi, Some(center.y));
         if drop > 0. {
             for (x, z) in [

@@ -156,6 +156,7 @@ pub(crate) fn triangle(a: Vec3, b: Vec3, c: Vec3) -> MeshTri {
     let min = a.min(b).min(c);
     let max = a.max(b).max(c);
     MeshTri {
+        surface: None,
         a,
         b,
         c,

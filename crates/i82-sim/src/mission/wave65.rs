@@ -20,6 +20,7 @@ fn deck(world: &mut SimWorld, id: u32, p: Vec3, rot: Quat) {
     let min = a.min(b).min(c);
     let max = a.max(b).max(c);
     let tri = MeshTri {
+        surface: None,
         a,
         b,
         c,
@@ -367,7 +368,10 @@ fn wave65_suspension_hill_hold_splash_and_turret_slew() {
     assert!((turret.turret_yaw - 0.2).abs() < 1e-5 && (turret.turret_pitch - 0.005).abs() < 1e-5);
     for angle in [45_f32, -15.] {
         target.position.y = angle.signum() * 100.;
-        weapons::step_turret_slew(&mut turret, &car, Some(&target), 30.);
+        // The normalized vertical residual is recomputed on each update.
+        for _ in 0..2400 {
+            weapons::step_turret_slew(&mut turret, &car, Some(&target), FIXED_DT);
+        }
         assert!((turret.turret_pitch - angle.to_radians()).abs() < 1e-5);
     }
 
