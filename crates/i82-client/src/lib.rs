@@ -1200,6 +1200,8 @@ pub struct VfxAssets {
     pub paint_spray_mat: Handle<StandardMaterial>,
     pub ir_trail_mat: Handle<StandardMaterial>,
     pub radar_trail_mat: Handle<StandardMaterial>,
+    pub chip_trail_mat: Handle<StandardMaterial>,
+    pub trail_ribbon_mat: Handle<StandardMaterial>,
     pub chip_gas_mat: Handle<StandardMaterial>,
     pub firx_mat: Handle<StandardMaterial>,
     pub rain_mat: Handle<StandardMaterial>,
@@ -1247,8 +1249,14 @@ impl VfxAssets {
         let chaff_tex = load(&mut tex, images, "a_chaf1.tga");
         let lars_wave_tex = load(&mut tex, images, "lars_wav.tga").or_else(|| shock_tex.clone());
         let laser_flare_tex = load(&mut tex, images, "lfhlaser.tga").or_else(|| lasr_tex.clone());
-        let chip_tex = load(&mut tex, images, "tfx_chip.tga").or_else(|| smoke_tex.clone());
-        let havik_tex = load(&mut tex, images, "tfx_havik.tga").or_else(|| lasr_tex.clone());
+        // Retail DLL 0x1018db0a..0x1018db4b loads tfx_chip.bmp, tfx_havk.bmp, tfx_mgma.bmp
+        // for Karpoon trails, and 0x10198832 loads trails.tga for rocket/mortar flight trails.
+        let chip_tex = load(&mut tex, images, "tfx_chip.bmp")
+            .or_else(|| load(&mut tex, images, "tfx_chip.tga"))
+            .or_else(|| smoke_tex.clone());
+        let havik_tex = load(&mut tex, images, "tfx_havk.bmp")
+            .or_else(|| load(&mut tex, images, "tfx_havik.tga"))
+            .or_else(|| lasr_tex.clone());
         let lightning_tex = load(&mut tex, images, "lightning.tga").or_else(|| havik_tex.clone());
         let electric_tex = load(&mut tex, images, "electric.tga").or_else(|| lightning_tex.clone());
         let wake_tex = load(&mut tex, images, "wfx_wake.tga")
@@ -1266,8 +1274,13 @@ impl VfxAssets {
         let leaf_burst_tex =
             load(&mut tex, images, "pfx_leaf.tga").or_else(|| grass_roost_tex.clone());
         let snow_roost_tex = load(&mut tex, images, "tfx_snow.tga").or_else(|| dust_tex.clone());
-        let magma_trail_tex = load(&mut tex, images, "tfx_mgma.tga").or_else(|| flam_tex.clone());
-        let havik_trail_tex = load(&mut tex, images, "tfx_havk.tga").or_else(|| havik_tex.clone());
+        let magma_trail_tex = load(&mut tex, images, "tfx_mgma.bmp")
+            .or_else(|| load(&mut tex, images, "tfx_mgma.tga"))
+            .or_else(|| flam_tex.clone());
+        let havik_trail_tex = load(&mut tex, images, "tfx_havk.bmp")
+            .or_else(|| load(&mut tex, images, "tfx_havk.tga"))
+            .or_else(|| havik_tex.clone());
+        let trail_ribbon_tex = load(&mut tex, images, "trails.tga").or_else(|| smoke_tex.clone());
         let xplna_mats: [Handle<StandardMaterial>; 8] = std::array::from_fn(|i| {
             let fname = format!("xplna{:02}.tga", i + 1);
             let t = load(&mut tex, images, &fname).or_else(|| flam_tex.clone());
@@ -1497,7 +1510,7 @@ impl VfxAssets {
             }),
             chip_fx_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.55, 1.0, 0.45, 0.88),
-                base_color_texture: chip_tex,
+                base_color_texture: chip_tex.clone(),
                 emissive: LinearRgba::new(1.2, 3.8, 0.9, 1.0),
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
@@ -1639,6 +1652,25 @@ impl VfxAssets {
             radar_trail_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(1.0, 0.78, 0.90, 0.75),
                 base_color_texture: radar_trail_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            chip_trail_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.70, 1.0, 0.35, 0.90),
+                base_color_texture: chip_tex.clone(),
+                emissive: LinearRgba::new(1.8, 4.2, 0.8, 1.0),
+                alpha_mode: AlphaMode::Add,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            trail_ribbon_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.95, 0.92, 0.86, 0.78),
+                base_color_texture: trail_ribbon_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -2152,6 +2184,7 @@ pub fn spawn_sim_vehicle_mesh(
     parent: Entity,
     vehicle_id: u32,
     vdf_file: &str,
+    variant_hint: &str,
     cdf_override: Option<&str>,
     paint_override: Option<&str>,
     active_weapons: &[(String, String)],
@@ -2174,7 +2207,16 @@ pub fn spawn_sim_vehicle_mesh(
         .read_bytes(actual_vdf)
         .or_else(|_| vfs.read_bytes("litstock.vdf"))
         .ok()?;
-    let vdf = parse_vdf(&decode_i82_text(&vdf_bytes)).ok()?;
+    let mut vdf = parse_vdf(&decode_i82_text(&vdf_bytes)).ok()?;
+    let vdf_low = vdf_file.to_ascii_lowercase();
+    let hint_low = variant_hint.to_ascii_lowercase();
+    if vdf_low.contains("cut bike")
+        || vdf_low.contains("cut motorcycle")
+        || hint_low.contains("cut bike")
+        || hint_low.contains("cut motorcycle")
+    {
+        vdf.variant_name = "Cut Bike Prototype".to_string();
+    }
     let cdf_name = cdf_override.map(|s| s.to_string()).unwrap_or_else(|| {
         if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
             vdf.chassis.clone()
@@ -2557,6 +2599,7 @@ pub fn spawn_playable_arena(
             root,
             veh.id,
             &veh.spec.vdf_file,
+            &veh.spec.name,
             Some(&veh.spec.cdf_file),
             veh.spec.paint_override.as_deref(),
             &wlist,
@@ -6080,6 +6123,7 @@ pub fn sync_sim_visuals_system(
                 sim_res.arena_root,
                 v.id,
                 &v.spec.vdf_file,
+                &v.spec.name,
                 Some(&v.spec.cdf_file),
                 v.spec.paint_override.as_deref(),
                 &wlist,
@@ -6110,6 +6154,7 @@ pub fn sync_sim_visuals_system(
                 sim_res.arena_root,
                 v.id,
                 &v.spec.vdf_file,
+                &v.spec.name,
                 Some(&v.spec.cdf_file),
                 v.spec.paint_override.as_deref(),
                 &wlist,
@@ -8242,13 +8287,17 @@ pub fn step_vfx_and_extras_system(
                 WeaponClass::IrMissile
                     | WeaponClass::RadarMissile
                     | WeaponClass::Rocket
+                    | WeaponClass::Mortar
+                    | WeaponClass::KarpoonChip
                     | WeaponClass::KarpoonMagma
                     | WeaponClass::KarpoonHavik
             ) {
                 let mat = match p.class {
                     WeaponClass::RadarMissile => vfx_a.radar_trail_mat.clone(),
+                    WeaponClass::KarpoonChip => vfx_a.chip_trail_mat.clone(),
                     WeaponClass::KarpoonMagma => vfx_a.magma_trail_mat.clone(),
                     WeaponClass::KarpoonHavik => vfx_a.havik_trail_mat.clone(),
+                    WeaponClass::Rocket | WeaponClass::Mortar => vfx_a.trail_ribbon_mat.clone(),
                     _ => vfx_a.ir_trail_mat.clone(),
                 };
                 commands.spawn((
@@ -9755,6 +9804,14 @@ mod wasm_entry {
         let Ok(parsed) = parse_vdf(&decode_i82_text(&vbytes)) else {
             return false;
         };
+        let variant_low = parsed.variant_name.to_ascii_lowercase();
+        if variant_low.contains("cut bike") || variant_low.contains("cut motorcycle") {
+            for asset in ["ccelpasn.sbx", "comp2.tga", "wm41_s01.tga", "tirerub.bmp"] {
+                if !vfs.exists(asset) {
+                    enqueue_fetch(loader, asset);
+                }
+            }
+        }
         if let Some(p) = &parsed.paint
             && !vfs.exists(p)
         {
@@ -9972,6 +10029,14 @@ mod wasm_entry {
             "vp_wndsh.tga",
             "pfx_acid.tga",
             "pfx_boil.tga",
+            "trails.tga",
+            "tfx_chip.bmp",
+            "tfx_havk.bmp",
+            "tfx_mgma.bmp",
+            "ccelpasn.sbx",
+            "comp2.tga",
+            "wm41_s01.tga",
+            "tirerub.bmp",
             "targshld.tga",
             "taurus.sbx",
             "skye.sbx",
@@ -10300,6 +10365,19 @@ mod wasm_entry {
                                 format!("{}.cdf", parsed.chassis.to_ascii_lowercase())
                             };
                             let mut waiting_for_assets = false;
+                            let variant_low = parsed.variant_name.to_ascii_lowercase();
+                            if variant_low.contains("cut bike")
+                                || variant_low.contains("cut motorcycle")
+                            {
+                                for asset in
+                                    ["ccelpasn.sbx", "comp2.tga", "wm41_s01.tga", "tirerub.bmp"]
+                                {
+                                    if !vfs.provider.exists(asset) {
+                                        enqueue_fetch(&mut loader, asset);
+                                        waiting_for_assets = true;
+                                    }
+                                }
+                            }
                             if !vfs.provider.exists(&cdf) {
                                 enqueue_fetch(&mut loader, &cdf);
                                 waiting_for_assets = true;

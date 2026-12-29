@@ -63,7 +63,19 @@ const IDLE_RPM: f32 = 1050.0;
 const SHIFT_RPM_FULL_THROTTLE: f32 = 6000.0;
 const SHIFT_RPM_CRUISE: f32 = 3200.0;
 const SLOPE_CUTOFF_30DEG: f32 = 7.462_686_5;
-const MAX_OMEGA_RAD_S: f32 = 5.0;
+
+// 0x10100dee..0x10100e9a and 0x1010128e..0x1010133a. Both rigid-body
+// passes bound the vector, including in free flight. The collision impulse
+// writer (0x10102bce -> 0x10102290) stores the uncapped angular kick.
+fn limit_spin(omega: Vec3) -> Vec3 {
+    let squared = omega.length_squared();
+    if squared > 25. {
+        let scale = f32::from_bits(0x3f7f_fffe) / squared.sqrt();
+        (omega * scale) * 5.
+    } else {
+        omega
+    }
+}
 
 /// How a chassis moves. Every car in `carlist.def` is `Wheeled`; the other variants cover the
 /// non-car chassis shipped on the 1999 disc (see `ChassisLocomotion::for_cdf`).
@@ -1731,6 +1743,8 @@ pub struct VehicleStepEvents {
     pub wall_impact_speed: f32,
     pub surface_damage: f32,
     pub burned_out: bool,
+    /// Source of the lethal status tick, including the final tick before expiry.
+    pub burn_attacker: Option<u32>,
     pub chip_ejection: bool,
     pub trans_grind: bool,
     pub suspension_clunk: bool,
@@ -2078,6 +2092,7 @@ fn integrate_vehicle(
         wall_impact_speed: 0.0,
         surface_damage: 0.0,
         burned_out: false,
+        burn_attacker: None,
         chip_ejection: v.tick_chip(dt),
         trans_grind: false,
         suspension_clunk: false,
@@ -2142,6 +2157,9 @@ fn integrate_vehicle(
             && v.apply_actor_damage(900.0 * fire_mult * dt, (v.position.x as u32) ^ 0x55aa)
         {
             ev.burned_out = true;
+            // 0x100790c6..0x100790e8 passes the stored source before
+            // subtracting time. A refresh did not replace this actor.
+            ev.burn_attacker = v.threats.fire_owner;
         }
         if v.threats.fire_timer <= 0.0 {
             v.threats.fire_rate_mult = 0.0;
@@ -2158,6 +2176,7 @@ fn integrate_vehicle(
             && v.apply_actor_damage(650.0 * dt, (v.position.z as u32) ^ 0xAC1D)
         {
             ev.burned_out = true;
+            ev.burn_attacker = v.threats.acid_owner;
         }
         if v.threats.acid_timer <= 0.0 {
             v.threats.acid_owner = None;
@@ -2646,16 +2665,23 @@ fn integrate_vehicle(
                 deepest = deepest.max(pen);
                 contact_normal = cg.normal;
             }
-            let v_pen = ((pen - v.prev_bumper_pen[ci]) / dt).clamp(-15.0, 15.0);
-            v.prev_bumper_pen[ci] = pen;
-            if pen > 2.0 {
-                let vn = v.velocity.dot(cg.normal);
-                if vn < 0.0 {
-                    v.velocity = (v.velocity - cg.normal * (2.0 * vn)) * 0.2;
-                }
+            // 0x10064974..0x10064b5a updates the history even when the
+            // unloading spring would pull the car back into the ground.
+            let v_pen = if dt > 0.0001 {
+                ((pen - v.prev_bumper_pen[ci]) / dt).clamp(-15.0, 15.0)
             } else {
-                let f_n =
-                    (k_bump * pen + c_bump * v_pen).clamp(0.0, v.spec.mass_kg * GRAVITY * 6.0);
+                0.
+            };
+            v.prev_bumper_pen[ci] = pen;
+            let load = k_bump * pen + c_bump * v_pen;
+            if load < 0. {
+                continue;
+            }
+            let vn = v.velocity.dot(cg.normal);
+            if pen > 2.0 && vn < 0.0 {
+                v.velocity = (v.velocity - cg.normal * (2.0 * vn)) * 0.2;
+            } else {
+                let f_n = load.min(v.spec.mass_kg * GRAVITY * 6.0);
                 #[cfg(test)]
                 {
                     v.contact_sample.roof_n += f_n;
@@ -2736,10 +2762,7 @@ fn integrate_vehicle(
     let alpha1_world = rot_mat * alpha1_body;
 
     v.velocity = v0 + (force_pass1 * inv_mass) * dt;
-    v.angular_velocity = w0 + alpha1_world * dt;
-    if v.angular_velocity.length_squared() > MAX_OMEGA_RAD_S * MAX_OMEGA_RAD_S {
-        v.angular_velocity = v.angular_velocity.normalize() * MAX_OMEGA_RAD_S;
-    }
+    v.angular_velocity = limit_spin(w0 + alpha1_world * dt);
 
     // Exact RigidBody::Pass1 -> Pass2 orientation update (0x10101013):
     // Rebuild rotation matrix with Pass-1 midpoint quaternion before Pass 2 tire traction runs
@@ -2858,11 +2881,7 @@ fn integrate_vehicle(
     let alpha2_world = rot_mat * alpha2_body;
 
     v.velocity += (force_pass2 * inv_mass) * dt;
-    v.angular_velocity += alpha2_world * dt;
-
-    if v.angular_velocity.length_squared() > MAX_OMEGA_RAD_S * MAX_OMEGA_RAD_S {
-        v.angular_velocity = v.angular_velocity.normalize() * MAX_OMEGA_RAD_S;
-    }
+    v.angular_velocity = limit_spin(v.angular_velocity + alpha2_world * dt);
 
     // Retail DLL 0x10064190: player yaw stabiliser when all 4 wheel skid latches (+0x19a) are set
     // and speed > 8.1 m/s; linear in already-squared steer input with no reverse sign flip.
@@ -3030,8 +3049,7 @@ fn integrate_vehicle(
             let dw = angular_response(v, arm, hit.normal);
             let j_mag = 1.20 * closing_speed(into) / (inv_mass + arm.cross(hit.normal).dot(dw));
             v.velocity += hit.normal * (j_mag * inv_mass);
-            v.angular_velocity =
-                (v.angular_velocity + dw * j_mag).clamp_length_max(MAX_OMEGA_RAD_S);
+            v.angular_velocity += dw * j_mag;
             // The missing second rigid body keeps the 100,000 kg
             // default at 0x101cff16. Only pairs split the damage.
             let effective = wall_effective_speed(j_mag, v.spec.mass_kg);
@@ -3503,10 +3521,8 @@ pub(crate) fn resolve_vehicle_contact(
         a.velocity -= n * (impulse * inv_a);
         b.velocity += n * (impulse * inv_b);
 
-        a.angular_velocity =
-            (a.angular_velocity - dw_a * impulse).clamp_length_max(MAX_OMEGA_RAD_S);
-        b.angular_velocity =
-            (b.angular_velocity + dw_b * impulse).clamp_length_max(MAX_OMEGA_RAD_S);
+        a.angular_velocity -= dw_a * impulse;
+        b.angular_velocity += dw_b * impulse;
 
         // Apply collision damage only on initial contact pass so wedge escalation doesn't multiply damage
         if pass == 0 {

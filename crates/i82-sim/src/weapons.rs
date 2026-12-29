@@ -211,6 +211,31 @@ impl WeaponClass {
     pub fn requires_lock(self) -> bool {
         matches!(self, Self::IrMissile | Self::RadarMissile)
     }
+
+    // The three attachment callbacks and the two sprayers never dispatch
+    // ordinary contact damage, even if a definition lists a damage value.
+    pub(crate) fn contact_damage(self, amount: f32) -> f32 {
+        match self {
+            Self::KarpoonChip
+            | Self::KarpoonHavik
+            | Self::KarpoonMagma
+            | Self::DropperPaint
+            | Self::DropperSmoke => 0.,
+            _ => amount,
+        }
+    }
+
+    fn blocked_by(self, veh: &VehicleState) -> Option<usize> {
+        let shields = &veh.spec.shields;
+        match self {
+            Self::Flame if shields.fire_shield => Some(4),
+            Self::AcidThrower if shields.acid_shield => Some(3),
+            Self::Laser | Self::OrbitalUplink if shields.reflect_shield => Some(6),
+            Self::KarpoonChip if shields.air_freshener => Some(2),
+            Self::KarpoonHavik if shields.surge_shield => Some(5),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +288,13 @@ impl WeaponSlot {
         } else {
             fwd
         }
+    }
+
+    pub(crate) fn mortar_bore(&self, shooter: &VehicleState) -> Vec3 {
+        // 0x101c1baa passes the mount unchanged. In gmortar.sbx, composing
+        // GMOP11GN and GMOP1_PF (+Z = 0,.510769,.521551) gives 44.402°.
+        // GMOI1_PF has the same pitch. Rotate with the car, including bank.
+        self.bore(shooter) * 0.714_453_46 + shooter.up() * 0.699_682_95
     }
 
     pub fn from_wdf(wdf: &WeaponDef, mount: &str) -> Self {
@@ -863,6 +895,9 @@ pub enum HazardKind {
     ProximityMine,
 }
 
+pub(crate) const POP_UP_RADIUS: f32 = 4.2;
+pub(crate) const POP_UP_LIFE: f32 = 14.;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hazard {
     pub id: u64,
@@ -1211,15 +1246,10 @@ impl Emitters {
         }
 
         let fwd = shooter.forward();
-        let aim_dir = slot.bore(shooter);
-
-        // 0x101c1baa passes the mount unchanged. In gmortar.sbx, composing
-        // GMOP11GN and GMOP1_PF (+Z = 0,.510769,.521551) gives 44.402°.
-        // GMOI1_PF has the same pitch. Rotate with the car, including bank.
         let aim_dir = if slot.class == WeaponClass::Mortar {
-            aim_dir * 0.714_453_46 + shooter.up() * 0.699_682_95
+            slot.mortar_bore(shooter)
         } else {
-            aim_dir
+            slot.bore(shooter)
         };
 
         // Retail V1 (PARITY_AUDIT_WAVE37.md): fire from the chassis's actual `H_WEAPONS` hardpoint
@@ -1262,8 +1292,8 @@ impl Emitters {
                     let p = drop_mount(shooter, slot);
                     (
                         vec![p.with_y(world.sample_ground(p).height)],
-                        if is_pop { 14. } else { 10. },
-                        if is_pop { 4.2 } else { 3. },
+                        if is_pop { POP_UP_LIFE } else { 10. },
+                        if is_pop { POP_UP_RADIUS } else { 3. },
                     )
                 } else {
                     let (points, life) = self.lay(slot, shooter, world, hazards, *next_id);
@@ -1428,14 +1458,7 @@ impl Emitters {
                 let id = *next_id;
                 *next_id += 1;
                 spawned_proj_id = Some(id);
-                let dmg = match slot.class {
-                    // The three Karpoon callbacks attach an effect without
-                    // dispatching contact damage (0x101a3c13 / 0x101af303 / 0x101b5c40).
-                    WeaponClass::KarpoonChip
-                    | WeaponClass::KarpoonHavik
-                    | WeaponClass::KarpoonMagma => 0.,
-                    _ => slot.damage,
-                };
+                let dmg = slot.class.contact_damage(slot.damage);
                 // Exact DLL 0x10083a40 / 0x1019efb0 (X1 & X2):
                 // Shared explosion radius = 0.0025 * damage (Fire-Rite 2600 -> 6.5m, IR 7500 -> 18.75m,
                 // Radar 10000 -> 25m). Cannon (0x1019efb0) calls damage directly with NO splash!
@@ -1652,7 +1675,8 @@ pub(crate) fn guide_missile(
     let mut dir = shot.velocity.normalize_or(Vec3::Z);
     let target = vehicles
         .iter()
-        .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active());
+        .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active())
+        .filter(|v| !shot.flight.tracking_beacon || v.threats.magma_beacon_timer > 0.);
     if target.is_none() {
         shot.target_vehicle_id = None;
     }
@@ -1685,31 +1709,27 @@ pub(crate) fn guide_missile(
         }
         Some(position)
     } else {
-        // MaGMA installs an AFXM field with radius 300 at 0x101b5d8b.
-        // Only a closer beacon can replace another (0x101b6592).
-        let beacon = vehicles
-            .iter()
-            .filter(|v| {
-                v.is_active()
-                    && v.id != shot.owner_vehicle_id
-                    && v.threats.magma_beacon_timer > 0.0
-                    && v.position.distance_squared(shot.position) <= 300.0 * 300.0
-            })
-            .min_by(|a, b| {
-                a.position
-                    .distance_squared(shot.position)
-                    .total_cmp(&b.position.distance_squared(shot.position))
-            })
-            .map(|v| v.id);
-        if let Some(id) = beacon {
-            beacon_override = true;
-            let tracking = shot.target_vehicle_id == Some(id);
-            shot.target_vehicle_id = Some(id);
-            // 0x101b65c2..0x101b65e2 checks the previous target first.
-            if tracking && target.is_some_and(|v| v.position.distance_squared(shot.position) < 64.0)
+        // 0x101b641e..0x101b65e2 distinguishes the AFXM object from
+        // its host. Only an existing field lock can trigger proximity,
+        // and equal distances preserve the current field.
+        let previous = target.filter(|_| shot.flight.tracking_beacon);
+        if previous.is_some_and(|v| v.position.distance_squared(shot.position) < 64.) {
+            return true;
+        }
+        let mut best = previous;
+        for v in vehicles.iter().filter(|v| {
+            v.is_active() && v.id != shot.owner_vehicle_id && v.threats.magma_beacon_timer > 0.
+        }) {
+            let d2 = v.position.distance_squared(shot.position);
+            if d2 <= 300. * 300.
+                && best.is_none_or(|b| d2 < b.position.distance_squared(shot.position))
             {
-                return true;
+                best = Some(v);
             }
+        }
+        if let Some(beacon) = best {
+            beacon_override = true;
+            shot.target_vehicle_id = Some(beacon.id);
         }
         vehicles
             .iter_mut()
@@ -1733,6 +1753,7 @@ pub(crate) fn guide_missile(
                 }
             })
     };
+    shot.flight.tracking_beacon = beacon_override;
     dir = shot
         .flight
         .steer(dir, speed, shot.position, aim, dt, beacon_override);
@@ -2132,43 +2153,37 @@ pub(crate) fn step_with_decoys(
                 }
             }
             if consumed && hkind == HazardKind::ProximityMine {
-                let is_pop = hdmg >= 8900.0 && hrad > 3.5;
-                let blast_pos = if is_pop {
+                // The cut Pop-Up shares the wire kind with a BM21. The
+                // launcher gives its sensor a distinct 4.2 m radius.
+                let (class, blast_pos) = if hrad == POP_UP_RADIUS {
                     events.push(SimEvent::MineBounce { position: hpos });
-                    hpos + Vec3::Y * 2.2
+                    (WeaponClass::DropperPopUpMine, hpos + Vec3::Y * 2.2)
                 } else {
-                    hpos
+                    (WeaponClass::DropperMine, hpos)
                 };
-                if !hcosmetic {
-                    blasts.push(BlastSource {
-                        event: events.len(),
-                        owner: Some(howner),
-                        damage: hdmg,
-                        scripted: owner_scripted,
-                        class: if is_pop {
-                            WeaponClass::DropperPopUpMine
-                        } else {
-                            WeaponClass::DropperMine
-                        },
-                    });
-                }
-                let sink = if hcosmetic {
-                    &mut *visual_explosions
-                } else {
-                    &mut *events
-                };
-                sink.push(SimEvent::Explosion {
+                let explosion = SimEvent::Explosion {
                     position: blast_pos,
                     radius: mine_blast_r,
+                };
+                if hcosmetic {
+                    visual_explosions.push(explosion);
+                    hazards.swap_remove(hi);
+                    continue;
+                }
+                blasts.push(BlastSource {
+                    event: events.len(),
+                    owner: Some(howner),
+                    damage: hdmg,
+                    scripted: owner_scripted,
+                    class,
                 });
-            }
-            if consumed && hkind == HazardKind::ProximityMine && !hcosmetic {
+                events.push(explosion);
                 let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
                 for v_splash in vehicles.iter_mut() {
                     if !v_splash.is_active() {
                         continue;
                     }
-                    let dist = v_splash.position.distance(hpos);
+                    let dist = v_splash.position.distance(blast_pos);
                     if dist < mine_blast_r {
                         // 0x101b71dc -> 0x10083a83 selects ordinary
                         // quadratic falloff, including the owner in range.
@@ -2180,13 +2195,13 @@ pub(crate) fn step_with_decoys(
                         };
                         let dmg = hdmg * falloff * mult;
                         let killed = v_splash.apply_actor_damage(dmg, v_splash.id ^ 7);
-                        apply_explosion_knockback(v_splash, hpos, hdmg * falloff);
+                        apply_explosion_knockback(v_splash, blast_pos, hdmg * falloff);
                         events.push(SimEvent::VehicleHit {
                             target_id: v_splash.id,
                             attacker_id: howner,
                             damage: dmg,
                             position: v_splash.position,
-                            weapon_class: WeaponClass::DropperMine,
+                            weapon_class: class,
                         });
                         if killed {
                             death_blasts.push((v_splash.position, Some(howner)));
@@ -2272,6 +2287,36 @@ fn deflect(veh: &mut VehicleState, index: usize, events: &mut Vec<SimEvent>) {
         });
     }
     veh.trigger_shield_flash(index);
+}
+
+// Peer packets carry the authoritative damage amount, but the receiver
+// owns the victim's shields and the outgoing car's pending flag. A
+// rejected packet must not attach a status or report a successful hit.
+pub(crate) fn remote_hit(
+    veh: &mut VehicleState,
+    owner: u32,
+    class: WeaponClass,
+    amount: f32,
+    events: &mut Vec<SimEvent>,
+) -> Option<(f32, bool)> {
+    if !veh.is_active() || class == WeaponClass::DropperSmoke {
+        return None;
+    }
+    if let Some(index) = class.blocked_by(veh) {
+        deflect(veh, index, events);
+        return None;
+    }
+    let damage = class.contact_damage(amount);
+    let killed = veh.apply_damage(damage, owner ^ 0x99);
+    if class == WeaponClass::Flame {
+        ignite_from(veh, owner, None, false, events);
+    } else {
+        apply_weapon_status_effect(class, false, veh, events);
+        if class == WeaponClass::AcidThrower {
+            veh.threats.acid_owner = Some(owner);
+        }
+    }
+    Some((damage, killed))
 }
 
 /// Type 4 fire burns at 900/s for 7 s. Refresh preserves the first source.
@@ -2543,22 +2588,15 @@ pub(crate) fn apply_projectile_hit(
         .any(|v| v.id == proj.owner_vehicle_id && v.script_controlled);
     let mut death_blasts = Vec::new();
     let mut hit = |veh: &mut VehicleState, raw: f32, radial: bool| {
-        let block = match proj.class {
-            WeaponClass::Flame if veh.spec.shields.fire_shield => Some(4),
-            WeaponClass::AcidThrower if veh.spec.shields.acid_shield => Some(3),
-            WeaponClass::Laser | WeaponClass::OrbitalUplink if veh.spec.shields.reflect_shield => {
-                Some(6)
-            }
-            WeaponClass::KarpoonChip if veh.spec.shields.air_freshener => Some(2),
-            WeaponClass::KarpoonHavik if veh.spec.shields.surge_shield => Some(5),
-            _ => None,
-        };
-        if let Some(index) = block {
+        if let Some(index) = proj.class.blocked_by(veh) {
             deflect(veh, index, events);
             return;
         }
         if !radial && !proj.from_handgun && proj.class != WeaponClass::Flame {
             apply_weapon_status_effect(proj.class, false, veh, events);
+            if proj.class == WeaponClass::AcidThrower {
+                veh.threats.acid_owner = Some(proj.owner_vehicle_id);
+            }
         }
         let damage = if radial && owner_scripted && veh.script_controlled {
             raw * 0.4
@@ -2620,7 +2658,11 @@ pub(crate) fn apply_projectile_hit(
     if let Some(vi) = direct_idx
         && vehicles[vi].is_active()
     {
-        hit(&mut vehicles[vi], proj.damage, false);
+        hit(
+            &mut vehicles[vi],
+            proj.class.contact_damage(proj.damage),
+            false,
+        );
     }
     if proj.splash_radius > 0.
         && !matches!(proj.class, WeaponClass::Flame | WeaponClass::DropperPaint)

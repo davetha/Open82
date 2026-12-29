@@ -6340,3 +6340,427 @@ fn wave112_tactics() {
         sim.vehicles[0].bot_weapon_bursts
     );
 }
+
+#[test]
+fn wave114_regen_clocks() {
+    use crate::world::{RegenPad, SpawnPoint};
+    let spawn = Vec3::new(150., 0., 170.);
+    for peer in [None, Some(42)] {
+        let mut sim = wave107_session();
+        sim.set_local_peer_id(peer);
+        sim.world.spawn_points = vec![SpawnPoint {
+            position: spawn,
+            rotation: Quat::IDENTITY,
+            team: 0,
+        }];
+        sim.world.regen_pads.push(RegenPad {
+            position: sim.player_position() + Vec3::Y,
+            radius: 2.,
+        });
+        let cmd = PlayerCommand::default();
+        let entry = sim.step(FIXED_DT, &cmd);
+        assert_eq!(
+            entry
+                .iter()
+                .filter(|e| matches!(e,
+            SimEvent::GateSound { sound, .. } if sound == "regen.wav"))
+                .count(),
+            1
+        );
+        let mut probe = sim.vehicles[0].clone();
+        for (age, glow) in [(0., 0.), (0.2, 0.5), (0.4, 1.), (0.6, 0.5), (0.8, 0.)] {
+            probe.regen.as_mut().unwrap().age = age;
+            assert!((probe.regen_glow_fraction() - glow).abs() < 1e-6);
+        }
+        let mut samples = vec![];
+        for tick in 0..=123 {
+            if tick != 0 {
+                let events = sim.step(FIXED_DT, &cmd);
+                assert_eq!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, SimEvent::RegenCar { .. })),
+                    tick == 33
+                );
+                assert!(!events.iter().any(
+                    |e| matches!(e, SimEvent::GateSound { sound, .. } if sound == "regen.wav")
+                ));
+            }
+            if tick < 123 {
+                let n = sim.events.len();
+                sim.apply_remote_damage(99, 500., Some("karpoon_havik"));
+                assert_eq!(sim.events.len(), n);
+                let car = &sim.vehicles[0];
+                assert_eq!(car.threats.stall_timer, 0.);
+                assert_eq!(car.mission_hidden, tick >= 65);
+                assert!(!car.is_active());
+                let r = car.regen.as_ref().unwrap();
+                assert_eq!((r.spawn, r.sends), (Some(0), 1 + tick / 41));
+                if tick % 16 == 0 {
+                    samples.push(car.regen_glow_fraction().to_bits());
+                }
+            }
+        }
+        let car = &sim.vehicles[0];
+        assert!(car.is_active() && car.is_player && car.occupied);
+        assert_eq!(car.position.with_y(0.), spawn);
+        assert_eq!(
+            (car.velocity, car.angular_velocity),
+            (Vec3::ZERO, Vec3::ZERO)
+        );
+        println!(
+            "MISSION w114 regen {peer:?} {samples:x?} {:?}",
+            car.position
+        );
+    }
+    let mut sim = parked_session();
+    sim.player_control = ControlMode::InVehicle(sim.vehicles[0].id);
+    sim.vehicles[0].occupied = true;
+    sim.world.regen_pads.push(RegenPad {
+        position: sim.player_position() + Vec3::Y,
+        radius: 2.,
+    });
+    sim.step(FIXED_DT, &Default::default());
+    assert!(sim.vehicles[0].is_active());
+}
+
+#[test]
+fn wave114_spin_and_bump() {
+    use crate::vehicle::{resolve_vehicle_pair, step_vehicle};
+    let sim = wave107_session();
+    let free = |mut v: VehicleState| {
+        step_vehicle(&mut v, Default::default(), &sim.world, FIXED_DT);
+        v
+    };
+    let mut a = sim.vehicles[0].clone();
+    a.angular_velocity = Vec3::new(3., 4., 0.);
+    assert_eq!(free(a.clone()).angular_velocity, a.angular_velocity);
+    a.angular_velocity *= 2.;
+    let capped = free(a.clone()).angular_velocity;
+    assert_eq!(
+        capped,
+        (a.angular_velocity * (f32::from_bits(0x3f7f_fffe) / 10.)) * 5.
+    );
+    a.angular_velocity = Vec3::ZERO;
+    let mut b = wave103_roster().remove(1);
+    b.position += Vec3::new(1., 0., 5.);
+    a.velocity = Vec3::new(7., 0., 140.);
+    resolve_vehicle_pair(&mut a, &mut b).unwrap();
+    let kick = a.angular_velocity.y;
+    assert!(kick > 5., "{kick}");
+    assert_eq!((a.velocity.x, b.velocity.x), (7., 0.));
+    assert!(free(a).angular_velocity.length() < 5.);
+
+    let mut inverted = sim.vehicles[0].clone();
+    inverted.rotation = Quat::from_xyzw(0., 0., 1., 0.);
+    inverted.position.y = inverted.spec.bbox_max.y - 2.1;
+    inverted.velocity.y = 1.;
+    let rising = free(inverted);
+    assert!(rising.prev_bumper_pen.iter().any(|&pen| pen > 2.));
+    assert!(rising.contact_sample.roof_n > 0.);
+    println!(
+        "DAMAGE w114 spin {capped:?} {kick} {}",
+        rising.contact_sample.roof_n
+    );
+}
+
+#[test]
+fn wave114_remote_attachments() {
+    let mut sim = wave107_session();
+    let armor = sim.vehicles[0].armor;
+    let shields = &mut sim.vehicles[0].spec.shields;
+    shields.air_freshener = true;
+    shields.surge_shield = true;
+    shields.fire_shield = true;
+    shields.acid_shield = true;
+    shields.reflect_shield = true;
+    for class in [
+        "karpoon_chip",
+        "karpoon_havik",
+        "flame",
+        "acid_thrower",
+        "laser",
+        "orbital_uplink",
+        "dropper_smoke",
+    ] {
+        for _ in 0..2 {
+            sim.apply_remote_damage(2, 1000., Some(class));
+        }
+    }
+    assert_eq!(
+        sim.events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::ShieldDeflect { .. }))
+            .count(),
+        5
+    );
+    assert!(
+        !sim.events
+            .iter()
+            .any(|e| matches!(e, SimEvent::VehicleHit { .. }))
+    );
+    let v = &sim.vehicles[0];
+    assert!(v.chip_ages.is_empty());
+    assert_eq!(
+        (
+            v.threats.stall_timer,
+            v.threats.fire_timer,
+            v.threats.acid_timer
+        ),
+        (0., 0., 0.)
+    );
+    sim.vehicles[0].spec.shields = Default::default();
+    for class in [
+        "karpoon_chip",
+        "karpoon_chip",
+        "karpoon_havik",
+        "karpoon_magma",
+        "dropper_paint",
+    ] {
+        sim.apply_remote_damage(2, 1000., Some(class));
+    }
+    let v = &sim.vehicles[0];
+    assert_eq!(v.armor, armor);
+    assert_eq!(v.chip_ages.len(), 2);
+    assert!(v.threats.paint_blind_timer > 0. && v.threats.stall_timer > 0.);
+    assert_eq!(v.threats.magma_beacon_timer, 8.);
+    println!(
+        "DAMAGE w114 attachments {} {:?} {} {}",
+        v.armor, v.chip_ages, v.threats.stall_timer, v.threats.paint_blind_timer
+    );
+}
+
+#[test]
+fn wave114_status_attribution() {
+    for class in ["flame", "acid_thrower"] {
+        let mut sim = wave107_session();
+        sim.apply_remote_damage(77, 1., Some(class));
+        if class == "flame" {
+            sim.apply_remote_damage(88, 1., Some(class));
+            assert_eq!(sim.vehicles[0].threats.fire_owner, Some(77));
+            sim.vehicles[0].threats.fire_timer = FIXED_DT;
+        } else {
+            assert_eq!(sim.vehicles[0].threats.acid_owner, Some(77));
+            sim.vehicles[0].threats.acid_timer = FIXED_DT;
+        }
+        let mut other = wave103_roster().remove(1);
+        other.position += Vec3::X * 5.;
+        other.occupied = false;
+        sim.vehicles.push(other);
+        sim.vehicle_weapons.push(vec![]);
+        sim.vehicle_specials.push(vec![]);
+        for car in &mut sim.vehicles {
+            car.armor = 0.;
+            car.internal = 1.;
+        }
+        let events = sim.step(FIXED_DT, &Default::default());
+        let kills: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SimEvent::VehicleDestroyed {
+                    target_id,
+                    attacker_id,
+                    ..
+                } => Some((*target_id, *attacker_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kills, [(1, Some(77)), (2, Some(77))]);
+        println!("DAMAGE w114 {class} {kills:?}");
+    }
+}
+
+#[test]
+fn wave114_magma_identity() {
+    use crate::weapons::guide_missile;
+    for name in ["IR_Missile_Launcher", "Radar_Missile_Launcher"] {
+        let mut sim = wave107_session();
+        let mut slot = weapon108(name, 5, 1., 7500., "Front1");
+        let mut cars = wave103_roster();
+        let center = cars[0].position;
+        cars[1].position.z += 100.;
+        assert!(sim.emitters.fire(
+            &mut slot,
+            &cars[0],
+            Some(&cars[1]),
+            true,
+            &sim.world,
+            &mut sim.next_id,
+            &mut sim.projectiles,
+            &mut sim.hazards,
+            &mut sim.events
+        ));
+        let p = &mut sim.projectiles[0];
+        let guide = |p: &mut crate::weapons::Projectile, cars: &mut [VehicleState]| {
+            guide_missile(p, FIXED_DT, cars, &[], &mut Vec::new())
+        };
+        p.position = center;
+        cars[1].position = center + Vec3::Z * 7.;
+        cars[1].threats.magma_beacon_timer = 8.;
+        assert_eq!(p.target_vehicle_id, Some(2));
+        assert!(!guide(p, &mut cars));
+        assert!(guide(p, &mut cars));
+        cars[1].position = center + Vec3::Z * 8.;
+        cars[1].spec.shields.radar_shield = true;
+        cars[1].spec.shields.heat_shield = true;
+        assert!(!guide(p, &mut cars));
+        assert_eq!(p.target_vehicle_id, Some(2));
+        cars[2].position = center - Vec3::Z * 8.;
+        cars[2].threats.magma_beacon_timer = 8.;
+        cars.swap(1, 2);
+        assert!(!guide(p, &mut cars));
+        assert_eq!(p.target_vehicle_id, Some(2));
+        cars[1].position.z += 1.;
+        assert!(!guide(p, &mut cars));
+        assert_eq!(p.target_vehicle_id, Some(3));
+        cars[1].threats.magma_beacon_timer = 0.;
+        cars[2].threats.magma_beacon_timer = 0.;
+        assert!(!guide(p, &mut cars));
+        assert_eq!(p.target_vehicle_id, None);
+        println!(
+            "MISSION w114 field {name} {:?}",
+            p.velocity.to_array().map(f32::to_bits)
+        );
+    }
+}
+
+#[test]
+fn wave114_cut_weapons() {
+    use crate::weapons::{WeaponCatalog, WeaponClass};
+    let mut sim = wave107_session();
+    let mut mine = WeaponCatalog::lost_feature_slot("PopUp_Mine_Dropper", "Dropper1").unwrap();
+    let acid = WeaponCatalog::lost_feature_slot("Acid_Thrower", "Front1").unwrap();
+    let mut slots = vec![
+        mine.clone(),
+        acid,
+        weapon108("Machine_Gun", 5, 1., 100., "Front1"),
+    ];
+    crate::apply_map_restrictions(
+        &i82_formats::ascii::MapWeaponRestrictions {
+            no_liquid_throwers: true,
+            no_droppers: true,
+            ..Default::default()
+        },
+        &mut sim.vehicles[0].spec,
+        &mut slots,
+        &mut vec![],
+        &mut 0.,
+    );
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].class, WeaponClass::Slug);
+
+    mine.damage = 8000.;
+    assert!(fire108(&mut sim, &mut mine, None));
+    let h = sim.hazards[0].clone();
+    assert_eq!((h.radius, h.remaining_life), (4.2, 14.));
+    let center = h.position + Vec3::Y * 2.2;
+    sim.vehicles[0].position.x += 50.;
+    let mut victim = wave103_roster().remove(1);
+    victim.position = center + Vec3::X;
+    let armor = victim.armor;
+    sim.vehicles.push(victim);
+    step108(&mut sim);
+    assert!(sim.hazards.is_empty());
+    let hit = &sim.vehicles[1];
+    assert_eq!(armor - hit.armor, 7980.);
+    assert!(hit.velocity.x > 0. && (hit.velocity.y / hit.velocity.x - 1.3).abs() < 1e-6);
+    assert!(
+        sim.events
+            .iter()
+            .any(|e| matches!(e,SimEvent::Explosion {position,..} if *position == center))
+    );
+    assert!(sim.events.iter().any(|e| matches!(
+        e,
+        SimEvent::VehicleHit {
+            attacker_id: 1,
+            target_id: 2,
+            weapon_class: WeaponClass::DropperPopUpMine,
+            ..
+        }
+    )));
+    println!(
+        "DAMAGE w114 popup {center:?} {} {:?}",
+        hit.armor, hit.velocity
+    );
+    sim.spawn_remote_hazard_with_ttl(1, h.kind, h.position, h.radius, h.damage, Some(13.));
+    assert_eq!(sim.hazards[0].remaining_life, 13.);
+    step108(&mut sim);
+    assert_eq!(armor - sim.vehicles[1].armor, 7980.);
+}
+
+#[test]
+fn wave114_mortar_sight() {
+    use crate::vehicle::VehicleInput;
+    let mut sim = wave107_session();
+    let mut mortar = weapon108("Mortar", 10, 1., 7000., "Top1");
+    assert!(fire108(&mut sim, &mut mortar, None));
+    let sample = sim.projectiles.pop().unwrap();
+    let flight = 2. * sample.velocity.y / 9.8;
+    let aim = sample.position + sample.velocity.with_y(0.) * flight;
+    let shoot = |sim: &mut crate::SimSession, position, velocity| {
+        let mut enemy = wave103_roster().remove(1);
+        enemy.position = position;
+        enemy.velocity = velocity;
+        sim.vehicle_weapons[0] = vec![weapon108("Mortar", 10, 1., 7000., "Top1")];
+        sim.fire_bot_weapons(
+            0,
+            &enemy,
+            VehicleInput {
+                fire: true,
+                ..Default::default()
+            },
+            false,
+        );
+        sim.projectiles.pop().is_some()
+    };
+    assert!(shoot(&mut sim, aim + Vec3::X * 7.99, Vec3::ZERO));
+    assert!(!shoot(&mut sim, aim + Vec3::X * 8., Vec3::ZERO));
+    assert!(!shoot(&mut sim, aim, Vec3::Y * 3.));
+    let velocity = Vec3::X * 16.;
+    assert!(shoot(&mut sim, aim - velocity * flight, velocity));
+    sim.world.gravity = 9.8;
+    let mut ally = wave103_roster().remove(2);
+    ally.position = aim;
+    sim.vehicles.push(ally);
+    assert!(!shoot(&mut sim, aim, Vec3::ZERO));
+    sim.vehicles[1].regen = Some(Default::default());
+    assert!(shoot(&mut sim, aim, Vec3::ZERO));
+    println!("MISSION w114 mortar {flight} {aim:?}");
+}
+
+#[test]
+fn wave114_nearest_enemy() {
+    let mut sim = parked_session();
+    sim.vehicles = wave103_roster();
+    sim.player_control = ControlMode::InVehicle(1);
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script.objects = sim.vehicles.iter().map(|v| v.driver_name.clone()).collect();
+    rt.script.commands.push("nearestEnemy".into());
+    rt.threads.push(VmThread {
+        pc: 0,
+        bp: 0,
+        stack: vec![],
+        args: vec![],
+        cond: false,
+        finished: false,
+    });
+    let mut ids = vec![];
+    let mut check = |sim: &mut crate::SimSession, wanted| {
+        let id = query(sim, "nearestEnemy", 0);
+        assert_eq!(id, wanted);
+        ids.push(id);
+    };
+    sim.vehicles[1].team = 0;
+    sim.vehicles[3].position.z += 500.;
+    check(&mut sim, -1);
+    sim.vehicles[3].position.z -= 1.;
+    check(&mut sim, 3);
+    sim.vehicles[1].team = 2;
+    sim.vehicles[1].position.y += 499.;
+    check(&mut sim, 1);
+    sim.vehicles[1].position.x += 40.;
+    check(&mut sim, 3);
+    sim.vehicles[0].team = 0;
+    check(&mut sim, -1);
+    println!("MISSION w114 nearest {ids:?}");
+}

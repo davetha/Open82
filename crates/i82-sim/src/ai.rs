@@ -198,6 +198,16 @@ fn lob_time(height: f32, vertical_speed: f32, gravity: f32) -> f32 {
         / gravity
 }
 
+// Class 11, 0x101c2a50..0x101c2d74. This is a firing decision, not a
+// simulation of the shell. The sight uses a literal 9.8 even on maps
+// with scaled gravity, and flattens only the shell's displacement.
+fn mortar_trigger(shot: &Projectile, enemy: &VehicleState) -> bool {
+    let time = 2. * shot.velocity.y / 9.8;
+    let landing = shot.position + shot.velocity.with_y(0.) * time;
+    let target = enemy.position + enemy.velocity * time;
+    landing.distance_squared(target) < 64.
+}
+
 fn usable(slot: &WeaponSlot) -> bool {
     slot.cooldown <= 0.0
         && (slot.ammo > 0
@@ -328,13 +338,12 @@ pub(super) fn plan_drive(
     if attack
         && bot.bot_path.len() <= 1
         && let Some(enemy) = enemy.filter(|e| e.position == goal)
-        && (22.0..=55.0).contains(&goal.distance(bot.position))
         && let Some(slot) = weapons
             .iter()
             .find(|s| s.class == WeaponClass::Mortar && usable(s))
     {
-        let vy = 0.699_682_95 * slot.bullet_velocity * 0.25 + bot.velocity.y;
-        let flight = lob_time(bot.position.y + 1.5 - goal.y, vy, world.gravity);
+        let vy = slot.mortar_bore(bot).y * (slot.bullet_velocity * 0.25) + bot.velocity.y;
+        let flight = 2. * vy / 9.8;
         target += (enemy.velocity - bot.velocity) * flight;
     }
     let delta = (target - bot.position).with_y(0.0);
@@ -475,7 +484,7 @@ fn blast_clear(
     radius: f32,
 ) -> bool {
     cars.iter()
-        .filter(|v| !v.destroyed && (v.id == bot.id || (bot.team != 0 && v.team == bot.team)))
+        .filter(|v| v.is_active() && (v.id == bot.id || (bot.team != 0 && v.team == bot.team)))
         .all(|v| (v.position + v.velocity * time).distance_squared(point) >= (radius + 6.0).powi(2))
 }
 
@@ -506,23 +515,16 @@ fn safe_explosive(
     let target = enemy.position + Vec3::Y * 0.9;
     let range = target.distance(shot.position);
     let flight = if mortar {
-        if !(22.0..=55.0).contains(&distance) {
+        if !mortar_trigger(shot, enemy) {
             return false;
         }
-        // Use the actual pitched muzzle velocity, including bank, launcher
-        // momentum and the 44.402 degree bore, for the descending intercept.
+        // Retain the port's safety check on the actual shell trajectory.
         let t = lob_time(
             shot.position.y - enemy.position.y,
             shot.velocity.y,
             sim.world.gravity,
         );
-        if t <= 0.0
-            || t > shot.remaining_life
-            || shot
-                .mortar_prediction(t, sim.world.gravity)
-                .distance(enemy.position + enemy.velocity * t)
-                > radius * 0.75
-        {
+        if t <= 0.0 || t > shot.remaining_life {
             return false;
         }
         t
@@ -583,7 +585,8 @@ fn safe_explosive(
             return false;
         }
         if sim.vehicles.iter().any(|v| {
-            v.id != bot.id
+            v.is_active()
+                && v.id != bot.id
                 && v.id != enemy.id
                 && (v.position + Vec3::Y * 0.9).distance_squared(point)
                     <= (v.spec.collision_radius + 0.5).powi(2)
@@ -606,7 +609,7 @@ fn drop_trigger(
 ) -> bool {
     let (minimum, fraction) = match slot.class {
         WeaponClass::DropperOil | WeaponClass::DropperFire => (7., 0.35),
-        WeaponClass::DropperMine => (8., 0.4),
+        WeaponClass::DropperMine | WeaponClass::DropperPopUpMine => (8., 0.4),
         WeaponClass::DropperPaint | WeaponClass::DropperSmoke => (3., 1.),
         _ => return false,
     };
@@ -711,6 +714,7 @@ impl SimSession {
                 WeaponClass::DropperOil
                     | WeaponClass::DropperFire
                     | WeaponClass::DropperMine
+                    | WeaponClass::DropperPopUpMine
                     | WeaponClass::DropperPaint
                     | WeaponClass::DropperSmoke
             );
@@ -728,7 +732,10 @@ impl SimSession {
                         self.vehicles[vi].bot_weapon_bursts[index] = 0.8;
                     }
                 }
-                if slot.class == WeaponClass::DropperMine {
+                if matches!(
+                    slot.class,
+                    WeaponClass::DropperMine | WeaponClass::DropperPopUpMine
+                ) {
                     let bot = &self.vehicles[vi];
                     // The sensor is live immediately. The 0.75 s lookahead
                     // is an AI escape prediction, not an arming delay.
@@ -782,7 +789,8 @@ impl SimSession {
                 }
             } else if !input.fire
                 || offset.length_squared() > slot.max_range * slot.max_range
-                || (!slot.class.requires_lock()
+                || (slot.class != WeaponClass::Mortar
+                    && !slot.class.requires_lock()
                     && slot.bore(bot).dot(offset) <= fire_dot * offset.length())
             {
                 continue;

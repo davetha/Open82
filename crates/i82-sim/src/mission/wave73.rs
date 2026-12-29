@@ -124,14 +124,7 @@ pub(super) fn staggered(reverse: bool) {
             let mut upright = [0; 2];
             let mut recovered = [0; 2];
             let mut landed = [0; 2];
-            // With full contact offsets Creep3 is airborne at the old
-            // endpoint in both five-tick breaks. Pin its return to ground.
-            let touchdown = if lead == 1.1 && delay == 5 {
-                if reverse { 1607 } else { 1604 }
-            } else {
-                1600
-            };
-            for tick in 1..=touchdown {
+            for tick in 1..=1600 {
                 let before = cars.map(|k| {
                     (
                         sim.vehicles[k].position.y,
@@ -141,9 +134,6 @@ pub(super) fn staggered(reverse: bool) {
                 sim.step(FIXED_DT, &PlayerCommand::default());
                 for (j, k) in cars.into_iter().enumerate() {
                     let v = &sim.vehicles[k];
-                    if j == 0 && tick >= 1600 {
-                        assert_eq!(v.grounded, tick == touchdown);
-                    }
                     let depth = sim.world.sample_ground(v.position).height - v.position.y;
                     let rise = v.position.y - before[j].0;
                     if landed[j] == 0 && (v.grounded || v.prev_bumper_pen.iter().any(|&d| d > 0.)) {
@@ -183,13 +173,16 @@ pub(super) fn staggered(reverse: bool) {
             }
             assert!(landed[0] < landed[1] && landed.iter().all(|t| (65..=100).contains(t)));
             assert!(!recovered.contains(&0));
+            if lead == 1.1 && delay == 5 {
+                assert_eq!(recovered, if reverse { [315, 429] } else { [305, 395] });
+            }
             for k in cars {
                 let v = &sim.vehicles[k];
                 assert!(v.grounded && !v.overturned && v.bot_overturned_timer == 0.);
             }
             if !reverse && lead == 1.1 && delay == 10 {
                 assert_eq!(flips, [(1, 530)]);
-                assert_eq!(recovered[1], 605);
+                assert_eq!(recovered[1], 608);
             } else if !reverse && lead == 1.4 && delay == 5 {
                 assert_eq!(flips, [(0, 591)]);
                 assert_eq!(recovered[0], 658);

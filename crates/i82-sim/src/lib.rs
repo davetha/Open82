@@ -1701,7 +1701,13 @@ impl SimSession {
         ttl_override: Option<f32>,
     ) {
         let is_trail = matches!(kind, HazardKind::OilSlick | HazardKind::FirePatch);
-        let default_life = if is_trail { 15.0 } else { 10.0 };
+        let default_life = if is_trail {
+            15.
+        } else if radius == weapons::POP_UP_RADIUS {
+            weapons::POP_UP_LIFE
+        } else {
+            10.
+        };
         let remaining_life = ttl_override
             .map(|t| t.clamp(0.1, default_life))
             .unwrap_or(default_life);
@@ -2340,8 +2346,12 @@ impl SimSession {
         amount: f32,
         weapon_class: Option<&str>,
     ) {
+        let wclass = weapon_class
+            .map(WeaponClass::from_slug)
+            .unwrap_or(WeaponClass::Slug);
         if self.player_control == ControlMode::OnFoot {
             // P1: incoming remote damage while on foot hurts the pedestrian directly
+            let amount = wclass.contact_damage(amount);
             if amount > 0.0 && !self.user_invincible() {
                 let ped_dmg = difficulty::pedestrian_damage(amount, 1.);
                 self.pedestrian.health = (self.pedestrian.health - ped_dmg).max(0.0);
@@ -2363,24 +2373,19 @@ impl SimSession {
         if let Some(pidx) = self.player_vehicle_index() {
             let vid = self.vehicles[pidx].id;
             let pos = self.vehicles[pidx].position;
-            let wclass = weapon_class
-                .map(WeaponClass::from_slug)
-                .unwrap_or(WeaponClass::Slug);
-            weapons::apply_weapon_status_effect(
-                wclass,
-                false,
+            let Some((damage, killed)) = weapons::remote_hit(
                 &mut self.vehicles[pidx],
+                attacker_id,
+                wclass,
+                amount,
                 &mut self.events,
-            );
-            let killed = if amount > 0.0 {
-                self.vehicles[pidx].apply_damage(amount, attacker_id ^ 0x99)
-            } else {
-                false
+            ) else {
+                return;
             };
             self.events.push(SimEvent::VehicleHit {
                 target_id: vid,
                 attacker_id,
-                damage: amount,
+                damage,
                 position: pos,
                 weapon_class: wclass,
             });
@@ -2415,8 +2420,9 @@ impl SimSession {
         let class = weapon_class
             .map(WeaponClass::from_slug)
             .unwrap_or(WeaponClass::Slug);
-        weapons::apply_weapon_status_effect(class, false, v, &mut self.events);
-        if v.apply_damage(amount, attacker_id ^ 0x99) {
+        if let Some((_, true)) =
+            weapons::remote_hit(v, attacker_id, class, amount, &mut self.events)
+        {
             // Remote hits arrive between ticks, before step clears the event queue.
             self.record_kill(target_id, Some(attacker_id));
         }
@@ -3505,7 +3511,7 @@ impl SimSession {
                 Some(0)
             }
         };
-        let mut burned_out_positions: Vec<Vec3> = Vec::new();
+        let mut burned_out_positions = Vec::new();
 
         // 0x100796cb refreshes duration only. An intervening mission
         // order can change either controller before the next burn tick.
@@ -3705,10 +3711,10 @@ impl SimSession {
                 });
             }
             if ev.burned_out {
-                burned_out_positions.push(veh.position);
+                burned_out_positions.push((veh.position, ev.burn_attacker));
                 self.events.push(SimEvent::VehicleDestroyed {
                     target_id: veh.id,
-                    attacker_id: None,
+                    attacker_id: ev.burn_attacker,
                     position: veh.position,
                     message: format!("{} burned up!", veh.driver_name),
                 });
@@ -3726,10 +3732,10 @@ impl SimSession {
             }
         }
         let mut blasts = Vec::new();
-        for bpos in burned_out_positions {
+        for (bpos, attacker) in burned_out_positions {
             weapons::death_blast(
                 bpos,
-                None,
+                attacker,
                 &mut self.vehicles,
                 &mut self.events,
                 &mut blasts,
@@ -4940,6 +4946,7 @@ pub fn apply_map_restrictions(
                 WeaponClass::DropperOil
                     | WeaponClass::DropperFire
                     | WeaponClass::DropperMine
+                    | WeaponClass::DropperPopUpMine
                     | WeaponClass::DropperPaint
                     | WeaponClass::DropperSmoke
             )
@@ -4968,7 +4975,11 @@ pub fn apply_map_restrictions(
         {
             return false;
         }
-        if r.no_liquid_throwers && matches!(w.class, WeaponClass::Flame | WeaponClass::KarpoonChip)
+        if r.no_liquid_throwers
+            && matches!(
+                w.class,
+                WeaponClass::Flame | WeaponClass::KarpoonChip | WeaponClass::AcidThrower
+            )
         {
             return false;
         }
@@ -11310,14 +11321,16 @@ Springs = 0
         for name in ["grlfirit", "grlirmis", "grradmis", "gmortar"] {
             assert_eq!(shoot(&mut sim, name, 36.0), None);
         }
+        assert_eq!(shoot(&mut sim, "gmortar", 67.0), None);
         assert!(sim.events.is_empty());
         sim.world.box_colliders.clear();
         assert_eq!(shoot(&mut sim, "grlfirit", 36.0), Some(WeaponClass::Rocket));
         assert_eq!(shoot(&mut sim, "gmortar", 22.0), None);
-        assert_eq!(shoot(&mut sim, "gmortar", 36.0), Some(WeaponClass::Mortar));
+        assert_eq!(shoot(&mut sim, "gmortar", 36.0), None);
+        assert_eq!(shoot(&mut sim, "gmortar", 67.0), Some(WeaponClass::Mortar));
         assert_eq!(shoot(&mut sim, "gmortar", 56.0), None);
         sim.vehicles[0].velocity = Vec3::X * 15.0;
-        assert_eq!(shoot(&mut sim, "gmortar", 36.0), None);
+        assert_eq!(shoot(&mut sim, "gmortar", 67.0), None);
         sim.vehicles[0].velocity = Vec3::ZERO;
         let mut teammate = sim.vehicles[1].clone();
         teammate.id = 3;

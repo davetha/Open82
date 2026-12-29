@@ -2302,6 +2302,10 @@ impl MissionRuntime {
                                 .and(self.user_team)
                         })
                         .unwrap_or_default();
+                    // Story nearestEnemy (0x10009d10..0x10009ed3).
+                    // The initial best squared distance is 250000, and
+                    // neither a neutral observer nor a neutral candidate
+                    // participates. Arena FFA uses its own team mapping.
                     let nearest = self
                         .script
                         .objects
@@ -2310,11 +2314,15 @@ impl MissionRuntime {
                         .filter_map(|(i, _)| {
                             let vi = self.vehicle_index(i as i32, view)?;
                             let v = &view.vehicles[vi];
+                            let distance_sq = v.position.distance_squared(origin);
                             (Some(vi) != exclude
                                 && v.occupied
                                 && v.is_active()
-                                && (team == 0 || v.team != team))
-                                .then_some((i as i32, v.position.distance_squared(origin)))
+                                && team != 0
+                                && v.team != 0
+                                && v.team != team
+                                && distance_sq < 250_000.)
+                                .then_some((i as i32, distance_sq))
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1));
                     self.write_cell(tidx, dst, nearest.map_or(-1, |(id, _)| id));

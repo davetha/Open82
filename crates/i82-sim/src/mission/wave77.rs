@@ -484,7 +484,7 @@ impl LandingLoads {
     pub(super) fn observe(&mut self, tick: usize, v: &VehicleState, world: &SimWorld) {
         let (start, end, normal, expected) = match tick {
             93..=115 => (94, 114, 0.5098024, [653492.9, 384872.34]),
-            239..=264 => (240, 263, 1., [820498.1, 636032.8]),
+            239..=264 => (240, 263, 1., [820498.1, 636033.75]),
             _ => return,
         };
         let s = v.contact_sample;

@@ -8,6 +8,8 @@ pub struct FlightState {
     elapsed: f32,
     fuse: Option<f32>,
     motion: Motion,
+    #[serde(default)]
+    pub(super) tracking_beacon: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

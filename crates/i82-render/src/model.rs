@@ -2156,6 +2156,24 @@ pub fn spawn_vehicle_with_opts(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> RenderResult<Entity> {
+    let variant_low = vdf.variant_name.to_ascii_lowercase();
+    if lod != ModelLod::Hulk
+        && (variant_low.contains("cut bike") || variant_low.contains("cut motorcycle"))
+        && let Ok(bike_ent) = spawn_cut_motorcycle(
+            commands,
+            parent,
+            transform,
+            active_weapons,
+            vfs,
+            textures,
+            meshes,
+            materials,
+            images,
+        )
+    {
+        return Ok(bike_ent);
+    }
+
     let body_geom = cdf
         .entity
         .geometry_files
@@ -2707,6 +2725,316 @@ pub fn spawn_vehicle_with_opts(
     }
 
     Ok(car_root)
+}
+
+/// Lost Features Cut Motorcycle Prototype: extracts the authentic 1999 3D motorcycle sub-hierarchy
+/// (`CCE_BIK1` -> `body1`, `gastank1`, `handlebars1`, `front_fend1`, `tirefront1`, 265 verts / 125 tris)
+/// hidden in the bed of `'70 Courcheval El Paseo` (`ccelpasn.sbx`), stands it upright facing `+Z`,
+/// clones `tirefront1` for the rear wheel (hidden under `CCE_TARP1` in the pickup bed), and wires
+/// live wheel spin/steer, handlebar steering, weapon hardpoints, lights, and regen glow.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_cut_motorcycle(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    active_weapons: &[(String, String)],
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    let bytes = resolve_sbx_bytes("ccelpasn.sbx", vfs)?;
+    let model = SbxModel::parse(&bytes)?;
+    let bik_root = model
+        .find_node("CCE_BIK1")
+        .ok_or_else(|| RenderError::MissingAsset("ccelpasn.sbx CCE_BIK1".into()))?;
+
+    let mut root_cmd = commands.spawn((transform, Visibility::default()));
+    if let Some(p) = parent {
+        root_cmd.insert(ChildOf(p));
+    }
+    let bike_root = root_cmd.id();
+
+    // Scale recovered pickup-bed dirtbike (~1.35 m) to full-size combat motorcycle (~2.0 m)
+    const BIKE_SCALE: f32 = 1.45;
+    let body_group = commands
+        .spawn((
+            Transform::from_scale(Vec3::splat(BIKE_SCALE)),
+            Visibility::default(),
+            VehicleExteriorBody,
+            ChildOf(bike_root),
+        ))
+        .id();
+
+    let mat_handles: Vec<Handle<StandardMaterial>> = model
+        .materials
+        .iter()
+        .map(|m| {
+            let loaded = m
+                .texture_name
+                .as_deref()
+                .and_then(|n| textures.load(n, TextureRole::Prop, vfs, images));
+            let has_alpha = loaded.as_ref().is_some_and(|(_, a)| *a);
+            let tex = loaded.map(|(h, _)| h);
+            let sm = StandardMaterial {
+                base_color: Color::srgb(
+                    m.diffuse[0].max(0.72),
+                    m.diffuse[1].max(0.72),
+                    m.diffuse[2].max(0.72),
+                ),
+                base_color_texture: tex,
+                alpha_mode: if has_alpha {
+                    AlphaMode::Mask(0.5)
+                } else {
+                    AlphaMode::Opaque
+                },
+                perceptual_roughness: 0.45,
+                metallic: 0.22,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            };
+            materials.add(sm)
+        })
+        .collect();
+
+    let regen_mat = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        alpha_mode: AlphaMode::Add,
+        unlit: true,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let regen_light = commands
+        .spawn((
+            PointLight {
+                color: Color::srgb(1.0, 207.0 / 255.0, 239.0 / 255.0),
+                intensity: 0.0,
+                range: 18.0,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, 1.2, 0.0),
+            ChildOf(bike_root),
+        ))
+        .id();
+    let regen_root = commands
+        .spawn((
+            Transform::from_scale(Vec3::splat(BIKE_SCALE * 1.02)),
+            Visibility::Hidden,
+            VehicleRegenGlow {
+                material: regen_mat.clone(),
+                light: regen_light,
+            },
+            ChildOf(bike_root),
+        ))
+        .id();
+
+    let spawn_part_meshes = |commands: &mut Commands,
+                             meshes: &mut Assets<Mesh>,
+                             part_parent: Entity,
+                             node_mesh: &i82_formats::sbx::SbxMesh,
+                             mats: &[Handle<StandardMaterial>]| {
+        let mut by_mat: std::collections::HashMap<u16, Vec<(usize, &SbxFace)>> =
+            std::collections::HashMap::new();
+        for (fi, f) in node_mesh.faces.iter().enumerate() {
+            by_mat.entry(f.material_index).or_default().push((fi, f));
+        }
+        for (mi, faces) in by_mat {
+            if let Some(bm) = build_submesh(node_mesh, &faces)
+                && let Some(mh) = mats.get(mi as usize)
+            {
+                commands.spawn((
+                    Mesh3d(meshes.add(bm)),
+                    MeshMaterial3d(mh.clone()),
+                    Transform::IDENTITY,
+                    ChildOf(part_parent),
+                ));
+            }
+        }
+    };
+
+    let mut tire_node_idx: Option<usize> = None;
+    for ci in model.children(bik_root) {
+        let node = &model.nodes[ci];
+        let Some(node_mesh) = &node.mesh else {
+            continue;
+        };
+        let low = node.name.to_ascii_lowercase();
+        if low.contains("tirefront") {
+            tire_node_idx = Some(ci);
+            continue;
+        }
+        // In ccelpasn.sbx, CCE_BIK1 parts carry pickup-bed tilt in their SBX local_transform,
+        // while their raw mesh vertices are modeled upright facing +Z.
+        let local_tf = if low.contains("handlebar") {
+            Transform::from_xyz(0.0, 0.24 + 0.7836, 0.6965)
+        } else if low.contains("front_fend") {
+            Transform::from_xyz(0.0, 0.24 + 0.42, 0.88)
+        } else {
+            Transform::from_xyz(0.0, 0.24, 0.0)
+        };
+        let part_ent = commands
+            .spawn((local_tf, Visibility::default(), ChildOf(body_group)))
+            .id();
+        spawn_part_meshes(commands, meshes, part_ent, node_mesh, &mat_handles);
+
+        // Mirror body meshes into additive regen glow shell
+        let all_faces: Vec<(usize, &SbxFace)> = node_mesh.faces.iter().enumerate().collect();
+        if let Some(bm) = build_submesh(node_mesh, &all_faces) {
+            commands.spawn((
+                Mesh3d(meshes.add(bm)),
+                MeshMaterial3d(regen_mat.clone()),
+                local_tf,
+                ChildOf(regen_root),
+            ));
+        }
+    }
+
+    // Spawn spinning front wheel + matching cloned rear wheel from original CCE_BIK1 `tirefront1`.
+    // Center wheel vertices around the tire's bounding-box center so VehicleWheel spins cleanly around its axle.
+    if let Some(ti) = tire_node_idx
+        && let Some(tire_mesh) = &model.nodes[ti].mesh
+    {
+        let mut min_v = Vec3::splat(f32::MAX);
+        let mut max_v = Vec3::splat(f32::MIN);
+        for v in &tire_mesh.vertices {
+            let p = Vec3::from_array(*v);
+            min_v = min_v.min(p);
+            max_v = max_v.max(p);
+        }
+        let center = if min_v.x <= max_v.x {
+            (min_v + max_v) * 0.5
+        } else {
+            Vec3::ZERO
+        };
+        let mut centered_tire = tire_mesh.clone();
+        for v in &mut centered_tire.vertices {
+            v[0] -= center.x;
+            v[1] -= center.y;
+            v[2] -= center.z;
+        }
+        let axle_y = 0.28 * BIKE_SCALE;
+        for (is_front, wheel_index, z_off) in [(true, 0usize, 0.90_f32), (false, 2usize, -0.44_f32)]
+        {
+            let base_pos = Vec3::new(0.0, axle_y, z_off * BIKE_SCALE);
+            let wheel_ent = commands
+                .spawn((
+                    Transform::from_translation(base_pos).with_scale(Vec3::splat(BIKE_SCALE)),
+                    Visibility::default(),
+                    VehicleWheel {
+                        is_front,
+                        wheel_index,
+                        base_pos,
+                        base_rotation: Quat::IDENTITY,
+                    },
+                    ChildOf(bike_root),
+                ))
+                .id();
+            spawn_part_meshes(commands, meshes, wheel_ent, &centered_tire, &mat_handles);
+        }
+    }
+
+    // Mount active weapons onto front (cftbik01) & rear/top (cftbik02) hardpoints
+    let hardpoints = [
+        ("front", Transform::from_xyz(0.0, 1.05, 1.20)),
+        ("top", Transform::from_xyz(0.0, 1.15, -0.35)),
+        ("dropper", Transform::from_xyz(0.0, 0.65, -0.95)),
+    ];
+    for (slot_index, (mount_name, weapon_name)) in active_weapons.iter().enumerate() {
+        let Some(wdf) = find_weapon_def(weapon_name, vfs) else {
+            continue;
+        };
+        let Some(wgeom) = wdf.geometry_files.first() else {
+            continue;
+        };
+        let Ok(wbytes) = resolve_sbx_bytes(wgeom, vfs) else {
+            continue;
+        };
+        let Ok(wmodel) = SbxModel::parse(&wbytes) else {
+            continue;
+        };
+        let ml = mount_name.to_ascii_lowercase();
+        let tf = if ml.contains("drop") || ml.contains("back") || ml.contains("rear") {
+            hardpoints[2].1
+        } else if ml.contains("top") || ml.contains("roof") {
+            hardpoints[1].1
+        } else {
+            hardpoints[0].1
+        };
+        let is_turret = wdf.yaw_rate.is_some() || ml.contains("turret");
+        let w_lod = if is_turret {
+            ModelLod::WeaponTurret
+        } else {
+            ModelLod::WeaponInternal
+        };
+        if let Ok(went) = spawn_sbx_model(
+            commands,
+            Some(bike_root),
+            tf,
+            &wmodel,
+            w_lod,
+            None,
+            vfs,
+            textures,
+            meshes,
+            materials,
+            images,
+        ) && is_turret
+        {
+            commands.entity(went).insert(VehicleWeaponTurret {
+                slot_index,
+                base_rotation: tf.rotation,
+            });
+        }
+    }
+
+    // Authentic lfhhead.tga headlight & lfhbrake.tga taillight flares
+    let flare_quad = meshes.add(Rectangle::new(0.45, 0.45));
+    if let Some((head_tex, _)) = textures.load("lfhhead.tga", TextureRole::Prop, vfs, images) {
+        let head_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.96, 0.82, 0.95),
+            base_color_texture: Some(head_tex),
+            emissive: LinearRgba::new(3.2, 3.0, 2.2, 1.0),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(flare_quad.clone()),
+            MeshMaterial3d(head_mat),
+            Transform::from_xyz(0.0, 1.22, 1.38),
+            Visibility::Hidden,
+            VehicleHeadlightFlare,
+            ChildOf(bike_root),
+        ));
+    }
+    if let Some((brake_tex, _)) = textures.load("lfhbrake.tga", TextureRole::Prop, vfs, images) {
+        let brake_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.16, 0.08, 0.95),
+            base_color_texture: Some(brake_tex),
+            emissive: LinearRgba::new(4.2, 0.45, 0.12, 1.0),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(flare_quad),
+            MeshMaterial3d(brake_mat),
+            Transform::from_xyz(0.0, 0.96, -0.92),
+            Visibility::Hidden,
+            VehicleBrakeLight,
+            ChildOf(bike_root),
+        ));
+    }
+
+    Ok(bike_root)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3410,6 +3738,59 @@ mod tests {
             half[idx + 3],
             base[idx + 3],
             full_10[idx + 3]
+        );
+    }
+
+    #[test]
+    fn cut_motorcycle_spawns_original_cce_bik1_five_meshes_plus_rear_wheel() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut textures = TextureCache::new();
+
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            let root = spawn_cut_motorcycle(
+                &mut commands,
+                None,
+                Transform::IDENTITY,
+                &[],
+                &vfs,
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .expect("spawn_cut_motorcycle from ccelpasn.sbx CCE_BIK1");
+            assert!(root != Entity::PLACEHOLDER);
+        }
+        queue.apply(&mut world);
+
+        let wheels: Vec<VehicleWheel> = world
+            .query::<&VehicleWheel>()
+            .iter(&world)
+            .copied()
+            .collect();
+        assert_eq!(
+            wheels.len(),
+            2,
+            "Cut motorcycle must have front + rear original wheels"
+        );
+        assert!(wheels.iter().any(|w| w.is_front) && wheels.iter().any(|w| !w.is_front));
+        assert!(
+            world.query::<&Mesh3d>().iter(&world).count() >= 6,
+            "Cut motorcycle must spawn all original CCE_BIK1 parts plus cloned rear wheel"
+        );
+        assert_eq!(
+            world.query::<&VehicleRegenGlow>().iter(&world).count(),
+            1,
+            "Cut motorcycle must include retail VehicleRegenGlow shell"
         );
     }
 }
