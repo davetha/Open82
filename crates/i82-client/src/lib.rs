@@ -308,10 +308,10 @@ pub struct ActiveSim {
     pub prev_in_water: bool,
     pub prev_in_regen_area: bool,
     pub prev_player_ignition: Option<(u32, bool, f32)>,
-    pub prev_player_pending_respawn: bool,
+    pub prev_player_siren_active: bool,
+    pub cranking_active: bool,
     pub last_potato_beep_time: f32,
     pub underground_blend: f32,
-    pub siren_active: bool,
     pub look_yaw_offset: f32,
     handgun: PovHandgun,
     pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool, bool)>,
@@ -1073,9 +1073,6 @@ impl PendingMpWelcomeBuffer {
         for id in vis_ids {
             if let Some((steer, flags, wheel_blown, ped_anim)) = self.peer_visuals.remove(&id) {
                 session.set_remote_vehicle_visuals(id, steer, flags, wheel_blown, ped_anim);
-                if let Some(v) = session.vehicles.iter_mut().find(|v| v.id == id) {
-                    v.siren_on = (flags & 8) != 0;
-                }
             }
         }
         for (prop_id, velocity) in std::mem::take(&mut self.broken_props) {
@@ -2822,6 +2819,7 @@ pub fn spawn_playable_arena(
         let v = &sim.vehicles[pi];
         (v.id, v.engine_running, v.ignition_delay())
     });
+    let init_player_siren_active = sim.player_siren().active;
 
     Ok((
         root,
@@ -2850,10 +2848,10 @@ pub fn spawn_playable_arena(
             prev_in_water: false,
             prev_in_regen_area: false,
             prev_player_ignition: init_player_ignition,
-            prev_player_pending_respawn: false,
+            prev_player_siren_active: init_player_siren_active,
+            cranking_active: false,
             last_potato_beep_time: -10.0,
             underground_blend: 0.0,
-            siren_active: false,
             look_yaw_offset: 0.0,
             handgun: default(),
             gamepad_input: None,
@@ -3611,7 +3609,6 @@ pub fn step_simulation_system(
                 .push_feed("Cannot manual respawn while carrying Trout/Hot Potato!".to_string());
         } else {
             sim_res.session.respawn_player_vehicle();
-            sim_res.siren_active = false;
             sim_res.prev_internal_damage = [0.0; 4];
         }
     }
@@ -3788,16 +3785,9 @@ pub fn step_simulation_system(
                         cmd.use_special_slot = Some(spec_i);
                     }
                 }
-                horn_pressed = keys.just_pressed(kb.horn) || act("horn");
-                if horn_pressed {
-                    let is_cop = sim_res
-                        .session
-                        .player_vehicle_index()
-                        .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren);
-                    if is_cop {
-                        sim_res.siren_active = !sim_res.siren_active;
-                    }
-                }
+                let horn_action = act("horn");
+                cmd.vehicle.horn = keys.pressed(kb.horn) || horn_action;
+                horn_pressed = keys.just_pressed(kb.horn) || horn_action;
             }
         } else {
             let ped_fire_held = keys.pressed(kb.fire)
@@ -4783,27 +4773,39 @@ pub fn step_simulation_system(
         None
     };
 
-    let (cur_player_ignition, cur_start_sound, cur_pending_respawn, cur_has_siren) =
+    let (cur_player_ignition, cur_start_sound, cur_is_active) =
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let v = &sim_res.session.vehicles[pidx];
             (
                 Some((v.id, v.engine_running, v.ignition_delay())),
                 v.spec.start_sound.as_deref().map(str::to_string),
-                !v.destroyed && !v.is_active(),
-                v.spec.has_siren,
+                v.is_active(),
             )
         } else {
-            (None, None, false, false)
+            (None, None, false)
         };
-    if (sim_res.prev_player_pending_respawn && !cur_pending_respawn) || !cur_has_siren {
-        sim_res.siren_active = false;
-    }
-    sim_res.prev_player_pending_respawn = cur_pending_respawn;
+    let cur_player_siren = sim_res.session.player_siren();
+    let siren_toggle_wav = if cur_player_siren.active != sim_res.prev_player_siren_active {
+        Some(resolve_horn_or_siren_wav(true, cur_player_siren.active))
+    } else {
+        None
+    };
+    sim_res.prev_player_siren_active = cur_player_siren.active;
     let ignition_transition_wav = resolve_ignition_transition_wav(
         sim_res.prev_player_ignition,
         cur_player_ignition,
         cur_start_sound.as_deref(),
     );
+    // Wave 138B: distinguish starter cranking from timed police siren delays sharing +0xf0.
+    let started_crank = matches!(
+        ignition_transition_wav.as_deref(),
+        Some(w) if w != "gearwalk.wav"
+    );
+    if started_crank {
+        sim_res.cranking_active = true;
+    } else if !cur_is_active || cur_player_ignition.is_none_or(|(_, _, delay)| delay <= 0.0) {
+        sim_res.cranking_active = false;
+    }
     sim_res.prev_player_ignition = cur_player_ignition;
 
     let now_secs = time.elapsed_secs();
@@ -4812,7 +4814,7 @@ pub fn step_simulation_system(
     let (eng_wav_opt, rpm_val, eng_run_val, on_foot_val) =
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let v = &sim_res.session.vehicles[pidx];
-            if player_engine_loop_active(v) {
+            if player_engine_loop_active(v, sim_res.cranking_active) {
                 (
                     Some(engine_wav_for_tier(
                         v.spec.engine_tier,
@@ -5053,11 +5055,11 @@ pub fn step_simulation_system(
         let skid_vol = tire_mix.skid_vol;
         let road_vol = tire_mix.road_vol;
         let road_pitch = tire_mix.road_pitch;
-        let weather_ambient = match sim_res.session.world.weather {
-            i82_formats::ascii::WeatherKind::Thunderstorm
-            | i82_formats::ascii::WeatherKind::Raining => Some("envrain2.wav".to_string()),
-            _ => None,
-        };
+        let weather_ambient = sim_res
+            .session
+            .world
+            .rain_effects()
+            .then(|| "envrain2.wav".to_string());
         let msa_loop_ambient = weather_ambient.or_else(|| {
             sim_res
                 .session
@@ -5106,18 +5108,12 @@ pub fn step_simulation_system(
         };
         let siren_vol = if muted {
             0.0
-        } else if sim_res.siren_active
-            && !on_foot_val
-            && sim_res
-                .session
-                .player_vehicle_index()
-                .is_some_and(|pi| sim_res.session.vehicles[pi].is_active())
-        {
+        } else if cur_player_siren.active {
             0.42
         } else {
             let mut best = 0.0_f32;
             for v in &sim_res.session.vehicles {
-                if v.siren_on && v.is_active() {
+                if v.siren_active() {
                     let dist = v.position.distance(listener_pos);
                     if dist < 120.0 {
                         best = best.max(0.40 * (1.0 - dist / 120.0));
@@ -5223,12 +5219,15 @@ pub fn step_simulation_system(
             for &(wav, vol, min_int) in &extra_one_shots {
                 queue_wasm_one_shot(bank, wav, vol * 0.65, now_secs, min_int);
             }
-            if horn_pressed {
-                let is_cop = sim_res
+            if let Some(wav) = siren_toggle_wav {
+                queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.20);
+            } else if horn_pressed
+                && !sim_res
                     .session
                     .player_vehicle_index()
-                    .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren);
-                let wav = resolve_horn_or_siren_wav(is_cop, sim_res.siren_active);
+                    .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren)
+            {
+                let wav = resolve_horn_or_siren_wav(false, false);
                 queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.35);
             }
             if let Some(wav) = ignition_transition_wav.as_deref() {
@@ -5366,12 +5365,24 @@ pub fn step_simulation_system(
                 min_int,
             );
         }
-        if horn_pressed {
-            let is_cop = sim_res
+        if let Some(wav) = siren_toggle_wav {
+            play_one_shot(
+                &mut commands,
+                bank,
+                vfs.provider.as_ref(),
+                assets,
+                wav,
+                0.75,
+                now_secs,
+                0.20,
+            );
+        } else if horn_pressed
+            && !sim_res
                 .session
                 .player_vehicle_index()
-                .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren);
-            let wav = resolve_horn_or_siren_wav(is_cop, sim_res.siren_active);
+                .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren)
+        {
+            let wav = resolve_horn_or_siren_wav(false, false);
             play_one_shot(
                 &mut commands,
                 bank,
@@ -5501,6 +5512,10 @@ pub fn step_simulation_system(
 
     let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
     let mut snap = sim_res.session.hud_snapshot();
+    // Wave 138B: timed police siren transitions share +0xf0 with the starter; don't show START on a running car.
+    if !sim_res.cranking_active && snap.engine_running {
+        snap.ignition_delay = 0.0;
+    }
     // Wave 103B: during the retail 20.0 s post-match celebration window (DLL 0x100d8768..0x100d9881),
     // show the countdown until result.ldl opens and hint that [Enter] skips straight to results.
     let mr = &sim_res.session.mode_runtime;
@@ -8482,11 +8497,7 @@ pub fn step_vfx_and_extras_system(
             .get(parent.parent())
             .ok()
             .and_then(|(_, sv)| sim.vehicles.iter().find(|v| v.id == sv.vehicle_id))
-            .is_some_and(|v| {
-                !v.destroyed
-                    && !v.mission_hidden
-                    && (v.siren_on || (v.is_player && sim_res.siren_active))
-            });
+            .is_some_and(|v| v.siren_active());
         *vis = if active && (pl.is_red == red_phase) {
             Visibility::Inherited
         } else {
@@ -8712,13 +8723,14 @@ pub fn step_vfx_and_extras_system(
             // NO2 twin-tailpipe animated 16-frame GrdFir01..16.bmp flame ribbons are driven
             // directly by `sync_no2_flames_system` (DLL 0x10184290 / 0x10059aa0).
             let cond = v.condition_fraction();
+            let wind = sim.particle_wind();
             if (v.threats.fire_timer > 0.0 || v.destroyed || cond < 0.18)
                 && tick_phase.is_multiple_of(4)
             {
                 let hood = v.position + v.forward() * 0.9 + Vec3::Y * 1.1;
                 commands.spawn((
                     ParticleVfx {
-                        velocity: Vec3::new(0.0, 3.6, 0.0),
+                        velocity: Vec3::new(0.0, 3.6, 0.0) + wind,
                         age: 0.0,
                         max_age: 0.85,
                         start_scale: 0.75,
@@ -8739,7 +8751,7 @@ pub fn step_vfx_and_extras_system(
                 let hood = v.position + v.forward() * 1.1 + Vec3::Y * 1.05;
                 commands.spawn((
                     ParticleVfx {
-                        velocity: Vec3::new(0.0, 3.0, 0.0),
+                        velocity: Vec3::new(0.0, 3.0, 0.0) + wind,
                         age: 0.0,
                         max_age: 0.90,
                         start_scale: 0.68,
@@ -8756,7 +8768,7 @@ pub fn step_vfx_and_extras_system(
                 let hood = v.position + v.forward() * 1.1 + Vec3::Y * 1.0;
                 commands.spawn((
                     ParticleVfx {
-                        velocity: Vec3::new(0.0, 2.3, 0.0),
+                        velocity: Vec3::new(0.0, 2.3, 0.0) + wind,
                         age: 0.0,
                         max_age: 0.75,
                         start_scale: 0.45,
@@ -8831,13 +8843,20 @@ pub fn step_vfx_and_extras_system(
                     .map(|d| d.name.as_str())
                     .unwrap_or("");
                 let roost_kind = classify_surface_roost(surf);
-                let roost_mat = match roost_kind {
-                    SurfaceRoostKind::Acid => vfx_a.acid_spray_mat.clone(),
-                    SurfaceRoostKind::Snow => vfx_a.snow_roost_mat.clone(),
-                    SurfaceRoostKind::Grass => vfx_a.grass_roost_mat.clone(),
-                    SurfaceRoostKind::LightDirt => vfx_a.light_dirt_roost_mat.clone(),
-                    SurfaceRoostKind::DarkDirt => vfx_a.dirt_roost_mat.clone(),
-                    SurfaceRoostKind::Dust => vfx_a.dust_mat.clone(),
+                // Wave 138B (DLL 0x100cba5e..0x100cbaac): rain replaces dry surface roost with water spray.
+                let roost_mat = if sim.world.rain_effects()
+                    && !matches!(roost_kind, SurfaceRoostKind::Acid | SurfaceRoostKind::Snow)
+                {
+                    vfx_a.water_spry_mat.clone()
+                } else {
+                    match roost_kind {
+                        SurfaceRoostKind::Acid => vfx_a.acid_spray_mat.clone(),
+                        SurfaceRoostKind::Snow => vfx_a.snow_roost_mat.clone(),
+                        SurfaceRoostKind::Grass => vfx_a.grass_roost_mat.clone(),
+                        SurfaceRoostKind::LightDirt => vfx_a.light_dirt_roost_mat.clone(),
+                        SurfaceRoostKind::DarkDirt => vfx_a.dirt_roost_mat.clone(),
+                        SurfaceRoostKind::Dust => vfx_a.dust_mat.clone(),
+                    }
                 };
                 let rear = v.position - v.forward() * (v.spec.half_length + 0.3) + Vec3::Y * 0.30;
                 commands.spawn((
@@ -11293,9 +11312,6 @@ mod wasm_entry {
                                 wheel_blown,
                                 ped_anim,
                             );
-                            if let Some(v) = sim.session.vehicles.iter_mut().find(|v| v.id == id) {
-                                v.siren_on = (flags & 8) != 0;
-                            }
                         } else {
                             loader
                                 .pending_mp
@@ -11647,7 +11663,9 @@ mod wasm_entry {
                     let f: u8 = (if v.braking { 1 } else { 0 })
                         | (if v.headlights_on { 2 } else { 0 })
                         | (if v.no2_timer > 0.0 { 4 } else { 0 })
-                        | (if v.siren_on || sim.siren_active { 8 } else { 0 });
+                        | (if v.siren_active() { 8 } else { 0 })
+                        | (if v.siren_switch() { 16 } else { 0 })
+                        | (if v.siren_on { 32 } else { 0 });
                     let mut wb: u8 = 0;
                     for (wi, &b) in v.wheel_blown.iter().enumerate() {
                         if b {
@@ -11669,7 +11687,9 @@ mod wasm_entry {
                     let f: u8 = (if v.braking { 1 } else { 0 })
                         | (if v.headlights_on { 2 } else { 0 })
                         | (if v.no2_timer > 0.0 { 4 } else { 0 })
-                        | (if v.siren_on || sim.siren_active { 8 } else { 0 });
+                        | (if v.siren_active() { 8 } else { 0 })
+                        | (if v.siren_switch() { 16 } else { 0 })
+                        | (if v.siren_on { 32 } else { 0 });
                     let mut wb: u8 = 0;
                     for (wi, &b) in v.wheel_blown.iter().enumerate() {
                         if b {
@@ -12943,8 +12963,8 @@ fn resolve_vehicle_steer_input(
     (digital_steer, false)
 }
 
-fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState) -> bool {
-    v.engine_running && v.is_active() && v.ignition_delay() <= 0.0
+fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState, cranking: bool) -> bool {
+    v.engine_running && v.is_active() && !cranking
 }
 
 fn resolve_ignition_transition_wav(
@@ -12954,13 +12974,16 @@ fn resolve_ignition_transition_wav(
 ) -> Option<String> {
     let (cid, run, delay) = cur?;
     let was_cranking = prev.is_some_and(|(pid, _, pdel)| pid == cid && pdel > 0.0);
-    if delay > 0.0 && !was_cranking {
+    let was_running = prev.is_some_and(|(pid, prun, _)| pid == cid && prun);
+    // Wave 138B: only treat a rising +0xf0 delay as a starter crank when the engine was OFF;
+    // timed police siren transitions on an already-running car also write +0xf0 (0.5/1.0 s).
+    if delay > 0.0 && !was_cranking && !was_running {
         if run {
             return Some(start_sound.unwrap_or("elg5star.wav").to_ascii_lowercase());
         }
         return Some("cough.wav".to_string());
     }
-    if prev.is_some_and(|(pid, prun, _)| pid == cid && prun) && !run && delay <= 0.0 {
+    if was_running && !run && delay <= 0.0 {
         return Some("gearwalk.wav".to_string());
     }
     None
@@ -13906,8 +13929,8 @@ mod tests {
                 .vehicles
                 .iter()
                 .find(|v| v.id == 100)
-                .is_some_and(|v| v.siren_on),
-            "buffered peer visual siren flag must replay on flush"
+                .is_some_and(|v| v.siren_active() && v.siren_on),
+            "buffered peer visual siren flag must activate siren_active() and siren_on on flush"
         );
     }
 
@@ -16144,12 +16167,13 @@ Vehicle_Data {
             Quat::IDENTITY,
         );
         veh.engine_running = true;
-        assert!(player_engine_loop_active(&veh));
+        assert!(player_engine_loop_active(&veh, false));
+        assert!(!player_engine_loop_active(&veh, true));
         veh.destroyed = true;
-        assert!(!player_engine_loop_active(&veh));
+        assert!(!player_engine_loop_active(&veh, false));
         veh.destroyed = false;
         veh.mission_hidden = true;
-        assert!(!player_engine_loop_active(&veh));
+        assert!(!player_engine_loop_active(&veh, false));
     }
 
     #[test]
@@ -16165,6 +16189,15 @@ Vehicle_Data {
                 Some("ESMARX.WAV"),
             ),
             Some("esmarx.wav".to_string())
+        );
+        // Wave 138B: timed police siren delay (0.5/1.0 s) on an already-running car must NOT re-trigger starter audio.
+        assert_eq!(
+            resolve_ignition_transition_wav(
+                Some((1, true, 0.0)),
+                Some((1, true, 0.5)),
+                Some("elg5star.wav"),
+            ),
+            None
         );
         assert_eq!(
             resolve_ignition_transition_wav(

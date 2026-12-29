@@ -374,8 +374,12 @@ pub(super) fn t17_takeover() -> Option<crate::SimSession> {
         sim.active_mission_beacon(),
         Some(sim.vehicles[ufo].position)
     );
+    // Preserve the VM frame used by the delayed-damage fixtures. Only
+    // advance the handoff clock between their staged changes of driver.
+    sim.advance_interaction_delay(0.5);
     sim.step(FIXED_DT, &interact);
     assert_eq!(sim.player_control, ControlMode::OnFoot);
+    sim.advance_interaction_delay(0.5);
     assert_eq!(sim.vehicles[0].team, 0);
     // Stage the live Bronco beside the pedestrian. Both transfers go
     // through the ordinary entry checks and the retail VM stays running.

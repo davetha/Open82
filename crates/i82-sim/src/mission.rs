@@ -1956,7 +1956,7 @@ impl MissionRuntime {
                 };
                 match name.as_str() {
                     "setLights" => vehicle.headlights_on = on,
-                    "setSiren" => vehicle.siren_on = on,
+                    "setSiren" => vehicle.request_siren(on, true),
                     _ => vehicle.carjack_allowed = on,
                 }
             }
@@ -3833,6 +3833,10 @@ mod tests {
         sim.step(FIXED_DT, &interact);
         assert_eq!(sim.player_control, ControlMode::OnFoot);
         sim.vehicles[bus].carjack_allowed = true;
+        for _ in 1..16 {
+            sim.step(FIXED_DT, &interact);
+            assert_eq!(sim.player_control, ControlMode::OnFoot);
+        }
         sim.step(FIXED_DT, &interact);
         assert_eq!(sim.player_vehicle_index(), Some(bus));
         assert!(sim.vehicles[bus].mission_driver.is_none());

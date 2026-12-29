@@ -7,6 +7,13 @@ use crate::{
 };
 
 fn interact(sim: &mut SimSession) {
+    // Exercise the doors after the prior handoff lock expires.
+    for _ in 0..40 {
+        if sim.interaction_delay <= 0.001 {
+            break;
+        }
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
     sim.step(
         FIXED_DT,
         &PlayerCommand {

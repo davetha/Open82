@@ -259,6 +259,10 @@ fn wave65_pedestrian_corner_detour_and_entry_limits() {
         assert_eq!(sim.player_control, ControlMode::OnFoot);
         assert!(!sim.vehicles[0].occupied);
     }
+    for _ in 5..16 {
+        sim.step(FIXED_DT, &interact);
+        assert_eq!(sim.player_control, ControlMode::OnFoot);
+    }
     sim.world.box_colliders.remove(0);
     let car = &sim.vehicles[0];
     let door = (car.position + car.rotation * car.spec.ped_door_local).with_y(0.);

@@ -781,6 +781,7 @@ pub struct VehicleInput {
     pub fire: bool,
     pub use_special: bool,
     pub toggle_engine: bool,
+    /// Held horn level. Police cars toggle their siren switch on the rising edge.
     pub horn: bool,
     pub steer_is_analog: bool,
 }
@@ -970,8 +971,16 @@ pub struct VehicleState {
     /// Immutable Trip chassis identity, independent of the current driver.
     #[serde(skip)]
     pub mission_car: Option<String>,
+    /// Script/driver request (+0x6a). May survive shutdown. Use
+    /// siren_active() for both audio and the light bar (0x1006a914).
     #[serde(default)]
     pub siren_on: bool,
+    #[serde(default)]
+    siren_active: bool,
+    #[serde(default)]
+    siren_switch: bool,
+    #[serde(default)]
+    horn_down: bool,
     #[serde(default = "default_carjack")]
     pub carjack_allowed: bool,
     #[serde(skip)]
@@ -1172,6 +1181,10 @@ impl VehicleState {
     // cached route, recovery maneuver or missile lock.
     pub(crate) fn seat_driver(&mut self, player: bool, mission_driver: Option<String>) {
         self.bind_driver(player, mission_driver);
+        // USER requests the siren before the starter (0x1009a06b).
+        if player && self.spec.has_siren {
+            self.request_siren(true, true);
+        }
         // PEDO state 20 samples the old driver before attachment. A new
         // occupant requests the ordinary starter (0x10099f20..0x1009a086).
         if !self.engine_running && self.havik_count() == 0 && self.ignition_delay == 0. {
@@ -1330,7 +1343,10 @@ impl VehicleState {
             driver_name: driver_name.into(),
             mission_driver: None,
             mission_car: None,
-            siren_on: false,
+            siren_on: spec.has_siren && is_player && occupied,
+            siren_active: spec.has_siren && is_player && occupied,
+            siren_switch: spec.has_siren,
+            horn_down: false,
             carjack_allowed: true,
             mission_hidden: false,
             mission_invincible: false,
@@ -1584,6 +1600,48 @@ impl VehicleState {
             (self.spec.bbox_max - self.spec.bbox_min) * 0.5,
         )?;
         (lo <= 1. && hi >= 0.).then_some(lo.max(0.))
+    }
+
+    /// Engine +0x6b drives the loop at 0x1007d238, independently of +0xf0.
+    pub fn siren_active(&self) -> bool {
+        self.siren_active && self.is_active()
+    }
+
+    /// CAR +0xa0e is independent of the engine and script request.
+    pub fn siren_switch(&self) -> bool {
+        self.siren_switch
+    }
+
+    pub(crate) fn apply_remote_siren_flags(&mut self, flags: u8) {
+        let active = (flags & 8) != 0;
+        let switch = (flags & 16) != 0;
+        let requested = (flags & 32) != 0;
+        self.siren_active = active;
+        self.siren_switch = switch || active;
+        self.siren_on = requested || active;
+    }
+
+    // 0x1007c630 remembers the request even with ignition off. Only the
+    // running path calls the handle-guarded transition at 0x1007c670.
+    pub(crate) fn request_siren(&mut self, on: bool, delayed: bool) {
+        self.siren_on = on;
+        if self.engine_running {
+            self.switch_siren(on, delayed);
+        } else {
+            self.siren_active = false;
+        }
+    }
+
+    fn switch_siren(&mut self, on: bool, delayed: bool) {
+        if !self.spec.has_siren {
+            return;
+        }
+        if !delayed {
+            self.ignition_delay = 0.;
+        } else if on != self.siren_active {
+            self.ignition_delay = if on { 0.5 } else { 1. };
+        }
+        self.siren_active = on;
     }
 
     // 0x1007d7e0. Keep the vehicle-local CRT stream independent of
@@ -1855,7 +1913,10 @@ impl VehicleState {
         // A new -1 stamp is relative to the session clock (0x101c4f47).
         self.special_banks.update(specials, now, 0.);
         self.target_age = 3.;
-        self.siren_on = false;
+        self.siren_switch = self.spec.has_siren;
+        self.horn_down = false;
+        self.siren_on = self.spec.has_siren && self.is_player && self.occupied;
+        self.siren_active = self.siren_on && self.engine_running && self.ignition_delay == 0.;
         self.headlights_on = false;
         self.shield_flash_timers.fill(0.);
         self.bot_path.clear();
@@ -2610,6 +2671,24 @@ fn integrate_vehicle(
             v.engine_running = false;
         } else {
             v.start_engine();
+        }
+    }
+    if v.spec.has_siren {
+        // 0x10060632 follows the ignition key. An immediate edge can
+        // cancel a successful crank, even if +0x6b already matches.
+        if v.occupied && v.is_active() && v.havik_count() == 0 {
+            if input.horn && !v.horn_down {
+                v.siren_switch = !v.siren_switch;
+                v.request_siren(v.siren_switch, false);
+            }
+            v.horn_down = input.horn;
+        }
+        // 0x1007cc5a reconciles ignition before consuming the shared
+        // clock. Automatic shutdown leaves the request latched.
+        if !v.engine_running && v.siren_active {
+            v.switch_siren(false, true);
+        } else if v.engine_running && v.siren_on && !v.siren_active {
+            v.switch_siren(true, true);
         }
     }
     // 0x1007ccba..0x1007cd08 skips the whole update on the expiry tick.
@@ -4755,6 +4834,8 @@ mod tests {
         assert_eq!(sim.world.surface_def(ice).unwrap().name, "Ice");
         assert_ne!(sim.vehicles[i].surface_index, ice);
         assert_eq!(sim.player_tire_audio(), silence);
+        // Stage the next tire sample after the exit lock.
+        sim.advance_interaction_delay(0.5);
         sim.pedestrian.position = sim.vehicles[j].position + Vec3::X * 2.;
         sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
         sim.step(FIXED_DT, &switch);
@@ -4829,6 +4910,8 @@ mod tests {
         };
         let mut driver = first;
         for (id, x, material, name) in [(98, 42., 1, "Ice"), (99, 54., 2, "Packed-Dirt")] {
+            // Keep the tire samples fixed while the handoff clock runs.
+            sim.advance_interaction_delay(0.5);
             let car = &mut sim.vehicles[driver];
             car.engine_running = false;
             car.velocity = Vec3::Z * 4.5;
@@ -4862,6 +4945,7 @@ mod tests {
                 }
             );
             assert!(target.occupied && !target.engine_running);
+            sim.advance_interaction_delay(0.5);
             sim.pedestrian.position = target.position + Vec3::X * 2.;
             sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
             driver = sim.vehicles.len();

@@ -486,6 +486,9 @@ pub struct SimWorld {
     pub mesh_colliders: Vec<MeshCollider>,
     pub breakables: Vec<BreakableProp>,
     pub gates: Vec<GateInstance>,
+    // Static GATE placements answer script queries without entering
+    // the host's moving-door list or deactivating their building.
+    static_gates: Vec<(String, bool)>,
     pub(crate) gate_revision: u32,
     pub(crate) wall_sweeps: BTreeMap<usize, WallSweep>,
     pub switches: Vec<SwitchInstance>,
@@ -823,6 +826,7 @@ impl SimWorld {
         let mut mesh_colliders = Vec::new();
         let mut breakables = Vec::new();
         let mut gates = Vec::new();
+        let mut static_gates = Vec::new();
         let mut switches = Vec::new();
         let mut regen_pads = Vec::new();
         let mut trout_zones = Vec::new();
@@ -1011,12 +1015,14 @@ impl SimWorld {
             // (including driveable ramp-gates aaedrjp1 & mall doors a_mldpd1!) splits its static
             // structure (ramps/walls) from its animated door leaves so the ramps/walls stay solid
             // while the open doorway lets cars drive cleanly through!
-            let has_moving_gate_anim = stf_def.class == ObjectClass::Gate
+            // +0x298 belongs to the class, even on a model with no moving
+            // clip. In that case the animation dispatch leaves the BSP alone.
+            let is_gate = stf_def.class == ObjectClass::Gate;
+            let has_moving_gate_anim = is_gate
                 && (0..model.nodes.len()).any(|ni| node_or_ancestor_is_animated(&model, ni));
-            let is_gate = has_moving_gate_anim
-                || (stf_def.class == ObjectClass::Gate
-                    && !stf_def.driveable
-                    && !file_low.contains("mldpt"));
+            if is_gate && !has_moving_gate_anim {
+                static_gates.push((placement.name.clone(), false));
+            }
             // 0x10087770 selects clip 0, flag 8 for reverse playback.
             let gate = |position, collider_idx| {
                 let animation_duration = model
@@ -1106,9 +1112,7 @@ impl SimWorld {
                 let half = (agg_max - agg_min) * 0.5;
                 let bounding_radius_xz = (half.x.powi(2) + half.z.powi(2)).sqrt() + 1.0;
 
-                let mut static_idx = None;
                 if let Some(mc) = static_mc {
-                    static_idx = Some(mesh_colliders.len());
                     mesh_colliders.push(mc);
                 }
                 let mut leaf_idx = None;
@@ -1116,7 +1120,6 @@ impl SimWorld {
                     leaf_idx = Some(mesh_colliders.len());
                     mesh_colliders.push(mc);
                 }
-                let added_collider_idx = leaf_idx.or(static_idx);
 
                 if stf_def.destructible || stf_def.explodes {
                     let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
@@ -1147,8 +1150,8 @@ impl SimWorld {
                         impact_velocity: Vec3::ZERO,
                     });
                 }
-                if is_gate {
-                    gates.push(gate(pos, added_collider_idx));
+                if has_moving_gate_anim {
+                    gates.push(gate(pos, leaf_idx));
                 }
                 continue;
             }
@@ -1194,7 +1197,7 @@ impl SimWorld {
                 });
             }
 
-            if is_gate {
+            if has_moving_gate_anim {
                 gates.push(gate(pos, None));
             }
 
@@ -1340,6 +1343,7 @@ impl SimWorld {
             mesh_colliders,
             breakables,
             gates,
+            static_gates,
             gate_revision: 0,
             wall_sweeps: BTreeMap::new(),
             switches,
@@ -2595,6 +2599,15 @@ impl SimWorld {
         broken
     }
 
+    /// 0x102ee144 controls wheel spray and the ambient sound branch.
+    /// It does not mark the tires as immersed.
+    pub fn rain_effects(&self) -> bool {
+        matches!(
+            self.weather,
+            WeatherKind::Raining | WeatherKind::Thunderstorm
+        )
+    }
+
     // 0x1009a712 compares the two actor axes, even at the same position.
     pub fn activate_switch_near(
         &mut self,
@@ -2622,7 +2635,17 @@ impl SimWorld {
             .find(|g| g.name.eq_ignore_ascii_case(name))
         {
             g.is_open_state = !g.is_open_state;
+            // 0x1012dafe..0x1012db28 reloads the clip endpoint on
+            // every dispatch, even if the previous play was mid-stroke.
+            g.open_progress = if g.is_open_state { 0. } else { 1. };
             g.hold_timer = None;
+            true
+        } else if let Some((_, open)) = self
+            .static_gates
+            .iter_mut()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            *open = !*open;
             true
         } else if let Some(sw) = self
             .switches
@@ -2642,6 +2665,10 @@ impl SimWorld {
                 .gates
                 .iter()
                 .any(|g| g.is_open_state && g.name.eq_ignore_ascii_case(name))
+                || self
+                    .static_gates
+                    .iter()
+                    .any(|(n, open)| *open && n.eq_ignore_ascii_case(name))
                 || self
                     .switches
                     .iter()

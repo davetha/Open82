@@ -2028,6 +2028,8 @@ fn wave97_driver_damage_stream() {
         (None, true, 1),
     ] {
         sim.set_local_peer_id(peer);
+        // Each sample stages a fresh shot at the door after handoff.
+        sim.advance_interaction_delay(0.5);
         if toggle && sim.player_control == ControlMode::OnFoot {
             let car = &sim.vehicles[0];
             sim.pedestrian.position = car.position - Vec3::X * 2.5;
@@ -4217,6 +4219,10 @@ fn wave105_pedestrian() {
         };
         sim.step(FIXED_DT, &cmd);
         assert_eq!(sim.player_vehicle_index(), Some(0));
+        for _ in 1..40 {
+            sim.step(FIXED_DT, &cmd);
+            assert_eq!(sim.player_vehicle_index(), Some(0));
+        }
         sim.vehicles[0].velocity = Vec3::Y * speed;
         sim.step(FIXED_DT, &cmd);
         assert_eq!(sim.player_control == ControlMode::OnFoot, exits);
@@ -11405,5 +11411,275 @@ fn wave137_shift_and_immersion() {
             assert_eq!(samples[0], samples[1]);
             println!("DAMAGE w137 wet {bits:08x} {expected} {:?}", samples[0]);
         }
+    }
+}
+
+fn police138() -> VehicleState {
+    let mut spec = crate::vehicle::VehiclePhysicsSpec::fallback_muscle();
+    spec.has_siren = true;
+    VehicleState::spawn(
+        1,
+        1,
+        "Patrol",
+        true,
+        true,
+        spec,
+        Vec3::new(100., 0., 100.),
+        Quat::IDENTITY,
+    )
+}
+
+#[test]
+fn wave138_siren_edges() {
+    let mut sim = wave107_session();
+    assert_eq!(sim.player_siren(), crate::SirenState::default());
+    sim.vehicles[0] = police138();
+    let mut horn = PlayerCommand::default();
+    horn.vehicle.horn = true;
+    let mut key = PlayerCommand::default();
+    key.vehicle.toggle_engine = true;
+    let siren = sim.player_siren();
+    assert!(siren.requested && siren.active && siren.switch);
+    for _ in 0..3 {
+        sim.step(FIXED_DT, &horn);
+        let siren = sim.player_siren();
+        assert!(!siren.requested && !siren.active && !siren.switch);
+        assert_eq!(sim.hud_snapshot().ignition_delay, 0.);
+    }
+    // setSiren writes the engine, leaving the driver's switch alone.
+    let car = &mut sim.vehicles[0];
+    car.request_siren(true, true);
+    assert!(car.siren_active() && !car.siren_switch());
+    assert_eq!(car.ignition_delay(), 0.5);
+    sim.step(FIXED_DT, &key);
+    let car = &mut sim.vehicles[0];
+    car.request_siren(true, true);
+    assert!(car.engine_running);
+    assert_eq!(car.ignition_delay(), 0.5 - FIXED_DT);
+    // Toggle back to on while already sounding. Immediate still clears +0xf0.
+    sim.step(FIXED_DT, &horn);
+    assert!(sim.vehicles[0].siren_switch());
+    assert_eq!(sim.vehicles[0].ignition_delay(), 0.);
+    sim.step(FIXED_DT, &key);
+    for i in 1..=81 {
+        let car = &sim.vehicles[0];
+        assert!(car.siren_on && !car.siren_active() && !car.engine_running);
+        assert_eq!(car.ignition_delay() > 0., i < 81);
+        sim.step(FIXED_DT, &key);
+    }
+    let car = &sim.vehicles[0];
+    assert!(car.engine_running && car.siren_active());
+    assert_eq!(car.ignition_delay(), 0.5 - FIXED_DT);
+    println!(
+        "MISSION w138 restart {:08x}",
+        car.ignition_delay().to_bits()
+    );
+    sim.step(FIXED_DT, &horn);
+    assert!(!sim.vehicles[0].siren_active());
+    assert_eq!(sim.vehicles[0].ignition_delay(), 0.);
+    sim.step(FIXED_DT, &key);
+    let car = &mut sim.vehicles[0];
+    car.internal_damage.engine = 1.;
+    sim.step(FIXED_DT, &key);
+    sim.step(FIXED_DT, &horn);
+    let car = &sim.vehicles[0];
+    assert!(car.siren_on && !car.siren_active() && !car.engine_running);
+    assert_eq!(car.ignition_delay(), 3. - FIXED_DT - FIXED_DT);
+    println!("MISSION w138 failed {:08x}", car.ignition_delay().to_bits());
+    let mut civilian = wave103_roster().remove(0);
+    civilian.request_siren(true, true);
+    assert!(civilian.siren_on && !civilian.siren_active());
+    assert_eq!(civilian.ignition_delay(), 0.);
+}
+
+#[test]
+fn wave138_siren_reboard() {
+    let world = parked_session().world;
+    let mut car = police138();
+    car.occupied = false;
+    for i in 1..=81 {
+        crate::step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+        assert!(!car.engine_running && car.siren_on && !car.siren_active());
+        if i == 40 {
+            let mut early = car.clone();
+            early.seat_driver(true, None);
+            assert!(!early.engine_running && early.ignition_delay() == car.ignition_delay());
+            println!(
+                "MISSION w138 early {:08x}",
+                early.ignition_delay().to_bits()
+            );
+        }
+    }
+    car.request_siren(false, true);
+    car.seat_driver(true, None);
+    assert!(car.engine_running && car.siren_on && !car.siren_active());
+    assert_eq!(car.ignition_delay(), 1.);
+    for i in 1..=41 {
+        crate::step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+        assert!(car.siren_active());
+        assert_eq!(car.ignition_delay() > 0., i < 41);
+    }
+    car.request_siren(false, true);
+    assert!(!car.siren_active());
+    assert_eq!(car.ignition_delay(), 1.);
+    println!(
+        "MISSION w138 delayed {} {}",
+        car.siren_switch(),
+        car.ignition_delay()
+    );
+}
+
+#[test]
+fn wave138_switch_retry() {
+    use crate::world::SwitchInstance;
+    let mut sim = parked_session();
+    let origin = sim.pedestrian.position;
+    sim.world.switches.push(SwitchInstance {
+        prop_id: 42,
+        name: "Lever".into(),
+        position: origin,
+        forward: Vec3::Z,
+        is_open_state: false,
+        sound: "click".into(),
+    });
+    let mut pressed = PlayerCommand::default();
+    pressed.pedestrian.interact_vehicle = true;
+    let mut flips = vec![];
+    for i in 0..=32 {
+        sim.pedestrian.position = origin;
+        sim.pedestrian.yaw = if i == 0 { 0. } else { std::f32::consts::PI };
+        if sim
+            .step(FIXED_DT, &pressed)
+            .iter()
+            .any(|e| matches!(e, crate::SimEvent::GateSound{sound,..} if sound == "click"))
+        {
+            flips.push(i);
+        }
+    }
+    assert_eq!(flips, [16, 32]);
+    assert!(!sim.world.is_open("Lever"));
+    assert!(sim.world.trigger_gate("lever") && sim.world.is_open("Lever"));
+    println!(
+        "MISSION w138 switch {flips:?} {}",
+        sim.world.is_open("Lever")
+    );
+}
+
+#[test]
+fn wave138_gate_retrigger() {
+    let Some(mut sim) = crate::tests::load_test_session_mode("a01", crate::GameMode::Race, false)
+    else {
+        return;
+    };
+    let world = &mut sim.world;
+    let index = world
+        .gates
+        .iter()
+        .position(|g| g.name.eq_ignore_ascii_case("Gate1"))
+        .unwrap();
+    let gate = &world.gates[index];
+    let leaf = gate.collider_idx.unwrap();
+    let id = gate.prop_id;
+    assert_eq!(gate.animation_duration, 2.);
+    assert!(!world.breakables.iter().any(|p| p.prop_id == id));
+    world.damage_direct_prop(id, 1e6, Vec3::ZERO, &mut sim.events);
+    assert!(sim.events.is_empty());
+    for (dt, open, progress) in [
+        (0.5, true, 0.25),
+        (0.25, false, 0.875),
+        (0.25, true, 0.125),
+        (60., true, 1.),
+        (2., false, 0.),
+    ] {
+        if world.is_open("gate1") != open {
+            assert!(world.trigger_gate("gate1"));
+            assert_eq!(world.gates[index].open_progress, if open { 0. } else { 1. });
+        }
+        assert!(world.step_gates_and_switches(dt).is_empty());
+        assert_eq!(world.gates[index].open_progress, progress);
+        assert_eq!(world.is_open("gate1"), open);
+        assert_eq!(world.mesh_colliders[leaf].active, progress <= 0.4);
+        assert!(
+            world
+                .mesh_colliders
+                .iter()
+                .enumerate()
+                .any(|(i, m)| i != leaf && m.prop_id == Some(id) && m.active)
+        );
+        println!(
+            "MISSION w138 gate {open} {progress} {}",
+            world.mesh_colliders[leaf].active
+        );
+    }
+    let mut mall =
+        crate::tests::load_test_session_mode("m03", crate::GameMode::KillFest, false).unwrap();
+    assert_eq!(mall.world.gates.len(), 12);
+    let solids = |w: &crate::world::SimWorld| {
+        w.mesh_colliders
+            .iter()
+            .filter(|m| m.name == "a_mldpt3.stf" && m.active)
+            .count()
+    };
+    assert_eq!(solids(&mall.world), 3);
+    assert!(mall.world.trigger_gate("jumpshop"));
+    mall.world.step_gates_and_switches(10.);
+    assert!(mall.world.is_open("jumpshop"));
+    assert_eq!(solids(&mall.world), 3);
+}
+
+#[test]
+fn wave138_weather_flight() {
+    use i82_formats::ascii::WeatherKind::*;
+    let mut control = Option::None;
+    for kind in [None, Windy, Raining, Snowing, Thunderstorm, Bugs] {
+        let mut sim = wave107_session();
+        sim.world.weather = kind;
+        assert_eq!(
+            sim.world.rain_effects(),
+            matches!(kind, Raining | Thunderstorm)
+        );
+        sim.step(FIXED_DT, &Default::default());
+        let mut target = wave103_roster().remove(1);
+        target.position.z += 250.;
+        for (id, mount) in [
+            ("Paint_Sprayer", "Dropper1"),
+            ("Mortar", "Top"),
+            ("Rocket_Launcher", "Front"),
+            ("Acid_Thrower", "Front"),
+            ("Smoke_Sprayer", "Dropper1"),
+        ] {
+            let mut slot = weapon108(id, 10, 1., 0., mount);
+            assert!(fire108(&mut sim, &mut slot, Option::None));
+        }
+        let flame = weapon108("Flame_Thrower", 10, 1., 0., "Front");
+        let tip =
+            |s: &mut crate::SimSession| s.emitters.flame_tip(&flame, &s.vehicles[0], &s.world);
+        assert!(tip(&mut sim).is_none());
+        for _ in 0..4 {
+            sim.step(FIXED_DT, &Default::default());
+            assert!(tip(&mut sim).is_some());
+        }
+        let shots: Vec<_> = sim
+            .projectiles
+            .iter()
+            .map(|p| (p.class, p.position, p.velocity))
+            .collect();
+        assert_eq!(shots.len(), 4);
+        let sight = tip(&mut sim).unwrap();
+        let enemy = crate::ai::combat_target(
+            &sim.vehicles[0],
+            std::slice::from_ref(&target),
+            &sim.mode_runtime,
+        )
+        .unwrap();
+        let state = (shots, sight, enemy.id);
+        assert_eq!(&state, control.get_or_insert_with(|| state.clone()));
+        let wind = sim.particle_wind();
+        assert_eq!(wind == Vec3::ZERO, kind == None);
+        println!(
+            "MISSION w138 flight {kind:?} {:08x?} {:08x?}",
+            wind.to_array().map(f32::to_bits),
+            state.0.iter().map(|s| s.1.z.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

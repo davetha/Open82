@@ -142,6 +142,14 @@ pub struct RadarBlip {
     pub targeted: bool,
 }
 
+/// Separate driver switch, engine request and audible/light-bar output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SirenState {
+    pub switch: bool,
+    pub requested: bool,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HudSnapshot {
     pub level_name: String,
@@ -382,6 +390,8 @@ pub struct SimSession {
     solo_cash: modes::SoloCash,
     pub player_control: ControlMode,
     pub pedestrian: PedestrianState,
+    // +0x2d8 on the current local input actor (PEDO or VHCL).
+    interaction_delay: f32,
     pub selected_weapon: usize,
     pub selected_special: usize,
     pub weapons_grouped: bool,
@@ -1035,6 +1045,7 @@ impl SimSession {
                 ControlMode::InVehicle(player_vid)
             },
             pedestrian,
+            interaction_delay: 0.,
             selected_weapon: 0,
             selected_special: 0,
             weapons_grouped: true,
@@ -1962,6 +1973,7 @@ impl SimSession {
             } else {
                 0.0
             };
+            v.apply_remote_siren_flags(flags);
             for (i, blown) in v.wheel_blown.iter_mut().enumerate() {
                 *blown = (wheel_blown & (1 << i)) != 0;
             }
@@ -2323,6 +2335,7 @@ impl SimSession {
     }
 
     fn finish_player_respawn(&mut self) {
+        self.interaction_delay = 0.;
         self.pedestrian.health = self.pedestrian.max_health;
         self.reset_boarding_controls();
         // The manager reuses the PEDO and its +0x398 targeting object.
@@ -2873,6 +2886,9 @@ impl SimSession {
         else {
             return false;
         };
+        // Forced placement is also used by the host to stage a pedestrian
+        // directly. Only the ordinary exit transfers the half-second lock.
+        self.interaction_delay = if forced { 0. } else { 0.5 };
         self.vehicles[idx].occupied = false;
         self.vehicles[idx].is_player = false;
         self.pedestrian = ped;
@@ -2907,6 +2923,10 @@ impl SimSession {
                 }
             }
         }
+    }
+
+    fn advance_interaction_delay(&mut self, dt: f32) {
+        self.interaction_delay = (self.interaction_delay - dt).max(0.);
     }
 
     fn reset_boarding_controls(&mut self) {
@@ -3257,10 +3277,15 @@ impl SimSession {
             car.special_banks.update(slots, now, dt);
         }
 
-        if cmd.toggle_exit_enter || cmd.pedestrian.interact_vehicle {
+        // 0x1009a4a0 spends the pedestrian retry interval even on a
+        // miss. A scripted triggerGate never goes through this input gate.
+        if (cmd.toggle_exit_enter || cmd.pedestrian.interact_vehicle)
+            && self.interaction_delay <= 0.001
+        {
             // Exact DLL 0x1009a4a0 / 0x1009a712 (S1): only an on-foot pedestrian within 2 m
             // facing a Switch_Object can flip it; drivers only exit/enter vehicles on [X].
             let sw_sounds = if self.player_control == ControlMode::OnFoot {
+                self.interaction_delay = 0.2;
                 let ped_fwd = Vec3::new(self.pedestrian.yaw.sin(), 0.0, self.pedestrian.yaw.cos());
                 self.world
                     .activate_switch_near(self.pedestrian.position, ped_fwd)
@@ -3314,6 +3339,7 @@ impl SimSession {
                                 );
                             }
                             self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
+                            self.interaction_delay = 0.5;
                             self.reset_boarding_controls();
                             self.push_feed(format!("Entered {}", self.vehicles[vi].spec.name));
                         }
@@ -3321,6 +3347,9 @@ impl SimSession {
                 }
             }
         }
+
+        // 0x100955b3 -> 0x10049eec subtracts after input.
+        self.advance_interaction_delay(dt);
 
         if let Some(pidx) = self.player_vehicle_index() {
             let selection = &mut self.vehicles[pidx].weapon_selection;
@@ -3496,6 +3525,8 @@ impl SimSession {
             || cmd.vehicle.fire
             || cmd.vehicle.handbrake
             || cmd.vehicle.use_special
+            || cmd.vehicle.horn
+            || cmd.vehicle.toggle_engine
             || cmd.cycle_weapon
             || cmd.cycle_special
             || cmd.fire_in_car_handgun
@@ -4692,6 +4723,25 @@ impl SimSession {
             self.target_lock.lock_progress = 0.0;
             self.target_lock.locked = false;
             self.target_lock.shielded = false;
+        }
+    }
+
+    /// Retail particle drift in metres per second. Applied to flare
+    /// positions in the sim. Smoke and other visual particles are host-side.
+    pub fn particle_wind(&self) -> Vec3 {
+        self.wind
+    }
+
+    /// Local police controls and output. All flags are off on foot or
+    /// in an unequipped car, even if a script requested a siren there.
+    pub fn player_siren(&self) -> SirenState {
+        match self.player_vehicle_index().map(|i| &self.vehicles[i]) {
+            Some(v) if v.spec.has_siren => SirenState {
+                switch: v.siren_switch(),
+                requested: v.siren_on,
+                active: v.siren_active(),
+            },
+            _ => SirenState::default(),
         }
     }
 
@@ -5946,6 +5996,9 @@ mod tests {
             sim.step(FIXED_DT, &cmd);
         }
         assert!(sim.pedestrian.position.distance(walk_start) > 1.5);
+        for _ in 0..9 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
 
         let door_world = sim.vehicles[0].position
             + sim.vehicles[0].rotation * sim.vehicles[0].spec.ped_door_local;
@@ -8290,6 +8343,9 @@ mod tests {
             assert_eq!(m04.player_control, ControlMode::OnFoot);
             // Move parked car out of enter range so pressing [X] while facing away doesn't re-enter it
             m04.vehicles[0].position = sw.position + Vec3::new(30.0, 0.0, 0.0);
+            for _ in 1..40 {
+                m04.step(FIXED_DT, &Default::default());
+            }
             // Position ped 1.2 m away facing AWAY -> must not flip
             m04.pedestrian.position = sw.position + sw.forward * 1.2;
             m04.pedestrian.yaw = sw.forward.x.atan2(sw.forward.z);
@@ -8302,6 +8358,14 @@ mod tests {
             );
             // Turn ped to face the switch within 2 m -> MUST flip
             m04.pedestrian.yaw += std::f32::consts::PI;
+            for _ in 1..16 {
+                let events = m04.step(FIXED_DT, &press_x);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, SimEvent::GateSound { .. }))
+                );
+            }
             let face_evs = m04.step(FIXED_DT, &press_x);
             assert!(
                 face_evs
@@ -12112,6 +12176,79 @@ Springs = 0
             session.hud_snapshot().mission_objective.as_deref(),
             Some("Line up with the orange cones")
         );
+    }
+
+    #[test]
+    fn wave138_retail_gate_inventory_and_destruction() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut levels = 0;
+        let mut placements = 0;
+        let mut selected = MsaLevel::default();
+        let mut types = std::collections::HashMap::new();
+        for file in vfs.list_files() {
+            if !file.to_ascii_lowercase().ends_with(".msa") {
+                continue;
+            }
+            let msa = parse_msa(&decode_i82_text(&vfs.read_bytes(&file).unwrap())).unwrap();
+            levels += 1;
+            placements += msa.objects.len();
+            for obj in msa.objects {
+                let key = obj.file.to_ascii_lowercase();
+                if key.ends_with(".stf")
+                    && *types.entry(key.clone()).or_insert_with(|| {
+                        use i82_formats::ascii::{ObjectClass, parse_stf};
+                        let data = decode_i82_text(&vfs.read_bytes(&key).unwrap());
+                        matches!(
+                            parse_stf(&data).unwrap().class,
+                            ObjectClass::Gate | ObjectClass::Switch
+                        )
+                    })
+                {
+                    assert!(obj.extra_fields.is_empty());
+                    selected.objects.push(obj);
+                }
+            }
+        }
+        assert_eq!((levels, placements), (34, 12038));
+        // Only the unplaced second garage STF declares Destructible.
+        let mut garage = selected
+            .objects
+            .iter()
+            .find(|o| o.file.eq_ignore_ascii_case("a_strge1.stf"))
+            .unwrap()
+            .clone();
+        garage.name = "test-garage".into();
+        garage.file = "a_strge2.stf".into();
+        selected.objects.push(garage);
+        let mut world = SimWorld::from_arena("gates", &selected, flat_terrain(), &vfs);
+        // Eight department stores have the GATE class and no moving leaf.
+        assert_eq!((world.gates.len(), world.switches.len()), (101, 32));
+        assert_eq!(world.breakables.len(), 1);
+        let gate = world.gates.last().unwrap();
+        let id = gate.prop_id;
+        assert_eq!(id, world.breakables[0].prop_id);
+        assert_eq!(world.breakables[0].hp, 25000.);
+        let mut events = vec![];
+        world.damage_direct_prop(id, 24999., Vec3::ZERO, &mut events);
+        assert_eq!(world.breakables[0].hp, 1.);
+        world.damage_direct_prop(id, 1., Vec3::ZERO, &mut events);
+        assert!(world.breakables[0].broken);
+        assert_eq!(events.len(), 1);
+        for _ in 0..2 {
+            assert!(world.trigger_gate("test-garage"));
+            world.step_gates_and_switches(10.);
+            assert!(world.mesh_colliders.iter().any(|m| m.prop_id == Some(id)));
+            assert!(
+                !world
+                    .mesh_colliders
+                    .iter()
+                    .any(|m| m.prop_id == Some(id) && m.active)
+            );
+        }
     }
 
     #[test]
