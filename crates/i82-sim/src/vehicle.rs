@@ -415,6 +415,8 @@ impl VehiclePhysicsSpec {
         let low = match low.as_str() {
             "left" if self.locomotion == ChassisLocomotion::TurretBunker => "front1",
             "right" if self.locomotion == ChassisLocomotion::TurretBunker => "front2",
+            "left#2" if self.locomotion == ChassisLocomotion::TurretBunker => "top1",
+            "right#2" if self.locomotion == ChassisLocomotion::TurretBunker => "top2",
             other => other,
         };
         let (prefix, is_rear, is_drop) = if low.contains("front") {
@@ -678,9 +680,7 @@ impl VehiclePhysicsSpec {
                 let l = w.name.to_ascii_lowercase();
                 l.contains("carbide") || l.contains("kutter") || l.contains("cutter")
             }),
-            has_siren: cdf_file.to_ascii_lowercase().contains("police")
-                || vdf_file.to_ascii_lowercase().contains("pol")
-                || cdf.chassis.name.to_ascii_lowercase().contains("cruiser"),
+            has_siren: cdf.chassis.siren,
             shields,
             equipped_shield_ids,
             engine_sound: cdf
@@ -1171,9 +1171,20 @@ impl VehicleState {
     // A replacement driver inherits the chassis, not the previous driver's
     // cached route, recovery maneuver or missile lock.
     pub(crate) fn seat_driver(&mut self, player: bool, mission_driver: Option<String>) {
+        self.bind_driver(player, mission_driver);
+        // PEDO state 20 samples the old driver before attachment. A new
+        // occupant requests the ordinary starter (0x10099f20..0x1009a086).
+        if !self.engine_running && self.havik_count() == 0 && self.ignition_delay == 0. {
+            self.start_engine();
+        }
+        if self.engine_running {
+            self.tire_audio.road_noise = None;
+        }
+    }
+
+    // A pending PEDO replacement has no engine to start yet.
+    pub(crate) fn bind_driver(&mut self, player: bool, mission_driver: Option<String>) {
         self.occupied = true;
-        self.engine_running = true;
-        self.tire_audio.road_noise = None;
         self.is_player = player;
         self.mission_driver = mission_driver;
         self.bot_path.clear();
@@ -1372,7 +1383,8 @@ impl VehicleState {
             bot_weapon_bursts: Vec::new(),
             overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
-            gear: 1,
+            // 0x1007c3bf initializes the gearbox to neutral.
+            gear: 0,
             reverse_direction: false,
             rpm: IDLE_RPM,
             speed_mps: 0.0,
@@ -1581,6 +1593,11 @@ impl VehicleState {
         let roll = (self.starter_rng >> 16) & 3;
         self.engine_running = roll < 4 - InternalDamage::tier(self.internal_damage.engine) as u32;
         self.ignition_delay = if self.engine_running { 1. } else { 3. };
+    }
+
+    /// Time remaining before the drivetrain can process another update.
+    pub fn ignition_delay(&self) -> f32 {
+        self.ignition_delay
     }
 
     pub(crate) fn tick_attachments(&mut self, dt: f32) {
@@ -1809,6 +1826,13 @@ impl VehicleState {
         }
         pos.y -= clearance;
         self.reset_at(pos, rot);
+        // 0x10034ff7 rebinds the surviving PEDO to an empty replacement
+        // before state 20. The new engine starts from neutral (+0x48 = 1).
+        self.gear = 0;
+        self.engine_running = false;
+        if self.occupied {
+            self.start_engine();
+        }
     }
 
     // 0x10035820 builds a fresh VHCL. A pose reset alone (e.g. a
@@ -1831,6 +1855,7 @@ impl VehicleState {
         // A new -1 stamp is relative to the session clock (0x101c4f47).
         self.special_banks.update(specials, now, 0.);
         self.target_age = 3.;
+        self.siren_on = false;
         self.headlights_on = false;
         self.shield_flash_timers.fill(0.);
         self.bot_path.clear();
@@ -2702,7 +2727,7 @@ fn integrate_vehicle(
         v.reverse_direction = tactic.reversing();
     }
     let request_reverse = if v.is_player {
-        pedal < -0.4 || (pedal <= 0.4 && v.gear < 0)
+        v.reverse_direction
     } else {
         brake_in > 0. || (throttle == 0. && v.gear < 0)
     };
@@ -2746,7 +2771,11 @@ fn integrate_vehicle(
             SHIFT_RPM_CRUISE
         };
         (1..cap)
-            .find(|&g| gear_rpm(FORWARD_GEAR_RATIOS[(g - 1) as usize]) < shift_rpm)
+            .find(|&g| {
+                // 0x1007df27 compares ST(0) before storing the RPM target.
+                let ratio = FORWARD_GEAR_RATIOS[(g - 1) as usize] * differential;
+                f64::from(IDLE_RPM) + f64::from(wheel_rpm) * f64::from(ratio) < f64::from(shift_rpm)
+            })
             .unwrap_or(cap)
     };
     // 0x1007cfbb..0x1007d079 applies ENGINE only after the RPM update.
@@ -2757,16 +2786,22 @@ fn integrate_vehicle(
     } else if starting {
         // Retain the previous gear and RPM while the starter is busy.
     } else if !v.engine_running {
-        v.gear = 0;
+        // 0x1007cdbd branches past both gear stores with ignition off.
+        // Torque and shaft speed are zero even if a ratio is selected.
         v.rpm = approach_rpm(v.rpm, 0., dt);
     } else if free_rev_mode {
         // 0x1007ceb7..0x1007cf46 bypasses the damage cap and
         // uses the same wheel speed split in both directions.
-        v.gear = if reverse_engaged {
-            -1
-        } else {
-            select_forward_gear(4)
-        };
+        // 0x1007cec3 skips the +0x48 write for a reverse request.
+        // Torque changes sign immediately, but the previous ratio and
+        // shaft direction remain until the tires regain grip.
+        if !reverse_engaged {
+            v.gear = select_forward_gear(4);
+        } else if !v.is_player {
+            // The bot adapter synthesizes a brake pedal from a signed AI
+            // command. Keep its existing reverse mapping for recorded trips.
+            v.gear = -1;
+        }
         let target = if eff_throttle < 0.002 {
             IDLE_RPM
         } else if wheel_rpm < 550. {

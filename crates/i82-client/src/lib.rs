@@ -307,6 +307,8 @@ pub struct ActiveSim {
     pub prev_internal_damage: [f32; 4],
     pub prev_in_water: bool,
     pub prev_in_regen_area: bool,
+    pub prev_player_ignition: Option<(u32, bool, f32)>,
+    pub prev_player_pending_respawn: bool,
     pub last_potato_beep_time: f32,
     pub underground_blend: f32,
     pub siren_active: bool,
@@ -2816,6 +2818,10 @@ pub fn spawn_playable_arena(
     if let Some(rt) = sim.mission_runtime.as_mut() {
         rt.set_camera_callbacks(true);
     }
+    let init_player_ignition = sim.player_vehicle_index().map(|pi| {
+        let v = &sim.vehicles[pi];
+        (v.id, v.engine_running, v.ignition_delay())
+    });
 
     Ok((
         root,
@@ -2843,6 +2849,8 @@ pub fn spawn_playable_arena(
             prev_internal_damage: [0.0; 4],
             prev_in_water: false,
             prev_in_regen_area: false,
+            prev_player_ignition: init_player_ignition,
+            prev_player_pending_respawn: false,
             last_potato_beep_time: -10.0,
             underground_blend: 0.0,
             siren_active: false,
@@ -3603,6 +3611,7 @@ pub fn step_simulation_system(
                 .push_feed("Cannot manual respawn while carrying Trout/Hot Potato!".to_string());
         } else {
             sim_res.session.respawn_player_vehicle();
+            sim_res.siren_active = false;
             sim_res.prev_internal_damage = [0.0; 4];
         }
     }
@@ -3781,13 +3790,10 @@ pub fn step_simulation_system(
                 }
                 horn_pressed = keys.just_pressed(kb.horn) || act("horn");
                 if horn_pressed {
-                    let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
-                        let v = &sim_res.session.vehicles[pi];
-                        let l = v.spec.vdf_file.to_ascii_lowercase();
-                        l.contains("pol")
-                            || v.spec.name.to_ascii_lowercase().contains("cruiser")
-                            || v.spec.name.to_ascii_lowercase().contains("police")
-                    });
+                    let is_cop = sim_res
+                        .session
+                        .player_vehicle_index()
+                        .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren);
                     if is_cop {
                         sim_res.siren_active = !sim_res.siren_active;
                     }
@@ -4777,6 +4783,29 @@ pub fn step_simulation_system(
         None
     };
 
+    let (cur_player_ignition, cur_start_sound, cur_pending_respawn, cur_has_siren) =
+        if let Some(pidx) = sim_res.session.player_vehicle_index() {
+            let v = &sim_res.session.vehicles[pidx];
+            (
+                Some((v.id, v.engine_running, v.ignition_delay())),
+                v.spec.start_sound.as_deref().map(str::to_string),
+                !v.destroyed && !v.is_active(),
+                v.spec.has_siren,
+            )
+        } else {
+            (None, None, false, false)
+        };
+    if (sim_res.prev_player_pending_respawn && !cur_pending_respawn) || !cur_has_siren {
+        sim_res.siren_active = false;
+    }
+    sim_res.prev_player_pending_respawn = cur_pending_respawn;
+    let ignition_transition_wav = resolve_ignition_transition_wav(
+        sim_res.prev_player_ignition,
+        cur_player_ignition,
+        cur_start_sound.as_deref(),
+    );
+    sim_res.prev_player_ignition = cur_player_ignition;
+
     let now_secs = time.elapsed_secs();
     let frame_dt = time.delta_secs();
     let tire_mix = compute_player_tire_loop_mix(&sim_res.session, audio_bank.as_deref());
@@ -5195,38 +5224,15 @@ pub fn step_simulation_system(
                 queue_wasm_one_shot(bank, wav, vol * 0.65, now_secs, min_int);
             }
             if horn_pressed {
-                let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
-                    let v = &sim_res.session.vehicles[pi];
-                    let l = v.spec.vdf_file.to_ascii_lowercase();
-                    l.contains("pol")
-                        || v.spec.name.to_ascii_lowercase().contains("cruiser")
-                        || v.spec.name.to_ascii_lowercase().contains("police")
-                });
+                let is_cop = sim_res
+                    .session
+                    .player_vehicle_index()
+                    .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren);
                 let wav = resolve_horn_or_siren_wav(is_cop, sim_res.siren_active);
                 queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.35);
             }
-            if cmd.vehicle.toggle_engine {
-                let (eng_on, start_wav) = sim_res
-                    .session
-                    .player_vehicle_index()
-                    .map(|pi| {
-                        let v = &sim_res.session.vehicles[pi];
-                        (
-                            v.engine_running,
-                            v.spec
-                                .start_sound
-                                .as_deref()
-                                .unwrap_or("elg5star.wav")
-                                .to_ascii_lowercase(),
-                        )
-                    })
-                    .unwrap_or((false, "elg5star.wav".to_string()));
-                let wav = if eng_on {
-                    start_wav
-                } else {
-                    "gearwalk.wav".to_string()
-                };
-                queue_wasm_one_shot(bank, &wav, 0.56, now_secs, 0.30);
+            if let Some(wav) = ignition_transition_wav.as_deref() {
+                queue_wasm_one_shot(bank, wav, 0.56, now_secs, 0.30);
             }
             if cycled_wpn {
                 queue_wasm_one_shot(bank, "wpselect.wav", 0.40, now_secs, 0.12);
@@ -5361,13 +5367,10 @@ pub fn step_simulation_system(
             );
         }
         if horn_pressed {
-            let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
-                let v = &sim_res.session.vehicles[pi];
-                let l = v.spec.vdf_file.to_ascii_lowercase();
-                l.contains("pol")
-                    || v.spec.name.to_ascii_lowercase().contains("cruiser")
-                    || v.spec.name.to_ascii_lowercase().contains("police")
-            });
+            let is_cop = sim_res
+                .session
+                .player_vehicle_index()
+                .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren);
             let wav = resolve_horn_or_siren_wav(is_cop, sim_res.siren_active);
             play_one_shot(
                 &mut commands,
@@ -5380,33 +5383,13 @@ pub fn step_simulation_system(
                 0.35,
             );
         }
-        if cmd.vehicle.toggle_engine {
-            let (eng_on, start_wav) = sim_res
-                .session
-                .player_vehicle_index()
-                .map(|pi| {
-                    let v = &sim_res.session.vehicles[pi];
-                    (
-                        v.engine_running,
-                        v.spec
-                            .start_sound
-                            .as_deref()
-                            .unwrap_or("elg5star.wav")
-                            .to_ascii_lowercase(),
-                    )
-                })
-                .unwrap_or((false, "elg5star.wav".to_string()));
-            let wav = if eng_on {
-                start_wav
-            } else {
-                "gearwalk.wav".to_string()
-            };
+        if let Some(wav) = ignition_transition_wav.as_deref() {
             play_one_shot(
                 &mut commands,
                 bank,
                 vfs.provider.as_ref(),
                 assets,
-                &wav,
+                wav,
                 0.76,
                 now_secs,
                 0.30,
@@ -10658,7 +10641,10 @@ mod wasm_entry {
             "gspsccl2.wdf",
             "guplink.wdf",
             "engxohig.wav",
+            "eimarx.wav",
+            "eufo.wav",
             "elg5star.wav",
+            "shield.wav",
             "tconskid.wav",
             "tmetskid.wav",
             "tconroll.wav",
@@ -12958,7 +12944,26 @@ fn resolve_vehicle_steer_input(
 }
 
 fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState) -> bool {
-    v.engine_running && v.is_active()
+    v.engine_running && v.is_active() && v.ignition_delay() <= 0.0
+}
+
+fn resolve_ignition_transition_wav(
+    prev: Option<(u32, bool, f32)>,
+    cur: Option<(u32, bool, f32)>,
+    start_sound: Option<&str>,
+) -> Option<String> {
+    let (cid, run, delay) = cur?;
+    let was_cranking = prev.is_some_and(|(pid, _, pdel)| pid == cid && pdel > 0.0);
+    if delay > 0.0 && !was_cranking {
+        if run {
+            return Some(start_sound.unwrap_or("elg5star.wav").to_ascii_lowercase());
+        }
+        return Some("cough.wav".to_string());
+    }
+    if prev.is_some_and(|(pid, prun, _)| pid == cid && prun) && !run && delay <= 0.0 {
+        return Some("gearwalk.wav".to_string());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -16145,5 +16150,45 @@ Vehicle_Data {
         veh.destroyed = false;
         veh.mission_hidden = true;
         assert!(!player_engine_loop_active(&veh));
+    }
+
+    #[test]
+    fn wave137_ignition_transition_cues_and_crank_engine_suppression() {
+        assert_eq!(
+            resolve_ignition_transition_wav(None, Some((1, true, 0.0)), Some("esmarx.wav")),
+            None
+        );
+        assert_eq!(
+            resolve_ignition_transition_wav(
+                Some((1, false, 0.0)),
+                Some((1, true, 1.0)),
+                Some("ESMARX.WAV"),
+            ),
+            Some("esmarx.wav".to_string())
+        );
+        assert_eq!(
+            resolve_ignition_transition_wav(
+                Some((1, true, 1.0)),
+                Some((1, true, 0.8)),
+                Some("ESMARX.WAV"),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_ignition_transition_wav(
+                Some((1, false, 0.0)),
+                Some((1, false, 3.0)),
+                Some("elg5star.wav"),
+            ),
+            Some("cough.wav".to_string())
+        );
+        assert_eq!(
+            resolve_ignition_transition_wav(
+                Some((1, true, 0.0)),
+                Some((1, false, 0.0)),
+                Some("elg5star.wav"),
+            ),
+            Some("gearwalk.wav".to_string())
+        );
     }
 }

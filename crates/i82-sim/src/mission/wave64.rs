@@ -193,7 +193,14 @@ fn wave64_on_foot_starts_drivetrain_and_evade_audit() {
         },
     );
     assert_eq!(sim.player_vehicle_index(), Some(0));
-    let car = &sim.vehicles[0];
+    // 0x1007ccba skips even the tick that finishes the crank.
+    let mut car = sim.vehicles[0].clone();
+    assert!(car.engine_running && car.ignition_delay() > 0.);
+    for _ in 0..80 {
+        step_vehicle(&mut car, VehicleInput::default(), &sim.world, FIXED_DT);
+    }
+    assert_eq!(car.ignition_delay(), 0.);
+    let car = &car;
     for (damage, gear) in [(0.374, 4), (0.375, 2), (0.625, 1), (0.874, 1), (0.875, 0)] {
         let mut test = car.clone();
         test.velocity = test.forward() * 60.;

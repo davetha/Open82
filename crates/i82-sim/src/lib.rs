@@ -152,6 +152,8 @@ pub struct HudSnapshot {
     pub rpm: f32,
     pub gear: i8,
     pub engine_running: bool,
+    #[serde(default)]
+    pub ignition_delay: f32,
     pub skidding: bool,
     pub armor_frac: f32,
     pub internal_frac: f32,
@@ -2315,6 +2317,7 @@ impl SimSession {
             &mut self.vehicle_specials[index],
             now,
         );
+        self.target_lock = TargetLockState::default();
         self.finish_player_respawn();
         self.push_feed("Vehicle respawned!".to_string());
     }
@@ -2322,7 +2325,17 @@ impl SimSession {
     fn finish_player_respawn(&mut self) {
         self.pedestrian.health = self.pedestrian.max_health;
         self.reset_boarding_controls();
-        self.target_lock = TargetLockState::default();
+        // The manager reuses the PEDO and its +0x398 targeting object.
+        // Revalidate from the new position before starting a fresh lock.
+        let targeted_vehicle_id = self.target_lock.targeted_vehicle_id.filter(|&id| {
+            self.vehicles
+                .iter()
+                .any(|v| v.id == id && self.player_target_valid(v))
+        });
+        self.target_lock = TargetLockState {
+            targeted_vehicle_id,
+            ..Default::default()
+        };
         self.lock_seeker = None;
         self.target_idle = 0.;
         self.target_view_expired = false;
@@ -3117,7 +3130,7 @@ impl SimSession {
             && let Some(car) = self.vehicles.first_mut()
         {
             car.team = self.pedestrian.driver_team.unwrap_or(car.team);
-            car.seat_driver(true, None);
+            car.bind_driver(true, None);
             car.regen = Some(RegenRequest {
                 from_ped: true,
                 from_wreck: true,
@@ -3439,7 +3452,7 @@ impl SimSession {
                 && let Some(car) = self.vehicles.first_mut()
             {
                 car.team = self.pedestrian.driver_team.unwrap_or(car.team);
-                car.seat_driver(true, None);
+                car.bind_driver(true, None);
                 car.position = ppos;
                 car.velocity = Vec3::ZERO;
                 car.regen = Some(RegenRequest {
@@ -4905,6 +4918,7 @@ impl SimSession {
                 rpm: v.rpm,
                 gear: v.gear,
                 engine_running: v.engine_running,
+                ignition_delay: v.ignition_delay(),
                 skidding: v.skidding,
                 armor_frac: (v.armor / v.spec.max_armor.max(1.0)).clamp(0.0, 1.0),
                 internal_frac: (v.internal / v.spec.max_internal.max(1.0)).clamp(0.0, 1.0),
@@ -4960,6 +4974,7 @@ impl SimSession {
                 rpm: 0.0,
                 gear: 0,
                 engine_running: false,
+                ignition_delay: 0.0,
                 skidding: false,
                 armor_frac: 0.0,
                 internal_frac: (self.pedestrian.health / self.pedestrian.max_health)
@@ -6483,7 +6498,7 @@ mod tests {
             return;
         };
         sim.set_game_mode(GameMode::KillFest);
-        // W-1: Fixed LMG on Top mount must NOT be turreted; dedicated turret with Yaw_Rate MUST be turreted
+        // Mount code 2 and a turret definition are both required.
         let lmg = sim
             .catalog
             .get("Light_Machine_Gun")
@@ -6499,7 +6514,8 @@ mod tests {
             .values()
             .find(|w| w.yaw_rate.is_some())
             .expect("at least one turreted .wdf");
-        let turreted_top = WeaponSlot::from_wdf(turret_wdf, "Top");
+        assert!(!WeaponSlot::from_wdf(turret_wdf, "Top").turreted);
+        let turreted_top = WeaponSlot::from_wdf(turret_wdf, "Top_Turret");
         assert!(
             turreted_top.turreted,
             "dedicated turret .wdf with Yaw_Rate must be turreted"
@@ -7131,6 +7147,9 @@ mod tests {
             let car = &mut sim.vehicles[idx];
             car.reset_at(start, Quat::IDENTITY);
             car.velocity.z = speed;
+            // The free-rev branch retains an already engaged reverse
+            // ratio. An opposed shaft is covered by wave137_free_reverse.
+            car.gear = if speed < -4. { -1 } else { 1 };
             car.rpm = 1050.5;
             car.skidding = true;
             car.wheel_skidding = [false, false, true, true];
@@ -10797,6 +10816,16 @@ mod tests {
         };
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let vfs = LocalDirProvider::open(&dir).unwrap();
+        let (bunker, mounts, _, _) =
+            load_vehicle_spec_and_loadout("t14bnk02.vdf", &vfs, &sim.catalog, false);
+        let laser = mounts
+            .iter()
+            .find(|s| s.class == WeaponClass::Laser)
+            .unwrap();
+        assert_eq!(laser.mount, "Left#2");
+        let high = bunker.mount_local(&laser.mount, false);
+        assert_eq!(high, bunker.mount_local("Top1", false));
+        assert!(high.y > bunker.mount_local("Left", false).y);
         let start = Vec3::new(2064.0, 10.0, 1520.0);
         let idle = VehicleInput::default();
         let go = VehicleInput {

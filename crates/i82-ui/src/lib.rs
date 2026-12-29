@@ -2771,8 +2771,13 @@ fn update_driving_hud_panels_and_bars(
     } else {
         extract_timer_badge(&snap.mode_banner)
     };
+    let show_crank_status = snap.ignition_delay > 0.0
+        && !snap.destroyed
+        && !snap.respawn_pending
+        && snap.control_mode != ControlMode::OnFoot;
     let show_rpm_bitmap = art.rpm_caption.is_some()
         && art.x100_caption.is_some()
+        && !show_crank_status
         && (snap.engine_running || snap.control_mode == ControlMode::OnFoot);
     let show_mph_bitmap = art.mph_caption.is_some() && !snap.skidding;
 
@@ -2989,7 +2994,13 @@ fn update_driving_hud_panels_and_bars(
                 } else {
                     Display::Flex
                 };
-                **text = if !snap.engine_running
+                **text = if show_crank_status {
+                    if snap.engine_running {
+                        "START".to_string()
+                    } else {
+                        "CRANK".to_string()
+                    }
+                } else if !snap.engine_running
                     && !snap.destroyed
                     && !snap.respawn_pending
                     && snap.control_mode != ControlMode::OnFoot
@@ -3231,6 +3242,9 @@ fn update_driving_hud_images_and_radar(
     let tach_digits = [(rpm_hundreds / 10) % 10, rpm_hundreds % 10];
 
     let hud_warnings_active = !snap.destroyed && !snap.respawn_pending;
+    let show_crank_status = snap.ignition_delay > 0.0
+        && hud_warnings_active
+        && snap.control_mode != ControlMode::OnFoot;
     let dmg = if hud_warnings_active {
         [
             snap.internal_damage.transmission,
@@ -3337,6 +3351,7 @@ fn update_driving_hud_images_and_radar(
             }
             HudImageRole::RpmCaptionSprite => {
                 if let Some(h) = &art.rpm_caption
+                    && !show_crank_status
                     && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
                 {
                     img_node.image = h.clone();
@@ -3347,6 +3362,7 @@ fn update_driving_hud_images_and_radar(
             }
             HudImageRole::X100CaptionSprite => {
                 if let Some(h) = &art.x100_caption
+                    && !show_crank_status
                     && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
                 {
                     img_node.image = h.clone();
@@ -3855,6 +3871,7 @@ mod tests {
             rpm: 5400.0,
             gear: 3,
             engine_running: true,
+            ignition_delay: 0.0,
             skidding: false,
             armor_frac: 1.0,
             internal_frac: 1.0,
@@ -4066,6 +4083,7 @@ mod tests {
             rpm: 5400.0,
             gear: 3,
             engine_running: true,
+            ignition_delay: 0.0,
             skidding: false,
             armor_frac: 1.0,
             internal_frac: 1.0,
@@ -4216,6 +4234,7 @@ mod tests {
                 rpm: 4100.0,
                 gear: 3,
                 engine_running: true,
+                ignition_delay: 0.0,
                 skidding: false,
                 armor_frac: 1.0,
                 internal_frac: 1.0,
@@ -4895,7 +4914,12 @@ mod tests {
         for &(file, want_slot) in expected {
             let bytes = vfs.read_bytes(file).expect(file);
             let wdf = parse_wdf(&decode_i82_text(&bytes)).expect(file);
-            let slot = WeaponSlot::from_wdf(&wdf, "Front1");
+            let mount = if wdf.yaw_rate.is_some() {
+                "Top_Turret"
+            } else {
+                "Front1"
+            };
+            let slot = WeaponSlot::from_wdf(&wdf, mount);
             assert_eq!(
                 retail_weapon_icon_slot(&slot),
                 want_slot,
@@ -4985,5 +5009,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave137_hud_cranking_caption_distinguishes_start_crank_and_off() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+
+        let mut snap = test_hud_snapshot();
+        snap.gear = 0;
+        snap.engine_running = true;
+        snap.ignition_delay = 0.85;
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: "OFFLINE".to_string(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            mission_notification: None,
+            is_scripted_mission: false,
+        });
+        app.update();
+
+        let caption = |app: &mut App| -> (String, String) {
+            let mut q = app.world_mut().query::<(&HudTextRole, &Text)>();
+            let mut rpm = String::new();
+            let mut gear = String::new();
+            for (r, t) in q.iter(app.world()) {
+                match *r {
+                    HudTextRole::RpmCaption => rpm = t.0.clone(),
+                    HudTextRole::GearGlyph => gear = t.0.clone(),
+                    _ => {}
+                }
+            }
+            (rpm, gear)
+        };
+        assert_eq!(caption(&mut app), ("START".to_string(), "N".to_string()));
+
+        // Failed 3 s crank on damaged engine.
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .engine_running = false;
+        app.update();
+        assert_eq!(caption(&mut app).0, "CRANK");
+
+        // Ignition fully off after delay expires.
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .ignition_delay = 0.0;
+        app.update();
+        assert_eq!(caption(&mut app).0, "ENG\nOFF");
     }
 }

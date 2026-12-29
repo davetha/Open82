@@ -3566,7 +3566,8 @@ fn wave103_transmission() {
         (true, false, 0., 0, 1050., true),
         (true, true, 0., 1, 1247.5, false),
         (false, false, 0., 1, 1247.5, false),
-        (false, false, -40., -1, 1322.5, false),
+        // 0x1007cec3 leaves the incoming first gear in place.
+        (false, false, -40., 1, 1322.5, false),
     ] {
         let mut car = wave103_roster().remove(0);
         car.internal_damage.transmission = 1.;
@@ -6826,7 +6827,7 @@ fn wave115_cannon_and_acid_flight() {
         WeaponClass::classify("Cannon", "Acid Canister"),
         WeaponClass::Cannon
     );
-    let mut cannon = load("Turreted_Cannon", "Top1");
+    let mut cannon = load("Turreted_Cannon", "Top_Turret");
     let carrier = Vec3::new(2., 3., 4.);
     sim.vehicles[0].velocity = carrier;
     assert!(fire108(&mut sim, &mut cannon, None));
@@ -7207,7 +7208,7 @@ fn wave119_laser_turret() {
             pitch_rate: Some(2.),
             ..Default::default()
         },
-        "Top1",
+        "Top_Turret",
     );
     let car = &sim.vehicles[0];
     let mut target = wave103_roster().remove(1);
@@ -7438,7 +7439,7 @@ fn wave120_flame_trigger_and_slew() {
             pitch_rate: Some(2.),
             ..Default::default()
         },
-        "Top1",
+        "Top_Turret",
     );
     let mut target = wave103_roster().remove(1);
     target.position += Vec3::new(8., 8., 8.);
@@ -11014,6 +11015,7 @@ fn wave136_melee_replacement() {
         let car = &sim.vehicles[0];
         assert_eq!(car.position.with_y(0.), spawn);
         assert!(car.is_active() && car.engine_running && car.is_player);
+        assert_eq!((car.gear, car.ignition_delay()), (0, 1.));
         assert_eq!(
             (car.armor, car.internal),
             (car.spec.max_armor, car.spec.max_internal)
@@ -11143,4 +11145,265 @@ fn wave136_contact_routes() {
         "DAMAGE w136 ram {plain:?} {armored:?} cuts {} {}",
         target.armor, panel.hp
     );
+}
+
+#[test]
+fn wave137_boarding_starter() {
+    use crate::{VehicleInput, step_vehicle};
+    let world = parked_session().world;
+    let idle = VehicleInput::default();
+    let toggle = VehicleInput {
+        toggle_engine: true,
+        ..idle
+    };
+    for (damage, ticks) in [(0., 81), (1., 240)] {
+        let mut car = wave103_roster().remove(0);
+        assert!(car.engine_running && car.ignition_delay() == 0.);
+        car.occupied = false;
+        step_vehicle(&mut car, idle, &world, FIXED_DT);
+        assert!(!car.engine_running);
+        car.internal_damage.engine = damage;
+        car.no2_timer = 5.;
+        car.seat_driver(true, None);
+        let running = damage == 0.;
+        assert_eq!(car.engine_running, running);
+        assert_eq!(car.ignition_delay(), if running { 1. } else { 3. });
+        let rpm = car.rpm;
+        for tick in 1..=ticks {
+            step_vehicle(&mut car, toggle, &world, FIXED_DT);
+            assert_eq!(car.ignition_delay() > 0., tick < ticks);
+            assert_eq!(
+                (car.engine_running, car.rpm, car.no2_timer),
+                (running, rpm, 5.)
+            );
+            assert_eq!(car.contact_sample.axle_drive, 0.);
+        }
+        step_vehicle(&mut car, toggle, &world, FIXED_DT);
+        assert!(!car.engine_running);
+        assert_eq!(
+            car.ignition_delay(),
+            if running { 0. } else { 3. - FIXED_DT }
+        );
+        println!(
+            "MISSION w137 starter {running} {ticks} {} {}",
+            car.ignition_delay(),
+            car.no2_timer
+        );
+    }
+    let mut live = wave103_roster().remove(0);
+    assert_eq!(live.gear, 0);
+    live.gear = 3;
+    live.seat_driver(true, None);
+    assert!(live.engine_running && live.ignition_delay() == 0.);
+    step_vehicle(&mut live, toggle, &world, FIXED_DT);
+    assert!(!live.engine_running);
+    assert_eq!(
+        (live.gear, live.rpm, live.contact_sample.axle_drive),
+        (3, 997.5, 0.)
+    );
+    step_vehicle(&mut live, toggle, &world, FIXED_DT);
+    assert!(live.engine_running && live.ignition_delay() == 1. - FIXED_DT);
+    assert_eq!((live.gear, live.rpm), (3, 997.5));
+    let mut live = wave103_roster().remove(0);
+    live.attach_havik();
+    live.seat_driver(true, None);
+    assert!(!live.engine_running && live.ignition_delay() == 0.);
+}
+
+#[test]
+fn wave137_replacement_target() {
+    use crate::world::SpawnPoint;
+    for offset in [40., 300.] {
+        let mut sim = wave107_session();
+        let mut target = wave103_roster().remove(1);
+        target.position.z += 40.;
+        sim.vehicles.push(target);
+        // Freeze the target horizontally so suspension settling cannot
+        // move the strict 300 m boundary during the reservation.
+        sim.remote_vehicle_ids.push(2);
+        sim.vehicle_weapons.push(vec![]);
+        sim.vehicle_specials.push(vec![]);
+        sim.world.spawn_points = vec![SpawnPoint {
+            team: 0,
+            position: sim.vehicles[1].position + Vec3::Z * offset,
+            rotation: Quat::IDENTITY,
+        }];
+        sim.mp_auto_respawn = true;
+        sim.target_lock.targeted_vehicle_id = Some(2);
+        sim.target_lock.locked = true;
+        sim.vehicles[0].destroy();
+        for _ in 0..=123 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        let car = &sim.vehicles[0];
+        assert!(car.is_active() && car.engine_running);
+        assert_eq!((car.gear, car.ignition_delay()), (0, 1.));
+        assert_eq!(
+            sim.target_lock.targeted_vehicle_id,
+            (offset < 300.).then_some(2)
+        );
+        assert!(!sim.target_lock.locked && sim.target_lock.lock_progress == 0.);
+        println!(
+            "MISSION w137 placed {offset} {:?} {}",
+            sim.target_lock.targeted_vehicle_id,
+            car.ignition_delay()
+        );
+    }
+}
+
+#[test]
+fn wave137_free_reverse() {
+    use crate::{VehicleInput, step_vehicle};
+    let mut sim = wave107_session();
+    let base = sim.vehicles[0].position;
+    deck(&mut sim.world, base, Quat::IDENTITY);
+    let reverse = VehicleInput {
+        brake: 1.,
+        ..Default::default()
+    };
+    for gear in [-1, 0, 1, 3] {
+        let mut car = sim.vehicles[0].clone();
+        car.gear = gear;
+        car.grounded = false;
+        step_vehicle(&mut car, reverse, &sim.world, FIXED_DT);
+        assert_eq!(
+            (car.gear, car.rpm, car.reverse_direction),
+            (gear, 1247.5, true)
+        );
+        let drive = car.contact_sample.axle_drive;
+        assert_eq!(drive < 0., gear != 0);
+        car.grounded = true;
+        car.skidding = false;
+        step_vehicle(&mut car, VehicleInput::default(), &sim.world, FIXED_DT);
+        assert_eq!(car.gear, -1);
+        println!(
+            "DAMAGE w137 reverse {gear} {:08x} {:08x}",
+            drive.to_bits(),
+            car.rpm.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave137_mount_launch() {
+    let mut sim = wave107_session();
+    // t14bnk02.vdf repeats Left. Also exercise the mirrored allocation,
+    // including the two-sockets-per-side limit.
+    let vdf = i82_formats::ascii::parse_vdf(
+        "Bunker_Object\nVehicle_Data {\nChassis = aaebnkr1.cdf\nWeapons {\n\
+         Left {\nName = Flame_Thrower\n}\nLeft {\nName = Cutting_Laser\n}\n\
+         Right {\nName = Flame_Thrower\n}\nRight {\nName = Cutting_Laser\n}\n\
+         Left {\nName = Flame_Thrower\n}\n}\n}",
+    )
+    .unwrap();
+    let mut catalog = crate::weapons::WeaponCatalog::default();
+    for id in ["Flame_Thrower", "Cutting_Laser"] {
+        catalog.by_id.insert(
+            id.to_ascii_lowercase(),
+            i82_formats::ascii::WeaponDef {
+                id: id.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let (slots, _, _) = catalog.build_loadout(&vdf, false);
+    assert_eq!(slots.len(), 4);
+    let mut bunker = sim.vehicles[0].spec.clone();
+    bunker.locomotion = crate::vehicle::ChassisLocomotion::TurretBunker;
+    bunker.weapon_hardpoints = vec![
+        ("aae_gnf1".into(), -Vec3::X),
+        ("aae_gnf2".into(), Vec3::X),
+        ("aae_gnt1".into(), Vec3::Y - Vec3::X),
+        ("aae_gnt2".into(), Vec3::Y + Vec3::X),
+    ];
+    for (side, x) in [("Left", -1.), ("Right", 1.)] {
+        for (id, y) in [("Flame_Thrower", 0.), ("Cutting_Laser", 1.)] {
+            let slot = slots
+                .iter()
+                .find(|s| s.id == id && crate::mount_group(&s.mount) == side)
+                .unwrap();
+            assert!(!slot.turreted);
+            assert_eq!(bunker.mount_local(&slot.mount, false), Vec3::new(x, y, 0.));
+        }
+    }
+    let mut target = wave103_roster().remove(1);
+    target.position += Vec3::new(10., 20., 30.);
+    target.velocity = Vec3::new(60., -50., 100.);
+    let carrier = Vec3::new(11., 7., -9.);
+    sim.vehicles[0].velocity = carrier;
+    let def = i82_formats::ascii::WeaponDef {
+        id: "Turreted_Rocket_Launcher".into(),
+        yaw_rate: Some(2.),
+        pitch_rate: Some(2.),
+        max_ammo: 3,
+        fire_rate: 2.,
+        bullet_velocity: 125.,
+        max_range: 500.,
+        ..Default::default()
+    };
+    for mount in ["Front", "Top", "Back2", "Top_Turret#1"] {
+        let mut slot = WeaponSlot::from_wdf(&def, mount);
+        let turret = mount == "Top_Turret#1";
+        assert_eq!(slot.turreted, turret);
+        crate::weapons::step_turret_slew(&mut slot, &sim.vehicles[0], Some(&target), FIXED_DT);
+        let step = if turret { 0.025 } else { 0. };
+        assert_eq!((slot.turret_yaw, slot.turret_pitch), (step, step));
+        assert!(fire108(&mut sim, &mut slot, Some(&target)));
+        let v = sim.projectiles.pop().unwrap().velocity;
+        if !turret {
+            assert_eq!(v, Vec3::Z * if mount == "Back2" { -125. } else { 125. });
+        } else {
+            assert!((v.length() - 125.).abs() < 0.001 && v.y > 3.);
+        }
+        println!(
+            "MISSION w137 mount {mount} {:08x?}",
+            v.to_array().map(f32::to_bits)
+        );
+    }
+    let mut mortar = weapon108("Mortar", 5, 1., 3000., "Top");
+    assert!(fire108(&mut sim, &mut mortar, Some(&target)));
+    let shell = sim.projectiles.pop().unwrap();
+    assert_eq!(
+        shell.velocity,
+        carrier + Vec3::new(0., 0.699_682_95, 0.714_453_46) * 25.
+    );
+    let mut mine = weapon108("Mine_Dropper", 5, 1., 3000., "Dropper1");
+    assert!(fire108(&mut sim, &mut mine, None));
+    assert!(sim.projectiles.is_empty());
+    let p = sim.hazards[0].position;
+    assert_eq!(p.y, sim.world.sample_ground(p).height);
+    println!("MISSION w137 mortar {:?} mine {:?}", shell.velocity, p);
+}
+
+#[test]
+fn wave137_shift_and_immersion() {
+    use crate::{VehicleInput, step_vehicle};
+    let (mut world, mut car) = super::wave68::crest(0., 0., 0);
+    world.mesh_colliders.clear();
+    car.spec.wheel_offsets[2].y = 0.5;
+    car.reset_at(Vec3::new(160., 0., 160.), Quat::IDENTITY);
+    for (differential, throttle, speed) in [(3.538, 0.8, 0x414a_05a3), (3., 1., 0x4209_220d)] {
+        car.spec.rear_differential = differential;
+        let input = VehicleInput {
+            throttle,
+            ..Default::default()
+        };
+        // At the lower speed the rounded RPM is exactly the threshold,
+        // but ST(0) is still below it. Check both sides from both gears.
+        for (bits, expected) in [(speed, 1), (speed + 1, 2)] {
+            let mut samples = vec![];
+            for (depth, previous) in [(0.5, 1), (40., 2)] {
+                world.water_level = depth;
+                let mut v = car.clone();
+                v.gear = previous;
+                v.velocity.z = f32::from_bits(bits);
+                step_vehicle(&mut v, input, &world, FIXED_DT);
+                assert_eq!(v.gear, expected);
+                assert!(v.in_water && v.engine_running && v.grounded && !v.skidding);
+                samples.push((v.velocity, v.rpm, v.contact_sample.axle_drive));
+            }
+            assert_eq!(samples[0], samples[1]);
+            println!("DAMAGE w137 wet {bits:08x} {expected} {:?}", samples[0]);
+        }
+    }
 }

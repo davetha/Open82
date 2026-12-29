@@ -563,8 +563,10 @@ impl WeaponSlot {
 
     pub fn from_wdf(wdf: &WeaponDef, mount: &str) -> Self {
         let class = WeaponClass::classify(&wdf.id, &wdf.name);
-        // Retail parity (W-1): only dedicated turret weapons with Yaw_Rate auto-aim; fixed Top roof guns fire forward.
-        let turreted = wdf.yaw_rate.is_some();
+        // 0x101c830b requires mount code 2 before looking up the GN
+        // controller node. The WDF rate is our proxy for that node.
+        let turreted =
+            crate::mount_group(mount).eq_ignore_ascii_case("Top_Turret") && wdf.yaw_rate.is_some();
         let max_ammo = match class {
             WeaponClass::Laser
             | WeaponClass::Flame
@@ -980,13 +982,28 @@ impl WeaponCatalog {
         let mut weapons: Vec<WeaponSlot> = Vec::new();
         let mut specials = Vec::new();
         let mut contact_bonus = 0.0_f32;
+        let mut side_counts = [0; 2];
 
         for item in &vdf.weapons {
             let slot = self
                 .get(&item.name)
                 .map(|wdf| WeaponSlot::from_wdf(wdf, &item.mount))
                 .or_else(|| Self::lost_feature_slot(&item.name, &item.mount));
-            if let Some(slot) = slot {
+            if let Some(mut slot) = slot {
+                // 0x1004d9fd/0x1004da71 allocate GNI then GNT on each
+                // side in VDF order, before insertion into fire groups.
+                if vdf.object_kind == i82_formats::ascii::VehicleObjectKind::Bunker
+                    && let Some(side) = ["Left", "Right"]
+                        .iter()
+                        .position(|name| item.mount.eq_ignore_ascii_case(name))
+                {
+                    side_counts[side] += 1;
+                    match side_counts[side] {
+                        1 => {}
+                        2 => slot.mount.push_str("#2"),
+                        _ => continue,
+                    }
+                }
                 match slot.class {
                     // The bumper modifies the ram split. Only cutters
                     // dispatch WDF damage independently (0x101a13c6).

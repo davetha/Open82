@@ -362,7 +362,7 @@ fn wave65_suspension_hill_hold_splash_and_turret_slew() {
             pitch_rate: Some(0.05),
             ..Default::default()
         },
-        "Top",
+        "Top_Turret",
     );
     let mut target = car.clone();
     target.position += Vec3::new(5., 100., 0.);

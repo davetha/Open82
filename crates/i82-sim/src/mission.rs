@@ -3110,6 +3110,17 @@ mod tests {
                 "t07" => assert_eq!(rt.globals[47], 5),
                 "t16" => assert_eq!((rt.globals[52], rt.globals[81]), (5, 12)),
                 "t23" => assert_eq!((rt.globals[74], rt.globals[94]), (3, 12)),
+                "t24" => {
+                    // The skid at 1111 retains first gear (0x1007cec3).
+                    // It changes the approach to path 3 by one tick.
+                    assert_eq!(
+                        phases.iter().map(|p| p.0).collect::<Vec<_>>(),
+                        [744, 1152, 1809]
+                    );
+                    assert_eq!(kills, [(852, 7)]);
+                    assert_eq!(announced, Some(1809));
+                    assert_eq!(results, [(2049, true)]);
+                }
                 _ => {}
             }
         }
