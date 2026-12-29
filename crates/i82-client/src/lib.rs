@@ -6260,6 +6260,8 @@ pub fn sync_sim_visuals_system(
                 // `grlirmis.wdf`/`grradmis.wdf` mount `gmaim9.sbx`/`gmdrrdr.sbx` on the hull.
                 WeaponClass::IrMissile | WeaponClass::RadarMissile => Some("missile1.sbx"),
                 WeaponClass::Mortar => Some("mmortar1.sbx"),
+                // Retail Weapon Class 3 (`0x1019ebc0`): Homekeeper Cannon fires 3D `a_can1.sbx` shell.
+                WeaponClass::Cannon => Some("a_can1.sbx"),
                 WeaponClass::Slug => Some("mbullet3.sbx"),
                 WeaponClass::KarpoonChip
                 | WeaponClass::KarpoonHavik
@@ -6308,6 +6310,10 @@ pub fn sync_sim_visuals_system(
                             vfx.billboard_mesh.clone(),
                             vfx.grdfir_mats[(p.id as usize) % 16].clone(),
                         )
+                    }
+                    WeaponClass::AcidThrower => {
+                        tf.scale = Vec3::splat(1.15);
+                        (vfx.billboard_mesh.clone(), vfx.acid_spray_mat.clone())
                     }
                     _ => (vfx.slug_mesh.clone(), vfx.slug_mat.clone()),
                 };
@@ -6906,6 +6912,49 @@ pub fn sync_cockpit_lamps_system(
                 let scroll = (t * 1.8).fract();
                 mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(-scroll, 0.0));
             }
+        }
+    }
+}
+
+/// Retail `WHEEL` (`0x100c9ff8` `whl_side.tga` / `0x100ca01a` `whl_edge.bmp`) blown-wheel
+/// material swap: replaces intact tire sidewall/tread materials with shredded rim textures when
+/// `wheel_blown[i]` is set and restores intact tires automatically after regen or respawn.
+pub fn sync_blown_wheel_materials_system(
+    active_sim: Option<Res<ActiveSim>>,
+    veh_vis_q: Query<(Entity, &SimVehicleVisual)>,
+    wheel_q: Query<(Entity, &ChildOf, &VehicleWheel)>,
+    mut rim_q: Query<(
+        &mut i82_render::VehicleWheelRimMesh,
+        &mut MeshMaterial3d<StandardMaterial>,
+    )>,
+) {
+    let Some(sim_res) = active_sim else {
+        return;
+    };
+    let sim = &sim_res.session;
+    let mut veh_blown: HashMap<Entity, [bool; 4]> = HashMap::new();
+    for (ent, vis) in &veh_vis_q {
+        if let Some(v) = sim.vehicles.iter().find(|v| v.id == vis.vehicle_id) {
+            veh_blown.insert(ent, v.wheel_blown);
+        }
+    }
+    let mut wheel_is_blown: HashMap<Entity, bool> = HashMap::new();
+    for (w_ent, parent, wheel) in &wheel_q {
+        if let Some(arr) = veh_blown.get(&parent.parent()) {
+            wheel_is_blown.insert(w_ent, arr[wheel.wheel_index.min(3)]);
+        }
+    }
+    for (mut rim, mut mat3d) in &mut rim_q {
+        let Some(&blown) = wheel_is_blown.get(&rim.wheel_entity) else {
+            continue;
+        };
+        if rim.is_blown != blown {
+            rim.is_blown = blown;
+            mat3d.0 = if blown {
+                rim.blown_mat.clone()
+            } else {
+                rim.intact_mat.clone()
+            };
         }
     }
 }
@@ -8288,12 +8337,14 @@ pub fn step_vfx_and_extras_system(
                     | WeaponClass::RadarMissile
                     | WeaponClass::Rocket
                     | WeaponClass::Mortar
+                    | WeaponClass::AcidThrower
                     | WeaponClass::KarpoonChip
                     | WeaponClass::KarpoonMagma
                     | WeaponClass::KarpoonHavik
             ) {
                 let mat = match p.class {
                     WeaponClass::RadarMissile => vfx_a.radar_trail_mat.clone(),
+                    WeaponClass::AcidThrower => vfx_a.acid_spray_mat.clone(),
                     WeaponClass::KarpoonChip => vfx_a.chip_trail_mat.clone(),
                     WeaponClass::KarpoonMagma => vfx_a.magma_trail_mat.clone(),
                     WeaponClass::KarpoonHavik => vfx_a.havik_trail_mat.clone(),
@@ -9451,6 +9502,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 sync_cockpit_lamps_system.after(step_simulation_system),
                 sync_regen_glow_system.after(sync_sim_visuals_system),
+                sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
             ),
             spawn_sbx_vfx_system.after(step_simulation_system),
             sync_vehicle_lights_system.after(sync_sim_visuals_system),
@@ -9952,6 +10004,11 @@ mod wasm_entry {
             "mrlfirit.sbx",
             "missile1.sbx",
             "mmortar1.sbx",
+            "a_can1.sbx",
+            "whl_side.tga",
+            "whl_edge.bmp",
+            "dplights.bmp",
+            "dp_wosth.bmp",
             "anim-gmortar.sbx",
             "mbullet3.sbx",
             "mstreak3.bmp",
@@ -11519,7 +11576,13 @@ mod wasm_entry {
                         && let Ok(bytes) = vfs.overlay.read_bytes(&name)
                         && let Ok(model) = SbxModel::parse(&bytes)
                     {
-                        more.extend(model.referenced_textures());
+                        for tex in model.referenced_textures() {
+                            if let Some((tga, light)) = i82_render::vegas_facade_lightmap(&tex) {
+                                more.push(tga.to_string());
+                                more.push(light.to_string());
+                            }
+                            more.push(tex);
+                        }
                     }
                 }
                 let before = loader.requested.len();
@@ -12217,6 +12280,7 @@ mod wasm_entry {
                 (
                     sync_cockpit_lamps_system.after(step_simulation_system),
                     sync_regen_glow_system.after(sync_sim_visuals_system),
+                    sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
                 ),
                 spawn_sbx_vfx_system.after(step_simulation_system),
                 sync_vehicle_lights_system.after(sync_sim_visuals_system),

@@ -4,6 +4,8 @@ pub mod sky;
 pub mod terrain;
 pub mod texture;
 
+pub use model::{composite_vegas_facade_lightmap, vegas_facade_lightmap};
+
 use bevy::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
@@ -91,6 +93,16 @@ pub struct VehicleWheel {
     pub wheel_index: usize,
     pub base_pos: Vec3,
     pub base_rotation: Quat,
+}
+
+/// Retail `WHEEL` (`0x100c9ff8` `whl_side.tga` / `0x100ca01a` `whl_edge.bmp`) blown-rim material
+/// swap attached to each wheel submesh spawned under a `VehicleWheel` entity.
+#[derive(Component, Debug, Clone)]
+pub struct VehicleWheelRimMesh {
+    pub wheel_entity: Entity,
+    pub intact_mat: Handle<StandardMaterial>,
+    pub blown_mat: Handle<StandardMaterial>,
+    pub is_blown: bool,
 }
 
 #[derive(Component, Debug, Clone, Copy)]
@@ -326,7 +338,11 @@ impl AnimatedWater {
     const SPAN: f32 = 4096.0;
 
     fn repeats(&self) -> f32 {
-        if self.enhanced { 96.0 } else { 64.0 }
+        if self.enhanced {
+            96.0
+        } else {
+            64.0
+        }
     }
 }
 

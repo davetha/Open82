@@ -73,7 +73,7 @@ impl WeaponClass {
             Self::SpecialSuccler
         } else if low.contains("shield") || low.contains("armor") {
             Self::Shield
-        } else if low.contains("acid") || low.contains("gacthro") {
+        } else if acid_thrower(id) {
             Self::AcidThrower
         } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
             Self::DropperPopUpMine
@@ -238,6 +238,19 @@ impl WeaponClass {
     }
 }
 
+// No retail registration exists. Only explicit Lost Features IDs may
+// opt in, never a display name or an unrelated item containing "acid".
+fn acid_thrower(id: &str) -> bool {
+    [
+        "Acid_Thrower",
+        "Turreted_Acid_Thrower",
+        "gacthro",
+        "gacthrot",
+    ]
+    .iter()
+    .any(|name| id.trim().eq_ignore_ascii_case(name))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeaponSlot {
     pub id: String,
@@ -307,21 +320,13 @@ impl WeaponSlot {
             | WeaponClass::DropperOil
             | WeaponClass::DropperPaint
             | WeaponClass::DropperFire => (wdf.max_ammo.max(0) as u32).saturating_mul(40),
-            WeaponClass::DropperSmoke => wdf.max_ammo.max(0) as u32,
-            _ if wdf.max_ammo > 0 => wdf.max_ammo as u32,
-            _ => 50,
+            _ => wdf.max_ammo.max(0) as u32,
         };
         let fire_rate = if class == WeaponClass::DropperPaint {
             20.
         } else if wdf.fire_rate > 0.0 {
-            match class {
-                WeaponClass::Laser
-                | WeaponClass::Flame
-                | WeaponClass::DropperOil
-                | WeaponClass::DropperFire
-                | WeaponClass::OrbitalUplink => wdf.fire_rate,
-                _ => wdf.fire_rate.clamp(0.05, 25.0),
-            }
+            // 0x101c7b50..0x101c7b92 keeps the raw rate and reciprocal.
+            wdf.fire_rate
         } else {
             2.0
         };
@@ -385,43 +390,12 @@ impl WeaponSlot {
             class,
             ammo: max_ammo,
             max_ammo,
-            bullet_velocity: if wdf.bullet_velocity > 0.0 {
-                if class == WeaponClass::Flame || class.is_round() {
-                    wdf.bullet_velocity
-                } else {
-                    wdf.bullet_velocity.max(25.0)
-                }
-            } else {
-                140.0
-            },
-            max_range: if wdf.max_range > 0.0 {
-                if class == WeaponClass::Flame || class.is_round() {
-                    wdf.max_range
-                } else {
-                    wdf.max_range.max(30.0)
-                }
-            } else {
-                300.0
-            },
+            bullet_velocity: wdf.bullet_velocity,
+            max_range: wdf.max_range,
             fire_rate,
-            damage: if matches!(class, WeaponClass::DropperSmoke | WeaponClass::DropperPaint) {
-                0.
-            } else if wdf.damages > 0.0 {
-                wdf.damages
-            } else if matches!(
-                class,
-                WeaponClass::KarpoonChip
-                    | WeaponClass::KarpoonHavik
-                    | WeaponClass::KarpoonMagma
-                    | WeaponClass::DropperOil
-            ) {
-                0.0
-            } else if class.is_special() {
-                // W-M3: defensive specials (flare / chaff / Fire-X / NO2 / SuCCLeR) ship `Damage: 0` and
-                // never deal projectile damage - keep 0 instead of the generic 400 fallback.
-                0.0
-            } else {
-                400.0
+            damage: match class {
+                WeaponClass::DropperSmoke | WeaponClass::DropperPaint => 0.,
+                _ => wdf.damages.max(0.),
             },
             deviation: if wdf.fire_deviation > 0.0 {
                 wdf.fire_deviation
@@ -460,10 +434,12 @@ impl WeaponSlot {
             self.cooldown = 0.;
             return;
         }
-        self.cooldown = (self.cooldown - dt).max(0.0);
-        if self.cooldown < 1e-6 {
-            self.cooldown = 0.;
+        // 0x101c88a6..0x101c8919 freezes an empty discrete weapon's
+        // timer and tests the stored float against zero, without epsilon.
+        if self.ammo == 0 && !self.class.is_special() && self.class != WeaponClass::OrbitalUplink {
+            return;
         }
+        self.cooldown = (self.cooldown - dt).max(0.0);
         if self.class == WeaponClass::OrbitalUplink {
             // 0x101b228a..0x101b22f3. The counter is a recharge
             // gauge. The timer, not the displayed gauge, gates the shot.
@@ -537,7 +513,7 @@ impl WeaponSlot {
         let interval = if self.class.is_special() {
             Self::SPECIAL_LOCKOUT
         } else {
-            1.0 / self.fire_rate.max(0.05)
+            1.0 / self.fire_rate
         };
         (1.0 - (self.cooldown / interval)).clamp(0.0, 1.0)
     }
@@ -572,6 +548,34 @@ impl WeaponCatalog {
 
     pub fn get(&self, id: &str) -> Option<&WeaponDef> {
         self.by_id.get(&id.trim().to_ascii_lowercase())
+    }
+
+    // Prefer the peer's loadout. Before it arrives, fixed and turreted
+    // versions share the same range and nominal velocity in i82.zfs.
+    pub(crate) fn replay_profile(
+        &self,
+        class: WeaponClass,
+        slots: &[WeaponSlot],
+    ) -> Option<(f32, f32)> {
+        if let Some(s) = slots.iter().find(|s| s.class == class) {
+            return Some((s.max_range, s.bullet_velocity));
+        }
+        let key = match class {
+            WeaponClass::Cannon => "gccannon",
+            WeaponClass::Rocket => "grlfirit",
+            WeaponClass::IrMissile => "grlirmis",
+            WeaponClass::RadarMissile => "grradmis",
+            WeaponClass::KarpoonChip => "gchipkpo",
+            WeaponClass::KarpoonHavik => "ghakarpo",
+            WeaponClass::KarpoonMagma => "gmakarpo",
+            WeaponClass::Mortar => "gmortar",
+            WeaponClass::AcidThrower => {
+                let s = Self::lost_feature_slot("Acid_Thrower", "Front")?;
+                return Some((s.max_range, s.bullet_velocity));
+            }
+            _ => return None,
+        };
+        self.get(key).map(|w| (w.max_range, w.bullet_velocity))
     }
 
     /// Construct a Lost Features cut weapon/special slot when a custom VDF equips one of the
@@ -628,7 +632,7 @@ impl WeaponCatalog {
                 recharge_accum: 0.0,
                 firing_sound: "mortar.wav".to_string(),
             })
-        } else if (low.contains("acid") && !low.contains("shield")) || low.contains("gacthro") {
+        } else if acid_thrower(name) {
             Some(WeaponSlot {
                 id: name.to_string(),
                 display_name: if turreted {
@@ -1200,11 +1204,17 @@ impl Emitters {
         if !shooter.is_active() {
             return false;
         }
-        if slot.cooldown > 0. {
+        // 0x101c88d0 checks an empty trigger before cooldown. Its cue
+        // does not write a fresh firing interval or debit another round.
+        if !slot.continuous() && slot.class != WeaponClass::OrbitalUplink && slot.ammo == 0 {
+            if shooter.is_player {
+                events.push(SimEvent::WeaponEmptyClick {
+                    vehicle_id: shooter.id,
+                });
+            }
             return false;
         }
-        // 0x101c0c46 exits on zero even for a missing smoke definition.
-        if slot.class == WeaponClass::DropperSmoke && slot.ammo == 0 {
+        if slot.cooldown > 0. {
             return false;
         }
         let mut paint_count = 0;
@@ -1234,15 +1244,8 @@ impl Emitters {
             slot.ammo = 0;
             slot.cooldown = 1. / slot.fire_rate;
         } else {
-            if slot.ammo == 0 && slot.max_ammo > 0 {
-                slot.cooldown = 0.35;
-                events.push(SimEvent::WeaponEmptyClick {
-                    vehicle_id: shooter.id,
-                });
-                return false;
-            }
-            slot.ammo = slot.ammo.saturating_sub(1);
-            slot.cooldown = 1.0 / slot.fire_rate.max(0.05);
+            slot.ammo -= 1;
+            slot.cooldown = 1.0 / slot.fire_rate;
         }
 
         let fwd = shooter.forward();
@@ -1383,7 +1386,7 @@ impl Emitters {
                     damage: dmg,
                     splash_radius: splash,
                     // 0x101c822c uses the unscaled WDF velocity (1500 / 100).
-                    remaining_life: slot.max_range / slot.bullet_velocity.max(1.0),
+                    remaining_life: FlightState::lifetime(slot.max_range, slot.bullet_velocity),
                     target_vehicle_id: None,
                     cosmetic: false,
                     from_handgun: false,
@@ -1468,11 +1471,7 @@ impl Emitters {
                     }
                     _ => 0.0,
                 };
-                let max_speed = if slot.class.is_round() {
-                    slot.bullet_velocity
-                } else {
-                    slot.bullet_velocity.max(60.)
-                };
+                let max_speed = slot.bullet_velocity;
                 let init_vel = match slot.class {
                     WeaponClass::IrMissile | WeaponClass::RadarMissile => aim_dir,
                     WeaponClass::Rocket => aim_dir * max_speed,
@@ -1484,11 +1483,7 @@ impl Emitters {
                     }
                     _ => aim_dir * max_speed + shooter.velocity,
                 };
-                let life = if slot.class.is_round() {
-                    slot.max_range / max_speed
-                } else {
-                    (slot.max_range / max_speed).clamp(0.35, 8.)
-                };
+                let life = FlightState::lifetime(slot.max_range, max_speed);
                 let homing_target = target
                     .filter(|t| {
                         locked && slot.class.requires_lock() && t.is_active() && !slot.shielded(t)
@@ -1503,13 +1498,18 @@ impl Emitters {
                 } else {
                     Vec3::X
                 };
-                let flight = FlightState::launch(
-                    slot.class,
-                    muzzle,
-                    aim_dir,
-                    shooter.rotation * local_x,
-                    world,
-                );
+                let flight = if slot.class == WeaponClass::AcidThrower {
+                    FlightState::acid(aim_dir * max_speed)
+                } else {
+                    FlightState::launch(
+                        slot.class,
+                        muzzle,
+                        aim_dir,
+                        shooter.rotation * local_x,
+                        init_vel,
+                        world,
+                    )
+                };
                 projectiles.push(Projectile {
                     id,
                     owner_vehicle_id: shooter.id,
@@ -1606,55 +1606,32 @@ fn advance_projectile(
         proj.remaining_life -= travel_time;
         return (proj.remaining_life <= 0.00001).then_some((proj.position, None));
     }
-    let swept = matches!(
-        proj.class,
-        WeaponClass::KarpoonChip | WeaponClass::KarpoonHavik | WeaponClass::KarpoonMagma
-    );
-    let steps = if swept {
-        let speed_bound = proj.velocity.length() + world.gravity * travel_time;
-        (speed_bound * travel_time / PROJECTILE_RADIUS)
-            .ceil()
-            .clamp(1.0, 256.0) as u32
-    } else {
-        1
-    };
-    let mut prev = proj.position;
-    for i in 1..=steps {
-        let pos = proj.position_after(travel_time * (i as f32 / steps as f32));
-        let ground = if swept {
-            // A shell below a bridge can strike the underside on ascent,
-            // but must never snap onto a higher deck via wheel step-up.
-            if let Some(hit) = world.ceiling_hit(prev, pos) {
-                return Some((pos + hit.push_out, None));
-            }
-            world.sample_ground_below(pos, prev.y.max(pos.y))
-        } else {
-            world.sample_ground(pos)
-        };
-        if pos.y <= ground.height {
-            return Some((pos.with_y(ground.height), None));
-        }
-        if let Some(hit) = world.breakaway_hit(prev, pos) {
-            return Some((hit, None));
-        }
-        if world
-            .resolve_horizontal_collision(pos, PROJECTILE_RADIUS, PROJECTILE_RADIUS)
-            .is_some()
-        {
-            return Some((pos, None));
-        }
-        for (vi, veh) in vehicles.iter().enumerate() {
-            if veh.id == proj.owner_vehicle_id || veh.mission_hidden || veh.regen.is_some() {
-                continue;
-            }
-            let center = veh.position + Vec3::Y * 0.9;
-            if center.distance_squared(pos) <= (veh.spec.collision_radius + 0.5).powi(2) {
-                return Some((pos, Some(vi)));
-            }
-        }
-        prev = pos;
+    // Only paint still uses the particle contact test. All three
+    // Karpoons share the round sweep via 0x101b0ce1.
+    let pos = proj.position_after(travel_time);
+    let ground = world.sample_ground(pos);
+    if pos.y <= ground.height {
+        return Some((pos.with_y(ground.height), None));
     }
-    proj.position = prev;
+    if let Some(hit) = world.breakaway_hit(proj.position, pos) {
+        return Some((hit, None));
+    }
+    if world
+        .resolve_horizontal_collision(pos, PROJECTILE_RADIUS, PROJECTILE_RADIUS)
+        .is_some()
+    {
+        return Some((pos, None));
+    }
+    for (vi, veh) in vehicles.iter().enumerate() {
+        if veh.id == proj.owner_vehicle_id || !veh.is_active() {
+            continue;
+        }
+        let center = veh.position + Vec3::Y * 0.9;
+        if center.distance_squared(pos) <= (veh.spec.collision_radius + 0.5).powi(2) {
+            return Some((pos, Some(vi)));
+        }
+    }
+    proj.position = pos;
     proj.remaining_life -= travel_time;
     None
 }
@@ -1675,9 +1652,18 @@ pub(crate) fn guide_missile(
     let mut dir = shot.velocity.normalize_or(Vec3::Z);
     let target = vehicles
         .iter()
-        .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active())
-        .filter(|v| !shot.flight.tracking_beacon || v.threats.magma_beacon_timer > 0.);
-    if target.is_none() {
+        .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active());
+    let previous = target.and_then(|v| {
+        let id = shot.flight.beacon?;
+        let (_, point) = v.beacons().find(|(i, _)| *i == id)?;
+        Some((v.id, id, point))
+    });
+    let target_point = if shot.flight.beacon.is_some() {
+        previous.map(|(_, _, point)| point)
+    } else {
+        target.map(|v| v.position)
+    };
+    if target_point.is_none() {
         shot.target_vehicle_id = None;
     }
     // Flare IRMS 0x101ac4f1 and chaff RDMS 0x101a2901 both register
@@ -1692,8 +1678,8 @@ pub(crate) fn guide_missile(
             if d2 > 150.0 * 150.0 {
                 return None;
             }
-            let dot = if let Some(t) = target {
-                dir.dot(d.position - t.position) / d2.sqrt().max(0.001)
+            let dot = if let Some(point) = target_point {
+                dir.dot(d.position - point) / d2.sqrt().max(0.001)
             } else {
                 // With no previous target the DLL skips the square root.
                 dir.dot(offset) / d2.max(0.001)
@@ -1701,7 +1687,7 @@ pub(crate) fn guide_missile(
             (d2 < 64.0 || dot >= -0.3).then_some((d2, d.position))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
-    let mut beacon_override = false;
+    let mut beacon = None;
     let aim = if let Some((d2, position)) = decoy {
         shot.target_vehicle_id = None;
         if d2 < 64.0 {
@@ -1712,51 +1698,54 @@ pub(crate) fn guide_missile(
         // 0x101b641e..0x101b65e2 distinguishes the AFXM object from
         // its host. Only an existing field lock can trigger proximity,
         // and equal distances preserve the current field.
-        let previous = target.filter(|_| shot.flight.tracking_beacon);
-        if previous.is_some_and(|v| v.position.distance_squared(shot.position) < 64.) {
+        if previous.is_some_and(|(_, _, p)| p.distance_squared(shot.position) < 64.) {
             return true;
         }
         let mut best = previous;
         for v in vehicles.iter().filter(|v| {
             v.is_active() && v.id != shot.owner_vehicle_id && v.threats.magma_beacon_timer > 0.
         }) {
-            let d2 = v.position.distance_squared(shot.position);
-            if d2 <= 300. * 300.
-                && best.is_none_or(|b| d2 < b.position.distance_squared(shot.position))
-            {
-                best = Some(v);
+            for (id, point) in v.beacons() {
+                let d2 = point.distance_squared(shot.position);
+                if d2 <= 300. * 300.
+                    && best.is_none_or(|(_, _, p)| d2 < p.distance_squared(shot.position))
+                {
+                    best = Some((v.id, id, point));
+                }
             }
         }
-        if let Some(beacon) = best {
-            beacon_override = true;
-            shot.target_vehicle_id = Some(beacon.id);
+        if let Some((host, id, point)) = best {
+            beacon = Some(id);
+            shot.target_vehicle_id = Some(host);
+            Some(point)
+        } else {
+            vehicles
+                .iter_mut()
+                .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active())
+                .and_then(|v| {
+                    // 0x101ad569 drops tracking permanently. A MaGMA beacon
+                    // overrides both shields during its lifetime.
+                    let shield = match shot.class {
+                        WeaponClass::IrMissile if v.spec.shields.heat_shield => Some(1),
+                        WeaponClass::RadarMissile if v.spec.shields.radar_shield => Some(0),
+                        _ => None,
+                    };
+                    if let Some(index) = shield
+                        && v.threats.magma_beacon_timer <= 0.0
+                    {
+                        shot.target_vehicle_id = None;
+                        deflect(v, index, events);
+                        None
+                    } else {
+                        Some(v.position)
+                    }
+                })
         }
-        vehicles
-            .iter_mut()
-            .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active())
-            .and_then(|v| {
-                // 0x101ad569 drops tracking permanently. A MaGMA beacon
-                // overrides both shields during its lifetime.
-                let shield = match shot.class {
-                    WeaponClass::IrMissile if v.spec.shields.heat_shield => Some(1),
-                    WeaponClass::RadarMissile if v.spec.shields.radar_shield => Some(0),
-                    _ => None,
-                };
-                if let Some(index) = shield
-                    && v.threats.magma_beacon_timer <= 0.0
-                {
-                    shot.target_vehicle_id = None;
-                    deflect(v, index, events);
-                    None
-                } else {
-                    Some(v.position)
-                }
-            })
     };
-    shot.flight.tracking_beacon = beacon_override;
+    shot.flight.beacon = beacon;
     dir = shot
         .flight
-        .steer(dir, speed, shot.position, aim, dt, beacon_override);
+        .steer(dir, speed, shot.position, aim, dt, beacon.is_some());
     let max_speed = if shot.max_speed > 0. {
         shot.max_speed
     } else {
@@ -1822,6 +1811,10 @@ impl ProjectileWorld<'_> {
         }
         if let Some(rt) = mission {
             rt.finish_shot(shot, events, first);
+        }
+        // 0x1019ea12..0x1019ea71 damages VHCL only.
+        if shot.class == WeaponClass::AcidThrower {
+            return;
         }
         let Some(position) = position else {
             return;
@@ -1898,7 +1891,7 @@ pub(crate) fn step_with_decoys(
         // The common round step expires before movement. A missile
         // steers before casting, without the ballistic 1.7 m extension.
         let mortar = proj.class == WeaponClass::Mortar;
-        let round = mortar || proj.class.is_round();
+        let round = proj.class.is_round();
         let expired = round && proj.flight.expired(&mut proj.remaining_life, dt);
         if expired && proj.splash_radius <= 0. {
             environment.finish_shot(proj, None, events, first);
@@ -1911,8 +1904,9 @@ pub(crate) fn step_with_decoys(
         let shell_hit = if burst {
             Some((proj.position, None))
         } else if round {
+            proj.update_acid_velocity(vehicles);
             end = proj.round_end(world, dt);
-            if !proj.class.requires_lock() {
+            if !proj.class.requires_lock() && proj.class != WeaponClass::AcidThrower {
                 // 0x101bd864 uses the float just two ULPs below 1.
                 let delta = end - start;
                 if delta.length_squared() > 0. {
@@ -1941,6 +1935,7 @@ pub(crate) fn step_with_decoys(
         {
             if local
                 && !proj.cosmetic
+                && proj.class != WeaponClass::AcidThrower
                 && let ProjectileWorld::Live {
                     mission: Some(rt), ..
                 } = &mut environment
@@ -2311,10 +2306,14 @@ pub(crate) fn remote_hit(
     if class == WeaponClass::Flame {
         ignite_from(veh, owner, None, false, events);
     } else {
-        apply_weapon_status_effect(class, false, veh, events);
-        if class == WeaponClass::AcidThrower {
-            veh.threats.acid_owner = Some(owner);
-        }
+        apply_status_at(
+            class,
+            false,
+            veh,
+            events,
+            Some((owner, false)),
+            veh.position,
+        );
     }
     Some((damage, killed))
 }
@@ -2459,6 +2458,17 @@ pub fn apply_weapon_status_effect(
     veh: &mut VehicleState,
     events: &mut Vec<SimEvent>,
 ) {
+    apply_status_at(class, from_handgun, veh, events, None, veh.position);
+}
+
+fn apply_status_at(
+    class: WeaponClass,
+    from_handgun: bool,
+    veh: &mut VehicleState,
+    events: &mut Vec<SimEvent>,
+    source: Option<(u32, bool)>,
+    position: Vec3,
+) {
     if from_handgun
         && class == WeaponClass::Slug
         && veh.occupied
@@ -2479,6 +2489,16 @@ pub fn apply_weapon_status_effect(
         }
         WeaponClass::AcidThrower => {
             if !veh.spec.shields.acid_shield {
+                // Lost Features connects the dormant acid callback to
+                // type 2. 0x10079648..0x10079688 refreshes time only.
+                if veh.threats.acid_timer <= 0. {
+                    veh.threats.acid_owner = source.map(|(id, _)| id);
+                    veh.threats.acid_rate_mult = burn_multiplier(
+                        veh,
+                        veh.threats.acid_owner == Some(veh.id),
+                        source.is_some_and(|(_, scripted)| scripted),
+                    );
+                }
                 veh.threats.acid_timer = 7.0;
                 events.push(SimEvent::FeedMessage(format!(
                     "{} coated in corrosive acid!",
@@ -2491,10 +2511,10 @@ pub fn apply_weapon_status_effect(
         WeaponClass::KarpoonMagma => {
             // Exact DLL 0x1018b2f2 / 0x101af303 (S1): Surge Shield (bit 0x20) blocks ONLY HaVIK,
             // never MaGMA Karpoon — MaGMA attaches a magnetic missile attractor beacon.
-            veh.threats.magma_beacon_timer = 8.0;
+            veh.attach_magma(position);
             events.push(SimEvent::KarpoonHit {
                 class: WeaponClass::KarpoonMagma,
-                position: veh.position,
+                position,
             });
             events.push(SimEvent::FeedMessage(format!(
                 "MaGMA missile beacon attached to {}!",
@@ -2593,10 +2613,14 @@ pub(crate) fn apply_projectile_hit(
             return;
         }
         if !radial && !proj.from_handgun && proj.class != WeaponClass::Flame {
-            apply_weapon_status_effect(proj.class, false, veh, events);
-            if proj.class == WeaponClass::AcidThrower {
-                veh.threats.acid_owner = Some(proj.owner_vehicle_id);
-            }
+            apply_status_at(
+                proj.class,
+                false,
+                veh,
+                events,
+                Some((proj.owner_vehicle_id, owner_scripted)),
+                hit_pos,
+            );
         }
         let damage = if radial && owner_scripted && veh.script_controlled {
             raw * 0.4

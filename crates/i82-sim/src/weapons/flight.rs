@@ -9,7 +9,7 @@ pub struct FlightState {
     fuse: Option<f32>,
     motion: Motion,
     #[serde(default)]
-    pub(super) tracking_beacon: bool,
+    pub(super) beacon: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -27,31 +27,61 @@ enum Motion {
         launch_time: Option<f32>,
         speed: f32,
     },
+    Acid {
+        jet: Vec3,
+    },
 }
 
 impl WeaponClass {
-    pub(super) fn is_round(self) -> bool {
+    pub(crate) fn is_round(self) -> bool {
         matches!(
             self,
-            Self::Slug | Self::Cannon | Self::Rocket | Self::IrMissile | Self::RadarMissile
+            Self::Slug
+                | Self::Cannon
+                | Self::Mortar
+                | Self::Rocket
+                | Self::IrMissile
+                | Self::RadarMissile
+                | Self::KarpoonChip
+                | Self::KarpoonHavik
+                | Self::KarpoonMagma
+                | Self::AcidThrower
         )
     }
 }
 
 impl FlightState {
+    // 0x101c81a9..0x101c82b1 uses the nominal WDF speed, even for
+    // mortar shells and seekers that start at a different speed.
+    pub(crate) fn lifetime(range: f32, speed: f32) -> f32 {
+        if speed > 0.001 { range / speed } else { range }
+    }
+
     pub(crate) fn launch(
         class: WeaponClass,
         origin: Vec3,
         bore: Vec3,
         right: Vec3,
+        velocity: Vec3,
         world: &SimWorld,
     ) -> Self {
         let motion = match class {
             WeaponClass::Cannon => Motion::Cannon { bore },
-            WeaponClass::Rocket => {
-                // 0x101c3e47..0x101c3f1e: eligibility is decided only at launch.
+            WeaponClass::Rocket
+            | WeaponClass::KarpoonChip
+            | WeaponClass::KarpoonHavik
+            | WeaponClass::KarpoonMagma => {
+                // 0x101b099b..0x101b0aaf and 0x101c3d88..0x101c3f1e
+                // normalize the actual launch velocity, including the
+                // carrier for darts. The height test runs only at launch.
                 let support = world.sample_ground(origin);
-                if origin.y - support.height <= 6. && bore.dot(support.normal) <= 0.3 {
+                let speed = velocity.length();
+                let dir = if speed > 0. {
+                    velocity * (f32::from_bits(0x3f7f_fffe) / speed)
+                } else {
+                    bore
+                };
+                if origin.y - support.height <= 6. && dir.dot(support.normal) <= 0.3 {
                     Motion::Follow { height: origin.y }
                 } else {
                     Motion::Straight
@@ -66,6 +96,13 @@ impl FlightState {
         };
         Self {
             motion,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn acid(jet: Vec3) -> Self {
+        Self {
+            motion: Motion::Acid { jet },
             ..Self::default()
         }
     }
@@ -167,6 +204,17 @@ fn rotate(dir: Vec3, axis: Vec3, angle: f32) -> Vec3 {
 }
 
 impl Projectile {
+    // Acid's vtable +0x38 is 0x101a5dd0, distinct from the cannon.
+    // 0x101a5f3a..0x101a60f8 rereads the carrier every update and
+    // rotates (0,0,speed) by the projectile's original transform.
+    pub(super) fn update_acid_velocity(&mut self, vehicles: &[super::VehicleState]) {
+        if let Motion::Acid { jet } = self.flight.motion
+            && let Some(owner) = vehicles.iter().find(|v| v.id == self.owner_vehicle_id)
+        {
+            self.velocity = owner.velocity + jet;
+        }
+    }
+
     pub(super) fn round_end(&mut self, world: &SimWorld, dt: f32) -> Vec3 {
         if self.class.requires_lock() {
             // Launch mode skips the 10 m terrain probe (0x101ae1d7).

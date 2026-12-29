@@ -22,7 +22,7 @@ use crate::{
     VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
     VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig,
     VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel,
+    VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,6 +744,115 @@ pub fn sample_uv_offsets(keys: &[(f32, Vec2)], time: f32) -> Vec2 {
 
 // Preserve the original SBX distinction between diffuse masonry and
 // specular panels without assigning every prop a metallic coating.
+/// Retail `i82sim.unpacked.dll` (`0x1013da92..0x1013dd1f`) Las Vegas casino facade night-glow table:
+/// maps the 14 exact retail Vegas building textures to their alpha-window `.tga` twin and
+/// `dplights.bmp` / `dp_wosth.bmp` glowing window lightmap underlay.
+pub fn vegas_facade_lightmap(tex_name: &str) -> Option<(&'static str, &'static str)> {
+    match tex_name.trim().to_ascii_lowercase().as_str() {
+        "lv_lfac1.bmp" => Some(("lv_lfac1.tga", "dplights.bmp")),
+        "lv_lfac3.bmp" => Some(("lv_lfac3.tga", "dplights.bmp")),
+        "lv_lfac4.bmp" => Some(("lv_lfac4.tga", "dplights.bmp")),
+        "lv_lfac7.bmp" => Some(("lv_lfac7.tga", "dplights.bmp")),
+        "lv_lfac12.bmp" => Some(("lv_lfac12.tga", "dplights.bmp")),
+        "lv_lfac13.bmp" => Some(("lv_lfac13.tga", "dplights.bmp")),
+        "lv_lfac16.bmp" => Some(("lv_lfac16.tga", "dplights.bmp")),
+        "lv_lfac19.bmp" => Some(("lv_lfac19.tga", "dplights.bmp")),
+        "lv_lfac21.bmp" => Some(("lv_lfac21.tga", "dplights.bmp")),
+        "lv_cfac4.bmp" => Some(("lv_cfac4.tga", "dplights.bmp")),
+        "lv_cfac11.bmp" => Some(("lv_cfac11.tga", "dplights.bmp")),
+        "lv_cfac13.bmp" => Some(("lv_cfac13.tga", "dplights.bmp")),
+        "lvwwosth.bmp" | "lvwwosth.tga" => Some(("lvwwosth.tga", "dp_wosth.bmp")),
+        _ => None,
+    }
+}
+
+/// Composites a retail Las Vegas `.tga` alpha-cutout facade over its tiled `dplights.bmp` /
+/// `dp_wosth.bmp` lightmap (`0x1013da92..0x1013dd1f`), returning `(opaque_base_image, emissive_image)`
+/// so only the transparent window cutouts glow warmly at night while solid walls remain naturally lit.
+pub fn composite_vegas_facade_lightmap(
+    facade_tga: &str,
+    lightmap_bmp: &str,
+    vfs: &dyn VfsProvider,
+) -> Option<(Image, Image)> {
+    let facade_bytes = vfs.read_bytes(facade_tga).ok()?;
+    let light_bytes = vfs.read_bytes(lightmap_bmp).ok()?;
+    let facade = decode_tga(&facade_bytes).ok()?;
+    let light = decode_bmp(&light_bytes).ok()?;
+    let fw = facade.width as usize;
+    let fh = facade.height as usize;
+    let lw = light.width as usize;
+    let lh = light.height as usize;
+    if fw == 0 || fh == 0 || lw == 0 || lh == 0 {
+        return None;
+    }
+
+    let mut base_rgba = vec![0u8; fw * fh * 4];
+    let mut emissive_rgba = vec![0u8; fw * fh * 4];
+    for y in 0..fh {
+        let ly = y % lh;
+        for x in 0..fw {
+            let lx = x % lw;
+            let fi = (y * fw + x) * 4;
+            let li = (ly * lw + lx) * 4;
+            let fr = facade.rgba8[fi] as f32;
+            let fg = facade.rgba8[fi + 1] as f32;
+            let fb = facade.rgba8[fi + 2] as f32;
+            let fa = facade.rgba8[fi + 3] as f32 / 255.0;
+            let lr = light.rgba8[li] as f32;
+            let lg = light.rgba8[li + 1] as f32;
+            let lb = light.rgba8[li + 2] as f32;
+
+            if facade.has_alpha {
+                let win = (1.0 - fa).clamp(0.0, 1.0);
+                base_rgba[fi] = (fr * fa + lr * win).round().clamp(0.0, 255.0) as u8;
+                base_rgba[fi + 1] = (fg * fa + lg * win).round().clamp(0.0, 255.0) as u8;
+                base_rgba[fi + 2] = (fb * fa + lb * win).round().clamp(0.0, 255.0) as u8;
+                base_rgba[fi + 3] = 255;
+
+                emissive_rgba[fi] = (lr * win).round().clamp(0.0, 255.0) as u8;
+                emissive_rgba[fi + 1] = (lg * win).round().clamp(0.0, 255.0) as u8;
+                emissive_rgba[fi + 2] = (lb * win).round().clamp(0.0, 255.0) as u8;
+                emissive_rgba[fi + 3] = 255;
+            } else {
+                // 24-bit facade (`lvwwosth.tga`): keep diffuse and add warm neon underlay emissive.
+                base_rgba[fi] = facade.rgba8[fi];
+                base_rgba[fi + 1] = facade.rgba8[fi + 1];
+                base_rgba[fi + 2] = facade.rgba8[fi + 2];
+                base_rgba[fi + 3] = 255;
+
+                emissive_rgba[fi] = (lr * 0.55).round().clamp(0.0, 255.0) as u8;
+                emissive_rgba[fi + 1] = (lg * 0.55).round().clamp(0.0, 255.0) as u8;
+                emissive_rgba[fi + 2] = (lb * 0.55).round().clamp(0.0, 255.0) as u8;
+                emissive_rgba[fi + 3] = 255;
+            }
+        }
+    }
+
+    let make_img = |rgba: Vec<u8>| {
+        let mut img = Image::new(
+            Extent3d {
+                width: facade.width,
+                height: facade.height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+            address_mode_u: bevy::image::ImageAddressMode::Repeat,
+            address_mode_v: bevy::image::ImageAddressMode::Repeat,
+            mag_filter: bevy::image::ImageFilterMode::Linear,
+            min_filter: bevy::image::ImageFilterMode::Linear,
+            ..default()
+        });
+        img
+    };
+
+    Some((make_img(base_rgba), make_img(emissive_rgba)))
+}
+
 fn prop_roughness(mat: &SbxMaterial) -> f32 {
     let highlight = mat
         .specular
@@ -777,6 +886,38 @@ pub fn spawn_sbx_model_opts(
         None => commands.spawn((transform, Visibility::default())).id(),
     };
 
+    let is_wheel_lod = matches!(lod, ModelLod::Wheel { .. });
+    let blown_wheel_mats: Option<(Handle<StandardMaterial>, Handle<StandardMaterial>)> =
+        if is_wheel_lod {
+            let side_tex = textures
+                .load("whl_side.tga", TextureRole::Prop, vfs, images)
+                .map(|(h, _)| h);
+            let edge_tex = textures
+                .load("whl_edge.bmp", TextureRole::Prop, vfs, images)
+                .map(|(h, _)| h);
+            let side_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.76, 0.72, 0.68),
+                base_color_texture: side_tex,
+                alpha_mode: AlphaMode::Mask(0.45),
+                perceptual_roughness: 0.68,
+                metallic: 0.35,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            let edge_mat = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.68, 0.66, 0.64),
+                base_color_texture: edge_tex,
+                alpha_mode: AlphaMode::Opaque,
+                perceptual_roughness: 0.62,
+                metallic: 0.45,
+                ..default()
+            });
+            Some((side_mat, edge_mat))
+        } else {
+            None
+        };
+
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
     let mut mat_uv = Vec::with_capacity(model.materials.len());
     for (mat_idx, mat) in model.materials.iter().enumerate() {
@@ -799,6 +940,7 @@ pub fn spawn_sbx_model_opts(
         // neon signs, lamps, and Trout Zone arrows rather than translucent additive blending.
         let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
 
+        let mut vegas_emissive: Option<Handle<Image>> = None;
         let (tex_handle, has_alpha, normal_tex) = if is_vehicle_paint {
             let paint_name = paint_override.unwrap();
             let (h, a) = textures
@@ -812,22 +954,32 @@ pub fn spawn_sbx_model_opts(
             };
             (h, a, nm)
         } else if let Some(tex_name) = &mat.texture_name {
-            let role = if is_env_gloss {
-                TextureRole::VehiclePaint
+            if let Some((tga_name, light_name)) = vegas_facade_lightmap(tex_name)
+                && let Some((base_img, em_img)) =
+                    composite_vegas_facade_lightmap(tga_name, light_name, vfs)
+            {
+                let base_h = images.add(base_img);
+                vegas_emissive = Some(images.add(em_img));
+                let nm = textures.load_normal_map(tex_name, TextureRole::Prop, 1.5, vfs, images);
+                (Some(base_h), false, nm)
             } else {
-                TextureRole::Prop
-            };
-            let (h, a) = textures
-                .load(tex_name, role, vfs, images)
-                .map(|(h, a)| (Some(h), a))
-                .unwrap_or((None, false));
-            let nm = if !is_self_lit && !is_glass_mat {
-                let strength = if is_gloss_surface { 0.85 } else { 1.85 };
-                textures.load_normal_map(tex_name, role, strength, vfs, images)
-            } else {
-                None
-            };
-            (h, a, nm)
+                let role = if is_env_gloss {
+                    TextureRole::VehiclePaint
+                } else {
+                    TextureRole::Prop
+                };
+                let (h, a) = textures
+                    .load(tex_name, role, vfs, images)
+                    .map(|(h, a)| (Some(h), a))
+                    .unwrap_or((None, false));
+                let nm = if !is_self_lit && !is_glass_mat {
+                    let strength = if is_gloss_surface { 0.85 } else { 1.85 };
+                    textures.load_normal_map(tex_name, role, strength, vfs, images)
+                } else {
+                    None
+                };
+                (h, a, nm)
+            }
         } else {
             (None, false, None)
         };
@@ -859,6 +1011,12 @@ pub fn spawn_sbx_model_opts(
             base_color,
             base_color_texture: tex_handle,
             normal_map_texture: normal_tex,
+            emissive: if vegas_emissive.is_some() {
+                LinearRgba::new(2.2, 1.95, 1.55, 1.0)
+            } else {
+                LinearRgba::BLACK
+            },
+            emissive_texture: vegas_emissive,
             perceptual_roughness: if is_glass_mat {
                 if enhanced { 0.10 } else { 0.18 }
             } else if is_gloss_surface {
@@ -914,7 +1072,17 @@ pub fn spawn_sbx_model_opts(
         };
         let node_world = model.world_transform(node_idx);
         let mut submesh_parent = root;
-        let mut node_tf = safe_transform_from_mat4(node_world);
+        // Retail `CAR` wheel attach (`i82sim.unpacked.dll` `0x1005f155..0x1005f20f`):
+        // extracts the child of `frm-H_LEFT`/`frm-H_RIGHT` as the wheel root and overwrites
+        // its transform with the `WHL*` dummy matrix, discarding `H_TOTAL`/`WAUTO` export X-offsets
+        // (e.g., `-0.46 m` on `wxbusn.sbx` Bus left wheels and `-0.57 m` on `wmxmarxn.sbx`).
+        let mut node_tf = if is_wheel_lod {
+            let mut tf = safe_transform_from_mat4(node_world);
+            tf.translation = Vec3::ZERO;
+            tf
+        } else {
+            safe_transform_from_mat4(node_world)
+        };
 
         if lod == ModelLod::Lod1 {
             // Tandem rotors on hidden disc aircraft (aavhrcg1.sbx UFO & aavhrcg2.sbx Helicopter)
@@ -1205,6 +1373,26 @@ pub fn spawn_sbx_model_opts(
                 node_tf,
                 ChildOf(submesh_parent),
             ));
+            if let Some((ref side_mat, ref edge_mat)) = blown_wheel_mats {
+                let is_side = model
+                    .materials
+                    .get(mat_idx as usize)
+                    .and_then(|m| m.texture_name.as_deref())
+                    .is_some_and(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.ends_with(".tga") || low.contains("side") || low.contains("_s")
+                    });
+                submesh.insert(VehicleWheelRimMesh {
+                    wheel_entity: root,
+                    intact_mat: mat_handle.clone(),
+                    blown_mat: if is_side {
+                        side_mat.clone()
+                    } else {
+                        edge_mat.clone()
+                    },
+                    is_blown: false,
+                });
+            }
             if let Some(kind) = lamp_kind {
                 submesh.insert((VehicleCockpitLamp { kind }, Visibility::Hidden));
             }
@@ -3792,5 +3980,116 @@ mod tests {
             1,
             "Cut motorcycle must include retail VehicleRegenGlow shell"
         );
+    }
+
+    #[test]
+    fn vegas_facade_lightmap_matches_all_14_dll_textures_and_composites_emissive_windows() {
+        for name in [
+            "lv_lfac1.bmp",
+            "lv_lfac3.bmp",
+            "lv_lfac4.bmp",
+            "lv_lfac7.bmp",
+            "lv_lfac12.bmp",
+            "lv_lfac13.bmp",
+            "lv_lfac16.bmp",
+            "lv_lfac19.bmp",
+            "lv_lfac21.bmp",
+            "lv_cfac4.bmp",
+            "lv_cfac11.bmp",
+            "lv_cfac13.bmp",
+        ] {
+            assert_eq!(
+                vegas_facade_lightmap(name).map(|(_, l)| l),
+                Some("dplights.bmp"),
+                "{name} must map to dplights.bmp per DLL 0x1013da92..0x1013dc7e"
+            );
+        }
+        assert_eq!(
+            vegas_facade_lightmap("lvwwosth.bmp"),
+            Some(("lvwwosth.tga", "dp_wosth.bmp"))
+        );
+        assert_eq!(
+            vegas_facade_lightmap("LVWWOSTH.TGA"),
+            Some(("lvwwosth.tga", "dp_wosth.bmp"))
+        );
+        assert!(vegas_facade_lightmap("g_wall.bmp").is_none());
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let (base_img, em_img) =
+            composite_vegas_facade_lightmap("lv_lfac1.tga", "dplights.bmp", &vfs)
+                .expect("composite lv_lfac1.tga + dplights.bmp");
+        assert_eq!(base_img.width(), 64);
+        assert_eq!(em_img.width(), 64);
+        let em_bytes = em_img.data.as_ref().expect("emissive rgba bytes");
+        let lit_pixels = em_bytes
+            .chunks_exact(4)
+            .filter(|px| px[0] > 16 || px[1] > 16 || px[2] > 16)
+            .count();
+        let dark_pixels = em_bytes
+            .chunks_exact(4)
+            .filter(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+            .count();
+        assert!(
+            lit_pixels > 0 && dark_pixels > 0,
+            "lv_lfac1.tga + dplights.bmp must light window cutouts ({lit_pixels}) while keeping concrete dark ({dark_pixels})"
+        );
+    }
+
+    #[test]
+    fn wheel_lod_spawns_blown_rim_materials_from_whl_side_and_whl_edge() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let bytes = vfs.read_bytes("wxbusn.sbx").expect("read wxbusn.sbx");
+        let model = SbxModel::parse(&bytes).expect("parse wxbusn.sbx");
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut textures = TextureCache::new();
+
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let wheel_root = {
+            let mut commands = Commands::new(&mut queue, &world);
+            spawn_sbx_model(
+                &mut commands,
+                None,
+                Transform::IDENTITY,
+                &model,
+                ModelLod::Wheel { left: true },
+                None,
+                &vfs,
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .expect("spawn wheel LOD")
+        };
+        queue.apply(&mut world);
+
+        let rims: Vec<(VehicleWheelRimMesh, Transform)> = world
+            .query::<(&VehicleWheelRimMesh, &Transform)>()
+            .iter(&world)
+            .map(|(r, tf)| (r.clone(), *tf))
+            .collect();
+        assert!(
+            !rims.is_empty(),
+            "ModelLod::Wheel must tag wheel submeshes with VehicleWheelRimMesh"
+        );
+        for (rim, tf) in &rims {
+            assert_eq!(rim.wheel_entity, wheel_root);
+            assert_ne!(rim.intact_mat, rim.blown_mat);
+            assert!(!rim.is_blown);
+            assert_eq!(
+                tf.translation,
+                Vec3::ZERO,
+                "DLL 0x1005f1fe overwrites wheel root matrix with WHL* dummy, discarding H_TOTAL/WAUTO export X-offsets"
+            );
+        }
     }
 }

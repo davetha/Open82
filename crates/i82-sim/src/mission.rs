@@ -927,7 +927,7 @@ impl MissionRuntime {
             // 0.6 m against 22,500 m². The damage ray itself is 100 m.
             let laser_in_range = (pos + Vec3::Y * 0.6).distance_squared(pivot) <= 22_500.;
             let eligible = |slot: &WeaponSlot| {
-                (slot.ammo > 0 || slot.max_ammo == 0)
+                slot.ammo > 0
                     && distance <= slot.max_range
                     && (slot.class != crate::WeaponClass::Laser || laser_in_range)
             };

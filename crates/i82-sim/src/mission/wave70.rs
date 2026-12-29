@@ -396,8 +396,8 @@ fn wave70_heavy_reverse_flat_and_service_brake() {
                     assert_eq!(v.prev_wheel_comp[2], 0.);
                     assert!(v.velocity.dot(v.forward()) < -4.);
                     let mut coast = v.clone();
-                    // Isolate the flat tire's drag during the unsupported
-                    // interval. Only the loaded rear tire can contribute.
+                    // An imported tire bit cannot substitute for the
+                    // water test on either the loaded or unloaded side.
                     let mut inflated = v.clone();
                     inflated.wheel_blown[flat] = false;
                     let mut ticks = 0;
@@ -415,11 +415,8 @@ fn wave70_heavy_reverse_flat_and_service_brake() {
                         );
                         if v.prev_wheel_comp[2] == 0. {
                             ticks += 1;
-                            if flat == 2 {
-                                assert_eq!(v.velocity, inflated.velocity);
-                            } else {
-                                assert!(v.velocity.z > inflated.velocity.z);
-                            }
+                            assert_eq!(v.velocity, inflated.velocity);
+                            assert_eq!(v.angular_velocity, inflated.angular_velocity);
                             assert!(
                                 !v.wheel_skidding[2]
                                     && !v.prev_wheel_on_prop[2]

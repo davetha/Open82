@@ -3014,7 +3014,7 @@ fn wave100_driver_sources() {
     command(&mut sim, "sit", &[van]);
     assert!(sim.vehicles[0].script_controlled);
     for class in [WeaponClass::DropperMine, WeaponClass::DropperFire] {
-        let mut slot = WeaponSlot::from_wdf(&Default::default(), "Dropper1");
+        let mut slot = weapon108("Mine_Dropper", 20, 0.5, 7500., "Dropper1");
         slot.class = class;
         slot.damage = 7500.;
         assert!(fire_weapon_slot(
@@ -4564,8 +4564,8 @@ fn wave107_session() -> crate::SimSession {
     sim.mission_runtime = None;
     sim.vehicles[0] = wave103_roster().remove(0);
     sim.player_control = ControlMode::InVehicle(1);
-    sim.vehicle_weapons[0] = vec![WeaponSlot::from_wdf(&Default::default(), "Top1")];
-    sim.vehicle_specials[0] = vec![WeaponSlot::from_wdf(&Default::default(), "Special1")];
+    sim.vehicle_weapons[0] = vec![weapon108("Light_Machine_Gun", 50, 6., 400., "Top1")];
+    sim.vehicle_specials[0] = vec![weapon108("NO2_Special_1", 5, 0.15, 0., "Special1")];
     sim
 }
 
@@ -6763,4 +6763,400 @@ fn wave114_nearest_enemy() {
     sim.vehicles[0].team = 0;
     check(&mut sim, -1);
     println!("MISSION w114 nearest {ids:?}");
+}
+
+#[test]
+fn wave115_cannon_and_acid_flight() {
+    use crate::weapons::{WeaponCatalog, WeaponClass};
+    let mut sim = wave107_session();
+    let mut catalog = WeaponCatalog::default();
+    catalog.by_id.insert(
+        "turreted_cannon".into(),
+        i82_formats::ascii::WeaponDef {
+            id: "Turreted_Cannon".into(),
+            max_ammo: 100,
+            fire_rate: 1.,
+            damages: 6000.,
+            bullet_velocity: 100.,
+            max_range: 750.,
+            yaw_rate: Some(1.),
+            ..Default::default()
+        },
+    );
+    let load = |name, mount| {
+        let vdf = i82_formats::ascii::parse_vdf(&format!(
+            "Vehicle_Object\nVehicle_Data {{\nChassis = test.cdf\nWeapons {{\n{mount} {{\nName = {name}\n}}\n}}\n}}"
+        )).unwrap();
+        let (mut guns, _, _) = catalog.build_loadout(&vdf, false);
+        assert_eq!(guns.len(), 1);
+        guns.remove(0)
+    };
+    assert!(WeaponCatalog::lost_feature_slot("Acid_Shielding", "Front1").is_none());
+    assert!(WeaponCatalog::lost_feature_slot("Acid_Cannon", "Front1").is_none());
+    assert_eq!(
+        WeaponClass::classify("Cannon", "Acid Canister"),
+        WeaponClass::Cannon
+    );
+    let mut cannon = load("Turreted_Cannon", "Top1");
+    let carrier = Vec3::new(2., 3., 4.);
+    sim.vehicles[0].velocity = carrier;
+    assert!(fire108(&mut sim, &mut cannon, None));
+    let shell = sim.projectiles[0].clone();
+    assert_eq!(shell.class, WeaponClass::Cannon);
+    assert_eq!(
+        (shell.remaining_life, shell.damage, shell.splash_radius),
+        (7.5, 6000., 0.)
+    );
+    sim.vehicles[0].velocity = -carrier;
+    step108(&mut sim);
+    assert_eq!(sim.projectiles[0].velocity, shell.velocity);
+    assert_eq!(
+        sim.projectiles[0].position,
+        shell.position + shell.velocity * FIXED_DT
+    );
+    let mut victim = wave103_roster().remove(1);
+    victim.spec.shields.acid_shield = true;
+    victim.armor = 20000.;
+    victim.position = sim.projectiles[0].position + Vec3::Z * 2. - victim.spec.bbox_center;
+    sim.vehicles.push(victim);
+    step108(&mut sim);
+    assert_eq!(sim.vehicles[1].armor, 14000.);
+    assert_eq!(sim.vehicles[1].threats.acid_timer, 0.);
+    assert!(sim.vehicles[1].velocity.z > 0.);
+    assert!(sim.projectiles.is_empty());
+    sim.vehicles.pop();
+    println!(
+        "DAMAGE w115 cannon {:?} {}",
+        shell.velocity, shell.remaining_life
+    );
+    for (id, mount, turret) in [
+        ("Acid_Thrower", "Front1", false),
+        ("Turreted_Acid_Thrower", "Top1", true),
+    ] {
+        let mut slot = load(id, mount);
+        assert_eq!(slot.turreted, turret);
+        slot.turret_yaw = if turret { 0.5 } else { 0. };
+        let axis = slot.bore(&sim.vehicles[0]);
+        sim.vehicles[0].velocity = carrier;
+        assert!(fire108(&mut sim, &mut slot, None));
+        let p = &sim.projectiles[0];
+        assert_eq!(
+            (p.velocity, p.remaining_life),
+            (carrier + axis * 38., 36. / 38.)
+        );
+        assert_eq!((slot.ammo, p.damage, p.splash_radius), (17, 1450., 0.));
+        let start = p.position;
+        sim.vehicles[0].velocity = -carrier;
+        sim.vehicles[0].rotation = Quat::from_rotation_y(1.);
+        step108(&mut sim);
+        let p = &sim.projectiles[0];
+        assert_eq!(p.velocity, axis * 38. - carrier);
+        assert_eq!(p.position, start + p.velocity * FIXED_DT);
+        println!("MISSION w115 {id} {:?} {:?}", p.position, p.velocity);
+        for _ in 1..75 {
+            step108(&mut sim);
+        }
+        assert_eq!(sim.projectiles.len(), 1);
+        step108(&mut sim);
+        assert!(sim.projectiles.is_empty());
+        sim.vehicles[0].rotation = Quat::IDENTITY;
+    }
+}
+
+#[test]
+fn wave115_acid_contacts_and_cure() {
+    use crate::weapons::WeaponCatalog;
+    for shield in [false, true] {
+        let mut sim = wave107_session();
+        let mut slot = WeaponCatalog::lost_feature_slot("Acid_Thrower", "Front1").unwrap();
+        assert!(fire108(&mut sim, &mut slot, None));
+        let mut victim = wave103_roster().remove(1);
+        victim.spec.shields.acid_shield = shield;
+        victim.position = sim.projectiles[0].position + Vec3::Z - victim.spec.bbox_center;
+        victim.armor = 20000.;
+        sim.vehicles.push(victim);
+        step108(&mut sim);
+        let v = &sim.vehicles[1];
+        assert!(sim.projectiles.is_empty());
+        assert_eq!(v.armor, if shield { 20000. } else { 18550. });
+        assert_eq!(v.threats.acid_timer, if shield { 0. } else { 7. });
+        assert_eq!(v.threats.acid_owner, (!shield).then_some(1));
+        assert_eq!(v.velocity, Vec3::ZERO);
+        println!(
+            "DAMAGE w115 VHCL {shield} {} {:?}",
+            v.armor, v.threats.acid_owner
+        );
+    }
+    let mut sim = wave107_session();
+    sim.apply_remote_damage(77, 10., Some("acid_thrower"));
+    sim.vehicles[0].threats.acid_timer = 0.1;
+    sim.apply_remote_damage(88, 20., Some("acid_thrower"));
+    assert_eq!(sim.vehicles[0].threats.acid_owner, Some(77));
+    assert_eq!(sim.vehicles[0].threats.acid_timer, 7.);
+    let mut victim = sim.vehicles[0].clone();
+    victim.armor = 20000.;
+    let mut ticks = 0;
+    while victim.threats.acid_timer > 0. {
+        // Keep the chassis airborne to isolate status damage.
+        victim.position.y = 30.;
+        victim.velocity = Vec3::ZERO;
+        crate::step_vehicle(&mut victim, Default::default(), &sim.world, FIXED_DT);
+        ticks += 1;
+        assert!(ticks < 600);
+    }
+    assert_eq!(ticks, 561);
+    assert_eq!(victim.armor, 20000. - 561. * 6.25);
+    assert_eq!(victim.threats.acid_owner, None);
+    sim.vehicles[0].threats.fire_timer = 4.;
+    sim.vehicle_specials[0] =
+        vec![WeaponCatalog::lost_feature_slot("Acid-X_Special_1", "Internal").unwrap()];
+    sim.activate_special(0, 0, false);
+    let t = sim.vehicles[0].threats;
+    assert_eq!((t.acid_timer, t.acid_owner, t.fire_timer), (0., None, 4.));
+    assert_eq!(sim.vehicle_specials[0][0].ammo, 4);
+    sim.apply_remote_damage(88, 20., Some("acid_thrower"));
+    sim.activate_special(0, 0, false);
+    assert_eq!(sim.vehicles[0].threats.acid_owner, Some(88));
+    println!(
+        "DAMAGE w115 type2 {ticks} {} {}",
+        victim.armor, sim.vehicle_specials[0][0].cooldown
+    );
+}
+
+#[test]
+fn wave115_acid_non_vehicle() {
+    use crate::weapons::WeaponCatalog;
+    let mut sim = wave107_session();
+    let mut slot = WeaponCatalog::lost_feature_slot("Acid_Thrower", "Front1").unwrap();
+    assert!(fire108(&mut sim, &mut slot, None));
+    let start = sim.projectiles[0].position;
+    sim.projectiles[0].owner_vehicle_id = 77;
+    sim.player_control = ControlMode::OnFoot;
+    sim.pedestrian.position = start + Vec3::Z - Vec3::Y * 0.95;
+    let hp = sim.pedestrian.health;
+    sim.apply_remote_damage(77, 5000., Some("acid_thrower"));
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.pedestrian.health, hp);
+    assert!(sim.projectiles.is_empty());
+    slot.cooldown = 0.;
+    assert!(fire108(&mut sim, &mut slot, None));
+    let p = sim.projectiles[0].position;
+    sim.world
+        .box_colliders
+        .push(super::wave66::wall(p + Vec3::Z * 0.3 - Vec3::Y, 1., 0.01));
+    step108(&mut sim);
+    assert!(sim.projectiles.is_empty() && sim.events.is_empty());
+    println!("DAMAGE w115 PEDO {hp} {}", sim.events.len());
+}
+
+#[test]
+fn wave115_discrete_triggers() {
+    for speed in [0., 0.001, 0.5] {
+        let mut sim = wave107_session();
+        let mut round = WeaponSlot::from_wdf(
+            &i82_formats::ascii::WeaponDef {
+                id: "Cannon".into(),
+                max_ammo: 1,
+                fire_rate: 32.,
+                bullet_velocity: speed,
+                max_range: 2.,
+                ..Default::default()
+            },
+            "Front1",
+        );
+        assert!(fire108(&mut sim, &mut round, None));
+        assert_eq!(round.cooldown, 1. / 32.);
+        let p = &sim.projectiles[0];
+        assert_eq!(p.velocity.z, speed);
+        assert_eq!(p.remaining_life, if speed == 0.5 { 4. } else { 2. });
+    }
+    for (name, rate, delay) in [
+        ("Light_Machine_Gun", 6., 14),
+        ("Heavy_Machine_Gun", 15., 6),
+        ("Cannon", 1., 81),
+        ("Rocket_Launcher", 2., 41),
+        ("IR_Missile_Launcher", 0.5, 160),
+        ("Radar_Missile_Launcher", 0.5, 160),
+        ("CHIP_Launcher", 0.08, 1001),
+        ("HaVIK_Launcher", 0.08, 1001),
+        ("MaGMA_Launcher", 0.1, 801),
+        ("Mortar", 1.5, 54),
+        ("Mine_Dropper", 0.5, 160),
+        ("Smoke_Sprayer", 0.25, 320),
+    ] {
+        let mut sim = wave107_session();
+        let mut empty = weapon108(name, 0, rate, 0., "Front1");
+        assert!(!fire108(&mut sim, &mut empty, None));
+        assert_eq!((empty.ammo, empty.cooldown), (0, 0.));
+        let mut gun = weapon108(name, 2, rate, 0., "Front1");
+        assert!(fire108(&mut sim, &mut gun, None));
+        assert_eq!((gun.ammo, gun.cooldown), (1, 1. / rate));
+        for tick in 1..=delay {
+            assert_eq!(
+                fire108(&mut sim, &mut gun, None),
+                tick == delay,
+                "{name} {tick}"
+            );
+        }
+        assert!(!fire108(&mut sim, &mut gun, None));
+        assert_eq!((gun.ammo, gun.cooldown), (0, 1. / rate));
+        assert!(sim.projectiles.iter().all(|p| p.damage == 0.));
+        println!("MISSION w115 trigger {name} {delay} {}", gun.cooldown);
+    }
+}
+
+#[test]
+fn wave115_peer_flight() {
+    use crate::weapons::WeaponCatalog;
+    for (id, speed, range) in [
+        ("Cannon", 100., 750.),
+        ("Rocket_Launcher", 125., 500.),
+        ("IR_Missile_Launcher", 100., 1000.),
+        ("Radar_Missile_Launcher", 100., 1200.),
+        ("CHIP_Launcher", 60., 150.),
+        ("HaVIK_Launcher", 60., 140.),
+        ("MaGMA_Launcher", 60., 150.),
+        ("Acid_Thrower", 38., 36.),
+    ] {
+        let mut sim = wave107_session();
+        sim.vehicles[0].position.y = 0.;
+        sim.vehicles[0].velocity = Vec3::X * 3.;
+        let mut slot = WeaponCatalog::lost_feature_slot(id, "Front1")
+            .unwrap_or_else(|| weapon108(id, 5, 1., 1000., "Front1"));
+        slot.bullet_velocity = speed;
+        slot.max_range = range;
+        sim.vehicle_weapons[0] = vec![slot.clone()];
+        assert!(fire108(&mut sim, &mut slot, None));
+        let p = sim.projectiles[0].clone();
+        sim.spawn_remote_projectile(
+            1,
+            p.position,
+            p.velocity,
+            p.damage,
+            p.splash_radius,
+            String::new(),
+            Some(p.class.slug()),
+            None,
+        );
+        sim.vehicles[0].velocity = Vec3::NEG_X;
+        for _ in 0..6 {
+            step108(&mut sim);
+            let [local, peer] = sim.projectiles.as_slice() else {
+                panic!("{id}")
+            };
+            assert!(peer.cosmetic);
+            assert_eq!(peer.remaining_life, local.remaining_life);
+            assert_eq!(peer.velocity, local.velocity);
+            assert_eq!(peer.position, local.position);
+        }
+        println!("MISSION w115 peer {id} {:?}", sim.projectiles[1].position);
+    }
+}
+
+#[test]
+fn wave115_karpoon_flight() {
+    for name in ["CHIP_Launcher", "HaVIK_Launcher", "MaGMA_Launcher"] {
+        let mut sim = wave107_session();
+        sim.vehicles[0].position.y = 0.;
+        let mut slot = weapon108(name, 5, 0.08, 500., "Front1");
+        slot.bullet_velocity = 60.;
+        slot.max_range = 0.75;
+        sim.vehicles[0].velocity = Vec3::new(5., 1., 3.);
+        assert!(fire108(&mut sim, &mut slot, None));
+        let p = &sim.projectiles[0];
+        let start = p.position;
+        assert!(start.y < 1.3);
+        assert_eq!(p.velocity, Vec3::new(5., 1., 63.));
+        assert_eq!((p.damage, p.remaining_life), (0., FIXED_DT));
+        step108(&mut sim);
+        let p = &sim.projectiles[0];
+        assert_eq!(
+            p.position.y,
+            start.y + (0.85 - start.y) * (2. * FIXED_DT / 0.15)
+        );
+        assert_eq!(p.remaining_life, 0.);
+        println!("MISSION w115 dart {name} {:?} {:?}", p.position, p.velocity);
+        step108(&mut sim);
+        assert!(sim.projectiles.is_empty());
+        slot.cooldown = 0.;
+        sim.vehicles[0].velocity.y = 30.;
+        assert!(fire108(&mut sim, &mut slot, None));
+        step108(&mut sim);
+        assert_eq!(sim.projectiles[0].position.y, start.y + 30. * FIXED_DT);
+    }
+}
+
+#[test]
+fn wave115_same_car_fields() {
+    use crate::weapons::guide_missile;
+    for name in ["IR_Missile_Launcher", "Radar_Missile_Launcher"] {
+        let mut sim = wave107_session();
+        let mut gun = weapon108(name, 5, 1., 1000., "Front1");
+        assert!(fire108(&mut sim, &mut gun, None));
+        let p = &mut sim.projectiles[0];
+        let car = &mut sim.vehicles[0];
+        p.owner_vehicle_id = 77;
+        p.position = car.position - Vec3::Z * 9.;
+        car.attach_magma(car.position - Vec3::Z * 2.);
+        car.tick_magma(4.);
+        car.attach_magma(car.position - Vec3::Z * 1.5);
+        car.tick_magma(4.);
+        assert_eq!(car.beacons().count(), 2);
+        let guide = |p: &mut crate::weapons::Projectile, car: &mut VehicleState| {
+            guide_missile(p, FIXED_DT, std::slice::from_mut(car), &[], &mut Vec::new())
+        };
+        assert!(!guide(p, car));
+        assert!(guide(&mut p.clone(), car));
+        car.tick_magma(FIXED_DT);
+        assert_eq!(car.beacons().count(), 1);
+        // The other field on the same host first needs a new lock.
+        assert!(!guide(p, car));
+        assert!(guide(&mut p.clone(), car));
+        car.rotation = Quat::from_xyzw(0., 1., 0., 0.);
+        assert!(!guide(p, car));
+        assert_eq!(p.target_vehicle_id, Some(1));
+        println!(
+            "MISSION w115 overlap {name} {:?} {:?}",
+            car.beacons().next(),
+            p.velocity
+        );
+        car.tick_magma(4.);
+        assert!(!guide(p, car));
+        assert_eq!(p.target_vehicle_id, None);
+    }
+}
+
+#[test]
+fn wave115_wet_and_blown_wheels() {
+    let (mut world, mut base) = super::wave68::crest(0., 0., 0);
+    world.mesh_colliders.clear();
+    base.reset_at(Vec3::new(160., 0., 160.), Quat::IDENTITY);
+    base.velocity = Vec3::new(8., 0., 24.);
+    let mut speeds = vec![];
+    for wet in [false, true] {
+        world.water_level = if wet { 0.5 } else { 0. };
+        let mut reference = base.clone();
+        crate::step_vehicle(&mut reference, Default::default(), &world, FIXED_DT);
+        assert!(reference.grounded && reference.in_water == wet);
+        assert_eq!(reference.wheel_skidding, [!wet; 4]);
+        for wheel in 0..4 {
+            let mut imported = base.clone();
+            imported.wheel_blown[wheel] = true;
+            crate::step_vehicle(&mut imported, Default::default(), &world, FIXED_DT);
+            assert_eq!(imported.velocity, reference.velocity);
+            assert_eq!(imported.angular_velocity, reference.angular_velocity);
+            assert_eq!(imported.wheel_travel, reference.wheel_travel);
+            assert_eq!(imported.steer_angle, reference.steer_angle);
+            assert_eq!(
+                imported.contact_sample.friction,
+                reference.contact_sample.friction
+            );
+        }
+        speeds.push(reference.velocity.z);
+        println!(
+            "DAMAGE w115 wheel {wet} {:?} {:?}",
+            reference.velocity, reference.wheel_skidding
+        );
+    }
+    assert!(speeds[1] < speeds[0]);
 }

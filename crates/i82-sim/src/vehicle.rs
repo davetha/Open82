@@ -863,9 +863,26 @@ pub struct ThreatFlags {
     pub acid_timer: f32,
     #[serde(default)]
     pub acid_owner: Option<u32>,
+    #[serde(default)]
+    pub(crate) acid_rate_mult: f32,
     /// Lost Features cut Radar-X Cloak (`gspcloa1/2.rim`) stealth timer (8.0 s radar/missile hide).
     #[serde(default)]
     pub radar_cloak_timer: f32,
+}
+
+impl ThreatFlags {
+    pub(crate) fn clear_acid(&mut self) {
+        self.acid_timer = 0.;
+        self.acid_owner = None;
+        self.acid_rate_mult = 0.;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MagmaField {
+    id: u64,
+    local: Vec3,
+    age: f32,
 }
 
 /// Eligible loop materials for this physics step. Both cues can be
@@ -945,6 +962,8 @@ pub struct VehicleState {
     #[serde(skip)]
     pub(crate) pair_steps: Option<Vec<PairStep>>,
     pub wheel_skidding: [bool; 4],
+    /// Imported condition bits retained for snapshots and peer state.
+    /// WHEEL +0x1d0 is recomputed from water contact each step.
     pub wheel_blown: [bool; 4],
     #[serde(default)]
     pub on_regen_pad: bool,
@@ -1008,6 +1027,10 @@ pub struct VehicleState {
     starter_rng: u32,
     #[serde(default)]
     pub(crate) chip_ages: Vec<f32>,
+    #[serde(default)]
+    magma_fields: Vec<MagmaField>,
+    #[serde(default)]
+    next_field: u64,
     #[serde(default = "damage_seed", rename = "handgun_rng")]
     damage_rng: u32,
     /// VehicleHit index for this step's fatal driver shot.
@@ -1274,6 +1297,8 @@ impl VehicleState {
             internal_damage: InternalDamage::default(),
             threats: ThreatFlags::default(),
             chip_ages: Vec::new(),
+            magma_fields: Vec::new(),
+            next_field: 0,
             damage_rng: damage_seed(),
             headshot_hit: None,
             fire_driver: None,
@@ -1459,6 +1484,54 @@ impl VehicleState {
         }
     }
 
+    pub(crate) fn attach_magma(&mut self, position: Vec3) {
+        // 0x101b0fa6..0x101b103b converts the hit into BDY space.
+        // Each dart creates its own AFXM, even on the same host.
+        if self.threats.magma_beacon_timer <= 0. {
+            self.magma_fields.clear();
+        }
+        self.next_field += 1;
+        self.magma_fields.push(MagmaField {
+            id: self.next_field,
+            local: self.rotation.inverse() * (position - self.position),
+            age: 0.,
+        });
+        self.threats.magma_beacon_timer = 8.;
+    }
+
+    pub(crate) fn beacons(&self) -> impl Iterator<Item = (u64, Vec3)> + '_ {
+        // Timer-only snapshots predate individual fields. Zero is reserved
+        // for their single centered beacon.
+        let legacy = self.magma_fields.is_empty().then_some((0, self.position));
+        self.magma_fields
+            .iter()
+            .map(|f| (f.id, self.position + self.rotation * f.local))
+            .chain(legacy)
+            .filter(|_| self.threats.magma_beacon_timer > 0.)
+    }
+
+    pub(crate) fn tick_magma(&mut self, dt: f32) {
+        // 0x101b0bf6..0x101b0c29, 0x101b5ee5. Retiring the oldest
+        // field invalidates only its own lock. The HUD shows the last.
+        tick_strict(&mut self.threats.magma_beacon_timer, dt);
+        if !self.magma_fields.is_empty() {
+            self.magma_fields.retain_mut(|f| {
+                f.age += dt;
+                f.age <= 8. && self.threats.magma_beacon_timer > 0.
+            });
+            if self.magma_fields.is_empty() {
+                self.threats.magma_beacon_timer = 0.;
+            }
+        }
+    }
+
+    pub(crate) fn clear_threats(&mut self) {
+        self.threats = ThreatFlags::default();
+        self.chip_ages.clear();
+        self.magma_fields.clear();
+        self.fire_driver = None;
+    }
+
     pub fn speed_mph(&self) -> f32 {
         self.speed_mps * 2.236_936_3
     }
@@ -1589,10 +1662,8 @@ impl VehicleState {
         self.armor = self.spec.max_armor;
         self.internal = self.spec.max_internal;
         self.internal_damage = InternalDamage::default();
-        self.threats = ThreatFlags::default();
-        self.chip_ages.clear();
+        self.clear_threats();
         self.headshot_hit = None;
-        self.fire_driver = None;
         self.destroyed = false;
         self.overturned = self.up().y <= 0.;
         self.respawn_timer = 0.0;
@@ -1607,6 +1678,7 @@ impl VehicleState {
     pub fn reset_retail_burn_status(&mut self) {
         if !self.destroyed {
             self.clear_burn();
+            self.threats.clear_acid();
         }
     }
 
@@ -1719,7 +1791,7 @@ pub(crate) struct ContactSample {
     pub input: VehicleInput,
     pub wheel_n: f32,
     loads: [f32; 4],
-    friction: [f32; 4],
+    pub friction: [f32; 4],
     pub brakes: [f32; 4],
     pub axle_drive: f32,
     pub roof_n: f32,
@@ -2130,7 +2202,7 @@ fn integrate_vehicle(
 
     v.threats.oil_slick_timer = (v.threats.oil_slick_timer - dt).max(0.0);
     v.tick_paint(dt);
-    tick_strict(&mut v.threats.magma_beacon_timer, dt);
+    v.tick_magma(dt);
     if !starting {
         v.no2_timer = (v.no2_timer - dt).max(0.0);
     }
@@ -2168,18 +2240,25 @@ fn integrate_vehicle(
         }
     }
 
-    // Lost Features cut Acid Thrower corrosive DoT & Radar-X stealth cloak timers
+    // Type 2 at 0x10079669..0x1007967e uses 500/s for 7 seconds.
+    // The same mask (0x6) as fire selects the controller scaling and
+    // full final damage step at 0x10078f66..0x100790e8.
     if v.threats.acid_timer > 0.0 {
-        v.threats.acid_timer = (v.threats.acid_timer - dt).max(0.0);
+        let mult = if v.threats.acid_rate_mult > 0. {
+            v.threats.acid_rate_mult
+        } else {
+            1.
+        };
         if !v.spec.shields.acid_shield
             && !v.destroyed
-            && v.apply_actor_damage(650.0 * dt, (v.position.z as u32) ^ 0xAC1D)
+            && v.apply_actor_damage(500. * mult * dt, (v.position.z as u32) ^ 0xAC1D)
         {
             ev.burned_out = true;
             ev.burn_attacker = v.threats.acid_owner;
         }
-        if v.threats.acid_timer <= 0.0 {
-            v.threats.acid_owner = None;
+        v.threats.acid_timer -= dt;
+        if v.threats.acid_timer <= 0. {
+            v.threats.clear_acid();
         }
     }
     if v.threats.radar_cloak_timer > 0.0 {
@@ -2847,19 +2926,14 @@ fn integrate_vehicle(
             v.wheel_skidding[i] = wheel_slip(v.wheel_skidding[i], v_loc_x, v_loc_z, spin);
         }
 
-        // 0x100cb455..0x100cb4ef sets +0x1d0 for water alone. Keep
-        // the port's explicit flat-tire drag for imported wheel states.
+        // 0x100cb455..0x100cb4ef sets +0x1d0 for water alone.
         let base_rr = if gw.rolling_resistance < 1e-5 {
             1.0
         } else {
             gw.rolling_resistance
         };
-        let water_or_blown_mul = if gw.submerged || v.wheel_blown[i] {
-            20.0
-        } else {
-            1.0
-        };
-        let roll_k = base_rr * 20.0 * water_or_blown_mul + engine_hold;
+        let wet = if gw.submerged { 20. } else { 1. };
+        let roll_k = base_rr * 20. * wet + engine_hold;
         let f_p2_wheel = Vec3::new(
             f_lat - roll_k * v_loc_x,
             0.0,

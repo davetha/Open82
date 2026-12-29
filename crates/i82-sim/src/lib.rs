@@ -995,8 +995,7 @@ impl SimSession {
                     v.internal = v.spec.max_internal;
                     v.internal_damage = Default::default();
                     v.wheel_blown = [false; 4];
-                    v.threats = Default::default();
-                    v.chip_ages.clear();
+                    v.clear_threats();
                     v.destroyed = false;
                 }
                 self.pedestrian.health = self.pedestrian.max_health;
@@ -2300,29 +2299,56 @@ impl SimSession {
         let local_target = target_peer_id
             .map(|tid| self.from_wire_vid(tid))
             .filter(|&tid| tid > 0);
+        // The wire velocity is already in world space. Recover the fuse
+        // and launch mode without firing a second time or drawing gun RNG.
+        // Slug also covers the handgun, so leave unidentified shots alone.
+        let owner = self.vehicles.iter().position(|v| v.id == owner_vehicle_id);
+        let mut flight = weapons::FlightState::default();
+        let mut max_speed = velocity.length().max(100.);
+        let mut remaining_life = match class {
+            WeaponClass::OrbitalUplink => weapons::LARS_DELAY,
+            WeaponClass::Mortar => 15.,
+            _ => 2.,
+        };
+        if class != WeaponClass::Slug && class.is_round() {
+            let slots = owner.and_then(|i| self.vehicle_weapons.get(i));
+            if let Some((range, speed)) = self
+                .catalog
+                .replay_profile(class, slots.map_or(&[], Vec::as_slice))
+            {
+                remaining_life = weapons::FlightState::lifetime(range, speed);
+                max_speed = speed;
+            }
+            let carrier = owner.map(|i| &self.vehicles[i]);
+            flight = if class == WeaponClass::AcidThrower {
+                carrier.map_or_else(weapons::FlightState::default, |v| {
+                    weapons::FlightState::acid(velocity - v.velocity)
+                })
+            } else {
+                weapons::FlightState::launch(
+                    class,
+                    origin,
+                    velocity.normalize_or(Vec3::Z),
+                    carrier.map_or(Vec3::X, |v| v.rotation * Vec3::X),
+                    velocity,
+                    &self.world,
+                )
+            };
+        }
         self.projectiles.push(Projectile {
             id,
             owner_vehicle_id,
             class,
             position: origin,
             velocity,
-            max_speed: velocity.length().max(100.0),
+            max_speed,
             damage,
             splash_radius,
-            remaining_life: if class == WeaponClass::OrbitalUplink {
-                weapons::LARS_DELAY
-            } else if class == WeaponClass::Mortar {
-                self.catalog
-                    .get("gmortar")
-                    .map(|w| w.max_range / w.bullet_velocity.max(1.0))
-                    .unwrap_or(15.0)
-            } else {
-                2.0
-            },
+            remaining_life,
             target_vehicle_id: local_target,
             cosmetic: true,
             from_handgun: false,
-            flight: Default::default(),
+            flight,
         });
         self.events.push(SimEvent::WeaponFired {
             vehicle_id: owner_vehicle_id,
@@ -2351,6 +2377,10 @@ impl SimSession {
             .unwrap_or(WeaponClass::Slug);
         if self.player_control == ControlMode::OnFoot {
             // P1: incoming remote damage while on foot hurts the pedestrian directly
+            // The acid callback exits on every non-VHCL (0x1019ea12).
+            if wclass == WeaponClass::AcidThrower {
+                return;
+            }
             let amount = wclass.contact_damage(amount);
             if amount > 0.0 && !self.user_invincible() {
                 let ped_dmg = difficulty::pedestrian_damage(amount, 1.);
@@ -2534,8 +2564,7 @@ impl SimSession {
                 v.armor = v.spec.max_armor;
                 v.internal = v.spec.max_internal;
                 v.internal_damage = vehicle::InternalDamage::default();
-                v.threats = vehicle::ThreatFlags::default();
-                v.fire_driver = None;
+                v.clear_threats();
                 v.wheel_blown = [false; 4];
                 for slot in self.vehicle_weapons[idx]
                     .iter_mut()
@@ -2797,8 +2826,7 @@ impl SimSession {
                 "Fire-X Extinguisher deployed"
             }
             WeaponClass::SpecialAcidX => {
-                car.threats.acid_timer = 0.0;
-                car.threats.acid_owner = None;
+                car.threats.clear_acid();
                 "Acid-X Neutralizer deployed!"
             }
             WeaponClass::SpecialRadarCloak => {
@@ -3517,6 +3545,17 @@ impl SimSession {
         // order can change either controller before the next burn tick.
         for i in 0..self.vehicles.len() {
             let v = &self.vehicles[i];
+            if v.threats.acid_timer > 0.
+                && let Some(owner) = v.threats.acid_owner
+            {
+                let scripted = self
+                    .vehicles
+                    .iter()
+                    .any(|v| v.id == owner && v.script_controlled);
+                self.vehicles[i].threats.acid_rate_mult =
+                    weapons::burn_multiplier(v, owner == v.id, scripted);
+            }
+            let v = &self.vehicles[i];
             if v.threats.fire_timer > 0.
                 && let Some(owner) = v.threats.fire_owner
             {
@@ -3539,6 +3578,7 @@ impl SimSession {
                 continue;
             }
             if self.remote_vehicle_ids.contains(&veh.id) {
+                veh.tick_magma(dt);
                 veh.position += veh.velocity * dt;
                 let g = self.world.sample_ground(veh.position);
                 if veh.position.y < g.height {
@@ -3804,7 +3844,7 @@ impl SimSession {
                 let contact = closest_on_seg(center);
                 if contact.distance_squared(center) <= 1.15 * 1.15 {
                     hit_ped = Some(contact);
-                    if !p_cosmetic {
+                    if !p_cosmetic && p_class != WeaponClass::AcidThrower {
                         ped_dmg_total += ped_hit(p_dmg);
                         ped_last_attacker = Some(p_owner);
                     }
@@ -3820,6 +3860,9 @@ impl SimSession {
                     let contact = closest_on_seg(center);
                     if contact.distance_squared(center) <= 1.15 * 1.15 {
                         hit_ped = Some(contact);
+                        if p_class == WeaponClass::AcidThrower {
+                            break;
+                        }
                         events.push(SimEvent::VehicleHit {
                             target_id: rp.peer_id,
                             attacker_id: p_owner,
@@ -8822,7 +8865,7 @@ mod tests {
     }
 
     #[test]
-    fn wave39_pair_overlap_escalation_blown_drag_and_low_hp_fallback() {
+    fn wave39_pair_overlap_escalation_imported_wheels_and_low_hp_fallback() {
         // P2: pass two adds 2.9 m/s to each body in opposite directions.
         let spec = VehiclePhysicsSpec::fallback_muscle();
         let mut a = VehicleState::spawn(
@@ -8855,7 +8898,7 @@ mod tests {
             "P2: pass 2 must add 5.8 m/s relative separation velocity, got {rel_sep_speed:.2}"
         );
 
-        // P3: blown wheel applies 400x rolling drag (20x base * 20x blown), slowing vehicle markedly faster
+        // P3: imported flags must not introduce a water penalty on dry land.
         if let Some(sim_base) = load_test_session_mode("m01", GameMode::KillFest, false) {
             let spawn_p = sim_base.player_position();
             let spawn_rot = sim_base.vehicles[0].rotation;
@@ -8891,10 +8934,8 @@ mod tests {
             }
             let spd_intact = intact.velocity.dot(fwd);
             let spd_blown = blown.velocity.dot(fwd);
-            assert!(
-                spd_blown < spd_intact - 0.5,
-                "P3: blown tires (400x drag) must decelerate measurably faster than intact tires (blown={spd_blown:.2} vs intact={spd_intact:.2})",
-            );
+            assert_eq!(spd_blown, spd_intact);
+            assert_eq!(blown.angular_velocity, intact.angular_velocity);
         }
 
         // P4: tier-0 engine_power < 100 falls back to retail 260 hp default

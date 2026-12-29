@@ -210,12 +210,7 @@ fn mortar_trigger(shot: &Projectile, enemy: &VehicleState) -> bool {
 
 fn usable(slot: &WeaponSlot) -> bool {
     slot.cooldown <= 0.0
-        && (slot.ammo > 0
-            || match slot.class {
-                WeaponClass::DropperPaint => slot.recharge_accum > 0.,
-                WeaponClass::DropperSmoke => false,
-                _ => slot.max_ammo == 0,
-            })
+        && (slot.ammo > 0 || (slot.class == WeaponClass::DropperPaint && slot.recharge_accum > 0.))
 }
 
 // Single-precision sin/cos round differently across targets even at
