@@ -1053,14 +1053,18 @@ async function loadVehiclesCatalog() {
         shell.selectedGarageVdf = car.vdf;
         updateVehiclePreviews(car, st);
       },
-      onEquipVdf: (vdfFile, vdfText, closeAfter) => {
+      onEquipVdf: async (vdfFile, vdfText, closeAfter) => {
         shell.selectedGarageVdf = vdfFile;
         shell.pendingCustomVdf = vdfText;
         shell.mpUsingCustomVdf = true;
         shell.mpPendingClearCustomVdf = false;
         shell.mpSentVdfHash = "";
         if (dom.vehicleSelect) dom.vehicleSelect.value = vdfFile;
-        if (shell.wasm?.apply_custom_vdf) {
+        if (closeAfter && !shell.wasm) {
+          const a = dom.ddQuickArena?.value || currentArenaId();
+          if (!(await ensureClientStarted({ arena: a }))) return;
+          startArenaMusic(currentArenaId());
+        } else if (shell.wasm?.apply_custom_vdf) {
           shell.wasm.apply_custom_vdf(vdfText);
         } else {
           shell.wasm?.set_player_vehicle(vdfFile);
