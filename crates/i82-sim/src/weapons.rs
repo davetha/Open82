@@ -405,11 +405,16 @@ impl Default for SpecialBanks {
 }
 
 impl SpecialBanks {
+    // Compare against a deadline so even the last representable instant
+    // before 1.5 s stays locked when the construction stamp is -1.
+    fn ready_at(&self, bank: usize) -> f64 {
+        f64::from(self.last_use[bank]) + f64::from(WeaponSlot::SPECIAL_LOCKOUT)
+    }
+
     pub(crate) fn update(&self, slots: &mut [WeaponSlot], now: f64, dt: f32) {
         for slot in slots {
             slot.cooldown = if let Some(bank) = slot.class.stock_bank() {
-                let elapsed = now - f64::from(self.last_use[bank]);
-                (f64::from(WeaponSlot::SPECIAL_LOCKOUT) - elapsed).max(0.) as f32
+                (self.ready_at(bank) - now).max(0.) as f32
             } else {
                 // Lost Features items keep their original countdown and immediate first use.
                 (slot.cooldown - dt).max(0.)
@@ -464,7 +469,7 @@ impl SpecialBanks {
         if let Some(bank) = slot.class.stock_bank() {
             // 0x101c4ff6 compares in double precision, then +0x4c
             // receives the rounded float BEFORE even a failed debit.
-            if now - f64::from(self.last_use[bank]) < f64::from(WeaponSlot::SPECIAL_LOCKOUT) {
+            if now < self.ready_at(bank) {
                 return false;
             }
             self.last_use[bank] = now as f32;
@@ -1298,6 +1303,8 @@ pub enum SimEvent {
         position: Vec3,
         #[serde(default)]
         carbide_cutters: bool,
+        #[serde(default)]
+        structo_bumper: bool,
     },
     DriverEjected {
         vehicle_id: u32,

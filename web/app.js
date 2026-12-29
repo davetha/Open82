@@ -3356,6 +3356,7 @@ async function startClient() {
     await mod.default();
     shell.wasm = mod;
     shell.wasm.set_rear_view_mirror?.(shell.rearViewMirror);
+    shell.wasm.set_auto_respawn?.(Boolean(shell.autoRespawn));
   } catch (err) {
     showFatal(
       "The WebAssembly client did not start.",
@@ -3875,7 +3876,7 @@ function readTriggerValue(btn) {
 
 function clearGamepadInput() {
   if (gamepadState.activeSent) {
-    shell.wasm?.set_gamepad_input?.(0, 0, 0, false, false, false);
+    shell.wasm?.set_gamepad_input?.(0, 0, 0, false, false, false, false);
     gamepadState.activeSent = false;
   }
   gamepadState.prevSpecial = false;
@@ -3932,9 +3933,10 @@ function pollGamepadFrame() {
   gamepadState.prevCycleWeapon = cycleDown;
 
   const anyActive = throttle > 0 || brake > 0 || steer !== 0 || handbrake || fire || useSpecial;
-  if (anyActive || (gamepadState.activeSent && !isTouchInputActive())) {
-    shell.wasm.set_gamepad_input?.(throttle, brake, steer, handbrake, fire, useSpecial);
-    gamepadState.activeSent = anyActive;
+  const keepAnalog = !isTouchInputActive();
+  if (anyActive || keepAnalog || gamepadState.activeSent) {
+    shell.wasm.set_gamepad_input?.(throttle, brake, steer, handbrake, fire, useSpecial, keepAnalog);
+    gamepadState.activeSent = anyActive || keepAnalog;
   }
 }
 
@@ -3983,9 +3985,10 @@ function flushTouchInput(specialEdge = false) {
   const fire = touchState.holds.fire.size > 0;
   const useSpecial = specialEdge || touchState.specialPulse;
   touchState.specialPulse = false;
-  const anyActive = throttle > 0 || brake > 0 || Math.abs(steer) > 0.01 || handbrake || fire || useSpecial;
+  const analogSteer = touchState.steerPointerId !== null || Math.abs(steer) > 0.01;
+  const anyActive = throttle > 0 || brake > 0 || analogSteer || handbrake || fire || useSpecial;
   if (anyActive || touchState.activeSent) {
-    shell.wasm.set_gamepad_input?.(throttle, brake, steer, handbrake, fire, useSpecial);
+    shell.wasm.set_gamepad_input?.(throttle, brake, steer, handbrake, fire, useSpecial, analogSteer);
     touchState.activeSent = anyActive;
   }
 }
@@ -4630,6 +4633,17 @@ function wireUi() {
   };
   mirrorToggle.addEventListener("change", () => setRearViewMirror(mirrorToggle.checked));
 
+  const autoRespawnToggle = document.getElementById("opt-auto-respawn");
+  shell.autoRespawn = readGfxFlag("i82_auto_respawn", false);
+  if (autoRespawnToggle) {
+    autoRespawnToggle.checked = shell.autoRespawn;
+    autoRespawnToggle.addEventListener("change", () => {
+      shell.autoRespawn = autoRespawnToggle.checked;
+      localStorage.setItem("i82_auto_respawn", shell.autoRespawn ? "1" : "0");
+      shell.wasm?.set_auto_respawn?.(shell.autoRespawn);
+    });
+  }
+
   const subToggle = document.getElementById("opt-subtitles");
   shell.subtitlesEnabled = readGfxFlag("i82_subtitles", true);
   if (subToggle) {
@@ -4684,6 +4698,7 @@ function wireUi() {
     shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog, g.rtBake, g.subdiv, false);
     shell.wasm?.set_particle_detail?.(shell.particleDetail ?? 1.0);
     shell.wasm?.set_difficulty_level?.(shell.difficultyLevel ?? 1);
+    shell.wasm?.set_auto_respawn?.(Boolean(shell.autoRespawn));
   };
   shell.pushGfxOpts = pushGfxOpts;
   syncGfxUiFromState();

@@ -663,12 +663,13 @@ pub fn event_audio_cue_with_pos_opts(
         SimEvent::VehicleCollision {
             impact_speed,
             position,
+            structo_bumper,
             carbide_cutters,
             ..
         } => {
             let wav = if *carbide_cutters {
                 "wcarbcut.wav"
-            } else if *impact_speed > 24.0 {
+            } else if *structo_bumper {
                 "structo.wav"
             } else if *impact_speed > 13.0 {
                 "rockhit.wav"
@@ -2578,5 +2579,41 @@ mod tests {
         assert_eq!(settings.len(), 1);
         assert!(settings[0].paused);
         assert_eq!(settings[0].volume.to_linear(), 0.0);
+    }
+
+    #[test]
+    fn wave136_vehicle_collision_uses_structo_flag_and_cutter_precedence() {
+        let cutter_and_bumper = SimEvent::VehicleCollision {
+            a_id: 1,
+            b_id: 2,
+            impact_speed: 30.0,
+            position: Vec3::ZERO,
+            structo_bumper: true,
+            carbide_cutters: true,
+        };
+        let (wav, _, _, _) = event_audio_cue_with_pos_opts(&cutter_and_bumper, false).unwrap();
+        assert_eq!(wav, "wcarbcut.wav");
+
+        let bumper_only = SimEvent::VehicleCollision {
+            a_id: 1,
+            b_id: 2,
+            impact_speed: 10.0,
+            position: Vec3::ZERO,
+            structo_bumper: true,
+            carbide_cutters: false,
+        };
+        let (wav, _, _, _) = event_audio_cue_with_pos_opts(&bumper_only, false).unwrap();
+        assert_eq!(wav, "structo.wav");
+
+        let high_speed_no_bumper = SimEvent::VehicleCollision {
+            a_id: 1,
+            b_id: 2,
+            impact_speed: 35.0,
+            position: Vec3::ZERO,
+            structo_bumper: false,
+            carbide_cutters: false,
+        };
+        let (wav, _, _, _) = event_audio_cue_with_pos_opts(&high_speed_no_bumper, false).unwrap();
+        assert_eq!(wav, "rockhit.wav");
     }
 }

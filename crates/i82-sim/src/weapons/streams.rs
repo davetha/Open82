@@ -36,6 +36,15 @@ pub(super) struct StripRows<'a> {
 }
 
 impl Emitters {
+    // Vehicle IDs are reused on replacement. Drop only attached writers,
+    // leaving previously deployed patches and projectiles in the world.
+    pub(crate) fn retire_mounts(&mut self, owner: u32) {
+        self.flame_sights.retain(|s| s.0 != owner);
+        self.trails.retain(|t| t.owner != owner);
+        self.paint.retain(|p| p.owner != owner);
+        self.jets.retain(|jet| jet.owner != owner);
+    }
+
     pub(crate) fn begin_tick(&mut self, dt: f32) {
         self.dt = dt;
         self.laser_targets.clear();

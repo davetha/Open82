@@ -2989,7 +2989,11 @@ fn update_driving_hud_panels_and_bars(
                 } else {
                     Display::Flex
                 };
-                **text = if !snap.engine_running && snap.control_mode != ControlMode::OnFoot {
+                **text = if !snap.engine_running
+                    && !snap.destroyed
+                    && !snap.respawn_pending
+                    && snap.control_mode != ControlMode::OnFoot
+                {
                     "ENG\nOFF".to_string()
                 } else {
                     "RPM\nx100".to_string()
@@ -3080,8 +3084,14 @@ fn update_driving_hud_panels_and_bars(
                 }
             }
             HudTextRole::ReticleStatus => {
-                **text = if snap.destroyed {
-                    "WRECKED - [R] RESPAWN".to_string()
+                **text = if snap.respawn_pending {
+                    "RESPAWNING...".to_string()
+                } else if snap.destroyed {
+                    if snap.control_mode == ControlMode::OnFoot {
+                        "KILLED - PRESS FIRE TO RESPAWN".to_string()
+                    } else {
+                        "WRECKED - PRESS FIRE TO RESPAWN".to_string()
+                    }
                 } else if snap.lock_state.locked {
                     "LOCKED".to_string()
                 } else if snap.lock_state.lock_progress > 0.05 {
@@ -3220,19 +3230,28 @@ fn update_driving_hud_images_and_radar(
     let rpm_hundreds = ((snap.rpm / 100.0).round().clamp(0.0, 99.0)) as usize;
     let tach_digits = [(rpm_hundreds / 10) % 10, rpm_hundreds % 10];
 
-    let dmg = [
-        snap.internal_damage.transmission,
-        snap.internal_damage.engine,
-        snap.internal_damage.suspension,
-        snap.internal_damage.brakes,
-    ];
+    let hud_warnings_active = !snap.destroyed && !snap.respawn_pending;
+    let dmg = if hud_warnings_active {
+        [
+            snap.internal_damage.transmission,
+            snap.internal_damage.engine,
+            snap.internal_damage.suspension,
+            snap.internal_damage.brakes,
+        ]
+    } else {
+        [0.0; 4]
+    };
     // H5: retail left-to-right threat order [acid, fire, radar, heat]
-    let threats = [
-        snap.threats.acid_timer > 0.0 || snap.threats.oil_slick_timer > 0.0,
-        snap.threats.fire_timer > 0.0,
-        snap.threats.radar_lock,
-        snap.threats.ir_lock,
-    ];
+    let threats = if hud_warnings_active {
+        [
+            snap.threats.acid_timer > 0.0 || snap.threats.oil_slick_timer > 0.0,
+            snap.threats.fire_timer > 0.0,
+            snap.threats.radar_lock,
+            snap.threats.ir_lock,
+        ]
+    } else {
+        [false; 4]
+    };
 
     for (role, mut img_node, mut node, maybe_tf) in &mut img_q {
         match *role {
@@ -3841,6 +3860,7 @@ mod tests {
             internal_frac: 1.0,
             condition_frac: 1.0,
             destroyed: false,
+            respawn_pending: false,
             internal_damage: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
@@ -4051,6 +4071,7 @@ mod tests {
             internal_frac: 1.0,
             condition_frac: 1.0,
             destroyed: false,
+            respawn_pending: false,
             internal_damage: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
@@ -4200,6 +4221,7 @@ mod tests {
                 internal_frac: 1.0,
                 condition_frac: 1.0,
                 destroyed: false,
+                respawn_pending: false,
                 internal_damage: Default::default(),
                 threats: Default::default(),
                 weapons: Vec::new(),
@@ -4899,5 +4921,69 @@ mod tests {
             "Interstate '82 - 2x2 . \"Ready\""
         );
         assert!(sanitize_hud_ascii("Race | Lap 1/∞").is_ascii());
+    }
+
+    #[test]
+    fn wave136_hud_respawn_prompts_and_warning_suppression() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+
+        let mut snap = test_hud_snapshot();
+        snap.destroyed = true;
+        snap.threats.fire_timer = 5.0;
+        app.insert_resource(HudState {
+            snapshot: snap.clone(),
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: "OFFLINE".to_string(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            mission_notification: None,
+            is_scripted_mission: false,
+        });
+        app.update();
+
+        let status_text = |app: &mut App| -> String {
+            let mut q = app.world_mut().query::<(&HudTextRole, &Text)>();
+            q.iter(app.world())
+                .find_map(|(r, t)| (*r == HudTextRole::ReticleStatus).then(|| t.0.clone()))
+                .unwrap_or_default()
+        };
+        assert_eq!(status_text(&mut app), "WRECKED - PRESS FIRE TO RESPAWN");
+
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .control_mode = ControlMode::OnFoot;
+        app.update();
+        assert_eq!(status_text(&mut app), "KILLED - PRESS FIRE TO RESPAWN");
+
+        {
+            let mut st = app.world_mut().resource_mut::<HudState>();
+            st.snapshot.control_mode = ControlMode::InVehicle(0);
+            st.snapshot.respawn_pending = true;
+        }
+        app.update();
+        assert_eq!(status_text(&mut app), "RESPAWNING...");
+
+        let mut threat_q = app.world_mut().query::<(&HudImageRole, &ImageNode)>();
+        for (role, img) in threat_q.iter(app.world()) {
+            if matches!(role, HudImageRole::ThreatIcon(1)) {
+                assert!(
+                    img.color.alpha() <= 0.45,
+                    "fire threat warning must stay suppressed while pending respawn, got alpha {}",
+                    img.color.alpha()
+                );
+            }
+        }
     }
 }

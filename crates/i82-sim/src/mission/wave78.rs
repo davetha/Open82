@@ -10917,3 +10917,230 @@ fn wave135_seekers() {
         sim.target_lock, sim.vehicles[1].shield_flash_timers
     );
 }
+
+#[test]
+fn wave136_melee_replacement() {
+    use crate::world::SpawnPoint;
+    for (on_foot, automatic) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut sim = wave107_session();
+        sim.bots_enabled = true;
+        sim.mp_auto_respawn = automatic;
+        sim.sim_time = 10.;
+        let spawn = Vec3::new(130., 0., 120.);
+        sim.world.spawn_points = vec![
+            SpawnPoint {
+                position: spawn + Vec3::X * 20.,
+                rotation: Quat::IDENTITY,
+                team: 1,
+            },
+            SpawnPoint {
+                position: spawn,
+                rotation: Quat::IDENTITY,
+                team: 0,
+            },
+        ];
+        sim.vehicle_weapons[0].push(weapon108("Rocket_Launcher", 4, 1., 100., "Top2"));
+        sim.vehicle_specials[0].push(weapon108("Flare_Special_1", 5, 1., 0., "Special2"));
+        sim.weapons_grouped = false;
+        sim.selected_special = 1;
+        sim.selected_weapon = 1;
+        sim.pedestrian.max_health = 137.;
+        let car = &mut sim.vehicles[0];
+        car.weapon_selection.selected = 1;
+        car.weapon_selection.linked = false;
+        car.special_banks.selected = 1;
+        car.shield_flash_timers.fill(8.);
+        car.attach_havik();
+        car.attach_havik();
+        car.attach_magma(car.position);
+        car.threats.paint_control_timer = 10.;
+        car.wheel_blown.fill(true);
+        car.internal_damage.brakes = 1.;
+        if on_foot {
+            car.is_player = false;
+            car.occupied = false;
+            sim.player_control = ControlMode::OnFoot;
+            sim.apply_remote_damage(2, 500., None);
+            assert_eq!(sim.pedestrian.health, 0.);
+            assert_eq!(sim.player_control, ControlMode::OnFoot);
+        } else {
+            car.destroy();
+        }
+        let mut cmd = PlayerCommand::default();
+        if !automatic {
+            for _ in 0..400 {
+                let events = sim.step(FIXED_DT, &cmd);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, SimEvent::VehicleDestroyed { .. }))
+                );
+                assert!(sim.vehicles[0].regen.is_none());
+            }
+            assert_eq!(sim.player_control == ControlMode::OnFoot, on_foot);
+            cmd.vehicle.fire = !on_foot;
+            cmd.pedestrian.fire_handgun = on_foot;
+        }
+        let now = f64::from(sim.sim_time) + sim.special_time_residual;
+        assert!(
+            sim.vehicles[0]
+                .special_banks
+                .try_use(&mut sim.vehicle_specials[0][0], now)
+        );
+        for w in sim.vehicle_weapons[0]
+            .iter_mut()
+            .chain(&mut sim.vehicle_specials[0])
+        {
+            w.ammo = 0;
+            w.cooldown = 8.;
+            w.recharge_accum = 0.4;
+            w.turret_yaw = 0.5;
+            w.turret_pitch = -0.3;
+        }
+        for tick in 0..=123 {
+            sim.step(FIXED_DT, &cmd);
+            cmd = PlayerCommand::default();
+            let car = &sim.vehicles[0];
+            if tick < 123 {
+                let request = car.regen.as_ref().unwrap();
+                assert_eq!((request.spawn, request.sends), (Some(1), 1 + tick / 41));
+                assert_eq!(car.mission_hidden, on_foot);
+                assert!(!car.is_active());
+                if on_foot {
+                    assert_eq!(sim.pedestrian.health, 0.);
+                }
+            }
+        }
+        let car = &sim.vehicles[0];
+        assert_eq!(car.position.with_y(0.), spawn);
+        assert!(car.is_active() && car.engine_running && car.is_player);
+        assert_eq!(
+            (car.armor, car.internal),
+            (car.spec.max_armor, car.spec.max_internal)
+        );
+        assert_eq!((car.havik_count(), car.internal_damage.brakes), (0, 0.));
+        assert_eq!(car.threats.paint_control_timer, 0.);
+        assert_eq!(car.threats.magma_beacon_timer, 0.);
+        assert_eq!(car.shield_flash_timers, [0.; 7]);
+        assert_eq!(car.wheel_blown, [false; 4]);
+        assert_eq!(sim.pedestrian.health, 137.);
+        assert_eq!(
+            (
+                sim.selected_weapon,
+                sim.selected_special,
+                sim.weapons_grouped
+            ),
+            (0, 0, true)
+        );
+        assert_eq!(sim.target_lock.targeted_vehicle_id, None);
+        for slot in sim.vehicle_weapons[0]
+            .iter()
+            .chain(&sim.vehicle_specials[0])
+        {
+            assert_eq!(slot.ammo, slot.max_ammo);
+            assert_eq!(
+                (
+                    slot.cooldown,
+                    slot.recharge_accum,
+                    slot.turret_yaw,
+                    slot.turret_pitch
+                ),
+                (0., 0., 0., 0.)
+            );
+        }
+        sim.activate_special(0, 0, false);
+        assert_eq!(sim.vehicle_specials[0][0].ammo, 4);
+        let armor = sim.vehicles[0].armor;
+        sim.vehicles[0].apply_damage(1., 0);
+        assert_eq!(sim.vehicles[0].armor, armor - 1.);
+        println!(
+            "MISSION w136 replacement {on_foot} {automatic} {:?} {} {}",
+            sim.vehicles[0].position, sim.vehicles[0].armor, sim.vehicle_specials[0][0].ammo
+        );
+    }
+}
+
+#[test]
+fn wave136_manual_inventory() {
+    let mut sim = wave107_session();
+    sim.target_lock.targeted_vehicle_id = Some(99);
+    sim.target_lock.locked = true;
+    sim.target_idle = 7.;
+    sim.lock_seeker = Some(crate::WeaponClass::IrMissile);
+    sim.vehicle_weapons[0][0].ammo = 0;
+    sim.vehicle_specials[0][0].ammo = 0;
+    sim.respawn_player_vehicle();
+    assert_eq!(sim.target_lock.targeted_vehicle_id, None);
+    assert!(!sim.target_lock.locked && sim.lock_seeker.is_none());
+    assert_eq!(sim.target_idle, 0.);
+    assert_eq!(sim.vehicle_weapons[0][0].ammo, 50);
+    let slot = &mut sim.vehicle_specials[0][0];
+    assert_eq!((slot.ammo, slot.cooldown), (5, 1.5));
+    let banks = &mut sim.vehicles[0].special_banks;
+    assert!(!banks.try_use(slot, 1.5_f64.next_down()));
+    assert!(banks.try_use(slot, 1.5));
+    println!("MISSION w136 stamps {} {}", slot.ammo, slot.cooldown);
+}
+
+#[test]
+fn wave136_contact_routes() {
+    use crate::vehicle::{resolve_vehicle_pair, step_vehicle};
+    let mut sim = wave107_session();
+    let base = sim.vehicles[0].position;
+    let mut panel = wave120_glass(136, base + Vec3::Z * 2.96);
+    panel.is_window = false;
+    panel.hp = 10000.;
+    panel.max_hp = panel.hp;
+    sim.world
+        .breakable_boxes
+        .insert(136, vec![super::wave66::wall(panel.center, 4., 0.1)]);
+    sim.world.breakables.push(panel);
+    let [plain, armored] = [false, true].map(|bumper| {
+        let mut car = sim.vehicles[0].clone();
+        car.spec.has_front_bumper = bumper;
+        car.velocity.z = 25.;
+        let before = car.armor;
+        let hit = step_vehicle(&mut car, Default::default(), &sim.world, FIXED_DT);
+        (
+            before - car.armor,
+            hit.structure_hit.unwrap().1,
+            car.velocity.z,
+        )
+    });
+    assert!(plain.0 > 0. && (armored.0 - 0.2 * plain.0).abs() < 0.002);
+    assert_eq!((armored.1, armored.2), (3. * plain.1, plain.2));
+    let mut car = sim.vehicles[0].clone();
+    car.spec.has_carbide_cutters = true;
+    car.contact_damage_bonus = 10400.;
+    for (name, x) in [("bumpl", 0.55), ("bumpr", -0.55)] {
+        car.spec
+            .weapon_hardpoints
+            .push((name.into(), Vec3::new(x, 0.6, 2.5)));
+    }
+    let mut target = wave103_roster().remove(1);
+    target.position.z += 5.5;
+    for _ in 0..2 {
+        assert_eq!(
+            resolve_vehicle_pair(&mut car, &mut target),
+            Some((0., 0., 260.))
+        );
+    }
+    assert_eq!(target.spec.max_armor - target.armor, 520.);
+    sim.vehicles[0] = car;
+    sim.resolve_vehicle_collisions(FIXED_DT);
+    let panel = &sim.world.breakables[0];
+    assert_eq!(panel.max_hp - panel.hp, 260.);
+    assert_eq!(
+        sim.events
+            .iter()
+            .filter(
+                |e| matches!(e, crate::SimEvent::GateSound { sound, .. } if sound == "wcarbcut.wav")
+            )
+            .count(),
+        2
+    );
+    println!(
+        "DAMAGE w136 ram {plain:?} {armored:?} cuts {} {}",
+        target.armor, panel.hp
+    );
+}

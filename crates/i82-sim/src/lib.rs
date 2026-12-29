@@ -157,6 +157,8 @@ pub struct HudSnapshot {
     pub internal_frac: f32,
     pub condition_frac: f32,
     pub destroyed: bool,
+    #[serde(default)]
+    pub respawn_pending: bool,
     pub internal_damage: InternalDamage,
     pub threats: ThreatFlags,
     pub weapons: Vec<WeaponSlot>,
@@ -398,7 +400,7 @@ pub struct SimSession {
     pub mp_ai_bots: u8,
     pub mp_ai_difficulty: u8,
     pub mp_is_host: bool,
-    /// Online wreck request without Weapon Fire (settings +0x39).
+    /// Melee wreck request without Weapon Fire (settings +0x39).
     pub mp_auto_respawn: bool,
     pub mission_runtime: Option<MissionRuntime>,
     /// Lost Features classic DLL cheat flags (`0x100f4053`, strictly disabled in online MP).
@@ -409,8 +411,8 @@ pub struct SimSession {
     next_id: u64,
 }
 
-/// Retail A2 (PARITY_AUDIT_WAVE36.md): unified team-filtered spawn picker used for initial
-/// spawn, manual `[R]` respawn, pedestrian death respawn, and automatic wreck respawn.
+/// Initial placement and explicit Open82 resets allow occupied fallbacks.
+/// Melee replacement instead waits for a free marker in RegenRequest.
 fn pick_team_spawn(
     world: &SimWorld,
     team: i32,
@@ -466,7 +468,7 @@ fn pick_team_spawn(
 struct CutterStrikes {
     vehicles: Vec<(usize, usize)>,
     pedestrian: Vec<usize>,
-    props: Vec<(usize, u32)>,
+    props: Vec<(usize, u32, Vec3)>,
 }
 
 impl SimSession {
@@ -503,8 +505,8 @@ impl SimSession {
                 }
                 if let Some(j) = victim {
                     strikes.vehicles.push((i, j));
-                } else if let Some((_, Some(id))) = world {
-                    strikes.props.push((i, id));
+                } else if let Some((t, Some(id))) = world {
+                    strikes.props.push((i, id, from + delta * t));
                 }
                 first.is_some()
             });
@@ -522,7 +524,12 @@ impl SimSession {
             pedestrian,
             props,
         } = self.cutter_strikes();
-        for (i, id) in props {
+        for (i, id, position) in props {
+            // 0x101a13a1 plays before damage dispatch, even on scenery.
+            self.events.push(SimEvent::GateSound {
+                sound: "wcarbcut.wav".into(),
+                position,
+            });
             self.world.damage_direct_prop(
                 id,
                 self.vehicles[i].contact_damage_bonus * dt,
@@ -637,6 +644,7 @@ impl SimSession {
                             b_id: b.id,
                             impact_speed: contact.impact,
                             position: (a.position + b.position) * 0.5,
+                            structo_bumper: contact.structo_bumper,
                             carbide_cutters: strikes.contains(&(i, j)) || strikes.contains(&(j, i)),
                         });
                     }
@@ -679,6 +687,7 @@ impl SimSession {
                     impact_speed: 0.,
                     position: (a.position + b.position) * 0.5,
                     carbide_cutters: true,
+                    structo_bumper: false,
                 });
             }
         }
@@ -2270,17 +2279,8 @@ impl SimSession {
             self.sim_time as usize,
         );
         pos.y = self.world.sample_ground(pos).height + 0.08;
-        if let Some(pidx) = self.player_vehicle_index() {
-            self.vehicles[pidx].reset_at(pos, rot);
-            for w in &mut self.vehicle_weapons[pidx] {
-                w.ammo = w.max_ammo;
-                w.recharge_accum = 0.;
-                w.cooldown = 0.;
-            }
-            for s in &mut self.vehicle_specials[pidx] {
-                s.ammo = s.max_ammo;
-            }
-            self.push_feed("Vehicle respawned!".to_string());
+        let index = if let Some(i) = self.player_vehicle_index() {
+            i
         } else if let Some(first) = self.vehicles.first_mut() {
             if let Some(rt) = &mut self.mission_runtime {
                 // A live scripted driver still owns this chassis. Respawn
@@ -2301,11 +2301,41 @@ impl SimSession {
                 first.team = p_team;
                 first.seat_driver(true, None);
             }
-            first.reset_at(pos, rot);
             self.player_control = ControlMode::InVehicle(first.id);
             self.sync_driver_teams();
-            self.reset_boarding_controls();
-            self.push_feed("Vehicle respawned!".to_string());
+            0
+        } else {
+            return;
+        };
+        self.vehicles[index].reset_at(pos, rot);
+        let now = f64::from(self.sim_time) + self.special_time_residual;
+        self.emitters.retire_mounts(self.vehicles[index].id);
+        self.vehicles[index].reset_replacement_state(
+            &mut self.vehicle_weapons[index],
+            &mut self.vehicle_specials[index],
+            now,
+        );
+        self.finish_player_respawn();
+        self.push_feed("Vehicle respawned!".to_string());
+    }
+
+    fn finish_player_respawn(&mut self) {
+        self.pedestrian.health = self.pedestrian.max_health;
+        self.reset_boarding_controls();
+        self.target_lock = TargetLockState::default();
+        self.lock_seeker = None;
+        self.target_idle = 0.;
+        self.target_view_expired = false;
+    }
+
+    // Story reboarding and maps with no melee markers have no reservation manager.
+    fn foot_death(&mut self) {
+        if self.mission_runtime.is_some() || self.world.spawn_points.is_empty() {
+            self.pedestrian.health = self.pedestrian.max_health;
+            self.respawn_player_vehicle();
+        } else {
+            self.pedestrian.health = 0.;
+            self.pedestrian.velocity = Vec3::ZERO;
         }
     }
 
@@ -2475,6 +2505,9 @@ impl SimSession {
             .map(WeaponClass::from_slug)
             .unwrap_or(WeaponClass::Slug);
         if self.player_control == ControlMode::OnFoot {
+            if self.pedestrian.health <= 0. {
+                return;
+            }
             // P1: incoming remote damage while on foot hurts the pedestrian directly
             // The acid callback exits on every non-VHCL (0x1019ea12).
             if wclass == WeaponClass::AcidThrower {
@@ -2494,8 +2527,7 @@ impl SimSession {
                         message: "You were gunned down on foot!".to_string(),
                     });
                     self.record_kill(p_vid, Some(attacker_id));
-                    self.pedestrian.health = self.pedestrian.max_health;
-                    self.respawn_player_vehicle();
+                    self.foot_death();
                 }
             }
             return;
@@ -2697,23 +2729,16 @@ impl SimSession {
             } else {
                 v.destroyed = false;
             }
-            // M4: reset remote shadow HP & status flags when the peer respawns
             if respawned {
-                v.engine_running = true;
-                v.on_regen_pad = false;
-                v.armor = v.spec.max_armor;
-                v.internal = v.spec.max_internal;
-                v.internal_damage = vehicle::InternalDamage::default();
-                v.clear_threats();
-                v.wheel_blown = [false; 4];
-                for slot in self.vehicle_weapons[idx]
-                    .iter_mut()
-                    .chain(&mut self.vehicle_specials[idx])
-                {
-                    slot.ammo = slot.max_ammo;
-                    slot.cooldown = 0.;
-                    slot.recharge_accum = 0.;
-                }
+                // Restore the peer's transmitted motion after clearing wreck state.
+                v.reset_at(pos, rot);
+                v.velocity = vel;
+                self.emitters.retire_mounts(v.id);
+                v.reset_replacement_state(
+                    &mut self.vehicle_weapons[idx],
+                    &mut self.vehicle_specials[idx],
+                    f64::from(self.sim_time) + self.special_time_residual,
+                );
             }
             // 0x100a0685 excludes remote actors. A pose on a pad is
             // not evidence of a successful replacement on the owner.
@@ -3082,10 +3107,31 @@ impl SimSession {
             rt.clear_hit_sources();
         }
 
+        // 0x100303ca takes PEDO straight to the car loader. Reuse the
+        // parked slot as the pending replacement, without a second kill.
+        let dead_on_foot = self.player_control == ControlMode::OnFoot
+            && self.pedestrian.health <= 0.
+            && self.mission_runtime.is_none();
+        if dead_on_foot
+            && (self.mp_auto_respawn || cmd.vehicle.fire || cmd.pedestrian.fire_handgun)
+            && let Some(car) = self.vehicles.first_mut()
+        {
+            car.team = self.pedestrian.driver_team.unwrap_or(car.team);
+            car.seat_driver(true, None);
+            car.regen = Some(RegenRequest {
+                from_ped: true,
+                from_wreck: true,
+                ..Default::default()
+            });
+            self.player_control = ControlMode::InVehicle(car.id);
+            self.sync_driver_teams();
+        }
+
         let idle = PlayerCommand::default();
-        let cmd = if self
-            .player_vehicle_index()
-            .is_some_and(|i| self.vehicles[i].regen.is_some())
+        let cmd = if dead_on_foot
+            || self
+                .player_vehicle_index()
+                .is_some_and(|i| self.vehicles[i].regen.is_some())
         {
             &idle
         } else {
@@ -3373,7 +3419,7 @@ impl SimSession {
                     projectile_id: Some(id),
                 });
             }
-        } else {
+        } else if !dead_on_foot {
             let health = self.pedestrian.health;
             self.pedestrian.step(cmd.pedestrian, &self.world, dt);
             if health > 0. && self.pedestrian.health <= 0. {
@@ -3728,6 +3774,7 @@ impl SimSession {
                 Some(0)
             }
         };
+        let mut player_replaced = false;
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             veh.damage_scale = scale(veh.team);
             if veh.mission_hidden && veh.regen.is_none() {
@@ -3748,12 +3795,12 @@ impl SimSession {
             }
             // 0x100d808b..813e latches the request without a delay.
             // Host bots have no input bank, so request automatically.
-            if veh.destroyed
-                && self.local_peer_id.is_some()
-                && veh.regen.is_none()
-                && (drives_bot(veh.id)
-                    || (Some(veh.id) == p_vid && (cmd.vehicle.fire || self.mp_auto_respawn)))
-            {
+            let requested = if Some(veh.id) == p_vid {
+                cmd.vehicle.fire || self.mp_auto_respawn
+            } else {
+                veh.occupied && drives_bot(veh.id)
+            };
+            if veh.destroyed && self.mission_runtime.is_none() && veh.regen.is_none() && requested {
                 veh.regen = Some(RegenRequest {
                     from_wreck: true,
                     ..Default::default()
@@ -3768,7 +3815,7 @@ impl SimSession {
                     });
                 }
                 // +0x754 stage 3 drops the old car from the scene at .8 s.
-                veh.mission_hidden = !wreck && (request.from_ped || request.age + dt >= 0.8);
+                veh.mission_hidden = request.from_ped || (!wreck && request.age + dt >= 0.8);
                 living_positions.retain(|&(id, _)| id != veh.id);
                 if let Some(index) = request.advance(
                     dt,
@@ -3778,19 +3825,15 @@ impl SimSession {
                     &mut self.spawn_rng,
                 ) {
                     veh.regenerate(&self.world, &self.world.spawn_points[index]);
-                    for slot in self.vehicle_weapons[vi]
-                        .iter_mut()
-                        .chain(&mut self.vehicle_specials[vi])
-                    {
-                        slot.ammo = slot.max_ammo;
-                        slot.cooldown = 0.;
-                        slot.recharge_accum = 0.;
-                        slot.turret_yaw = 0.;
-                        slot.turret_pitch = 0.;
-                    }
+                    self.emitters.retire_mounts(veh.id);
+                    veh.reset_replacement_state(
+                        &mut self.vehicle_weapons[vi],
+                        &mut self.vehicle_specials[vi],
+                        now,
+                    );
                     living_positions.push((veh.id, veh.position));
                     if Some(veh.id) == p_vid {
-                        self.pedestrian.health = self.pedestrian.max_health;
+                        player_replaced = true;
                         let message = if wreck {
                             "Vehicle respawned!"
                         } else {
@@ -3802,50 +3845,6 @@ impl SimSession {
                     living_positions.push((veh.id, self.world.spawn_points[i].position));
                 }
                 continue;
-            }
-            if veh.destroyed && self.local_peer_id.is_none() && self.mission_runtime.is_none() {
-                veh.respawn_timer = (veh.respawn_timer - dt).max(0.0);
-                // Open82 wreck timing. 0x100d7fea dispatches chat input,
-                // so it does not establish a retail fire-to-respawn delay.
-                let player_fire_respawn =
-                    Some(veh.id) == p_vid && cmd.vehicle.fire && veh.respawn_timer <= 3.3;
-                if (veh.respawn_timer <= 0.0 || player_fire_respawn)
-                    && !self.world.spawn_points.is_empty()
-                {
-                    // Exact DLL 0x100312d0: circular walk from varied start, team-filtered, 4m occupancy check
-                    let n = self.world.spawn_points.len();
-                    let start = (veh.id as usize * 7 + (self.sim_time * 17.0) as usize) % n;
-                    let wanted_team = if ctt_mode { veh.team } else { 0 };
-                    let pick_spawn = |require_team: bool| {
-                        (0..n).find_map(|off| {
-                            let sp = &self.world.spawn_points[(start + off) % n];
-                            if require_team && sp.team != wanted_team {
-                                return None;
-                            }
-                            let occupied = living_positions.iter().any(|&(oid, opos)| {
-                                oid != veh.id && opos.distance_squared(sp.position) < 4.0 * 4.0
-                            });
-                            if occupied { None } else { Some(sp) }
-                        })
-                    };
-                    if let Some(sp) = pick_spawn(true).or_else(|| pick_spawn(false)) {
-                        let mut p = sp.position;
-                        p.y = self.world.sample_ground(p).height + 0.08;
-                        veh.reset_at(p, sp.rotation);
-                        for w in &mut self.vehicle_weapons[vi] {
-                            w.ammo = w.max_ammo;
-                            w.recharge_accum = 0.;
-                            w.cooldown = 0.;
-                        }
-                        for s in &mut self.vehicle_specials[vi] {
-                            s.ammo = s.max_ammo;
-                        }
-                        if Some(veh.id) == p_vid {
-                            self.events
-                                .push(SimEvent::FeedMessage("Vehicle respawned!".to_string()));
-                        }
-                    }
-                }
             }
             let ev = vehicle::step_chassis(veh, bot_inputs[vi], &self.world, dt);
             if let Some((id, damage, normal)) = ev.structure_hit {
@@ -3928,6 +3927,9 @@ impl SimSession {
                 });
             }
             self.world.drive_through(veh, &mut self.events);
+        }
+        if player_replaced {
+            self.finish_player_respawn();
         }
         let mut blasts = Vec::new();
         let gate_revision = self.world.gate_revision;
@@ -4122,7 +4124,7 @@ impl SimSession {
         // indices merge direct rounds with blasts in dispatch order.
         let mut respawn_on_foot = false;
         let mut foot_death = None;
-        if self.player_control == ControlMode::OnFoot {
+        if self.player_control == ControlMode::OnFoot && !dead_on_foot {
             let ped_pos = self.pedestrian.position;
             self.pedestrian.collect_blasts(
                 &self.events,
@@ -4366,8 +4368,7 @@ impl SimSession {
 
         // The wreck retains its pre-boarding team. A pedestrian death uses USER’s team.
         if respawn_on_foot {
-            self.pedestrian.health = self.pedestrian.max_health;
-            self.respawn_player_vehicle();
+            self.foot_death();
         }
 
         let pedestrians = self.objective_pedestrians();
@@ -4380,8 +4381,7 @@ impl SimSession {
         );
         if expired == Some(local_vid_for_ped) && self.player_control == ControlMode::OnFoot {
             // Expiry already charged a loss. Do not score a second suicide.
-            self.pedestrian.health = self.pedestrian.max_health;
-            self.respawn_player_vehicle();
+            self.foot_death();
         }
 
         let mut eject_player = false;
@@ -4910,6 +4910,7 @@ impl SimSession {
                 internal_frac: (v.internal / v.spec.max_internal.max(1.0)).clamp(0.0, 1.0),
                 condition_frac: v.condition_fraction(),
                 destroyed: v.destroyed,
+                respawn_pending: v.regen.is_some(),
                 internal_damage: v.internal_damage,
                 threats: v.threats,
                 weapons: self.vehicle_weapons[pidx].clone(),
@@ -4965,7 +4966,8 @@ impl SimSession {
                     .clamp(0.0, 1.0),
                 condition_frac: (self.pedestrian.health / self.pedestrian.max_health)
                     .clamp(0.0, 1.0),
-                destroyed: false,
+                destroyed: self.pedestrian.health <= 0.0,
+                respawn_pending: false,
                 internal_damage: InternalDamage::default(),
                 threats: ThreatFlags::default(),
                 weapons: Vec::new(),

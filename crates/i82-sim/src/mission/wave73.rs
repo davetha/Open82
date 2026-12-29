@@ -481,6 +481,7 @@ fn wave73_t17_displaced_driver() {
             impact_speed: 5.,
             position: sim.vehicles[bronco].position,
             carbide_cutters: false,
+            structo_bumper: false,
         });
         for (src, dst) in [(third, bronco), (bronco, third)] {
             let pos = sim.vehicles[dst].position + Vec3::Y * 0.9;

@@ -1076,6 +1076,7 @@ pub struct VehicleState {
     pub armor: f32,
     pub internal: f32,
     pub destroyed: bool,
+    /// Legacy snapshot field. Melee uses the reservation in `regen`.
     pub respawn_timer: f32,
     pub internal_damage: InternalDamage,
     pub threats: ThreatFlags,
@@ -1767,11 +1768,10 @@ impl VehicleState {
     // Hot Potato calls the destruction slot directly (0x10088b84).
     pub(crate) fn destroy(&mut self) {
         self.mark_wreck();
-        self.respawn_timer = 4.5;
     }
 
-    // Script and network wrecks share the teardown but keep their own
-    // respawn clocks. Neither the status list nor attached darts use the
+    // Script and network wrecks share the teardown. Neither the status
+    // list nor attached darts use the
     // wreck bit as their object-lifetime test.
     pub(crate) fn mark_wreck(&mut self) {
         self.destroyed = true;
@@ -1809,6 +1809,29 @@ impl VehicleState {
         }
         pos.y -= clearance;
         self.reset_at(pos, rot);
+    }
+
+    // 0x10035820 builds a fresh VHCL. A pose reset alone (e.g. a
+    // scripted teleport) must not refill weapons or change selection.
+    pub(crate) fn reset_replacement_state(
+        &mut self,
+        weapons: &mut [crate::weapons::WeaponSlot],
+        specials: &mut [crate::weapons::WeaponSlot],
+        now: f64,
+    ) {
+        self.weapon_selection = Default::default();
+        self.special_banks = Default::default();
+        for slot in weapons.iter_mut().chain(specials.iter_mut()) {
+            slot.ammo = slot.max_ammo;
+            slot.cooldown = 0.;
+            slot.recharge_accum = 0.;
+            slot.turret_yaw = 0.;
+            slot.turret_pitch = 0.;
+        }
+        // A new -1 stamp is relative to the session clock (0x101c4f47).
+        self.special_banks.update(specials, now, 0.);
+        self.target_age = 3.;
+        self.headlights_on = false;
         self.shield_flash_timers.fill(0.);
         self.bot_path.clear();
         self.bot_portals.clear();
@@ -2294,6 +2317,30 @@ pub(crate) fn skid_yaw(
     (error(candidate) < error(current)).then_some(candidate)
 }
 
+// 0x10067ed8..0x10067f10 applies the same limit to both front
+// wheels. Preserve the port's binary32 arithmetic for recorded AI paths.
+fn front_lock(steer: f32, forward_speed: f32) -> f32 {
+    let scale = (1. - forward_speed.abs() * 0.0217).max(0.1);
+    std::f32::consts::FRAC_PI_4 * steer * scale
+}
+
+// 0x100ccd20 forces full input before the service pedal threshold.
+// The rear lock uses the stored inverse radius (+0x234) and one
+// signed request store before saturation at 0x100ccd7f.
+fn brake_request(pedal: f32, handbrake: bool, torque: f32, radius: f32, speed: f32) -> Option<f32> {
+    if handbrake {
+        let limit = torque * radius.recip();
+        let request = -f64::from(limit) * f64::from(0.3_f32) * f64::from(speed);
+        Some((request as f32).clamp(-limit, limit))
+    } else if pedal > 1e-5 {
+        // Retain binary32 service braking for the campaign recordings.
+        let limit = torque / radius;
+        Some((-pedal * limit * 0.3 * speed).clamp(-limit, limit))
+    } else {
+        None
+    }
+}
+
 fn grade_grip(normal_y: f32) -> f32 {
     // 0x100ccbd0..0x100ccbe2 stores only after the subtraction.
     let k = f64::from(SLOPE_CUTOFF_30DEG);
@@ -2612,8 +2659,7 @@ fn integrate_vehicle(
     }
     let v_fwd = v.velocity.dot(fwd_world);
     // 0x10067ed0..0x10067f10 uses forward speed, even in reverse.
-    let speed_steer_scale = (1.0 - v_fwd.abs() * 0.0217).max(0.1);
-    v.steer_angle = std::f32::consts::FRAC_PI_4 * steer_curved * speed_steer_scale;
+    v.steer_angle = front_lock(steer_curved, v_fwd);
 
     // Ignition alone selects free rev (0x1007cee5). Zero health
     // removes the resulting torque, not the pedal input.
@@ -3166,11 +3212,13 @@ fn integrate_vehicle(
         let mut latched_this_step = gw.hb_wheel || gw.drive_broke_traction;
 
         let mut f_brake_wheel = 0.0_f32;
-        let wheel_brake_in = if gw.hb_wheel { 1.0 } else { service_brake };
-        if wheel_brake_in > 1e-5 {
-            let brake_force_max = 1000.0 * v.spec.brakes_force / radii[i];
-            let req_brake = (-wheel_brake_in * brake_force_max * 0.3 * v_loc_z)
-                .clamp(-brake_force_max, brake_force_max);
+        if let Some(req_brake) = brake_request(
+            service_brake,
+            gw.hb_wheel,
+            1000. * v.spec.brakes_force,
+            radii[i],
+            v_loc_z,
+        ) {
             let (force, latched) = saturate_longitudinal(
                 req_brake,
                 gw.f_grip_lat,
@@ -3428,9 +3476,10 @@ fn integrate_vehicle(
                 ev.structure_hit =
                     Some((id, if bumper { 3. * damage } else { damage }, -hit.normal));
             }
-            // 0x101d14e5..0x101d1509 passes the unsplit original
-            // [ebp-0x20] and a zero difficulty flag for a missing actor.
-            v.apply_damage(damage, 1);
+            // With a second actor, 0x101d129b falls through to the
+            // modified self share at 0x101d140f. An anonymous wall
+            // takes 0x101d1437 and uses the original [ebp-0x20].
+            v.apply_damage(if bumper { 0.2 * damage } else { damage }, 1);
         }
     }
 
@@ -3482,7 +3531,12 @@ pub fn resolve_vehicle_pair_with_iter(
         pass.min(IMPULSE_PASSES - 1),
         std::cmp::Ordering::Equal,
         None,
-    )?;
+    );
+    // A blade can reach past the chassis even in this two-body API.
+    if contact.is_none() && cut_a == 0. && cut_b == 0. {
+        return None;
+    }
+    let contact = contact.unwrap_or_default();
     a.apply_damage(cut_a, a.id ^ b.id);
     b.apply_damage(cut_b, b.id ^ (a.id << 1));
     Some((
@@ -3649,6 +3703,7 @@ fn project_supported(pos: Vec3, n: Vec3, depth: f32, row: Option<Vec3>) -> Vec3 
 pub(crate) struct VehicleContact {
     pub impact: f32,
     pub audible: bool,
+    pub structo_bumper: bool,
     damage_a: f32,
     damage_b: f32,
 }
@@ -3918,20 +3973,20 @@ pub(crate) fn resolve_vehicle_contact(
             contact.audible = effective > 5.;
             let base_dmg = impact_damage(effective);
             if base_dmg > 0. {
-                let mut mul_a = inv_a / inv_sum;
-                let mut mul_b = inv_b / inv_sum;
-
+                // 0x101d020c/1b stores each split before applying
+                // either bumper. Both independent cones can pass.
+                contact.damage_a = base_dmg * (inv_a / inv_sum);
+                contact.damage_b = base_dmg * (inv_b / inv_sum);
                 if a.bumper_hit(p_contact) {
-                    mul_a *= 0.2;
-                    mul_b *= 3.0;
+                    contact.structo_bumper = true;
+                    contact.damage_a *= 0.2;
+                    contact.damage_b *= 3.;
                 }
                 if b.bumper_hit(p_contact) {
-                    mul_b *= 0.2;
-                    mul_a *= 3.0;
+                    contact.structo_bumper = true;
+                    contact.damage_b *= 0.2;
+                    contact.damage_a *= 3.;
                 }
-
-                contact.damage_a = base_dmg * mul_a;
-                contact.damage_b = base_dmg * mul_b;
             }
         }
     }
@@ -3958,6 +4013,76 @@ mod tests {
     use super::*;
     use crate::FIXED_DT;
     use i82_formats::mrm::{MrmBounds, MrmTerrain, MrmTile};
+
+    #[test]
+    fn wave136_steer_and_lock() {
+        let mut sim = tire_session();
+        let car = &mut sim.vehicles[0];
+        let mut axis = Vec::new();
+        for (steer, analog) in [
+            (0.75, false),
+            (1., false),
+            (1., false),
+            (-1., false),
+            (-0.75, false),
+            (0.125, true),
+            (0., true),
+        ] {
+            step_vehicle(
+                car,
+                VehicleInput {
+                    steer,
+                    steer_is_analog: analog,
+                    ..Default::default()
+                },
+                &sim.world,
+                FIXED_DT,
+            );
+            axis.push(car.steer_axis);
+        }
+        assert_eq!(axis, [0., 0.3, 0.3 + 2. * FIXED_DT, -0.3, -0.25, 0.125, 0.]);
+        assert_eq!(front_lock(1., 50.), front_lock(1., -50.));
+        assert_eq!(front_lock(1., 50.), std::f32::consts::FRAC_PI_4 * 0.1);
+        assert_eq!(brake_request(1e-5, false, 6000., 0.5, 10.), None);
+        assert_eq!(brake_request(0., true, 6000., 0.5, -10.), Some(12000.));
+        assert_eq!(brake_request(0., true, 6000., 0.5, 1.), Some(-3600.0002));
+        car.reset_at(Vec3::new(32., 0., 32.), Quat::IDENTITY);
+        car.velocity = Vec3::Z * 2.;
+        car.engine_running = false;
+        step_vehicle(
+            car,
+            VehicleInput {
+                handbrake: true,
+                ..Default::default()
+            },
+            &sim.world,
+            FIXED_DT,
+        );
+        let brakes = car.contact_sample.brakes;
+        assert_eq!(car.wheel_skidding, [false, false, true, true]);
+        assert_eq!(&brakes[..2], &[0., 0.]);
+        assert!(brakes[2] < 0. && brakes[2] == brakes[3]);
+        step_vehicle(car, VehicleInput::default(), &sim.world, FIXED_DT);
+        assert_eq!(car.wheel_skidding, [false; 4]);
+        car.reset_at(Vec3::new(32., 15., 32.), Quat::from_rotation_z(0.6));
+        step_vehicle(
+            car,
+            VehicleInput {
+                handbrake: true,
+                steer: 1.,
+                ..Default::default()
+            },
+            &sim.world,
+            FIXED_DT,
+        );
+        assert!(!car.grounded && !car.skidding);
+        assert_eq!(car.angular_velocity, Vec3::ZERO);
+        println!(
+            "MISSION w136 steer {axis:?} brake {:08x} roll {:08x}",
+            brakes[2].to_bits(),
+            car.roll.to_bits()
+        );
+    }
 
     #[test]
     fn wave112_contact_bias_bumper_cone_and_audio_gate() {
@@ -4635,8 +4760,11 @@ mod tests {
             if manual {
                 run.respawn_player_vehicle();
             } else {
-                run.vehicles[j].respawn_timer = FIXED_DT;
-                run.step(FIXED_DT, &PlayerCommand::default());
+                run.world.spawn_points[0].team = 0;
+                run.mp_auto_respawn = true;
+                for _ in 0..=123 {
+                    run.step(FIXED_DT, &PlayerCommand::default());
+                }
             }
             assert_eq!(run.player_vehicle_index(), Some(j));
             let car = &run.vehicles[j];
@@ -4752,8 +4880,11 @@ mod tests {
             if manual {
                 run.respawn_player_vehicle();
             } else {
-                run.vehicles[driver].respawn_timer = FIXED_DT;
-                run.step(FIXED_DT, &PlayerCommand::default());
+                run.world.spawn_points[0].team = 0;
+                run.mp_auto_respawn = true;
+                for _ in 0..=123 {
+                    run.step(FIXED_DT, &PlayerCommand::default());
+                }
             }
             assert_eq!(run.player_vehicle_index(), Some(driver));
             assert_eq!(run.player_tire_audio(), silence);
@@ -4763,8 +4894,8 @@ mod tests {
             car.velocity = Vec3::Z * 4.5;
             car.engine_running = false;
             step_vehicle(car, switch.vehicle, &run.world, FIXED_DT);
-            // A manual reset starts 8 cm up. The timed reset has already
-            // integrated one tick of suspension by the time step returns.
+            // A manual reset starts 8 cm high. The reservation path
+            // has already settled the tires onto the surface.
             if manual {
                 assert!(car.in_water && !car.grounded);
                 assert_eq!(car.tire_audio, silence);

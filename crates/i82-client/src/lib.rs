@@ -312,7 +312,7 @@ pub struct ActiveSim {
     pub siren_active: bool,
     pub look_yaw_offset: f32,
     handgun: PovHandgun,
-    pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool)>,
+    pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool, bool)>,
     pub pending_actions: Vec<String>,
     pub env_sound_timers: Vec<f32>,
     /// Positional looping `.msa` `Object_Header` `Sticky_Sound` emitters (`(pos, wav, radius)`).
@@ -3676,171 +3676,195 @@ pub fn step_simulation_system(
     let mut cmd = PlayerCommand::default();
     let mut horn_pressed = false;
     let mut cycled_wpn = false;
+    let player_inactive_or_pending = match sim_res.session.player_control {
+        ControlMode::OnFoot => sim_res.session.pedestrian.health <= 0.0,
+        ControlMode::InVehicle(_) => sim_res
+            .session
+            .player_vehicle_index()
+            .is_some_and(|pi| !sim_res.session.vehicles[pi].is_active()),
+    };
 
     if !in_freecam {
         if sim_res.session.player_control != ControlMode::OnFoot {
-            if keys.pressed(kb.accelerate)
-                || keys.pressed(KeyCode::ArrowUp)
-                || keys.pressed(KeyCode::Numpad8)
-            {
-                cmd.vehicle.throttle = 1.0;
-            }
-            if keys.pressed(kb.brake)
-                || keys.pressed(KeyCode::ArrowDown)
-                || keys.pressed(KeyCode::Numpad2)
-            {
-                cmd.vehicle.brake = 1.0;
-            }
-            let mut steer = 0.0_f32;
-            if keys.pressed(kb.steer_left)
-                || keys.pressed(KeyCode::ArrowLeft)
-                || keys.pressed(KeyCode::Numpad4)
-            {
-                steer -= 1.0;
-            }
-            if keys.pressed(kb.steer_right)
-                || keys.pressed(KeyCode::ArrowRight)
-                || keys.pressed(KeyCode::Numpad6)
-            {
-                steer += 1.0;
-            }
-            cmd.vehicle.steer = steer;
-            cmd.vehicle.handbrake = keys.pressed(kb.handbrake)
-                || keys.pressed(KeyCode::ShiftRight)
-                || keys.pressed(KeyCode::KeyZ);
-            cmd.vehicle.fire = keys.pressed(kb.fire) || mouse_buttons.pressed(MouseButton::Left);
-            cmd.vehicle.use_special =
-                keys.just_pressed(kb.use_special) || keys.just_pressed(KeyCode::AltRight);
-            if let Some((gt, gb, gs, ghb, gfire, gspec)) = sim_res.gamepad_input {
-                if gt > 0.05 {
-                    cmd.vehicle.throttle = cmd.vehicle.throttle.max(gt.clamp(0.0, 1.0));
+            let fire_held = keys.pressed(kb.fire)
+                || mouse_buttons.pressed(MouseButton::Left)
+                || sim_res.gamepad_input.is_some_and(|g| g.4);
+            if player_inactive_or_pending {
+                // Wave 136B: suppress driving controls while wrecked/pending, forwarding only Weapon Fire
+                // so manual Melee respawn requests trigger via DLL 0x100d808b..0x100d813e.
+                cmd.vehicle.fire = fire_held;
+            } else {
+                if keys.pressed(kb.accelerate)
+                    || keys.pressed(KeyCode::ArrowUp)
+                    || keys.pressed(KeyCode::Numpad8)
+                {
+                    cmd.vehicle.throttle = 1.0;
                 }
-                if gb > 0.05 {
-                    cmd.vehicle.brake = cmd.vehicle.brake.max(gb.clamp(0.0, 1.0));
+                if keys.pressed(kb.brake)
+                    || keys.pressed(KeyCode::ArrowDown)
+                    || keys.pressed(KeyCode::Numpad2)
+                {
+                    cmd.vehicle.brake = 1.0;
                 }
-                if gs.abs() > 0.05 && steer.abs() < 0.05 {
-                    cmd.vehicle.steer = gs.clamp(-1.0, 1.0);
-                    cmd.vehicle.steer_is_analog = true;
+                let mut steer = 0.0_f32;
+                if keys.pressed(kb.steer_left)
+                    || keys.pressed(KeyCode::ArrowLeft)
+                    || keys.pressed(KeyCode::Numpad4)
+                {
+                    steer -= 1.0;
                 }
-                cmd.vehicle.handbrake |= ghb;
-                cmd.vehicle.fire |= gfire;
-                cmd.vehicle.use_special |= gspec;
-            }
-            cmd.vehicle.toggle_engine = keys.just_pressed(KeyCode::KeyI);
-            cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
-            cycled_wpn = cmd.cycle_weapon;
-            cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
-            cmd.toggle_group_weapons = keys.just_pressed(kb.group_weapons) || act("group_weapons");
-            cmd.cycle_target_enemy = keys.just_pressed(kb.target_enemy) || act("target_enemy");
-            cmd.cycle_target_friendly = keys.just_pressed(KeyCode::KeyY);
-            cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
-            cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
-            cmd.target_view = sim_res.cam_mode == CameraMode::Target;
-            for (slot_i, kc) in [
-                KeyCode::Digit1,
-                KeyCode::Digit2,
-                KeyCode::Digit3,
-                KeyCode::Digit4,
-                KeyCode::Digit5,
-                KeyCode::Digit6,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if keys.pressed(kc) {
-                    cmd.fire_hardpoints |= 1u8 << slot_i;
+                if keys.pressed(kb.steer_right)
+                    || keys.pressed(KeyCode::ArrowRight)
+                    || keys.pressed(KeyCode::Numpad6)
+                {
+                    steer += 1.0;
                 }
-            }
-            for (spec_i, kc) in [
-                KeyCode::Digit7,
-                KeyCode::Digit8,
-                KeyCode::Digit9,
-                KeyCode::Digit0,
-                KeyCode::Minus,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if keys.just_pressed(kc) {
-                    cmd.use_special_slot = Some(spec_i);
+                let (resolved_steer, steer_is_analog) =
+                    resolve_vehicle_steer_input(steer, sim_res.gamepad_input);
+                cmd.vehicle.steer = resolved_steer;
+                cmd.vehicle.steer_is_analog = steer_is_analog;
+                cmd.vehicle.handbrake = keys.pressed(kb.handbrake)
+                    || keys.pressed(KeyCode::ShiftRight)
+                    || keys.pressed(KeyCode::KeyZ);
+                cmd.vehicle.fire = fire_held;
+                cmd.vehicle.use_special =
+                    keys.just_pressed(kb.use_special) || keys.just_pressed(KeyCode::AltRight);
+                if let Some((gt, gb, _gs, ghb, _gfire, gspec, _analog)) = sim_res.gamepad_input {
+                    if gt > 0.05 {
+                        cmd.vehicle.throttle = cmd.vehicle.throttle.max(gt.clamp(0.0, 1.0));
+                    }
+                    if gb > 0.05 {
+                        cmd.vehicle.brake = cmd.vehicle.brake.max(gb.clamp(0.0, 1.0));
+                    }
+                    cmd.vehicle.handbrake |= ghb;
+                    cmd.vehicle.use_special |= gspec;
                 }
-            }
-            horn_pressed = keys.just_pressed(kb.horn) || act("horn");
-            if horn_pressed {
-                let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
-                    let v = &sim_res.session.vehicles[pi];
-                    let l = v.spec.vdf_file.to_ascii_lowercase();
-                    l.contains("pol")
-                        || v.spec.name.to_ascii_lowercase().contains("cruiser")
-                        || v.spec.name.to_ascii_lowercase().contains("police")
-                });
-                if is_cop {
-                    sim_res.siren_active = !sim_res.siren_active;
+                cmd.vehicle.toggle_engine = keys.just_pressed(KeyCode::KeyI);
+                cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
+                cycled_wpn = cmd.cycle_weapon;
+                cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
+                cmd.toggle_group_weapons =
+                    keys.just_pressed(kb.group_weapons) || act("group_weapons");
+                cmd.cycle_target_enemy = keys.just_pressed(kb.target_enemy) || act("target_enemy");
+                cmd.cycle_target_friendly = keys.just_pressed(KeyCode::KeyY);
+                cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
+                cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
+                cmd.target_view = sim_res.cam_mode == CameraMode::Target;
+                for (slot_i, kc) in [
+                    KeyCode::Digit1,
+                    KeyCode::Digit2,
+                    KeyCode::Digit3,
+                    KeyCode::Digit4,
+                    KeyCode::Digit5,
+                    KeyCode::Digit6,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if keys.pressed(kc) {
+                        cmd.fire_hardpoints |= 1u8 << slot_i;
+                    }
+                }
+                for (spec_i, kc) in [
+                    KeyCode::Digit7,
+                    KeyCode::Digit8,
+                    KeyCode::Digit9,
+                    KeyCode::Digit0,
+                    KeyCode::Minus,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if keys.just_pressed(kc) {
+                        cmd.use_special_slot = Some(spec_i);
+                    }
+                }
+                horn_pressed = keys.just_pressed(kb.horn) || act("horn");
+                if horn_pressed {
+                    let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
+                        let v = &sim_res.session.vehicles[pi];
+                        let l = v.spec.vdf_file.to_ascii_lowercase();
+                        l.contains("pol")
+                            || v.spec.name.to_ascii_lowercase().contains("cruiser")
+                            || v.spec.name.to_ascii_lowercase().contains("police")
+                    });
+                    if is_cop {
+                        sim_res.siren_active = !sim_res.siren_active;
+                    }
                 }
             }
         } else {
-            if keys.pressed(kb.accelerate)
-                || keys.pressed(KeyCode::ArrowUp)
-                || keys.pressed(KeyCode::Numpad8)
-            {
-                cmd.pedestrian.move_forward += 1.0;
-            }
-            if keys.pressed(kb.brake)
-                || keys.pressed(KeyCode::ArrowDown)
-                || keys.pressed(KeyCode::Numpad2)
-            {
-                cmd.pedestrian.move_forward -= 1.0;
-            }
-            let mouse_look = mouse_buttons.pressed(MouseButton::Right);
-            let left = keys.pressed(kb.steer_left);
-            let right = keys.pressed(kb.steer_right);
-            if keys.pressed(KeyCode::ArrowLeft)
-                || keys.pressed(KeyCode::Numpad4)
-                || (left && !mouse_look)
-            {
-                cmd.pedestrian.turn_yaw += 2.4;
-            }
-            if keys.pressed(KeyCode::ArrowRight)
-                || keys.pressed(KeyCode::Numpad6)
-                || (right && !mouse_look)
-            {
-                cmd.pedestrian.turn_yaw -= 2.4;
-            }
-            if mouse_look {
-                cmd.pedestrian.strafe = (right as i8 - left as i8) as f32;
-                // Mouse deltas are already integrated over a render frame.
-                sim_res.pending_ped_input.turn_yaw -= mouse_motion.delta.x * 0.0035 / FIXED_DT;
-            }
-            cmd.pedestrian.walk =
-                keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-            cmd.pedestrian.sprint =
-                keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-            cmd.pedestrian.jump = keys.just_pressed(KeyCode::Space);
-            cmd.pedestrian.roll_left =
-                keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::Numpad7);
-            cmd.pedestrian.roll_right =
-                keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::Numpad9);
-            cmd.pedestrian.fire_handgun =
-                mouse_buttons.pressed(MouseButton::Left) || keys.pressed(KeyCode::Enter);
-            // Wave 44B: mirror analog gamepad / mobile touch controls cleanly when on foot
-            if let Some((gt, gb, gs, ghb, gfire, gspec)) = sim_res.gamepad_input {
-                if gt > 0.05 {
-                    cmd.pedestrian.move_forward =
-                        (cmd.pedestrian.move_forward + gt).clamp(-1.0, 1.0);
+            let ped_fire_held = keys.pressed(kb.fire)
+                || mouse_buttons.pressed(MouseButton::Left)
+                || keys.pressed(KeyCode::Enter)
+                || sim_res.gamepad_input.is_some_and(|g| g.4);
+            if player_inactive_or_pending {
+                // Wave 136B: dead on-foot player forwards Weapon Fire for Melee respawn request.
+                cmd.pedestrian.fire_handgun = ped_fire_held;
+            } else {
+                if keys.pressed(kb.accelerate)
+                    || keys.pressed(KeyCode::ArrowUp)
+                    || keys.pressed(KeyCode::Numpad8)
+                {
+                    cmd.pedestrian.move_forward += 1.0;
                 }
-                if gb > 0.05 {
-                    cmd.pedestrian.move_forward =
-                        (cmd.pedestrian.move_forward - gb).clamp(-1.0, 1.0);
+                if keys.pressed(kb.brake)
+                    || keys.pressed(KeyCode::ArrowDown)
+                    || keys.pressed(KeyCode::Numpad2)
+                {
+                    cmd.pedestrian.move_forward -= 1.0;
                 }
-                if gs.abs() > 0.05 {
-                    cmd.pedestrian.turn_yaw -= gs.clamp(-1.0, 1.0) * 2.4;
+                let mouse_look = mouse_buttons.pressed(MouseButton::Right);
+                let left = keys.pressed(kb.steer_left);
+                let right = keys.pressed(kb.steer_right);
+                if keys.pressed(KeyCode::ArrowLeft)
+                    || keys.pressed(KeyCode::Numpad4)
+                    || (left && !mouse_look)
+                {
+                    cmd.pedestrian.turn_yaw += 2.4;
                 }
-                cmd.pedestrian.sprint |= ghb;
-                cmd.pedestrian.fire_handgun |= gfire;
-                cmd.pedestrian.jump |= gspec;
+                if keys.pressed(KeyCode::ArrowRight)
+                    || keys.pressed(KeyCode::Numpad6)
+                    || (right && !mouse_look)
+                {
+                    cmd.pedestrian.turn_yaw -= 2.4;
+                }
+                if mouse_look {
+                    cmd.pedestrian.strafe = (right as i8 - left as i8) as f32;
+                    // Mouse deltas are already integrated over a render frame.
+                    sim_res.pending_ped_input.turn_yaw -= mouse_motion.delta.x * 0.0035 / FIXED_DT;
+                }
+                cmd.pedestrian.walk =
+                    keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+                cmd.pedestrian.sprint =
+                    keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                cmd.pedestrian.jump = keys.just_pressed(KeyCode::Space);
+                cmd.pedestrian.roll_left =
+                    keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::Numpad7);
+                cmd.pedestrian.roll_right =
+                    keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::Numpad9);
+                cmd.pedestrian.fire_handgun = ped_fire_held;
+                // Wave 44B: mirror analog gamepad / mobile touch controls cleanly when on foot
+                if let Some((gt, gb, gs, ghb, _gfire, gspec, _analog)) = sim_res.gamepad_input {
+                    if gt > 0.05 {
+                        cmd.pedestrian.move_forward =
+                            (cmd.pedestrian.move_forward + gt).clamp(-1.0, 1.0);
+                    }
+                    if gb > 0.05 {
+                        cmd.pedestrian.move_forward =
+                            (cmd.pedestrian.move_forward - gb).clamp(-1.0, 1.0);
+                    }
+                    if gs.abs() > 0.05 {
+                        cmd.pedestrian.turn_yaw -= gs.clamp(-1.0, 1.0) * 2.4;
+                    }
+                    cmd.pedestrian.sprint |= ghb;
+                    cmd.pedestrian.jump |= gspec;
+                }
             }
         }
-        cmd.toggle_exit_enter = keys.just_pressed(kb.exit_enter) || act("exit_enter");
+        if !player_inactive_or_pending {
+            cmd.toggle_exit_enter = keys.just_pressed(kb.exit_enter) || act("exit_enter");
+        }
     }
 
     // A render frame can be shorter than one 80 Hz tick. Latch edge
@@ -4726,7 +4750,7 @@ pub fn step_simulation_system(
     let active_weapon_loop_wav: Option<String> = if (cmd.vehicle.fire || cmd.fire_hardpoints != 0)
         && sim_res.session.player_control != ControlMode::OnFoot
         && let Some(pidx) = sim_res.session.player_vehicle_index()
-        && !sim_res.session.vehicles[pidx].destroyed
+        && sim_res.session.vehicles[pidx].is_active()
     {
         let slots = &sim_res.session.vehicle_weapons[pidx];
         let sel = sim_res.session.selected_weapon;
@@ -4759,16 +4783,20 @@ pub fn step_simulation_system(
     let (eng_wav_opt, rpm_val, eng_run_val, on_foot_val) =
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let v = &sim_res.session.vehicles[pidx];
-            (
-                Some(engine_wav_for_tier(
-                    v.spec.engine_tier,
-                    v.spec.engine_sound.as_deref(),
-                    v.spec.engine_perf_sound.as_deref(),
-                )),
-                v.rpm,
-                v.engine_running,
-                false,
-            )
+            if player_engine_loop_active(v) {
+                (
+                    Some(engine_wav_for_tier(
+                        v.spec.engine_tier,
+                        v.spec.engine_sound.as_deref(),
+                        v.spec.engine_perf_sound.as_deref(),
+                    )),
+                    v.rpm,
+                    true,
+                    false,
+                )
+            } else {
+                (None, 0.0, false, false)
+            }
         } else {
             (None, 0.0, false, true)
         };
@@ -4783,11 +4811,11 @@ pub fn step_simulation_system(
         sim_res.last_banner_text = cur_banner;
     }
     if let Some(pidx) = sim_res.session.player_vehicle_index() {
-        let (pv_id, pv_destroyed, cur_dmg) = {
+        let (pv_id, pv_inactive, cur_dmg) = {
             let pv = &sim_res.session.vehicles[pidx];
             (
                 pv.id,
-                pv.destroyed,
+                !pv.is_active(),
                 [
                     pv.internal_damage.engine,
                     pv.internal_damage.transmission,
@@ -4797,7 +4825,7 @@ pub fn step_simulation_system(
             )
         };
         let lost_audio = audio_bank.as_deref().is_some_and(|b| b.lost_features_audio);
-        if !pv_destroyed {
+        if !pv_inactive {
             for (part_idx, &next_d) in cur_dmg.iter().enumerate() {
                 let prev_d = sim_res.prev_internal_damage[part_idx];
                 let crossed = (prev_d < 0.35 && next_d >= 0.35)
@@ -4812,7 +4840,7 @@ pub fn step_simulation_system(
 
         if let Some(p) = &sim_res.session.mode_runtime.potato
             && p.carrier_vehicle_id == Some(pv_id)
-            && !pv_destroyed
+            && !pv_inactive
             && p.timer > 0.0
             && p.timer < 12.0
         {
@@ -4825,23 +4853,22 @@ pub fn step_simulation_system(
         let pv = &sim_res.session.vehicles[pidx];
         let now_in_water = pv.in_water;
         // Retail DLL 0x100cb610: water entry effect triggers whenever wheel speed^2 > 4.0 (including vertical drops).
-        if !pv_destroyed
+        if !pv_inactive
             && now_in_water
             && !sim_res.prev_in_water
             && pv.velocity.length_squared() > 4.0
         {
             extra_one_shots.push(("twatimpa.wav", 0.72, 0.80));
         }
-        if !pv_destroyed && pv.up().y < 0.0 && pv.speed_mps > 2.5 {
+        if !pv_inactive && pv.up().y < 0.0 && pv.speed_mps > 2.5 {
             extra_one_shots.push((rollover_scrape_wav(), 0.58, 0.55));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !pv_destroyed && pv.threats.fire_timer > 0.0 {
+            if !pv_inactive && pv.threats.fire_timer > 0.0 {
                 extra_one_shots.push(("vfirblaz.wav", 0.55, 1.40));
             }
-            if !pv_destroyed && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75)
-            {
+            if !pv_inactive && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75) {
                 extra_one_shots.push(("eexonost.wav", 0.52, 1.80));
             }
         }
@@ -4850,7 +4877,7 @@ pub fn step_simulation_system(
             pr.target_vehicle_id == Some(pv_id)
                 && matches!(pr.class, WeaponClass::RadarMissile | WeaponClass::IrMissile)
         });
-        if !pv_destroyed && incoming_radar {
+        if !pv_inactive && incoming_radar {
             extra_one_shots.push((radar_warning_wav(), 0.62, 0.45));
         }
     }
@@ -5050,12 +5077,18 @@ pub fn step_simulation_system(
         };
         let siren_vol = if muted {
             0.0
-        } else if sim_res.siren_active && !on_foot_val {
+        } else if sim_res.siren_active
+            && !on_foot_val
+            && sim_res
+                .session
+                .player_vehicle_index()
+                .is_some_and(|pi| sim_res.session.vehicles[pi].is_active())
+        {
             0.42
         } else {
             let mut best = 0.0_f32;
             for v in &sim_res.session.vehicles {
-                if v.siren_on && !v.destroyed && !v.mission_hidden {
+                if v.siren_on && v.is_active() {
                     let dist = v.position.distance(listener_pos);
                     if dist < 120.0 {
                         best = best.max(0.40 * (1.0 - dist / 120.0));
@@ -5068,12 +5101,12 @@ pub fn step_simulation_system(
             (0.0_f32, 0.0_f32)
         } else if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let pv = &sim_res.session.vehicles[pidx];
-            let f = if !pv.destroyed && pv.threats.fire_timer > 0.0 {
+            let f = if pv.is_active() && pv.threats.fire_timer > 0.0 {
                 0.48
             } else {
                 0.0
             };
-            let s = if !pv.destroyed
+            let s = if pv.is_active()
                 && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75)
             {
                 0.44
@@ -6884,7 +6917,7 @@ pub fn sync_cockpit_lamps_system(
             *vis = Visibility::Hidden;
             continue;
         }
-        let Some(v) = pv else {
+        let Some(v) = pv.filter(|v| v.is_active()) else {
             *vis = Visibility::Hidden;
             continue;
         };
@@ -9397,6 +9430,10 @@ pub fn process_pending_reload(
         .as_ref()
         .map(|s| s.session.world.particle_detail)
         .unwrap_or(1.0);
+    let preserved_auto_respawn = active_sim
+        .as_ref()
+        .map(|s| s.session.mp_auto_respawn)
+        .unwrap_or(false);
 
     let (preserved_mp_ai_bots, preserved_mp_ai_difficulty, preserved_mp_is_host) = active_sim
         .as_ref()
@@ -9441,6 +9478,7 @@ pub fn process_pending_reload(
             new_sim.mp_status = preserved_mp;
             new_sim.keybindings = preserved_keybindings;
             new_sim.session.world.particle_detail = preserved_particle_detail;
+            new_sim.session.mp_auto_respawn = preserved_auto_respawn;
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim
                 .session
@@ -10055,11 +10093,12 @@ mod wasm_entry {
             ultra_post_fx: bool,
         },
         SetParticleDetail(f32),
+        SetAutoRespawn(bool),
         SetMpStatus(String),
         SetLocalPeerId(u32),
         SetLocalTeam(i32),
         SetLocalPingMs(u32),
-        SetGamepadInput(f32, f32, f32, bool, bool, bool),
+        SetGamepadInput(f32, f32, f32, bool, bool, bool, bool),
         TriggerAction(String),
         SetMatchOptions {
             time_limit_min: u32,
@@ -10212,6 +10251,7 @@ mod wasm_entry {
         custom_vdf_peers: HashSet<u32>,
         peer_conn_gens: HashMap<u32, u64>,
         pending_mp: super::PendingMpWelcomeBuffer,
+        pending_auto_respawn: Option<bool>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10775,6 +10815,12 @@ mod wasm_entry {
             && pending.next_level.is_none()
             && active_sim.is_some();
         if sim_ready
+            && let Some(auto_respawn) = loader.pending_auto_respawn.take()
+            && let Some(sim) = active_sim.as_deref_mut()
+        {
+            sim.session.mp_auto_respawn = auto_respawn;
+        }
+        if sim_ready
             && !loader.pending_mp.is_empty()
             && let Some(sim) = active_sim.as_deref_mut()
         {
@@ -10981,6 +11027,13 @@ mod wasm_entry {
                             sim.session.world.particle_detail = detail.clamp(0.0, 1.0);
                         }
                     }
+                    WasmBridgeCmd::SetAutoRespawn(enabled) => {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            sim.session.mp_auto_respawn = enabled;
+                        } else {
+                            loader.pending_auto_respawn = Some(enabled);
+                        }
+                    }
                     WasmBridgeCmd::SetMpStatus(s) => {
                         if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.mp_status = s;
@@ -11013,14 +11066,20 @@ mod wasm_entry {
                             sim.session.set_local_ping_ms(ms);
                         }
                     }
-                    WasmBridgeCmd::SetGamepadInput(t, b, s, hb, fire, spec) => {
+                    WasmBridgeCmd::SetGamepadInput(t, b, s, hb, fire, spec, analog_steer) => {
                         if let Some(sim) = active_sim.as_deref_mut() {
-                            sim.gamepad_input =
-                                if t > 0.01 || b > 0.01 || s.abs() > 0.01 || hb || fire || spec {
-                                    Some((t, b, s, hb, fire, spec))
-                                } else {
-                                    None
-                                };
+                            sim.gamepad_input = if t > 0.01
+                                || b > 0.01
+                                || s.abs() > 0.01
+                                || hb
+                                || fire
+                                || spec
+                                || analog_steer
+                            {
+                                Some((t, b, s, hb, fire, spec, analog_steer))
+                            } else {
+                                None
+                            };
                         }
                     }
                     WasmBridgeCmd::TriggerAction(act) => {
@@ -12159,6 +12218,11 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn set_auto_respawn(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetAutoRespawn(enabled));
+    }
+
+    #[wasm_bindgen]
     pub fn set_mp_status(status: &str) {
         push_bridge_cmd(WasmBridgeCmd::SetMpStatus(status.to_string()));
     }
@@ -12181,7 +12245,9 @@ mod wasm_entry {
         handbrake: bool,
         fire: bool,
         use_special: bool,
+        analog_steer: Option<bool>,
     ) {
+        let analog = analog_steer.unwrap_or_else(|| steer.abs() > 0.05);
         push_bridge_cmd(WasmBridgeCmd::SetGamepadInput(
             throttle,
             brake,
@@ -12189,6 +12255,7 @@ mod wasm_entry {
             handbrake,
             fire,
             use_special,
+            analog,
         ));
     }
 
@@ -12723,6 +12790,7 @@ mod wasm_entry {
             custom_vdf_peers: HashSet::new(),
             peer_conn_gens: HashMap::new(),
             pending_mp: super::PendingMpWelcomeBuffer::default(),
+            pending_auto_respawn: None,
         })
         .init_resource::<No2FlameState>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
@@ -12872,6 +12940,25 @@ pub(crate) fn debris_launch_velocity(impact_velocity: Vec3) -> Vec3 {
     } else {
         Vec3::new(0.0, 6.0, 0.0)
     }
+}
+
+fn resolve_vehicle_steer_input(
+    digital_steer: f32,
+    gamepad: Option<(f32, f32, f32, bool, bool, bool, bool)>,
+) -> (f32, bool) {
+    if digital_steer.abs() >= 0.05 {
+        return (digital_steer, false);
+    }
+    if let Some((_, _, gs, _, _, _, analog)) = gamepad
+        && (analog || gs.abs() > 0.05)
+    {
+        return (gs.clamp(-1.0, 1.0), true);
+    }
+    (digital_steer, false)
+}
+
+fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState) -> bool {
+    v.engine_running && v.is_active()
 }
 
 #[cfg(test)]
@@ -16023,5 +16110,40 @@ Vehicle_Data {
             session.vehicles[pidx].position.distance(blue_spawn) > 10.0,
             "Red player must relocate to Red team spawn rather than overlapping Blue base"
         );
+    }
+
+    #[test]
+    fn wave136_centered_analog_steer_and_inactive_engine_suppression() {
+        // Centered analog stick (gs == 0.0, analog == true) must preserve steer_is_analog = true.
+        assert_eq!(
+            resolve_vehicle_steer_input(0.0, Some((0.0, 0.0, 0.0, false, false, false, true))),
+            (0.0, true)
+        );
+        // Active keyboard digital steering overrides analog mode.
+        assert_eq!(
+            resolve_vehicle_steer_input(-1.0, Some((0.0, 0.0, 0.0, false, false, false, true))),
+            (-1.0, false)
+        );
+        // No analog input stays digital.
+        assert_eq!(resolve_vehicle_steer_input(0.0, None), (0.0, false));
+
+        // Engine audio loop must suppress when vehicle is wrecked or pending replacement.
+        let mut veh = i82_sim::vehicle::VehicleState::spawn(
+            1,
+            1,
+            "Taurus",
+            true,
+            true,
+            i82_sim::vehicle::VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        veh.engine_running = true;
+        assert!(player_engine_loop_active(&veh));
+        veh.destroyed = true;
+        assert!(!player_engine_loop_active(&veh));
+        veh.destroyed = false;
+        veh.mission_hidden = true;
+        assert!(!player_engine_loop_active(&veh));
     }
 }
