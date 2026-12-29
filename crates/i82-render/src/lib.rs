@@ -166,6 +166,14 @@ pub struct VehicleCockpitWindshield {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleExteriorBody;
 
+/// Retail `CAR::Render` (`0x10055ff3..0x10056119` -> `0x10055360`) additive glowing `"BDY"` shell
+/// pulsed over `0.8 s` in RGB `(255, 207, 239)` when driving onto a `Regen_Object` pad.
+#[derive(Component, Debug, Clone)]
+pub struct VehicleRegenGlow {
+    pub material: Handle<StandardMaterial>,
+    pub light: Entity,
+}
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleSteeringWheel {
     pub base_rotation: Quat,
@@ -318,11 +326,7 @@ impl AnimatedWater {
     const SPAN: f32 = 4096.0;
 
     fn repeats(&self) -> f32 {
-        if self.enhanced {
-            96.0
-        } else {
-            64.0
-        }
+        if self.enhanced { 96.0 } else { 64.0 }
     }
 }
 

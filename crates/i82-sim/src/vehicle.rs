@@ -102,6 +102,8 @@ pub struct ShieldFlags {
     pub reflect_shield: bool,
     pub surge_shield: bool,
     pub air_freshener: bool,
+    #[serde(default)]
+    pub acid_shield: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,6 +529,11 @@ impl VehiclePhysicsSpec {
                 if !equipped_shield_ids.contains(&2) {
                     equipped_shield_ids.push(2);
                 }
+            } else if low.contains("acid") {
+                shields.acid_shield = true;
+                if !equipped_shield_ids.contains(&3) {
+                    equipped_shield_ids.push(3);
+                }
             } else if low.contains("fire") || low.contains("flame") {
                 shields.fire_shield = true;
                 if !equipped_shield_ids.contains(&4) {
@@ -839,6 +846,14 @@ pub struct ThreatFlags {
     #[serde(default)]
     paint_fraction: f32,
     pub magma_beacon_timer: f32,
+    /// Lost Features cut Acid Thrower (`gacthro.rim`) corrosion timer (7.0 s DoT, lights `G_alacid`).
+    #[serde(default)]
+    pub acid_timer: f32,
+    #[serde(default)]
+    pub acid_owner: Option<u32>,
+    /// Lost Features cut Radar-X Cloak (`gspcloa1/2.rim`) stealth timer (8.0 s radar/missile hide).
+    #[serde(default)]
+    pub radar_cloak_timer: f32,
 }
 
 /// Eligible loop materials for this physics step. Both cues can be
@@ -1007,6 +1022,24 @@ impl VehicleState {
     /// drive, acquire targets or take part in combat.
     pub fn is_active(&self) -> bool {
         !self.destroyed && !self.mission_hidden && self.regen.is_none()
+    }
+
+    /// Exact retail `CAR::Render` (`0x10055ff3..0x10056098`) regen BDY glow intensity:
+    /// ramps `0.0 -> 1.0` over `0.0..0.4 s`, then fades `1.0 -> 0.0` over `0.4..0.8 s`.
+    pub fn regen_glow_fraction(&self) -> f32 {
+        let Some(req) = self.regen.as_ref() else {
+            return 0.0;
+        };
+        if req.from_ped {
+            return 0.0;
+        }
+        if req.age < 0.4 {
+            (req.age / 0.4).clamp(0.0, 1.0)
+        } else if req.age < 0.8 {
+            ((0.8 - req.age) / 0.4).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn seeker_powered(&self) -> bool {
@@ -2115,6 +2148,25 @@ fn integrate_vehicle(
             v.threats.fire_owner = None;
             v.fire_driver = None;
         }
+    }
+
+    // Lost Features cut Acid Thrower corrosive DoT & Radar-X stealth cloak timers
+    if v.threats.acid_timer > 0.0 {
+        v.threats.acid_timer = (v.threats.acid_timer - dt).max(0.0);
+        if !v.spec.shields.acid_shield
+            && !v.destroyed
+            && v.apply_actor_damage(650.0 * dt, (v.position.z as u32) ^ 0xAC1D)
+        {
+            ev.burned_out = true;
+        }
+        if v.threats.acid_timer <= 0.0 {
+            v.threats.acid_owner = None;
+        }
+    }
+    if v.threats.radar_cloak_timer > 0.0 {
+        v.threats.radar_cloak_timer = (v.threats.radar_cloak_timer - dt).max(0.0);
+        v.threats.radar_lock = false;
+        v.threats.ir_lock = false;
     }
 
     if v.spec.locomotion != ChassisLocomotion::Wheeled {

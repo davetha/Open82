@@ -1207,6 +1207,7 @@ pub struct VfxAssets {
     pub burn_decal_mat: Handle<StandardMaterial>,
     pub bullet_spark_mat: Handle<StandardMaterial>,
     pub acid_spray_mat: Handle<StandardMaterial>,
+    pub acid_boil_mat: Handle<StandardMaterial>,
     /// Retail `lightning.tga` (DLL `0x1018866b` / `0x101af470`): HaVIK Karpoon sky-to-car bolt.
     pub lightning_mat: Handle<StandardMaterial>,
     /// Retail `electric.tga` (DLL `0x1008d281` / `0x1018738c`): Thunderstorm vertical arc streak.
@@ -1307,6 +1308,8 @@ impl VfxAssets {
         let burn_decal_tex = load(&mut tex, images, "wfx_burn.tga").or_else(|| oil_tex.clone());
         let bullet_spark_tex = load(&mut tex, images, "wfx_bul1.tga").or_else(|| flam_tex.clone());
         let acid_spray_tex = load(&mut tex, images, "pfx_acid.tga").or_else(|| chip_tex.clone());
+        let acid_boil_tex =
+            load(&mut tex, images, "pfx_boil.tga").or_else(|| acid_spray_tex.clone());
         let bul_tex = load(&mut tex, images, "mstreak3.bmp");
 
         Self {
@@ -1700,6 +1703,15 @@ impl VfxAssets {
             acid_spray_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.92, 1.0, 0.88, 0.72),
                 base_color_texture: acid_spray_tex,
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            acid_boil_mat: materials.add(StandardMaterial {
+                base_color: Color::srgba(0.75, 1.0, 0.65, 0.82),
+                base_color_texture: acid_boil_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -4354,6 +4366,82 @@ pub fn step_simulation_system(
                                 ));
                             }
                         }
+                        WeaponClass::AcidThrower => {
+                            // Lost Features cut gacthro.rim Acid Thrower: emit original pfx_acid.tga stream
+                            let fwd = shooter_rot * Vec3::Z;
+                            for k in 0..6 {
+                                let spread = (k as f32 - 2.5) * 0.45;
+                                commands.spawn((
+                                    ParticleVfx {
+                                        velocity: fwd * (14.0 + k as f32 * 2.2)
+                                            + Vec3::new(
+                                                spread,
+                                                1.2 + (k % 2) as f32 * 0.6,
+                                                spread * 0.5,
+                                            ),
+                                        age: 0.0,
+                                        max_age: 0.75,
+                                        start_scale: 0.75,
+                                        end_scale: 2.2,
+                                        gravity: 5.5,
+                                    },
+                                    Mesh3d(vfx_assets.billboard_mesh.clone()),
+                                    MeshMaterial3d(vfx_assets.acid_spray_mat.clone()),
+                                    Transform::from_translation(*position + fwd * 0.6),
+                                    ChildOf(sim_res.arena_root),
+                                ));
+                            }
+                        }
+                        WeaponClass::DropperSmoke => {
+                            // Cut Smoke_Sprayer (gdsmoke.rim / DLL 0x101c1dc8): billowing pfx_smk2.tga smokescreen
+                            let back = -(shooter_rot * Vec3::Z);
+                            for k in 0..8 {
+                                let a = (k as f32) * std::f32::consts::TAU / 8.0;
+                                commands.spawn((
+                                    ParticleVfx {
+                                        velocity: back * 2.5
+                                            + Vec3::new(
+                                                a.cos() * 2.2,
+                                                1.4 + (k % 3) as f32 * 0.4,
+                                                a.sin() * 2.2,
+                                            ),
+                                        age: 0.0,
+                                        max_age: 3.4,
+                                        start_scale: 1.6,
+                                        end_scale: 5.2,
+                                        gravity: -0.25,
+                                    },
+                                    Mesh3d(vfx_assets.billboard_mesh.clone()),
+                                    MeshMaterial3d(vfx_assets.smoke_mat.clone()),
+                                    Transform::from_translation(
+                                        *position + back * 1.2 + Vec3::Y * 0.7,
+                                    ),
+                                    ChildOf(sim_res.arena_root),
+                                ));
+                            }
+                        }
+                        WeaponClass::SpecialAcidX => {
+                            // Lost Features cut Acid-X (gspacid1/2.rim): pfx_boil.tga neutralizing mist ring
+                            for k in 0..10 {
+                                let a = (k as f32) * std::f32::consts::TAU / 10.0;
+                                commands.spawn((
+                                    ParticleVfx {
+                                        velocity: Vec3::new(a.cos() * 2.6, 1.8, a.sin() * 2.6),
+                                        age: 0.0,
+                                        max_age: 1.1,
+                                        start_scale: 0.9,
+                                        end_scale: 2.8,
+                                        gravity: -0.35,
+                                    },
+                                    Mesh3d(vfx_assets.billboard_mesh.clone()),
+                                    MeshMaterial3d(vfx_assets.acid_boil_mat.clone()),
+                                    Transform::from_translation(
+                                        *position + Vec3::new(a.cos() * 1.1, 0.9, a.sin() * 1.1),
+                                    ),
+                                    ChildOf(sim_res.arena_root),
+                                ));
+                            }
+                        }
                         WeaponClass::SpecialExtinguisher => {
                             // W1: emit retail pfx_firx.tga extinguisher mist cloud around vehicle
                             for k in 0..10 {
@@ -4561,7 +4649,7 @@ pub fn step_simulation_system(
         false
     };
     let play_regen_entry = should_play_regen_entry_wav(
-        sim_res.session.local_peer_id.is_some(),
+        sim_res.session.mission_runtime.is_none(),
         sim_res.prev_in_regen_area,
         now_in_regen_area,
     );
@@ -6546,7 +6634,9 @@ pub fn sync_cockpit_lamps_system(
             continue;
         };
         let lit = match lamp.kind {
-            i82_render::CockpitLampKind::Acid => v.threats.oil_slick_timer > 0.0,
+            i82_render::CockpitLampKind::Acid => {
+                v.threats.acid_timer > 0.0 || v.threats.oil_slick_timer > 0.0
+            }
             i82_render::CockpitLampKind::Fire => {
                 v.threats.fire_timer > 0.0 && ((t * 6.0) as u32).is_multiple_of(2)
             }
@@ -6770,6 +6860,45 @@ pub fn sync_cockpit_lamps_system(
             if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
                 let scroll = (t * 1.8).fract();
                 mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(-scroll, 0.0));
+            }
+        }
+    }
+}
+
+/// Retail `CAR::Render` (`0x10055ff3..0x10056119` -> `0x10055360`) additive BDY glow shell
+/// pulsed in RGB `(255, 207, 239)` over `0.8 s` (`0.0..0.4 s` ramp up, `0.4..0.8 s` fade down)
+/// whenever a vehicle enters a `Regen_Object` pad.
+pub fn sync_regen_glow_system(
+    active_sim: Option<Res<ActiveSim>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    veh_vis_q: Query<(Entity, &SimVehicleVisual)>,
+    mut glow_q: Query<(&ChildOf, &i82_render::VehicleRegenGlow, &mut Visibility)>,
+    mut light_q: Query<&mut PointLight>,
+) {
+    let Some(sim_res) = active_sim else {
+        return;
+    };
+    let sim = &sim_res.session;
+    let ent_to_vid: HashMap<Entity, u32> =
+        veh_vis_q.iter().map(|(e, v)| (e, v.vehicle_id)).collect();
+    for (parent, glow, mut vis) in &mut glow_q {
+        let frac = ent_to_vid
+            .get(&parent.parent())
+            .and_then(|vid| sim.vehicles.iter().find(|v| v.id == *vid))
+            .map(i82_sim::vehicle::VehicleState::regen_glow_fraction)
+            .unwrap_or(0.0);
+        if frac > 0.001 {
+            *vis = Visibility::Inherited;
+            if let Some(mut mat) = materials.get_mut(&glow.material) {
+                mat.base_color = Color::srgb(frac, (207.0 / 255.0) * frac, (239.0 / 255.0) * frac);
+            }
+            if let Ok(mut pl) = light_q.get_mut(glow.light) {
+                pl.intensity = 180_000.0 * frac;
+            }
+        } else {
+            *vis = Visibility::Hidden;
+            if let Ok(mut pl) = light_q.get_mut(glow.light) {
+                pl.intensity = 0.0;
             }
         }
     }
@@ -9270,7 +9399,10 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             sync_sim_visuals_system.after(step_simulation_system),
             sync_laser_beams_system.after(step_simulation_system),
             sync_race_checkpoints_system.after(step_simulation_system),
-            sync_cockpit_lamps_system.after(step_simulation_system),
+            (
+                sync_cockpit_lamps_system.after(step_simulation_system),
+                sync_regen_glow_system.after(sync_sim_visuals_system),
+            ),
             spawn_sbx_vfx_system.after(step_simulation_system),
             sync_vehicle_lights_system.after(sync_sim_visuals_system),
             (
@@ -9379,6 +9511,7 @@ mod wasm_entry {
         SetMuted(bool),
         SetKeybindings(String),
         SetLostFeatures(bool),
+        ApplyCheat(String),
         SetRearViewMirror(bool),
         SetGraphicsOptions {
             upscale_2x: bool,
@@ -9837,6 +9970,8 @@ mod wasm_entry {
             "paintdmg.tga",
             "splat1.tga",
             "vp_wndsh.tga",
+            "pfx_acid.tga",
+            "pfx_boil.tga",
             "targshld.tga",
             "taurus.sbx",
             "skye.sbx",
@@ -10228,6 +10363,11 @@ mod wasm_entry {
                     WasmBridgeCmd::SetLostFeatures(enabled) => {
                         if let Some(bank) = audio_bank.as_deref_mut() {
                             bank.lost_features_audio = enabled;
+                        }
+                    }
+                    WasmBridgeCmd::ApplyCheat(code) => {
+                        if let Some(sim) = active_sim.as_deref_mut() {
+                            let _ = sim.session.apply_cheat_code(&code);
                         }
                     }
                     WasmBridgeCmd::SetRearViewMirror(enabled) => mirror.0 = enabled,
@@ -11380,6 +11520,13 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn apply_cheat_code(code: &str) -> String {
+        let norm = code.trim().to_ascii_uppercase();
+        push_bridge_cmd(WasmBridgeCmd::ApplyCheat(norm.clone()));
+        format!("DLL cheat [{norm}] queued!")
+    }
+
+    #[wasm_bindgen]
     pub fn set_rear_view_mirror(enabled: bool) {
         push_bridge_cmd(WasmBridgeCmd::SetRearViewMirror(enabled));
     }
@@ -11989,7 +12136,10 @@ mod wasm_entry {
                 sync_sim_visuals_system.after(step_simulation_system),
                 sync_laser_beams_system.after(step_simulation_system),
                 sync_race_checkpoints_system.after(step_simulation_system),
-                sync_cockpit_lamps_system.after(step_simulation_system),
+                (
+                    sync_cockpit_lamps_system.after(step_simulation_system),
+                    sync_regen_glow_system.after(sync_sim_visuals_system),
+                ),
                 spawn_sbx_vfx_system.after(step_simulation_system),
                 sync_vehicle_lights_system.after(sync_sim_visuals_system),
                 (

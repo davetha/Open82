@@ -21,7 +21,8 @@ use crate::{
     VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel,
     VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
     VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2194,6 +2195,60 @@ pub fn spawn_vehicle_with_opts(
 
     if lod == ModelLod::Hulk {
         return Ok(car_root);
+    }
+
+    // Retail CAR::Render (0x10055ff3 -> 0x10055360): additive BDY energy glow shell pulsed
+    // over 0.8 s in RGB (255, 207, 239) during Regen_Object regeneration.
+    let regen_mat = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        alpha_mode: AlphaMode::Add,
+        unlit: true,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let regen_light = commands
+        .spawn((
+            PointLight {
+                color: Color::srgb(1.0, 207.0 / 255.0, 239.0 / 255.0),
+                intensity: 0.0,
+                range: 18.0,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, 1.4, 0.0),
+            ChildOf(car_root),
+        ))
+        .id();
+    let regen_root = commands
+        .spawn((
+            Transform::from_scale(Vec3::splat(1.015)),
+            Visibility::Hidden,
+            VehicleRegenGlow {
+                material: regen_mat.clone(),
+                light: regen_light,
+            },
+            ChildOf(car_root),
+        ))
+        .id();
+    for (node_idx, node) in body_model.nodes.iter().enumerate() {
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
+        if !should_render_node(&body_model, node_idx, ModelLod::Lod1) {
+            continue;
+        }
+        let all_faces: Vec<(usize, &SbxFace)> = mesh.faces.iter().enumerate().collect();
+        let Some(bevy_mesh) = build_submesh(mesh, &all_faces) else {
+            continue;
+        };
+        let node_tf = safe_transform_from_mat4(body_model.world_transform(node_idx));
+        commands.spawn((
+            Mesh3d(meshes.add(bevy_mesh)),
+            MeshMaterial3d(regen_mat.clone()),
+            node_tf,
+            ChildOf(regen_root),
+        ));
     }
 
     if (body_model.find_node("H_VPIT").is_some() || body_model.find_node("H_POV").is_some())

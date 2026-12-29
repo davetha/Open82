@@ -3156,7 +3156,7 @@ fn update_driving_hud_images_and_radar(
     ];
     // H5: retail left-to-right threat order [acid, fire, radar, heat]
     let threats = [
-        snap.threats.oil_slick_timer > 0.0,
+        snap.threats.acid_timer > 0.0 || snap.threats.oil_slick_timer > 0.0,
         snap.threats.fire_timer > 0.0,
         snap.threats.radar_lock,
         snap.threats.ir_lock,

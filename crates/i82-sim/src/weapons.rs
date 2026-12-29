@@ -38,8 +38,12 @@ pub enum WeaponClass {
     SpecialNo2,
     SpecialExtinguisher,
     SpecialSuccler,
+    SpecialAcidX,
+    SpecialRadarCloak,
     Shield,
     DropperSmoke,
+    AcidThrower,
+    DropperPopUpMine,
 }
 
 impl WeaponClass {
@@ -51,6 +55,14 @@ impl WeaponClass {
             Self::SpecialChaff
         } else if low.contains("no2") || low.contains("n02") || low.contains("nitro") {
             Self::SpecialNo2
+        } else if low.contains("acid-x") || low.contains("acid_x") || low.contains("gspacid") {
+            Self::SpecialAcidX
+        } else if low.contains("radar-x")
+            || low.contains("radar_x")
+            || low.contains("cloak")
+            || low.contains("gspcloa")
+        {
+            Self::SpecialRadarCloak
         } else if low.contains("extinguish")
             || low.contains("fire_x")
             || low.contains("fire-x")
@@ -61,6 +73,10 @@ impl WeaponClass {
             Self::SpecialSuccler
         } else if low.contains("shield") || low.contains("armor") {
             Self::Shield
+        } else if low.contains("acid") || low.contains("gacthro") {
+            Self::AcidThrower
+        } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
+            Self::DropperPopUpMine
         } else if low.contains("chip") {
             Self::KarpoonChip
         } else if low.contains("havik") {
@@ -127,6 +143,8 @@ impl WeaponClass {
             Self::DropperMine => "dropper_mine",
             Self::DropperPaint => "dropper_paint",
             Self::DropperSmoke => "dropper_smoke",
+            Self::AcidThrower => "acid_thrower",
+            Self::DropperPopUpMine => "dropper_popup_mine",
             Self::ContactBumper => "bumper",
             Self::ContactCutters => "cutters",
             Self::Mortar => "mortar",
@@ -137,6 +155,8 @@ impl WeaponClass {
             Self::SpecialNo2 => "no2",
             Self::SpecialExtinguisher => "extinguisher",
             Self::SpecialSuccler => "succler",
+            Self::SpecialAcidX => "acid_x",
+            Self::SpecialRadarCloak => "radar_cloak",
             Self::Shield => "shield",
         }
     }
@@ -156,6 +176,8 @@ impl WeaponClass {
             "dropper_mine" => Self::DropperMine,
             "dropper_paint" => Self::DropperPaint,
             "dropper_smoke" => Self::DropperSmoke,
+            "acid_thrower" => Self::AcidThrower,
+            "dropper_popup_mine" => Self::DropperPopUpMine,
             "bumper" => Self::ContactBumper,
             "cutters" => Self::ContactCutters,
             "mortar" => Self::Mortar,
@@ -166,6 +188,8 @@ impl WeaponClass {
             "no2" => Self::SpecialNo2,
             "extinguisher" => Self::SpecialExtinguisher,
             "succler" => Self::SpecialSuccler,
+            "acid_x" => Self::SpecialAcidX,
+            "radar_cloak" => Self::SpecialRadarCloak,
             "shield" => Self::Shield,
             _ => Self::Slug,
         }
@@ -179,6 +203,8 @@ impl WeaponClass {
                 | Self::SpecialNo2
                 | Self::SpecialExtinguisher
                 | Self::SpecialSuccler
+                | Self::SpecialAcidX
+                | Self::SpecialRadarCloak
         )
     }
 
@@ -284,11 +310,12 @@ impl WeaponSlot {
             WeaponClass::Rocket => "wrockfire.wav",
             WeaponClass::IrMissile | WeaponClass::RadarMissile => "missile.wav",
             WeaponClass::Flame => "wflamthr.wav",
+            WeaponClass::AcidThrower => "wacidthr.wav",
             WeaponClass::Laser => "wcutlase.wav",
             WeaponClass::OrbitalUplink => "wlarfira.wav",
             WeaponClass::Mortar => "wmortarx.wav",
             WeaponClass::DropperOil | WeaponClass::DropperSmoke => "wsmodrop.wav",
-            WeaponClass::DropperMine => "wminedrp.wav",
+            WeaponClass::DropperMine | WeaponClass::DropperPopUpMine => "wminedrp.wav",
             WeaponClass::DropperFire => "wfiredrp.wav",
             WeaponClass::DropperPaint => "wpaidrop.wav",
             WeaponClass::ContactCutters => "wcarbcut.wav",
@@ -449,6 +476,7 @@ impl WeaponSlot {
         let offset = target.position - shooter.position;
         if !shooter.seeker_powered()
             || !target.seeker_powered()
+            || target.threats.radar_cloak_timer > 0.0
             || shooter.id == target.id
             || offset.x * offset.x + offset.z * offset.z >= 300.0 * 300.0
         {
@@ -514,6 +542,138 @@ impl WeaponCatalog {
         self.by_id.get(&id.trim().to_ascii_lowercase())
     }
 
+    /// Construct a Lost Features cut weapon/special slot when a custom VDF equips one of the
+    /// unearthed `ui565.zfs` cut items (`gacthro`/`gacthrot`/`gbilmin`/`gdsmoke`/`gspacid`/`gspcloa`)
+    /// that have no shipped `.wdf` file in `i82.zfs`.
+    pub fn lost_feature_slot(name: &str, mount: &str) -> Option<WeaponSlot> {
+        let low = name.trim().to_ascii_lowercase();
+        let turreted = low.contains("turret") || low.contains("gacthrot");
+        if low.contains("acid-x") || low.contains("acid_x") || low.contains("gspacid") {
+            Some(WeaponSlot {
+                id: name.to_string(),
+                display_name: "Acid-X Neutralizer".to_string(),
+                mount: mount.to_string(),
+                turreted: false,
+                yaw_rate: 1.0,
+                pitch_rate: 1.0,
+                turret_yaw: 0.0,
+                turret_pitch: 0.0,
+                class: WeaponClass::SpecialAcidX,
+                ammo: 5,
+                max_ammo: 5,
+                bullet_velocity: 0.0,
+                max_range: 0.0,
+                fire_rate: 0.5,
+                damage: 0.0,
+                deviation: 0.0,
+                cooldown: 0.0,
+                recharge_accum: 0.0,
+                firing_sound: "mortar.wav".to_string(),
+            })
+        } else if low.contains("radar-x")
+            || low.contains("radar_x")
+            || low.contains("cloak")
+            || low.contains("gspcloa")
+        {
+            Some(WeaponSlot {
+                id: name.to_string(),
+                display_name: "Radar-X Stealth Cloak".to_string(),
+                mount: mount.to_string(),
+                turreted: false,
+                yaw_rate: 1.0,
+                pitch_rate: 1.0,
+                turret_yaw: 0.0,
+                turret_pitch: 0.0,
+                class: WeaponClass::SpecialRadarCloak,
+                ammo: 3,
+                max_ammo: 3,
+                bullet_velocity: 0.0,
+                max_range: 0.0,
+                fire_rate: 0.5,
+                damage: 0.0,
+                deviation: 0.0,
+                cooldown: 0.0,
+                recharge_accum: 0.0,
+                firing_sound: "mortar.wav".to_string(),
+            })
+        } else if (low.contains("acid") && !low.contains("shield")) || low.contains("gacthro") {
+            Some(WeaponSlot {
+                id: name.to_string(),
+                display_name: if turreted {
+                    "Turreted Acid Thrower".to_string()
+                } else {
+                    "Acid Thrower".to_string()
+                },
+                mount: mount.to_string(),
+                turreted,
+                yaw_rate: if turreted { 1.6 } else { 1.0 },
+                pitch_rate: if turreted { 1.2 } else { 1.0 },
+                turret_yaw: 0.0,
+                turret_pitch: 0.0,
+                class: WeaponClass::AcidThrower,
+                ammo: 18,
+                max_ammo: 18,
+                bullet_velocity: 38.0,
+                max_range: 36.0,
+                fire_rate: 3.0,
+                damage: 1450.0,
+                deviation: 0.04,
+                cooldown: 0.0,
+                recharge_accum: 0.0,
+                firing_sound: "wacidthr.wav".to_string(),
+            })
+        } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
+            Some(WeaponSlot {
+                id: name.to_string(),
+                display_name: "Pop-Up Bouncing Mine".to_string(),
+                mount: mount.to_string(),
+                turreted: false,
+                yaw_rate: 1.0,
+                pitch_rate: 1.0,
+                turret_yaw: 0.0,
+                turret_pitch: 0.0,
+                class: WeaponClass::DropperPopUpMine,
+                ammo: 12,
+                max_ammo: 12,
+                bullet_velocity: 0.0,
+                max_range: 0.0,
+                fire_rate: 0.7,
+                damage: 9000.0,
+                deviation: 0.0,
+                cooldown: 0.0,
+                recharge_accum: 0.0,
+                firing_sound: "wminedrp.wav".to_string(),
+            })
+        } else if low.contains("smoke_sprayer")
+            || low.contains("smoke sprayer")
+            || low.contains("gdsmoke")
+        {
+            Some(WeaponSlot {
+                id: name.to_string(),
+                display_name: "Smoke Sprayer".to_string(),
+                mount: mount.to_string(),
+                turreted: false,
+                yaw_rate: 1.0,
+                pitch_rate: 1.0,
+                turret_yaw: 0.0,
+                turret_pitch: 0.0,
+                class: WeaponClass::DropperSmoke,
+                ammo: 14,
+                max_ammo: 14,
+                bullet_velocity: 0.0,
+                max_range: 0.0,
+                fire_rate: 1.5,
+                damage: 0.0,
+                deviation: 0.0,
+                cooldown: 0.0,
+                recharge_accum: 0.0,
+                firing_sound: "wsmodrop.wav".to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn build_loadout(
         &self,
         vdf: &VehicleDef,
@@ -524,8 +684,11 @@ impl WeaponCatalog {
         let mut contact_bonus = 0.0_f32;
 
         for item in &vdf.weapons {
-            if let Some(wdf) = self.get(&item.name) {
-                let slot = WeaponSlot::from_wdf(wdf, &item.mount);
+            let slot = self
+                .get(&item.name)
+                .map(|wdf| WeaponSlot::from_wdf(wdf, &item.mount))
+                .or_else(|| Self::lost_feature_slot(&item.name, &item.mount));
+            if let Some(slot) = slot {
                 match slot.class {
                     // The bumper modifies the ram split. Only cutters
                     // dispatch WDF damage independently (0x101a13c6).
@@ -539,8 +702,11 @@ impl WeaponCatalog {
         }
 
         for item in &vdf.specials {
-            if let Some(wdf) = self.get(&item.name) {
-                let slot = WeaponSlot::from_wdf(wdf, &item.mount);
+            let slot = self
+                .get(&item.name)
+                .map(|wdf| WeaponSlot::from_wdf(wdf, &item.mount))
+                .or_else(|| Self::lost_feature_slot(&item.name, &item.mount));
+            if let Some(slot) = slot {
                 // Retail W3: 29 campaign/egg VDFs list `Armor` under Specials; never push Shield/Armor as a selectable special slot
                 if slot.class.is_special() {
                     specials.push(slot);
@@ -1079,18 +1245,26 @@ impl Emitters {
         let mut sound_position = muzzle;
 
         match slot.class {
-            WeaponClass::DropperOil | WeaponClass::DropperFire | WeaponClass::DropperMine => {
+            WeaponClass::DropperOil
+            | WeaponClass::DropperFire
+            | WeaponClass::DropperMine
+            | WeaponClass::DropperPopUpMine => {
                 let kind = match slot.class {
                     WeaponClass::DropperOil => HazardKind::OilSlick,
                     WeaponClass::DropperFire => HazardKind::FirePatch,
                     _ => HazardKind::ProximityMine,
                 };
+                let is_pop = slot.class == WeaponClass::DropperPopUpMine;
                 let damage = slot.damage;
                 let (positions, life, radius) = if kind == HazardKind::ProximityMine {
                     // 0x101b67c0..0x101b6814. The transform is projected
                     // straight down once. No rear kick, flight or bounce.
                     let p = drop_mount(shooter, slot);
-                    (vec![p.with_y(world.sample_ground(p).height)], 10., 3.)
+                    (
+                        vec![p.with_y(world.sample_ground(p).height)],
+                        if is_pop { 14. } else { 10. },
+                        if is_pop { 4.2 } else { 3. },
+                    )
                 } else {
                     let (points, life) = self.lay(slot, shooter, world, hazards, *next_id);
                     (points, life, 1.5)
@@ -1958,13 +2132,24 @@ pub(crate) fn step_with_decoys(
                 }
             }
             if consumed && hkind == HazardKind::ProximityMine {
+                let is_pop = hdmg >= 8900.0 && hrad > 3.5;
+                let blast_pos = if is_pop {
+                    events.push(SimEvent::MineBounce { position: hpos });
+                    hpos + Vec3::Y * 2.2
+                } else {
+                    hpos
+                };
                 if !hcosmetic {
                     blasts.push(BlastSource {
                         event: events.len(),
                         owner: Some(howner),
                         damage: hdmg,
                         scripted: owner_scripted,
-                        class: WeaponClass::DropperMine,
+                        class: if is_pop {
+                            WeaponClass::DropperPopUpMine
+                        } else {
+                            WeaponClass::DropperMine
+                        },
                     });
                 }
                 let sink = if hcosmetic {
@@ -1973,7 +2158,7 @@ pub(crate) fn step_with_decoys(
                     &mut *events
                 };
                 sink.push(SimEvent::Explosion {
-                    position: hpos,
+                    position: blast_pos,
                     radius: mine_blast_r,
                 });
             }
@@ -2247,6 +2432,17 @@ pub fn apply_weapon_status_effect(
         WeaponClass::Flame => {
             ignite_vehicle(veh, false, false, events);
         }
+        WeaponClass::AcidThrower => {
+            if !veh.spec.shields.acid_shield {
+                veh.threats.acid_timer = 7.0;
+                events.push(SimEvent::FeedMessage(format!(
+                    "{} coated in corrosive acid!",
+                    veh.driver_name
+                )));
+            } else {
+                deflect(veh, 3, events);
+            }
+        }
         WeaponClass::KarpoonMagma => {
             // Exact DLL 0x1018b2f2 / 0x101af303 (S1): Surge Shield (bit 0x20) blocks ONLY HaVIK,
             // never MaGMA Karpoon — MaGMA attaches a magnetic missile attractor beacon.
@@ -2349,6 +2545,7 @@ pub(crate) fn apply_projectile_hit(
     let mut hit = |veh: &mut VehicleState, raw: f32, radial: bool| {
         let block = match proj.class {
             WeaponClass::Flame if veh.spec.shields.fire_shield => Some(4),
+            WeaponClass::AcidThrower if veh.spec.shields.acid_shield => Some(3),
             WeaponClass::Laser | WeaponClass::OrbitalUplink if veh.spec.shields.reflect_shield => {
                 Some(6)
             }
