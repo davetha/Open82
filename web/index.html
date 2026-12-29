@@ -1468,7 +1468,7 @@ body.touch-hud-active .ingame-chat {
         <section id="dd-screen-main" class="dd-screen">
           <div class="dd-header">
             <span>DynaDyne 8200 &mdash; Interstate '82 Main Menu</span>
-            <small id="dd-main-status">BOOTING ARENA...</small>
+            <small id="dd-main-status">SELECT A GAME MODE TO LAUNCH</small>
           </div>
           <div class="dd-main-grid">
             <div id="dd-splash-bay" class="dd-bay dd-splash-col">
@@ -1482,7 +1482,7 @@ body.touch-hud-active .ingame-chat {
               <button class="dd-pushbtn" data-dd-nav="options">Options &amp; Controls <small>AUDIO / KEYS</small></button>
               <button class="dd-pushbtn" data-dd-nav="credits">Credits <small>INTERSTATE '82 TEAM</small></button>
               <button class="dd-pushbtn" data-dd-action="pick-folder">Load Custom Local Dir <small>MODS</small></button>
-              <button class="dd-pushbtn" data-dd-action="resume">Return To Arena <small>ESC</small></button>
+              <button id="dd-btn-return-arena" class="dd-pushbtn" data-dd-action="resume" hidden>Return To Arena <small>ESC</small></button>
             </div>
             <div class="dd-main-right">
               <div id="dd-hero-art" class="dd-hero-art">
@@ -1499,7 +1499,7 @@ body.touch-hud-active .ingame-chat {
             </div>
           </div>
           <div class="dd-keys">
-            <button class="dd-key dd-key-red" data-dd-action="resume">Drive Now [ESC]</button>
+            <button id="dd-btn-drive-now" class="dd-key dd-key-red" data-dd-action="resume">Quick Drive</button>
             <button class="dd-key dd-key-orange" data-dd-nav="mp">Multiplayer</button>
             <button class="dd-key dd-key-blue" data-dd-nav="garage">Customize Car</button>
             <button class="dd-key dd-key-green" data-dd-nav="instant">Instant Action</button>

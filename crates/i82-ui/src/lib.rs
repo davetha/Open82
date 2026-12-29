@@ -153,15 +153,12 @@ fn slice_bmp_icon(
 }
 
 /// Retail HUD numeric ammo formatter.
-/// Wave 98A represents Cutting Laser's 5 s beam as 400 internal 80 Hz samples
-/// (`wdf.max_ammo * 80`). Scale those samples back to retail 10 Hz charge units
-/// (`50` full, `0` empty) so the HUD readout stays calm and matches `glaser.wdf`.
-pub fn hud_display_ammo(class: WeaponClass, ammo: u32, max_ammo: u32) -> u32 {
-    if class == WeaponClass::Laser && max_ammo >= 80 {
-        ammo.div_ceil(8)
-    } else {
-        ammo
-    }
+/// Wave 108A aligned Cutting Laser (`0x101a40e4` / `0x101a5321..0x101a5458`), Flame Thrower
+/// (`0x101ab2c9`), Oil/Fire Droppers (`0x101b3ca0`), and L.A.R.S. (`0x101b228a`) directly to
+/// retail's integer display gauges (`200`, `480`, `560`, `320`, `0..=5`), so every weapon displays
+/// its exact simulation integer `ammo` verbatim.
+pub fn hud_display_ammo(_class: WeaponClass, ammo: u32, _max_ammo: u32) -> u32 {
+    ammo
 }
 
 fn weapon_icon_key(class: WeaponClass) -> u8 {
@@ -4518,17 +4515,17 @@ mod tests {
     }
 
     #[test]
-    fn wave99_laser_hud_display_ammo_scales_80hz_samples_to_retail_units() {
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 400, 400), 50);
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 399, 400), 50);
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 392, 400), 49);
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 200, 400), 25);
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 1, 400), 1);
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 0, 400), 0);
-        // Non-80Hz laser tests and non-laser weapons stay exact.
-        assert_eq!(hud_display_ammo(WeaponClass::Laser, 50, 50), 50);
+    fn wave109_hud_display_ammo_matches_dll_integer_gauges() {
+        // Retail DLL 0x101a40e4..0x101a5458: Cutting Laser displays 40 * Max_Ammo = 200 -> 0 verbatim.
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 200, 200), 200);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 199, 200), 199);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 1, 200), 1);
+        assert_eq!(hud_display_ammo(WeaponClass::Laser, 0, 200), 0);
+        assert_eq!(hud_display_ammo(WeaponClass::Flame, 480, 480), 480);
+        assert_eq!(hud_display_ammo(WeaponClass::DropperOil, 560, 560), 560);
+        assert_eq!(hud_display_ammo(WeaponClass::DropperFire, 320, 320), 320);
+        assert_eq!(hud_display_ammo(WeaponClass::OrbitalUplink, 5, 5), 5);
         assert_eq!(hud_display_ammo(WeaponClass::Slug, 500, 500), 500);
-        assert_eq!(hud_display_ammo(WeaponClass::Flame, 120, 120), 120);
     }
 
     #[test]

@@ -1253,9 +1253,26 @@ function applyDynaDyneSkins() {
   }
 }
 
+function syncMenuActiveGameState() {
+  const active = Boolean(shell.wasm);
+  const retBtn = document.getElementById("dd-btn-return-arena");
+  if (retBtn) retBtn.hidden = !active;
+  const driveBtn = document.getElementById("dd-btn-drive-now");
+  if (driveBtn) driveBtn.textContent = active ? "Drive Now [ESC]" : "Quick Drive";
+  if (dom.ddMainStatus) {
+    dom.ddMainStatus.textContent = active
+      ? "ARENA READY — PRESS ESC OR DRIVE NOW"
+      : "MAIN MENU — SELECT A GAME MODE TO LAUNCH";
+  }
+  document.querySelectorAll('#dd-screen-options [data-dd-action="resume"], #dd-screen-credits [data-dd-action="resume"]').forEach((btn) => {
+    btn.hidden = !active;
+  });
+}
+
 function showDynaDyne(screenName) {
   if (!dom.ddOverlay) return;
   applyDynaDyneSkins();
+  syncMenuActiveGameState();
   dom.ddOverlay.hidden = false;
   const screens = {
     main: dom.ddScreenMain,
@@ -1518,6 +1535,7 @@ function restartActiveMission() {
 }
 
 function hideDynaDyne() {
+  if (!shell.wasm) return;
   stopCreditsScreen();
   if (dom.ddOverlay) dom.ddOverlay.hidden = true;
   dom.canvas?.focus();
@@ -2112,7 +2130,7 @@ function renderMpRoster() {
   updateMpStagingControls();
 }
 
-function switchArena(id) {
+async function switchArena(id) {
   if (!id) return;
   hideMatchResult();
   const url = new URL(location.href);
@@ -2120,8 +2138,13 @@ function switchArena(id) {
   url.searchParams.set("level", id);
   history.replaceState(null, "", url);
   renderArenaSelect(id);
+  if (!shell.wasm) {
+    const ok = await ensureClientStarted({ arena: id });
+    if (!ok) return;
+  } else {
+    shell.wasm.switch_arena(id);
+  }
   dom.canvas.focus();
-  shell.wasm?.switch_arena(id);
   startArenaMusic(id);
   sendMpMatch(id, dom.modeSelect?.value || "ctt");
 }
@@ -2278,11 +2301,14 @@ async function launchLostFeaturesMod() {
     }
   }
 
+  if (!(await ensureClientStarted({ arena }))) return;
   if (dom.modeSelect) dom.modeSelect.value = mode;
+  shell.wasm?.set_lost_features_mode?.(restoreAudio);
   shell.wasm?.set_game_mode?.(mode);
   shell.wasm?.set_team_count?.(0);
   shell.wasm?.set_solo_ai_config?.(bots, shell.difficultyLevel ?? 1);
-  if (arena) switchArena(arena);
+  if (arena && arena !== currentArenaId()) await switchArena(arena);
+  else if (arena) startArenaMusic(arena);
   shell.pendingCustomVdf = null;
   shell.mpUsingCustomVdf = false;
   shell.mpPendingClearCustomVdf = false;
@@ -2299,14 +2325,16 @@ async function launchLostFeaturesMod() {
   hideDynaDyne();
 }
 
-function toggleMultiplayer(opts = null) {
+async function toggleMultiplayer(opts = null) {
   shell.lostFeaturesActive = false;
-  shell.wasm?.set_lost_features_mode?.(false);
   if (shell.mpWs && !opts) {
     leaveMultiplayer();
     return;
   }
   if (shell.mpWs) leaveMultiplayer();
+  const mpTargetArena = opts?.arena || currentArenaId();
+  if (!(await ensureClientStarted({ arena: mpTargetArena }))) return;
+  shell.wasm?.set_lost_features_mode?.(false);
   const room = (opts?.room || shell.mpSelectedRoomId || "official-circle-trout").trim();
   const name = (opts?.name || dom.ddMpName?.value || shell.mpName).trim() || shell.mpName;
   const password = opts?.password || "";
@@ -3000,8 +3028,11 @@ function startSoloEventPoll() {
 
 async function startClient() {
   try {
-    shell.wasm = await import(new URL("./pkg/i82_client.js", location.href).href);
-    await shell.wasm.default();
+    // Only expose `shell.wasm` after `mod.default()` finishes instantiating the WASM module,
+    // so RAF audio/HUD pollers never invoke wasm-bindgen exports while `wasm` is undefined.
+    const mod = await import(new URL("./pkg/i82_client.js", location.href).href);
+    await mod.default();
+    shell.wasm = mod;
     shell.wasm.set_rear_view_mirror?.(shell.rearViewMirror);
   } catch (err) {
     showFatal(
@@ -3009,7 +3040,7 @@ async function startClient() {
       err,
       "Run scripts/build-web.sh to (re)build web/pkg, then reload this page.",
     );
-    return;
+    return false;
   }
   dom.boot.hidden = true;
   dom.fatal.hidden = true;
@@ -3018,7 +3049,41 @@ async function startClient() {
     syncMpAi();
   }
   for (const [name, bytes] of shell.queuedOverlay.splice(0)) addOverlayFile(name, bytes);
+  if (shell.pendingCustomVdf && shell.wasm?.apply_custom_vdf) {
+    shell.wasm.apply_custom_vdf(shell.pendingCustomVdf);
+  }
+  shell.pushGfxOpts?.();
+  pushKeybindingsToWasm();
+  shell.wasm?.set_audio_muted?.(shell.musicMuted);
   startSoloEventPoll();
+  syncMenuActiveGameState();
+  return true;
+}
+
+async function ensureClientStarted(opts = {}) {
+  if (!shell.hosted && !shell.local) return false;
+  if (shell.wasm) return true;
+  if (shell.startPromise) return shell.startPromise;
+  const targetArena = opts.arena || currentArenaId();
+  if (targetArena) {
+    const url = new URL(location.href);
+    url.searchParams.delete("arena");
+    url.searchParams.set("level", targetArena);
+    history.replaceState(null, "", url);
+    renderArenaSelect(targetArena);
+  }
+  shell.startPromise = (async () => {
+    setRetailLoadScreen(true, 45, "Starting WebAssembly / WebGL2 engine...");
+    const ok = await startClient();
+    setRetailLoadScreen(true, 100, "Arena Ready");
+    setRetailLoadScreen(false);
+    return ok;
+  })();
+  try {
+    return await shell.startPromise;
+  } finally {
+    shell.startPromise = null;
+  }
 }
 
 function renderOverlayStatus(note = "") {
@@ -3270,8 +3335,9 @@ async function pickLocalFolder() {
   applyDynaDyneSkins();
   renderAssetSource();
   await loadArenas();
-  if (shell.wasm) switchArena(currentArenaId());
-  else await startClient();
+  await loadVehiclesCatalog().catch(() => {});
+  if (shell.wasm) await switchArena(currentArenaId());
+  else showDynaDyne("main");
 }
 
 async function serveLocal(name) {
@@ -3854,24 +3920,37 @@ function wireUi() {
     btn.addEventListener("click", () => showDynaDyne(btn.dataset.ddNav));
   });
   document.querySelectorAll("[data-dd-action]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const act = btn.dataset.ddAction;
-      if (act === "resume") hideDynaDyne();
-      else if (act === "toggle-audio") setMuted(!shell.musicMuted);
+      if (act === "resume") {
+        if (!shell.wasm) {
+          const a = dom.ddQuickArena?.value || currentArenaId();
+          if (!(await ensureClientStarted({ arena: a }))) return;
+          if (shell.tetris && shell.wasm?.apply_custom_vdf) {
+            shell.mpUsingCustomVdf = true;
+            shell.mpPendingClearCustomVdf = false;
+            shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
+          }
+          startArenaMusic(currentArenaId());
+        }
+        hideDynaDyne();
+      } else if (act === "toggle-audio") setMuted(!shell.musicMuted);
       else if (act === "play-poetry") playTaurusPoetry();
       else if (act === "pick-folder") pickLocalFolder();
       else if (act === "launch-lost") {
-        launchLostFeaturesMod();
+        await launchLostFeaturesMod();
       } else if (act === "launch-quick") {
         shell.activeFlow = null;
         shell.lostFeaturesActive = false;
-        shell.wasm?.set_lost_features_mode?.(false);
-        const a = dom.ddQuickArena?.value;
+        const a = dom.ddQuickArena?.value || currentArenaId();
         const rawMode = dom.ddQuickMode?.value;
         const m = rawMode === "team_killfest" ? "killfest" : rawMode;
         const teamCount = rawMode === "team_killfest" ? 2 : 0;
         const bots = Math.max(0, Math.min(7, Number(dom.ddQuickBots?.value ?? 3)));
         const skill = Math.max(0, Math.min(2, Number(dom.ddQuickSkill?.value ?? 1)));
+        const wasStarted = Boolean(shell.wasm);
+        if (!(await ensureClientStarted({ arena: a }))) return;
+        shell.wasm?.set_lost_features_mode?.(false);
         if (m && dom.modeSelect) {
           dom.modeSelect.value = m;
           shell.wasm?.set_game_mode(m);
@@ -3879,7 +3958,8 @@ function wireUi() {
         shell.wasm?.set_team_count?.(teamCount);
         shell.wasm?.set_condition_limit?.(Number(shell.quickConditionLimit) || 0);
         shell.wasm?.set_solo_ai_config?.(bots, skill);
-        if (a && a !== currentArenaId()) switchArena(a);
+        if (wasStarted && a && a !== currentArenaId()) await switchArena(a);
+        else startArenaMusic(a || currentArenaId());
         syncTopBarMissionControls(a || currentArenaId());
         if (shell.tetris && shell.wasm?.apply_custom_vdf) {
           shell.mpUsingCustomVdf = true;
@@ -4409,7 +4489,7 @@ function wireUi() {
     if (shell.hosted || shell.local) {
       if (!webAudio.buffers.has("btover.wav")) loadWavBuffer("btover.wav");
       if (!webAudio.buffers.has("btclick.wav")) loadWavBuffer("btclick.wav");
-      if (!shell.musicMuted && (!shell.musicAudio || !shell.musicAudio.src || shell.musicAudio.paused)) {
+      if (shell.wasm && !shell.musicMuted && (!shell.musicAudio || !shell.musicAudio.src || shell.musicAudio.paused)) {
         startArenaMusic(currentArenaId());
       }
     }
@@ -4436,7 +4516,8 @@ function wireUi() {
       }
       event.preventDefault();
       if (dom.ddOverlay.hidden) showDynaDyne("main");
-      else hideDynaDyne();
+      else if (shell.wasm) hideDynaDyne();
+      else showDynaDyne("main");
       return;
     }
     if (!dom.ddOverlay.hidden) return;
@@ -4523,23 +4604,21 @@ async function boot() {
     }
     syncTopBarMissionControls(initArena);
   }
+  const initParams = new URLSearchParams(location.search);
+  const hasExplicitLaunch = Boolean(initParams.get("arena") || initParams.get("level"));
   if (shell.hosted) {
-    setRetailLoadScreen(true, 18, "Loading DynaDyne 8200 & retail catalog...");
+    setRetailLoadScreen(true, 30, "Loading DynaDyne 8200 & retail catalog...");
     applyDynaDyneSkins();
     showDynaDyne("main");
     await loadVehiclesCatalog().catch(() => {});
+    setRetailLoadScreen(false);
   }
   if (shell.hosted || shell.local) {
-    setRetailLoadScreen(true, 55, "Starting WebAssembly / WebGL2 engine...");
-    await startClient();
-    setRetailLoadScreen(true, 100, "Arena Ready");
-    setRetailLoadScreen(false);
-    if (dom.ddMainStatus) dom.ddMainStatus.textContent = "ARENA READY — PRESS ESC OR DRIVE NOW";
-    if (shell.pendingCustomVdf && shell.wasm?.apply_custom_vdf) {
-      shell.wasm.apply_custom_vdf(shell.pendingCustomVdf);
+    if (hasExplicitLaunch) {
+      await ensureClientStarted({ arena: currentArenaId() });
+    } else {
+      syncMenuActiveGameState();
     }
-    shell.pushGfxOpts?.();
-    pushKeybindingsToWasm();
     return;
   }
   const picker = supportsFolderPicker();
@@ -4791,9 +4870,11 @@ function persistTripSaves(saves) {
   } catch {}
 }
 
-function launchTripMission(arenaId, opts = {}) {
+async function launchTripMission(arenaId, opts = {}) {
   shell.activeFlow = opts.flow || "trip";
   shell.lostFeaturesActive = false;
+  const wasStarted = Boolean(shell.wasm);
+  if (!(await ensureClientStarted({ arena: arenaId || currentArenaId() }))) return;
   shell.wasm?.set_lost_features_mode?.(false);
   const wasNonKillfest = dom.modeSelect && dom.modeSelect.value !== "killfest";
   if (dom.modeSelect) dom.modeSelect.value = "killfest";
@@ -4827,7 +4908,8 @@ function launchTripMission(arenaId, opts = {}) {
   if (opts.paint && shell.tetris?.state) {
     shell.tetris.state.paint = opts.paint;
   }
-  if (arenaId) switchArena(arenaId);
+  if (wasStarted && arenaId) await switchArena(arenaId);
+  else if (arenaId) startArenaMusic(arenaId);
   hideDynaDyne();
 }
 

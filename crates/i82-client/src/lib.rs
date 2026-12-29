@@ -5775,6 +5775,10 @@ pub fn sync_sim_visuals_system(
                 tf.translation = p.position;
                 let dir = p.velocity.normalize_or(Vec3::Z);
                 tf.look_to(dir, Vec3::Y);
+                if p.class == WeaponClass::OrbitalUplink {
+                    let w = lars_beam_width(p.remaining_life);
+                    tf.scale = Vec3::new(w, w, 42.0);
+                }
                 existing_proj.insert(pv.projectile_id, e);
             } else {
                 commands.entity(e).despawn();
@@ -5831,7 +5835,8 @@ pub fn sync_sim_visuals_system(
                     | WeaponClass::Mortar => (vfx.rocket_mesh.clone(), vfx.rocket_mat.clone()),
                     WeaponClass::Laser => (vfx.laser_beam_mesh.clone(), vfx.laser_mat.clone()),
                     WeaponClass::OrbitalUplink => {
-                        tf.scale = Vec3::new(3.5, 3.5, 42.0);
+                        let w = lars_beam_width(p.remaining_life);
+                        tf.scale = Vec3::new(w, w, 42.0);
                         (vfx.laser_beam_mesh.clone(), vfx.lars_mat.clone())
                     }
                     WeaponClass::Flame => (vfx.billboard_mesh.clone(), vfx.flame_mat.clone()),
@@ -11528,6 +11533,21 @@ mod wasm_entry {
     }
 }
 
+/// Retail DLL 0x1018abea..0x1018ad60 (Wave 108A): L.A.R.S. warning beam holds `0.5 m` width for
+/// `1.0 s`, widens linearly as `0.5 + 7.5 * t` (`0.5 -> 8.0 m`) over the second second, and stays
+/// at full `8.0 m` width into the `1.5 s` strike phase (282 fixed 80 Hz steps = `3.525 s`).
+fn lars_beam_width(remaining_life: f32) -> f32 {
+    const LARS_TOTAL_SECS: f32 = 282.0 / 80.0;
+    let elapsed = (LARS_TOTAL_SECS - remaining_life).max(0.0);
+    if elapsed < 1.0 {
+        0.5
+    } else if elapsed < 2.0 {
+        0.5 + 7.5 * (elapsed - 1.0)
+    } else {
+        8.0
+    }
+}
+
 /// Retail DLL 0x100a060b / 0x100a0629..0x100a0694: Regen Area activates only in multiplayer
 /// and plays `regen.wav` once on rising-edge entry (no periodic loop, no solo trigger).
 fn should_play_regen_entry_wav(mp_active: bool, prev_in_regen: bool, now_in_regen: bool) -> bool {
@@ -14463,5 +14483,15 @@ Vehicle_Data {
             "descending chaff should blossom into full burst cloud, got {}",
             chaff_burst.scale.x
         );
+    }
+
+    #[test]
+    fn wave109_lars_beam_width_matches_dll_three_stage_expansion() {
+        let total = 282.0 / 80.0;
+        assert!((lars_beam_width(total) - 0.5).abs() < 1e-5);
+        assert!((lars_beam_width(total - 0.5) - 0.5).abs() < 1e-5);
+        assert!((lars_beam_width(total - 1.5) - 4.25).abs() < 1e-5);
+        assert!((lars_beam_width(total - 2.0) - 8.0).abs() < 1e-5);
+        assert!((lars_beam_width(0.0) - 8.0).abs() < 1e-5);
     }
 }
