@@ -77,13 +77,13 @@ Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliu
 
 | Action | Keys |
 | --- | --- |
-| Drive / Steer / Handbrake | `W A S D` or Arrow Keys · `Space` (Handbrake / Hover Climb) |
-| Fire Weapon / In-Car `.45` | `Ctrl` / `LMB` (Active Weapon) · `K` (In-Car `.45` Side-Window Handgun) |
+| Drive / Steer / Handbrake | `W A S D` or Arrow Keys · `Shift` (Handbrake / Hover Climb) |
+| Fire Weapon / In-Car `.45` | `Space` / `LMB` (Active Weapon) · `K` (In-Car `.45` Side-Window Handgun) |
 | Cycle Weapon / Group Weapons | `Tab` (Next Weapon) · `1–6` (Direct Slot) · `G` (Group All) |
-| Specials & Countermeasures | `E` / `Right Alt` (Activate) · `Q` (Next Special) · `7–0` / `-` (Direct Slot) |
-| Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) · `PgDn` / `End` / `Enter` (Reticle / Target) |
-| Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `F5` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back |
-| Exit / Enter Car & Interact | `Enter` (Exit/Enter Car) · `X` (Use Switch) · `P` (Taurus Poetry VO) · `H` (Horn) · `M` (Wireframe Map) · `Esc` (DynaDyne 8200 Menu) |
+| Specials & Countermeasures | `E` (Activate) · `Q` (Next Special) · `7–0` / `-` (Direct Slot) |
+| Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) · `F` (Cycle Friendly) |
+| Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `C` Cycle Cam · `F5` / `Delete` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back |
+| Exit / Enter Car & Interact | `X` (Exit/Enter Car & Use Switch) · `L` (Headlights) · `R` (Respawn) · `P` (Taurus Poetry VO) · `H` (Horn / Police Siren) · `M` (Wireframe Map) · `Esc` (DynaDyne 8200 Menu) |
 
 ---
 
