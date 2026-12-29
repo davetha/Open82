@@ -56,6 +56,7 @@ pub(crate) enum Route {
         intent: PathIntent,
     },
     Formation(Vec2),
+    Ram,
 }
 
 /// Stationary BUNK actors have script handles but do not enter the driving AI.
@@ -201,6 +202,7 @@ pub enum MissionAction {
         shooter: usize,
         target: Option<(Vec3, Vec3)>,
     },
+    MissionAnnounced(String),
     MissionSuccess,
     MissionFailed {
         quip: Option<String>,
@@ -289,8 +291,15 @@ pub struct MissionRuntime {
     pub(crate) lars_points: HashMap<(u32, usize), Vec3>,
     cb_remaining_secs: f32,
     rng_state: u32,
-    mission_succeeded: bool,
-    mission_failed: bool,
+    ending: Option<MissionEnding>,
+}
+
+#[derive(Debug, Clone)]
+struct MissionEnding {
+    deadline: f32,
+    succeeded: bool,
+    quip: Option<String>,
+    locked: bool,
 }
 
 impl MissionRuntime {
@@ -365,8 +374,7 @@ impl MissionRuntime {
             lars_points: HashMap::new(),
             cb_remaining_secs: 0.0,
             rng_state: 0x51a7_1982,
-            mission_succeeded: false,
-            mission_failed: false,
+            ending: None,
         }
     }
 
@@ -1059,12 +1067,47 @@ impl MissionRuntime {
         &self.completed_objectives
     }
 
+    /// The announced verdict can change until the result locks.
     pub fn is_succeeded(&self) -> bool {
-        self.mission_succeeded
+        self.ending.as_ref().is_some_and(|e| e.succeeded)
     }
 
     pub fn is_failed(&self) -> bool {
-        self.mission_failed
+        self.ending.as_ref().is_some_and(|e| !e.succeeded)
+    }
+
+    /// Absolute simulation seconds. The host receives MissionResult once,
+    /// on the first VM pass starting at or beyond this time.
+    pub fn result_deadline(&self) -> Option<f32> {
+        self.ending.as_ref().map(|e| e.deadline)
+    }
+
+    pub fn result_locked(&self) -> bool {
+        self.ending.as_ref().is_some_and(|e| e.locked)
+    }
+
+    fn announce(
+        &mut self,
+        now: f32,
+        delay: i32,
+        succeeded: bool,
+        quip: Option<String>,
+        actions: &mut Vec<MissionAction>,
+    ) {
+        let text = if succeeded {
+            "MISSION ACCOMPLISHED!".to_owned()
+        } else if let Some(q) = &quip {
+            format!("MISSION FAILED — {q}")
+        } else {
+            "MISSION FAILED".to_owned()
+        };
+        actions.push(MissionAction::MissionAnnounced(text));
+        self.ending = Some(MissionEnding {
+            deadline: (f64::from(now) + f64::from(delay)) as f32,
+            succeeded,
+            quip,
+            locked: false,
+        });
     }
 
     /// Headless sessions complete camera commands synchronously. A host
@@ -1213,8 +1256,23 @@ impl MissionRuntime {
 
     pub fn step(&mut self, view: &mut MissionWorldView<'_>, dt: f32) -> Vec<MissionAction> {
         self.player_route = None;
-        if self.mission_succeeded || self.mission_failed {
-            return Vec::new();
+        // 0x1000e90b..e92c runs before the thread walk. 0x100f0136
+        // accepts the first due verdict only. Earlier writes can be replaced.
+        if let Some(end) = &mut self.ending {
+            if end.locked {
+                return Vec::new();
+            }
+            if view.sim_time >= end.deadline {
+                end.locked = true;
+                self.pending_camera = None;
+                return vec![if end.succeeded {
+                    MissionAction::MissionSuccess
+                } else {
+                    MissionAction::MissionFailed {
+                        quip: end.quip.take(),
+                    }
+                }];
+            }
         }
         // A one-shot exit (e.g. t11 PC 6032) can be followed by an
         // indefinite sit. Retry only while the same actor is still aboard.
@@ -1271,16 +1329,12 @@ impl MissionRuntime {
                 continue;
             }
             self.step_thread(tidx, view, &mut actions);
-            if self.mission_succeeded || self.mission_failed {
+            if matches!(actions.last(), Some(MissionAction::MissionAnnounced(_))) {
                 self.pending_camera = None;
                 break;
             }
         }
-        if view.any_keypress
-            || *view.control == ControlMode::OnFoot
-            || self.mission_succeeded
-            || self.mission_failed
-        {
+        if view.any_keypress || *view.control == ControlMode::OnFoot || self.ending.is_some() {
             self.cancel_player_route();
         }
         view.any_keypress = keypress;
@@ -1451,7 +1505,7 @@ impl MissionRuntime {
                     let args = std::mem::take(&mut self.threads[tidx].args);
                     self.exec_builtin(tidx, inst.arg, &args, view, actions);
                     self.threads[tidx].pc += 1;
-                    if self.mission_failed || self.mission_succeeded {
+                    if matches!(actions.last(), Some(MissionAction::MissionAnnounced(_))) {
                         return;
                     }
                 }
@@ -2216,6 +2270,11 @@ impl MissionRuntime {
                 if let Some(actor) = self.actor_name(arg_val(0)).map(str::to_owned)
                     && let Some(target) = self.actor_name(arg_val(1)).map(str::to_owned)
                 {
+                    if arg_val(2) == 2 {
+                        self.routes.insert(actor.clone(), Route::Ram);
+                    } else {
+                        self.routes.remove(&actor);
+                    }
                     self.actor_orders.insert(actor, ActorOrder::Attack(target));
                 }
             }
@@ -2301,11 +2360,11 @@ impl MissionRuntime {
                 self.finish_objective(arg_val(0).max(0) as usize, actions);
             }
             "successAll" => {
+                let delay = arg_val(0);
                 while let Some(&idx) = self.active_objectives.first() {
                     self.finish_objective(idx, actions);
                 }
-                self.mission_succeeded = true;
-                actions.push(MissionAction::MissionSuccess);
+                self.announce(view.sim_time, delay, true, None, actions);
             }
             "fail" | "failAll" | "failAllObj" => {
                 // failAllObj(delay, row) copies row's second string, even
@@ -2320,11 +2379,11 @@ impl MissionRuntime {
                 } else {
                     self.objectives.failure_quip.clone()
                 };
+                let delay = if name == "fail" { 0 } else { arg_val(0) };
                 self.active_objectives.clear();
                 self.objective_owners.clear();
                 self.beacons.clear();
-                self.mission_failed = true;
-                actions.push(MissionAction::MissionFailed { quip });
+                self.announce(view.sim_time, delay, false, quip, actions);
             }
             "cb" | "cbPrior" => {
                 if let Some(clip) = self.script.string_at(arg_val(0))
@@ -2639,6 +2698,38 @@ impl MissionRuntime {
 }
 
 #[cfg(test)]
+fn delayed_result(sim: &mut crate::SimSession, seconds: i32) -> Vec<SimEvent> {
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    let deadline = rt.result_deadline().unwrap();
+    assert_eq!(deadline, sim.sim_time + seconds as f32);
+    assert!(!rt.result_locked());
+    assert!(
+        !sim.events
+            .iter()
+            .any(|e| matches!(e, SimEvent::MissionResult { .. }))
+    );
+    loop {
+        let events = sim.step(crate::FIXED_DT, &Default::default());
+        if sim.sim_time >= deadline {
+            assert!(sim.mission_runtime.as_ref().unwrap().result_locked());
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, SimEvent::MissionResult { .. }))
+                    .count(),
+                1
+            );
+            return events;
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SimEvent::MissionResult { .. }))
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{FIXED_DT, SimSession, modes::GameMode, tests::load_test_session_mode};
@@ -2758,6 +2849,230 @@ mod tests {
         let rt = sim.mission_runtime.as_mut().unwrap();
         rt.script.instructions[pc + 1] = saved;
         assert_eq!(rt.threads[0].pc, pc + 1, "did not reach PC {pc}");
+    }
+
+    #[test]
+    fn wave125_trip_chapters() {
+        for (
+            level,
+            cars,
+            track,
+            fov,
+            entry,
+            locals,
+            win,
+            start,
+            delay,
+            death,
+            fail_pc,
+            lose,
+            quip,
+        ) in [
+            (
+                "t01",
+                12,
+                5,
+                None,
+                4674,
+                1,
+                4721,
+                4717,
+                1,
+                2731,
+                2804,
+                2809,
+                Some("Hi. You're dead."),
+            ),
+            (
+                "t03",
+                15,
+                4,
+                Some(60.),
+                5848,
+                3,
+                5921,
+                5917,
+                2,
+                2731,
+                2804,
+                2809,
+                Some("Not good. Not good."),
+            ),
+            (
+                "t05",
+                24,
+                3,
+                Some(90.),
+                5340,
+                1,
+                5388,
+                5380,
+                1,
+                2731,
+                2804,
+                2809,
+                None,
+            ),
+            (
+                "t06",
+                15,
+                9,
+                None,
+                5402,
+                1,
+                5434,
+                5428,
+                3,
+                2731,
+                2804,
+                2809,
+                Some("Ooh... that looked painful."),
+            ),
+            (
+                "t08",
+                6,
+                2,
+                Some(45.),
+                5137,
+                2,
+                5542,
+                5538,
+                3,
+                5559,
+                6067,
+                6073,
+                Some("Don't think you're digging your way out of that one."),
+            ),
+            (
+                "t21",
+                22,
+                10,
+                None,
+                4215,
+                1,
+                4917,
+                4913,
+                3,
+                6319,
+                6334,
+                6349,
+                Some("Sizzle..."),
+            ),
+            (
+                "t23",
+                25,
+                5,
+                Some(60.),
+                4125,
+                2,
+                4933,
+                4929,
+                5,
+                2641,
+                2714,
+                2719,
+                Some("Ouch. Taurus sleeps with the feces... er, fishes."),
+            ),
+            (
+                "t25",
+                7,
+                8,
+                None,
+                4518,
+                4,
+                4546,
+                4540,
+                5,
+                2731,
+                2804,
+                2809,
+                Some("Elvis has left the building..."),
+            ),
+        ] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            let cmd = crate::PlayerCommand {
+                vehicle: crate::VehicleInput {
+                    throttle: 0.3,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for _ in 0..120 {
+                sim.step(FIXED_DT, &cmd);
+            }
+            let rt = sim.mission_runtime.as_ref().unwrap();
+            assert_eq!(sim.vehicles.len(), cars);
+            assert_eq!(rt.presentation.music_track, Some(track));
+            assert!(!rt.presentation.music_paused);
+            assert_eq!(rt.presentation.camera_fov_degrees, fov);
+            assert_eq!(
+                rt.active_objectives,
+                if level == "t03" {
+                    BTreeSet::from([1, 2])
+                } else {
+                    BTreeSet::from([1])
+                }
+            );
+            assert_eq!(rt.active_beacon().is_some(), matches!(level, "t01" | "t25"));
+            assert!(rt.result_deadline().is_none());
+            for (success, entry, pc, call, n) in [
+                (true, entry, start, win, locals),
+                (false, death, fail_pc, lose, 1),
+            ] {
+                let mut branch = sim.clone();
+                retail_thread(&mut branch, entry, pc, n);
+                branch.mission_runtime.as_mut().unwrap().cb_remaining_secs = 0.;
+                if success && level == "t05" {
+                    // Strict 120 decisecond gate, with a zero local timer.
+                    branch.sim_time = 11.98;
+                    branch.step(FIXED_DT, &Default::default());
+                    assert!(
+                        branch
+                            .mission_runtime
+                            .as_ref()
+                            .unwrap()
+                            .result_deadline()
+                            .is_none()
+                    );
+                    retail_thread(&mut branch, entry, pc, n);
+                    branch.sim_time = 12.01;
+                }
+                let events = branch.step(FIXED_DT, &Default::default());
+                let rt = branch.mission_runtime.as_ref().unwrap();
+                assert_eq!(rt.threads[0].pc, call + 1, "{level}");
+                assert_eq!((rt.is_succeeded(), rt.is_failed()), (success, !success));
+                assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e,SimEvent::FeedMessage(m) if m.starts_with("MISSION ")))
+                );
+                if level == "t21" && !success {
+                    assert!(
+                        events
+                            .iter()
+                            .any(|e| matches!(e, SimEvent::MissionVo { .. }))
+                    );
+                }
+                let seconds = if success {
+                    delay
+                } else if level == "t21" {
+                    6
+                } else {
+                    3
+                };
+                let events = delayed_result(&mut branch, seconds);
+                assert!(events.iter().any(|e| matches!(e,SimEvent::MissionResult{succeeded,quip:q} if *succeeded==success && q.as_deref()==if success {None} else {quip})), "{level}");
+                assert!(
+                    !branch
+                        .step(FIXED_DT, &Default::default())
+                        .iter()
+                        .any(|e| matches!(e, SimEvent::MissionResult { .. }))
+                );
+            }
+        }
     }
 
     #[test]
@@ -2882,7 +3197,16 @@ mod tests {
                 let mut branch = sim.clone();
                 retail_thread(&mut branch, entry, pc - if success { 4 } else { 5 }, locals);
                 branch.mission_runtime.as_mut().unwrap().cb_remaining_secs = 0.;
-                let events = branch.step(FIXED_DT, &crate::PlayerCommand::default());
+                branch.step(FIXED_DT, &crate::PlayerCommand::default());
+                let rt = branch.mission_runtime.as_ref().unwrap();
+                assert_eq!(rt.threads[0].pc, pc + 1);
+                assert!(rt.active_beacon().is_none() && rt.active_objectives.is_empty());
+                let delay = match (success, level) {
+                    (true, "t04") => 4,
+                    (true, "t07") => 5,
+                    _ => 3,
+                };
+                let events = delayed_result(&mut branch, delay);
                 let results = events
                     .iter()
                     .filter_map(|e| match e {
@@ -2893,9 +3217,6 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(results, [(success, (!success).then_some(quip))], "{level}");
-                let rt = branch.mission_runtime.as_ref().unwrap();
-                assert_eq!(rt.threads[0].pc, pc + 1);
-                assert!(rt.active_beacon().is_none() && rt.active_objectives.is_empty());
                 assert!(
                     !branch
                         .step(FIXED_DT, &Default::default())
@@ -4233,6 +4554,10 @@ mod tests {
         assert!(rt.is_succeeded() && !rt.is_failed());
         assert!(rt.completed_objectives().contains(&1));
         assert!(rt.active_objectives().is_empty() && rt.active_beacon().is_none());
+        // PC 5703 announces success before the three second handoff.
+        assert!(rt.result_deadline().unwrap() > sim.sim_time);
+        tick(&mut sim, 3 * 80 + 1);
+        assert!(sim.mission_runtime.as_ref().unwrap().result_locked());
         assert_eq!(
             sim.events
                 .iter()

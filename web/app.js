@@ -17,6 +17,7 @@ const shell = {
   poetryAudio: null,
   voAudio: null,
   selectedGarageVdf: "litstock.vdf",
+  userPickedGarageVdf: false,
   garageClassFilter: "All",
   pendingCustomVdf: null,
   local: null,
@@ -1051,10 +1052,12 @@ async function loadVehiclesCatalog() {
       },
       onNavigate: (scr) => showDynaDyne(scr),
       onStateChange: (car, st) => {
+        if (shell.tetris) shell.userPickedGarageVdf = true;
         shell.selectedGarageVdf = car.vdf;
         updateVehiclePreviews(car, st);
       },
       onEquipVdf: async (vdfFile, vdfText, closeAfter) => {
+        shell.userPickedGarageVdf = true;
         shell.selectedGarageVdf = vdfFile;
         shell.pendingCustomVdf = vdfText;
         shell.mpUsingCustomVdf = true;
@@ -3366,16 +3369,23 @@ async function startClient() {
     syncMpAi();
   }
   for (const [name, bytes] of shell.queuedOverlay.splice(0)) addOverlayFile(name, bytes);
-  if (dom.modeSelect?.value && shell.activeFlow !== "trip" && shell.activeFlow !== "training") {
+  const curArena = currentArenaId();
+  const isScriptedMission =
+    shell.activeFlow === "trip" ||
+    shell.activeFlow === "training" ||
+    (/^[ta]\d/.test(curArena) && dom.modeSelect?.value !== "race");
+  if (dom.modeSelect?.value && !isScriptedMission) {
     shell.wasm?.set_game_mode?.(dom.modeSelect.value);
   }
   if (typeof shell.localTeam === "number") {
     shell.wasm?.set_player_team?.(shell.localTeam);
   }
-  if (shell.pendingCustomVdf && shell.wasm?.apply_custom_vdf) {
-    shell.wasm.apply_custom_vdf(shell.pendingCustomVdf);
-  } else if (shell.selectedGarageVdf && shell.wasm?.set_player_vehicle) {
-    shell.wasm.set_player_vehicle(shell.selectedGarageVdf);
+  if (!isScriptedMission) {
+    if (shell.pendingCustomVdf && shell.wasm?.apply_custom_vdf) {
+      shell.wasm.apply_custom_vdf(shell.pendingCustomVdf);
+    } else if (shell.userPickedGarageVdf && shell.selectedGarageVdf && shell.wasm?.set_player_vehicle) {
+      shell.wasm.set_player_vehicle(shell.selectedGarageVdf);
+    }
   }
   shell.pushGfxOpts?.();
   pushKeybindingsToWasm();
@@ -4788,6 +4798,7 @@ function wireUi() {
     if (String(dom.vehicleSelect.value || "").toLowerCase() === "lostbike.vdf") {
       ensureLostBikeOverlayVdf();
     }
+    shell.userPickedGarageVdf = true;
     shell.selectedGarageVdf = dom.vehicleSelect.value;
     shell.pendingCustomVdf = null;
     shell.mpUsingCustomVdf = false;

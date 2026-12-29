@@ -147,13 +147,14 @@ impl FlightState {
         origin: Vec3,
         aim: Option<Vec3>,
         dt: f32,
-        beacon: bool,
     ) -> Vec3 {
         if let Motion::Missile {
             right, launch_time, ..
         } = &mut self.motion
         {
-            if !beacon
+            // 0x101ad514..545 clears the launch latch only if the
+            // final target after the whole field walk is still AFXM.
+            if self.beacon.is_none()
                 && let Some(time) = launch_time
                 && *time >= 0.
             {
@@ -288,7 +289,7 @@ mod tests {
         let turn = 0.1;
         for (angle, snap) in [(0.04_f32, true), (0.075, false)] {
             let target = Vec3::new(angle.sin(), 0., angle.cos());
-            let dir = flight.steer(Vec3::Z, 10., Vec3::ZERO, Some(target), turn, false);
+            let dir = flight.steer(Vec3::Z, 10., Vec3::ZERO, Some(target), turn);
             assert!((dir.x - if snap { angle.sin() } else { turn.sin() }).abs() < 1e-6);
         }
         let world = SimWorld::from_arena(

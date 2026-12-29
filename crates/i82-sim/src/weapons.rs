@@ -1809,6 +1809,13 @@ fn advance_projectile(
     None
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Vehicle(u32),
+    Magnet(u32, u64),
+    Decoy(u64),
+}
+
 // All three fields dispatch missile vtable +0xa4 within 8 m. Both
 // IR (0x101b052f) and radar (0x101c3a3f) call the same blast routine.
 pub(crate) fn guide_missile(
@@ -1826,112 +1833,116 @@ pub(crate) fn guide_missile(
     let target = vehicles
         .iter()
         .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active());
-    let previous = target.and_then(|v| {
-        let id = shot.flight.beacon?;
-        let (_, point) = v.beacons().find(|(i, _)| *i == id)?;
-        Some((v.id, id, point))
-    });
-    let target_point = if shot.flight.beacon.is_some() {
-        previous.map(|(_, _, point)| point)
-    } else {
-        target.map(|v| v.position)
-    };
-    if target_point.is_none() {
-        shot.target_vehicle_id = None;
-    }
-    // +0x1b4 is a retained object reference (0x101aeba0), independent
-    // of the field radius. Invalid references are released at 0x101ad37e.
+    // The common AFX list (0x1038ff38) is walked head to tail by
+    // 0x10180290. Each callback reads the previous callback's +0x1b4.
     let flare = shot.class == WeaponClass::IrMissile;
-    let mut redirect = shot
-        .flight
-        .decoy
-        .and_then(|id| decoys.iter().find(|d| d.id == id && d.is_flare == flare));
-    // Process matching callbacks in deployment order. Each subsequent
-    // callback reads the target installed by the preceding one.
-    for d in decoys.iter().filter(|d| d.is_flare == flare) {
-        let offset = d.position - shot.position;
-        let d2 = offset.length_squared();
-        if d2 > 150. * 150. {
+    let mut lock = if let Some(id) = shot.flight.decoy {
+        decoys
+            .iter()
+            .find(|d| d.id == id && d.is_flare == flare)
+            .map(|d| (Field::Decoy(id), d.position))
+    } else if let Some(id) = shot.flight.beacon {
+        target.and_then(|v| {
+            v.beacons()
+                .find(|(i, _)| *i == id)
+                .map(|(_, p)| (Field::Magnet(v.id, id), p))
+        })
+    } else {
+        target.map(|v| (Field::Vehicle(v.id), v.position))
+    };
+    let mut magnets = Vec::new();
+    for v in vehicles
+        .iter()
+        .filter(|v| v.is_active() && v.threats.magma_beacon_timer > 0.)
+    {
+        for (order, id, p) in v.registered_beacons() {
+            magnets.push((order, Field::Magnet(v.id, id), p));
+        }
+    }
+    magnets.sort_by_key(|m| m.0);
+    let mut magnets = magnets.into_iter().peekable();
+    let mut matching = decoys.iter().filter(|d| d.is_flare == flare).peekable();
+    loop {
+        let (field, point, radius) = if let Some(d) = matching.peek()
+            && magnets.peek().is_none_or(|m| m.0 > d.id)
+        {
+            let d = matching.next().unwrap();
+            (Field::Decoy(d.id), d.position, 150.)
+        } else if let Some((_, field, p)) = magnets.next() {
+            (field, p, 300.)
+        } else {
+            break;
+        };
+        let offset = point - shot.position;
+        // 0x10180233..279 compares the unrounded sum to the squared
+        // radius. The callback itself stores distance squared as f32.
+        let d2 = offset.as_dvec3().length_squared();
+        if d2 > radius * radius {
             continue;
         }
-        let scaled = if let Some(point) = redirect.map(|r| r.position).or(target_point) {
-            // 0x101ac644..66d / 0x101a2a54..7d: same field only tests proximity.
-            if d2 < 64. {
-                return true;
-            }
-            if redirect.is_some_and(|r| r.id == d.id) {
-                continue;
-            }
-            (d.position - point) * d2.sqrt().recip()
-        } else {
-            // 0x101ac676 / 0x101a2a86 skip BOTH proximity and sqrt.
-            // A coincident null-target scan produces an unordered dot.
-            if d2 == 0. {
-                continue;
-            }
-            offset * d2.recip()
-        };
-        if dir.dot(scaled) >= -0.3 {
-            redirect = Some(d);
-        }
-    }
-    shot.flight.decoy = redirect.map(|d| d.id);
-    let mut beacon = None;
-    let aim = if let Some(d) = redirect {
-        shot.target_vehicle_id = None;
-        Some(d.position)
-    } else {
-        // 0x101b641e..0x101b65e2 distinguishes the AFXM object from
-        // its host. Only an existing field lock can trigger proximity,
-        // and equal distances preserve the current field.
-        if previous.is_some_and(|(_, _, p)| p.distance_squared(shot.position) < 64.) {
-            return true;
-        }
-        let mut best = previous;
-        for v in vehicles.iter().filter(|v| {
-            v.is_active() && v.id != shot.owner_vehicle_id && v.threats.magma_beacon_timer > 0.
-        }) {
-            for (id, point) in v.beacons() {
-                let d2 = point.distance_squared(shot.position);
-                if d2 <= 300. * 300.
-                    && best.is_none_or(|(_, _, p)| d2 < p.distance_squared(shot.position))
-                {
-                    best = Some((v.id, id, point));
+        let d2 = d2 as f32;
+        if matches!(field, Field::Magnet(..)) {
+            // GDMS, with no host, owner or direction check. Only a nearer
+            // AFXM displaces an AFXM. Burst tests the incoming identity.
+            if let Some((old @ Field::Magnet(..), p)) = lock {
+                if old == field && d2 < 64. {
+                    return true;
+                }
+                if d2 >= (p - shot.position).as_dvec3().length_squared() as f32 {
+                    continue;
                 }
             }
-        }
-        if let Some((host, id, point)) = best {
-            beacon = Some(id);
-            shot.target_vehicle_id = Some(host);
-            Some(point)
+            lock = Some((field, point));
         } else {
-            vehicles
-                .iter_mut()
-                .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active())
-                .and_then(|v| {
-                    // 0x101ad569 drops tracking permanently. A MaGMA beacon
-                    // overrides both shields during its lifetime.
-                    let shield = match shot.class {
-                        WeaponClass::IrMissile if v.spec.shields.heat_shield => Some(1),
-                        WeaponClass::RadarMissile if v.spec.shields.radar_shield => Some(0),
-                        _ => None,
-                    };
-                    if let Some(index) = shield
-                        && v.threats.magma_beacon_timer <= 0.0
-                    {
-                        shot.target_vehicle_id = None;
-                        deflect(v, index, events);
-                        None
-                    } else {
-                        Some(v.position)
-                    }
-                })
+            let scaled = if let Some((old, p)) = lock {
+                if d2 < 64. {
+                    return true;
+                }
+                if old == field {
+                    continue;
+                }
+                (point - p) * d2.sqrt().recip()
+            } else {
+                // Null target skips both proximity and sqrt.
+                if d2 == 0. {
+                    continue;
+                }
+                offset * d2.recip()
+            };
+            if dir.dot(scaled) >= -0.3 {
+                lock = Some((field, point));
+            }
         }
-    };
-    shot.flight.beacon = beacon;
-    dir = shot
-        .flight
-        .steer(dir, speed, shot.position, aim, dt, beacon.is_some());
+    }
+    shot.flight.decoy = None;
+    shot.flight.beacon = None;
+    shot.target_vehicle_id = None;
+    let aim = lock.and_then(|(field, p)| {
+        match field {
+            Field::Decoy(id) => shot.flight.decoy = Some(id),
+            Field::Magnet(host, id) => {
+                shot.flight.beacon = Some(id);
+                shot.target_vehicle_id = Some(host);
+            }
+            Field::Vehicle(id) => {
+                let v = vehicles.iter_mut().find(|v| v.id == id)?;
+                let shield = match shot.class {
+                    WeaponClass::IrMissile if v.spec.shields.heat_shield => Some(1),
+                    WeaponClass::RadarMissile if v.spec.shields.radar_shield => Some(0),
+                    _ => None,
+                };
+                if let Some(index) = shield
+                    && v.threats.magma_beacon_timer <= 0.
+                {
+                    deflect(v, index, events);
+                    return None;
+                }
+                shot.target_vehicle_id = Some(id);
+            }
+        }
+        Some(p)
+    });
+    dir = shot.flight.steer(dir, speed, shot.position, aim, dt);
     let max_speed = if shot.max_speed > 0. {
         shot.max_speed
     } else {
@@ -1978,6 +1989,7 @@ pub(crate) enum ProjectileWorld<'a> {
         mission: Option<&'a mut crate::mission::MissionRuntime>,
         user_scripted: bool,
         emitters: &'a mut Emitters,
+        next_field_id: &'a mut u64,
     },
 }
 
@@ -2284,6 +2296,12 @@ pub(crate) fn step_with_decoys(
                     });
                 }
                 apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events, blasts);
+                if proj.class == WeaponClass::KarpoonMagma
+                    && let Some(index) = hit_target_idx
+                    && let ProjectileWorld::Live { next_field_id, .. } = &mut environment
+                {
+                    vehicles[index].register_magma(next_field_id);
+                }
             }
             environment.finish_shot(proj, impact.map(|(pos, _)| pos), events, first);
             false

@@ -341,6 +341,16 @@ pub(super) fn plan_drive(
         let flight = 2. * vy / 9.8;
         target += (enemy.velocity - bot.velocity) * flight;
     }
+    let mut desired = None;
+    if attack
+        && bot.bot_path.len() <= 1
+        && let Some(tactic) = bot.bot_tactic
+        && let Some(enemy) = enemy.filter(|v| v.position == goal)
+    {
+        let (aim, speed) = tactic.drive(bot, enemy);
+        target = aim;
+        desired = Some(speed);
+    }
     let delta = (target - bot.position).with_y(0.0);
     let distance = delta.length();
     let dir = delta.normalize_or(fwd);
@@ -391,12 +401,16 @@ pub(super) fn plan_drive(
     } else if left || right_hit {
         12.0
     } else {
-        corner_speed(forward).min(approach_speed)
+        desired.unwrap_or_else(|| corner_speed(forward).min(approach_speed))
     };
     let pedal = if tactical_dt.is_some() {
         speed_pedal(
             bot.velocity.length(),
-            if distance < 1. { 0. } else { limit },
+            if desired.is_none() && distance < 1. {
+                0.
+            } else {
+                limit
+            },
         )
     } else if bot.velocity.dot(fwd) > limit + 1.0 {
         -0.85
@@ -663,7 +677,9 @@ pub(crate) enum Tactic {
 pub(crate) struct AttackTactic {
     target: u32,
     profile: usize,
-    until: f32,
+    pub(crate) until: f32,
+    escape_from: Option<Vec3>,
+    forced: bool,
     pub(crate) kind: Tactic,
     pub(crate) track: bool,
 }
@@ -734,6 +750,41 @@ fn choose_tactic(profile: usize, mesh: bool, previous: Option<Tactic>, rng: &mut
     }
 }
 
+pub(crate) fn attack_order(
+    bot: &VehicleState,
+    enemy: &VehicleState,
+    profile: Option<i32>,
+    forced: bool,
+    now: f32,
+    rng: &mut u32,
+) -> Option<AttackTactic> {
+    if forced {
+        // TACTIC_RAM_ONLY (0x10248320) has no time-up event.
+        return Some(AttackTactic {
+            target: enemy.id,
+            profile: 4,
+            forced: true,
+            kind: Tactic::Ram,
+            track: true,
+            until: f32::INFINITY,
+            escape_from: None,
+        });
+    }
+    let profile = profile.unwrap_or(4);
+    // Command entry calls 0x100253e0 twice. 0x10024bda overwrites
+    // the first choice with the result of 0x10024990. Time-up calls
+    // it only once (0x10024cf5).
+    if (0..5).contains(&profile)
+        && !bot
+            .bot_tactic
+            .is_some_and(|t| !t.forced && t.target == enemy.id && t.profile == profile as usize)
+    {
+        let mesh = bot.prev_wheel_on_prop.iter().any(|&v| v);
+        choose_tactic(profile as usize, mesh, None, rng);
+    }
+    attack_tactic(bot, enemy, profile, now, rng)
+}
+
 pub(crate) fn attack_tactic(
     bot: &VehicleState,
     enemy: &VehicleState,
@@ -744,7 +795,7 @@ pub(crate) fn attack_tactic(
     let profile = usize::try_from(profile).ok().filter(|&p| p < 5)?;
     let current = bot
         .bot_tactic
-        .filter(|t| t.target == enemy.id && t.profile == profile);
+        .filter(|t| !t.forced && t.target == enemy.id && t.profile == profile);
     if current.is_some_and(|t| now <= t.until) {
         return current;
     }
@@ -758,16 +809,248 @@ pub(crate) fn attack_tactic(
         Tactic::Ram => 7.,
         Tactic::Brave => 8. + (crt_draw(rng) % 16) as f32,
         Tactic::Gunner => 12. + (crt_draw(rng) % 12) as f32,
-        Tactic::Flee => 0.5,
+        // 0x10022656 jumps over the 0.5 second branch.
+        Tactic::Flee => 8. + (crt_draw(rng) % (3 * (profile as u32 + 1))) as f32,
         Tactic::Mesh => 14. + (crt_draw(rng) % 4) as f32,
     };
     Some(AttackTactic {
         target: enemy.id,
         profile,
         until: now + duration,
+        forced: false,
+        escape_from: None,
         kind,
         track,
     })
+}
+
+// 0x1001fbdd..fc16. Each character is the action number for a pair
+// of 45-degree sectors (own bearing first, reciprocal bearing second).
+// Only the four reachable terrain matrices are represented here.
+const MANEUVERS: [[&[u8; 64]; 5]; 4] = [
+    [
+        b"5555555555455555334444443222200073224001122200001444444155555545",
+        b"5555555555455555334444442222200072224000022200001444444155555545",
+        b"5555555555445555334444442244400072224000022244401444444155555445",
+        b"5555555555445555334444443322420172224000130000011444444155555445",
+        b"5555555555445555334444442222222232224000000000001444444155555445",
+    ],
+    [
+        b"71866683aa4886633388888822888000732280010222888018888881a166668a",
+        b"71866680aa8666633388888822888800732280010228888018886681a166668a",
+        b"71666663aa8666633388888822444400732444010224444014446641a166664a",
+        b"71566653aa5556633344444422444400732444010224444014446641a166665a",
+        b"5555555555555555334444442244440073244401022444401444444155555555",
+    ],
+    [
+        b"886666888a4886683388888822888000732280010222888018888881a166888a",
+        b"8886668888866668338888882288880072228000022888801888668188666688",
+        b"6666666666866666224444442244440072244400022444400444664066666646",
+        b"6656665666565666224444442244440072244401022444400444664066665656",
+        b"5555555555555555224444442244440072244400022444400444444055555555",
+    ],
+    [
+        b"7000722200000000111111111111111173337111333333333333333333333333",
+        b"7000722200000000111111111111111173337111333333333333333333333333",
+        b"7000722200000000111111111111111173337111333333333333333333333333",
+        b"5566666555446655334444443322420172224000130000011444444155566445",
+        b"5555555555446555334444442222222232224000000000001444444155556445",
+    ],
+];
+
+fn sector(yaw: f32, bearing: f32) -> usize {
+    use std::f32::consts::{FRAC_PI_4, FRAC_PI_8, TAU};
+    let delta = bearing - yaw;
+    let angle = if delta < 0. { delta + TAU } else { delta };
+    ((angle + FRAC_PI_8) / FRAC_PI_4).floor() as usize & 7
+}
+
+fn bearing(v: Vec3) -> f32 {
+    crate::vehicle::heading_angle(v.x, v.z)
+}
+
+// 0x1001dfb5..0x1001e273. Both prediction paths include a 90 ms
+// offset. The turning path transforms a local point about the turn centre.
+fn predict(enemy: &VehicleState, time: f32) -> Vec3 {
+    let yaw_rate = (enemy.rotation.inverse() * enemy.angular_velocity).y;
+    let t = time + 0.09;
+    if yaw_rate.abs() < 0.05 {
+        return enemy.position + enemy.velocity * t;
+    }
+    let direction = if enemy.gear < 0 { -1. } else { 1. };
+    let side = -yaw_rate.signum() * direction;
+    let radius = enemy.velocity.length() / yaw_rate.abs();
+    let angle = side * (yaw_rate * t - std::f32::consts::FRAC_PI_2);
+    let (sin, cos) = f64::from(angle).sin_cos();
+    let local = Vec3::new(sin as f32, 0., cos as f32) * radius;
+    let centre = (enemy.rotation * Vec3::X).with_y(0.) * (radius * side);
+    enemy.position + centre + enemy.rotation * local
+}
+
+impl AttackTactic {
+    // The switch affects the next command. MinMax uses horizontal
+    // distance and also limits how far it drives from the turn point.
+    pub(crate) fn advance(&mut self, bot: &VehicleState, enemy: &VehicleState) {
+        let offset = enemy.position - bot.position;
+        match self.kind {
+            Tactic::MinMax => {
+                let d2 = offset.with_y(0.).length_squared();
+                if let Some(origin) = self.escape_from {
+                    if d2 > 4900. || (bot.position - origin).with_y(0.).length_squared() > 150. {
+                        self.escape_from = None;
+                    }
+                } else if d2 < 225. {
+                    self.escape_from = Some(bot.position);
+                }
+            }
+            Tactic::Mesh => {
+                if offset.length_squared() < 324. {
+                    self.escape_from = Some(bot.position);
+                } else if offset.length_squared() > 4900. {
+                    self.escape_from = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn drive(&self, bot: &VehicleState, enemy: &VehicleState) -> (Vec3, f32) {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+        let delta = enemy.position - bot.position;
+        let distance = delta.with_y(0.).length();
+        let speed = enemy.velocity.length();
+        // CAR +0x154 returns +0x2e0. 0x1006a369..3c9 uses twice the
+        // wheelbase and four unit loads at 0.8 g.
+        let wheels = &bot.spec.wheel_offsets;
+        let cruise =
+            (crate::vehicle::GRAVITY * 0.8 * 4. * 2. * wheels[0].distance(wheels[2])).sqrt();
+        let full = 1000.;
+        let relative = bot.velocity - enemy.velocity;
+        let time = if relative.length_squared() < 0.01 {
+            5.
+        } else {
+            (delta.dot(relative) / relative.length_squared()).clamp(0.01, 5.)
+        };
+        let lead = predict(enemy, time) - bot.position;
+        let matrix = match self.kind {
+            Tactic::Ram => 0,
+            Tactic::Gunner => 1,
+            Tactic::Brave => 2,
+            Tactic::Flee => 3,
+            Tactic::MinMax | Tactic::Mesh if self.escape_from.is_some() => {
+                return (bot.position - delta, full);
+            }
+            Tactic::MinMax => {
+                return (
+                    bot.position + lead,
+                    if (25.0..=60.).contains(&distance) {
+                        full
+                    } else {
+                        cruise
+                    },
+                );
+            }
+            Tactic::Mesh => return (enemy.position, full),
+        };
+        let band = [9., 24., 60., 200.].partition_point(|&edge| distance >= edge);
+        let own = sector(bot.yaw, bearing(delta));
+        let other = sector(enemy.yaw, bearing(-delta));
+        let action = MANEUVERS[matrix][band][8 * own + other];
+        let turn = |angle| bot.position + heading(bot.yaw + angle) * 25.;
+        let error = |v: Vec3, yaw: f32| {
+            let angle = bearing(v) - yaw;
+            if angle > std::f32::consts::PI {
+                angle - std::f32::consts::TAU
+            } else if angle < -std::f32::consts::PI {
+                angle + std::f32::consts::TAU
+            } else {
+                angle
+            }
+        };
+        match action {
+            b'0' | b'1' => (turn(-FRAC_PI_4), if action == b'0' { cruise } else { full }),
+            b'2' | b'3' => (turn(FRAC_PI_4), if action == b'2' { cruise } else { full }),
+            b'5' => (bot.position + lead, full),
+            b'6' => {
+                // 0x1001edc0 / 0x1001f1e0, velocity required to close
+                // after allowing 25 m/s for the shot.
+                let t = (delta.length() / (speed + 25.)).clamp(0.4, 1.75);
+                let required = (predict(enemy, t) - bot.position) / t;
+                let length = required.length();
+                let scale = if length > 25. {
+                    1. - 25. / length
+                } else if length < 1e-5 {
+                    1000.
+                } else {
+                    0.9 * speed / length
+                };
+                let adjusted = required * scale;
+                let v = if adjusted.dot(enemy.velocity) > 0. {
+                    adjusted
+                } else {
+                    required
+                };
+                let aim = if v.with_y(0.).length_squared() > 0. {
+                    v
+                } else {
+                    heading(bot.yaw)
+                };
+                let goal = if speed < 1. {
+                    if error(aim, bot.yaw).abs() < 0.14 {
+                        ((distance - 60.) * 0.2).max(3.)
+                    } else {
+                        cruise
+                    }
+                } else if bot.steer_axis.abs() > 0.4 {
+                    cruise
+                } else {
+                    2. + v.length()
+                };
+                (bot.position + aim, goal)
+            }
+            b'7' => {
+                let opposite = error(-delta, enemy.yaw);
+                let left = if error(delta, bot.yaw).abs() < FRAC_PI_2 {
+                    opposite > 0.
+                } else {
+                    opposite < 0.
+                };
+                (turn(if left { -FRAC_PI_4 } else { FRAC_PI_4 }), full)
+            }
+            b'a' => (turn(0.), full),
+            b'4' | b'8' => {
+                // 0x1001e5d9..823 subtracts 20 m before applying the
+                // pursuit law. 0x1001f52a overrides close aligned shots.
+                let gap = (lead.length() - 20.).max(0.);
+                let goal = if action == b'8' && distance < 24. && error(delta, bot.yaw).abs() < 0.15
+                {
+                    3.
+                } else if error(lead, bot.yaw).abs() >= 0.1 {
+                    if speed < 1. || gap >= 100. {
+                        cruise
+                    } else if bot.forward().dot(enemy.forward()) > 0.7
+                        && lead.dot(bot.forward()) < 0.
+                    {
+                        0.75 * speed + 2.
+                    } else {
+                        (speed - 5.).max(2.)
+                    }
+                } else if speed < 1. {
+                    ((gap - 1.) * 0.5).max(3.)
+                } else if gap > 150. {
+                    full
+                } else if gap < 1. {
+                    speed * 0.5 + 2.
+                } else if gap > 50. {
+                    speed + ((gap - 2.) * 0.7).max(2.)
+                } else {
+                    speed + (gap - 1.).max(2.) * 0.4
+                };
+                (bot.position + lead, goal)
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 // 0x101c8df0 computes the time of closest approach along the actual

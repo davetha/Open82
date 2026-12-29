@@ -2924,6 +2924,8 @@ fn update_driving_hud_panels_and_bars(
                         !(scripted
                             && (line.starts_with("OBJECTIVE: ")
                                 || line.starts_with("Mode switched to ")
+                                || (snap.mission_objective.is_none()
+                                    && line.starts_with("Switched vehicle to "))
                                 || (line.starts_with("Entered ") && line.ends_with(']'))))
                     })
                     .cloned()
@@ -4372,6 +4374,8 @@ mod tests {
         snap.feed
             .push("Entered a02.msa - \"Tape 2: Target Practice\" [Kill Fest]".to_string());
         snap.feed.push("Mode switched to Kill Fest".to_string());
+        snap.feed
+            .push("Switched vehicle to '69 Dover Lightning V/X".to_string());
         app.insert_resource(HudState {
             snapshot: snap,
             cam_mode: CameraMode::Chase,

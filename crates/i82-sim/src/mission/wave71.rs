@@ -91,7 +91,7 @@ fn wave71_t11_autonomous_escape() {
             let p = Vec3::from_array(rt.script.paths[3].points[index]);
             assert!(matches!(rt.actor_order("SSS7"), Some(ActorOrder::Goto(goal)) if *goal == p));
         }
-        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        sim.step(FIXED_DT, &PlayerCommand::default());
         let rt = sim.mission_runtime.as_ref().unwrap();
         if escape.is_none()
             && !matches!(rt.routes["SSS7"], Route::Path { path: 3, index, .. } if index + 1 == visited)
@@ -130,6 +130,7 @@ fn wave71_t11_autonomous_escape() {
                 assert!(escape.is_some() && rt.is_failed() && !rt.is_succeeded());
                 assert_eq!(rt.completed_objectives, BTreeSet::from([1]));
                 assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
+                let events = delayed_result(&mut sim, 4);
                 assert!(events.iter().any(|e| matches!(
                     e,
                     SimEvent::MissionResult {

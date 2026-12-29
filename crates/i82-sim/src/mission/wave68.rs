@@ -100,6 +100,7 @@ fn wave68_t11_interrogation() {
             assert_eq!(rt.globals[26], 6);
             assert_eq!(rt.threads[37].pc, 5043);
             assert_eq!(rt.completed_objectives, BTreeSet::from([1, 2]));
+            let events = delayed_result(&mut sim, 3);
             assert!(events.iter().any(|e| matches!(
                 e,
                 SimEvent::MissionResult {

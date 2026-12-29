@@ -67,7 +67,7 @@ fn wave70_t11_survivor_escape() {
             sim.vehicles[i].reset_at(*p, Quat::IDENTITY);
             waypoints += 1;
         }
-        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        sim.step(FIXED_DT, &PlayerCommand::default());
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(sim.vehicles[i].occupied && sim.vehicles[i].is_active());
         assert_eq!(rt.globals[26], 6);
@@ -90,6 +90,7 @@ fn wave70_t11_survivor_escape() {
                 assert!(waypoints > 1 && rt.is_failed() && !rt.is_succeeded());
                 assert_eq!(rt.completed_objectives, BTreeSet::from([1]));
                 assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
+                let events = delayed_result(&mut sim, 4);
                 assert!(events.iter().any(|e| matches!(
                     e,
                     SimEvent::MissionResult {

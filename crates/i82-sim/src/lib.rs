@@ -329,7 +329,7 @@ pub struct SimSession {
     pub vehicle_weapons: Vec<Vec<WeaponSlot>>,
     pub vehicle_specials: Vec<Vec<WeaponSlot>>,
     pub decoys: Vec<CountermeasureDecoy>,
-    next_decoy_id: u64,
+    next_field_id: u64,
     effects_rng: u32,
     spawn_rng: u32,
     ai_gun_rng: u32,
@@ -969,7 +969,7 @@ impl SimSession {
             vehicle_weapons,
             vehicle_specials,
             decoys: Vec::new(),
-            next_decoy_id: 1,
+            next_field_id: 1,
             effects_rng: vehicle::RETAIL_SEED,
             spawn_rng: 1,
             ai_gun_rng: 1,
@@ -1827,8 +1827,11 @@ impl SimSession {
         if !is_flare {
             decoy.step(0., &self.world, self.wind);
         }
-        decoy.id = self.next_decoy_id;
-        self.next_decoy_id += 1;
+        for v in &mut self.vehicles {
+            v.register_magma(&mut self.next_field_id);
+        }
+        decoy.id = self.next_field_id;
+        self.next_field_id += 1;
         self.decoys.push(decoy);
         self.events.push(SimEvent::CountermeasureDeployed {
             vehicle_id,
@@ -2473,6 +2476,7 @@ impl SimSession {
             ) else {
                 return;
             };
+            self.vehicles[pidx].register_magma(&mut self.next_field_id);
             self.events.push(SimEvent::VehicleHit {
                 target_id: vid,
                 attacker_id,
@@ -2512,9 +2516,9 @@ impl SimSession {
         let class = weapon_class
             .map(WeaponClass::from_slug)
             .unwrap_or(WeaponClass::Slug);
-        if let Some((_, true)) =
-            weapons::remote_hit(v, attacker_id, class, amount, &mut self.events)
-        {
+        let hit = weapons::remote_hit(v, attacker_id, class, amount, &mut self.events);
+        v.register_magma(&mut self.next_field_id);
+        if let Some((_, true)) = hit {
             // Remote hits arrive between ticks, before step clears the event queue.
             self.record_kill(target_id, Some(attacker_id));
         }
@@ -3454,28 +3458,28 @@ impl SimSession {
                     _ => ai::combat_target(veh, &vehicles_snapshot, &self.mode_runtime),
                 };
                 // setAgg changes the tactic row, not gun accuracy or damage.
-                // Apply only to direct attack orders with a known profile.
+                // Unprofiled controllers start at row 4 (0x100256ea).
                 veh.bot_tactic = match (order, bot_targets[vi], &self.mission_runtime) {
-                    (Some((ActorOrder::Attack(_), _)), Some(enemy), Some(rt))
+                    (Some((ActorOrder::Attack(_), route)), Some(enemy), Some(rt))
                         if veh.spec.locomotion == ChassisLocomotion::Wheeled =>
                     {
-                        rt.actor_aggression(
-                            veh.mission_driver.as_deref().unwrap_or(&veh.driver_name),
-                        )
-                        .or_else(|| {
-                            veh.mission_car
-                                .as_deref()
-                                .and_then(|name| rt.actor_aggression(name))
-                        })
-                        .and_then(|profile| {
-                            ai::attack_tactic(
-                                veh,
-                                enemy,
-                                profile,
-                                self.sim_time,
-                                &mut self.ai_gun_rng,
+                        let profile = rt
+                            .actor_aggression(
+                                veh.mission_driver.as_deref().unwrap_or(&veh.driver_name),
                             )
-                        })
+                            .or_else(|| {
+                                veh.mission_car
+                                    .as_deref()
+                                    .and_then(|name| rt.actor_aggression(name))
+                            });
+                        ai::attack_order(
+                            veh,
+                            enemy,
+                            profile,
+                            matches!(route, Some(mission::Route::Ram)),
+                            self.sim_time,
+                            &mut self.ai_gun_rng,
+                        )
                     }
                     _ => None,
                 };
@@ -3506,17 +3510,7 @@ impl SimSession {
                         }
                         Some((ActorOrder::Guard(pos), _)) => (Some(*pos), false),
                         Some((ActorOrder::Attack(_), _)) => {
-                            let mut goal = bot_targets[vi].map(|v| v.position);
-                            if let Some(tactic) = veh.bot_tactic {
-                                if tactic.kind == ai::Tactic::Flee {
-                                    // Approximate the escape waypoint in the existing path planner.
-                                    goal = goal.map(|p| veh.position + (veh.position - p));
-                                }
-                                if !tactic.track {
-                                    bot_targets[vi] = None;
-                                }
-                            }
-                            (goal, true)
+                            (bot_targets[vi].map(|v| v.position), true)
                         }
                         Some((
                             ActorOrder::Follow(name),
@@ -3567,6 +3561,14 @@ impl SimSession {
                             self.ai_skill,
                             tactical.then_some(dt),
                         );
+                        if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
+                            tactic.advance(veh, enemy);
+                            veh.bot_tactic = Some(tactic);
+                            if !tactic.track {
+                                bot_targets[vi] = None;
+                                bot_inputs[vi].fire = false;
+                            }
+                        }
                         if order.is_none() && !bot_inputs[vi].steer_is_analog {
                             ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
                         }
@@ -4065,6 +4067,7 @@ impl SimSession {
                 mission: self.mission_runtime.as_mut(),
                 user_scripted: self.pedestrian.script_controlled,
                 emitters: &mut self.emitters,
+                next_field_id: &mut self.next_field_id,
             },
             &self.decoys,
             &mut self.vehicles,
@@ -5125,24 +5128,20 @@ impl SimSession {
                         }
                     }
                 }
+                MissionAction::MissionAnnounced(text) => {
+                    self.events.push(SimEvent::FeedMessage(text))
+                }
                 MissionAction::MissionSuccess => {
                     self.events.push(SimEvent::MissionResult {
                         succeeded: true,
                         quip: None,
                     });
-                    self.events
-                        .push(SimEvent::FeedMessage("MISSION ACCOMPLISHED!".to_string()));
                 }
                 MissionAction::MissionFailed { quip } => {
-                    let msg = match &quip {
-                        Some(q) => format!("MISSION FAILED — {q}"),
-                        None => "MISSION FAILED".to_string(),
-                    };
                     self.events.push(SimEvent::MissionResult {
                         succeeded: false,
                         quip,
                     });
-                    self.events.push(SimEvent::FeedMessage(msg));
                 }
             }
         }

@@ -886,6 +886,8 @@ impl ThreatFlags {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MagmaField {
+    #[serde(default)]
+    registration: Option<u64>,
     id: u64,
     local: Vec3,
     age: f32,
@@ -1509,6 +1511,7 @@ impl VehicleState {
         }
         self.next_field += 1;
         self.magma_fields.push(MagmaField {
+            registration: None,
             id: self.next_field,
             local: self.rotation.inverse() * (position - self.position),
             age: 0.,
@@ -1516,13 +1519,35 @@ impl VehicleState {
         self.threats.magma_beacon_timer = 8.;
     }
 
+    pub(crate) fn register_magma(&mut self, next: &mut u64) {
+        for field in &mut self.magma_fields {
+            if field.registration.is_none() {
+                field.registration = Some(*next);
+                *next += 1;
+            }
+        }
+    }
+
     pub(crate) fn beacons(&self) -> impl Iterator<Item = (u64, Vec3)> + '_ {
-        // Timer-only snapshots predate individual fields. Zero is reserved
-        // for their single centered beacon.
-        let legacy = self.magma_fields.is_empty().then_some((0, self.position));
+        self.registered_beacons().map(|(_, id, p)| (id, p))
+    }
+
+    pub(crate) fn registered_beacons(&self) -> impl Iterator<Item = (u64, u64, Vec3)> + '_ {
+        // Timer-only snapshots predate the list. Standalone attachments
+        // are newest until a session assigns their registration order.
+        let legacy = self
+            .magma_fields
+            .is_empty()
+            .then_some((0, 0, self.position));
         self.magma_fields
             .iter()
-            .map(|f| (f.id, self.position + self.rotation * f.local))
+            .map(|f| {
+                (
+                    f.registration.unwrap_or(u64::MAX),
+                    f.id,
+                    self.position + self.rotation * f.local,
+                )
+            })
             .chain(legacy)
             .filter(|_| self.threats.magma_beacon_timer > 0.)
     }

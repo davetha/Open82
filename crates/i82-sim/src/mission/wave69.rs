@@ -63,7 +63,7 @@ fn wave69_t11_distant_ending() {
     for _ in 0..2200 {
         let before = (sim.player_position() - origin).with_y(0.).length();
         crossed |= before > 350. && sim.vehicles[i].occupied;
-        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        sim.step(FIXED_DT, &PlayerCommand::default());
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(!rt.is_failed() && rt.globals[17] != 4);
         if !phase && rt.globals[17] == 5 {
@@ -78,6 +78,7 @@ fn wave69_t11_distant_ending() {
             assert!(phase);
             assert_eq!(rt.threads[38].pc, 5116);
             assert_eq!(rt.completed_objectives, BTreeSet::from([1, 2]));
+            let events = delayed_result(&mut sim, 3);
             assert!(events.iter().any(|e| matches!(
                 e,
                 SimEvent::MissionResult {
@@ -104,7 +105,7 @@ fn wave69_t11_survivor_killed() {
     assert!(v.grounded && v.occupied && v.is_active());
     lethal_hit(&mut sim, i);
     for _ in 0..400 {
-        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        sim.step(FIXED_DT, &PlayerCommand::default());
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(sim.vehicles[i].destroyed && !rt.is_succeeded());
         if rt.is_failed() {
@@ -114,6 +115,7 @@ fn wave69_t11_survivor_killed() {
             assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
             // T11 PC 4948 selects OBX row 2.
             let quip = "You see, the point was to capture the guy.";
+            let events = delayed_result(&mut sim, 4);
             assert!(events.iter().any(
                 |e| matches!(e, SimEvent::MissionResult { succeeded: false, quip: Some(q) } if q == quip)
             ));

@@ -3135,10 +3135,15 @@ fn wave100_result_during_burn() {
         crate::weapons::ignite_vehicle(car, true, true, &mut sim.events);
         let before = car.armor;
         let events = sim.step(FIXED_DT, &Default::default());
-        assert!(events.iter().any(|e| matches!(e, crate::SimEvent::MissionResult { succeeded, .. } if *succeeded == (result == "successAll"))));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SimEvent::MissionResult { .. }))
+        );
         // VM result -> global +0x2e0 (0x100f017e). The separate
         // controller clear at 0x10026cd4 tests global +0x40.
-        sim.step(FIXED_DT, &Default::default());
+        let events = delayed_result(&mut sim, 0);
+        assert!(events.iter().any(|e| matches!(e, SimEvent::MissionResult { succeeded, .. } if *succeeded == (result == "successAll"))));
         assert!(sim.vehicles[0].script_controlled);
         let loss = before - sim.vehicles[0].armor;
         assert_eq!(loss, 4.5);
@@ -8827,4 +8832,222 @@ fn wave124_objective_rows() {
         "MISSION w124 rows {:?} {:?}",
         rt.active_objectives, rt.failure_text
     );
+}
+
+#[test]
+fn wave125_attack_orders() {
+    use crate::ai::{Tactic::*, attack_order, attack_tactic};
+    use StackCell::Int;
+    let mut sim = script123();
+    builtin123(&mut sim, "attack", &[Int(1), Int(0), Int(2)]);
+    assert!(
+        matches!(sim.mission_runtime.as_ref().unwrap().drive_order("Red"),
+        Some((ActorOrder::Attack(t),Some(Route::Ram))) if t=="Blue")
+    );
+    builtin123(&mut sim, "attack", &[Int(1), Int(0), Int(1)]);
+    assert!(matches!(
+        sim.mission_runtime.as_ref().unwrap().drive_order("Red"),
+        Some((ActorOrder::Attack(_), None))
+    ));
+    let mut bot = sim.vehicles[1].clone();
+    let enemy = &sim.vehicles[0];
+    let mut rng = 1;
+    let forced = attack_order(&bot, enemy, None, true, 1., &mut rng).unwrap();
+    assert_eq!((forced.kind, forced.until, rng), (Ram, f32::INFINITY, 1));
+    bot.bot_tactic = Some(forced);
+    let normal = attack_order(&bot, enemy, None, false, 2., &mut rng).unwrap();
+    // Profile 4. The discarded draw is 41 % 13 = 2 (MinMax), the
+    // selected draw is 18467 % 13 = 7 (Gunner), then the duration.
+    assert_eq!((normal.kind, normal.until, rng), (Gunner, 24., 415139642));
+    bot.bot_tactic = Some(normal);
+    let same = attack_order(&bot, enemy, Some(4), false, 24., &mut rng).unwrap();
+    assert_eq!((same.kind, rng), (Gunner, 415139642));
+    let flee = attack_tactic(&bot, enemy, 0, 1., &mut 10).unwrap();
+    assert_eq!((flee.kind, flee.until, flee.track), (Flee, 11., false));
+    println!(
+        "MISSION w125 orders {:?} {rng} {} {}",
+        normal.kind, normal.until, flee.until
+    );
+}
+
+#[test]
+fn wave125_driving() {
+    use crate::ai::{Tactic::*, attack_tactic, plan_drive};
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    let world = parked_session().world;
+    let origin = bot.position;
+    bot.velocity = Vec3::Z * 10.;
+    for (profile, mut seed, kind) in [
+        (0, 13, Ram),
+        (0, 1, Brave),
+        (2, 1, Gunner),
+        (0, 10, Flee),
+        (1, 1, MinMax),
+        (0, 1, Mesh),
+    ] {
+        bot.bot_tactic = None;
+        bot.prev_wheel_on_prop = [kind == Mesh; 4];
+        let mut tactic = attack_tactic(&bot, &enemy, profile, 1., &mut seed).unwrap();
+        assert_eq!(tactic.kind, kind);
+        bot.bot_tactic = Some(tactic);
+        let mut samples = Vec::new();
+        for distance in [8., 9., 23., 24., 25., 60., 61., 200.] {
+            enemy.position = origin + Vec3::Z * distance;
+            let (_, speed) = tactic.drive(&bot, &enemy);
+            let input = plan_drive(
+                &bot,
+                (Some(enemy.position), true),
+                Some(&enemy),
+                &[],
+                &world,
+                crate::AiSkill::Medium,
+                Some(FIXED_DT),
+            );
+            if distance == 8. {
+                match kind {
+                    Ram | Mesh => assert_eq!(input.throttle, 0.9999),
+                    Brave | Gunner => assert_eq!((speed, input.brake), (3., 0.9999)),
+                    Flee => assert_ne!(input.steer, 0.),
+                    MinMax => assert!(speed < 1000.),
+                }
+            }
+            if kind == MinMax {
+                assert_eq!(speed == 1000., (25.0..=60.).contains(&distance));
+            }
+            samples.push((speed.to_bits(), input.steer.to_bits()));
+        }
+        println!("MISSION w125 drive {kind:?} {samples:x?}");
+        if kind == Ram {
+            enemy.position = origin + Vec3::Z * 25.;
+            enemy.velocity = Vec3::X * 10.;
+            let (point, _) = tactic.drive(&bot, &enemy);
+            assert!((point.x - origin.x - 13.4).abs() < 0.001);
+            enemy.angular_velocity = Vec3::Y * 0.05;
+            let (arc, _) = tactic.drive(&bot, &enemy);
+            assert!(arc.z > point.z && arc.x < origin.x);
+            println!(
+                "MISSION w125 lead {:08x?}",
+                arc.to_array().map(f32::to_bits)
+            );
+            enemy.angular_velocity = Vec3::ZERO;
+            enemy.velocity = Vec3::ZERO;
+        }
+        if matches!(kind, MinMax | Mesh) {
+            let radius = if kind == Mesh { 18. } else { 15. };
+            enemy.position = origin + Vec3::Z * radius;
+            tactic.advance(&bot, &enemy);
+            assert!(tactic.drive(&bot, &enemy).0.z > origin.z);
+            enemy.position.z -= 0.01;
+            tactic.advance(&bot, &enemy);
+            enemy.position.z = origin.z + 70.;
+            tactic.advance(&bot, &enemy);
+            assert!(tactic.drive(&bot, &enemy).0.z < origin.z);
+            enemy.position.z += 0.01;
+            tactic.advance(&bot, &enemy);
+            assert!(tactic.drive(&bot, &enemy).0.z > origin.z);
+        }
+    }
+}
+
+#[test]
+fn wave125_field_order() {
+    use crate::{
+        WeaponClass,
+        weapons::{FlightState, guide_missile},
+    };
+    for flare in [true, false] {
+        for magnet_first in [true, false] {
+            let mut sim = wave107_session();
+            let origin = Vec3::splat(100.);
+            let mut p = Projectile::handgun(1, 1, origin, Vec3::Z);
+            p.class = if flare {
+                WeaponClass::IrMissile
+            } else {
+                WeaponClass::RadarMissile
+            };
+            p.velocity = Vec3::Z;
+            p.flight =
+                FlightState::launch(p.class, origin, Vec3::Z, Vec3::X, p.velocity, &sim.world);
+            let guide = |sim: &mut crate::SimSession, p: &mut Projectile| {
+                guide_missile(p, FIXED_DT, &mut sim.vehicles, &sim.decoys, &mut sim.events)
+            };
+            let magnet = origin - Vec3::Z * 300.;
+            sim.vehicles[0].position = magnet;
+            if magnet_first {
+                sim.vehicles[0].attach_magma(magnet);
+            }
+            sim.spawn_remote_decoy(1, flare, origin + Vec3::X * 150., Vec3::ZERO);
+            if !magnet_first {
+                sim.vehicles[0].attach_magma(magnet);
+            }
+            assert!(!guide(&mut sim, &mut p));
+            assert_eq!(p.flight.decoy.is_some(), magnet_first);
+            assert_eq!(p.target_vehicle_id, (!magnet_first).then_some(1));
+            assert_eq!(p.velocity.y > 0., magnet_first);
+            println!(
+                "DAMAGE w125 fields {flare} {magnet_first} {:?} {:08x?}",
+                p.target_vehicle_id,
+                p.velocity.to_array().map(f32::to_bits)
+            );
+            // The magnet has no rear-cone or owner exclusion. Move it
+            // outside scan range, then test the retained target.
+            sim.vehicles[0].position.z -= 0.01;
+            sim.decoys[0].position.x += 0.01;
+            assert!(!guide(&mut sim, &mut p));
+            assert_eq!(p.flight.decoy.is_some(), magnet_first);
+            sim.decoys.clear();
+            sim.vehicles[0].position = origin + Vec3::Z * 30.;
+            assert!(!guide(&mut sim, &mut p));
+            assert_eq!(p.target_vehicle_id, Some(1));
+            // Decoy behind the retained AFXM fails the directional test.
+            sim.spawn_remote_decoy(1, flare, origin + Vec3::Z * 10., Vec3::ZERO);
+            assert!(!guide(&mut sim, &mut p));
+            assert_eq!(p.target_vehicle_id, Some(1));
+            sim.decoys[0].position = origin + Vec3::Z * 31.;
+            assert!(!guide(&mut sim, &mut p));
+            assert!(p.flight.decoy.is_some());
+            // This new AFXM sees a decoy so does not compare distance
+            // with the earlier, nearer AFXM.
+            sim.vehicles[0].attach_magma(origin + Vec3::Z * 40.);
+            assert!(!guide(&mut sim, &mut p));
+            assert_eq!(p.target_vehicle_id, Some(1));
+            assert_eq!(p.flight.decoy, None);
+        }
+    }
+}
+
+#[test]
+fn wave125_result_deadline() {
+    use StackCell::Int;
+    let mut sim = parked_session();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.globals.push(0);
+    rt.threads.push(VmThread {
+        pc: 0,
+        bp: 0,
+        stack: vec![],
+        cond: false,
+        args: vec![],
+        finished: false,
+    });
+    rt.load_objective_rows(r#"Objective_Data { Objective: "protect" "lost" }"#);
+    builtin123(&mut sim, "successAll", &[Int(3)]);
+    builtin123(&mut sim, "failAllObj", &[Int(2), Int(1)]);
+    sim.sim_time = 2.0_f32.next_down();
+    sim.step_mission_runtime(FIXED_DT, false);
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    assert!(rt.is_failed() && !rt.is_succeeded() && !rt.result_locked());
+    assert!(sim.events.is_empty());
+    sim.sim_time = 2.;
+    sim.step_mission_runtime(FIXED_DT, false);
+    assert!(sim.mission_runtime.as_ref().unwrap().result_locked());
+    assert!(
+        matches!(sim.events.as_slice(),[SimEvent::MissionResult{succeeded:false,quip:Some(q)}] if q=="lost")
+    );
+    sim.sim_time = 3.;
+    sim.step_mission_runtime(FIXED_DT, false);
+    assert_eq!(sim.events.len(), 1);
+    println!("MISSION w125 lock {:?}", sim.events);
 }
