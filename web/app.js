@@ -3056,8 +3056,16 @@ async function startClient() {
     syncMpAi();
   }
   for (const [name, bytes] of shell.queuedOverlay.splice(0)) addOverlayFile(name, bytes);
+  if (dom.modeSelect?.value && shell.activeFlow !== "trip" && shell.activeFlow !== "training") {
+    shell.wasm?.set_game_mode?.(dom.modeSelect.value);
+  }
+  if (typeof shell.localTeam === "number") {
+    shell.wasm?.set_player_team?.(shell.localTeam);
+  }
   if (shell.pendingCustomVdf && shell.wasm?.apply_custom_vdf) {
     shell.wasm.apply_custom_vdf(shell.pendingCustomVdf);
+  } else if (shell.selectedGarageVdf && shell.wasm?.set_player_vehicle) {
+    shell.wasm.set_player_vehicle(shell.selectedGarageVdf);
   }
   shell.pushGfxOpts?.();
   pushKeybindingsToWasm();
@@ -3869,7 +3877,15 @@ function wireUi() {
     dom.legend.hidden = !dom.legend.hidden;
     dom.legendToggle.setAttribute("aria-expanded", String(!dom.legend.hidden));
   });
-  dom.arenaSelect.addEventListener("change", () => switchArena(dom.arenaSelect.value));
+  dom.arenaSelect.addEventListener("change", () => {
+    const id = dom.arenaSelect.value;
+    if (!shell.wasm && dom.ddOverlay && !dom.ddOverlay.hidden) {
+      renderArenaSelect(id);
+      if (dom.ddQuickArena) dom.ddQuickArena.value = id;
+      return;
+    }
+    switchArena(id);
+  });
   dom.modeSelect.addEventListener("change", () => {
     const mode = dom.modeSelect.value;
     shell.wasm?.set_game_mode(mode);
@@ -3931,7 +3947,7 @@ function wireUi() {
       const act = btn.dataset.ddAction;
       if (act === "resume") {
         if (!shell.wasm) {
-          const a = dom.ddQuickArena?.value || currentArenaId();
+          const a = dom.arenaSelect?.value || dom.ddQuickArena?.value || currentArenaId();
           if (!(await ensureClientStarted({ arena: a }))) return;
           if (shell.tetris && shell.wasm?.apply_custom_vdf) {
             shell.mpUsingCustomVdf = true;
