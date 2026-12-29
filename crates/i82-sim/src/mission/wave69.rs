@@ -1,5 +1,6 @@
 use super::wave64::parked_session;
 use super::wave67::{actor, lethal_hit, shot};
+use super::wave68::disable_survivor;
 use super::*;
 use crate::{
     FIXED_DT, PlayerCommand, SimSession, VehicleInput, WeaponClass, modes::GameMode, step_vehicle,
@@ -57,7 +58,7 @@ fn wave69_t11_distant_ending() {
         Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
     );
     sim.vehicles[0].velocity = Vec3::X * 15.;
-    sim.vehicles[i].internal_damage.engine = 1.;
+    disable_survivor(&mut sim.vehicles[i]);
     let mut crossed = false;
     let mut phase = false;
     for _ in 0..2200 {

@@ -3519,12 +3519,16 @@ fn update_driving_hud_images_and_radar(
             HudImageRole::ObjectiveCheck => {
                 let scripted = state.is_scripted_mission
                     || (snap.game_mode != GameMode::Race && snap.mission_objective.is_some());
+                let is_complete_banner = |text: &str| {
+                    let upper = text.to_ascii_uppercase();
+                    !upper.contains("INCOMPLETE")
+                        && (upper.contains("COMPLETE") || upper.contains("VICTORY"))
+                };
                 let completed = snap
                     .mission_objective
                     .as_deref()
-                    .is_some_and(|s| s.to_ascii_uppercase().contains("COMPLETE"))
-                    || snap.mode_banner.to_ascii_uppercase().contains("COMPLETE")
-                    || snap.mode_banner.to_ascii_uppercase().contains("VICTORY");
+                    .is_some_and(is_complete_banner)
+                    || is_complete_banner(&snap.mode_banner);
                 let handle = if completed {
                     art.obj_check_on.as_ref()
                 } else {
@@ -4641,6 +4645,23 @@ mod tests {
             }
         }
         assert!(saw_right && saw_obj_on);
+
+        // Retail simtext.txt #81 ("Mission Incomplete") must NOT trip the completed checkmark.
+        {
+            let mut st = app.world_mut().resource_mut::<HudState>();
+            st.snapshot.mission_objective = Some("Mission Incomplete".to_string());
+            st.snapshot.mode_banner.clear();
+        }
+        app.update();
+        let mut saw_incomplete_off = false;
+        for (role, node, img, _) in q.iter(app.world()) {
+            if *role == HudImageRole::ObjectiveCheck {
+                saw_incomplete_off = true;
+                assert_eq!(node.display, Display::Flex);
+                assert_eq!(img.image, off_h);
+            }
+        }
+        assert!(saw_incomplete_off);
     }
 
     #[test]

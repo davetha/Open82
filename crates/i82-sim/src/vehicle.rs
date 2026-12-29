@@ -468,9 +468,15 @@ impl VehiclePhysicsSpec {
         let (locomotion, name) = ChassisLocomotion::for_cdf(cdf_file, &cdf.chassis.name);
         let robot = locomotion == ChassisLocomotion::GiantRobot;
         let rig = cdf_file.eq_ignore_ascii_case("cxmindr2.cdf");
+        // 0x1005c930 replaces +544 outright. Fitted equipment has no
+        // second mass pass before the 100 kg floor at 0x100591d7.
         let weight_lb = vdf.weight.unwrap_or(cdf.chassis.weight);
         let mass_kg = (weight_lb * 0.454_545).max(100.0);
-        let max_armor = vdf.armor.unwrap_or(cdf.chassis.armor).max(2000) as f32;
+        // CDF initializes the pool (0x1006db00). VDF Armor adds to it
+        // (0x1005cc2d -> 0x1006db30). The seven shield names at
+        // 0x1005d11c..0x1005d232 do not include the garage Armor tile.
+        let max_armor =
+            (cdf.chassis.armor as f32 + vdf.armor.unwrap_or_default() as f32).max(2000.);
         let max_internal = cdf.chassis.internal.max(2000) as f32;
 
         let (
@@ -519,7 +525,8 @@ impl VehiclePhysicsSpec {
             }
         }
 
-        let cg_offset = pick_tier(&cdf.chassis.cg_offset, vdf.suspension, -0.14);
+        // Missing tiers retain the constructor values (0x10056906..0x100569e6).
+        let cg_offset = pick_tier(&cdf.chassis.cg_offset, vdf.suspension, 0.);
         let mut cg_local =
             (wheel_offsets[0] + wheel_offsets[1] + wheel_offsets[2] + wheel_offsets[3]) * 0.25;
         cg_local.y = (cg_local.y + cg_offset).max(0.0);
@@ -542,7 +549,6 @@ impl VehiclePhysicsSpec {
 
         let mut shields = ShieldFlags::default();
         let mut equipped_shield_ids: Vec<u8> = Vec::new();
-        let mut bonus_armor = 0.0_f32;
         for sh in &vdf.shields {
             let low = sh.name.to_ascii_lowercase();
             if low.contains("rad") {
@@ -593,9 +599,6 @@ impl VehiclePhysicsSpec {
                 if !equipped_shield_ids.contains(&6) {
                     equipped_shield_ids.push(6);
                 }
-            } else if low.contains("arm") {
-                // Exact garmor.wdf: +1500 Armor_Points even when vdf.armor is populated
-                bonus_armor += 1500.0;
             }
         }
 
@@ -640,14 +643,14 @@ impl VehiclePhysicsSpec {
             burnout: cdf.chassis.burnout.unwrap_or(1) != 0,
             coef_drag: (pick_tier(&cdf.chassis.coef_drag, vdf.engine, 0.0) * 0.1).max(0.0),
             rear_differential: rear_differential.clamp(1.5, 8.0),
-            brakes_force: pick_tier(&cdf.chassis.brakes_force, vdf.brakes, 9.0).clamp(2.0, 40.0),
+            brakes_force: pick_tier(&cdf.chassis.brakes_force, vdf.brakes, 1.0),
             tire_friction: pick_tier(&cdf.chassis.tire_friction, vdf.suspension, 2.0).max(0.2),
             tire_skid_friction: pick_tier(&cdf.chassis.tire_skid_friction, vdf.suspension, 1.0)
                 .max(0.1),
             springs: springs.clamp(0.5, 3.5),
             cg_offset,
             cg_local,
-            max_armor: max_armor + bonus_armor,
+            max_armor,
             max_internal,
             wheel_offsets,
             wheel_radius,
@@ -1030,6 +1033,9 @@ pub struct VehicleState {
     #[serde(default)]
     paint_steering: PaintSteering,
     pub grounded: bool,
+    // A body sweep may catch a car after all four wheel probes missed.
+    #[serde(skip)]
+    pub(crate) body_support_only: bool,
     pub in_water: bool,
     /// Per-wheel wake points on the water plane, valid for one physics tick.
     #[serde(skip)]
@@ -1383,6 +1389,7 @@ impl VehicleState {
             regen: None,
             paint_steering: PaintSteering::default(),
             grounded,
+            body_support_only: false,
             in_water: false,
             wheel_wakes: [None; 4],
             wake_origins: [None; 4],
@@ -1996,6 +2003,7 @@ impl VehicleState {
         self.steer_angle = 0.0;
         self.prev_wheel_comp = self.spec.rest_droops();
         self.grounded = self.spec.locomotion != ChassisLocomotion::HoverAircraft;
+        self.body_support_only = false;
         self.skidding = false;
         self.tire_audio = TireAudio::default();
         self.in_water = false;
@@ -3235,7 +3243,8 @@ fn integrate_vehicle(
             .suspension_clunk(previous_left / stroke - v.prev_wheel_comp[0] / stroke);
 
     let was_grounded = v.grounded;
-    // Exact 0x100630d8: vehicle is grounded if ANY wheel is in contact
+    // 0x10062f91..0x10063094 samples all four wheels before body correction.
+    v.body_support_only = false;
     v.grounded = wheels_on_ground > 0;
     // Skid skips a null surface (0x100652ea). RoadNoise skips all-air
     // frames (0x1006303e, 0x100653f5). Neither selects a substitute wheel.
@@ -3309,6 +3318,7 @@ fn integrate_vehicle(
 
     if v.destroyed {
         v.grounded = corner_hit;
+        v.body_support_only = corner_hit;
     }
 
     // Track airborne height independently of wheel grounding. A soft touch may
@@ -3560,6 +3570,7 @@ fn integrate_vehicle(
             if !v.destroyed {
                 v.prev_wheel_comp = droops;
             }
+            v.body_support_only = wheels_on_ground == 0;
             v.grounded = true;
         }
         for &corner in &corners[4..] {

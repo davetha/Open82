@@ -1,6 +1,7 @@
 use super::wave64::parked_session;
 use super::wave66::{deck, panel, wall};
 use super::wave67::actor;
+use super::wave68::disable_survivor;
 use super::wave68::{SPAN, crest};
 use super::wave69::{assert_released, on_bridge, survivor_session, traverse};
 use super::*;
@@ -15,7 +16,7 @@ fn wave70_t11_ground_zero_boundary() {
         let Some((mut sim, i)) = survivor_session() else {
             return;
         };
-        sim.vehicles[i].internal_damage.engine = 1.;
+        disable_survivor(&mut sim.vehicles[i]);
         for _ in 0..320 {
             sim.step(FIXED_DT, &PlayerCommand::default());
             if !sim.vehicles[i].occupied {

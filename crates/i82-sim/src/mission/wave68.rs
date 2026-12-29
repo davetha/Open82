@@ -7,6 +7,15 @@ use crate::{
     tests::load_test_session_mode,
 };
 
+// T11 PC 6000 checks combined HP and HaVIK, not the engine tier.
+// Keep the disabled engine and also cross the retail 15% threshold.
+pub(super) fn disable_survivor(car: &mut VehicleState) {
+    car.internal_damage.engine = 1.;
+    car.armor = 0.;
+    car.internal = 0.1 * (car.spec.max_internal + car.spec.max_armor);
+    assert!(car.internal > 0. && !MissionRuntime::script_drivable(car));
+}
+
 // Supply slug contacts, leaving death events, counts, the survivor
 // selection and both teleports to the unmodified startup threads.
 #[test]
@@ -32,7 +41,7 @@ fn wave68_t11_interrogation() {
             assert_eq!(rt.read_cell(36, StackCell::LocalRef(17)), 8);
             let car = &mut sim.vehicles[survivor];
             assert!(car.occupied && car.has_forward_drive());
-            car.internal_damage.engine = 1.;
+            disable_survivor(car);
             assert!(!car.has_forward_drive());
             disabled = true;
         }

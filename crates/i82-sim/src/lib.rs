@@ -3255,6 +3255,20 @@ impl SimSession {
                 .as_ref()
                 .and_then(|rt| rt.path_target(v))
                 .and_then(mission_target),
+            // 0x10024e6a..0x10024e83 passes direct follow's third argument
+            // to the weapon controller independently of the leader.
+            Some((
+                ActorOrder::Follow(_),
+                Some(mission::Route::Formation {
+                    target,
+                    mesh: false,
+                    ..
+                }),
+            )) => self
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.actor_name(target))
+                .and_then(mission_target),
             Some((ActorOrder::Sit | ActorOrder::Follow(_), _)) => None,
             _ => ai::combat_target(v, &vehicles_snapshot, &self.mode_runtime),
         };
@@ -3624,6 +3638,7 @@ impl SimSession {
                     };
                 } else {
                     let mut speed_limit = None;
+                    let mut at_follow = None;
                     let mut goal = match order {
                         Some((ActorOrder::Goto(pos), route)) => {
                             let mut point = *pos;
@@ -3647,13 +3662,15 @@ impl SimSession {
                         }
                         Some((
                             ActorOrder::Follow(name),
-                            Some(mission::Route::Formation(offset)),
+                            Some(mission::Route::Formation { offset, mesh, .. }),
                         )) => {
                             let target = vehicles_snapshot
                                 .iter()
                                 .find(|v| v.matches_actor(name) && v.is_active())
                                 .map(|v| {
-                                    let (aim, speed) = ai::formation_goal(veh, v, offset);
+                                    let (aim, speed, arrived) =
+                                        ai::pace_formation(veh, v, offset, mesh, &self.world);
+                                    at_follow = arrived;
                                     speed_limit = Some(speed);
                                     aim
                                 });
@@ -3720,6 +3737,13 @@ impl SimSession {
                         }
                         if order.is_none() && !bot_inputs[vi].steer_is_analog {
                             ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
+                        }
+                        if let (Some(arrived), Some(rt)) = (at_follow, &mut self.mission_runtime) {
+                            if arrived {
+                                rt.at_follow.insert(veh.id);
+                            } else {
+                                rt.at_follow.remove(&veh.id);
+                            }
                         }
                         if let Some(limit) = speed_limit {
                             ai::pace_route(veh, &mut bot_inputs[vi], limit);

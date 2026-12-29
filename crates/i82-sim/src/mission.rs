@@ -55,7 +55,11 @@ pub(crate) enum Route {
         speed: f32,
         intent: PathIntent,
     },
-    Formation(Vec2),
+    Formation {
+        mesh: bool,
+        offset: Vec2,
+        target: i32,
+    },
     Ram,
 }
 
@@ -243,8 +247,19 @@ pub struct MissionPresentation {
     pub animations: BTreeMap<i32, (i32, i32)>,
 }
 
+// The three controller timestamps are independent. A typed read leaves
+// the aggregate intact, even if the other type was never recorded.
+#[derive(Debug, Default, Clone)]
+struct AttackFlags {
+    shot: bool,
+    ram: bool,
+    attacked: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MissionRuntime {
+    attacks: [BTreeMap<i32, AttackFlags>; 2],
+    pub(crate) at_follow: BTreeSet<u32>,
     script: SlcScript,
     objectives: ObxObjectives,
     failure_text: Vec<String>,
@@ -342,6 +357,8 @@ impl MissionRuntime {
             presentation: MissionPresentation::default(),
             aggression: HashMap::new(),
             actor_orders: HashMap::new(),
+            attacks: Default::default(),
+            at_follow: BTreeSet::new(),
             routes: HashMap::new(),
             invincible_actors: BTreeSet::new(),
             objective_owners: HashMap::new(),
@@ -641,6 +658,23 @@ impl MissionRuntime {
         view.vehicles.iter().position(|v| v.matches_actor(name))
     }
 
+    // A dismounted character and the parked chassis have distinct handles.
+    fn predicate_car<'a>(
+        &'a self,
+        id: i32,
+        view: &'a MissionWorldView<'_>,
+    ) -> Option<&'a VehicleState> {
+        if self.pedestrians.contains_key(&id)
+            || (*view.control == ControlMode::OnFoot
+                && self.actor_name(id)?.eq_ignore_ascii_case("user"))
+        {
+            return None;
+        }
+        self.vehicle_index(id, view)
+            .map(|i| &view.vehicles[i])
+            .or_else(|| self.artillery.get(&id).map(|gun| &gun.shooter))
+    }
+
     fn vehicle_handle(&self, v: &VehicleState) -> Option<i32> {
         self.object_id(v.mission_car.as_deref()?)
     }
@@ -651,8 +685,14 @@ impl MissionRuntime {
         v.up().y <= 0. && v.velocity.length_squared() <= 1.
     }
 
+    // 0x10011100 checks the combined health and HaVIK count. The
+    // additional seat, access and mechanical tests below are for boarding.
+    fn script_drivable(v: &VehicleState) -> bool {
+        !v.destroyed && v.condition_fraction() >= 0.15 && v.havik_count() == 0
+    }
+
     fn drivable(v: &VehicleState) -> bool {
-        v.is_active() && v.condition_fraction() >= 0.15 && v.has_forward_drive()
+        v.is_active() && Self::script_drivable(v) && v.has_forward_drive()
     }
 
     fn usable(v: &VehicleState) -> bool {
@@ -1267,7 +1307,23 @@ impl MissionRuntime {
         self.player_route_cancelled = self.camera_depth > 0;
     }
 
+    // 0x10026950..0x10026cac. Rotate once per VM pass, before any
+    // thread can consume the current or preceding tick's notification.
+    fn begin_attacks(&mut self, events: &[(String, String, bool)]) {
+        self.attacks.swap(0, 1);
+        self.attacks[0].clear();
+        for (victim, _, ram) in events {
+            if let Some(id) = self.object_id(victim) {
+                let flags = self.attacks[0].entry(id).or_default();
+                flags.attacked = true;
+                flags.ram |= ram;
+                flags.shot |= !ram;
+            }
+        }
+    }
+
     pub fn step(&mut self, view: &mut MissionWorldView<'_>, dt: f32) -> Vec<MissionAction> {
+        self.begin_attacks(view.recent_attacks);
         self.player_route = None;
         // 0x1000e90b..e92c runs before the thread walk. 0x100f0136
         // accepts the first due verdict only. Earlier writes can be replaced.
@@ -2146,7 +2202,7 @@ impl MissionRuntime {
                 let offset = Vec3::new(value as f32, arg_val(2) as f32, arg_val(3) as f32) * 0.01;
                 if let Some(turret) = self.artillery.get_mut(&id) {
                     match name.as_str() {
-                        "setArtillery" => turret.enabled = value != 0 && !turret.is_dead(),
+                        "setArtillery" => turret.enabled = value != 0,
                         "setArtilleryRate" => turret.rate = scaled,
                         "setArtillerySpeed" => turret.speed = scaled,
                         "setArtillerySkill" => turret.skill = scaled,
@@ -2267,7 +2323,21 @@ impl MissionRuntime {
                     // 0x1000d2a1..0x1000d2ef loads signed local X and Z,
                     // in metres (unlike teleportOffset's centimetres).
                     let offset = Vec2::new(arg_val(4) as f32, arg_val(5) as f32);
-                    self.routes.insert(actor.clone(), Route::Formation(offset));
+                    // 0x1000d2ff chooses 0x1a vs 0x23 at command issue.
+                    let mesh = self.vehicle_index(arg_val(0), view).is_some_and(|i| {
+                        let v = &view.vehicles[i];
+                        crate::ai::nav_triangle(view.world, v.position, v.bot_nav_triangle)
+                            .is_some()
+                    });
+                    let target_id = arg_val(2);
+                    self.routes.insert(
+                        actor.clone(),
+                        Route::Formation {
+                            mesh,
+                            offset,
+                            target: target_id,
+                        },
+                    );
                     self.actor_orders.insert(actor, ActorOrder::Follow(target));
                 }
             }
@@ -2506,23 +2576,16 @@ impl MissionRuntime {
                     })
                 };
             }
-            "isAirborne" => {
-                self.threads[tidx].cond = self
-                    .vehicle_index(arg_val(0), view)
-                    .is_some_and(|i| !view.vehicles[i].grounded);
-            }
-            "isFlipped" => {
-                self.threads[tidx].cond = self
-                    .vehicle_index(arg_val(0), view)
-                    .is_some_and(|i| Self::flipped(&view.vehicles[i]));
-            }
-            "isVehicleDrivable" | "isVehicleUsable" => {
-                self.threads[tidx].cond = self.vehicle_index(arg_val(0), view).is_some_and(|i| {
-                    let car = &view.vehicles[i];
-                    if name == "isVehicleUsable" {
-                        Self::usable(car)
-                    } else {
-                        Self::drivable(car)
+            "isAirborne" | "isFlipped" | "isVehicleDrivable" | "isVehicleUsable" => {
+                self.threads[tidx].cond = self.predicate_car(arg_val(0), view).is_some_and(|car| {
+                    match name.as_str() {
+                        "isAirborne" => !car.grounded || car.body_support_only,
+                        "isFlipped" => Self::flipped(car),
+                        // CAR +0xbc reads the magnitude of the full velocity.
+                        "isVehicleUsable" => {
+                            Self::script_drivable(car) && car.velocity.length() <= 2.
+                        }
+                        _ => Self::script_drivable(car),
                     }
                 });
             }
@@ -2553,19 +2616,10 @@ impl MissionRuntime {
                 };
             }
             "isAtFollow" => {
-                let actor = self.actor_name(arg_val(0)).unwrap_or("");
-                let pos = self.resolve_actor_pos(arg_val(0), view).map(|x| x.0);
-                let target_pos = match self.actor_order(actor) {
-                    Some(ActorOrder::Follow(tgt)) => self
-                        .object_id(tgt)
-                        .and_then(|id| self.resolve_actor_pos(id, view))
-                        .map(|(p, _)| p),
-                    _ => None,
-                };
-                self.threads[tidx].cond = match (pos, target_pos) {
-                    (Some(a), Some(b)) => a.distance(b) <= 22.0,
-                    _ => false,
-                };
+                // 0x10010e30 consumes the AI result, without resampling poses.
+                let vehicle = self.vehicle_index(arg_val(0), view);
+                self.threads[tidx].cond =
+                    vehicle.is_some_and(|i| self.at_follow.remove(&view.vehicles[i].id));
             }
             "canSee" => {
                 let a = self.resolve_actor_pos(arg_val(0), view).map(|x| x.0);
@@ -2606,26 +2660,19 @@ impl MissionRuntime {
                 };
                 self.threads[tidx].cond = dead;
             }
-            "isAttacked" => {
-                let actor = self.actor_name(arg_val(0)).unwrap_or("");
-                self.threads[tidx].cond = view
-                    .recent_attacks
-                    .iter()
-                    .any(|(victim, _, _)| victim.eq_ignore_ascii_case(actor));
-            }
-            "isShot" => {
-                let actor = self.actor_name(arg_val(0)).unwrap_or("");
-                self.threads[tidx].cond = view
-                    .recent_attacks
-                    .iter()
-                    .any(|(victim, _, is_ram)| !*is_ram && victim.eq_ignore_ascii_case(actor));
-            }
-            "isRammed" => {
-                let actor = self.actor_name(arg_val(0)).unwrap_or("");
-                self.threads[tidx].cond = view
-                    .recent_attacks
-                    .iter()
-                    .any(|(victim, _, is_ram)| *is_ram && victim.eq_ignore_ascii_case(actor));
+            "isAttacked" | "isShot" | "isRammed" => {
+                let id = arg_val(0);
+                let mut hit = false;
+                for frame in &mut self.attacks {
+                    if let Some(flags) = frame.get_mut(&id) {
+                        hit |= match name.as_str() {
+                            "isShot" => std::mem::take(&mut flags.shot),
+                            "isRammed" => std::mem::take(&mut flags.ram),
+                            _ => std::mem::take(flags).attacked,
+                        };
+                    }
+                }
+                self.threads[tidx].cond = hit;
             }
             "whoAttacked" | "whoShot" | "whoRammed" => {
                 let actor = self.actor_name(arg_val(0)).unwrap_or("");

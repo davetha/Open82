@@ -477,18 +477,96 @@ pub(super) fn formation_goal(
     bot: &VehicleState,
     leader: &VehicleState,
     offset: glam::Vec2,
-) -> (Vec3, f32) {
-    // Keep lateral spacing in the leader's yaw frame even on a bank.
-    // Steer toward a point ahead of the slot, but regulate speed against
-    // the current slot so a follower cannot drive through the leader.
-    let forward = heading(leader.yaw);
-    let position = leader.position + forward * offset.y + Vec3::Y.cross(forward) * offset.x;
+    mesh: bool,
+    world: &SimWorld,
+) -> (Vec3, f32, Option<bool>) {
+    // 0x10021647..0x100219d6 rotates the local X/Z pair with the
+    // complete leader basis. A blocked mesh probe skips the direct
+    // handler entirely (0x10023baa), leaving its arrival bit alone.
+    let delta = leader.rotation * Vec3::new(offset.x, 0., offset.y);
+    let slot = leader.position + delta;
+    if mesh
+        && world
+            .solid_ray_fraction(bot.position, leader.position + delta.with_y(2.))
+            .is_some()
+    {
+        return (slot, cruise_speed(bot), None);
+    }
+    let to = slot - bot.position;
+    let distance = to.length();
+    let arrived = Some(distance < 2.5);
+    let speed = leader.velocity.length();
+    let turn = if distance < 1e-6 {
+        0.
+    } else {
+        tactical_turn(
+            crate::vehicle::heading_angle(to.dot(bot.right()), to.dot(bot.forward())),
+            crate::FIXED_DT,
+        )
+    };
+    // 0x10021a02..0x10021ed5 uses the just-written steering axis.
+    let limit = if write_turn(bot, turn).abs() < 0.4 {
+        if speed < 1. {
+            if distance < 4. {
+                0.
+            } else {
+                (distance - 1.) * 0.3
+            }
+        } else if distance > 150. {
+            1000.
+        } else if distance > 50. {
+            speed + (distance - 2.) * 0.7
+        } else {
+            speed + (distance - 1.).max(0.) * 0.4
+        }
+    } else if distance < 100. && speed > 5. {
+        if bot.forward().dot(leader.forward()) > 0.7 && to.dot(bot.forward()) < 0. {
+            return (
+                slot + leader.forward() * (4. * distance),
+                speed * 0.75,
+                arrived,
+            );
+        }
+        // Sign of time to closest approach (0x1001fe80).
+        if to.dot(bot.velocity - leader.velocity) > 0. {
+            speed - 5.
+        } else {
+            cruise_speed(bot)
+        }
+    } else {
+        cruise_speed(bot)
+    };
+    (slot, limit, arrived)
+}
+
+// The route driver steers at a point ahead of a moving vehicle. Inside
+// that lookahead, use its signed longitudinal error to avoid chasing a
+// point under the front axle. The AI arrival bit always uses the real slot.
+pub(super) fn pace_formation(
+    bot: &VehicleState,
+    leader: &VehicleState,
+    offset: glam::Vec2,
+    mesh: bool,
+    world: &SimWorld,
+) -> (Vec3, f32, Option<bool>) {
+    let (goal, limit, arrived) = formation_goal(bot, leader, offset, mesh, world);
     let velocity = leader.velocity.with_y(0.);
-    let gap = (position - bot.position).dot(forward);
-    (
-        position + velocity * 0.65,
-        (velocity.length() + gap * 0.8).max(0.),
-    )
+    let lead = velocity * 0.65;
+    let slot = leader.position + leader.rotation * Vec3::new(offset.x, 0., offset.y);
+    let to = slot - bot.position;
+    if arrived.is_some()
+        && velocity.length_squared() >= 1.
+        && to.length_squared() < lead.length_squared()
+    {
+        let gap = to.dot(heading(leader.yaw));
+        (
+            slot + lead,
+            (velocity.length() + gap * 0.8).max(0.),
+            arrived,
+        )
+    } else {
+        (goal, limit, arrived)
+    }
 }
 
 pub(super) fn pace_route(bot: &VehicleState, input: &mut VehicleInput, limit: f32) {

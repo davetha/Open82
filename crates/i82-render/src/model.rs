@@ -420,6 +420,10 @@ pub fn update_cockpit_gauge_mesh(mesh: &mut Mesh, x_left: f32, x_right: f32, fra
     }
 }
 
+fn is_chunk_node_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("H_CHUNK") || name.eq_ignore_ascii_case("H_CHUNKS")
+}
+
 pub fn should_render_node(model: &SbxModel, node_idx: usize, lod: ModelLod) -> bool {
     if model.nodes[node_idx].mesh.is_none() {
         return false;
@@ -440,8 +444,10 @@ pub fn should_render_node(model: &SbxModel, node_idx: usize, lod: ModelLod) -> b
         }
         ModelLod::Lod1 => {
             if has_anc("H_HULK")
-                || has_anc("H_CHUNK")
+                || ancestors.iter().any(|n| is_chunk_node_name(n))
                 || has_anc("H_DAMAGE")
+                || has_anc("H_DEAD")
+                || has_anc("H_DEATH")
                 || has_anc("H_ANIM")
                 || has_anc("H_VPIT")
                 || has_anc("H_POV")
@@ -478,7 +484,27 @@ pub fn should_render_node(model: &SbxModel, node_idx: usize, lod: ModelLod) -> b
             }
         }
         ModelLod::VpitHood => (has_anc("H_VPIT") || has_anc("H_POV")) && !has_anc("H_COLL"),
-        ModelLod::Dead => has_anc("H_DEAD"),
+        ModelLod::Dead => {
+            if !has_anc("H_DEAD") {
+                return false;
+            }
+            let has_dead_lod1 = model.find_node("H_LOD1ALT").is_some()
+                || model.nodes.iter().enumerate().any(|(i, n)| {
+                    n.name.eq_ignore_ascii_case("H_LOD1")
+                        && ancestor_names(model, i)
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case("H_DEAD"))
+                });
+            if has_dead_lod1
+                && (has_anc("H_LOD2")
+                    || has_anc("H_LOD3")
+                    || has_anc("H_LOD2ALT")
+                    || has_anc("H_LOD3ALT"))
+            {
+                return false;
+            }
+            true
+        }
         ModelLod::All => !has_anc("H_COLL") && !has_anc("H_LIGHTS") && !has_anc("H_LGTC"),
         ModelLod::WeaponInternal => {
             if has_anc("H_COLL") || has_anc("H_LIGHTS") || has_anc("H_LGTC") {
@@ -3683,7 +3709,7 @@ pub fn spawn_vehicle_chunks(
             continue;
         };
         let ancestors = ancestor_names(&model, node_idx);
-        if !ancestors.iter().any(|n| n.eq_ignore_ascii_case("H_CHUNK")) {
+        if !ancestors.iter().any(|n| is_chunk_node_name(n)) {
             continue;
         }
         let world_tf = safe_transform_from_mat4(car_mat * model.world_transform(node_idx));
@@ -4029,6 +4055,52 @@ mod tests {
         assert!(
             !kept.iter().any(|n| n.eq_ignore_ascii_case("TowerBase")),
             "H_DEAD should exclude intact H_LOD1 TowerBase, got {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_vctlr1_excludes_h_chunks_from_intact_lod1() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("a_vctlr1.sbx").unwrap()).unwrap();
+        let kept: Vec<&str> = (0..model.nodes.len())
+            .filter(|&i| should_render_node(&model, i, ModelLod::Lod1))
+            .map(|i| model.nodes[i].name.as_str())
+            .collect();
+        assert!(
+            kept.iter().any(|n| n.eq_ignore_ascii_case("HG1_BLD1_1")),
+            "expected intact HG1_BLD1_1 in a_vctlr1 Lod1, got {kept:?}"
+        );
+        assert!(
+            !kept.iter().any(|n| n.eq_ignore_ascii_case("cube1")),
+            "a_vctlr1 Lod1 must exclude H_CHUNKS debris cube1..cube4, got {kept:?}"
+        );
+        assert!(is_chunk_node_name("H_CHUNK"));
+        assert!(is_chunk_node_name("H_CHUNKS"));
+    }
+
+    #[test]
+    fn a_vslip1_dead_lod_excludes_h_lod3alt_when_h_lod1alt_exists() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("a_vslip1.sbx").unwrap()).unwrap();
+        let kept: Vec<&str> = (0..model.nodes.len())
+            .filter(|&i| should_render_node(&model, i, ModelLod::Dead))
+            .map(|i| model.nodes[i].name.as_str())
+            .collect();
+        assert!(
+            kept.iter().any(|n| n.eq_ignore_ascii_case("HT1ABLD1")),
+            "expected high-LOD H_LOD1ALT ruin HT1ABLD1 in a_vslip1 Dead LOD, got {kept:?}"
+        );
+        assert!(
+            !kept.iter().any(|n| n.eq_ignore_ascii_case("HT3ABLD1")),
+            "a_vslip1 Dead LOD must not stack low-LOD H_LOD3ALT HT3ABLD1 on top of H_LOD1ALT, got {kept:?}"
         );
     }
 

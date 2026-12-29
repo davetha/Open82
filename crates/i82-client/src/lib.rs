@@ -7971,9 +7971,38 @@ pub fn sync_bunker_visuals_system(
     }
 }
 
+/// Retail `setAnimation` (`0x1000df0f` -> `0x1010e180`): resolve `(clip_index, looping)` for a
+/// mission actor animation pair stored in `MissionPresentation::animations`.
+/// Negative or out-of-range clip indices return `None`.
+pub fn resolve_mission_actor_animation_clip(
+    presentation: Option<&i82_sim::mission::MissionPresentation>,
+    actor_id: i32,
+    clip_count: usize,
+) -> Option<(usize, bool)> {
+    let &(clip_raw, flags) = presentation?.animations.get(&actor_id)?;
+    let clip_idx = usize::try_from(clip_raw).ok()?;
+    if clip_idx >= clip_count {
+        return None;
+    }
+    // Retail mode 0 loops; non-zero flags (e.g. one-shot / reverse) clamp at clip bounds.
+    Some((clip_idx, flags == 0))
+}
+
+#[allow(clippy::type_complexity)]
 pub fn sync_mission_actors_system(
+    time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
     mut actors_q: Query<(&MissionActorVisual, &mut Visibility)>,
+    vehicles_q: Query<(Entity, &SimVehicleVisual)>,
+    mut anim_q: Query<
+        (&SbxAnimatedNode, &mut Transform),
+        (
+            Without<AmbientPropAnimNode>,
+            Without<GateAnimNode>,
+            Without<SwitchAnimNode>,
+            Without<VehiclePovHandgunRig>,
+        ),
+    >,
 ) {
     let Some(sim_res) = active_sim else {
         return;
@@ -7990,6 +8019,32 @@ pub fn sync_mission_actors_system(
         if *vis != desired {
             *vis = desired;
         }
+    }
+    if rt.presentation.animations.is_empty() {
+        return;
+    }
+    let t = time.elapsed_secs();
+    for (anim, mut tf) in &mut anim_q {
+        let Ok((_, vv)) = vehicles_q.get(anim.rig_root) else {
+            continue;
+        };
+        let Some((clip_idx, looping)) = resolve_mission_actor_animation_clip(
+            Some(&rt.presentation),
+            vv.vehicle_id as i32,
+            anim.clips.len(),
+        ) else {
+            continue;
+        };
+        let Some(clip) = anim.clips.get(clip_idx) else {
+            continue;
+        };
+        let target = if looping {
+            sample_sbx_clip(clip, t, anim.base_transform)
+        } else {
+            let dur = clip.duration.max(1e-4);
+            sample_sbx_clip_clamped(clip, (t / dur).clamp(0.0, 1.0), anim.base_transform)
+        };
+        *tf = target;
     }
 }
 
@@ -16295,6 +16350,35 @@ Vehicle_Data {
             (resolve_camera_fov_rad_for_aspect(true, Some(0.0), aspect) - 75.0_f32.to_radians())
                 .abs()
                 < 1e-5
+        );
+    }
+
+    #[test]
+    fn wave140_mission_actor_animation_resolution() {
+        let mut pres = i82_sim::mission::MissionPresentation::default();
+        assert_eq!(
+            resolve_mission_actor_animation_clip(Some(&pres), 7, 3),
+            None
+        );
+        pres.animations.insert(7, (1, 0));
+        assert_eq!(
+            resolve_mission_actor_animation_clip(Some(&pres), 7, 3),
+            Some((1, true))
+        );
+        pres.animations.insert(7, (2, 1));
+        assert_eq!(
+            resolve_mission_actor_animation_clip(Some(&pres), 7, 3),
+            Some((2, false))
+        );
+        pres.animations.insert(7, (5, 0));
+        assert_eq!(
+            resolve_mission_actor_animation_clip(Some(&pres), 7, 3),
+            None
+        );
+        pres.animations.insert(7, (-1, 0));
+        assert_eq!(
+            resolve_mission_actor_animation_clip(Some(&pres), 7, 3),
+            None
         );
     }
 }

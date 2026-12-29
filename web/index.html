@@ -189,10 +189,17 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   flex: 1;
   display: flex;
   flex-direction: column;
-  padding: 16px 20px 12px;
+  padding: 14px 20px 7px;
   background-size: 100% 100%;
   background-repeat: no-repeat;
   min-height: 0;
+}
+/* Retail sub-windows (svcwbg01 561x504, smplbybg 656x465, sopwnbg1 444x425, sgvcrp01 561x504, stropbg1 426x303)
+   sit inside the upper screen bay of smannbg.rim (800x600) so the DynaDyne 8200 logo & 4 hardware key sockets
+   stay seamlessly exposed along the bottom 94px on every screen. */
+.dd-screen:not(#dd-screen-main) {
+  background-position: center 12px;
+  background-size: calc(100% - 36px) calc(100% - 108px);
 }
 .dd-screen[hidden] { display: none; }
 .dd-escmenu-bar {
@@ -216,31 +223,43 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   text-overflow: ellipsis;
 }
 .dd-escmenu-btn {
-  height: 24px;
-  padding: 0 10px;
-  font: 700 11px var(--display);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  border-radius: 2px;
-  border: 1px solid #4d789f;
-  background: #142130;
-  color: #edf2f7;
+  height: 22px;
+  min-width: 112px;
+  padding: 0 12px;
+  font: italic 700 11px/22px Arial, "Helvetica Neue", sans-serif;
+  letter-spacing: 0.03em;
+  border: none;
+  border-radius: 0;
+  background-color: #000;
+  background-image: var(--dd-smallbtn-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  color: #bebebe;
+  text-shadow: 0 1px 2px #000;
   cursor: pointer;
 }
-.dd-escmenu-btn:hover { border-color: var(--amber); color: #fff6cf; }
-.dd-escmenu-btn.is-primary { background: #1d4d2c; border-color: #4be270; color: #eaffef; }
-.dd-escmenu-btn.is-warn { background: #4d2a16; border-color: #f08a24; color: #fff1dc; }
+.dd-escmenu-btn:hover {
+  background-image: var(--dd-smallbtn-hover, var(--dd-smallbtn-bg, none));
+  color: #fff6cf;
+}
+.dd-escmenu-btn:active {
+  background-image: var(--dd-smallbtn-active, var(--dd-smallbtn-bg, none));
+}
+.dd-escmenu-btn.is-primary { color: #7dff8b; }
+.dd-escmenu-btn.is-warn { color: #ffd085; }
 .dd-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 10px;
   padding: 5px 12px;
   background: rgba(6, 12, 18, 0.88);
   border: 1px solid #3f6e96;
   color: #f6d574;
-  font: 700 14px var(--display);
-  letter-spacing: 0.14em;
+  font: 700 13px var(--display);
+  letter-spacing: 0.12em;
   text-transform: uppercase;
 }
 .dd-header small { color: #6ce890; font: 600 11px var(--mono); letter-spacing: 0.08em; }
@@ -259,78 +278,119 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 .dd-pushbtn {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: auto;
-  padding: 8px 10px;
-  background-color: #131922;
+  gap: 6px;
+  height: 33px;
+  min-height: 33px;
+  padding: 0 10px 0 42px;
+  background-color: transparent;
   background-image: var(--dd-pushbtn-bg, linear-gradient(180deg, #1d2531 0%, #0d121a 100%));
   background-size: 100% 100%;
   background-repeat: no-repeat;
-  border: 1px solid #3f5369;
-  border-radius: 3px;
-  color: #edf2f7;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
-  font: 700 12.5px var(--display);
-  letter-spacing: 0.06em;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  color: #c8cdd4;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+  font: italic 700 11.5px Arial, "Helvetica Neue", sans-serif;
+  letter-spacing: 0.02em;
   text-align: left;
   min-width: 0;
 }
-.dd-pushbtn::before {
-  content: "";
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: #3d1414;
-  border: 1px solid #8a2c2c;
-  flex: none;
-}
 .dd-pushbtn:hover, .dd-pushbtn.active {
-  border-color: var(--amber);
-  color: #fff6cf;
+  color: #fff3c4;
   background-image: var(--dd-pushbtn-hover, linear-gradient(180deg, #273242 0%, #111824 100%));
 }
 .dd-pushbtn:active {
+  color: #ffffff;
   background-image: var(--dd-pushbtn-active, linear-gradient(180deg, #141a23 0%, #090d13 100%));
 }
-.dd-pushbtn:hover::before, .dd-pushbtn.active::before { background: #ff3828; box-shadow: 0 0 10px #ff3828; }
-.dd-pushbtn small { margin-left: auto; color: var(--muted); font: 500 9.5px var(--mono); white-space: nowrap; }
+.dd-pushbtn small { margin-left: auto; color: #8c98a6; font: 600 8px var(--mono); font-style: normal; opacity: 0.8; white-space: nowrap; }
+.dd-pushbtn:hover small, .dd-pushbtn.active small { color: #d8cfa6; opacity: 1; }
 
+/* Retail i82.ldl 800x600 DynaDyne 8200 hardware keys:
+   4x 104x67 glowing push-buttons (x=214,334,452,572 y=527) with labels directly above (y=512).
+   snapped directly into smannbg.rim's permanent bottom hardware sockets on every screen. */
 .dd-keys {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  margin-top: 10px;
-  padding: 0 36px;
+  gap: 2.1%;
+  margin-top: 4px;
+  padding: 0 14% 0 25.75%;
+  flex: none;
 }
 .dd-key {
-  height: 40px;
-  border-radius: 4px;
-  border: 2px solid rgba(255, 255, 255, 0.28);
-  font: 700 13px var(--display);
-  letter-spacing: 0.12em;
-  color: #fff;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
-  background-size: 100% 100%;
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  height: 94px;
+  padding: 0 2px 77px;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  background-position: center bottom;
+  background-size: 100% 77px;
   background-repeat: no-repeat;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+  box-shadow: none;
+  font: italic 700 11px/16px Arial, "Helvetica Neue", sans-serif;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #d4dce6;
+  text-shadow: 0 1px 2px #000, 0 0 4px rgba(0, 0, 0, 0.95);
+  white-space: nowrap;
+  overflow: visible;
 }
-.dd-key:hover { filter: brightness(1.07); }
-.dd-key:active { transform: translateY(1px); }
-.dd-key-red { background-color: #a61e1c; background-image: var(--dd-key-red-bg, none); border-color: #e2534d; }
+.dd-key:hover { color: #ffffff; }
+.dd-key:active { color: #fff6cf; }
+.dd-key-red { background-image: var(--dd-key-red-bg, linear-gradient(180deg, #b8201e, #6e0f0e)); }
 .dd-key-red:hover { background-image: var(--dd-key-red-hover, var(--dd-key-red-bg, none)); }
 .dd-key-red:active { background-image: var(--dd-key-red-active, var(--dd-key-red-bg, none)); }
-.dd-key-orange { background-color: #c45f12; background-image: var(--dd-key-orange-bg, none); border-color: #f39a3e; }
+.dd-key-orange { background-image: var(--dd-key-orange-bg, linear-gradient(180deg, #d66914, #823908)); }
 .dd-key-orange:hover { background-image: var(--dd-key-orange-hover, var(--dd-key-orange-bg, none)); }
 .dd-key-orange:active { background-image: var(--dd-key-orange-active, var(--dd-key-orange-bg, none)); }
-.dd-key-blue { background-color: #195b9c; background-image: var(--dd-key-blue-bg, none); border-color: #4ea5f2; }
+.dd-key-blue { background-image: var(--dd-key-blue-bg, linear-gradient(180deg, #1d66b0, #0d3663)); }
 .dd-key-blue:hover { background-image: var(--dd-key-blue-hover, var(--dd-key-blue-bg, none)); }
 .dd-key-blue:active { background-image: var(--dd-key-blue-active, var(--dd-key-blue-bg, none)); }
-.dd-key-green { background-color: #1d7f36; background-image: var(--dd-key-green-bg, none); border-color: #4be270; }
+.dd-key-green { background-image: var(--dd-key-green-bg, linear-gradient(180deg, #218f3e, #0e4a1e)); }
 .dd-key-green:hover { background-image: var(--dd-key-green-hover, var(--dd-key-green-bg, none)); }
 .dd-key-green:active { background-image: var(--dd-key-green-active, var(--dd-key-green-bg, none)); }
 
-.dd-main-grid { flex: 1; display: grid; grid-template-columns: 356px 1fr; gap: 14px; min-height: 0; }
-.dd-splash-col { background-size: 100% 100%; background-repeat: no-repeat; padding: 14px; }
+/* Retail ssbnm11/12/13.rim green CRT beveled button sprite for secondary shell actions */
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain) {
+  border: none;
+  border-radius: 0;
+  background-color: #000;
+  background-image: var(--dd-smallbtn-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  color: #bebebe;
+  font: italic 700 10.5px Arial, "Helvetica Neue", sans-serif;
+  letter-spacing: 0.03em;
+  text-shadow: 0 1px 2px #000;
+  padding: 0 10px;
+}
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain):hover:not(:disabled) {
+  background-image: var(--dd-smallbtn-hover, var(--dd-smallbtn-bg, none));
+  color: #fff6cf;
+}
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain):active:not(:disabled),
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain):disabled {
+  background-image: var(--dd-smallbtn-active, var(--dd-smallbtn-bg, none));
+}
+
+.dd-main-grid { flex: 1; display: grid; grid-template-columns: 312px 1fr; gap: 14px; min-height: 0; }
+.dd-splash-col {
+  background-color: transparent;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  border: none;
+  border-radius: 0;
+  padding: 30px 28px 26px;
+  gap: 3px;
+}
 .dd-main-right { display: grid; grid-template-rows: 1fr auto; gap: 10px; min-height: 0; }
 .dd-hero-art {
   position: relative;
@@ -552,29 +612,36 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 }
 .dd-roster-veh { margin-left: auto; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .dd-mp-stage-btn {
-  height: 21px;
-  padding: 0 7px;
-  font: 700 10px var(--mono);
-  letter-spacing: 0.04em;
-  border: 1px solid #3f6e96;
-  background: #102030;
-  color: #dcebf8;
+  height: 20px;
+  min-width: 78px;
+  padding: 0 10px;
+  font: italic 700 10px/20px Arial, "Helvetica Neue", sans-serif;
+  letter-spacing: 0.03em;
+  border: none;
+  border-radius: 0;
+  background-color: #000;
+  background-image: var(--dd-smallbtn-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  color: #bebebe;
+  text-shadow: 0 1px 2px #000;
+}
+.dd-mp-stage-btn:hover:not(:disabled) {
+  background-image: var(--dd-smallbtn-hover, var(--dd-smallbtn-bg, none));
+  color: #fff6cf;
 }
 .dd-mp-stage-btn.is-ready {
-  border-color: #4be270;
-  background: rgba(29, 127, 54, 0.85);
-  color: #f0fff4;
+  background-image: var(--dd-smallbtn-hover, var(--dd-smallbtn-bg, none));
+  color: #6eff88;
 }
 .dd-mp-launch-btn {
-  border-color: #f39a3e;
-  background: rgba(196, 95, 18, 0.85);
-  color: #fff6e6;
+  color: #ffd085;
 }
 .dd-mp-stage-btn:disabled {
-  opacity: 0.48;
-  border-color: #2f4357;
-  background: #0d141d;
-  color: #7c8da0;
+  background-image: var(--dd-smallbtn-active, var(--dd-smallbtn-bg, none));
+  color: #806969;
+  opacity: 0.72;
 }
 .team-badge {
   display: inline-flex;
@@ -709,29 +776,29 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 .tg-left { display: grid; grid-template-columns: 92px 1fr; gap: 6px; min-height: 0; }
 .tg-tabs { display: flex; flex-direction: column; gap: 6px; }
 .tg-tab-btn {
-  height: 54px;
-  padding: 6px;
-  font: 700 11px var(--display);
-  letter-spacing: 0.08em;
-  background-color: #121c28;
+  height: 44px;
+  padding: 0 6px 0 24px;
+  font: italic 700 11px/1.15 Arial, "Helvetica Neue", sans-serif;
+  letter-spacing: 0.03em;
+  background-color: transparent;
   background-image: var(--dd-tab-bg, linear-gradient(180deg, #1b2838 0%, #0d1520 100%));
   background-size: 100% 100%;
   background-repeat: no-repeat;
-  border: 1px solid #3b5875;
-  color: #cfe0f2;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  color: #c4ccd4;
+  text-align: left;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
   white-space: normal;
-  line-height: 1.2;
 }
 .tg-tab-btn:hover {
-  border-color: var(--amber);
   background-image: var(--dd-tab-hover, linear-gradient(180deg, #27394f 0%, #13202f 100%));
+  color: #fff4c2;
 }
 .tg-tab-btn.active, .tg-tab-btn:active {
-  border-color: var(--amber);
   background-image: var(--dd-tab-active, linear-gradient(180deg, #324a62 0%, #172736 100%));
-  color: #fff5cc;
-  box-shadow: inset 3px 0 0 var(--amber);
+  color: #ffffff;
 }
 .tg-parts-scroll { overflow: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px; }
 .tg-part-item {
@@ -1262,10 +1329,11 @@ body.touch-hud-active .ingame-chat {
   .dd-splash-col { padding: 8px; }
   .dd-hero-art { gap: 8px; background-size: cover; background-position: center; }
   .dd-hero-card { width: 100%; }
-  .dd-pushbtn { height: auto; min-height: 42px; padding: 6px 10px; gap: 6px; font-size: 12.5px; }
-  .dd-pushbtn small { font-size: 8.5px; }
-  .dd-keys { grid-template-columns: repeat(2, 1fr); gap: 6px; padding: 0; margin-top: 4px; }
-  .dd-key { height: auto; min-height: 42px; padding: 6px 8px; font-size: 11.5px; letter-spacing: 0.06em; }
+  .dd-screen:not(#dd-screen-main) { background-position: center top; background-size: 100% 100%; }
+  .dd-pushbtn { height: 36px; min-height: 36px; padding: 0 10px 0 38px; gap: 6px; font-size: 11.5px; }
+  .dd-pushbtn small { font-size: 8px; }
+  .dd-keys { grid-template-columns: repeat(2, 1fr); gap: 8px; padding: 0; margin-top: 4px; }
+  .dd-key { height: 74px; padding: 0 2px 58px; background-size: 100% 58px; font-size: 10.5px; letter-spacing: 0.03em; }
   .dd-result-keys { grid-template-columns: 1fr; padding: 0; }
   .rp-preview-img { width: 180px; height: 180px; }
   .tc-top-strip { max-width: calc(100vw - 140px); }
@@ -1478,7 +1546,7 @@ body.touch-hud-active .ingame-chat {
               <button class="dd-pushbtn" data-dd-nav="mp">Multiplayer (V-Net) <small>ROOMS + CHAT</small></button>
               <button class="dd-pushbtn" data-dd-nav="garage">Customize Car <small>TETRIS GRID</small></button>
               <button class="dd-pushbtn" data-dd-nav="chassis">Purchase Chassis <small>33 CARS / 239 VARIANTS</small></button>
-              <button class="dd-pushbtn" data-dd-nav="lost" style="border-color:rgba(255,190,59,0.55);color:#ffe299;">Lost Features Mod <small>UFO / ROBOT / VAULT</small></button>
+              <button class="dd-pushbtn" data-dd-nav="lost" style="color:#ffe299;">Lost Features Mod <small>UFO / ROBOT / VAULT</small></button>
               <button class="dd-pushbtn" data-dd-nav="options">Options &amp; Controls <small>AUDIO / KEYS</small></button>
               <button class="dd-pushbtn" data-dd-nav="credits">Credits <small>INTERSTATE '82 TEAM</small></button>
               <button class="dd-pushbtn" data-dd-action="pick-folder">Load Custom Local Dir <small>MODS</small></button>
@@ -1983,9 +2051,9 @@ body.touch-hud-active .ingame-chat {
           </div>
           <div class="dd-keys">
             <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
-            <button class="dd-key dd-key-orange" data-dd-action="open-lost-bike-garage">Cut Bike &amp; Boss Garage</button>
-            <button class="dd-key dd-key-blue" data-dd-nav="instant">Standard Instant Action</button>
-            <button class="dd-key dd-key-green" data-dd-action="launch-lost">Launch Lost Features!</button>
+            <button class="dd-key dd-key-orange" data-dd-action="open-lost-bike-garage">Cut Bike Garage</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="instant">Standard Action</button>
+            <button class="dd-key dd-key-green" data-dd-action="launch-lost">Launch Vault!</button>
           </div>
         </section>
 

@@ -11898,3 +11898,347 @@ fn wave139_controls() {
         );
     }
 }
+
+#[test]
+fn wave140_vehicle_predicates() {
+    use StackCell::Int;
+    let mut sim = script123();
+    let car = &mut sim.vehicles[1];
+    car.occupied = true;
+    car.carjack_allowed = false;
+    car.internal_damage.engine = 1.;
+    car.spec.max_armor = 12_500.;
+    car.spec.max_internal = 7_500.;
+    car.armor = 0.;
+    car.internal = 3_000.;
+    car.rotation = Quat::from_rotation_z(std::f32::consts::PI);
+    let mut rows = Vec::new();
+    for speed in [1., 1_f32.next_up(), 2., 2_f32.next_up()] {
+        sim.vehicles[1].velocity = Vec3::Y * speed;
+        let row = ["isVehicleDrivable", "isVehicleUsable", "isFlipped"]
+            .map(|name| builtin123(&mut sim, name, &[Int(1)]).0);
+        assert_eq!(row, [true, speed <= 2., speed <= 1.]);
+        rows.push(row);
+    }
+    sim.vehicles[1].internal = 2999.;
+    assert!(!builtin123(&mut sim, "isVehicleDrivable", &[Int(1)]).0);
+    sim.vehicles[1].internal = 3000.;
+    sim.vehicles[1].attach_havik();
+    assert!(!builtin123(&mut sim, "isVehicleDrivable", &[Int(1)]).0);
+    sim.vehicles[1].clear_threats();
+    assert!(builtin123(&mut sim, "isVehicleDrivable", &[Int(1)]).0);
+    sim.vehicles[1].destroyed = true;
+    assert!(!builtin123(&mut sim, "isVehicleDrivable", &[Int(1)]).0);
+    println!("MISSION w140 vehicle {rows:?}");
+}
+
+#[test]
+fn wave140_attack_reads() {
+    use StackCell::Int;
+    let mut sim = script123();
+    let events = [
+        ("red".to_owned(), "Blue".to_owned(), false),
+        ("Red".to_owned(), "Sky".to_owned(), true),
+        ("Rose".to_owned(), "Blue".to_owned(), false),
+    ];
+    let read = |sim: &mut crate::SimSession, name, id| builtin123(sim, name, &[Int(id)]).0;
+    let mut rows = Vec::new();
+    for age in 0..=2 {
+        let rt = sim.mission_runtime.as_mut().unwrap();
+        rt.begin_attacks(&events);
+        for _ in 0..age {
+            rt.begin_attacks(&[]);
+        }
+        let hits = ["isShot", "isShot", "isRammed", "isAttacked", "isAttacked"]
+            .map(|name| read(&mut sim, name, 1));
+        assert_eq!(hits, [age < 2, false, age < 2, age < 2, false]);
+        assert_eq!(read(&mut sim, "isAttacked", 3), age < 2);
+        assert!(!read(&mut sim, "isShot", 3));
+        rows.push(hits);
+    }
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.begin_attacks(&events);
+    rt.begin_attacks(&events);
+    assert!(read(&mut sim, "isAttacked", 1));
+    assert!(!read(&mut sim, "isRammed", 1));
+    assert!(!read(&mut sim, "isShot", 1));
+    println!("MISSION w140 attacks {rows:?}");
+}
+
+#[test]
+fn wave140_follow() {
+    use StackCell::Int;
+    let mut sim = script123();
+    sim.bots_enabled = true;
+    sim.vehicle_weapons = vec![vec![]; 4];
+    sim.vehicle_specials = vec![vec![]; 4];
+    sim.vehicles[0].rotation = Quat::from_rotation_x(0.5);
+    let offset = Vec2::new(-5., -30.);
+    let slot = sim.vehicles[0].position + sim.vehicles[0].rotation * Vec3::new(-5., 0., -30.);
+    sim.vehicles[2].position.x += 40.;
+    sim.vehicles[3].position.x -= 40.;
+    builtin123(
+        &mut sim,
+        "follow",
+        &[Int(1), Int(0), Int(2), Int(1), Int(-5), Int(-30)],
+    );
+    let mut results = Vec::new();
+    for distance in [0., 2.49, 2.5, 3.] {
+        sim.vehicles[1].position = slot + Vec3::Y * distance;
+        let (aim, _, arrived) = crate::ai::formation_goal(
+            &sim.vehicles[1],
+            &sim.vehicles[0],
+            offset,
+            false,
+            &sim.world,
+        );
+        assert!(aim.distance(slot) < 0.0001);
+        assert_eq!(arrived, Some(distance < 2.5));
+        results.push(arrived);
+    }
+    sim.vehicles[1].position = slot;
+    assert!(!builtin123(&mut sim, "isAtFollow", &[Int(1)]).0);
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    sim.vehicles[1].position.x += 50.;
+    assert!(builtin123(&mut sim, "isAtFollow", &[Int(1)]).0);
+    assert!(!builtin123(&mut sim, "isAtFollow", &[Int(1)]).0);
+    assert!(
+        matches!(sim.mission_runtime.as_ref().unwrap().vehicle_order(&sim.vehicles[1]),
+        Some((ActorOrder::Follow(name), Some(Route::Formation { target: 2, .. }))) if name == "Blue")
+    );
+    let mut leader = sim.vehicles[0].clone();
+    leader.position = Vec3::ZERO;
+    leader.rotation = Quat::IDENTITY;
+    let mut bot = leader.clone();
+    bot.steer_axis = 0.;
+    let mut limits = Vec::new();
+    for (speed, gap, expected) in [
+        (0., 3., 0.),
+        (0., 4., 0.9),
+        (10., 1., 10.),
+        (10., 50., 29.6),
+        (10., 51., 44.3),
+        (10., 150., 113.6),
+        (10., 151., 1000.),
+        (10., -5., 7.5),
+    ] {
+        leader.velocity = Vec3::Z * speed;
+        bot.position = -Vec3::Z * gap;
+        let (aim, limit, _) =
+            crate::ai::formation_goal(&bot, &leader, Vec2::ZERO, false, &sim.world);
+        assert!((limit - expected).abs() < 0.0001, "{speed} {gap} {limit}");
+        assert_eq!(aim.z, if gap < 0. { 20. } else { 0. });
+        limits.push(limit.to_bits());
+    }
+    println!(
+        "MISSION w140 follow {results:?} {limits:08x?} {:08x?}",
+        slot.to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn wave140_commands() {
+    use StackCell::Int;
+    let mut sim = script123();
+    for id in [1, 3] {
+        builtin123(&mut sim, "attack", &[Int(id), Int(0), Int(2)]);
+    }
+    for cond in [false, true] {
+        sim.mission_runtime.as_mut().unwrap().threads[0].cond = cond;
+        for name in ["setMaxAttackers", "setHeliHeight"] {
+            assert_eq!(builtin123(&mut sim, name, &[Int(0), Int(1)]).0, cond);
+        }
+    }
+    builtin123(&mut sim, "setAnimation", &[Int(1), Int(-3), Int(27)]);
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    assert_eq!(rt.presentation.animations[&1], (-3, 27));
+    for name in ["Red", "Rose"] {
+        assert!(matches!(rt.actor_order(name), Some(ActorOrder::Attack(t)) if t == "Blue"));
+    }
+    let Some(trip) =
+        crate::tests::load_test_session_mode("t14", crate::modes::GameMode::KillFest, true)
+    else {
+        return;
+    };
+    let mut gun = trip
+        .mission_runtime
+        .unwrap()
+        .artillery("t01")
+        .unwrap()
+        .clone();
+    gun.shooter.destroyed = true;
+    sim.mission_runtime
+        .as_mut()
+        .unwrap()
+        .artillery
+        .insert(1, gun);
+    for (name, n) in [
+        ("setArtillery", -1),
+        ("setArtillerySpeed", 7),
+        ("setArtilleryRate", -2),
+    ] {
+        builtin123(&mut sim, name, &[Int(1), Int(n)]);
+    }
+    builtin123(
+        &mut sim,
+        "setArtilleryOffset",
+        &[Int(1), Int(-125), Int(250), Int(75)],
+    );
+    let gun = &sim.mission_runtime.as_ref().unwrap().artillery[&1];
+    assert!(gun.enabled && gun.is_dead());
+    assert_eq!((gun.speed, gun.rate), (1.4, -0.4));
+    assert_eq!(gun.offset, Vec3::new(-1.25, 2.5, 0.75));
+    println!(
+        "MISSION w140 commands {:08x} {:08x} {:08x?}",
+        gun.speed.to_bits(),
+        gun.rate.to_bits(),
+        gun.offset.to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn wave140_nav_and_radio() {
+    use StackCell::Int;
+    let mut sim = script123();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script.paths.push(i82_formats::slc::SlcPath {
+        name: "regen1".into(),
+        points: vec![[0.; 3]],
+    });
+    rt.cb_remaining_secs = 0.1;
+    assert!(!builtin123(&mut sim, "isCBEmpty", &[]).0);
+    builtin123(&mut sim, "stopCB", &[]);
+    assert!(builtin123(&mut sim, "isCBEmpty", &[]).0);
+    assert!(builtin123(&mut sim, "isNearestRegen", &[]).0);
+    let mut inside = Vec::new();
+    for x in [-10., -9.99, 9.99, 10.] {
+        sim.vehicles[1].position = Vec3::new(x, 300., 9.99);
+        inside.push(builtin123(&mut sim, "isWithinSqNav", &[Int(0), Int(1), Int(10)]).0);
+    }
+    assert_eq!(inside, [false, true, true, false]);
+    sim.vehicles[1].grounded = true;
+    assert!(!builtin123(&mut sim, "isAirborne", &[Int(1)]).0);
+    sim.vehicles[1].body_support_only = true;
+    assert!(builtin123(&mut sim, "isAirborne", &[Int(1)]).0);
+    sim.player_control = ControlMode::OnFoot;
+    assert!(!builtin123(&mut sim, "isVehicleDrivable", &[Int(4)]).0);
+    assert!(builtin123(&mut sim, "isVehicleDrivable", &[Int(0)]).0);
+    println!("MISSION w140 nav {inside:?}");
+}
+
+#[test]
+fn wave140_fleet() {
+    use crate::vehicle::VehiclePhysicsSpec;
+    use i82_formats::ascii::{decode_i82_text, parse_carlist, parse_cdf, parse_vdf};
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82/i82.zfs");
+    if !path.is_file() {
+        return;
+    }
+    let bytes = std::fs::read(path).unwrap();
+    let archive = i82_vfs::ZfsDirectory::parse_from_slice(&bytes).unwrap();
+    let read = |key: &str| {
+        archive
+            .read_entry_from_slice(&bytes, archive.get(key).unwrap())
+            .unwrap()
+    };
+    let list = parse_carlist(&decode_i82_text(&read("carlist.def"))).unwrap();
+    let stock: BTreeSet<_> = [list.small, list.medium, list.large, list.other]
+        .into_iter()
+        .flatten()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut stock_cdfs = BTreeSet::new();
+    let mut models = BTreeMap::new();
+    let mut variants = 0;
+    let mut weights = 0;
+    let mut armor = 0;
+    let mut totals = [0_u64; 5];
+    for entry in archive.entries() {
+        let name = entry.name.to_ascii_lowercase();
+        if !name.ends_with(".vdf") {
+            continue;
+        }
+        let vdf = parse_vdf(&decode_i82_text(&read(&name))).unwrap();
+        let key = vdf.chassis.to_ascii_lowercase();
+        if stock.contains(&name) {
+            stock_cdfs.insert(key.clone());
+        }
+        let (cdf, model) = models.entry(key.clone()).or_insert_with(|| {
+            let cdf = parse_cdf(&decode_i82_text(&read(&key))).unwrap();
+            let sbx = cdf.entity.geometry_files[0]
+                .to_ascii_lowercase()
+                .replace(".six", ".sbx");
+            let model = i82_formats::sbx::SbxModel::parse(&read(&sbx)).unwrap();
+            (cdf, model)
+        });
+        let spec = VehiclePhysicsSpec::from_vdf_cdf_sbx(&name, &vdf, &key, cdf, Some(model));
+        let chassis = &cdf.chassis;
+        let mass = vdf.weight.unwrap_or(chassis.weight) * f32::from_bits(0x3ee8_ba1f);
+        assert_eq!(spec.mass_kg, mass, "{name}");
+        assert_eq!(
+            spec.max_armor,
+            (chassis.armor + vdf.armor.unwrap_or_default()) as f32,
+            "{name}"
+        );
+        assert_eq!(
+            spec.brakes_force,
+            chassis
+                .brakes_force
+                .get(vdf.brakes as usize)
+                .copied()
+                .unwrap_or(1.)
+        );
+        assert_eq!(
+            spec.springs,
+            chassis
+                .springs
+                .get(vdf.suspension as usize)
+                .copied()
+                .unwrap_or(1.)
+        );
+        assert_eq!(
+            spec.cg_offset,
+            chassis
+                .cg_offset
+                .get(vdf.suspension as usize)
+                .copied()
+                .unwrap_or(0.)
+        );
+        assert_eq!(
+            spec.coef_drag,
+            chassis
+                .coef_drag
+                .get(vdf.engine as usize)
+                .copied()
+                .unwrap_or(0.)
+                * 0.1
+        );
+        let half = ((spec.bbox_max - spec.bbox_min) * 0.5).max(Vec3::splat(0.01));
+        let squared = half * half;
+        let inertia = Vec3::new(
+            squared.y + squared.z,
+            squared.x + squared.z,
+            squared.x + squared.y,
+        ) * (mass / 3.);
+        assert_eq!(spec.inertia_dyn, inertia);
+        assert_eq!(spec.inertia_col, inertia * Vec3::new(6., 2., 6.));
+        for (total, value) in totals.iter_mut().zip([
+            mass,
+            inertia.y,
+            spec.max_armor,
+            spec.brakes_force,
+            spec.coef_drag,
+        ]) {
+            *total += u64::from(value.to_bits());
+        }
+        variants += 1;
+        weights += usize::from(vdf.weight.is_some());
+        armor += usize::from(vdf.armor.is_some());
+    }
+    assert_eq!(
+        (variants, weights, armor, stock_cdfs.len(), models.len()),
+        (182, 113, 120, 33, 39)
+    );
+    println!("MISSION w140 fleet {variants} {weights} {armor} {totals:x?}");
+}
