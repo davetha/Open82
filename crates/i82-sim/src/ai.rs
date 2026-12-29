@@ -342,14 +342,21 @@ pub(super) fn plan_drive(
         target += (enemy.velocity - bot.velocity) * flight;
     }
     let mut desired = None;
+    let mut hold = None;
     if attack
-        && bot.bot_path.len() <= 1
         && let Some(tactic) = bot.bot_tactic
         && let Some(enemy) = enemy.filter(|v| v.position == goal)
     {
-        let (aim, speed) = tactic.drive(bot, enemy);
-        target = aim;
-        desired = Some(speed);
+        let mesh_attack = tactic.kind == Tactic::Mesh && tactic.escape_from.is_none();
+        if mesh_attack && tactic.mesh_drive == MeshDrive::Hold {
+            hold = Some(tactic.last_pedal);
+        } else if (mesh_attack && tactic.mesh_drive == MeshDrive::Direct)
+            || (!mesh_attack && bot.bot_path.len() <= 1)
+        {
+            let (aim, speed) = tactic.drive(bot, enemy);
+            target = aim;
+            desired = Some(speed);
+        }
     }
     let delta = (target - bot.position).with_y(0.0);
     let distance = delta.length();
@@ -421,6 +428,7 @@ pub(super) fn plan_drive(
     } else {
         cruise
     };
+    let pedal = hold.unwrap_or(pedal);
     let braking = pedal < 0.;
     let fire = enemy.is_some_and(|v| {
         let offset = (v.position - bot.position).with_y(0.0);
@@ -430,13 +438,15 @@ pub(super) fn plan_drive(
     VehicleInput {
         throttle: pedal.max(0.),
         brake: (-pedal).max(0.),
-        steer: if tactical_dt.is_some() {
+        steer: if hold.is_some() {
+            bot.steer_axis
+        } else if tactical_dt.is_some() {
             write_turn(bot, steer)
         } else {
             steer
         },
         steer_is_analog: tactical_dt.is_some(),
-        handbrake: braking && forward < 0.1 && bot.speed_mps > 12.0,
+        handbrake: hold.is_none() && braking && forward < 0.1 && bot.speed_mps > 12.0,
         fire,
         use_special: bot.threats.fire_timer > 0.0
             || (!braking && limit > 25.0 && distance > 60.0 && forward > 0.95),
@@ -673,12 +683,21 @@ pub(crate) enum Tactic {
     Mesh,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshDrive {
+    Direct,
+    Hold,
+    Follow,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttackTactic {
     target: u32,
     profile: usize,
     pub(crate) until: f32,
     escape_from: Option<Vec3>,
+    mesh_drive: MeshDrive,
+    last_pedal: f32,
     forced: bool,
     pub(crate) kind: Tactic,
     pub(crate) track: bool,
@@ -768,6 +787,8 @@ pub(crate) fn attack_order(
             track: true,
             until: f32::INFINITY,
             escape_from: None,
+            mesh_drive: MeshDrive::Direct,
+            last_pedal: 0.,
         });
     }
     let profile = profile.unwrap_or(4);
@@ -819,6 +840,8 @@ pub(crate) fn attack_tactic(
         until: now + duration,
         forced: false,
         escape_from: None,
+        mesh_drive: MeshDrive::Direct,
+        last_pedal: 0.,
         kind,
         track,
     })
@@ -877,7 +900,7 @@ fn predict(enemy: &VehicleState, time: f32) -> Vec3 {
     if yaw_rate.abs() < 0.05 {
         return enemy.position + enemy.velocity * t;
     }
-    let direction = if enemy.gear < 0 { -1. } else { 1. };
+    let direction = if enemy.reverse_direction { -1. } else { 1. };
     let side = -yaw_rate.signum() * direction;
     let radius = enemy.velocity.length() / yaw_rate.abs();
     let angle = side * (yaw_rate * t - std::f32::consts::FRAC_PI_2);
@@ -888,6 +911,27 @@ fn predict(enemy: &VehicleState, time: f32) -> Vec3 {
 }
 
 impl AttackTactic {
+    // HANDLE_MIN_MAX_MESH_ATTACK (+0x58 at 0x1024dc60). The first
+    // obstructed decision sets +0x16c to 2 without writing either control.
+    pub(crate) fn check_mesh(&mut self, from: Vec3, to: Vec3, world: &SimWorld) {
+        if self.kind != Tactic::Mesh || self.escape_from.is_some() {
+            self.mesh_drive = MeshDrive::Direct;
+            return;
+        }
+        let lift = Vec3::Y * 0.8;
+        self.mesh_drive = if world.solid_ray_fraction(from + lift, to + lift).is_none() {
+            MeshDrive::Direct
+        } else if self.mesh_drive == MeshDrive::Direct {
+            MeshDrive::Hold
+        } else {
+            MeshDrive::Follow
+        };
+    }
+
+    pub(crate) fn remember_pedal(&mut self, input: VehicleInput) {
+        self.last_pedal = input.throttle - input.brake;
+    }
+
     // The switch affects the next command. MinMax uses horizontal
     // distance and also limits how far it drives from the turn point.
     pub(crate) fn advance(&mut self, bot: &VehicleState, enemy: &VehicleState) {
@@ -954,7 +998,13 @@ impl AttackTactic {
         };
         let band = [9., 24., 60., 200.].partition_point(|&edge| distance >= edge);
         let own = sector(bot.yaw, bearing(delta));
-        let other = sector(enemy.yaw, bearing(-delta));
+        // 0x1001fb51 calls +0x150 on the target. The two-wheel skid
+        // aggregate (+0x19c & 2) substitutes sector four only here.
+        let other = if enemy.skidding {
+            4
+        } else {
+            sector(enemy.yaw, bearing(-delta))
+        };
         let action = MANEUVERS[matrix][band][8 * own + other];
         let turn = |angle| bot.position + heading(bot.yaw + angle) * 25.;
         let error = |v: Vec3, yaw: f32| {

@@ -1008,6 +1008,9 @@ pub struct VehicleState {
     pub overturned: bool,
     pub braking: bool,
     pub gear: i8,
+    // CAR +0x52c is the controller direction, independent of the gearbox.
+    #[serde(default)]
+    pub(crate) reverse_direction: bool,
     pub rpm: f32,
     pub speed_mps: f32,
     pub engine_running: bool,
@@ -1026,6 +1029,9 @@ pub struct VehicleState {
     // Driver retained by a fire patch, distinct from the firing chassis.
     #[serde(default)]
     pub(crate) fire_driver: Option<String>,
+    // Earlier Fire-X instances retain their own strict deadlines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_fire_x: Vec<f32>,
     /// Retail DLL 0x101cb0c0 / 0x101cb310: 2.5s per-shield HUD flash countdowns (indexed 0..7).
     #[serde(default)]
     pub shield_flash_timers: [f32; 7],
@@ -1304,6 +1310,7 @@ impl VehicleState {
             overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
             gear: 1,
+            reverse_direction: false,
             rpm: IDLE_RPM,
             speed_mps: 0.0,
             engine_running: occupied,
@@ -1324,6 +1331,7 @@ impl VehicleState {
             damage_rng: damage_seed(),
             headshot_hit: None,
             fire_driver: None,
+            prior_fire_x: Vec::new(),
             shield_flash_timers: [0.0; 7],
             contact_damage_bonus: 0.0,
             ignition_delay: 0.,
@@ -1567,7 +1575,16 @@ impl VehicleState {
         }
     }
 
+    pub(crate) fn deploy_fire_x(&mut self) {
+        // Each activation constructs a separate object (0x101c5afc..5b6e).
+        let previous = std::mem::replace(&mut self.threats.fire_x_timer, 0.5);
+        if previous > 0. && previous != 0.5 {
+            self.prior_fire_x.push(previous);
+        }
+    }
+
     pub(crate) fn clear_threats(&mut self) {
+        self.prior_fire_x.clear();
         self.threats = ThreatFlags::default();
         self.chip_ages.clear();
         self.magma_fields.clear();
@@ -1707,6 +1724,7 @@ impl VehicleState {
         self.bot_overturned_timer = 0.0;
         self.speed_mps = 0.0;
         self.gear = 1;
+        self.reverse_direction = false;
         self.rpm = IDLE_RPM;
         self.armor = self.spec.max_armor;
         self.internal = self.spec.max_internal;
@@ -2291,7 +2309,9 @@ fn integrate_vehicle(
     }
 
     // 0x10186f77..0x10186fb2 removes the active type-4 burn.
-    if tick_strict(&mut v.threats.fire_x_timer, dt) {
+    let previous = v.prior_fire_x.len();
+    v.prior_fire_x.retain_mut(|timer| !tick_strict(timer, dt));
+    if tick_strict(&mut v.threats.fire_x_timer, dt) || previous != v.prior_fire_x.len() {
         v.clear_burn();
     }
 
@@ -2428,6 +2448,19 @@ fn integrate_vehicle(
     // 0x100ff824..0x100ff864: the combined player pedal must cross
     // ±0.4 to change direction. AI writes its own signed control bank.
     let pedal = throttle - brake_in;
+    // +0x524 controller, mode 1 (0x1005fe7f, 0x100ff70c). In the
+    // changeover band a neutral pedal preserves the previous sign, even
+    // during starter delay or with the gearbox in neutral.
+    if v.is_player {
+        if v_fwd.abs() > changeover {
+            v.reverse_direction = v_fwd < 0.;
+        } else if pedal.abs() > 0.4 {
+            v.reverse_direction = pedal < 0.;
+        }
+    } else if v.bot_tactic.is_some() {
+        // Attack entries select forward. Recovery explicitly reverses.
+        v.reverse_direction = v.bot_reverse_timer > 0.;
+    }
     let request_reverse = if v.is_player {
         pedal < -0.4 || (pedal <= 0.4 && v.gear < 0)
     } else {

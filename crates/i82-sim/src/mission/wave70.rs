@@ -85,7 +85,7 @@ fn wave70_t11_survivor_escape() {
                 assert_eq!(timer - clocks[0].unwrap(), 6);
                 assert!(now - timer <= 50);
             }
-            4982 => {
+            4720 if rt.threads[36].finished => {
                 assert_eq!(now - clocks[1].unwrap(), 51);
                 assert!(waypoints > 1 && rt.is_failed() && !rt.is_succeeded());
                 assert_eq!(rt.completed_objectives, BTreeSet::from([1]));

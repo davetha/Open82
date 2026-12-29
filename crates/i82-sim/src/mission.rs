@@ -1102,6 +1102,12 @@ impl MissionRuntime {
             "MISSION FAILED".to_owned()
         };
         actions.push(MissionAction::MissionAnnounced(text));
+        // 0x100f0136 guards the host verdict, not the script dispatcher.
+        // A later announcement still runs its UI and objective side effects.
+        self.pending_camera = None;
+        if self.result_locked() {
+            return;
+        }
         self.ending = Some(MissionEnding {
             deadline: (f64::from(now) + f64::from(delay)) as f32,
             succeeded,
@@ -1258,22 +1264,22 @@ impl MissionRuntime {
         self.player_route = None;
         // 0x1000e90b..e92c runs before the thread walk. 0x100f0136
         // accepts the first due verdict only. Earlier writes can be replaced.
-        if let Some(end) = &mut self.ending {
-            if end.locked {
-                return Vec::new();
-            }
-            if view.sim_time >= end.deadline {
-                end.locked = true;
-                self.pending_camera = None;
-                return vec![if end.succeeded {
-                    MissionAction::MissionSuccess
-                } else {
-                    MissionAction::MissionFailed {
-                        quip: end.quip.take(),
-                    }
-                }];
-            }
+        let mut actions = Vec::new();
+        if let Some(end) = &mut self.ending
+            && !end.locked
+            && view.sim_time >= end.deadline
+        {
+            end.locked = true;
+            self.pending_camera = None;
+            actions.push(if end.succeeded {
+                MissionAction::MissionSuccess
+            } else {
+                MissionAction::MissionFailed {
+                    quip: end.quip.take(),
+                }
+            });
         }
+        // Both branches reach 0x1000e948, including the pass that locked.
         // A one-shot exit (e.g. t11 PC 6032) can be followed by an
         // indefinite sit. Retry only while the same actor is still aboard.
         for (actor, car) in std::mem::take(&mut self.pending_exits) {
@@ -1323,16 +1329,11 @@ impl MissionRuntime {
         // hide is reissued while waiting (t14 PCs 6422 and 6451).
         self.hidden_actors.clear();
         self.cb_remaining_secs = (self.cb_remaining_secs - dt).max(0.0);
-        let mut actions = Vec::new();
         for tidx in 0..self.threads.len() {
             if self.threads[tidx].finished {
                 continue;
             }
             self.step_thread(tidx, view, &mut actions);
-            if matches!(actions.last(), Some(MissionAction::MissionAnnounced(_))) {
-                self.pending_camera = None;
-                break;
-            }
         }
         if view.any_keypress || *view.control == ControlMode::OnFoot || self.ending.is_some() {
             self.cancel_player_route();
@@ -1505,9 +1506,6 @@ impl MissionRuntime {
                     let args = std::mem::take(&mut self.threads[tidx].args);
                     self.exec_builtin(tidx, inst.arg, &args, view, actions);
                     self.threads[tidx].pc += 1;
-                    if matches!(actions.last(), Some(MissionAction::MissionAnnounced(_))) {
-                        return;
-                    }
                 }
                 SlcOpcode::NotCond => {
                     self.threads[tidx].cond = !self.threads[tidx].cond;
@@ -2851,6 +2849,190 @@ mod tests {
         assert_eq!(rt.threads[0].pc, pc + 1, "did not reach PC {pc}");
     }
 
+    // Keep every retail thread and the live clock. Stage the approach
+    // outside each trigger, then cross it under normal physics and input.
+    #[test]
+    fn wave126_trip_progression() {
+        use crate::PlayerCommand;
+
+        fn face(car: &mut VehicleState, position: Vec3, forward: Vec3, speed: f32) {
+            car.position = position;
+            car.rotation = Quat::from_rotation_arc(Vec3::Z, forward);
+            car.yaw = crate::vehicle::heading_angle(forward.x, forward.z);
+            car.velocity = forward * speed;
+            car.angular_velocity = Vec3::ZERO;
+        }
+
+        for (level, limit) in [
+            ("t01", 900),
+            ("t05", 400),
+            ("t08", 2100),
+            ("t21", 1900),
+            ("t25", 700),
+        ] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            let mut phases = Vec::new();
+            let mut shots = Vec::new();
+            let mut results = Vec::new();
+            let mut previous = BTreeSet::new();
+            let mut cameras = Vec::new();
+            let mut announced = None;
+            for t in 0..limit {
+                let mut cmd = PlayerCommand::default();
+                let rt = sim.mission_runtime.as_ref().unwrap();
+                let approach = match (level, t) {
+                    ("t01", 120) => Some((19, 25., Vec3::X)),
+                    ("t01", 240) => Some((20, 40., Vec3::Z)),
+                    ("t05", 120) => Some((6, 15., Vec3::Z)),
+                    ("t08", 610) => Some((4, 50., Vec3::Z)),
+                    ("t21", 500) => Some((0, 40., Vec3::Z)),
+                    _ => None,
+                };
+                if let Some((path, radius, forward)) = approach {
+                    let dest = rt.path_anchor(path).unwrap();
+                    if level == "t21" || (level == "t01" && path == 19) {
+                        assert_eq!(rt.active_beacon(), Some(dest));
+                    }
+                    face(
+                        &mut sim.vehicles[0],
+                        dest - forward * (radius + 8.),
+                        forward,
+                        18.,
+                    );
+                }
+                if t < 120
+                    || matches!(
+                        (level, t),
+                        ("t01" | "t05" | "t25", 120..210)
+                            | ("t01", 240..460)
+                            | ("t08", 610..700)
+                            | ("t21", 500..590)
+                    )
+                {
+                    cmd.vehicle.throttle = 0.3;
+                }
+                if level == "t01" {
+                    cmd.toggle_exit_enter = t == 360;
+                    if t == 400 {
+                        assert_eq!(sim.player_control, ControlMode::OnFoot);
+                        sim.pedestrian.position = rt.path_anchor(20).unwrap() - Vec3::Z * 13.;
+                        sim.pedestrian.yaw = 0.;
+                    }
+                    if (400..540).contains(&t) {
+                        cmd.pedestrian.move_forward = 1.;
+                    }
+                }
+
+                // One-hit targets. The actual weapon, flight, damage, death
+                // and cross-thread counters all run through SimSession.
+                let target = match (level, t) {
+                    ("t05", 220) => Some("wavetwo1"),
+                    ("t05", 300) => Some("wavetwo2"),
+                    ("t25", 220) => Some("ronny"),
+                    _ => None,
+                };
+                if let Some(name) = target {
+                    let i = actor(&sim, name);
+                    let victim = &mut sim.vehicles[i];
+                    assert!(victim.is_active());
+                    victim.armor = 0.;
+                    victim.internal = 1.;
+                    let pos = victim.position;
+                    if level == "t25" {
+                        assert_eq!(rt.active_beacon(), Some(pos));
+                        sim.pedestrian.position = pos - Vec3::Z * 15.;
+                        sim.pedestrian.yaw = 0.;
+                        cmd.pedestrian.fire_handgun = true;
+                    } else {
+                        face(&mut sim.vehicles[0], pos - Vec3::Z * 10., Vec3::Z, 0.);
+                        cmd.fire_hardpoint = Some(usize::from(t == 220));
+                    }
+                }
+                let events = sim.step(FIXED_DT, &cmd);
+                for event in events {
+                    match event {
+                        SimEvent::VehicleDestroyed { target_id, .. }
+                            if matches!(level, "t05" | "t25") =>
+                        {
+                            shots.push((t, target_id))
+                        }
+                        SimEvent::MissionResult { succeeded, .. } => results.push((t, succeeded)),
+                        _ => {}
+                    }
+                }
+                let rt = sim.mission_runtime.as_ref().unwrap();
+                assert!(!rt.is_failed(), "{level} tick {t}");
+                if previous != rt.active_objectives {
+                    phases.push((t, rt.active_objectives.iter().copied().collect::<Vec<_>>()));
+                    previous.clone_from(&rt.active_objectives);
+                }
+                if level == "t08" && rt.globals[145] == 3 {
+                    let state = (rt.globals[146], rt.presentation.camera_fov_degrees.unwrap());
+                    if cameras.last() != Some(&state) {
+                        cameras.push(state);
+                    }
+                }
+                if rt.is_succeeded() && announced.is_none() {
+                    assert!(!rt.result_locked() && rt.active_beacon().is_none());
+                    if level == "t25" {
+                        // PC 4551 writes phase 3 after successAll in this pass.
+                        assert_eq!(rt.globals[18], 3);
+                    }
+                    announced = Some(t);
+                }
+            }
+            let rt = sim.mission_runtime.as_ref().unwrap();
+            let active: Vec<_> = phases.iter().map(|(_, p)| p.as_slice()).collect();
+            let expected: &[usize] = match level {
+                "t01" => {
+                    assert_eq!(active, [&[1][..], &[5], &[]]);
+                    &[1, 5]
+                }
+                "t05" => {
+                    assert_eq!(active, [&[1][..], &[2], &[], &[3]]);
+                    assert_eq!(rt.globals[82], 2);
+                    assert_eq!(shots.len(), 2);
+                    assert_eq!(phases[2].0, shots[1].0);
+                    assert_eq!(phases[3].0, shots[1].0 + 1);
+                    &[1, 2]
+                }
+                "t08" => {
+                    assert_eq!(active, [&[1][..], &[]]);
+                    assert_eq!(cameras, [(1, 60.), (2, 30.), (3, 15.), (4, 60.), (5, 30.)]);
+                    &[1]
+                }
+                "t21" => {
+                    assert_eq!(active, [&[1][..], &[1, 2], &[]]);
+                    assert_eq!(rt.globals[74], 2);
+                    &[1, 2]
+                }
+                "t25" => {
+                    assert_eq!(active, [&[1][..], &[]]);
+                    assert_eq!(shots.len(), 1);
+                    assert_eq!(announced, Some(shots[0].0));
+                    &[1]
+                }
+                _ => unreachable!(),
+            };
+            assert!(
+                rt.completed_objectives
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().copied())
+            );
+            if level == "t05" {
+                assert!(results.is_empty() && announced.is_none());
+            } else {
+                assert!(rt.result_locked() && matches!(results.as_slice(), [(_, true)]));
+            }
+            println!(
+                "Trip {level} phases {phases:?} kills {shots:?} announced {announced:?} results {results:?}"
+            );
+        }
+    }
+
     #[test]
     fn wave125_trip_chapters() {
         for (
@@ -3041,7 +3223,14 @@ mod tests {
                 }
                 let events = branch.step(FIXED_DT, &Default::default());
                 let rt = branch.mission_runtime.as_ref().unwrap();
-                assert_eq!(rt.threads[0].pc, call + 1, "{level}");
+                // 0x1000e7d5 continues through the epilogue or camera loop.
+                match call {
+                    5921 => assert_eq!(rt.threads[0].pc, 5939),
+                    5434 => assert_eq!(rt.threads[0].pc, 5446),
+                    5542 => assert_eq!(rt.threads[0].pc, 5552),
+                    6073 => assert_eq!(rt.threads[0].pc, 6088),
+                    _ => assert!(rt.threads[0].finished, "{level} {call}"),
+                }
                 assert_eq!((rt.is_succeeded(), rt.is_failed()), (success, !success));
                 assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
                 assert!(
@@ -3199,7 +3388,12 @@ mod tests {
                 branch.mission_runtime.as_mut().unwrap().cb_remaining_secs = 0.;
                 branch.step(FIXED_DT, &crate::PlayerCommand::default());
                 let rt = branch.mission_runtime.as_ref().unwrap();
-                assert_eq!(rt.threads[0].pc, pc + 1);
+                match pc {
+                    4693 => assert_eq!(rt.threads[0].pc, 4709),
+                    5340 => assert_eq!(rt.threads[0].pc, 5359),
+                    4625 => assert_eq!(rt.threads[0].pc, 4644),
+                    _ => assert!(rt.threads[0].finished, "{level} {pc}"),
+                }
                 assert!(rt.active_beacon().is_none() && rt.active_objectives.is_empty());
                 let delay = match (success, level) {
                     (true, "t04") => 4,

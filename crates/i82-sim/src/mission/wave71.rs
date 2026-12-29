@@ -124,7 +124,7 @@ fn wave71_t11_autonomous_escape() {
                 assert_eq!(timer - clocks[0].unwrap(), 6);
                 assert!(now - timer <= 50);
             }
-            4982 => {
+            4720 if rt.threads[36].finished => {
                 assert_eq!(now - clocks[1].unwrap(), 51);
                 println!("t11 escape {escape:?} failure {tick}");
                 assert!(escape.is_some() && rt.is_failed() && !rt.is_succeeded());

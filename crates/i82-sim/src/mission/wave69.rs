@@ -76,7 +76,7 @@ fn wave69_t11_distant_ending() {
         }
         if rt.is_succeeded() {
             assert!(phase);
-            assert_eq!(rt.threads[38].pc, 5116);
+            assert_eq!(rt.threads[38].pc, 5127);
             assert_eq!(rt.completed_objectives, BTreeSet::from([1, 2]));
             let events = delayed_result(&mut sim, 3);
             assert!(events.iter().any(|e| matches!(
@@ -109,7 +109,7 @@ fn wave69_t11_survivor_killed() {
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(sim.vehicles[i].destroyed && !rt.is_succeeded());
         if rt.is_failed() {
-            assert_eq!(rt.threads[36].pc, 4949);
+            assert!(rt.threads[36].finished);
             assert_eq!(rt.globals[26], 7);
             assert_eq!(rt.completed_objectives, BTreeSet::from([1]));
             assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());

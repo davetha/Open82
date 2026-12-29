@@ -2879,11 +2879,9 @@ impl SimSession {
         };
         let car = &mut self.vehicles[vi];
         let class = slot.class;
-        if !class.is_special() || slot.cooldown > 0. || slot.ammo == 0 || !car.is_active() {
+        if !car.is_active() || !slot.try_special() {
             return;
         }
-        slot.ammo -= 1;
-        slot.cooldown = WeaponSlot::SPECIAL_LOCKOUT;
         let sound = slot.firing_sound.clone();
         let position = car.position;
         let vehicle_id = car.id;
@@ -2906,7 +2904,7 @@ impl SimSession {
                 "SuCCLeR Jump Jets fired!"
             }
             WeaponClass::SpecialExtinguisher => {
-                car.threats.fire_x_timer = 0.5;
+                car.deploy_fire_x();
                 "Fire-X Extinguisher deployed"
             }
             WeaponClass::SpecialAcidX => {
@@ -3552,6 +3550,10 @@ impl SimSession {
                         ai::refresh_bot_nav_path(veh, goal.0, &self.world, dt);
                         let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
                             && veh.spec.locomotion == ChassisLocomotion::Wheeled;
+                        if let (Some(tactic), Some(enemy)) = (&mut veh.bot_tactic, bot_targets[vi])
+                        {
+                            tactic.check_mesh(veh.position, enemy.position, &self.world);
+                        }
                         bot_inputs[vi] = ai::plan_drive(
                             veh,
                             goal,
@@ -3562,6 +3564,7 @@ impl SimSession {
                             tactical.then_some(dt),
                         );
                         if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
+                            tactic.remember_pedal(bot_inputs[vi]);
                             tactic.advance(veh, enemy);
                             veh.bot_tactic = Some(tactic);
                             if !tactic.track {

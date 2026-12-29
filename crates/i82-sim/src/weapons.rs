@@ -429,6 +429,20 @@ impl WeaponSlot {
         charge > 0.
     }
 
+    pub(crate) fn try_special(&mut self) -> bool {
+        if !self.class.is_special() || self.cooldown > 0. {
+            return false;
+        }
+        // 0x101c5072 stamps the slot before the underflow branch at
+        // 0x101c5094. An empty attempt consumes time but cannot fire.
+        self.cooldown = Self::SPECIAL_LOCKOUT;
+        let Some(charge) = self.ammo.checked_sub(1) else {
+            return false;
+        };
+        self.ammo = charge;
+        true
+    }
+
     pub(crate) fn step_cooldown(&mut self, dt: f32) {
         if self.continuous() {
             self.cooldown = 0.;

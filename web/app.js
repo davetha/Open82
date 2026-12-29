@@ -2142,6 +2142,7 @@ function renderMpRoster() {
 async function switchArena(id) {
   if (!id) return;
   hideMatchResult();
+  missionResultState.locked = false;
   const url = new URL(location.href);
   url.searchParams.delete("arena");
   url.searchParams.set("level", id);
@@ -5112,14 +5113,18 @@ const missionResultState = {
   isTraining: false,
   nextArena: null,
   nextVehicle: "litstock.vdf",
+  locked: false,
 };
 
 function hideMissionResultModal() {
+  missionResultState.locked = false;
   const modal = document.getElementById("dd-mission-result");
   if (modal) modal.hidden = true;
 }
 
 function handleMissionResult(ev) {
+  if (missionResultState.locked) return;
+  missionResultState.locked = true;
   const cur = currentArenaId();
   const isTraining = shell.activeFlow === "training" || cur === "a01" || cur === "a02";
   const statusEl = document.getElementById(isTraining ? "training-status" : "trip-status");
@@ -5246,6 +5251,7 @@ function persistTripSaves(saves) {
 }
 
 async function launchTripMission(arenaId, opts = {}) {
+  missionResultState.locked = false;
   shell.activeFlow = opts.flow || "trip";
   shell.lostFeaturesActive = false;
   const wasStarted = Boolean(shell.wasm);

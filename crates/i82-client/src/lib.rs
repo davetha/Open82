@@ -8867,7 +8867,7 @@ pub fn resolve_camera_fov_rad(in_interior: bool, mission_fov_degrees: Option<f32
     if let Some(deg) = mission_fov_degrees
         && deg.is_finite()
     {
-        return deg.clamp(20.0, 120.0).to_radians();
+        return deg.clamp(10.0, 120.0).to_radians();
     }
     if in_interior {
         75.0_f32.to_radians()
@@ -15789,7 +15789,8 @@ Vehicle_Data {
         assert!((resolve_camera_fov_rad(false, None) - 65.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(true, None) - 75.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(false, Some(45.0)) - 45.0_f32.to_radians()).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(false, Some(5.0)) - 20.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(false, Some(15.0)) - 15.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(false, Some(5.0)) - 10.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(false, Some(180.0)) - 120.0_f32.to_radians()).abs() < 1e-5);
         assert!(
             (resolve_camera_fov_rad(false, Some(f32::NAN)) - 65.0_f32.to_radians()).abs() < 1e-5

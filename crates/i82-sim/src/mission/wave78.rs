@@ -9051,3 +9051,293 @@ fn wave125_result_deadline() {
     assert_eq!(sim.events.len(), 1);
     println!("MISSION w125 lock {:?}", sim.events);
 }
+
+#[test]
+fn wave126_tactic_events() {
+    use crate::ai::{Tactic::*, attack_tactic};
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    // Each terrain event list contains timeUp alone. Neither damage nor a
+    // close target should spend a draw before the deadline.
+    for (profile, mut seed, kind) in [
+        (0, 13, Ram),
+        (0, 1, Brave),
+        (2, 1, Gunner),
+        (0, 10, Flee),
+        (1, 1, MinMax),
+    ] {
+        bot.bot_tactic = None;
+        let tactic = attack_tactic(&bot, &enemy, profile, 1., &mut seed).unwrap();
+        assert_eq!(tactic.kind, kind);
+        bot.bot_tactic = Some(tactic);
+        let saved = seed;
+        bot.armor = 0.;
+        enemy.position = bot.position + Vec3::Z;
+        let held = attack_tactic(&bot, &enemy, profile, tactic.until, &mut seed).unwrap();
+        assert_eq!((held.kind, seed), (kind, saved));
+        let next = attack_tactic(&bot, &enemy, profile, tactic.until.next_up(), &mut seed).unwrap();
+        assert_ne!(seed, saved);
+        println!("MISSION w126 timeout {kind:?} {:?} {seed}", next.kind);
+    }
+    // Gunner, 24..60 m, own sector zero. Reciprocal 1 => action 1,
+    // skid override 4 => action 6. Changing the shooter's skid has no effect.
+    bot.bot_tactic = None;
+    let gunner = attack_tactic(&bot, &enemy, 2, 0., &mut 1).unwrap();
+    enemy.position = bot.position + Vec3::Z * 30.;
+    enemy.yaw = 3. * std::f32::consts::FRAC_PI_4;
+    let normal = gunner.drive(&bot, &enemy);
+    assert_eq!(normal.1, 1000.);
+    bot.skidding = true;
+    assert_eq!(gunner.drive(&bot, &enemy), normal);
+    enemy.skidding = true;
+    let skid = gunner.drive(&bot, &enemy);
+    assert_eq!(skid.1, 3.);
+    enemy.skidding = false;
+    enemy.yaw = 0.;
+    assert_eq!(gunner.drive(&bot, &enemy), skid);
+    println!(
+        "MISSION w126 skid {:?} {:?}",
+        normal.0.to_array().map(f32::to_bits),
+        skid.0.to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn wave126_direction() {
+    use crate::{VehicleInput, ai::attack_tactic, step_vehicle};
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let bot = cars.remove(0);
+    let world = parked_session().world;
+    let ram = attack_tactic(&bot, &enemy, 0, 0., &mut 13).unwrap();
+    enemy.engine_running = false;
+    enemy.velocity = -Vec3::Z * 5.;
+    step_vehicle(&mut enemy, VehicleInput::default(), &world, FIXED_DT);
+    assert_eq!(enemy.gear, 0);
+    assert!(enemy.reverse_direction);
+    enemy.position = bot.position + Vec3::Z * 25.;
+    enemy.rotation = Quat::IDENTITY;
+    enemy.angular_velocity = Vec3::Y * 0.5;
+    enemy.velocity = Vec3::X * 10.;
+    let reverse = ram.drive(&bot, &enemy).0;
+    enemy.reverse_direction = false;
+    let forward = ram.drive(&bot, &enemy).0;
+    assert!(reverse.x > enemy.position.x && forward.x < enemy.position.x);
+    println!(
+        "MISSION w126 neutral {:08x} {:08x}",
+        reverse.x.to_bits(),
+        forward.x.to_bits()
+    );
+}
+
+#[test]
+fn wave126_mesh_visibility() {
+    use crate::ai::{attack_tactic, plan_drive};
+    let mut world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    enemy.position = bot.position + Vec3::Z * 60.;
+    bot.prev_wheel_on_prop = [true; 4];
+    bot.bot_path = vec![bot.position + Vec3::X * 20., enemy.position];
+    bot.velocity = Vec3::Z * 20.;
+    bot.steer_axis = 0.4;
+    let mut tactic = attack_tactic(&bot, &enemy, 0, 0., &mut 1).unwrap();
+    for stage in 0..4 {
+        if stage == 1 {
+            world
+                .box_colliders
+                .push(super::wave66::wall(bot.position + Vec3::Z * 35., 2., 0.05));
+        } else if stage == 3 {
+            world.box_colliders.pop();
+        }
+        tactic.check_mesh(bot.position, enemy.position, &world);
+        bot.bot_tactic = Some(tactic);
+        let input = plan_drive(
+            &bot,
+            (Some(enemy.position), true),
+            Some(&enemy),
+            &[],
+            &world,
+            crate::AiSkill::Medium,
+            Some(FIXED_DT),
+        );
+        match stage {
+            0 | 3 => assert_eq!((input.steer, input.throttle), (0.2, 0.9999)),
+            1 => assert_eq!((input.steer, input.throttle), (bot.steer_axis, 0.9999)),
+            _ => assert!(input.steer < 0. && input.brake > 0.),
+        }
+        tactic.remember_pedal(input);
+        println!(
+            "MISSION w126 mesh {stage} {:08x} {:08x}",
+            input.steer.to_bits(),
+            (input.throttle - input.brake).to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave126_special_overlap() {
+    use crate::{WeaponClass::*, step_vehicle, weapons::apply_weapon_status_effect};
+    let mut sim = parked_session();
+    sim.vehicles[0] = wave103_roster().remove(0);
+    sim.vehicle_specials[0] = [
+        "NO2", "SuCCLeR", "Fire-X", "Fire-X", "Flare", "Chaff", "Acid-X", "Radar-X",
+    ]
+    .map(|id| weapon108(id, 2, 1., 0., "Internal"))
+    .into();
+    let car = &mut sim.vehicles[0];
+    car.spec.shields.surge_shield = true;
+    for status in [KarpoonHavik, KarpoonMagma, DropperPaint, Flame, AcidThrower] {
+        apply_weapon_status_effect(status, false, car, &mut sim.events);
+    }
+    assert!(car.engine_running && car.threats.stall_timer == 0.);
+    car.spec.shields.surge_shield = false;
+    apply_weapon_status_effect(KarpoonHavik, false, car, &mut sim.events);
+    assert!(!car.engine_running && car.threats.fire_timer > 0. && car.threats.acid_timer > 0.);
+    for i in [0, 1, 2, 4, 5, 6, 7, 0, 4] {
+        sim.activate_special(0, i, false);
+    }
+    let car = &mut sim.vehicles[0];
+    assert_eq!(
+        (car.no2_timer, car.velocity.y, sim.decoys.len()),
+        (5., 14., 2)
+    );
+    assert_eq!(car.threats.acid_timer, 0.);
+    assert!(
+        car.threats.fire_timer > 0.
+            && car.threats.stall_timer > 0.
+            && car.threats.magma_beacon_timer > 0.
+            && car.threats.paint_blind_timer > 0.
+            && car.threats.radar_cloak_timer > 0.
+    );
+    // Stagger two instances by an exactly representable interval.
+    let tick = |car: &mut VehicleState, world: &crate::SimWorld| {
+        step_vehicle(car, Default::default(), world, 0.125);
+    };
+    tick(car, &sim.world);
+    sim.activate_special(0, 3, false);
+    assert!(
+        sim.vehicle_specials[0]
+            .iter()
+            .all(|s| s.ammo == 1 && s.cooldown == 2.5)
+    );
+    let car = &mut sim.vehicles[0];
+    for _ in 0..3 {
+        tick(car, &sim.world);
+    }
+    assert!(car.threats.fire_timer > 0.);
+    tick(car, &sim.world);
+    assert_eq!(car.threats.fire_timer, 0.);
+    assert!(car.threats.fire_x_timer > 0.);
+    apply_weapon_status_effect(Flame, false, car, &mut sim.events);
+    assert!(car.threats.fire_timer > 0.);
+    tick(car, &sim.world);
+    assert_eq!((car.threats.fire_timer, car.threats.fire_x_timer), (0., 0.));
+    assert_eq!(car.no2_timer, 4.25);
+    assert!(car.threats.stall_timer > 0. && car.threats.magma_beacon_timer > 0.);
+    println!(
+        "DAMAGE w126 overlap {:08x} {:08x} {}",
+        car.armor.to_bits(),
+        car.no2_timer.to_bits(),
+        sim.decoys.len()
+    );
+}
+
+#[test]
+fn wave126_empty_special() {
+    let mut sim = parked_session();
+    sim.vehicle_specials[0] = vec![weapon108("Flare", 1, 0.1, 0., "Internal")];
+    sim.vehicle_specials[0][0].ammo = 0;
+    sim.activate_special(0, 0, true);
+    let slot = &mut sim.vehicle_specials[0][0];
+    assert_eq!((slot.ammo, slot.cooldown), (0, 2.5));
+    slot.ammo = 1;
+    slot.step_cooldown(2.);
+    sim.activate_special(0, 0, true);
+    assert!(sim.decoys.is_empty() && sim.events.is_empty());
+    sim.vehicle_specials[0][0].step_cooldown(0.5);
+    sim.activate_special(0, 0, true);
+    assert_eq!(sim.decoys.len(), 1);
+    let slot = &mut sim.vehicle_specials[0][0];
+    slot.step_cooldown(2.5);
+    slot.ammo = 1;
+    sim.vehicles[0].destroy();
+    sim.activate_special(0, 0, true);
+    let slot = &sim.vehicle_specials[0][0];
+    assert_eq!((slot.ammo, slot.cooldown), (1, 0.));
+    println!(
+        "MISSION w126 empty {} {} {}",
+        slot.ammo,
+        slot.cooldown,
+        sim.decoys.len()
+    );
+}
+
+#[test]
+fn wave126_result_walk() {
+    use SlcOpcode::*;
+    use i82_formats::slc::{SlcInstruction, SlcThreadInit};
+    for reverse in [false, true] {
+        let mut sim = parked_session();
+        let mut script = sim.mission_runtime.take().unwrap().script;
+        script.commands = ["successAll", "failAllObj", "set"].map(String::from).into();
+        script.globals = vec![0, 1, 0];
+        // Thread A announces twice. B wins the pass, then A competes
+        // again on the lock pass and writes a global on the next pass.
+        let win = i32::from(reverse);
+        script.instructions = [
+            (ArgVal, -4),
+            (ArgVal, -3),
+            (CallBuiltin, 1 - win),
+            (ArgVal, -4),
+            (ArgVal, -3),
+            (CallBuiltin, win),
+            (YieldJump, 7),
+            (ArgVal, -4),
+            (ArgVal, -3),
+            (CallBuiltin, win),
+            (YieldJump, 11),
+            (ArgVal, -2),
+            (ArgVal, -3),
+            (CallBuiltin, 2),
+            (Return, 3),
+            (ArgVal, -4),
+            (ArgVal, -3),
+            (CallBuiltin, 1 - win),
+            (Return, 3),
+        ]
+        .map(|(op, arg)| SlcInstruction {
+            opcode: op as i32,
+            arg,
+        })
+        .into();
+        script.threads = [0, 15]
+            .map(|initial_pc| SlcThreadInit {
+                initial_pc,
+                param_count: 3,
+                initial_slots: vec![0, 1, 2],
+            })
+            .into();
+        let mut rt = MissionRuntime::new(script, ObxObjectives::default());
+        rt.load_objective_rows(r#"Objective_Data { Objective: "protect" "lost" }"#);
+        sim.mission_runtime = Some(rt);
+        for pass in 0..3 {
+            sim.step_mission_runtime(FIXED_DT, false);
+            let rt = sim.mission_runtime.as_ref().unwrap();
+            assert_eq!(
+                (rt.is_succeeded(), rt.result_locked(), rt.globals[2]),
+                (reverse, pass != 0, i32::from(pass == 2))
+            );
+            assert_eq!(sim.events.len(), [3, 2, 0][pass]);
+            if pass == 1 {
+                assert!(
+                    matches!(&sim.events[0],SimEvent::MissionResult{succeeded,quip} if *succeeded==reverse && quip.as_deref()==(!reverse).then_some("lost"))
+                );
+            }
+            println!("MISSION w126 walk {reverse} {pass} {:?}", sim.events);
+            sim.events.clear();
+        }
+    }
+}
