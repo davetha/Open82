@@ -286,6 +286,7 @@ pub struct ActiveSim {
     pub last_banner_text: String,
     pub prev_internal_damage: [f32; 4],
     pub prev_in_water: bool,
+    pub prev_in_regen_area: bool,
     pub last_potato_beep_time: f32,
     pub underground_blend: f32,
     pub siren_active: bool,
@@ -2061,6 +2062,12 @@ pub struct HazardVisual {
 }
 
 #[derive(Component)]
+pub struct DecoyVisual {
+    pub slot_index: usize,
+    pub is_flare: bool,
+}
+
+#[derive(Component)]
 pub struct ExplosionFlash {
     pub age: f32,
     pub max_age: f32,
@@ -2640,6 +2647,7 @@ pub fn spawn_playable_arena(
             last_banner_text: String::new(),
             prev_internal_damage: [0.0; 4],
             prev_in_water: false,
+            prev_in_regen_area: false,
             last_potato_beep_time: -10.0,
             underground_blend: 0.0,
             siren_active: false,
@@ -4242,23 +4250,20 @@ pub fn step_simulation_system(
                     velocity,
                     ..
                 } => {
-                    if *is_flare {
-                        sim_res
-                            .pending_sbx_props
-                            .push(("mflare1.sbx", *position, 2.4, 1.0));
-                    }
-                    for k in 0..4 {
-                        let spread = (k as f32 - 1.5) * 1.4;
-                        let vel =
-                            *velocity + Vec3::new(spread, (k % 2) as f32 * 1.2, -spread * 0.5);
+                    // Live 3D `mflare1.sbx` and billowing `a_chaf1.tga` trajectories are driven
+                    // by `sync_decoy_visuals_system` directly from `sim.decoys` (Wave 107A DLL
+                    // integrators); emit a brief muzzle/launch puff at deployment.
+                    for k in 0..2 {
+                        let spread = (k as f32 - 0.5) * 1.1;
+                        let vel = *velocity * 0.25 + Vec3::new(spread, 1.2, -spread * 0.5);
                         commands.spawn((
                             ParticleVfx {
                                 velocity: vel,
                                 age: 0.0,
-                                max_age: if *is_flare { 2.4 } else { 2.8 },
-                                start_scale: if *is_flare { 0.85 } else { 1.4 },
-                                end_scale: if *is_flare { 0.35 } else { 3.6 },
-                                gravity: if *is_flare { 9.5 } else { 1.8 },
+                                max_age: 0.45,
+                                start_scale: if *is_flare { 0.65 } else { 0.9 },
+                                end_scale: if *is_flare { 0.20 } else { 1.8 },
+                                gravity: 0.0,
                             },
                             Mesh3d(vfx_assets.billboard_mesh.clone()),
                             MeshMaterial3d(if *is_flare {
@@ -4533,6 +4538,27 @@ pub fn step_simulation_system(
             extra_one_shots.push((radar_warning_wav(), 0.62, 0.45));
         }
     }
+
+    // Retail DLL 0x100a060b / 0x100a0629..0x100a0694: Regen Area activates only in multiplayer
+    // for living local vehicles or on-foot players and plays `regen.wav` once on entry.
+    let now_in_regen_area = if sim_res.session.player_control == ControlMode::OnFoot {
+        sim_res.session.pedestrian.health > 0.0
+            && sim_res
+                .session
+                .world
+                .is_on_regen_pad(sim_res.session.pedestrian.position)
+    } else if let Some(pidx) = sim_res.session.player_vehicle_index() {
+        let pv = &sim_res.session.vehicles[pidx];
+        !pv.destroyed && sim_res.session.world.is_on_regen_pad(pv.position)
+    } else {
+        false
+    };
+    let play_regen_entry = should_play_regen_entry_wav(
+        sim_res.session.local_peer_id.is_some(),
+        sim_res.prev_in_regen_area,
+        now_in_regen_area,
+    );
+    sim_res.prev_in_regen_area = now_in_regen_area;
 
     let mut env_periodic_wavs: Vec<String> = Vec::new();
     {
@@ -4862,11 +4888,8 @@ pub fn step_simulation_system(
             {
                 queue_wasm_one_shot(bank, "clockon2.wav", 0.40, now_secs, 0.42);
             }
-            if let Some(pidx) = sim_res.session.player_vehicle_index() {
-                let pv = &sim_res.session.vehicles[pidx];
-                if sim_res.session.world.is_on_regen_pad(pv.position) && !pv.destroyed {
-                    queue_wasm_one_shot(bank, "regen.wav", 0.50, now_secs, 0.85);
-                }
+            if play_regen_entry {
+                queue_wasm_one_shot(bank, "regen.wav", 0.56, now_secs, 0.25);
             }
             if sim_res.session.player_control == ControlMode::OnFoot
                 && sim_res.session.pedestrian.grounded
@@ -5076,20 +5099,17 @@ pub fn step_simulation_system(
                 0.42,
             );
         }
-        if let Some(pidx) = sim_res.session.player_vehicle_index() {
-            let pv = &sim_res.session.vehicles[pidx];
-            if sim_res.session.world.is_on_regen_pad(pv.position) && !pv.destroyed {
-                play_one_shot(
-                    &mut commands,
-                    bank,
-                    vfs.provider.as_ref(),
-                    assets,
-                    "regen.wav",
-                    0.65,
-                    now_secs,
-                    0.85,
-                );
-            }
+        if play_regen_entry {
+            play_one_shot(
+                &mut commands,
+                bank,
+                vfs.provider.as_ref(),
+                assets,
+                "regen.wav",
+                0.70,
+                now_secs,
+                0.25,
+            );
         }
         if sim_res.session.player_control == ControlMode::OnFoot
             && sim_res.session.pedestrian.grounded
@@ -5187,6 +5207,125 @@ pub fn step_simulation_system(
 /// Retail DLL 0x101a51b2 / 0x101b2860 (V2): renders each active Cutting Laser as a persistent
 /// `tfx_lasr.tga` beam spanning muzzle -> hit point plus an `lfhlaser.tga` impact flare.
 #[allow(clippy::type_complexity)]
+/// Compute live 3D transform for a Flare (`mflare1.sbx`) or Chaff (`a_chaf1.tga`) decoy
+/// synced directly to `SimSession::decoys` (Wave 107A DLL integrators).
+///
+/// Retail DLL 0x101a2359..0x101a244e: chaff rises tightly as a canister (`vy >= 0`) and
+/// blossoms into a broad radar-jamming cloud once descending (`vy < 0`).
+fn decoy_visual_transform(
+    decoy: &i82_sim::CountermeasureDecoy,
+    cam_pos: Option<Vec3>,
+    elapsed_secs: f32,
+) -> Transform {
+    if decoy.is_flare {
+        let dir = decoy.velocity.normalize_or_zero();
+        let rot = if dir.length_squared() > 1e-4 {
+            Transform::from_translation(decoy.position)
+                .looking_to(dir, Vec3::Y)
+                .rotation
+                * Quat::from_rotation_z(elapsed_secs * 6.0)
+        } else {
+            Quat::from_rotation_y(elapsed_secs * 4.0)
+        };
+        let pulse = 0.85 + 0.15 * (elapsed_secs * 18.0).sin().abs();
+        Transform::from_translation(decoy.position)
+            .with_rotation(rot)
+            .with_scale(Vec3::splat(pulse))
+    } else {
+        let burst = if decoy.velocity.y < 0.0 {
+            let age_after_peak = (10.0 - decoy.ttl).clamp(0.0, 10.0);
+            (2.4 + age_after_peak * 0.22).min(4.2)
+        } else {
+            0.95
+        };
+        let mut tf = Transform::from_translation(decoy.position).with_scale(Vec3::splat(burst));
+        if let Some(cp) = cam_pos {
+            tf.look_at(cp, Vec3::Y);
+        }
+        tf
+    }
+}
+
+/// Keeps live 3D `mflare1.sbx` flare meshes and billowing `a_chaf1.tga` chaff bursts locked
+/// to `SimSession::decoys` for their full DLL lifetimes.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_decoy_visuals_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    sim_res: Option<Res<ActiveSim>>,
+    vfs: Res<ActiveVfs>,
+    vfx_assets: Option<Res<VfxAssets>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    cam_q: Query<&GlobalTransform, With<FlyCamera>>,
+    mut decoy_q: Query<(Entity, &DecoyVisual, &mut Transform)>,
+) {
+    let (Some(sim_res), Some(vfx)) = (sim_res.as_deref(), vfx_assets.as_deref()) else {
+        return;
+    };
+    let cam_pos = cam_q.iter().next().map(GlobalTransform::translation);
+    let elapsed = time.elapsed_secs();
+    let decoys = &sim_res.session.decoys;
+
+    let mut matched: HashMap<(usize, bool), Entity> = HashMap::new();
+    for (ent, dv, mut tf) in &mut decoy_q {
+        if let Some(d) = decoys.get(dv.slot_index)
+            && d.is_flare == dv.is_flare
+        {
+            *tf = decoy_visual_transform(d, cam_pos, elapsed);
+            matched.insert((dv.slot_index, dv.is_flare), ent);
+        } else {
+            commands.entity(ent).despawn();
+        }
+    }
+
+    let mut textures = TextureCache::new();
+    for (idx, d) in decoys.iter().enumerate() {
+        if matched.contains_key(&(idx, d.is_flare)) {
+            continue;
+        }
+        let tf = decoy_visual_transform(d, cam_pos, elapsed);
+        if d.is_flare
+            && let Ok(bytes) = resolve_sbx_bytes("mflare1.sbx", vfs.provider.as_ref())
+            && let Ok(model) = SbxModel::parse(&bytes)
+            && let Ok(ent) = spawn_sbx_model(
+                &mut commands,
+                Some(sim_res.arena_root),
+                tf,
+                &model,
+                ModelLod::All,
+                None,
+                vfs.provider.as_ref(),
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+        {
+            commands.entity(ent).insert(DecoyVisual {
+                slot_index: idx,
+                is_flare: true,
+            });
+            continue;
+        }
+        commands.spawn((
+            DecoyVisual {
+                slot_index: idx,
+                is_flare: d.is_flare,
+            },
+            Mesh3d(vfx.billboard_mesh.clone()),
+            MeshMaterial3d(if d.is_flare {
+                vfx.flare_mat.clone()
+            } else {
+                vfx.chaff_mat.clone()
+            }),
+            tf,
+            ChildOf(sim_res.arena_root),
+        ));
+    }
+}
+
 pub fn sync_laser_beams_system(
     mut commands: Commands,
     active_sim: Option<Res<ActiveSim>>,
@@ -8624,7 +8763,13 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
     .insert_resource(launch.render_config)
     .insert_resource(PendingSceneReload::default())
     .add_systems(Startup, setup_initial_scene)
-    .add_systems(Update, fade_skid_ribbons.after(step_simulation_system))
+    .add_systems(
+        Update,
+        (
+            fade_skid_ribbons.after(step_simulation_system),
+            sync_decoy_visuals_system.after(step_simulation_system),
+        ),
+    )
     .add_systems(
         Update,
         (
@@ -11312,6 +11457,7 @@ mod wasm_entry {
             Update,
             (
                 fade_skid_ribbons.after(step_simulation_system),
+                sync_decoy_visuals_system.after(step_simulation_system),
                 sync_mission_actors_system.after(step_simulation_system),
             ),
         )
@@ -11380,6 +11526,12 @@ mod wasm_entry {
             }),
         ));
     }
+}
+
+/// Retail DLL 0x100a060b / 0x100a0629..0x100a0694: Regen Area activates only in multiplayer
+/// and plays `regen.wav` once on rising-edge entry (no periodic loop, no solo trigger).
+fn should_play_regen_entry_wav(mp_active: bool, prev_in_regen: bool, now_in_regen: bool) -> bool {
+    mp_active && now_in_regen && !prev_in_regen
 }
 
 /// Retail horn / police siren toggle cue shared across native and WASM audio paths.
@@ -14236,5 +14388,80 @@ Vehicle_Data {
         assert_eq!(resolve_horn_or_siren_wav(false, true), "vhorn4xx.wav");
         assert_eq!(resolve_horn_or_siren_wav(true, true), "sirenon.wav");
         assert_eq!(resolve_horn_or_siren_wav(true, false), "sirenoff.wav");
+    }
+
+    #[test]
+    fn wave108_regen_entry_wav_requires_mp_and_rising_edge() {
+        assert!(!should_play_regen_entry_wav(false, false, true));
+        assert!(should_play_regen_entry_wav(true, false, true));
+        assert!(!should_play_regen_entry_wav(true, true, true));
+        assert!(!should_play_regen_entry_wav(true, true, false));
+        assert!(!should_play_regen_entry_wav(true, false, false));
+    }
+
+    #[test]
+    fn wave108_decoy_visual_transform_tracks_flare_velocity_and_chaff_descent_burst() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        let msa_bytes = vfs.read_bytes("m10.msa").expect("read m10.msa");
+        let msa = parse_msa(&decode_i82_text(&msa_bytes)).expect("parse m10.msa");
+        let mrm_bytes = vfs.read_bytes(&msa.terrain_file).expect("read m10 mrm");
+        let mrm = MrmTerrain::parse(&mrm_bytes).expect("parse m10 mrm");
+        let mut session = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            Some("litstock.vdf"),
+            GameMode::KillFest,
+            false,
+        );
+        session.spawn_remote_decoy(
+            1,
+            true,
+            Vec3::new(10.0, 60.0, 20.0),
+            Vec3::new(0.0, 15.0, 12.0),
+        );
+        session.spawn_remote_decoy(
+            1,
+            false,
+            Vec3::new(-5.0, 60.0, 8.0),
+            Vec3::new(0.0, 38.0, 0.0),
+        );
+        assert_eq!(session.decoys.len(), 2);
+
+        let flare_tf = decoy_visual_transform(&session.decoys[0], Some(Vec3::ZERO), 0.25);
+        assert_eq!(flare_tf.translation, Vec3::new(10.0, 60.0, 20.0));
+        assert!(flare_tf.scale.x >= 0.84 && flare_tf.scale.x <= 1.01);
+
+        let chaff_rising = decoy_visual_transform(&session.decoys[1], Some(Vec3::ZERO), 0.25);
+        assert_eq!(chaff_rising.translation, Vec3::new(-5.0, 60.0, 8.0));
+        assert!(
+            chaff_rising.scale.x < 1.2,
+            "rising chaff canister should stay compact before descent burst, got {}",
+            chaff_rising.scale.x
+        );
+
+        // Step chaff past apex until vertical velocity turns negative -> visual burst expands.
+        for _ in 0..160 {
+            let _ = session.step(i82_sim::FIXED_DT, &i82_sim::PlayerCommand::default());
+        }
+        let chaff = session
+            .decoys
+            .iter()
+            .find(|d| !d.is_flare)
+            .expect("chaff remains live past apex");
+        assert!(
+            chaff.velocity.y < 0.0,
+            "chaff should be descending after apex"
+        );
+        let chaff_burst = decoy_visual_transform(chaff, Some(Vec3::ZERO), 2.0);
+        assert!(
+            chaff_burst.scale.x >= 2.4,
+            "descending chaff should blossom into full burst cloud, got {}",
+            chaff_burst.scale.x
+        );
     }
 }

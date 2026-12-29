@@ -86,7 +86,10 @@ impl ArtilleryAim {
         let delta = self.point - shot.position;
         let speed = shot.velocity.length();
         let mut direction = delta.normalize_or(Vec3::Z);
-        if shot.class != crate::WeaponClass::Laser {
+        if !matches!(
+            shot.class,
+            crate::WeaponClass::Laser | crate::WeaponClass::Flame
+        ) {
             // Match the target's transverse velocity. The remaining projectile
             // speed closes the distance along the initial sight line.
             let lateral = self.velocity - direction * self.velocity.dot(direction);
@@ -921,7 +924,7 @@ impl MissionRuntime {
             let distance = offset.length();
             let pivot = gun.pivot();
             // Laser vtable +0xb4 at 0x101a54f0 tests a target raised by
-            // 0.6 m against 22,500 m². Its beam still has a 500 m extent.
+            // 0.6 m against 22,500 m². The damage ray itself is 100 m.
             let laser_in_range = (pos + Vec3::Y * 0.6).distance_squared(pivot) <= 22_500.;
             let eligible = |slot: &WeaponSlot| {
                 (slot.ammo > 0 || slot.max_ammo == 0)
@@ -933,7 +936,10 @@ impl MissionRuntime {
             let Some(primary) = gun.weapons.iter().take(6).find(|s| eligible(s)) else {
                 continue;
             };
-            let flight = if primary.class == crate::WeaponClass::Laser {
+            let flight = if matches!(
+                primary.class,
+                crate::WeaponClass::Laser | crate::WeaponClass::Flame
+            ) {
                 0.
             } else {
                 distance / primary.bullet_velocity.max(1.)
@@ -956,6 +962,11 @@ impl MissionRuntime {
                 if slot.cooldown <= 0. && eligible(slot) {
                     fire(&gun.shooter, slot, &aim);
                 }
+            }
+        }
+        for gun in self.artillery.values_mut() {
+            for slot in &mut gun.weapons {
+                slot.finish_trigger(dt);
             }
         }
     }
@@ -2657,7 +2668,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(impacts, vec![280]);
+        assert_eq!(impacts, vec![282]);
         let slot = sim.vehicle_weapons[shooter]
             .iter()
             .position(|s| s.class == WeaponClass::OrbitalUplink)
@@ -2674,7 +2685,7 @@ mod tests {
             let shot = sim.projectiles.last().unwrap();
             assert_eq!(shot.owner_vehicle_id, owner);
             assert!((shot.position - aim).with_y(0.).length() < 0.01);
-            assert_eq!(sim.vehicle_weapons[shooter][slot].ammo, 4);
+            assert_eq!(sim.vehicle_weapons[shooter][slot].ammo, 0);
         }
 
         let mut sim = load_test_session_mode("t25", GameMode::KillFest, true).unwrap();
@@ -3225,7 +3236,7 @@ mod tests {
             (160., 0, 0),
             (140., 0, 8),
             (11., 0, 8),
-            (9., 2, 8),
+            (9., 16, 8),
             (200., 0, 0),
         ] {
             sim.projectiles.clear();

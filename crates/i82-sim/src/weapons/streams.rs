@@ -1,0 +1,279 @@
+//! Per-mount state for weapons whose collision shape survives between updates.
+use super::{Hazard, SimWorld, VehicleState, WeaponClass, WeaponSlot};
+use crate::vehicle::{RETAIL_SEED, retail_draw};
+use glam::Vec3;
+
+#[derive(Clone)]
+pub(crate) struct Emitters {
+    pub(super) dt: f32,
+    jets: Vec<Jet>,
+    trails: Vec<Trail>,
+}
+
+impl Default for Emitters {
+    fn default() -> Self {
+        Self {
+            dt: crate::FIXED_DT,
+            jets: vec![],
+            trails: vec![],
+        }
+    }
+}
+
+impl Emitters {
+    pub(crate) fn begin_tick(&mut self, dt: f32) {
+        self.dt = dt;
+        // Releasing the trigger drops the writer's reference. The actual
+        // patches remain in the world until their own clock expires.
+        self.trails.retain_mut(|t| std::mem::take(&mut t.held));
+        self.jets.retain_mut(|jet| {
+            if jet.shot.take().is_none() {
+                jet.phase = 0.;
+                jet.advance(dt, false, 1.);
+            }
+            !jet.particles.is_empty()
+        });
+    }
+
+    pub(super) fn jet(
+        &mut self,
+        slot: &WeaponSlot,
+        shooter: &VehicleState,
+        id: u64,
+        origin: Vec3,
+        axis: Vec3,
+    ) -> Vec3 {
+        let goal = origin + axis * 14. - Vec3::Y * 0.3;
+        let jet = if let Some(jet) = self
+            .jets
+            .iter_mut()
+            .find(|j| j.owner == shooter.id && j.mount == slot.mount)
+        {
+            jet
+        } else {
+            self.jets.push(Jet {
+                owner: shooter.id,
+                mount: slot.mount.clone(),
+                shot: None,
+                tip: goal,
+                reach: 0.,
+                phase: 0.,
+                particles: vec![],
+                rng: RETAIL_SEED,
+            });
+            self.jets.last_mut().unwrap()
+        };
+        jet.shot = Some(id);
+        // 0x1018546c..0x101859da. Cubic Hermite curve with a smoothed
+        // world-space tip. Motion bends the jet without a carrier impulse.
+        jet.tip = (jet.tip + goal) * 0.5;
+        let up = shooter.rotation
+            * (glam::Quat::from_rotation_y(slot.turret_yaw)
+                * glam::Quat::from_rotation_x(-slot.turret_pitch)
+                * Vec3::Y);
+        let start = (axis + up * 0.1) * 3.;
+        let end = (jet.tip - (origin + axis * 5.)) * 1.5;
+        let offset = jet.tip - origin;
+        let t = jet.reach;
+        (((start + end - 2. * offset) * t + (3. * offset - 2. * start - end)) * t + start) * t
+    }
+
+    pub(super) fn clip_jet(&mut self, id: u64, fraction: f32) {
+        if let Some(jet) = self.jets.iter_mut().find(|j| j.shot == Some(id)) {
+            jet.advance(self.dt, true, fraction);
+        }
+    }
+
+    pub(super) fn lay(
+        &mut self,
+        slot: &WeaponSlot,
+        shooter: &VehicleState,
+        world: &SimWorld,
+        hazards: &[Hazard],
+        next_id: u64,
+    ) -> (Vec<Vec3>, f32) {
+        let outlet = drop_mount(shooter, slot) - shooter.forward() * 0.5;
+        // A transverse pair of terrain samples forms one row of the strip.
+        let row = |point| {
+            let side = shooter.right() * 1.9;
+            let edge = |p: Vec3| p.with_y(world.sample_ground(p).height + 0.09);
+            (edge(point - side) + edge(point + side)) * 0.5
+        };
+        let active = self
+            .trails
+            .iter_mut()
+            .find(|t| t.owner == shooter.id && t.mount == slot.mount && t.class == slot.class);
+        if let Some(t) = active {
+            t.held = true;
+            if let Some(first) = hazards.iter().find(|h| h.id == t.first)
+                && first.remaining_life >= 10.
+                && t.rows < 16
+            {
+                // 0x101a8b2e / 0x101b9621. Only one new row per update,
+                // even if the car has travelled several row widths.
+                if t.last.distance_squared(outlet) < 3.61 {
+                    return (vec![], first.remaining_life);
+                }
+                let next = row(outlet);
+                let center = (t.last + next) * 0.5;
+                t.last = next;
+                t.rows += 1;
+                return (vec![center], first.remaining_life);
+            }
+            t.held = false;
+        }
+        // 0x101a773b..0x101a84da. Three rows give two contact
+        // centers. New strips also start here after a rollover.
+        let a = row(outlet - shooter.forward() * 3.8);
+        let b = row(outlet - shooter.forward() * 1.9);
+        let c = row(outlet);
+        self.trails
+            .retain(|t| !(t.owner == shooter.id && t.mount == slot.mount && t.class == slot.class));
+        self.trails.push(Trail {
+            owner: shooter.id,
+            mount: slot.mount.clone(),
+            class: slot.class,
+            first: next_id,
+            held: true,
+            last: c,
+            rows: 3,
+        });
+        (vec![(a + b) * 0.5, (b + c) * 0.5], 15.)
+    }
+}
+
+pub(crate) fn drop_mount(shooter: &VehicleState, slot: &WeaponSlot) -> Vec3 {
+    let mount = if slot.mount.to_ascii_lowercase().starts_with("drop") {
+        &slot.mount
+    } else {
+        "Dropper1"
+    };
+    shooter.position + shooter.rotation * shooter.spec.muzzle_local_for_mount(mount, false)
+}
+
+#[derive(Clone)]
+struct Trail {
+    owner: u32,
+    mount: String,
+    class: WeaponClass,
+    held: bool,
+    first: u64,
+    last: Vec3,
+    rows: u8,
+}
+
+#[derive(Clone)]
+struct Jet {
+    owner: u32,
+    mount: String,
+    shot: Option<u64>,
+    tip: Vec3,
+    reach: f32,
+    phase: f32,
+    particles: Vec<Particle>,
+    rng: u32,
+}
+
+#[derive(Clone)]
+struct Particle {
+    ends: [f32; 2],
+    rates: [f32; 2],
+    age: f32,
+}
+
+impl Particle {
+    fn advance(&mut self, dt: f32, limit: f32) -> bool {
+        self.age += dt;
+        for (end, rate) in self.ends.iter_mut().zip(self.rates) {
+            *end += rate * dt;
+            if *end > limit {
+                return false;
+            }
+        }
+        self.age < 0.6
+    }
+}
+
+impl Jet {
+    fn advance(&mut self, dt: f32, held: bool, limit: f32) {
+        // The ray uses LAST update's farthest surviving second endpoint
+        // (+0x194). Newly emitted particles don't extend it until next pass.
+        self.reach = 0.;
+        self.particles.retain_mut(|p| {
+            if !p.advance(dt, limit) {
+                return false;
+            }
+            self.reach = self.reach.max(p.ends[1]);
+            retail_draw(&mut self.rng);
+            true
+        });
+        if !held {
+            return;
+        }
+        self.phase += dt.min(1.);
+        while self.phase > 0. {
+            self.phase -= 0.025;
+            let r = f32::from(retail_draw(&mut self.rng) as i16) / 33000.;
+            retail_draw(&mut self.rng); // visual width
+            let (ends, rates) = if r > 0. {
+                ([0., 0.1], [1. + 0.3 * r, 1.1 + 0.4 * r])
+            } else {
+                ([0.1, 0.], [1.1 + 0.4 * r, 1. + 0.3 * r])
+            };
+            let mut p = Particle {
+                ends,
+                rates,
+                age: 0.,
+            };
+            if p.advance(self.phase, limit) {
+                retail_draw(&mut self.rng);
+                self.particles.push(p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave108_tank_and_particle_boundaries() {
+        let mut slot = WeaponSlot::from_wdf(
+            &i82_formats::ascii::WeaponDef {
+                id: "Turreted_Cutting_Laser".into(),
+                max_ammo: 5,
+                fire_rate: 0.5,
+                yaw_rate: Some(2.),
+                ..Default::default()
+            },
+            "Top1",
+        );
+        slot.ammo = 0;
+        // No recharge latency. Exactly enough charge to cover the drain
+        // leaves zero and therefore cannot produce a damaging sample.
+        for _ in 0..2 {
+            slot.finish_trigger(crate::FIXED_DT);
+        }
+        assert_eq!((slot.ammo, slot.recharge_accum), (0, 0.5));
+        assert!(!slot.adjust_charge(-0.5));
+        for _ in 0..3 {
+            slot.finish_trigger(crate::FIXED_DT);
+        }
+        assert!(slot.adjust_charge(-0.5));
+        assert_eq!((slot.ammo, slot.recharge_accum), (0, 0.25));
+        let mut p = Particle {
+            ends: [0., 0.125],
+            rates: [1., 1.],
+            age: 0.,
+        };
+        assert!(p.advance(0.125, 0.25));
+        assert!(!p.advance(0.001, 0.25));
+        let mut p = Particle {
+            ends: [0., 0.],
+            rates: [1., 1.],
+            age: 0.,
+        };
+        assert!(!p.advance(0.6, 1.));
+    }
+}

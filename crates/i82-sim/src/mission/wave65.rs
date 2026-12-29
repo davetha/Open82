@@ -412,7 +412,8 @@ fn wave65_suspension_hill_hold_splash_and_turret_slew() {
         shot.cosmetic = cosmetic;
         shot.damage = 50.;
         shot.class = WeaponClass::Mortar;
-        shot.remaining_life = FIXED_DT;
+        // Direct hits occur on a live sweep. Splash-only cases expire first.
+        shot.remaining_life = if distance == 0. { FIXED_DT } else { 0. };
         session.projectiles.push(shot);
         let events = session.step(FIXED_DT, &PlayerCommand::default());
         assert_eq!(

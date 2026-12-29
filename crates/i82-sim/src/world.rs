@@ -349,6 +349,32 @@ fn add_road(tiles: &mut RoadTiles, road: &i82_formats::ascii::RoadDef, material:
     }
 }
 
+// This is a global config.def token (0x10070028), independent of
+// World_Data in an MSA or the engine tier in a CDF.
+fn configured_gravity(vfs: &dyn VfsProvider) -> f32 {
+    let mut gravity = crate::vehicle::GRAVITY;
+    if let Ok(bytes) = vfs.read_bytes("config.def") {
+        for line in decode_i82_text(&bytes).lines() {
+            let mut fields = line
+                .split("//")
+                .next()
+                .unwrap_or_default()
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '='))
+                .filter(|s| !s.is_empty());
+            if fields
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Gravity_Scale"))
+                && let Some(scale) = fields.next().and_then(|s| s.parse::<f32>().ok())
+                && scale >= 0.
+                && (9.8 * scale).is_finite()
+            {
+                gravity = 9.8 * scale;
+            }
+        }
+    }
+    gravity
+}
+
 #[cfg_attr(test, derive(Clone))]
 pub struct SimWorld {
     texture_materials: Vec<Material>,
@@ -358,6 +384,8 @@ pub struct SimWorld {
     pub terrain: MrmTerrain,
     pub surfaces: Vec<SurfaceDef>,
     pub water_level: f32,
+    /// Downward acceleration shared by rigid bodies and mortar shells.
+    pub gravity: f32,
     /// Global particle setting (DLL 0x102edd18 + 0x188). Independent of wet physics.
     pub particle_detail: f32,
     pub weather: i82_formats::ascii::WeatherKind,
@@ -1137,6 +1165,7 @@ impl SimWorld {
             terrain,
             surfaces,
             water_level: msa.water.level,
+            gravity: configured_gravity(vfs),
             particle_detail: 1.0,
             weather: msa.world.weather,
             music_track: msa.music_track,
@@ -1511,20 +1540,28 @@ impl SimWorld {
     // Door clearance uses a finite, two-sided segment, including the
     // part beyond H_PED. A raised ray can pass over a low obstacle.
     pub(crate) fn exit_ray_blocked(&self, from: Vec3, to: Vec3) -> bool {
+        self.solid_ray_fraction(from, to).is_some()
+    }
+
+    // 0x100ea910 mode 2. A finite segment can cross a thin wall,
+    // hit the underside of a bridge or start inside a solid.
+    pub(crate) fn solid_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
         let delta = to - from;
-        if self.solid_boxes().any(|b| {
-            box_interval(
+        let mut first = f32::INFINITY;
+        for b in self.solid_boxes() {
+            if let Some((lo, hi)) = box_interval(
                 b.inv_rotation * (from - b.center),
                 b.inv_rotation * delta,
                 b.half_extents,
-            )
-            .is_some_and(|(lo, hi)| lo <= 1. && hi >= 0.)
-        }) {
-            return true;
+            ) && lo <= 1.
+                && hi >= 0.
+            {
+                first = first.min(lo.max(0.));
+            }
         }
         let lo = from.min(to);
         let hi = from.max(to);
-        self.mesh_colliders.iter().any(|mesh| {
+        for mesh in &self.mesh_colliders {
             if !mesh.active
                 || hi.x < mesh.min_x
                 || lo.x > mesh.max_x
@@ -1533,21 +1570,85 @@ impl SimWorld {
                 || hi.z < mesh.min_z
                 || lo.z > mesh.max_z
             {
-                return false;
+                continue;
             }
-            mesh.wall_tris.iter().chain(&mesh.floor_tris).any(|tri| {
+            for tri in mesh.wall_tris.iter().chain(&mesh.floor_tris) {
                 let denom = delta.dot(tri.normal);
                 if denom.abs() < 1e-6 {
-                    return false;
+                    continue;
                 }
                 let t = (tri.a - from).dot(tri.normal) / denom;
-                if !(0. ..=1.).contains(&t) {
-                    return false;
+                if t >= first || !(0. ..=1.).contains(&t) {
+                    continue;
                 }
                 let point = from + delta * t;
-                point.distance_squared(closest_point_on_triangle(point, tri.a, tri.b, tri.c)) < 1e-6
-            })
-        })
+                if point.distance_squared(closest_point_on_triangle(point, tri.a, tri.b, tri.c))
+                    < 1e-6
+                {
+                    first = t;
+                }
+            }
+        }
+        first.is_finite().then_some(first)
+    }
+
+    pub(crate) fn weapon_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let mut first = self.solid_ray_fraction(from, to);
+        let delta = to - from;
+        if let Some(p) = self.breakaway_hit(from, to) {
+            let t = (p - from).dot(delta) / delta.length_squared().max(f32::EPSILON);
+            first = Some(t.min(first.unwrap_or(1.)));
+        }
+        // Retail MRM tiles have two 16 m cells per axis. Between cell edges
+        // and diagonals, the height difference along the ray is linear.
+        // Checking all four edge families catches grazing a narrow ridge.
+        let below = |t| {
+            let p: Vec3 = from + delta * t;
+            p.y <= self.terrain.sample_height(p.x, p.z).unwrap_or_default()
+        };
+        if below(0.) {
+            return Some(0.);
+        }
+        let mut hi = first.unwrap_or(1.);
+        let mut terrain_hit = below(hi);
+        let x = from.x - self.terrain.bounds.x0 as f32;
+        let z = from.z - self.terrain.bounds.z0 as f32;
+        for (start, span) in [
+            (x, delta.x),
+            (z, delta.z),
+            (x + z, delta.x + delta.z),
+            (x - z, delta.x - delta.z),
+        ] {
+            if span == 0. {
+                continue;
+            }
+            let start = span.signum() * start;
+            let step = i82_formats::mrm::TILE_SIZE / 2.;
+            let edge = (start / step).floor() * step;
+            // Keep malformed, unbounded network velocities out of the loop.
+            let crossings = ((start + span.abs() * hi - edge) / step).clamp(0., 128.) as u32;
+            for i in 1..=crossings {
+                let t = (edge + i as f32 * step - start) / span.abs();
+                if t < hi && below(t) {
+                    hi = t;
+                    terrain_hit = true;
+                    break;
+                }
+            }
+        }
+        if !terrain_hit {
+            return first;
+        }
+        let mut lo = 0.;
+        for _ in 0..22 {
+            let mid = 0.5 * (lo + hi);
+            if below(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(hi)
     }
 
     // A roof approaching a polygon from below must meet its underside. Keep

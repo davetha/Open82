@@ -346,6 +346,7 @@ pub struct SimSession {
     pub projectiles: Vec<Projectile>,
     pub hazards: Vec<Hazard>,
     pub active_laser_beams: Vec<ActiveLaserBeam>,
+    emitters: weapons::Emitters,
     pub events: Vec<SimEvent>,
     pub feed: Vec<String>,
     pub sim_time: f32,
@@ -902,6 +903,7 @@ impl SimSession {
             projectiles: Vec::new(),
             hazards: Vec::new(),
             active_laser_beams: Vec::new(),
+            emitters: weapons::Emitters::default(),
             events: Vec::new(),
             feed: vec![format!(
                 "Entered {} - \"{}\" [{}]",
@@ -1548,11 +1550,7 @@ impl SimSession {
             radius: eff_radius,
             damage: eff_damage,
             remaining_life,
-            arm_delay: if ttl_override.is_none() && kind == HazardKind::OilSlick {
-                0.35
-            } else {
-                0.
-            },
+            arm_delay: 0.,
             cosmetic: true,
         });
     }
@@ -1981,6 +1979,8 @@ impl SimSession {
             self.vehicles[pidx].reset_at(pos, rot);
             for w in &mut self.vehicle_weapons[pidx] {
                 w.ammo = w.max_ammo;
+                w.recharge_accum = 0.;
+                w.cooldown = 0.;
             }
             for s in &mut self.vehicle_specials[pidx] {
                 s.ammo = s.max_ammo;
@@ -2110,7 +2110,9 @@ impl SimSession {
             max_speed: velocity.length().max(100.0),
             damage,
             splash_radius,
-            remaining_life: if class == WeaponClass::Mortar {
+            remaining_life: if class == WeaponClass::OrbitalUplink {
+                weapons::LARS_DELAY
+            } else if class == WeaponClass::Mortar {
                 self.catalog
                     .get("gmortar")
                     .map(|w| w.max_range / w.bullet_velocity.max(1.0))
@@ -2557,6 +2559,7 @@ impl SimSession {
 
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
         self.sim_time += dt;
+        self.emitters.begin_tick(dt);
         self.events.clear();
         for veh in &mut self.vehicles {
             veh.init_controller(&mut self.effects_rng);
@@ -2777,7 +2780,7 @@ impl SimSession {
                 let shooter_clone = self.vehicles[pidx].clone();
                 let locked = self.target_lock.locked
                     && self.vehicle_weapons[pidx][hp_idx].seeker() == self.lock_seeker;
-                fire_weapon_slot(
+                self.emitters.fire(
                     &mut self.vehicle_weapons[pidx][hp_idx],
                     &shooter_clone,
                     target_clone.as_ref(),
@@ -2807,7 +2810,7 @@ impl SimSession {
                             .eq_ignore_ascii_case(mount_group(&selected_mount))
                         {
                             let slot_locked = locked && slot.seeker() == self.lock_seeker;
-                            fire_weapon_slot(
+                            self.emitters.fire(
                                 slot,
                                 &shooter_clone,
                                 target_clone.as_ref(),
@@ -2821,7 +2824,7 @@ impl SimSession {
                         }
                     }
                 } else if let Some(slot) = self.vehicle_weapons[pidx].get_mut(selected_idx) {
-                    fire_weapon_slot(
+                    self.emitters.fire(
                         slot,
                         &shooter_clone,
                         target_clone.as_ref(),
@@ -3214,6 +3217,14 @@ impl SimSession {
             }
         }
 
+        for (car, slots) in self.vehicles.iter().zip(&mut self.vehicle_weapons) {
+            if !car.mission_hidden {
+                for slot in slots {
+                    slot.finish_trigger(dt);
+                }
+            }
+        }
+
         // 0x100d865c resolves the USER driver even when riding. Refresh
         // after boarding and before any integration or projectile damage.
         let user_team = self
@@ -3362,6 +3373,8 @@ impl SimSession {
                         veh.reset_at(p, sp.rotation);
                         for w in &mut self.vehicle_weapons[vi] {
                             w.ammo = w.max_ammo;
+                            w.recharge_accum = 0.;
+                            w.cooldown = 0.;
                         }
                         for s in &mut self.vehicle_specials[vi] {
                             s.ammo = s.max_ammo;
@@ -3584,6 +3597,7 @@ impl SimSession {
                 mission: self.mission_runtime.as_mut(),
                 exploded: &mut exploded_props,
                 user_scripted: self.pedestrian.script_controlled,
+                emitters: &mut self.emitters,
             },
             &self.decoys,
             &mut self.vehicles,
@@ -4476,7 +4490,7 @@ impl SimSession {
                             .get(&key)
                             .copied()
                             .or_else(|| target.map(|(p, v)| p + 2. * v));
-                        if weapons::fire_weapon_slot_aimed(
+                        if self.emitters.fire_aimed(
                             slot,
                             car,
                             None,
@@ -4603,7 +4617,7 @@ impl SimSession {
                 dt,
                 |shooter, slot, aim| {
                     let first = self.projectiles.len();
-                    fire_weapon_slot(
+                    self.emitters.fire(
                         slot,
                         shooter,
                         None,
@@ -4682,52 +4696,8 @@ fn number_hidden_mounts(spec: &VehiclePhysicsSpec, slots: &mut [WeaponSlot]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fire_weapon_slot(
-    slot: &mut WeaponSlot,
-    shooter: &VehicleState,
-    target: Option<&VehicleState>,
-    locked: bool,
-    world: &SimWorld,
-    next_id: &mut u64,
-    projectiles: &mut Vec<Projectile>,
-    hazards: &mut Vec<Hazard>,
-    events: &mut Vec<SimEvent>,
-) -> bool {
-    let before = projectiles.len();
-    let fired = weapons::fire_weapon_slot(
-        slot,
-        shooter,
-        target,
-        locked,
-        world,
-        next_id,
-        projectiles,
-        hazards,
-        events,
-    );
-    // The standard muzzle query only receives a mount name. A slewed gun
-    // needs the exit face in the actual direction of fire, including aft.
-    if fired
-        && slot.turreted
-        && shooter.spec.is_hidden()
-        && let Some(shot) = projectiles.get_mut(before)
-        && let Some(SimEvent::WeaponFired {
-            position,
-            projectile_id: Some(id),
-            ..
-        }) = events.last_mut()
-        && *id == shot.id
-    {
-        let aim = Quat::from_rotation_y(slot.turret_yaw)
-            * Quat::from_rotation_x(-slot.turret_pitch)
-            * Vec3::Z;
-        let muzzle = shooter.spec.clear_muzzle(&slot.mount, true, aim) + 1.1 * aim;
-        shot.position = shooter.position + shooter.rotation * muzzle;
-        *position = shot.position;
-    }
-    fired
-}
+#[cfg(test)]
+use weapons::fire_weapon_slot;
 
 /// Enforce all 8 retail `.msa` `World_Data` weapon/defense restriction flags (`No_*`,
 /// DLL `0x1026e224..0x1026e298`) when spawning or equipping a vehicle onto a map.
@@ -7251,20 +7221,19 @@ mod tests {
             shooter.forward()
         );
 
-        // W3: Cutting Laser full cell (400 samples) recharges in 2.5s (dt-independent)
+        // 0x101a4851 adds 40 * 0.5 units/s to the 200-unit cell.
         let laser_wdf = ctt_sim.catalog.get("glaser").expect("glaser.wdf");
         let mut laser_slot = WeaponSlot::from_wdf(laser_wdf, "Top");
-        assert_eq!(laser_slot.max_ammo, 400);
+        assert_eq!(laser_slot.max_ammo, 200);
         laser_slot.ammo = 0;
         laser_slot.cooldown = 0.0;
         ctt_sim.vehicle_weapons[0] = vec![laser_slot];
-        for _ in 0..200 {
-            // 200 * 1/80 = 2.50 s
+        for _ in 0..800 {
             ctt_sim.step(FIXED_DT, &PlayerCommand::default());
         }
         assert_eq!(
-            ctt_sim.vehicle_weapons[0][0].ammo, 400,
-            "Cutting Laser should recharge full 400-sample cell in 2.5 s"
+            ctt_sim.vehicle_weapons[0][0].ammo, 200,
+            "Cutting Laser should recharge a full cell in 10 s"
         );
 
         // R1: retail a01.msa loads exact 4 CheckPoint1..4 Race checkpoints in order
@@ -7943,7 +7912,7 @@ mod tests {
             "F1: self-inflicted 7 s burn must deal ~1260 dmg (0.2x), got {burned_self:.1}"
         );
 
-        // D1 & O1: Oil dropper has 14 s continuous tank (140 units @ 10/s), 1.5 m point hit
+        // D1 & O1: Oil dropper has 14 s continuous tank (560 units @ 40/s), 1.5 m point hit
         // (1.4 m hits and sets 4.5 s rear-only oil timer; 1.6 m misses)
         let oil_wdf = sim
             .catalog
@@ -7952,8 +7921,8 @@ mod tests {
             .expect("gdoil.wdf must exist")
             .clone();
         let oil_slot = WeaponSlot::from_wdf(&oil_wdf, "Back1");
-        assert_eq!(oil_slot.max_ammo, 140, "D1: 14 s oil tank = 140 ticks");
-        assert!((oil_slot.fire_rate - 10.0).abs() < 1e-4);
+        assert_eq!(oil_slot.max_ammo, 560);
+        assert_eq!(oil_slot.fire_rate, 0.25);
 
         sim.vehicles[0].threats.oil_slick_timer = 0.0;
         sim.hazards.clear();
@@ -8983,7 +8952,7 @@ mod tests {
         sim.projectiles.push(shell.clone());
         advance(&mut sim, 0.2);
         let p = &sim.projectiles[0];
-        assert!((p.position.y - 31.608).abs() < 0.001);
+        assert!((p.position.y - 32.).abs() < 0.001);
         assert!((p.velocity.y - 6.08).abs() < 0.001);
         sim.projectiles.clear();
 
@@ -9010,7 +8979,7 @@ mod tests {
         let damage = before - sim.vehicles[0].armor;
         assert!(damage > 0.0 && damage < shell.damage);
 
-        // Expiry clips the last partial step. Remote effects follow the
+        // Expiry precedes movement. Remote effects follow the
         // same trajectory without applying damage a second time.
         sim.world.box_colliders.clear();
         sim.spawn_remote_projectile(
@@ -9033,7 +9002,7 @@ mod tests {
             expiry
                 .iter()
                 .any(|e| matches!(e, SimEvent::Explosion { position, .. }
-            if position.distance(shell.position_after(0.04)) < 0.001))
+            if position.distance(shell.position) < 0.001))
         );
     }
 
@@ -10882,7 +10851,7 @@ Springs = 0
     }
 
     #[test]
-    fn wave52_droppers_fill_trail_gaps_and_respect_vertical_clearance() {
+    fn wave52_droppers_sample_one_row_and_respect_vertical_clearance() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
         };
@@ -10893,9 +10862,10 @@ Springs = 0
             sim.vehicles[0].reset_at(start, Quat::IDENTITY);
             let mut slot = WeaponSlot::from_wdf(sim.catalog.get(name).unwrap(), "Dropper1");
             for z in [0.0, 1.7, 8.0] {
-                slot.cooldown = 0.0;
+                sim.emitters.begin_tick(FIXED_DT);
+                slot.step_cooldown(FIXED_DT);
                 sim.vehicles[0].position.z = start.z + z;
-                assert!(fire_weapon_slot(
+                assert!(sim.emitters.fire(
                     &mut slot,
                     &sim.vehicles[0],
                     None,
@@ -10907,10 +10877,10 @@ Springs = 0
                     &mut sim.events
                 ));
             }
-            assert_eq!(sim.hazards.len(), 5);
-            for pair in sim.hazards.windows(2) {
-                assert!((pair[0].position.distance(pair[1].position) - 2.0).abs() < 0.001);
-            }
+            assert_eq!(sim.hazards.len(), 3);
+            let z = |i: usize| sim.hazards[i].position.z;
+            assert!((z(1) - z(0) - 1.9).abs() < 0.001);
+            assert!((z(2) - z(1) - 4.95).abs() < 0.001);
             sim.hazards.truncate(1);
             sim.hazards[0].arm_delay = 0.0;
             let pos = sim.hazards[0].position;

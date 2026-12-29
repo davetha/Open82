@@ -3025,9 +3025,10 @@ fn wave100_driver_sources() {
             &mut sim.events
         ));
     }
-    let [mut mine, mut patch] = std::mem::take(&mut sim.hazards)
+    let [mut mine, mut patch, second] = std::mem::take(&mut sim.hazards)
         .try_into()
-        .expect("expected two drops");
+        .expect("one mine and two initial fire strip centers");
+    assert_eq!(patch.source_driver, second.source_driver);
     assert_eq!(mine.source_driver.as_deref(), Some("Driver"));
     assert_eq!(patch.source_driver, mine.source_driver);
     sim.pedestrian = door;
@@ -4939,5 +4940,466 @@ fn wave107_countermeasures() {
         }
         assert_eq!(tick, if flare { 356 } else { 800 });
         println!("DAMAGE w107 expired {flare} {tick}");
+    }
+}
+
+fn weapon108(id: &str, max_ammo: i32, fire_rate: f32, damages: f32, mount: &str) -> WeaponSlot {
+    WeaponSlot::from_wdf(
+        &i82_formats::ascii::WeaponDef {
+            id: id.into(),
+            max_ammo,
+            fire_rate,
+            damages,
+            bullet_velocity: match id {
+                "Mortar" => 100.,
+                "Flame_Thrower" => 12.,
+                _ => 1500.,
+            },
+            max_range: match id {
+                "Mortar" => 1500.,
+                "Flame_Thrower" => 10.,
+                _ => 500.,
+            },
+            ..Default::default()
+        },
+        mount,
+    )
+}
+
+fn fire108(
+    sim: &mut crate::SimSession,
+    slot: &mut WeaponSlot,
+    target: Option<&VehicleState>,
+) -> bool {
+    sim.emitters.begin_tick(FIXED_DT);
+    slot.step_cooldown(FIXED_DT);
+    sim.emitters.fire(
+        slot,
+        &sim.vehicles[0],
+        target,
+        false,
+        &sim.world,
+        &mut sim.next_id,
+        &mut sim.projectiles,
+        &mut sim.hazards,
+        &mut sim.events,
+    )
+}
+
+fn step108(sim: &mut crate::SimSession) {
+    sim.events.clear();
+    crate::weapons::step_projectiles_and_hazards(
+        FIXED_DT,
+        &sim.world,
+        &mut sim.vehicles,
+        &mut sim.projectiles,
+        &mut sim.hazards,
+        &mut sim.active_laser_beams,
+        &mut sim.events,
+    );
+}
+
+#[test]
+fn wave108_energy() {
+    use super::wave66::wall;
+    let mut sim = wave107_session();
+    let mut target = wave103_roster().remove(1);
+    target.position.x += 120.;
+    target.velocity = Vec3::new(4., -2., 3.);
+    let point = (target.position + 2. * target.velocity).with_y(8.);
+    sim.world.water_level = 3.;
+    // The lower obstruction lies below the top driveable deck.
+    deck(&mut sim.world, point.with_y(7.), Quat::IDENTITY);
+    for h in [14., 8., 4., 1.] {
+        sim.world.box_colliders.push(wall(point.with_y(h), 2., 2.));
+    }
+    let mut uplink = weapon108("Turreted_LARS_Uplink", 5, 0.15, 70000., "Top1");
+    assert!(!fire108(&mut sim, &mut uplink, None));
+    assert_eq!((uplink.ammo, uplink.cooldown), (5, 0.));
+    assert!(fire108(&mut sim, &mut uplink, Some(&target)));
+    assert_eq!(uplink.ammo, 0);
+    assert_eq!(sim.projectiles[0].splash_radius, 64.);
+    target.position = point;
+    target.velocity = Vec3::ZERO;
+    target.spec.shields.reflect_shield = true;
+    let armor = target.armor;
+    sim.vehicles.push(target.clone());
+    let mut outer = wave103_roster().remove(2);
+    outer.position = point + Vec3::X * 16.;
+    sim.vehicles.push(outer);
+    for tick in 1..=534 {
+        uplink.step_cooldown(FIXED_DT);
+        step108(&mut sim);
+        assert_eq!(
+            sim.events
+                .iter()
+                .any(|e| matches!(e, SimEvent::LarsImpact { .. })),
+            tick == 282
+        );
+        if tick == 282 {
+            assert_eq!(sim.vehicles[1].armor, armor);
+            assert_eq!(sim.vehicles[1].velocity, Vec3::ZERO);
+            assert!(sim.events.iter().any(
+                |e| matches!(e, SimEvent::LarsImpact {position} if position.distance(point)<0.001)
+            ));
+            let damage = sim
+                .events
+                .iter()
+                .find_map(|e| match e {
+                    SimEvent::VehicleHit {
+                        target_id: 3,
+                        damage,
+                        ..
+                    } => Some(*damage),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((damage - 70000. / 30.).abs() < 0.01);
+            println!(
+                "DAMAGE w108 orbital {tick} {:08x?} {:08x}",
+                point.to_array().map(f32::to_bits),
+                damage.to_bits()
+            );
+        }
+        if tick == 240 {
+            assert_eq!(uplink.ammo, 2);
+        }
+        if tick == 533 {
+            assert!(uplink.cooldown > 0.);
+        }
+    }
+    assert_eq!((uplink.ammo, uplink.cooldown), (5, 0.));
+    sim.vehicles.truncate(1);
+    sim.world.box_colliders.clear();
+    let mut laser = weapon108("Cutting_Laser", 5, 0.5, 4800., "Front1");
+    assert!(fire108(&mut sim, &mut laser, None));
+    let origin = sim.projectiles[0].position;
+    step108(&mut sim);
+    assert_eq!(sim.active_laser_beams[0].end_point, origin + Vec3::Z * 100.);
+    target.position = origin + Vec3::Z * 60. - target.spec.bbox_center;
+    sim.vehicles.push(target);
+    sim.world
+        .box_colliders
+        .push(wall(origin + Vec3::Z * 10.75 - Vec3::Y, 1., 0.01));
+    for tick in 2..=401 {
+        let fired = fire108(&mut sim, &mut laser, None);
+        assert_eq!(fired, tick < 400);
+        laser.finish_trigger(FIXED_DT);
+        step108(&mut sim);
+        if tick == 2 {
+            assert!((sim.active_laser_beams[0].end_point.z - origin.z - 10.74).abs() < 0.001);
+            assert_eq!(sim.vehicles[1].armor, armor);
+            sim.world.box_colliders.clear();
+        } else if tick == 3 {
+            assert!(
+                sim.events
+                    .iter()
+                    .any(|e| matches!(e, SimEvent::ShieldDeflect { vehicle_id: 2, .. }))
+            );
+            assert_eq!(sim.vehicles[1].armor, armor);
+            sim.vehicles[1].spec.shields.reflect_shield = false;
+        } else if tick == 4 || tick == 5 {
+            assert!(
+                sim.events
+                    .iter()
+                    .any(|e| matches!(e, SimEvent::VehicleHit { damage: 60., .. }))
+            );
+            if tick == 5 {
+                sim.vehicles.truncate(1);
+            }
+        }
+        if [2, 3, 5, 399, 400, 401].contains(&tick) {
+            println!(
+                "DAMAGE w108 laser {tick} {} {:08x} {:08x}",
+                laser.ammo,
+                laser.recharge_accum.to_bits(),
+                sim.active_laser_beams[0].end_point.z.to_bits()
+            );
+        }
+    }
+    assert_eq!((laser.ammo, laser.recharge_accum), (0, 0.));
+    for tick in 1..=800 {
+        laser.step_cooldown(FIXED_DT);
+        laser.finish_trigger(FIXED_DT);
+        assert_eq!(laser.ammo as f32 + laser.recharge_accum, tick as f32 * 0.25);
+    }
+    assert_eq!(laser.ammo, 200);
+}
+
+#[test]
+fn wave108_flame_trails() {
+    for shield in [false, true] {
+        let mut sim = wave107_session();
+        sim.vehicle_weapons[0] = vec![weapon108("Flame_Thrower", 12, 1000., 1200., "Front1")];
+        let mut target = wave103_roster().remove(1);
+        target.spec.shields.fire_shield = shield;
+        let start = sim.vehicles[0].position;
+        let muzzle =
+            start + sim.vehicles[0].spec.muzzle_local_for_mount("Front1", false) + Vec3::Z * 0.85;
+        let end = muzzle + Vec3::Z * 7. - target.spec.bbox_center;
+        sim.vehicles.push(target);
+        sim.vehicle_weapons.push(vec![]);
+        sim.vehicle_specials.push(vec![]);
+        sim.bots_enabled = false;
+        let mut hits = 0;
+        let mut flash = false;
+        for tick in 1..=80 {
+            for (car, p) in sim.vehicles.iter_mut().zip([start, end]) {
+                car.position = p;
+                car.velocity = Vec3::ZERO;
+            }
+            let events = sim.step(
+                FIXED_DT,
+                &PlayerCommand {
+                    fire_hardpoint: Some(0),
+                    ..Default::default()
+                },
+            );
+            assert!(sim.projectiles.is_empty());
+            for e in events {
+                match e {
+                    SimEvent::VehicleHit {
+                        target_id: 2,
+                        weapon_class: crate::WeaponClass::Flame,
+                        damage,
+                        ..
+                    } => {
+                        assert!(tick > 10);
+                        assert_eq!(damage, 15.);
+                        hits += 1;
+                    }
+                    SimEvent::ShieldDeflect { vehicle_id: 2, .. } => flash = true,
+                    _ => {}
+                }
+            }
+            if tick % 10 == 0 {
+                println!(
+                    "DAMAGE w108 flame {shield} {tick} {hits} {flash} {:08x}",
+                    sim.vehicles[1].threats.fire_timer.to_bits()
+                );
+            }
+        }
+        assert_eq!(flash, shield);
+        assert_eq!(hits > 0, !shield);
+        assert_eq!(sim.vehicles[1].threats.fire_timer > 0., !shield);
+        assert_eq!(sim.vehicle_weapons[0][0].ammo, 440);
+    }
+
+    for (id, seconds) in [("Oil_Dropper", 14), ("Fire_Dropper", 8)] {
+        let mut sim = wave107_session();
+        let mut slot = weapon108(
+            id,
+            seconds,
+            0.25,
+            if seconds == 8 { 3000. } else { 0. },
+            "Dropper1",
+        );
+        let base = sim.vehicles[0].position.with_y(0.1);
+        for row in 0..=14 {
+            sim.vehicles[0].position = base + Vec3::Z * (row as f32 * 2.);
+            assert!(fire108(&mut sim, &mut slot, None));
+            assert_eq!(sim.hazards.len(), if row == 14 { 17 } else { row + 2 });
+            if row == 0 {
+                assert!(fire108(&mut sim, &mut slot, None));
+                assert_eq!(sim.hazards.len(), 2);
+            }
+        }
+        sim.hazards[15].remaining_life = 10.;
+        assert!(fire108(&mut sim, &mut slot, None));
+        assert_eq!(sim.hazards.len(), 17);
+        sim.hazards[15].remaining_life = 9.99;
+        assert!(fire108(&mut sim, &mut slot, None));
+        assert_eq!(sim.hazards.len(), 19);
+        let p = sim.hazards[0].position;
+        assert_eq!(sim.hazards[0].arm_delay, 0.);
+        assert!((p.y - 0.09).abs() < 1e-5);
+        sim.hazards.truncate(1);
+        sim.vehicles[0].position = p;
+        sim.hazards[0].remaining_life = FIXED_DT;
+        step108(&mut sim);
+        let t = &sim.vehicles[0].threats;
+        assert_eq!(t.oil_slick_timer, if seconds == 14 { 4.5 } else { 0. });
+        assert_eq!(t.fire_timer, if seconds == 8 { 7. } else { 0. });
+        println!(
+            "MISSION w108 trail {id} {:08x?} {} {:08x} {:08x}",
+            p.to_array().map(f32::to_bits),
+            slot.ammo,
+            t.oil_slick_timer.to_bits(),
+            t.fire_timer.to_bits()
+        );
+        step108(&mut sim);
+        assert!(sim.hazards.is_empty());
+    }
+}
+
+#[test]
+fn wave108_ordnance() {
+    let mut sim = wave107_session();
+    let mut mortar = weapon108("Mortar", 25, 1.5, 7000., "Top1");
+    sim.vehicles[0].rotation = Quat::from_rotation_z(0.45);
+    sim.vehicles[0].velocity = Vec3::new(8., 3., 15.);
+    assert!(fire108(&mut sim, &mut mortar, None));
+    let shooter = &sim.vehicles[0];
+    let shell = &mut sim.projectiles[0];
+    let relative = shell.velocity - shooter.velocity;
+    assert!((relative.length() - 25.).abs() < 1e-5);
+    assert!((relative.dot(shooter.up()) - 25. * 0.699_682_95).abs() < 1e-5);
+    assert_eq!((shell.remaining_life, shell.splash_radius), (15., 17.5));
+    println!(
+        "MISSION w108 mortar {:08x?} {:08x?}",
+        shell.position.to_array().map(f32::to_bits),
+        shell.velocity.to_array().map(f32::to_bits)
+    );
+    let original = shell.clone();
+    shell.remaining_life = FIXED_DT;
+    let last = shell.position + shell.velocity * FIXED_DT;
+    sim.world.gravity = 9.8;
+    sim.vehicles[0].position.x += 100.;
+    step108(&mut sim);
+    let shell = &sim.projectiles[0];
+    assert_eq!(shell.position, last);
+    assert_eq!(shell.velocity.y, original.velocity.y - 9.8 * FIXED_DT);
+    assert_eq!(shell.remaining_life, 0.);
+    step108(&mut sim);
+    assert!(sim.projectiles.is_empty());
+    assert!(
+        sim.events
+            .iter()
+            .any(|e| matches!(e,SimEvent::Explosion {position,radius:17.5} if *position==last))
+    );
+    let mut falling = original;
+    falling.position.y = 0.05;
+    falling.velocity = Vec3::NEG_Y * 20.;
+    sim.projectiles.push(falling);
+    step108(&mut sim);
+    assert!(sim.projectiles.is_empty());
+    assert!(
+        sim.events
+            .iter()
+            .any(|e| matches!(e,SimEvent::Explosion {position,..} if position.y.abs()<0.001))
+    );
+
+    let mut mine = weapon108("Mine_Dropper", 20, 0.5, 7500., "Dropper1");
+    sim.vehicles[0].rotation = Quat::IDENTITY;
+    let mount = crate::weapons::drop_mount(&sim.vehicles[0], &mine);
+    // Use an integer height so adding 3 m gives exact sensor equality.
+    let support = mount.with_y(mount.y.floor() + 1.);
+    deck(&mut sim.world, support, Quat::IDENTITY);
+    deck(&mut sim.world, mount.with_y(mount.y + 2.), Quat::IDENTITY);
+    assert!(fire108(&mut sim, &mut mine, None));
+    assert!(
+        !sim.events
+            .iter()
+            .any(|e| matches!(e, SimEvent::MineBounce { .. }))
+    );
+    let first = &sim.hazards[0];
+    assert_eq!(
+        (first.remaining_life, first.arm_delay, first.radius),
+        (10., 0., 3.)
+    );
+    let center = first.position;
+    assert_eq!(center, support);
+    let mut other = first.clone();
+    other.id += 1;
+    other.position.x += 6.;
+    sim.hazards.push(other);
+    sim.vehicles[0].position = center;
+    let mut bystander = wave103_roster().remove(1);
+    bystander.position = center + Vec3::Y * 3.001;
+    sim.vehicles.push(bystander);
+    step108(&mut sim);
+    assert_eq!(sim.hazards.len(), 2);
+    sim.vehicles[1].position.y = center.y + 3.;
+    step108(&mut sim);
+    assert!(sim.events.iter().any(|e| matches!(
+        e,
+        SimEvent::VehicleHit {
+            target_id: 1,
+            damage: 7500.,
+            ..
+        }
+    )));
+    assert_eq!(sim.hazards.len(), 1);
+    println!(
+        "DAMAGE w108 mine {:08x?} {:08x?}",
+        center.to_array().map(f32::to_bits),
+        sim.vehicles
+            .iter()
+            .map(|v| v.armor.to_bits())
+            .collect::<Vec<_>>()
+    );
+    sim.hazards[0].remaining_life = FIXED_DT;
+    step108(&mut sim);
+    assert_eq!(sim.hazards.len(), 1);
+    step108(&mut sim);
+    assert!(sim.hazards.is_empty());
+    assert!(
+        sim.events
+            .iter()
+            .any(|e| matches!(e, SimEvent::Explosion { radius: 18.75, .. }))
+    );
+}
+
+#[test]
+fn wave108_chassis() {
+    use crate::vehicle::step_vehicle;
+    let vfs = i82_vfs::MemoryOverlayProvider::new();
+    vfs.insert("config.def", b"Gravity_Scale: 1.5 // global\n".to_vec());
+    let mut world = crate::world::SimWorld::from_arena(
+        "test.msa",
+        &Default::default(),
+        crate::tests::flat_terrain(),
+        &vfs,
+    );
+    assert_eq!(world.gravity, 1.5 * 9.8);
+    let mut car = wave103_roster().remove(0);
+    let mut zero = car.clone();
+    car.spec.coef_drag = 8.;
+    zero.spec.coef_drag = 0.;
+    car.velocity = Vec3::new(3., -12., 4.);
+    zero.velocity = car.velocity;
+    step_vehicle(&mut zero, Default::default(), &world, FIXED_DT);
+    step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+    assert!(!car.grounded);
+    assert!((zero.velocity.y + 12. + world.gravity * FIXED_DT).abs() < 1e-5);
+    let expected = zero.velocity * (1. - 8. * zero.velocity.length() / car.spec.mass_kg * FIXED_DT);
+    assert!(car.velocity.distance(expected) < 2e-6);
+    println!(
+        "MISSION w108 air {:08x?} {:08x?}",
+        zero.velocity.to_array().map(f32::to_bits),
+        car.velocity.to_array().map(f32::to_bits)
+    );
+    let mut base = wave103_roster().remove(0);
+    base.spec.coef_drag = 0.;
+    base.spec.bbox_center.z = base.spec.cg_local.z;
+    base.spec.bbox_center.x = 0.;
+    base.damage_scale = 1.;
+    world.box_colliders.push(super::wave66::wall(
+        base.position + Vec3::X * (base.spec.half_width + 0.25) - Vec3::Y,
+        0.25,
+        5.,
+    ));
+    for speed in [4., 6., 16., 18., 24.] {
+        let mut car = base.clone();
+        car.velocity = Vec3::new(speed, 0., 7.);
+        let ev = step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+        assert!((car.velocity.x + 0.2 * speed).abs() < 0.001);
+        assert!((car.velocity.z - 7.).abs() < 0.001);
+        let effective = 1.2 * speed * (1. + car.spec.mass_kg / 100000.);
+        let damage = 5. * effective * (effective - 20.).max(0.);
+        assert!(
+            (base.armor - car.armor - damage).abs() < 0.01,
+            "{} {} {}",
+            base.armor,
+            car.armor,
+            damage
+        );
+        assert_eq!(ev.wall_impact_speed > 0., effective > 5.);
+        println!(
+            "DAMAGE w108 wall {speed} {:08x?} {:08x} {:08x}",
+            car.velocity.to_array().map(f32::to_bits),
+            car.armor.to_bits(),
+            ev.wall_impact_speed.to_bits()
+        );
     }
 }

@@ -595,7 +595,7 @@ impl VehiclePhysicsSpec {
             weight_lb,
             engine_power,
             burnout: cdf.chassis.burnout.unwrap_or(1) != 0,
-            coef_drag: (pick_tier(&cdf.chassis.coef_drag, vdf.engine, 6.0) * 0.1).max(0.0),
+            coef_drag: (pick_tier(&cdf.chassis.coef_drag, vdf.engine, 0.0) * 0.1).max(0.0),
             rear_differential: rear_differential.clamp(1.5, 8.0),
             brakes_force: pick_tier(&cdf.chassis.brakes_force, vdf.brakes, 9.0).clamp(2.0, 40.0),
             tire_friction: pick_tier(&cdf.chassis.tire_friction, vdf.suspension, 1.2).max(0.2),
@@ -1878,7 +1878,7 @@ fn step_special_chassis(
     } else {
         let ground = world.sample_ground(v.position);
         v.surface_index = ground.surface_index;
-        v.velocity.y = (v.velocity.y.min(0.0) - GRAVITY * dt).max(-45.0);
+        v.velocity.y = (v.velocity.y.min(0.0) - world.gravity * dt).max(-45.0);
         v.position.y += v.velocity.y * dt;
         v.grounded = anchored || v.position.y <= ground.height + 0.35;
         if v.grounded {
@@ -2311,7 +2311,7 @@ fn integrate_vehicle(
     let mut rot_mat = Mat3::from_quat(v.rotation);
     let prev_omega_body = rot_mat.transpose() * v.angular_velocity;
 
-    let mut force_pass1 = Vec3::new(0.0, -v.spec.mass_kg * GRAVITY, 0.0);
+    let mut force_pass1 = Vec3::new(0.0, -v.spec.mass_kg * world.gravity, 0.0);
     let mut torque_pass1_body = Vec3::ZERO;
     let mut force_pass2 = Vec3::ZERO;
     let mut torque_pass2_body = Vec3::ZERO;
@@ -2357,7 +2357,7 @@ fn integrate_vehicle(
         let rest_droop = droops[i];
         let max_up_travel = 0.20 * r_wheel;
         let max_compression = rest_droop + max_up_travel;
-        let k_wheel = quarter_mass * GRAVITY / rest_droop;
+        let k_wheel = quarter_mass * world.gravity / rest_droop;
         let c_wheel = 1.5 * (quarter_mass * k_wheel).sqrt();
         let mount_local = v.spec.wheel_offsets[i];
         let hub_world = v.position + v.rotation * mount_local;
@@ -2411,7 +2411,7 @@ fn integrate_vehicle(
                     f_spring *= 2.0;
                     bottomed_out_wheels += 1;
                 }
-                f_spring = f_spring.min(v.spec.mass_kg * GRAVITY * 4.5);
+                f_spring = f_spring.min(v.spec.mass_kg * world.gravity * 4.5);
 
                 #[cfg(test)]
                 {
@@ -2524,7 +2524,7 @@ fn integrate_vehicle(
         Vec3::new(bmin.x, bmax.y, bmax.z),
         Vec3::new(bmax.x, bmax.y, bmax.z),
     ];
-    let k_bump = 1.22 * GRAVITY * v.spec.mass_kg;
+    let k_bump = 1.22 * world.gravity * v.spec.mass_kg;
     let c_bump = 3.0 * (v.spec.mass_kg * k_bump).sqrt();
     // Exact 0x1006081c: underbody corners 0..3 only active when destroyed; roof corners 4..7 always active
     let start_corner = if v.destroyed { 0 } else { 4 };
@@ -2559,8 +2559,8 @@ fn integrate_vehicle(
                     v.velocity = (v.velocity - cg.normal * (2.0 * vn)) * 0.2;
                 }
             } else {
-                let f_n =
-                    (k_bump * pen + c_bump * v_pen).clamp(0.0, v.spec.mass_kg * GRAVITY * 6.0);
+                let f_n = (k_bump * pen + c_bump * v_pen)
+                    .clamp(0.0, v.spec.mass_kg * world.gravity * 6.0);
                 #[cfg(test)]
                 {
                     v.contact_sample.roof_n += f_n;
@@ -2783,6 +2783,8 @@ fn integrate_vehicle(
         }
         torque_pass2_body += torque;
     }
+    // 0x10064490 uses the 3D speed and velocity in pass two, including
+    // vertical motion and ticks without any wheel contact.
     let spd_mag = v.velocity.length();
     let f_drag = -v.velocity * (v.spec.coef_drag * spd_mag);
     force_pass2 += f_drag;
@@ -2830,7 +2832,7 @@ fn integrate_vehicle(
     // A yaw-free hold requires both sides of the axle to resist
     // their share of gravity. Use this tick's suspension load and surface
     // at each tire, capped by the independent handbrake torque.
-    let demand = 0.5 * v.spec.mass_kg * GRAVITY * fwd_world.y.abs();
+    let demand = 0.5 * v.spec.mass_kg * world.gravity * fwd_world.y.abs();
     let parking = input.handbrake
         && (2..4).all(|i| {
             grounded_wheels[i].is_some_and(|gw| {
@@ -2965,13 +2967,16 @@ fn integrate_vehicle(
             v.velocity += hit.normal * (j_mag * inv_mass);
             v.angular_velocity =
                 (v.angular_velocity + dw * j_mag).clamp_length_max(MAX_OMEGA_RAD_S);
-            if impact > 20.0 {
-                let veff = impact.min(60.0);
-                let dmg = 5.0 * veff * (veff - 20.0);
+            // The missing second rigid body keeps the 100,000 kg
+            // default at 0x101cff16. Only pairs split the damage.
+            let effective = wall_effective_speed(j_mag, v.spec.mass_kg);
+            if effective > 5. {
                 ev.wall_impact_speed = impact;
-                v.apply_damage(dmg, 1);
-            } else if impact > 9.5 {
-                ev.wall_impact_speed = impact;
+            }
+            let damage = impact_damage(effective);
+            if damage > 0. {
+                let factor = if v.bumper_hit(contact_pt) { 0.2 } else { 1. };
+                v.apply_actor_damage(damage * factor, 1);
             }
         }
     }
@@ -2982,6 +2987,20 @@ fn integrate_vehicle(
     v.wheel_spin = (v.wheel_spin + (signed_spd / v.spec.wheel_radius) * dt) % std::f32::consts::TAU;
 
     ev
+}
+
+fn wall_effective_speed(impulse: f32, mass: f32) -> f32 {
+    (mass + 100_000.) * impulse / (mass * 100_000.)
+}
+
+// 0x101cffa1..0x101cfffb. Terrain bottom-out has its own uncapped law.
+fn impact_damage(effective: f32) -> f32 {
+    let speed = effective.min(60.);
+    if speed > 20. {
+        5. * speed * (speed - 20.)
+    } else {
+        0.
+    }
 }
 
 pub fn resolve_vehicle_pair(a: &mut VehicleState, b: &mut VehicleState) -> Option<(f32, f32, f32)> {
@@ -3391,10 +3410,8 @@ pub(crate) fn resolve_vehicle_contact(
 
         // Apply collision damage only on initial contact pass so wedge escalation doesn't multiply damage
         if pass == 0 {
-            let v_eff = (impulse * inv_sum).min(60.0);
-            // Exact DLL 0x101cffc1: zero car-vs-car collision damage at v_eff <= 20 m/s; 5*v*(v-20) above 20
-            if v_eff > 20.0 {
-                let base_dmg = 5.0 * v_eff * (v_eff - 20.0);
+            let base_dmg = impact_damage(impulse * inv_sum);
+            if base_dmg > 0. {
                 let mut mul_a = inv_a / inv_sum;
                 let mut mul_b = inv_b / inv_sum;
 
@@ -3443,6 +3460,15 @@ mod tests {
     use super::*;
     use crate::FIXED_DT;
     use i82_formats::mrm::{MrmBounds, MrmTerrain, MrmTile};
+
+    #[test]
+    fn wave108_static_damage_thresholds() {
+        assert_eq!(wall_effective_speed(100_000., 100_000.), 2.);
+        assert_eq!(impact_damage(20.), 0.);
+        assert_eq!(impact_damage(21.), 105.);
+        assert_eq!(impact_damage(60.), 12_000.);
+        assert_eq!(impact_damage(120.), 12_000.);
+    }
 
     fn ramp_world(setup: impl FnOnce(&mut MrmTerrain)) -> Option<SimWorld> {
         use i82_formats::ascii::{decode_i82_text, parse_msa};
@@ -4827,6 +4853,23 @@ mod tests {
             terrain,
             &i82_vfs::MemoryOverlayProvider::new(),
         )
+    }
+
+    #[test]
+    fn wave108_ray_grazes_terrain_diagonal() {
+        let mut world = audit_world();
+        world.terrain.tiles[0].heights = vec![0, 1000, 1000, 0];
+        // The 10 m ridge crosses x + z = 32. Both endpoints are clear.
+        let a = Vec3::new(15.5, 9.99, 16.);
+        let b = Vec3::new(16.5, 9.99, 16.);
+        for (from, to) in [(a, b), (b, a)] {
+            let t = world.weapon_ray_fraction(from, to).unwrap();
+            assert!((t - 0.468).abs() < 0.0001);
+            assert_eq!(
+                world.weapon_ray_fraction(from.with_y(10.01), to.with_y(10.01)),
+                None
+            );
+        }
     }
 
     #[test]

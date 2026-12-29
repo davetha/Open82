@@ -2,10 +2,10 @@
 use glam::Vec3;
 
 use crate::modes::{self, AiSkill, ModeRuntime};
-use crate::vehicle::{GRAVITY, VehicleInput, VehicleState};
+use crate::vehicle::{VehicleInput, VehicleState};
 use crate::weapons::{Projectile, WeaponClass, WeaponSlot};
 use crate::world::SimWorld;
-use crate::{SimSession, fire_weapon_slot};
+use crate::{SimSession, weapons::fire_weapon_slot};
 
 pub(super) fn nearest_enemy<'a>(
     bot: &VehicleState,
@@ -165,12 +165,16 @@ pub(super) fn refresh_bot_nav_path(
     bot.bot_path.drain(..reached);
 }
 
-fn lob_time(height: f32, vertical_speed: f32) -> f32 {
+fn lob_time(height: f32, vertical_speed: f32, gravity: f32) -> f32 {
+    if gravity <= 0. {
+        return 0.;
+    }
+    let vertical_speed = vertical_speed + gravity * crate::FIXED_DT * 0.5;
     (vertical_speed
-        + (vertical_speed * vertical_speed + 2.0 * GRAVITY * height)
+        + (vertical_speed * vertical_speed + 2.0 * gravity * height)
             .max(0.0)
             .sqrt())
-        / GRAVITY
+        / gravity
 }
 
 fn usable(slot: &WeaponSlot) -> bool {
@@ -284,7 +288,7 @@ pub(super) fn drive(
             .find(|s| s.class == WeaponClass::Mortar && usable(s))
     {
         let vy = 0.699_682_95 * slot.bullet_velocity * 0.25 + bot.velocity.y;
-        let flight = lob_time(bot.position.y + 1.5 - goal.y, vy);
+        let flight = lob_time(bot.position.y + 1.5 - goal.y, vy, world.gravity);
         target += (enemy.velocity - bot.velocity) * flight;
     }
     let delta = (target - bot.position).with_y(0.0);
@@ -411,7 +415,7 @@ fn safe_explosive(
             bot,
             &sim.vehicles,
             shot.position.with_y(enemy.position.y),
-            3.5,
+            shot.remaining_life,
             radius,
         );
     }
@@ -427,11 +431,15 @@ fn safe_explosive(
         }
         // Use the actual pitched muzzle velocity, including bank, launcher
         // momentum and the 44.402 degree bore, for the descending intercept.
-        let t = lob_time(shot.position.y - enemy.position.y, shot.velocity.y);
+        let t = lob_time(
+            shot.position.y - enemy.position.y,
+            shot.velocity.y,
+            sim.world.gravity,
+        );
         if t <= 0.0
             || t > shot.remaining_life
             || shot
-                .position_after(t)
+                .mortar_prediction(t, sim.world.gravity)
                 .distance(enemy.position + enemy.velocity * t)
                 > radius * 0.75
         {
@@ -456,7 +464,7 @@ fn safe_explosive(
         }
     };
     let impact = if mortar {
-        shot.position_after(flight)
+        shot.mortar_prediction(flight, sim.world.gravity)
     } else {
         target
     };
@@ -472,7 +480,7 @@ fn safe_explosive(
         let fraction = i as f32 / steps as f32;
         let time = flight * fraction;
         let point = if mortar {
-            shot.position_after(time)
+            shot.mortar_prediction(time, sim.world.gravity)
         } else {
             shot.position + direction * (range * fraction)
         };
@@ -537,10 +545,10 @@ impl SimSession {
                     continue;
                 }
                 if slot.class == WeaponClass::DropperMine {
-                    // A mine arms after 0.75 s. Don't lay one while pinned
-                    // or when we or a teammate will still be in the blast.
-                    let drop = bot.position - bot.forward() * (bot.spec.half_length + 1.4);
-                    let radius = slot.damage.max(7500.0) * 0.0025;
+                    // The sensor is live immediately. The 0.75 s lookahead
+                    // is an AI escape prediction, not an arming delay.
+                    let drop = crate::weapons::drop_mount(bot, slot);
+                    let radius = slot.damage * 0.0025;
                     if bot.velocity.dot(bot.forward()) <= 0.0
                         || !blast_clear(bot, &self.vehicles, drop, 0.75, radius)
                     {
@@ -588,7 +596,7 @@ impl SimSession {
                     self.events.extend(events);
                     break;
                 }
-            } else if fire_weapon_slot(
+            } else if self.emitters.fire(
                 &mut self.vehicle_weapons[vi][index],
                 bot,
                 Some(enemy),

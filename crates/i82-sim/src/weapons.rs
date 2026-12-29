@@ -5,8 +5,11 @@ use i82_formats::ascii::{VehicleDef, WeaponDef, decode_i82_text, parse_wdf};
 use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 
-use crate::vehicle::{GRAVITY, VehicleState};
+use crate::vehicle::VehicleState;
+
+mod streams;
 use crate::world::SimWorld;
+pub(crate) use streams::{Emitters, drop_mount};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeaponClass {
@@ -204,36 +207,26 @@ impl WeaponSlot {
         let class = WeaponClass::classify(&wdf.id, &wdf.name);
         // Retail parity (W-1): only dedicated turret weapons with Yaw_Rate auto-aim; fixed Top roof guns fire forward.
         let turreted = wdf.yaw_rate.is_some();
-        let max_ammo = if class == WeaponClass::Flame {
-            (wdf.max_ammo.max(12) as u32) * 10
-        } else if class == WeaponClass::Laser {
-            (wdf.max_ammo.max(5) as u32) * 80
-        } else if class == WeaponClass::DropperPaint {
-            // 0x101bb955 drains 40 units/s. Each 0.05 s emission
-            // consumes two retail units, stored here as one shot.
-            (wdf.max_ammo.max(14) as u32) * 20
-        } else if class == WeaponClass::DropperOil {
-            // Exact DLL 0x101b3ca0 (D1): 14 s continuous oil tank (10 ticks/s -> 140 units)
-            (wdf.max_ammo.max(14) as u32) * 10
-        } else if class == WeaponClass::DropperFire {
-            // Exact DLL 0x101b3ca0 (D1): 8 s continuous fire tank (10 ticks/s -> 80 units)
-            (wdf.max_ammo.max(8) as u32) * 10
-        } else if wdf.max_ammo > 0 {
-            wdf.max_ammo as u32
-        } else {
-            50
+        let max_ammo = match class {
+            WeaponClass::Laser
+            | WeaponClass::Flame
+            | WeaponClass::DropperOil
+            | WeaponClass::DropperFire => (wdf.max_ammo.max(0) as u32).saturating_mul(40),
+            WeaponClass::DropperPaint => (wdf.max_ammo.max(14) as u32) * 20,
+            _ if wdf.max_ammo > 0 => wdf.max_ammo as u32,
+            _ => 50,
         };
-        let fire_rate = if class == WeaponClass::Laser {
-            80.
-        } else if class == WeaponClass::DropperPaint {
+        let fire_rate = if class == WeaponClass::DropperPaint {
             20.
-        } else if matches!(
-            class,
-            WeaponClass::Flame | WeaponClass::DropperOil | WeaponClass::DropperFire
-        ) {
-            10.0
         } else if wdf.fire_rate > 0.0 {
-            wdf.fire_rate.clamp(0.05, 25.0)
+            match class {
+                WeaponClass::Laser
+                | WeaponClass::Flame
+                | WeaponClass::DropperOil
+                | WeaponClass::DropperFire
+                | WeaponClass::OrbitalUplink => wdf.fire_rate,
+                _ => wdf.fire_rate.clamp(0.05, 25.0),
+            }
         } else {
             2.0
         };
@@ -344,23 +337,48 @@ impl WeaponSlot {
         }
     }
 
+    fn continuous(&self) -> bool {
+        matches!(
+            self.class,
+            WeaponClass::Laser
+                | WeaponClass::Flame
+                | WeaponClass::DropperOil
+                | WeaponClass::DropperFire
+        )
+    }
+
+    // 0x1020edd0 sets both x87 rounding bits for truncation. Retain
+    // the fractional tank charge alongside the integer gauge.
+    fn adjust_charge(&mut self, delta: f32) -> bool {
+        let charge =
+            (self.ammo as f32 + self.recharge_accum + delta).clamp(0., self.max_ammo as f32);
+        self.ammo = charge as u32;
+        self.recharge_accum = charge - self.ammo as f32;
+        charge > 0.
+    }
+
     pub(crate) fn step_cooldown(&mut self, dt: f32) {
-        let idle = self.cooldown <= 0.;
-        self.cooldown = (self.cooldown - dt).max(0.0);
-        // Eight 80 Hz steps must drain exactly one 100 ms tank unit.
-        if self.cooldown < 1e-6 {
-            self.cooldown = 0.0;
+        if self.continuous() {
+            self.cooldown = 0.;
+            return;
         }
-        // W3: glaser.wdf exact 2.5s full-cell recharge (400 samples @ 160 samples/s, dt-independent)
-        if self.class == WeaponClass::Laser && idle && self.ammo < self.max_ammo {
-            self.recharge_accum += dt * 160.0;
-            let add = self.recharge_accum.floor() as u32;
-            if add > 0 {
-                self.recharge_accum -= add as f32;
-                self.ammo = (self.ammo + add).min(self.max_ammo);
-            }
-        } else {
-            self.recharge_accum = 0.0;
+        self.cooldown = (self.cooldown - dt).max(0.0);
+        if self.cooldown < 1e-6 {
+            self.cooldown = 0.;
+        }
+        if self.class == WeaponClass::OrbitalUplink {
+            // 0x101b228a..0x101b22f3. The counter is a recharge
+            // gauge. The timer, not the displayed gauge, gates the shot.
+            self.ammo = (self.max_ammo as f32 * (1. - self.cooldown * self.fire_rate))
+                .clamp(0., self.max_ammo as f32) as u32;
+        }
+    }
+
+    pub(crate) fn finish_trigger(&mut self, dt: f32) {
+        // 0x101a4816..0x101a48c4 uses raw Fire_Rate, not its reciprocal.
+        // Sample after input so the very first released frame recharges.
+        if self.class == WeaponClass::Laser && self.cooldown == 0. {
+            self.adjust_charge(dt * self.fire_rate * 40.);
         }
     }
 
@@ -404,6 +422,9 @@ impl WeaponSlot {
     }
 
     pub fn recharge_fraction(&self) -> f32 {
+        if self.continuous() {
+            return self.ammo_fraction();
+        }
         let interval = 1.0 / self.fire_rate.max(0.05);
         (1.0 - (self.cooldown / interval)).clamp(0.0, 1.0)
     }
@@ -595,11 +616,21 @@ impl Projectile {
 
     pub(crate) fn position_after(&self, dt: f32) -> Vec3 {
         if self.class == WeaponClass::Mortar {
-            let t = dt.min(self.remaining_life.max(0.0));
-            self.position + self.velocity * t - Vec3::Y * (0.5 * GRAVITY * t * t)
+            // 0x101bd393 checks strict expiry *before* moving. Each live
+            // pass uses incoming velocity, then updates velocity once.
+            if dt > self.remaining_life {
+                return self.position;
+            }
+            self.position + self.velocity * dt
         } else {
             self.position + self.velocity * dt.min(self.remaining_life.max(0.0))
         }
+    }
+
+    pub(crate) fn mortar_prediction(&self, dt: f32, gravity: f32) -> Vec3 {
+        // Closed form of the 80 Hz position-first updates for AI aim.
+        self.position + self.velocity * dt
+            - Vec3::Y * (0.5 * gravity * dt * (dt - crate::FIXED_DT).max(0.))
     }
 }
 
@@ -837,6 +868,8 @@ pub fn step_turret_slew(
     slot.turret_pitch = (slot.turret_pitch + dp.clamp(-max_dp, max_dp)).clamp(MIN_PITCH, MAX_PITCH);
 }
 
+/// Stage a single trigger sample with no preceding stream history.
+/// Live sessions retain Emitters across samples for jet reach and strip rows.
 #[allow(clippy::too_many_arguments)]
 pub fn fire_weapon_slot(
     slot: &mut WeaponSlot,
@@ -849,10 +882,7 @@ pub fn fire_weapon_slot(
     hazards: &mut Vec<Hazard>,
     events: &mut Vec<SimEvent>,
 ) -> bool {
-    let orbital_point = target
-        .filter(|t| t.is_active())
-        .map(|t| t.position + t.velocity * 2.);
-    fire_weapon_slot_aimed(
+    Emitters::default().fire(
         slot,
         shooter,
         target,
@@ -862,389 +892,418 @@ pub fn fire_weapon_slot(
         projectiles,
         hazards,
         events,
-        orbital_point,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fire_weapon_slot_aimed(
-    slot: &mut WeaponSlot,
-    shooter: &VehicleState,
-    target: Option<&VehicleState>,
-    locked: bool,
-    world: &SimWorld,
-    next_id: &mut u64,
-    projectiles: &mut Vec<Projectile>,
-    hazards: &mut Vec<Hazard>,
-    events: &mut Vec<SimEvent>,
-    orbital_point: Option<Vec3>,
-) -> bool {
-    if !shooter.is_active() {
-        return false;
+impl Emitters {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fire(
+        &mut self,
+        slot: &mut WeaponSlot,
+        shooter: &VehicleState,
+        target: Option<&VehicleState>,
+        locked: bool,
+        world: &SimWorld,
+        next_id: &mut u64,
+        projectiles: &mut Vec<Projectile>,
+        hazards: &mut Vec<Hazard>,
+        events: &mut Vec<SimEvent>,
+    ) -> bool {
+        let orbital_point = target
+            .filter(|t| t.is_active())
+            .map(|t| t.position + t.velocity * 2.);
+        self.fire_aimed(
+            slot,
+            shooter,
+            target,
+            locked,
+            world,
+            next_id,
+            projectiles,
+            hazards,
+            events,
+            orbital_point,
+        )
     }
-    if slot.ammo == 0 && slot.max_ammo > 0 {
-        if slot.cooldown <= 0.0 {
-            slot.cooldown = 0.35;
-            events.push(SimEvent::WeaponEmptyClick {
-                vehicle_id: shooter.id,
-            });
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fire_aimed(
+        &mut self,
+        slot: &mut WeaponSlot,
+        shooter: &VehicleState,
+        target: Option<&VehicleState>,
+        locked: bool,
+        world: &SimWorld,
+        next_id: &mut u64,
+        projectiles: &mut Vec<Projectile>,
+        hazards: &mut Vec<Hazard>,
+        events: &mut Vec<SimEvent>,
+        orbital_point: Option<Vec3>,
+    ) -> bool {
+        if !shooter.is_active() {
+            return false;
         }
-        return false;
-    }
-    if slot.cooldown > 0.0 {
-        return false;
-    }
-    // Retail DLL 0x101b18b0: L.A.R.S. Orbital Uplink refuses to fire without a valid target (no ammo spent)
-    if slot.class == WeaponClass::OrbitalUplink && orbital_point.is_none() {
-        return false;
-    }
+        if slot.cooldown > 0. {
+            return false;
+        }
+        if slot.continuous() {
+            // All four test for strictly positive charge AFTER the drain.
+            // A held empty laser stays empty and does not enter click cooldown.
+            slot.cooldown = self.dt;
+            if !slot.adjust_charge(-40. * self.dt) {
+                return false;
+            }
+        } else if slot.class == WeaponClass::OrbitalUplink {
+            if orbital_point.is_none() {
+                return false;
+            }
+            slot.ammo = 0;
+            slot.cooldown = 1. / slot.fire_rate;
+        } else {
+            if slot.ammo == 0 && slot.max_ammo > 0 {
+                slot.cooldown = 0.35;
+                events.push(SimEvent::WeaponEmptyClick {
+                    vehicle_id: shooter.id,
+                });
+                return false;
+            }
+            slot.ammo = slot.ammo.saturating_sub(1);
+            slot.cooldown = 1.0 / slot.fire_rate.max(0.05);
+        }
 
-    slot.ammo = slot.ammo.saturating_sub(1);
-    slot.cooldown = 1.0 / slot.fire_rate.max(0.05);
+        let fwd = shooter.forward();
+        let mount_low = slot.mount.to_ascii_lowercase();
+        let is_rear = mount_low.starts_with("back") || mount_low.starts_with("rear");
+        // Retail T-1 & W1: turreted guns fire along actual slewed yaw/pitch; Back* mounts fire rearward (-fwd)
+        let aim_dir = if slot.turreted {
+            let cp = slot.turret_pitch.cos();
+            let local_aim = Vec3::new(
+                slot.turret_yaw.sin() * cp,
+                slot.turret_pitch.sin(),
+                slot.turret_yaw.cos() * cp,
+            );
+            (shooter.rotation * local_aim).normalize_or(fwd)
+        } else if is_rear {
+            -fwd
+        } else {
+            fwd
+        };
 
-    let fwd = shooter.forward();
-    let mount_low = slot.mount.to_ascii_lowercase();
-    let is_rear = mount_low.starts_with("back") || mount_low.starts_with("rear");
-    // Retail T-1 & W1: turreted guns fire along actual slewed yaw/pitch; Back* mounts fire rearward (-fwd)
-    let aim_dir = if slot.turreted {
-        let cp = slot.turret_pitch.cos();
-        let local_aim = Vec3::new(
-            slot.turret_yaw.sin() * cp,
-            slot.turret_pitch.sin(),
-            slot.turret_yaw.cos() * cp,
-        );
-        (shooter.rotation * local_aim).normalize_or(fwd)
-    } else if is_rear {
-        -fwd
-    } else {
-        fwd
-    };
+        // 0x101c1baa passes the mount unchanged. In gmortar.sbx, composing
+        // GMOP11GN and GMOP1_PF (+Z = 0,.510769,.521551) gives 44.402°.
+        // GMOI1_PF has the same pitch. Rotate with the car, including bank.
+        let aim_dir = if slot.class == WeaponClass::Mortar {
+            aim_dir * 0.714_453_46 + shooter.up() * 0.699_682_95
+        } else {
+            aim_dir
+        };
 
-    // 0x101c1baa passes the mount unchanged. In gmortar.sbx, composing
-    // GMOP11GN and GMOP1_PF (+Z = 0,.510769,.521551) gives 44.402°.
-    // GMOI1_PF has the same pitch. Rotate with the car, including bank.
-    let aim_dir = if slot.class == WeaponClass::Mortar {
-        aim_dir * 0.714_453_46 + shooter.up() * 0.699_682_95
-    } else {
-        aim_dir
-    };
-
-    // Retail V1 (PARITY_AUDIT_WAVE37.md): fire from the chassis's actual `H_WEAPONS` hardpoint
-    // dummy (`GNF`/`GNT`/`GNR`/`GND`) instead of hardcoded 2.8 m offsets (crucial on Semi/Bus/6x6).
-    let hp_local = shooter
-        .spec
-        .muzzle_local_for_mount(&slot.mount, slot.turreted);
-    let hp_world = shooter.position + shooter.rotation * hp_local;
-    let barrel_lead = if slot.turreted { 1.1 } else { 0.85 };
-    let muzzle = hp_world + aim_dir * barrel_lead;
-    let muzzle = world
-        .bunker_colliders
-        .get(&shooter.id)
-        .map_or(muzzle, |body| body.clear_bunker_muzzle(muzzle, aim_dir));
-
-    let mut spawned_proj_id: Option<u64> = None;
-    let mut sound_position = muzzle;
-
-    match slot.class {
-        WeaponClass::DropperOil | WeaponClass::DropperFire | WeaponClass::DropperMine => {
-            let kind = match slot.class {
-                WeaponClass::DropperOil => HazardKind::OilSlick,
-                WeaponClass::DropperFire => HazardKind::FirePatch,
-                _ => HazardKind::ProximityMine,
-            };
-            let raw_drop = if shooter
+        // Retail V1 (PARITY_AUDIT_WAVE37.md): fire from the chassis's actual `H_WEAPONS` hardpoint
+        // dummy (`GNF`/`GNT`/`GNR`/`GND`) instead of hardcoded 2.8 m offsets (crucial on Semi/Bus/6x6).
+        let hp_local = if slot.turreted && shooter.spec.is_hidden() {
+            shooter
                 .spec
-                .weapon_hardpoints
-                .iter()
-                .any(|(n, _)| n.contains("gnd"))
-            {
-                let d_local = shooter.spec.muzzle_local_for_mount("Dropper1", false);
-                shooter.position + shooter.rotation * d_local - fwd * 0.9
-            } else {
-                shooter.position - fwd * (shooter.spec.half_length + 1.4)
-            };
-            let gy = world
-                .sample_ground_below(raw_drop, raw_drop.y + 0.35)
-                .height;
-            let drop_pos = Vec3::new(raw_drop.x, gy, raw_drop.z);
-            // Exact DLL 0x101a88b2 / 0x101a84da (D1): oil & fire droppers lay continuous
-            // 1.5 m radius trail nodes (15.0 s lifetime) from a seconds-of-charge tank;
-            // 0x101b6abe / 0x101b6ae9 give the mine 10 seconds and a 3 m sensor.
-            let is_trail = matches!(kind, HazardKind::OilSlick | HazardKind::FirePatch);
-            let radius = if is_trail { 1.5 } else { 3. };
-            let life = if is_trail { 15.0 } else { 10.0 };
-            let damage = if kind == HazardKind::ProximityMine {
-                slot.damage
-            } else {
-                slot.damage.max(2500.0)
-            };
-            // 0x101a8b2e / 0x101b9621 reject consecutive samples below
-            // 1.9 m (squared distance 3.61). Reconstruct the path between
-            // tank ticks so a fast car cannot leave gaps wider than a patch.
-            let previous = if is_trail {
-                hazards
-                    .iter()
-                    .filter(|h| h.kind == kind && h.owner_vehicle_id == shooter.id && !h.cosmetic)
-                    .max_by_key(|h| h.id)
-            } else {
-                None
-            };
-            let mut first = drop_pos;
-            let mut count = 1;
-            let mut end = drop_pos;
-            if let Some(last) = previous {
-                let distance = last.position.distance(drop_pos);
-                if distance < 1.9 && last.remaining_life >= 10.0 {
-                    count = 0;
-                } else if last.remaining_life >= life - 0.125 && distance <= 16.0 {
-                    first = last.position;
-                    count = (distance / 1.9).floor().max(1.0) as usize;
-                    if distance > 3.0 * count as f32 {
-                        end = first.lerp(drop_pos, count as f32 * 1.9 / distance);
-                    }
+                .clear_muzzle(&slot.mount, true, shooter.rotation.inverse() * aim_dir)
+        } else {
+            shooter
+                .spec
+                .muzzle_local_for_mount(&slot.mount, slot.turreted)
+        };
+        let hp_world = shooter.position + shooter.rotation * hp_local;
+        let barrel_lead = if slot.turreted { 1.1 } else { 0.85 };
+        let muzzle = hp_world + aim_dir * barrel_lead;
+        let muzzle = world
+            .bunker_colliders
+            .get(&shooter.id)
+            .map_or(muzzle, |body| body.clear_bunker_muzzle(muzzle, aim_dir));
+
+        let mut spawned_proj_id: Option<u64> = None;
+        let mut sound_position = muzzle;
+
+        match slot.class {
+            WeaponClass::DropperOil | WeaponClass::DropperFire | WeaponClass::DropperMine => {
+                let kind = match slot.class {
+                    WeaponClass::DropperOil => HazardKind::OilSlick,
+                    WeaponClass::DropperFire => HazardKind::FirePatch,
+                    _ => HazardKind::ProximityMine,
+                };
+                let damage = slot.damage;
+                let (positions, life, radius) = if kind == HazardKind::ProximityMine {
+                    // 0x101b67c0..0x101b6814. The transform is projected
+                    // straight down once. No rear kick, flight or bounce.
+                    let p = drop_mount(shooter, slot);
+                    (vec![p.with_y(world.sample_ground(p).height)], 10., 3.)
+                } else {
+                    let (points, life) = self.lay(slot, shooter, world, hazards, *next_id);
+                    (points, life, 1.5)
+                };
+                for drop_pos in positions {
+                    let id = *next_id;
+                    *next_id += 1;
+                    // 0x101b48ad / 0x101b69c7 -> 0x1004c600. Capture
+                    // identity now, but read its controller at damage time.
+                    let source_driver = if !shooter.occupied || kind == HazardKind::OilSlick {
+                        None
+                    } else if shooter.is_player {
+                        Some("USER".to_owned())
+                    } else {
+                        shooter.mission_driver.clone()
+                    };
+                    hazards.push(Hazard {
+                        mine_sensor_is_driver: false,
+                        source_driver,
+                        id,
+                        owner_vehicle_id: shooter.id,
+                        kind,
+                        position: drop_pos,
+                        radius,
+                        damage,
+                        remaining_life: life,
+                        arm_delay: 0.,
+                        cosmetic: false,
+                    });
+                    events.push(SimEvent::HazardDropped {
+                        owner_id: shooter.id,
+                        kind,
+                        position: drop_pos,
+                        radius,
+                        damage,
+                    });
                 }
             }
-            for sample in 1..=count {
-                let mut drop_pos = first.lerp(end, sample as f32 / count as f32);
-                if end != first {
-                    let surface = world.sample_ground_below(drop_pos, drop_pos.y + 0.35);
-                    if (surface.height - drop_pos.y).abs() > 0.35 {
-                        continue;
-                    }
-                    drop_pos.y = surface.height;
-                }
-                if is_trail {
-                    let trail_count = hazards
-                        .iter()
-                        .filter(|h| matches!(h.kind, HazardKind::OilSlick | HazardKind::FirePatch))
-                        .count();
-                    if trail_count >= 120
-                        && let Some(oldest) = hazards.iter().position(|h| {
-                            matches!(h.kind, HazardKind::OilSlick | HazardKind::FirePatch)
-                        })
-                    {
-                        hazards.remove(oldest);
-                    }
-                }
+            WeaponClass::DropperPaint => {
                 let id = *next_id;
                 *next_id += 1;
-                // 0x101b48ad / 0x101b69c7 -> 0x1004c600. Capture
-                // identity now, but read its controller at damage time.
-                let source_driver = if !shooter.occupied || kind == HazardKind::OilSlick {
-                    None
-                } else if shooter.is_player {
-                    Some("USER".to_owned())
-                } else {
-                    shooter.mission_driver.clone()
-                };
-                hazards.push(Hazard {
-                    mine_sensor_is_driver: false,
-                    source_driver,
+                spawned_proj_id = Some(id);
+                projectiles.push(Projectile {
                     id,
                     owner_vehicle_id: shooter.id,
-                    kind,
-                    position: drop_pos,
-                    radius,
-                    damage,
-                    remaining_life: life,
-                    arm_delay: if kind == HazardKind::OilSlick {
-                        0.35
-                    } else {
-                        0.
-                    },
+                    class: slot.class,
+                    position: shooter.position - fwd * 2.8 + Vec3::Y * 0.85,
+                    // 0x101bb874..0x101bb8d6 adds the full carrier
+                    // velocity to the sprayer axis scaled by eight.
+                    velocity: shooter.velocity - fwd * 8.,
+                    max_speed: 8.,
+                    damage: 0.0,
+                    splash_radius: 0.,
+                    remaining_life: 1.2,
+                    target_vehicle_id: None,
                     cosmetic: false,
+                    from_handgun: false,
                 });
-                events.push(SimEvent::HazardDropped {
-                    owner_id: shooter.id,
-                    kind,
-                    position: drop_pos,
-                    radius,
-                    damage,
+            }
+            WeaponClass::Mortar => {
+                let id = *next_id;
+                *next_id += 1;
+                spawned_proj_id = Some(id);
+                // 0x101bc8d4 initializes +0x170 with the launcher's velocity.
+                // 0x101b7707..0x101b775f adds the pitched quarter-speed shot.
+                let vel = aim_dir * (slot.bullet_velocity * 0.25) + shooter.velocity;
+                let dmg = slot.damage;
+                // Exact DLL 0x10083a40 (X1): shared explosion radius = 0.0025 * damage (7000 -> 17.5 m)
+                let splash = dmg * 0.0025;
+                projectiles.push(Projectile {
+                    id,
+                    owner_vehicle_id: shooter.id,
+                    class: WeaponClass::Mortar,
+                    position: muzzle,
+                    velocity: vel,
+                    max_speed: vel.length(),
+                    damage: dmg,
+                    splash_radius: splash,
+                    // 0x101c822c uses the unscaled WDF velocity (1500 / 100).
+                    remaining_life: slot.max_range / slot.bullet_velocity.max(1.0),
+                    target_vehicle_id: None,
+                    cosmetic: false,
+                    from_handgun: false,
                 });
-                if kind == HazardKind::ProximityMine {
-                    // Preserve the port’s drop cue. The bounce at 0x101acac3
-                    // belongs to another projectile, not mdmine.six.
-                    events.push(SimEvent::MineBounce { position: drop_pos });
-                }
+            }
+            WeaponClass::Laser | WeaponClass::Flame => {
+                let id = *next_id;
+                *next_id += 1;
+                spawned_proj_id = Some(id);
+                let ray = if slot.class == WeaponClass::Laser {
+                    aim_dir * 100.
+                } else {
+                    self.jet(slot, shooter, id, muzzle, aim_dir)
+                };
+                projectiles.push(Projectile {
+                    id,
+                    owner_vehicle_id: shooter.id,
+                    class: slot.class,
+                    position: muzzle,
+                    velocity: ray,
+                    max_speed: ray.length(),
+                    damage: slot.damage,
+                    splash_radius: 0.,
+                    remaining_life: self.dt,
+                    target_vehicle_id: None,
+                    cosmetic: false,
+                    from_handgun: false,
+                });
+            }
+            WeaponClass::OrbitalUplink => {
+                // The point is frozen at launch, including the 2 s target lead.
+                let strike_xz = orbital_point.expect("validated before spending ammo");
+                // 0x101b1f43 passes 1e16 for the support probe's Y.
+                // This includes the highest driveable deck at the point.
+                let floor = world
+                    .sample_ground(strike_xz.with_y(1e16))
+                    .height
+                    .max(world.water_level);
+                // 0x101b1fbb..0x101b2038 traces UP from half a metre
+                // above the clamped floor, selecting the first overhead face.
+                let low = strike_xz.with_y(floor + 0.5);
+                let high = strike_xz.with_y(floor + 1000.);
+                let gy = world
+                    .solid_ray_fraction(low, high)
+                    .map_or(floor, |t| low.lerp(high, t).y);
+                sound_position = strike_xz.with_y(gy);
+                let id = *next_id;
+                *next_id += 1;
+                spawned_proj_id = Some(id);
+                events.push(SimEvent::FeedMessage(
+                    "L.A.R.S. Orbital Strike incoming!".to_string(),
+                ));
+                projectiles.push(Projectile {
+                    id,
+                    owner_vehicle_id: shooter.id,
+                    class: WeaponClass::OrbitalUplink,
+                    position: Vec3::new(strike_xz.x, gy + LARS_DELAY * 130., strike_xz.z),
+                    velocity: Vec3::new(0.0, -130.0, 0.0),
+                    max_speed: 130.0,
+                    damage: slot.damage,
+                    splash_radius: 64.0,
+                    remaining_life: LARS_DELAY,
+                    target_vehicle_id: None,
+                    cosmetic: false,
+                    from_handgun: false,
+                });
+            }
+            _ => {
+                let id = *next_id;
+                *next_id += 1;
+                spawned_proj_id = Some(id);
+                let dmg = match slot.class {
+                    // The three Karpoon callbacks attach an effect without
+                    // dispatching contact damage (0x101a3c13 / 0x101af303 / 0x101b5c40).
+                    WeaponClass::KarpoonChip
+                    | WeaponClass::KarpoonHavik
+                    | WeaponClass::KarpoonMagma => 0.,
+                    _ => slot.damage,
+                };
+                // Exact DLL 0x10083a40 / 0x1019efb0 (X1 & X2):
+                // Shared explosion radius = 0.0025 * damage (Fire-Rite 2600 -> 6.5m, IR 7500 -> 18.75m,
+                // Radar 10000 -> 25m). Cannon (0x1019efb0) calls damage directly with NO splash!
+                let splash = match slot.class {
+                    WeaponClass::IrMissile | WeaponClass::RadarMissile | WeaponClass::Rocket => {
+                        dmg * 0.0025
+                    }
+                    _ => 0.0,
+                };
+                let max_speed = slot.bullet_velocity.max(60.0);
+                // Exact DLL 0x101ad080: missiles start at 1.0 m/s and accelerate at 0.5 * max_speed m/s^2
+                let init_vel = match slot.class {
+                    WeaponClass::IrMissile | WeaponClass::RadarMissile => aim_dir,
+                    // 0x101c3c90..0x101c3cce overwrites +0x170, while the
+                    // shared Karpoon ctor adds to it (0x101b0866..0x101b08ce).
+                    WeaponClass::Rocket => aim_dir * max_speed,
+                    WeaponClass::KarpoonChip
+                    | WeaponClass::KarpoonHavik
+                    | WeaponClass::KarpoonMagma => aim_dir * max_speed + shooter.velocity,
+                    _ => aim_dir * max_speed + shooter.velocity * 0.35,
+                };
+                let life = match slot.class {
+                    // Exact DLL 0x101c8226 (W2): Max_Range / Bullet_Velocity; allow up to 8.0 s so gccannon (750 m / 100 m/s = 7.5 s) reaches full range
+                    WeaponClass::IrMissile | WeaponClass::RadarMissile => {
+                        (slot.max_range / max_speed).clamp(4.0, 15.0)
+                    }
+                    _ => (slot.max_range / max_speed).clamp(0.35, 8.0),
+                };
+                let homing_target = if slot.class.requires_lock() && locked {
+                    target.map(|t| t.id)
+                } else {
+                    None
+                };
+                projectiles.push(Projectile {
+                    id,
+                    owner_vehicle_id: shooter.id,
+                    class: slot.class,
+                    position: muzzle,
+                    velocity: init_vel,
+                    max_speed,
+                    damage: dmg,
+                    splash_radius: splash,
+                    remaining_life: life,
+                    target_vehicle_id: homing_target,
+                    cosmetic: false,
+                    from_handgun: false,
+                });
             }
         }
-        WeaponClass::DropperPaint => {
-            let id = *next_id;
-            *next_id += 1;
-            spawned_proj_id = Some(id);
-            projectiles.push(Projectile {
-                id,
-                owner_vehicle_id: shooter.id,
-                class: slot.class,
-                position: shooter.position - fwd * 2.8 + Vec3::Y * 0.85,
-                // 0x101bb874..0x101bb8d6 adds the full carrier
-                // velocity to the sprayer axis scaled by eight.
-                velocity: shooter.velocity - fwd * 8.,
-                max_speed: 8.,
-                damage: 0.0,
-                splash_radius: 0.,
-                remaining_life: 1.2,
-                target_vehicle_id: None,
-                cosmetic: false,
-                from_handgun: false,
-            });
-        }
-        WeaponClass::Mortar => {
-            let id = *next_id;
-            *next_id += 1;
-            spawned_proj_id = Some(id);
-            // 0x101bc8d4 initializes +0x170 with the launcher's velocity.
-            // 0x101b7707..0x101b775f adds the pitched quarter-speed shot.
-            let vel = aim_dir * (slot.bullet_velocity * 0.25) + shooter.velocity;
-            let dmg = slot.damage.max(7000.0);
-            // Exact DLL 0x10083a40 (X1): shared explosion radius = 0.0025 * damage (7000 -> 17.5 m)
-            let splash = dmg * 0.0025;
-            projectiles.push(Projectile {
-                id,
-                owner_vehicle_id: shooter.id,
-                class: WeaponClass::Mortar,
-                position: muzzle,
-                velocity: vel,
-                max_speed: vel.length(),
-                damage: dmg,
-                splash_radius: splash,
-                // 0x101c822c uses the unscaled WDF velocity (1500 / 100).
-                remaining_life: slot.max_range / slot.bullet_velocity.max(1.0),
-                target_vehicle_id: None,
-                cosmetic: false,
-                from_handgun: false,
-            });
-        }
-        WeaponClass::Laser => {
-            // Retail DLL 0x101a51b2 / 0x101b2860 (V2): Cutting Laser is a persistent beam
-            // up to glaser.wdf Max_Range (500 m), dealing WDF damage per second.
-            let id = *next_id;
-            *next_id += 1;
-            spawned_proj_id = Some(id);
-            let range = slot.max_range.clamp(50.0, 500.0);
-            projectiles.push(Projectile {
-                id,
-                owner_vehicle_id: shooter.id,
-                class: WeaponClass::Laser,
-                position: muzzle,
-                velocity: aim_dir * range,
-                max_speed: range,
-                damage: slot.damage,
-                splash_radius: 0.0,
-                remaining_life: 0.14,
-                target_vehicle_id: None,
-                cosmetic: false,
-                from_handgun: false,
-            });
-        }
-        WeaponClass::OrbitalUplink => {
-            // Exact DLL 0x101b18b0 / 0x1018a6f0: 2.0s lead, 3.5s beam impact delay, 64m banded blast
-            let strike_xz = orbital_point.expect("validated before spending ammo");
-            let gy = world
-                .sample_ground(strike_xz + Vec3::Y * 1000.)
-                .height
-                .max(world.water_level);
-            sound_position = strike_xz.with_y(gy);
-            let id = *next_id;
-            *next_id += 1;
-            spawned_proj_id = Some(id);
-            events.push(SimEvent::FeedMessage(
-                "L.A.R.S. Orbital Strike incoming!".to_string(),
-            ));
-            projectiles.push(Projectile {
-                id,
-                owner_vehicle_id: shooter.id,
-                class: WeaponClass::OrbitalUplink,
-                position: Vec3::new(strike_xz.x, gy + 455.0, strike_xz.z),
-                velocity: Vec3::new(0.0, -130.0, 0.0),
-                max_speed: 130.0,
-                damage: slot.damage.max(70_000.0),
-                splash_radius: 64.0,
-                remaining_life: 3.5,
-                target_vehicle_id: None,
-                cosmetic: false,
-                from_handgun: false,
-            });
-        }
-        _ => {
-            let id = *next_id;
-            *next_id += 1;
-            spawned_proj_id = Some(id);
-            let dmg = match slot.class {
-                // The three Karpoon callbacks attach an effect without
-                // dispatching contact damage (0x101a3c13 / 0x101af303 / 0x101b5c40).
-                WeaponClass::KarpoonChip
-                | WeaponClass::KarpoonHavik
-                | WeaponClass::KarpoonMagma => 0.,
-                WeaponClass::Flame => slot.damage.max(1200.0) / 10.0,
-                _ => slot.damage,
-            };
-            // Exact DLL 0x10083a40 / 0x1019efb0 (X1 & X2):
-            // Shared explosion radius = 0.0025 * damage (Fire-Rite 2600 -> 6.5m, IR 7500 -> 18.75m,
-            // Radar 10000 -> 25m). Cannon (0x1019efb0) calls damage directly with NO splash!
-            let splash = match slot.class {
-                WeaponClass::IrMissile | WeaponClass::RadarMissile | WeaponClass::Rocket => {
-                    dmg * 0.0025
-                }
-                _ => 0.0,
-            };
-            let max_speed = match slot.class {
-                WeaponClass::Flame => 12.0,
-                _ => slot.bullet_velocity.max(60.0),
-            };
-            // Exact DLL 0x101ad080: missiles start at 1.0 m/s and accelerate at 0.5 * max_speed m/s^2
-            let init_vel = match slot.class {
-                WeaponClass::IrMissile | WeaponClass::RadarMissile => aim_dir,
-                // 0x101c3c90..0x101c3cce overwrites +0x170, while the
-                // shared Karpoon ctor adds to it (0x101b0866..0x101b08ce).
-                WeaponClass::Rocket => aim_dir * max_speed,
-                WeaponClass::KarpoonChip
-                | WeaponClass::KarpoonHavik
-                | WeaponClass::KarpoonMagma => aim_dir * max_speed + shooter.velocity,
-                _ => aim_dir * max_speed + shooter.velocity * 0.35,
-            };
-            let life = match slot.class {
-                WeaponClass::Flame => 0.85,
-                // Exact DLL 0x101c8226 (W2): Max_Range / Bullet_Velocity; allow up to 8.0 s so gccannon (750 m / 100 m/s = 7.5 s) reaches full range
-                WeaponClass::IrMissile | WeaponClass::RadarMissile => {
-                    (slot.max_range / max_speed).clamp(4.0, 15.0)
-                }
-                _ => (slot.max_range / max_speed).clamp(0.35, 8.0),
-            };
-            let homing_target = if slot.class.requires_lock() && locked {
-                target.map(|t| t.id)
-            } else {
-                None
-            };
-            projectiles.push(Projectile {
-                id,
-                owner_vehicle_id: shooter.id,
-                class: slot.class,
-                position: muzzle,
-                velocity: init_vel,
-                max_speed,
-                damage: dmg,
-                splash_radius: splash,
-                remaining_life: life,
-                target_vehicle_id: homing_target,
-                cosmetic: false,
-                from_handgun: false,
-            });
-        }
+
+        events.push(SimEvent::WeaponFired {
+            vehicle_id: shooter.id,
+            class: slot.class,
+            sound: slot.firing_sound.clone(),
+            position: sound_position,
+            projectile_id: spawned_proj_id,
+        });
+
+        true
     }
-
-    events.push(SimEvent::WeaponFired {
-        vehicle_id: shooter.id,
-        class: slot.class,
-        sound: slot.firing_sound.clone(),
-        position: sound_position,
-        projectile_id: spawned_proj_id,
-    });
-
-    true
 }
 
+// 0x1018abea..0x1018ad58 stores elapsed as f32 and resets to
+// zero at each transition. At 80 Hz these stages last 81, 81 and
+// 120 ticks. The port uses a descending visual as the warning clock.
+const fn warning_ticks(duration: f32) -> u32 {
+    let mut elapsed = 0.;
+    let mut ticks = 0;
+    while elapsed < duration {
+        elapsed += crate::FIXED_DT;
+        ticks += 1;
+    }
+    ticks
+}
+
+pub(crate) const LARS_DELAY: f32 =
+    (2 * warning_ticks(1.) + warning_ticks(1.5)) as f32 * crate::FIXED_DT;
+
 pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
+
+// The three mode-2 weapons share a finite, first-contact segment.
+// Test in each car's local frame so a parallel near miss is not a hit.
+fn weapon_ray(
+    world: &SimWorld,
+    vehicles: &[VehicleState],
+    owner: u32,
+    from: Vec3,
+    to: Vec3,
+) -> Option<(Vec3, Option<usize>)> {
+    let delta = to - from;
+    if delta.length_squared() < 1e-12 {
+        return None;
+    }
+    let mut first = world.weapon_ray_fraction(from, to).map(|t| (t, None));
+    for (i, car) in vehicles.iter().enumerate() {
+        if car.id == owner || !car.is_active() {
+            continue;
+        }
+        let inv = car.rotation.inverse();
+        if let Some((enter, exit)) = crate::world::box_interval(
+            inv * (from - car.position) - car.spec.bbox_center,
+            inv * delta,
+            (car.spec.bbox_max - car.spec.bbox_min) * 0.5,
+        ) && exit >= 0.
+            && enter <= 1.
+            && first.is_none_or(|(t, _)| enter.max(0.) < t)
+        {
+            first = Some((enter.max(0.), Some(i)));
+        }
+    }
+    first.map(|(t, actor)| (from + delta * t, actor))
+}
 
 fn advance_projectile(
     proj: &mut Projectile,
@@ -1252,30 +1311,30 @@ fn advance_projectile(
     world: &SimWorld,
     vehicles: &[VehicleState],
 ) -> Option<(Vec3, Option<usize>)> {
-    let mortar = proj.class == WeaponClass::Mortar;
     let travel_time = dt.min(proj.remaining_life.max(0.0));
-    // The descending beam represents a timer (0x1018abb0). A roof or
-    // passing car crossing the visual must not trigger an early explosion.
-    if proj.class == WeaponClass::OrbitalUplink && !proj.cosmetic {
-        proj.position = proj.position_after(travel_time);
+    if proj.class == WeaponClass::OrbitalUplink {
+        // The descending visual is a timer, including on cosmetic peers.
+        // Keep the full last step within the timer's f32 round-off.
+        let span = if dt - travel_time < 1e-5 {
+            dt
+        } else {
+            travel_time
+        };
+        proj.position += proj.velocity * span;
         proj.remaining_life -= travel_time;
         return (proj.remaining_life <= 0.00001).then_some((proj.position, None));
     }
-    // Bound each swept probe by the existing 35 cm collision radius.
-    // Evaluate the original parabola at every sample so subdivision does
-    // not change launch speed, apex or fuse time.
-    let swept = mortar
-        || matches!(
-            proj.class,
-            WeaponClass::Rocket
-                | WeaponClass::IrMissile
-                | WeaponClass::RadarMissile
-                | WeaponClass::KarpoonChip
-                | WeaponClass::KarpoonHavik
-                | WeaponClass::KarpoonMagma
-        );
+    let swept = matches!(
+        proj.class,
+        WeaponClass::Rocket
+            | WeaponClass::IrMissile
+            | WeaponClass::RadarMissile
+            | WeaponClass::KarpoonChip
+            | WeaponClass::KarpoonHavik
+            | WeaponClass::KarpoonMagma
+    );
     let steps = if swept {
-        let speed_bound = proj.velocity.length() + GRAVITY * travel_time;
+        let speed_bound = proj.velocity.length() + world.gravity * travel_time;
         (speed_bound * travel_time / PROJECTILE_RADIUS)
             .ceil()
             .clamp(1.0, 256.0) as u32
@@ -1320,14 +1379,6 @@ fn advance_projectile(
     }
     proj.position = prev;
     proj.remaining_life -= travel_time;
-    if mortar {
-        proj.velocity.y -= GRAVITY * travel_time;
-        // 0x101bd393..0x101bd3ae dispatches vtable +0xa4, which calls
-        // the same explosion function as a surface hit (0x101b7a8f).
-        if proj.remaining_life <= 0.0 {
-            return Some((prev, None));
-        }
-    }
     None
 }
 
@@ -1484,6 +1535,7 @@ pub(crate) enum ProjectileWorld<'a> {
         mission: Option<&'a mut crate::mission::MissionRuntime>,
         exploded: &'a mut Vec<Vec3>,
         user_scripted: bool,
+        emitters: &'a mut Emitters,
     },
 }
 
@@ -1581,8 +1633,27 @@ pub(crate) fn step_with_decoys(
     // Stable order matters when a shot opens a hole for the next shot.
     projectiles.retain_mut(|proj| {
         let first = events.len();
-        if proj.class != WeaponClass::Laser
-            && let Some((position, local)) = pedestrian_hit(proj, None, events)
+        let beam = matches!(proj.class, WeaponClass::Laser | WeaponClass::Flame);
+        let world: &SimWorld = match &environment {
+            ProjectileWorld::ReadOnly(world) => world,
+            ProjectileWorld::Live { world, .. } => world,
+        };
+        // Clip the pedestrian query at the same solid/vehicle contact as
+        // the shell. Expiring shells explode in place without a sweep.
+        let mortar = proj.class == WeaponClass::Mortar;
+        let expired = mortar && dt > proj.remaining_life;
+        let shell_hit = if expired {
+            Some((proj.position, None))
+        } else if mortar {
+            let end = proj.position_after(dt);
+            let start = proj.position - (end - proj.position).normalize_or_zero() * 1.7;
+            weapon_ray(world, vehicles, proj.owner_vehicle_id, start, end)
+        } else {
+            None
+        };
+        if !beam
+            && !expired
+            && let Some((position, local)) = pedestrian_hit(proj, shell_hit.map(|(p, _)| p), events)
         {
             if local
                 && !proj.cosmetic
@@ -1613,90 +1684,24 @@ pub(crate) fn step_with_decoys(
             );
             return false;
         }
-        let world: &SimWorld = match &environment {
-            ProjectileWorld::ReadOnly(world) => world,
-            ProjectileWorld::Live { world, .. } => world,
-        };
-        // Retail DLL 0x101a51b2 / 0x101b2860 (V2): Cutting Laser resolves as an instant
-        // hitscan beam spanning muzzle -> hit point (or Max_Range) while firing.
-        if proj.class == WeaponClass::Laser {
+        if beam {
             let origin = proj.position;
-            let dir = proj.velocity.normalize_or(Vec3::Z);
-            let max_range = proj.max_speed.clamp(50.0, 500.0);
-            let mut best_t = max_range;
-            let mut hit_something = false;
-            let mut hit_target_idx: Option<usize> = None;
-
-            for (vi, veh) in vehicles.iter().enumerate() {
-                if veh.id == proj.owner_vehicle_id || !veh.is_active() {
-                    continue;
-                }
-                let center = veh.position + Vec3::Y * 0.9;
-                let to_c = center - origin;
-                let proj_t = to_c.dot(dir);
-                if proj_t < 0.0 || proj_t > best_t {
-                    continue;
-                }
-                let radius = veh.spec.collision_radius + 0.55;
-                let perp_sq = to_c.length_squared() - proj_t * proj_t;
-                if perp_sq <= radius * radius {
-                    let hit_t = (proj_t - (radius * radius - perp_sq).max(0.0).sqrt()).max(0.0);
-                    if hit_t < best_t {
-                        best_t = hit_t;
-                        hit_something = true;
-                        hit_target_idx = Some(vi);
-                    }
-                }
-            }
-
-            let step_len = 2.5_f32;
-            let mut t = step_len;
-            while t < best_t {
-                let pt = origin + dir * t;
-                let ground = world.sample_ground(Vec3::new(pt.x, pt.y + 1.2, pt.z));
-                let hit_env = pt.y <= ground.height
-                    || world
-                        .resolve_horizontal_collision(pt, PROJECTILE_RADIUS, PROJECTILE_RADIUS)
-                        .is_some();
-                if hit_env {
-                    let mut lo = (t - step_len).max(0.0);
-                    let mut hi = t;
-                    for _ in 0..5 {
-                        let mid = 0.5 * (lo + hi);
-                        let mpt = origin + dir * mid;
-                        let mg = world.sample_ground(Vec3::new(mpt.x, mpt.y + 1.2, mpt.z));
-                        if mpt.y <= mg.height
-                            || world
-                                .resolve_horizontal_collision(
-                                    mpt,
-                                    PROJECTILE_RADIUS,
-                                    PROJECTILE_RADIUS,
-                                )
-                                .is_some()
-                        {
-                            hi = mid;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-                    best_t = hi;
-                    hit_something = true;
-                    hit_target_idx = None;
-                    break;
-                }
-                t += step_len;
-            }
-
-            if let Some(hit) = world.breakaway_hit(origin, origin + dir * best_t) {
-                best_t = hit.distance(origin);
-                hit_something = true;
-                hit_target_idx = None;
-            }
-            // 0x101b39bb: one rate * dt hit at the current, occluded
-            // endpoint. The render beam may outlive the firing command.
+            let laser = proj.class == WeaponClass::Laser;
+            let ray = if laser {
+                proj.velocity.normalize_or(Vec3::Z) * 100.
+            } else {
+                proj.velocity
+            };
+            let hit = weapon_ray(world, vehicles, proj.owner_vehicle_id, origin, origin + ray);
+            let mut hit_something = hit.is_some();
+            let (mut end_point, hit_target_idx) = hit.unwrap_or((origin + ray, None));
+            // Both damage callbacks multiply the WDF rate by this update's dt.
             proj.damage *= dt;
-            let mut end_point = origin + dir * best_t;
-            let ped = pedestrian_hit(proj, Some(end_point), events);
+            let ped = if ray.length_squared() > 0. {
+                pedestrian_hit(proj, Some(end_point), events)
+            } else {
+                None
+            };
             if let Some((position, local)) = ped {
                 end_point = position;
                 hit_something = true;
@@ -1709,7 +1714,16 @@ pub(crate) fn step_with_decoys(
                     rt.hit_user(proj, vehicles);
                 }
             }
-            if let Some(existing) = active_laser_beams
+            if !laser {
+                if let ProjectileWorld::Live { emitters, .. } = &mut environment {
+                    let fraction = if hit_something && ray.length_squared() > 0. {
+                        (end_point.distance(origin) / ray.length()).min(1.)
+                    } else {
+                        1.
+                    };
+                    emitters.clip_jet(proj.id, fraction);
+                }
+            } else if let Some(existing) = active_laser_beams
                 .iter_mut()
                 .find(|b| b.owner_vehicle_id == proj.owner_vehicle_id)
             {
@@ -1736,13 +1750,19 @@ pub(crate) fn step_with_decoys(
             return false;
         }
 
-        let impact =
-            if proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events) {
-                Some((proj.position, None))
-            } else {
-                advance_projectile(proj, dt, world, vehicles)
-            };
-        if impact.is_some() || proj.remaining_life <= 0.0 {
+        let impact = if mortar {
+            if !expired {
+                proj.position = proj.position_after(dt);
+                proj.remaining_life -= dt;
+                proj.velocity.y -= world.gravity * dt;
+            }
+            shell_hit
+        } else if proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events) {
+            Some((proj.position, None))
+        } else {
+            advance_projectile(proj, dt, world, vehicles)
+        };
+        if impact.is_some() || (proj.remaining_life <= 0. && proj.class != WeaponClass::Mortar) {
             if let Some((hit_pos, hit_target_idx)) = impact {
                 if proj.class == WeaponClass::Slug && hit_target_idx.is_none() {
                     events.push(SimEvent::BulletRicochet { position: hit_pos });
@@ -1793,6 +1813,10 @@ pub(crate) fn step_with_decoys(
         let expired_mine = hkind == HazardKind::ProximityMine && hazards[hi].remaining_life < 0.0;
         let mine_blast_r = hdmg * 0.0025;
 
+        if hkind != HazardKind::ProximityMine && hazards[hi].remaining_life < 0. {
+            hazards.remove(hi);
+            continue;
+        }
         if hazards[hi].arm_delay <= 0.0 || expired_mine {
             let driver = hazards[hi].source_driver.as_deref();
             let owner_scripted = match &environment {
@@ -1913,7 +1937,7 @@ pub(crate) fn step_with_decoys(
             }
         }
 
-        if consumed || (hkind != HazardKind::ProximityMine && hazards[hi].remaining_life <= 0.0) {
+        if consumed {
             hazards.swap_remove(hi);
         } else {
             hi += 1;
@@ -2246,12 +2270,8 @@ pub(crate) fn apply_projectile_hit(
             deflect(veh, index, events);
             return;
         }
-        if !radial && !proj.from_handgun {
-            if proj.class == WeaponClass::Flame {
-                ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
-            } else {
-                apply_weapon_status_effect(proj.class, false, veh, events);
-            }
+        if !radial && !proj.from_handgun && proj.class != WeaponClass::Flame {
+            apply_weapon_status_effect(proj.class, false, veh, events);
         }
         let damage = if radial && owner_scripted && veh.script_controlled {
             raw * 0.4
@@ -2268,6 +2288,10 @@ pub(crate) fn apply_projectile_hit(
         } else {
             veh.apply_actor_damage(damage, proj.id as u32)
         };
+        if !radial && proj.class == WeaponClass::Flame {
+            // 0x10185b32..0x10185bea applies the direct hit before type 4.
+            ignite_from(veh, proj.owner_vehicle_id, None, owner_scripted, events);
+        }
         if !radial && proj.from_handgun {
             // 0x1019f639 precedes the driver check at 0x1019f6f4.
             apply_weapon_status_effect(proj.class, true, veh, events);

@@ -19,8 +19,9 @@ mod native {
         animate_pedestrian_rig_system, build_layered_vfs, chase_camera_pose,
         compute_camera_transform, mission_beacon_dist_m, run_interactive_app, spawn_playable_arena,
         spawn_vehicle_showcase, step_flying_debris_system, step_vfx_and_extras_system,
-        sync_breakable_props_system, sync_cockpit_lamps_system, sync_mission_actors_system,
-        sync_race_checkpoints_system, sync_sim_visuals_system, sync_sky_to_camera,
+        sync_breakable_props_system, sync_cockpit_lamps_system, sync_decoy_visuals_system,
+        sync_mission_actors_system, sync_race_checkpoints_system, sync_sim_visuals_system,
+        sync_sky_to_camera,
     };
     use i82_render::I82RenderConfig;
     use i82_sim::modes::GameMode;
@@ -332,6 +333,7 @@ mod native {
             Update,
             (
                 sync_sim_visuals_system,
+                sync_decoy_visuals_system.after(sync_sim_visuals_system),
                 sync_cockpit_lamps_system.after(sync_sim_visuals_system),
                 sync_race_checkpoints_system,
                 animate_pedestrian_rig_system,
