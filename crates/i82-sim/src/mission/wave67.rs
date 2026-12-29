@@ -67,8 +67,8 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
         return;
     };
     let old = actor(&sim, "SSS1");
-    // During the gas delay USER's old car is displaced. The VM
-    // chooses the parked Courcheval van as the nearest usable chassis.
+    // Keep USER's car occupied while the VM selects the nearest
+    // usable replacement, the parked Courcheval van.
     let van = sim
         .vehicles
         .iter()
@@ -131,9 +131,8 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
             cmd.pedestrian.strafe = 1.;
             cmd.pedestrian.sprint = true;
         }
-        // USER now takes incoming fire before the VM tests isDead.
-        // Stay inside until the first burst passes, then exit during gas.
-        if fired && t >= 3750 && sim.vehicles[0].is_player {
+        // Exit once SSS1 has selected a replacement.
+        if fired && sought && sim.vehicles[0].is_player {
             cmd.toggle_exit_enter = true;
         }
         // Keep the other approaching Creepers from killing the player.

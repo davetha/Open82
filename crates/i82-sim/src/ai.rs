@@ -1,5 +1,7 @@
 //! Driving and weapon decisions for the live simulation.
 use glam::Vec3;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use crate::modes::{self, AiSkill, ModeRuntime};
 use crate::vehicle::{VehicleInput, VehicleState};
@@ -42,7 +44,13 @@ pub(super) fn combat_target<'a>(
 // 0x100260d4 / 0x10026ced -> 0x10103910. The controller supplies
 // an analog axis. Applying the keyboard minimum here doubles the ramp.
 pub(super) fn smooth_steering(bot: &VehicleState, input: &mut VehicleInput, dt: f32) {
-    input.steer = bot.steer_axis + (input.steer - bot.steer_axis) * (dt / 0.2).min(1.);
+    // 0x10103942 stores the increment before comparing it with the
+    // remaining difference. On saturation the target is copied exactly.
+    let delta = input.steer - bot.steer_axis;
+    let step = (f64::from(delta) * f64::from(dt) / f64::from(0.2_f32)) as f32;
+    if step.abs() < delta.abs() {
+        input.steer = bot.steer_axis + step;
+    }
     input.steer_is_analog = true;
 }
 
@@ -142,6 +150,45 @@ fn evade_destination(mut delta: Vec3, flags: u32) -> bool {
     delta.length_squared() > if flags & 2 != 0 { 3600. } else { 14400. }
 }
 
+// 0x10002e20 and 0x10002f40 use different road bonuses. Both
+// inspect the destination triangle, with the highest flag taking priority.
+fn mesh_weights(flags: u32) -> (f32, f32) {
+    if flags & 1 == 0 {
+        (15., 3.)
+    } else if flags & 32 != 0 {
+        (0.6, 0.8)
+    } else if flags & 16 != 0 {
+        (0.8, 0.9)
+    } else if flags & 8 != 0 {
+        (0.9, 0.95)
+    } else {
+        (1., 1.)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MeshSearch {
+    start: usize,
+    target: usize,
+    parent: Vec<usize>,
+    costs: Vec<f32>,
+    open: BinaryHeap<Reverse<(u32, usize, u32)>>,
+}
+
+impl MeshSearch {
+    fn new(len: usize, start: usize, target: usize) -> Self {
+        let mut costs = vec![f32::INFINITY; len];
+        costs[start] = 0.;
+        Self {
+            start,
+            target,
+            parent: vec![usize::MAX; len],
+            costs,
+            open: BinaryHeap::from([Reverse((0, start, 0))]),
+        }
+    }
+}
+
 // Return the directed shared edges, followed separately by the goal.
 // AIM's public find_path smooths centroids and loses those edge pairs.
 fn mesh_route(
@@ -149,37 +196,53 @@ fn mesh_route(
     start: usize,
     target: usize,
     evade: bool,
+    pending: &mut Option<Box<MeshSearch>>,
 ) -> Option<(Vec<[Vec3; 2]>, Vec3)> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
     let center = |i: usize| Vec3::from_array(nav.tris[i].centroid);
-    let mut parent = vec![usize::MAX; nav.tris.len()];
-    let mut costs = vec![f32::INFINITY; nav.tris.len()];
-    let mut open = BinaryHeap::new();
-    costs[start] = 0.;
-    open.push(Reverse((0u32, start, 0u32)));
+    let mut search = pending
+        .take()
+        .filter(|s| !evade && s.target == target && s.costs.len() == nav.tris.len())
+        .unwrap_or_else(|| Box::new(MeshSearch::new(nav.tris.len(), start, target)));
+    let start = search.start;
+    let MeshSearch {
+        parent,
+        costs,
+        open,
+        ..
+    } = &mut *search;
     let mut expanded = 0;
     while let Some(Reverse((_, i, g))) = open.pop() {
         if g != costs[i].to_bits() {
             continue;
         }
         let tri = &nav.tris[i];
+        // 0x100052b2 / 0x10005b4c pop before checking the root.
+        // The synthetic start represents the initial neighbor seeding.
+        while open
+            .peek()
+            .is_some_and(|&Reverse((_, j, g))| g != costs[j].to_bits())
+        {
+            open.pop();
+        }
         let done = if evade {
-            // 0x10005b4c/69 pops before 0x10005b71 checks whether
-            // the tree still has a root. Its last candidate is skipped.
-            // The synthetic start here precedes the retail neighbor list.
-            while open
-                .peek()
-                .is_some_and(|&Reverse((_, j, g))| g != costs[j].to_bits())
-            {
-                open.pop();
-            }
-            if expanded > 200 || (i != start && open.is_empty()) {
+            if expanded >= 200 || (i != start && open.is_empty()) {
                 return None;
             }
             i != start && evade_destination(center(i) - center(target), tri.tri_flags)
+        } else if i == target {
+            // Unlike evade, 0x10005439 accepts even the very last pop.
+            true
         } else {
-            i == target
+            if i != start && open.is_empty() {
+                return None;
+            }
+            if expanded >= 200 {
+                // 0x100054a8 saves the remaining trees, excluding the
+                // already removed candidate. Resume on the next request.
+                *pending = Some(search);
+                return None;
+            }
+            false
         };
         if done {
             let mut path = Vec::new();
@@ -190,18 +253,16 @@ fn mesh_route(
                     .edges
                     .iter()
                     .find(|e| e.neighbor_tri == cursor as i32)?;
-                let mut pair =
-                    [edge.v_start, edge.v_end].map(|v| Vec3::from_array(nav.vertices[v as usize]));
-                if crossed(pair, center(prev)) {
-                    pair.swap(0, 1);
-                }
-                path.push(pair);
+                // 0x10004d70 copies the stored edge in vertex order.
+                path.push(
+                    [edge.v_start, edge.v_end].map(|v| Vec3::from_array(nav.vertices[v as usize])),
+                );
                 cursor = prev;
             }
             path.reverse();
             return Some((path, center(i)));
         }
-        expanded += 1;
+        expanded += usize::from(i != start);
         for edge in &tri.edges {
             let Ok(j) = usize::try_from(edge.neighbor_tri) else {
                 continue;
@@ -214,30 +275,19 @@ fn mesh_route(
             }
             let step = center(i) - center(j);
             let delta = (center(j) - center(target)).with_y(0.);
-            let weight = if flags & 1 == 0 {
-                15.
-            } else if flags & 32 != 0 {
-                0.6
-            } else if flags & 16 != 0 {
-                0.8
-            } else if flags & 8 != 0 {
-                0.9
-            } else {
-                1.
-            };
-            let factor = if next.traversal_cost.is_finite() && next.traversal_cost > 0. {
+            let (weight, heuristic) = mesh_weights(flags);
+            // AIM v2 loader 0x100146fb..0x10014744 rounds small
+            // interpolation noise (including 1.01 exactly) back to one.
+            let factor = if next.traversal_cost.is_finite() && next.traversal_cost > 1.01 {
                 next.traversal_cost
             } else {
                 1.
             };
-            // 0x10002e20 and 0x10003060 use squared XZ distances.
-            let (cost, h) = if evade {
-                (
-                    step.with_y(0.).length_squared() * weight,
-                    (16777216. - delta.length_squared()) * factor / 25.,
-                )
+            let cost = step.with_y(0.).length_squared() * weight;
+            let h = if evade {
+                (16777216. - delta.length_squared()) * factor / 25.
             } else {
-                (step.length() * factor.clamp(0.5, 8.), delta.length() * 0.5)
+                delta.length_squared() * (heuristic * factor)
             };
             let g = costs[i] + cost;
             if g < costs[j] {
@@ -276,7 +326,8 @@ fn refresh_mesh(
     bot.bot_path_timer -= dt;
     let following = evade && tactic.mesh_drive == MeshDrive::Follow && !bot.bot_path.is_empty();
     if !following
-        && (tactic.mesh_drive == MeshDrive::Reenter
+        && (bot.bot_search.is_some()
+            || tactic.mesh_drive == MeshDrive::Reenter
             || bot.bot_path_timer <= 0.
             || (!evade
                 && bot
@@ -291,10 +342,26 @@ fn refresh_mesh(
             &world.nav_mesh,
             nav_triangle(world, bot.position, bot.bot_nav_triangle),
             nav_triangle(world, goal, None),
-        ) && let Some((portals, end)) = mesh_route(nav, start, target, evade)
-        {
+        ) {
+            let Some((mut portals, end)) =
+                mesh_route(nav, start, target, evade, &mut bot.bot_search)
+            else {
+                return;
+            };
+            // 0x10004f2e returns node count minus two. Attack replaces
+            // the last edge with its goal (0x1001d17d). Evade instead
+            // takes that edge's midpoint as the request (0x1001d371).
+            let mut endpoint = if evade { end } else { goal };
+            if portals.len() > 1 {
+                let [a, b] = portals.pop().unwrap();
+                if evade {
+                    endpoint = b + (a - b) * 0.5;
+                }
+            }
             bot.bot_portals = portals;
-            bot.bot_path.push(if evade { end } else { goal });
+            bot.bot_path.push(endpoint);
+        } else {
+            bot.bot_search = None;
         }
     }
     let Some(&end) = bot.bot_path.last() else {
@@ -327,6 +394,7 @@ pub(super) fn refresh_bot_nav_path(
     let (Some(nav), Some(goal)) = (&world.nav_mesh, goal) else {
         bot.bot_path.clear();
         bot.bot_portals.clear();
+        bot.bot_search = None;
         bot.bot_path_timer = 0.0;
         return;
     };
@@ -337,6 +405,7 @@ pub(super) fn refresh_bot_nav_path(
         return;
     }
     bot.bot_portals.clear();
+    bot.bot_search = None;
     if bot.bot_reverse_timer > 0.0
         || goal.distance_squared(bot.position) < 5.0 * 5.0
         || world
@@ -1426,8 +1495,12 @@ impl AttackTactic {
         now: f32,
         input: &mut VehicleInput,
     ) {
-        if self.reversing() {
-            self.reverse_input(bot, input);
+        if let Some((_, turn)) = self.reverse {
+            // The entry handler writes the bank once. 0x100203e0 and
+            // 0x10020580 only command the pedal on subsequent frames.
+            input.steer = turn;
+            smooth_steering(bot, input, crate::FIXED_DT);
+            set_pedal(input, -speed_pedal(bot.velocity.length(), 10.));
             return;
         }
         if self.handler == Handler::Base {
@@ -1436,8 +1509,7 @@ impl AttackTactic {
             }
             self.advance(bot, enemy);
             if let Some(normal) = stall_normal(bot, *input, world, cars) {
-                self.start_reverse(bot, now, input.steer, normal);
-                self.reverse_input(bot, input);
+                self.start_reverse(bot, now, input, normal);
                 return;
             }
             if self.kind == Tactic::Mesh {
@@ -1494,34 +1566,35 @@ impl AttackTactic {
                 input.steer = write_turn(bot, turn_to(bot, *yaw - *side * angle));
                 set_pedal(input, speed_pedal(bot.velocity.length(), 6.));
                 if let Some(normal) = stall_normal(bot, *input, world, cars) {
-                    self.start_reverse(bot, now, input.steer, normal);
-                    self.reverse_input(bot, input);
+                    self.start_reverse(bot, now, input, normal);
                 }
             }
             Handler::Base => {}
         }
     }
 
-    fn start_reverse(&mut self, bot: &VehicleState, now: f32, steer: f32, normal: Vec3) {
+    fn start_reverse(
+        &mut self,
+        bot: &VehicleState,
+        now: f32,
+        input: &mut VehicleInput,
+        normal: Vec3,
+    ) {
         // Handler 31 compares normal yaw to chassis yaw. Handler 30
         // reads the bank on mesh and the absolute path yaw off mesh.
         let turn = if self.kind != Tactic::Mesh {
             relative_bearing(bot.forward(), normal)
         } else if bot.bot_nav_triangle.is_some() {
-            steer
+            input.steer
         } else {
             path_aim(bot, 11.).map_or(0., |p| bearing(p - bot.position))
         };
         // 0x1002024a and 0x10020551 set distinct absolute deadlines.
         let duration = if self.kind == Tactic::Mesh { 1.1 } else { 1.2 };
-        self.reverse = Some((now + duration, if turn > 0. { -0.9999 } else { 0.9999 }));
-    }
-
-    fn reverse_input(&self, bot: &VehicleState, input: &mut VehicleInput) {
-        // Both reverse drive slots request 10 (0x100203e0, 0x10020580).
-        if let Some((_, turn)) = self.reverse {
-            input.steer = write_turn(bot, turn);
-        }
+        let target = if turn > 0. { -0.9999 } else { 0.9999 };
+        self.reverse = Some((now + duration, target));
+        input.steer = write_turn(bot, target);
+        input.steer_is_analog = true;
         set_pedal(input, -speed_pedal(bot.velocity.length(), 10.));
     }
 }
@@ -1776,14 +1849,18 @@ impl AttackTactic {
 
 // 0x101c8df0 computes the time of closest approach along the actual
 // bore. It does not rotate a fixed weapon to intercept the target.
-fn shot_passes(delta: Vec3, relative: Vec3, error: f32) -> bool {
+fn shot_passes(delta: Vec3, relative: Vec3, error: f32, top_turret: bool) -> bool {
     let speed_sq = relative.length_squared();
     if speed_sq < 0.01 {
         return false;
     }
     let time = (delta.dot(relative) / speed_sq + error).max(0.);
     let range_sq = delta.x * delta.x + delta.z * delta.z;
-    let radius = if range_sq < 144. {
+    // 0x1005c140 assigns mount 2 to Top_Turret. 0x101c32c2
+    // selects its special radius even if the model has no rotating GN.
+    let radius = if top_turret {
+        if range_sq < 10_000. { 100. } else { 3. }
+    } else if range_sq < 144. {
         3.
     } else if range_sq < 625. {
         6.
@@ -1807,7 +1884,14 @@ fn gun_trigger(
     let origin = bot.position + bot.rotation * bot.spec.mount_local(&slot.mount, slot.turreted);
     let velocity = bot.velocity + slot.bore(bot) * slot.bullet_velocity;
     let error = (gun_draw(rng) as f32 - 500.) * ((1. - skill) * 1.1) * 0.0005;
-    shot_passes(enemy.position - origin, velocity - enemy.velocity, error).then_some(origin)
+    let top_turret = crate::mount_group(&slot.mount).eq_ignore_ascii_case("Top_Turret");
+    shot_passes(
+        enemy.position - origin,
+        velocity - enemy.velocity,
+        error,
+        top_turret,
+    )
+    .then_some(origin)
 }
 
 // 0x101a54f0..5724. Rate 0.2 indexes entry zero of the charge
@@ -2052,13 +2136,18 @@ mod tests {
         assert_eq!(tactical_turn(-0.5, 0.01), -1.);
         for (range, radius) in [(10., 3.), (12., 6.), (25., 10.)] {
             let delta = Vec3::Z * range + Vec3::Y * radius;
-            assert!(!shot_passes(delta, Vec3::Z * 10., 0.));
-            assert!(shot_passes(delta - Vec3::Y * 0.01, Vec3::Z * 10., 0.));
+            assert!(!shot_passes(delta, Vec3::Z * 10., 0., false));
+            assert!(shot_passes(
+                delta - Vec3::Y * 0.01,
+                Vec3::Z * 10.,
+                0.,
+                false
+            ));
         }
-        assert!(!shot_passes(Vec3::Z * 40., Vec3::Z * 10., 0.));
-        assert!(shot_passes(Vec3::Z * 40., Vec3::Z * 10., -0.01));
-        assert!(!shot_passes(Vec3::Z, Vec3::Z * 0.09, 0.));
-        assert!(!shot_passes(Vec3::Z * 10., -Vec3::Z * 10., 0.));
+        assert!(!shot_passes(Vec3::Z * 40., Vec3::Z * 10., 0., false));
+        assert!(shot_passes(Vec3::Z * 40., Vec3::Z * 10., -0.01, false));
+        assert!(!shot_passes(Vec3::Z, Vec3::Z * 0.09, 0., false));
+        assert!(!shot_passes(Vec3::Z * 10., -Vec3::Z * 10., 0., false));
     }
 
     #[test]
@@ -2121,9 +2210,9 @@ fn wave129_evade_portals() {
     let nav = sim.world.nav_mesh.as_ref().unwrap();
     // Triangle 0 has just one successor. The same successor can
     // still be selected by the ordinary point-to-point search.
-    assert!(mesh_route(nav, 0, 0, true).is_none());
-    assert_eq!(mesh_route(nav, 0, 1, false).unwrap().0.len(), 1);
-    let (path, goal) = mesh_route(nav, 1, 1, true).unwrap();
+    assert!(mesh_route(nav, 0, 0, true, &mut None).is_none());
+    assert_eq!(mesh_route(nav, 0, 1, false, &mut None).unwrap().0.len(), 1);
+    let (path, goal) = mesh_route(nav, 1, 1, true, &mut None).unwrap();
     assert!(!path.is_empty());
     assert!(!crossed(path[0], Vec3::from_array(nav.tris[1].centroid)));
     let last = nav
@@ -2136,4 +2225,145 @@ fn wave129_evade_portals() {
         nav.tris[last].tri_flags
     ));
     println!("MISSION w129 escape {} {last}", path.len());
+}
+
+#[test]
+fn wave130_attack_search() {
+    for (flags, expected) in [
+        (0x38, (15., 3.)),
+        (1, (1., 1.)),
+        (9, (0.9, 0.95)),
+        (0x19, (0.8, 0.9)),
+        (0x39, (0.6, 0.8)),
+    ] {
+        assert_eq!(mesh_weights(flags), expected);
+    }
+    let Some(sim) = crate::tests::load_test_session_mode("m01", modes::GameMode::KillFest, false)
+    else {
+        return;
+    };
+    let mut nav = sim.world.nav_mesh.unwrap();
+    // The only successor is accepted as a goal, but cannot be expanded.
+    assert!(mesh_route(&nav, 0, 2, false, &mut None).is_none());
+    let (route, _) = mesh_route(&nav, 1, 172, false, &mut None).unwrap();
+    assert_eq!(route.len(), 18);
+    let edge = route[0];
+    assert!(!crossed(edge, Vec3::from_array(nav.tris[1].centroid)));
+    println!(
+        "MISSION w130 attack {} {:?}",
+        route.len(),
+        edge.map(|v| v.to_array().map(f32::to_bits))
+    );
+
+    // A synthetic fork keeps a high-cost goal in the open tree while
+    // 201 cheaper candidates are removed. Height must not affect costs.
+    nav.tris.truncate(203);
+    for (i, tri) in nav.tris.iter_mut().enumerate() {
+        tri.tri_flags = 1;
+        tri.traversal_cost = 1.;
+        tri.centroid = [i as f32, (i % 2) as f32 * 5000., 0.];
+        for e in &mut tri.edges {
+            e.neighbor_tri = -1;
+        }
+        if i < 201 {
+            tri.edges[0].neighbor_tri = i as i32 + 1;
+        }
+    }
+    nav.tris[0].edges[1].neighbor_tri = 202;
+    let mut pending = None;
+    assert!(mesh_route(&nav, 0, 202, false, &mut pending).is_none());
+    let state = pending.as_ref().unwrap();
+    assert_eq!(state.costs[201], 201.);
+    assert_eq!(state.open.len(), 1);
+    let (path, _) = mesh_route(&nav, 0, 202, false, &mut pending).unwrap();
+    assert_eq!(path.len(), 1);
+    assert!(pending.is_none());
+    // Tie on cost and heuristic. Insert triangle 2 first, select 1.
+    nav.tris[0].edges[0].neighbor_tri = 2;
+    nav.tris[0].edges[1].neighbor_tri = 1;
+    nav.tris[1].edges[0].neighbor_tri = 3;
+    nav.tris[2].centroid = nav.tris[1].centroid;
+    nav.tris[1].traversal_cost = 1.01;
+    let first = nav.tris[0].edges[1];
+    let expected = [first.v_start, first.v_end].map(|i| Vec3::from_array(nav.vertices[i as usize]));
+    let (path, _) = mesh_route(&nav, 0, 3, false, &mut None).unwrap();
+    assert_eq!(path[0], expected);
+    nav.tris[1].traversal_cost = 1.01_f32.next_up();
+    let (path, _) = mesh_route(&nav, 0, 3, false, &mut None).unwrap();
+    assert_ne!(path[0], expected);
+}
+
+#[test]
+fn wave130_reverse_bank_and_turret() {
+    use crate::vehicle::{ChassisLocomotion, VehiclePhysicsSpec};
+    let mut bot = VehicleState::spawn(
+        2,
+        2,
+        "Bot",
+        true,
+        false,
+        VehiclePhysicsSpec::fallback_muscle(),
+        Vec3::ZERO,
+        glam::Quat::IDENTITY,
+    );
+    let mut enemy = bot.clone();
+    enemy.id = 1;
+    enemy.team = 1;
+    enemy.position = Vec3::Z * 45.;
+    let world = SimWorld::from_arena(
+        "test",
+        &crate::MsaLevel::default(),
+        crate::tests::flat_terrain(),
+        &i82_vfs::MemoryOverlayProvider::new(),
+    );
+    for sign in [-1., 1.] {
+        let mut tactic = attack_tactic(&bot, &enemy, 0, 0., &mut 13).unwrap();
+        bot.steer_axis = 0.;
+        let mut input = VehicleInput::default();
+        tactic.start_reverse(&bot, 0., &mut input, Vec3::X * sign);
+        let target = input.steer * 2.;
+        assert_eq!(target.abs(), 0.9999);
+        bot.steer_axis = input.steer;
+        tactic.interrupt(&bot, &enemy, &world, &[], crate::FIXED_DT, &mut input);
+        assert_eq!(
+            input.steer,
+            bot.steer_axis + (target - bot.steer_axis) / 16.
+        );
+        assert!(input.steer_is_analog && input.brake > 0.);
+        println!("MISSION w130 bank {sign} {:08x}", input.steer.to_bits());
+        input.steer = target;
+        smooth_steering(&bot, &mut input, 0.3);
+        assert_eq!(input.steer, target);
+    }
+    let mut slot = WeaponSlot::from_wdf(
+        &i82_formats::ascii::WeaponDef {
+            id: "Turreted_Heavy_Machine_Gun".into(),
+            bullet_velocity: 150.,
+            yaw_rate: Some(2.),
+            ..Default::default()
+        },
+        "Top_Turret#1",
+    );
+    for class in [
+        ChassisLocomotion::Wheeled,
+        ChassisLocomotion::HoverAircraft,
+        ChassisLocomotion::GiantRobot,
+        ChassisLocomotion::TurretBunker,
+    ] {
+        bot.spec.locomotion = class;
+        let mount = bot.spec.mount_local(&slot.mount, true);
+        enemy.position = mount + Vec3::new(50., 0., 50.);
+        let mut rng = 904946;
+        assert!(gun_trigger(&bot, &enemy, &slot, &mut rng, 1.).is_some());
+        let mut fixed = slot.clone();
+        fixed.mount = "Top".into();
+        assert!(gun_trigger(&bot, &enemy, &fixed, &mut 904946, 1.).is_none());
+        println!("MISSION w130 turret {class:?} {rng}");
+    }
+    let u = Vec3::Z * 150.;
+    assert!(shot_passes(Vec3::X * 99.99, u, 0., true));
+    assert!(!shot_passes(Vec3::X * 100., u, 0., true));
+    assert!(!shot_passes(Vec3::Z * 100. + Vec3::Y * 3., u, 0., true));
+    slot.turret_yaw = std::f32::consts::FRAC_PI_2;
+    assert!(slot.bore(&bot).dot(Vec3::X) > 0.999);
 }

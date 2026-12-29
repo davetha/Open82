@@ -4,6 +4,8 @@ pub mod mission;
 pub mod modes;
 pub mod pedestrian;
 pub mod vehicle;
+#[cfg(test)]
+mod wave130;
 pub mod weapons;
 pub mod world;
 
@@ -2043,7 +2045,7 @@ impl SimSession {
             && mt.is_finite()
             && mt >= 0.0
         {
-            self.mode_runtime.match_time = mt;
+            self.mode_runtime.set_match_time(mt);
         }
         for &(team, carrier, pos, at_home) in trout_carriers {
             let local_carrier = map_opt(carrier);

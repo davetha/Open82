@@ -187,6 +187,8 @@ pub(super) fn staggered(reverse: bool) {
             } else if !reverse && lead == 1.4 && delay == 5 {
                 assert_eq!(flips, [(0, 591)]);
                 assert_eq!(recovered[0], 658);
+            } else if reverse && lead == 1.4 && delay == 15 {
+                assert_eq!(flips, [(1, 638)]);
             } else {
                 assert!(flips.is_empty());
             }

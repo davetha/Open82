@@ -176,6 +176,10 @@ pub struct ModeRuntime {
     // Shared scan at 0x10030c78, independent of the time of a drop.
     #[serde(default)]
     objective_elapsed: f64,
+    // Keep the public HUD/snapshot clock in seconds. Integer fixed steps
+    // in f64 avoid rounding past an exact deadline (0x10044326, 0x100d97d2).
+    #[serde(default)]
+    match_ticks: f64,
     pub match_time: f32,
     pub time_limit_sec: f32,
     #[serde(default)]
@@ -415,17 +419,34 @@ fn race_score(laps: u32, seconds: f32) -> i32 {
 }
 
 impl ModeRuntime {
+    const TICKS_PER_SECOND: f64 = 80.;
+
+    pub(crate) fn set_match_time(&mut self, seconds: f32) {
+        self.match_time = seconds;
+        self.match_ticks = f64::from(seconds) * Self::TICKS_PER_SECOND;
+    }
+
+    fn clock_ticks(&self) -> f64 {
+        // Legacy snapshots and callers can set the public clock directly.
+        if (self.match_ticks / Self::TICKS_PER_SECOND) as f32 == self.match_time {
+            self.match_ticks
+        } else {
+            f64::from(self.match_time) * Self::TICKS_PER_SECOND
+        }
+    }
+
     // The first result latches immediately. Retail dispatch at 0x100d9829
     // waits until strictly after the separate 20-second deadline.
     pub fn match_exit_due(&self) -> bool {
         self.match_over
             && self
                 .match_exit_deadline
-                .is_some_and(|t| f64::from(self.match_time) > t)
+                .is_some_and(|t| self.clock_ticks() / Self::TICKS_PER_SECOND > t)
     }
 
     fn time_expired(&self) -> bool {
-        self.time_limit_sec > 0. && self.match_time > self.time_limit_sec
+        self.time_limit_sec > 0.
+            && self.clock_ticks() > f64::from(self.time_limit_sec) * Self::TICKS_PER_SECOND
     }
 
     // 0x10042031 jump table, then signed clamp at 0x10044268.
@@ -578,6 +599,7 @@ impl ModeRuntime {
             scores,
             penalties: Default::default(),
             objective_elapsed: 0.,
+            match_ticks: 0.,
             match_time: 0.0,
             time_limit_sec: 0.0,
             condition_limit: 0,
@@ -1012,7 +1034,13 @@ impl ModeRuntime {
         events: &mut Vec<SimEvent>,
     ) -> Option<u32> {
         self.sync_ambient_rows(vehicles);
-        self.match_time += dt;
+        self.match_ticks = self.clock_ticks()
+            + if dt == crate::FIXED_DT {
+                1.
+            } else {
+                f64::from(dt) * Self::TICKS_PER_SECOND
+            };
+        self.match_time = (self.match_ticks / Self::TICKS_PER_SECOND) as f32;
         if self.match_over {
             return None;
         }
@@ -1109,13 +1137,14 @@ impl ModeRuntime {
             self.status_banner = result;
             events.push(SimEvent::FeedMessage(self.status_banner.clone()));
         }
-        if self.time_limit_sec > 0. && !self.time_expired() {
+        if !self.match_over && self.time_limit_sec > 0. && !self.time_expired() {
             let rem = (self.time_limit_sec - self.match_time) as u32;
             self.status_banner =
                 format!("[{:02}:{:02}] {}", rem / 60, rem % 60, self.status_banner);
         }
         if self.match_over {
-            self.match_exit_deadline = Some(f64::from(self.match_time) + 20.);
+            self.match_exit_deadline =
+                Some((self.match_ticks + 20. * Self::TICKS_PER_SECOND) / Self::TICKS_PER_SECOND);
         }
         foot_expiry
     }

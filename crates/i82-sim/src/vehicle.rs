@@ -1014,6 +1014,8 @@ pub struct VehicleState {
     #[serde(skip)]
     pub(crate) bot_portals: Vec<[Vec3; 2]>,
     #[serde(skip)]
+    pub(crate) bot_search: Option<Box<crate::ai::MeshSearch>>,
+    #[serde(skip)]
     pub bot_path_timer: f32,
     #[serde(skip)]
     pub bot_lock_target: Option<u32>,
@@ -1147,6 +1149,7 @@ impl VehicleState {
         self.mission_driver = mission_driver;
         self.bot_path.clear();
         self.bot_portals.clear();
+        self.bot_search = None;
         self.bot_path_timer = 0.;
         self.bot_stuck_timer = 0.;
         self.bot_reverse_timer = 0.;
@@ -1330,6 +1333,7 @@ impl VehicleState {
             bot_overturned_timer: 0.0,
             bot_path: Vec::new(),
             bot_portals: Vec::new(),
+            bot_search: None,
             bot_path_timer: 0.0,
             bot_lock_target: None,
             bot_seeker: None,
@@ -1769,6 +1773,7 @@ impl VehicleState {
         self.shield_flash_timers.fill(0.);
         self.bot_path.clear();
         self.bot_portals.clear();
+        self.bot_search = None;
         self.bot_path_timer = 0.;
         self.bot_lock_target = None;
         self.bot_seeker = None;
@@ -3451,7 +3456,8 @@ pub(crate) fn contact_velocity(v: &VehicleState, point: Vec3) -> Vec3 {
 // normalize to 1.48 m, then use the rotated collision inertia.
 pub(crate) fn collision_arm(v: &VehicleState, point: Vec3) -> Vec3 {
     let local = v.rotation.inverse() * (point - v.position) - v.spec.cg_local;
-    v.rotation * local.with_y(0.0).normalize_or_zero() * 1.48
+    // Both 0x100a22eb and 0x101029ea use 0x3f7ffffe / length.
+    contact_direction(v.rotation * local.with_y(0.0)) * 1.48
 }
 
 pub(crate) fn angular_response(v: &VehicleState, arm: Vec3, normal: Vec3) -> Vec3 {
@@ -3718,7 +3724,7 @@ pub(crate) fn resolve_vehicle_contact(
         // Dividing by its rounded squared length can undershoot.
         min_pen = precise_overlap(n.as_dvec3()) as f32;
     }
-    let kick_dir = (a.position - b.position).normalize_or(-contact_normal);
+    let kick_dir = contact_direction(a.position - b.position);
 
     let inverse_mass = |v: &VehicleState| {
         if v.spec.locomotion == ChassisLocomotion::TurretBunker {
