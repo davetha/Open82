@@ -1,0 +1,23 @@
+Open82 — Clean-Room Engine for Interstate '82 (1999)
+https://github.com/davetha/Open82
+
+NO COPYRIGHTED GAME FILES ARE INCLUDED.
+You must supply your own extracted Interstate '82 folder (containing i82.zfs, mrm.zfs, etc.,
+such as from the GOG Classic release).
+
+HOW TO PLAY:
+  1. Full Browser / DynaDyne 8200 / Multiplayer Mode (Recommended):
+     Double-click `open82-server` (`open82-server.exe` on Windows, `Open82.app` on macOS,
+     or the Open82 Flatpak icon on Linux).
+     - Automatically detects GOG/retail installs or opens a native folder picker so you can
+       select your Interstate '82 directory once (saved automatically).
+     - Automatically opens Open82 in your browser.
+     - Pass `--pick-dir` anytime to pick a different Interstate '82 folder.
+
+  2. Native Desktop 3D Client (Vulkan / DX12 / Metal):
+     Run `open82` (`open82.exe` on Windows).
+     - `--enhanced-graphics` : Enhanced Graphics v4 (baked RT GI/AO, smooth terrain, rounded peds, IBL)
+     - `--ultra-graphics`    : Native ULTRA (+ SSAO, SSR, Contact Shadows, Motion Blur)
+     - `--ray-tracing`       : Live Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI)
+     - `--pathtracer`        : Progressive Unbiased Hardware Path Tracer
+     - `--pick-dir`          : Choose a different Interstate '82 game folder

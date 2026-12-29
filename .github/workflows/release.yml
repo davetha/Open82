@@ -103,34 +103,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          write_quickstart() {
-            sed 's/^            //' > "$1/QUICKSTART.txt" <<'EOF'
-            Open82 — Clean-Room Engine for Interstate '82 (1999)
-            https://github.com/davetha/Open82
-
-            NO COPYRIGHTED GAME FILES ARE INCLUDED.
-            You must supply your own extracted Interstate '82 folder (containing i82.zfs, mrm.zfs, etc.,
-            such as from the GOG Classic release).
-
-            HOW TO PLAY:
-              1. Full Browser / DynaDyne 8200 / Multiplayer Mode (Recommended):
-                 Double-click `open82-server` (`open82-server.exe` on Windows, or `Open82.app` on macOS,
-                 or the Open82 Flatpak icon on Linux).
-                 - Automatically detects GOG/retail installs or opens a native folder picker so you can
-                   select your Interstate '82 directory once (saved automatically).
-                 - Automatically opens Open82 in your browser.
-                 - Pass `--pick-dir` anytime to pick a different Interstate '82 folder.
-
-              2. Native Desktop 3D Client (Vulkan / DX12 / Metal):
-                 Run `open82` (`open82.exe` on Windows).
-                 - `--enhanced-graphics` : Enhanced Graphics v4 (baked RT GI/AO, smooth terrain, rounded peds, IBL)
-                 - `--ultra-graphics`    : Native ULTRA (+ SSAO, SSR, Contact Shadows, Motion Blur)
-                 - `--ray-tracing`       : Live Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI)
-                 - `--pathtracer`        : Progressive Unbiased Hardware Path Tracer
-                 - `--pick-dir`          : Choose a different Interstate '82 game folder
-            EOF
-          }
-
           if [ "${{ runner.os }}" = "macOS" ]; then
             for pair in "macos-arm64:aarch64-apple-darwin" "macos-x64:x86_64-apple-darwin"; do
               lbl="${pair%%:*}"
@@ -140,7 +112,7 @@ jobs:
               cp "target/$tgt/release/i82-client" "$STAGE/open82"
               cp "target/$tgt/release/i82-server" "$STAGE/open82-server"
               cp -r web/* "$STAGE/web/"
-              write_quickstart "$STAGE"
+              cp packaging/QUICKSTART.txt "$STAGE/QUICKSTART.txt"
               (cd dist && tar -czf "Open82-$lbl.tar.gz" "Open82-$lbl")
             done
           else
@@ -149,7 +121,7 @@ jobs:
             cp "target/${{ matrix.target }}/release/i82-client${{ matrix.ext }}" "$STAGE/open82${{ matrix.ext }}"
             cp "target/${{ matrix.target }}/release/i82-server${{ matrix.ext }}" "$STAGE/open82-server${{ matrix.ext }}"
             cp -r web/* "$STAGE/web/"
-            write_quickstart "$STAGE"
+            cp packaging/QUICKSTART.txt "$STAGE/QUICKSTART.txt"
             if [ "${{ matrix.archive }}" = "zip" ]; then
               (cd dist && 7z a -tzip "Open82-${{ matrix.label }}.zip" "Open82-${{ matrix.label }}")
             else
