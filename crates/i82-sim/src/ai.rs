@@ -158,6 +158,12 @@ pub(super) fn refresh_bot_nav_path(
         bot.bot_path_timer = 0.0;
         return;
     }
+    if bot
+        .bot_tactic
+        .is_some_and(|t| t.kind == Tactic::Mesh && t.mesh_drive == MeshDrive::Reenter)
+    {
+        bot.bot_path_timer = 0.;
+    }
     bot.bot_path_timer -= dt;
     if bot.bot_path_timer <= 0.0
         || bot
@@ -359,11 +365,12 @@ pub(super) fn plan_drive(
             && (!mesh_attack || tactic.mesh_drive == MeshDrive::Follow)
         {
             mesh_follow = Some(enemy);
-            target = bot
-                .bot_path
-                .first()
-                .copied()
-                .unwrap_or_else(|| tactic.path_goal(bot, enemy));
+            let reach = if bot.position.distance_squared(enemy.position) < 8100. {
+                22.
+            } else {
+                11.
+            };
+            target = path_aim(bot, reach).unwrap_or_else(|| tactic.path_goal(bot, enemy));
         } else if (mesh_attack && tactic.mesh_drive == MeshDrive::Direct)
             || (!mesh_attack && bot.bot_path.len() <= 1)
         {
@@ -431,7 +438,7 @@ pub(super) fn plan_drive(
     let pedal = if tactical_dt.is_some() {
         speed_pedal(
             bot.velocity.length(),
-            if desired.is_none() && distance < 1. {
+            if mesh_follow.is_none() && desired.is_none() && distance < 1. {
                 0.
             } else {
                 limit
@@ -480,15 +487,59 @@ pub(super) fn blocked_at_rest(
     world: &SimWorld,
     cars: &[VehicleState],
 ) -> bool {
-    // +0xbc returns a float. The comparison at 0x10020607 is
-    // against a double, just below the nearest f32 representation.
+    stall_normal(bot, input, world, cars).is_some()
+}
+
+fn stall_normal(
+    bot: &VehicleState,
+    input: VehicleInput,
+    world: &SimWorld,
+    cars: &[VehicleState],
+) -> Option<Vec3> {
+    // +0xbc returns a float, compared to a double at 0x10020607.
     if f64::from(bot.velocity.length()) > 0.8 || (input.throttle - input.brake).abs() < 0.2 {
-        return false;
+        return None;
     }
     let start = bot.position + Vec3::Y;
-    bot.up().y < 0.8
-        || crate::weapons::weapon_ray(world, cars, bot.id, start, start + bot.forward() * 5.)
-            .is_some()
+    let cast = |end| crate::weapons::stall_ray_normal(world, cars, bot.id, start, end);
+    let end = start + bot.forward() * 5.;
+    cast(end).or_else(|| {
+        (f64::from(bot.up().y) < 0.8).then(|| cast(end.with_y(start.y)).unwrap_or(-bot.forward()))
+    })
+}
+
+// 0x1009eac0 subtracts headings and wraps only outside [-pi,pi].
+// The sign of an exactly opposing normal must survive the wrap.
+fn relative_bearing(from: Vec3, to: Vec3) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let d = bearing(to) - bearing(from);
+    if d > PI {
+        d - TAU
+    } else if d < -PI {
+        d + TAU
+    } else {
+        d
+    }
+}
+
+// Horizontal path distance, interpolating only when the lookahead
+// ends inside a later segment (0x10019c85, 0x10019e8f, 0x1001a79b).
+pub(crate) fn path_aim(bot: &VehicleState, mut remaining: f32) -> Option<Vec3> {
+    let mut last = bot.position;
+    for (index, &next) in bot.bot_path.iter().enumerate() {
+        let delta = (next - last).with_y(0.);
+        let length = delta.length();
+        if remaining < length {
+            return Some(if index == 0 {
+                next
+            } else {
+                last + delta / length * remaining
+            });
+        }
+        remaining -= length;
+        last = next;
+    }
+    bot.bot_path.last().copied()
 }
 
 pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impact: f32, dt: f32) {
@@ -705,6 +756,7 @@ pub(crate) enum Tactic {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeshDrive {
+    Reenter,
     Searching,
     Direct,
     Hold,
@@ -1005,6 +1057,45 @@ pub(crate) struct Probes {
     right: f32,
 }
 
+// The mode-3 actor test subtracts 0x1013ac80, a reciprocal square
+// root, even here. Recreate the requested byte of the 0x1013ac10
+// seed table and the single biased Newton step.
+fn probe_recip_sqrt(x: f64) -> f64 {
+    let slot = (x.to_bits() >> 45) & 255;
+    let byte = if slot == 128 {
+        255
+    } else {
+        let bucket = f64::from_bits((0x3fe << 52) | (slot << 45));
+        ((bucket.sqrt().recip().to_bits() + (0x400 << 32)) >> 44) & 255
+    };
+    let exponent = (0xbfc - (x.to_bits() >> 52)) >> 1;
+    let seed = f64::from_bits((exponent << 52) | (byte << 44));
+    seed * 0.5 * (3. - seed * seed * x) * 1.00001
+}
+
+// 0x100eb4af..0x100eb4f5 and 0x100eb8e0. Height is tested
+// before inflation. A negative entry distance is not a contact.
+pub(crate) fn probe_distance(
+    start: Vec3,
+    direction: Vec3,
+    center: Vec3,
+    radius: f32,
+    limit: f32,
+) -> Option<f32> {
+    let offset = center - start;
+    if f64::from(offset.y.abs()) >= 1.2 * f64::from(radius) {
+        return None;
+    }
+    let flat = offset.with_y(0.);
+    let projected = flat.dot(direction);
+    let square = (radius + 1.).powi(2) - (flat.length_squared() - projected * projected);
+    if projected < 0. || square <= 0. {
+        return None;
+    }
+    let hit = (f64::from(projected) - probe_recip_sqrt(f64::from(square))) as f32;
+    (hit >= 0. && hit < limit).then_some(hit)
+}
+
 fn obstacles(
     bot: &VehicleState,
     enemy: &VehicleState,
@@ -1015,28 +1106,35 @@ fn obstacles(
     // either side of the nose along the flattened forward vector.
     let reach = bot.velocity.length() * 0.35 + 5.;
     let nose = bot.position + bot.forward() * 1.4;
-    let delta =
-        bot.forward().with_y(0.).normalize_or_zero() * (f32::from_bits(0x3f7f_fffe) * reach);
+    let direction = bot.forward().with_y(0.).normalize_or_zero() * f32::from_bits(0x3f7f_fffe);
+    let delta = direction * reach;
     let mut blocked = false;
     let mut cast = |start: Vec3| {
         // These casts originate at chassis base height. A weapon ray
         // would report the supporting terrain itself as an obstacle.
         let mut first = world
             .solid_ray_fraction(start, start + delta)
-            .map(|f| (f, true));
+            .map(|f| (f * reach, true));
         for car in cars {
-            if car.id != bot.id
-                && car.is_active()
-                && let Some(f) = car.hull_intersection(start, delta)
-                && first.is_none_or(|(best, _)| f < best)
-            {
-                first = Some((f, car.id != enemy.id));
+            // +4 validity and owner exclusion, not the wreck bit.
+            if car.id == bot.id || car.mission_hidden || car.regen.is_some() {
+                continue;
+            }
+            let distance = first.map_or(reach, |h| h.0);
+            if let Some(hit) = probe_distance(
+                start,
+                direction,
+                car.hull_center(),
+                car.spec.bounding_radius,
+                distance,
+            ) {
+                first = Some((hit, car.id != enemy.id));
             }
         }
-        if let Some((f, obstacle)) = first {
+        if let Some((distance, obstacle)) = first {
             // The second hit writes the result again, even for the target.
             blocked = obstacle;
-            f * reach
+            distance
         } else {
             reach
         }
@@ -1120,6 +1218,13 @@ impl AttackTactic {
 
     pub(crate) fn path_goal(&self, bot: &VehicleState, enemy: &VehicleState) -> Vec3 {
         if self.kind == Tactic::Mesh && self.escape_from.is_some() {
+            // Preserve the request while the evade child is following.
+            // Re-projecting from the moving car would prevent wrap.
+            if self.mesh_drive == MeshDrive::Follow
+                && let Some(&goal) = bot.bot_path.last()
+            {
+                return goal;
+            }
             bot.position + (bot.position - enemy.position).normalize_or_zero() * 70.
         } else {
             enemy.position
@@ -1146,8 +1251,8 @@ impl AttackTactic {
                 return;
             }
             self.advance(bot, enemy);
-            if blocked_at_rest(bot, *input, world, cars) {
-                self.start_reverse(now, input.steer);
+            if let Some(normal) = stall_normal(bot, *input, world, cars) {
+                self.start_reverse(bot, now, input.steer, normal);
                 self.reverse_input(bot, input);
                 return;
             }
@@ -1195,17 +1300,17 @@ impl AttackTactic {
             } => {
                 // 0x100213ee..0x10021554 latches the initial heading
                 // and requires a 30 cm advantage before switching sides.
-                if p.left + 0.3 < p.right {
+                if f64::from(p.left) + f64::from(0.3_f32) < f64::from(p.right) {
                     *side = 1.;
-                } else if p.right + 0.3 < p.left {
+                } else if f64::from(p.right) + f64::from(0.3_f32) < f64::from(p.left) {
                     *side = -1.;
                 }
                 let hit = if *side > 0. { p.left } else { p.right };
                 let angle = ((1. + p.reach - hit) * 0.2).min(1.1);
                 input.steer = write_turn(bot, turn_to(bot, *yaw - *side * angle));
                 set_pedal(input, speed_pedal(bot.velocity.length(), 6.));
-                if blocked_at_rest(bot, *input, world, cars) {
-                    self.start_reverse(now, input.steer);
+                if let Some(normal) = stall_normal(bot, *input, world, cars) {
+                    self.start_reverse(bot, now, input.steer, normal);
                     self.reverse_input(bot, input);
                 }
             }
@@ -1213,7 +1318,16 @@ impl AttackTactic {
         }
     }
 
-    fn start_reverse(&mut self, now: f32, turn: f32) {
+    fn start_reverse(&mut self, bot: &VehicleState, now: f32, steer: f32, normal: Vec3) {
+        // Handler 31 compares normal yaw to chassis yaw. Handler 30
+        // reads the bank on mesh and the absolute path yaw off mesh.
+        let turn = if self.kind != Tactic::Mesh {
+            relative_bearing(bot.forward(), normal)
+        } else if bot.bot_nav_triangle.is_some() {
+            steer
+        } else {
+            path_aim(bot, 11.).map_or(0., |p| bearing(p - bot.position))
+        };
         // 0x1002024a and 0x10020551 set distinct absolute deadlines.
         let duration = if self.kind == Tactic::Mesh { 1.1 } else { 1.2 };
         self.reverse = Some((now + duration, if turn > 0. { -0.9999 } else { 0.9999 }));
@@ -1310,10 +1424,23 @@ impl AttackTactic {
                 }
             }
             Tactic::Mesh => {
-                if offset.length_squared() < 324. {
+                // The AIM adapter supplies one request waypoint. Reaching
+                // it wraps +0xa0 and sets +0x9a (0x1001abbf..1ac0c).
+                let wrapped = self.mesh_drive == MeshDrive::Follow
+                    && bot.bot_path.last().is_some_and(|end| {
+                        (*end - bot.position).with_y(0.).length_squared() < 900.
+                    });
+                // Attack tests termFllw (+0x98) before range. Evade
+                // consumes +0x9a before range (0x1001d55a). Preserve
+                // the current child selection on either exit.
+                if wrapped {
+                    self.mesh_drive = MeshDrive::Reenter;
+                } else if self.escape_from.is_none() && offset.length_squared() < 324. {
                     self.escape_from = Some(bot.position);
-                } else if offset.length_squared() > 4900. {
+                    self.mesh_drive = MeshDrive::Reenter;
+                } else if self.escape_from.is_some() && offset.length_squared() > 4900. {
                     self.escape_from = None;
+                    self.mesh_drive = MeshDrive::Reenter;
                 }
             }
             _ => {}

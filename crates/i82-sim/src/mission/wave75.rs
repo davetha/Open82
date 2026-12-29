@@ -566,13 +566,9 @@ fn wave75_delayed_splash() {
     super::wave67::lethal_hit(&mut sim, launcher);
     sim.step(FIXED_DT, &PlayerCommand::default());
     assert!(sim.vehicles[launcher].destroyed);
-    // Shorten only the wreck delay. The normal spawn picker resets the car.
-    sim.vehicles[launcher].respawn_timer = FIXED_DT;
-    sim.world.spawn_points = vec![crate::world::SpawnPoint {
-        position: pos - Vec3::Z * 15.,
-        rotation: Quat::IDENTITY,
-        team: 0,
-    }];
+    // Stage a replacement chassis explicitly. Trip wrecks no longer
+    // receive the arena timer. The in-flight source remains the driver.
+    sim.vehicles[launcher].reset_at(pos - Vec3::Z * 15., Quat::IDENTITY);
     for tick in 3..=27 {
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert!(sim.vehicles[launcher].is_active());

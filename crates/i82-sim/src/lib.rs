@@ -20,9 +20,11 @@ use crate::mission::{ActorOrder, MissionAction, MissionRuntime, MissionWorldView
 use crate::modes::{AiSkill, GameMode, ModeRuntime, ScoreRow};
 use crate::pedestrian::{ControlMode, PedestrianInput, PedestrianState, RemotePedestrian};
 pub use crate::vehicle::ChassisLocomotion;
+#[cfg(test)]
+use crate::vehicle::step_vehicle;
 use crate::vehicle::{
     InternalDamage, ThreatFlags, VehicleInput, VehiclePhysicsSpec, VehicleState,
-    resolve_vehicle_contact, step_vehicle,
+    resolve_vehicle_contact,
 };
 use crate::weapons::{
     ActiveLaserBeam, Hazard, HazardKind, Projectile, SimEvent, TargetLockState, WeaponCatalog,
@@ -3711,38 +3713,6 @@ impl SimSession {
                 Some(0)
             }
         };
-        let mut burned_out_positions = Vec::new();
-
-        // 0x100796cb refreshes duration only. An intervening mission
-        // order can change either controller before the next burn tick.
-        for i in 0..self.vehicles.len() {
-            let v = &self.vehicles[i];
-            if v.threats.acid_timer > 0.
-                && let Some(owner) = v.threats.acid_owner
-            {
-                let scripted = self
-                    .vehicles
-                    .iter()
-                    .any(|v| v.id == owner && v.script_controlled);
-                self.vehicles[i].threats.acid_rate_mult =
-                    weapons::burn_multiplier(v, owner == v.id, scripted);
-            }
-            let v = &self.vehicles[i];
-            if v.threats.fire_timer > 0.
-                && let Some(owner) = v.threats.fire_owner
-            {
-                let driver = v.fire_driver.as_deref();
-                let scripted = weapons::source_scripted(
-                    driver,
-                    owner,
-                    &self.vehicles,
-                    self.mission_runtime.as_ref(),
-                    self.pedestrian.script_controlled,
-                );
-                self.vehicles[i].threats.fire_rate_mult =
-                    weapons::burn_multiplier(v, driver.is_none() && owner == v.id, scripted);
-            }
-        }
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             veh.damage_scale = scale(veh.team);
             if veh.mission_hidden && veh.regen.is_none() {
@@ -3750,8 +3720,6 @@ impl SimSession {
                 continue;
             }
             if self.remote_vehicle_ids.contains(&veh.id) {
-                veh.tick_magma(dt);
-                veh.tick_havik(dt);
                 veh.position += veh.velocity * dt;
                 let g = self.world.sample_ground(veh.position);
                 if veh.position.y < g.height {
@@ -3820,7 +3788,7 @@ impl SimSession {
                 }
                 continue;
             }
-            if veh.destroyed && self.local_peer_id.is_none() {
+            if veh.destroyed && self.local_peer_id.is_none() && self.mission_runtime.is_none() {
                 veh.respawn_timer = (veh.respawn_timer - dt).max(0.0);
                 // Open82 wreck timing. 0x100d7fea dispatches chat input,
                 // so it does not establish a retail fire-to-respawn delay.
@@ -3864,7 +3832,7 @@ impl SimSession {
                     }
                 }
             }
-            let ev = step_vehicle(veh, bot_inputs[vi], &self.world, dt);
+            let ev = vehicle::step_chassis(veh, bot_inputs[vi], &self.world, dt);
             #[cfg(test)]
             mission::wave72::trace_vehicle(veh, bot_inputs[vi]);
             if Some(veh.id) != p_vid && !veh.destroyed {
@@ -3940,15 +3908,6 @@ impl SimSession {
                     position: veh.position,
                 });
             }
-            if ev.burned_out {
-                burned_out_positions.push((veh.position, ev.burn_attacker));
-                self.events.push(SimEvent::VehicleDestroyed {
-                    target_id: veh.id,
-                    attacker_id: ev.burn_attacker,
-                    position: veh.position,
-                    message: format!("{} burned up!", veh.driver_name),
-                });
-            }
             if veh.speed_mps > 1.0 {
                 let hit_r = veh.spec.half_width.max(1.2);
                 let impact = veh.velocity;
@@ -3962,16 +3921,6 @@ impl SimSession {
             }
         }
         let mut blasts = Vec::new();
-        for (bpos, attacker) in burned_out_positions {
-            weapons::death_blast(
-                bpos,
-                attacker,
-                &mut self.vehicles,
-                &mut self.events,
-                &mut blasts,
-            );
-        }
-
         let gate_revision = self.world.gate_revision;
         for (sound, position) in self.world.step_gates_and_switches(dt) {
             self.events.push(SimEvent::GateSound { sound, position });
@@ -3999,6 +3948,25 @@ impl SimSession {
         let mut ped_dmg_total = 0.0_f32;
         let mut ped_last_attacker: Option<u32> = None;
         let local_vid_for_ped = self.vehicles.first().map(|v| v.id).unwrap_or(1);
+        // A car checks the strip in +0x38 (0x100618e7). Existing
+        // attachments follow their host, ahead of newly fired rounds.
+        weapons::contact_strips(
+            &self.hazards,
+            &mut self.vehicles,
+            self.mission_runtime.as_ref(),
+            self.pedestrian.script_controlled,
+            &mut self.events,
+        );
+        for veh in &mut self.vehicles {
+            if !veh.mission_hidden && veh.regen.is_none() {
+                if self.remote_vehicle_ids.contains(&veh.id) {
+                    veh.tick_magma(dt);
+                    veh.tick_havik(dt);
+                } else {
+                    veh.tick_attachments(dt);
+                }
+            }
+        }
         // Sweep pedestrians before world contact for each shot, preserving
         // projectile order even for a blast that hits a pedestrian first.
         let pedestrian_hit = |shot: &Projectile,
@@ -4117,6 +4085,67 @@ impl SimSession {
             &mut visual_explosions,
             &mut blasts,
         );
+        // 0x100d91a4 precedes the status list at 0x100d963f. A lethal
+        // burn is visible to isDead on the following VM pass.
+        if self.local_peer_id.is_none() && self.mission_runtime.is_some() {
+            self.step_mission_runtime(dt, any_keypress);
+        }
+
+        // 0x100796cb refreshes duration only. An intervening mission
+        // order can change either controller before the next burn tick.
+        for i in 0..self.vehicles.len() {
+            let v = &self.vehicles[i];
+            if v.threats.acid_timer > 0.
+                && let Some(owner) = v.threats.acid_owner
+            {
+                let scripted = self
+                    .vehicles
+                    .iter()
+                    .any(|v| v.id == owner && v.script_controlled);
+                self.vehicles[i].threats.acid_rate_mult =
+                    weapons::burn_multiplier(v, owner == v.id, scripted);
+            }
+            let v = &self.vehicles[i];
+            if v.threats.fire_timer > 0.
+                && let Some(owner) = v.threats.fire_owner
+            {
+                let driver = v.fire_driver.as_deref();
+                let scripted = weapons::source_scripted(
+                    driver,
+                    owner,
+                    &self.vehicles,
+                    self.mission_runtime.as_ref(),
+                    self.pedestrian.script_controlled,
+                );
+                self.vehicles[i].threats.fire_rate_mult =
+                    weapons::burn_multiplier(v, driver.is_none() && owner == v.id, scripted);
+            }
+        }
+        for i in 0..self.vehicles.len() {
+            let veh = &mut self.vehicles[i];
+            if veh.mission_hidden
+                || veh.regen.is_some()
+                || self.remote_vehicle_ids.contains(&veh.id)
+            {
+                continue;
+            }
+            if let Some(attacker_id) = vehicle::tick_status(veh, dt) {
+                let position = veh.position;
+                self.events.push(SimEvent::VehicleDestroyed {
+                    target_id: veh.id,
+                    attacker_id,
+                    position,
+                    message: format!("{} burned up!", veh.driver_name),
+                });
+                weapons::death_blast(
+                    position,
+                    attacker_id,
+                    &mut self.vehicles,
+                    &mut self.events,
+                    &mut blasts,
+                );
+            }
+        }
         let mut respawn_on_foot = false;
         let mut foot_death = None;
         // Pedestrian vulnerability: enemy vehicle ram (PED_RAM), explosions, fire patches & proximity mines
@@ -4344,10 +4373,6 @@ impl SimSession {
             // Expiry already charged a loss. Do not score a second suicide.
             self.pedestrian.health = self.pedestrian.max_health;
             self.respawn_player_vehicle();
-        }
-
-        if self.local_peer_id.is_none() && self.mission_runtime.is_some() {
-            self.step_mission_runtime(dt, any_keypress);
         }
 
         let mut eject_player = false;

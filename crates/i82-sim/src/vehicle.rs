@@ -1510,6 +1510,35 @@ impl VehicleState {
         (lo <= 1. && hi >= 0.).then_some(lo.max(0.))
     }
 
+    // 0x1007d7e0. Keep the vehicle-local CRT stream independent of
+    // unrelated actors. The caller checks the starter delay.
+    fn start_engine(&mut self) {
+        self.starter_rng = self.starter_rng.wrapping_mul(214013).wrapping_add(2531011);
+        let roll = (self.starter_rng >> 16) & 3;
+        self.engine_running = roll < 4 - InternalDamage::tier(self.internal_damage.engine) as u32;
+        self.ignition_delay = if self.engine_running { 1. } else { 3. };
+    }
+
+    pub(crate) fn tick_attachments(&mut self, dt: f32) {
+        self.tick_magma(dt);
+        // 0x1005f550 -> 0x1007c5e0 bypasses the manual input gate.
+        // Even a surviving wreck can roll ignition. It cannot drive.
+        if self.tick_havik(dt)
+            && self.script_controlled
+            && !self.engine_running
+            && self.ignition_delay == 0.
+        {
+            self.start_engine();
+        }
+        // 0x10186f77..0x10186fb2 removes the active type-4 burn.
+        let previous = self.prior_fire_x.len();
+        self.prior_fire_x
+            .retain_mut(|timer| !tick_strict(timer, dt));
+        if tick_strict(&mut self.threats.fire_x_timer, dt) || previous != self.prior_fire_x.len() {
+            self.clear_burn();
+        }
+    }
+
     pub(crate) fn attach_havik(&mut self) {
         // 0x100bf6ab calls the ordinary ignition toggle only if running.
         // Its starter delay gate at 0x1007d7e7 still applies.
@@ -2259,6 +2288,72 @@ pub fn step_vehicle(
     world: &SimWorld,
     dt: f32,
 ) -> VehicleStepEvents {
+    let mut ev = step_chassis(v, input, world, dt);
+    v.tick_attachments(dt);
+    if let Some(attacker) = tick_status(v, dt) {
+        ev.burned_out = true;
+        ev.burn_attacker = attacker;
+    }
+    ev
+}
+
+// In a session the shared status manager runs after the object passes
+// and mission VM. Standalone vehicle callers still get a complete tick.
+pub(crate) fn tick_status(v: &mut VehicleState, dt: f32) -> Option<Option<u32>> {
+    let mut death = None;
+    if v.threats.fire_timer > 0.0 {
+        v.threats.fire_timer = (v.threats.fire_timer - dt).max(0.0);
+        // Exact DLL 0x10079620 / 0x10078f66 (F1): Type 4 fire burns at 900/s for 7.0 s,
+        // scaled by the status owner and target controller flags.
+        let fire_mult = if v.threats.fire_rate_mult > 0.0 {
+            v.threats.fire_rate_mult
+        } else {
+            1.0
+        };
+        if !v.spec.shields.fire_shield
+            && !v.destroyed
+            && v.apply_actor_damage(900.0 * fire_mult * dt, (v.position.x as u32) ^ 0x55aa)
+        {
+            // 0x100790c6..0x100790e8 passes the stored source before
+            // subtracting time. A refresh did not replace this actor.
+            death = Some(v.threats.fire_owner);
+        }
+        if v.threats.fire_timer <= 0.0 {
+            v.threats.fire_rate_mult = 0.0;
+            v.threats.fire_owner = None;
+            v.fire_driver = None;
+        }
+    }
+
+    // Type 2 at 0x10079669..0x1007967e uses 500/s for 7 seconds.
+    // The same mask (0x6) as fire selects the controller scaling and
+    // full final damage step at 0x10078f66..0x100790e8.
+    if v.threats.acid_timer > 0.0 {
+        let mult = if v.threats.acid_rate_mult > 0. {
+            v.threats.acid_rate_mult
+        } else {
+            1.
+        };
+        if !v.spec.shields.acid_shield
+            && !v.destroyed
+            && v.apply_actor_damage(500. * mult * dt, (v.position.z as u32) ^ 0xAC1D)
+        {
+            death = Some(v.threats.acid_owner);
+        }
+        v.threats.acid_timer -= dt;
+        if v.threats.acid_timer <= 0. {
+            v.threats.clear_acid();
+        }
+    }
+    death
+}
+
+pub(crate) fn step_chassis(
+    v: &mut VehicleState,
+    input: VehicleInput,
+    world: &SimWorld,
+    dt: f32,
+) -> VehicleStepEvents {
     #[cfg(test)]
     {
         v.contact_sample = ContactSample {
@@ -2306,26 +2401,22 @@ fn integrate_vehicle(
         brake_noise: 0,
     };
 
-    // 0x1005f550 restarts only a script-controlled car when the
-    // last HaVIK detaches. Use the same starter roll as manual ignition.
-    let restart = v.tick_havik(dt) && v.script_controlled && !v.engine_running;
-    // 0x1005fd6b -> 0x1007d7e0. Use the retail CRT step with a
-    // vehicle-local stream so unrelated actors cannot change a restart.
+    // CAR +0x138 rejects wrecked vehicles and missing drivers before
+    // reading the ignition key (0x1005f9a2..0x1005f9f5).
     if !v.occupied && v.ignition_delay == 0. {
-        // 0x1007cbcd..0x1007cc02 shuts down a driverless engine.
         v.engine_running = false;
-    } else if (input.toggle_engine || restart)
+    } else if input.toggle_engine
         && v.occupied
-        && !v.destroyed
+        && v.is_active()
+        // +0x37c substitutes a bank with the ignition key up before
+        // +0x38 can retire the final dart (0x1005fa00..0x1005fadc).
+        && v.havik_count() == 0
         && v.ignition_delay == 0.
     {
         if v.engine_running {
             v.engine_running = false;
         } else {
-            v.starter_rng = v.starter_rng.wrapping_mul(214013).wrapping_add(2531011);
-            let roll = (v.starter_rng >> 16) & 3;
-            v.engine_running = roll < 4 - InternalDamage::tier(v.internal_damage.engine) as u32;
-            v.ignition_delay = if v.engine_running { 1. } else { 3. };
+            v.start_engine();
         }
     }
     // 0x1007ccba..0x1007cd08 skips the whole update on the expiry tick.
@@ -2336,7 +2427,6 @@ fn integrate_vehicle(
 
     v.threats.oil_slick_timer = (v.threats.oil_slick_timer - dt).max(0.0);
     v.tick_paint(dt);
-    v.tick_magma(dt);
     if !starting {
         v.no2_timer = (v.no2_timer - dt).max(0.0);
     }
@@ -2344,59 +2434,6 @@ fn integrate_vehicle(
         *t = (*t - dt).max(0.0);
     }
 
-    // 0x10186f77..0x10186fb2 removes the active type-4 burn.
-    let previous = v.prior_fire_x.len();
-    v.prior_fire_x.retain_mut(|timer| !tick_strict(timer, dt));
-    if tick_strict(&mut v.threats.fire_x_timer, dt) || previous != v.prior_fire_x.len() {
-        v.clear_burn();
-    }
-
-    if v.threats.fire_timer > 0.0 {
-        v.threats.fire_timer = (v.threats.fire_timer - dt).max(0.0);
-        // Exact DLL 0x10079620 / 0x10078f66 (F1): Type 4 fire burns at 900/s for 7.0 s,
-        // scaled by the status owner and target controller flags.
-        let fire_mult = if v.threats.fire_rate_mult > 0.0 {
-            v.threats.fire_rate_mult
-        } else {
-            1.0
-        };
-        if !v.spec.shields.fire_shield
-            && !v.destroyed
-            && v.apply_actor_damage(900.0 * fire_mult * dt, (v.position.x as u32) ^ 0x55aa)
-        {
-            ev.burned_out = true;
-            // 0x100790c6..0x100790e8 passes the stored source before
-            // subtracting time. A refresh did not replace this actor.
-            ev.burn_attacker = v.threats.fire_owner;
-        }
-        if v.threats.fire_timer <= 0.0 {
-            v.threats.fire_rate_mult = 0.0;
-            v.threats.fire_owner = None;
-            v.fire_driver = None;
-        }
-    }
-
-    // Type 2 at 0x10079669..0x1007967e uses 500/s for 7 seconds.
-    // The same mask (0x6) as fire selects the controller scaling and
-    // full final damage step at 0x10078f66..0x100790e8.
-    if v.threats.acid_timer > 0.0 {
-        let mult = if v.threats.acid_rate_mult > 0. {
-            v.threats.acid_rate_mult
-        } else {
-            1.
-        };
-        if !v.spec.shields.acid_shield
-            && !v.destroyed
-            && v.apply_actor_damage(500. * mult * dt, (v.position.z as u32) ^ 0xAC1D)
-        {
-            ev.burned_out = true;
-            ev.burn_attacker = v.threats.acid_owner;
-        }
-        v.threats.acid_timer -= dt;
-        if v.threats.acid_timer <= 0. {
-            v.threats.clear_acid();
-        }
-    }
     if v.threats.radar_cloak_timer > 0.0 {
         v.threats.radar_cloak_timer = (v.threats.radar_cloak_timer - dt).max(0.0);
         v.threats.radar_lock = false;

@@ -89,6 +89,21 @@ pub(crate) fn box_interval(origin: Vec3, direction: Vec3, half: Vec3) -> Option<
     (lo <= hi).then_some((lo, hi))
 }
 
+// Outward normal of the closest face at a local segment entry.
+pub(crate) fn box_normal(point: Vec3, half: Vec3) -> Vec3 {
+    let gap = (half - point.abs()).abs();
+    let axis = if gap.x <= gap.y && gap.x <= gap.z {
+        0
+    } else if gap.y <= gap.z {
+        1
+    } else {
+        2
+    };
+    let mut normal = Vec3::ZERO;
+    normal[axis] = point[axis].signum();
+    normal
+}
+
 impl SolidBoxCollider {
     // The slewing SBX barrel can still be inside a corner of the fixed
     // placement. Extend its ray past the collision probe in that case.
@@ -1679,10 +1694,11 @@ impl SimWorld {
         from: Vec3,
         to: Vec3,
         owner: Option<u32>,
-    ) -> Option<(f32, Option<u32>)> {
+    ) -> Option<(f32, Option<u32>, Vec3)> {
         let delta = to - from;
         let mut first = f32::INFINITY;
         let mut prop = None;
+        let mut normal = Vec3::ZERO;
         for (b, id) in self
             .box_colliders
             .iter()
@@ -1709,6 +1725,8 @@ impl SimWorld {
             {
                 first = lo.max(0.);
                 prop = id;
+                let local = b.inv_rotation * (from + delta * first - b.center);
+                normal = b.rotation * box_normal(local, b.half_extents);
             }
         }
         let lo = from.min(to);
@@ -1739,10 +1757,11 @@ impl SimWorld {
                 {
                     first = t;
                     prop = mesh.prop_id;
+                    normal = if denom > 0. { -tri.normal } else { tri.normal };
                 }
             }
         }
-        first.is_finite().then_some((first, prop))
+        first.is_finite().then_some((first, prop, normal))
     }
 
     #[cfg(test)]
@@ -1756,12 +1775,31 @@ impl SimWorld {
         to: Vec3,
         owner: u32,
     ) -> Option<(f32, Option<u32>)> {
-        let mut first = self.solid_ray_except(from, to, Some(owner));
+        self.weapon_contact_face(from, to, owner)
+            .map(|(t, id, _)| (t, id))
+    }
+
+    // Preserve the winning face for the stall sensor. A terrain hit has
+    // no explicit face, so only that sensor needs to sample its normal.
+    pub(crate) fn weapon_contact_face(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        owner: u32,
+    ) -> Option<(f32, Option<u32>, Option<Vec3>)> {
+        let mut first = self
+            .solid_ray_except(from, to, Some(owner))
+            .map(|(t, id, normal)| (t, id, Some(normal)));
         let delta = to - from;
-        if let Some((t, id)) = self.breakaway_contact(from, to)
+        if let Some((t, p)) = self.breakaway_contact(from, to)
             && first.is_none_or(|h| t < h.0)
         {
-            first = Some((t, Some(id)));
+            let local = p.inv_rotation * (from + delta * t - p.center);
+            first = Some((
+                t,
+                Some(p.prop_id),
+                Some(p.rotation * box_normal(local, p.half_extents)),
+            ));
         }
         // Retail MRM tiles have two 16 m cells per axis. Between cell edges
         // and diagonals, the height difference along the ray is linear.
@@ -1771,7 +1809,7 @@ impl SimWorld {
             p.y <= self.terrain.sample_height(p.x, p.z).unwrap_or_default()
         };
         if below(0.) {
-            return Some((0., None));
+            return Some((0., None, None));
         }
         let mut hi = first.map_or(1., |h| h.0);
         let mut terrain_hit = below(hi);
@@ -1812,7 +1850,7 @@ impl SimWorld {
                 lo = mid;
             }
         }
-        Some((hi, None))
+        Some((hi, None, None))
     }
 
     // A roof approaching a polygon from below must meet its underside. Keep
@@ -2270,7 +2308,7 @@ impl SimWorld {
             .map(|(t, _)| from.lerp(to, t))
     }
 
-    fn breakaway_contact(&self, from: Vec3, to: Vec3) -> Option<(f32, u32)> {
+    fn breakaway_contact(&self, from: Vec3, to: Vec3) -> Option<(f32, &BreakableProp)> {
         let delta = to - from;
         let reach = delta.xz().length();
         self.breakables
@@ -2288,7 +2326,7 @@ impl SimWorld {
                     p.inv_rotation * delta,
                     p.half_extents,
                 )?;
-                (exit >= 0. && enter <= 1.).then_some((enter.max(0.), p.prop_id))
+                (exit >= 0. && enter <= 1.).then_some((enter.max(0.), p))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }

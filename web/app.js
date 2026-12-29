@@ -4362,26 +4362,32 @@ function wireUi() {
     leaveMultiplayer();
     refreshLobbyRooms();
   });
-  dom.ddMpJoinGo?.addEventListener("click", () => {
+  dom.ddMpJoinGo?.addEventListener("click", async () => {
     const selected = shell.mpRoomsList.find((r) => r.room === shell.mpSelectedRoomId) || shell.mpRoomsList[0];
     if (!selected) {
       if (dom.ddMpErr) dom.ddMpErr.textContent = "Pick a game or click Create Game.";
       return;
     }
-    if (shell.tetris && shell.wasm?.apply_custom_vdf) {
-      shell.mpUsingCustomVdf = true;
-      shell.mpPendingClearCustomVdf = false;
-      shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
+    if (dom.ddMpJoinGo.disabled) return;
+    dom.ddMpJoinGo.disabled = true;
+    try {
+      await toggleMultiplayer({
+        room: selected.room,
+        roomName: selected.name,
+        arena: selected.arena,
+        mode: selected.mode,
+        password: dom.ddMpJoinPw?.value || "",
+        name: dom.ddMpName?.value || shell.mpName,
+      });
+      if (shell.tetris && shell.wasm?.apply_custom_vdf) {
+        shell.mpUsingCustomVdf = true;
+        shell.mpPendingClearCustomVdf = false;
+        shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
+      }
+      if (shell.mpWs && shell.wasm) hideDynaDyne();
+    } finally {
+      dom.ddMpJoinGo.disabled = false;
     }
-    toggleMultiplayer({
-      room: selected.room,
-      roomName: selected.name,
-      arena: selected.arena,
-      mode: selected.mode,
-      password: dom.ddMpJoinPw?.value || "",
-      name: dom.ddMpName?.value || shell.mpName,
-    });
-    hideDynaDyne();
   });
   dom.hostLaunchBtn?.addEventListener("click", async () => {
     const gname = (dom.hostName?.value || "").trim();
@@ -4488,12 +4494,7 @@ function wireUi() {
         shell.wasm?.set_game_mode(mode);
       }
       if (arena !== currentArenaId()) switchArena(arena);
-      if (shell.tetris && shell.wasm?.apply_custom_vdf) {
-        shell.mpUsingCustomVdf = true;
-        shell.mpPendingClearCustomVdf = false;
-        shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
-      }
-      toggleMultiplayer({
+      await toggleMultiplayer({
         room: created.room,
         roomName: created.name,
         description,
@@ -4503,7 +4504,12 @@ function wireUi() {
         mode,
         name: callsign,
       });
-      hideDynaDyne();
+      if (shell.tetris && shell.wasm?.apply_custom_vdf) {
+        shell.mpUsingCustomVdf = true;
+        shell.mpPendingClearCustomVdf = false;
+        shell.wasm.apply_custom_vdf(shell.tetris.buildVdfText());
+      }
+      if (shell.mpWs && shell.wasm) hideDynaDyne();
     } catch (e) {
       if (dom.hostErr) dom.hostErr.textContent = String(e);
     }

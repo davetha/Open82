@@ -970,7 +970,7 @@ impl PendingMpWelcomeBuffer {
             session.set_team_count(tc);
         }
         if let Some(team) = self.local_team.take() {
-            session.set_local_team(team);
+            apply_local_team_and_relocate(session, team);
         }
         if let Some((bot_count, difficulty, is_host)) = self.mp_ai_config.take() {
             session.set_mp_ai_config(bot_count, difficulty, is_host, vfs);
@@ -1097,6 +1097,26 @@ pub fn mission_beacon_dist_m(sim: &SimSession) -> Option<f32> {
             .unwrap_or(sim.pedestrian.position),
     };
     Some((beacon.x - origin.x).hypot(beacon.z - origin.z))
+}
+
+fn apply_local_team_and_relocate(session: &mut SimSession, team: i32) {
+    let prev_team = session
+        .player_vehicle_index()
+        .map(|i| session.vehicles[i].team);
+    session.set_local_team(team);
+    let next_team = session
+        .player_vehicle_index()
+        .map(|i| session.vehicles[i].team);
+    let is_team_mode = session.mode_runtime.mode == GameMode::CaptureTheTrout
+        || (session.mode_runtime.mode == GameMode::KillFest
+            && session.mode_runtime.team_count >= 2);
+    if is_team_mode
+        && session.mission_runtime.is_none()
+        && prev_team.is_some()
+        && prev_team != next_team
+    {
+        session.respawn_player_vehicle();
+    }
 }
 
 impl ActiveSim {
@@ -3533,7 +3553,11 @@ pub fn step_simulation_system(
                         .as_ref()
                         .is_some_and(|p| p.carrier_vehicle_id == Some(pv.id)))
         });
-        if carrying_obj {
+        if sim_res.session.mission_runtime.is_some() {
+            sim_res
+                .session
+                .push_feed("Arena respawn is Melee-only (use ESC -> Restart Mission).".to_string());
+        } else if carrying_obj {
             sim_res
                 .session
                 .push_feed("Cannot manual respawn while carrying Trout/Hot Potato!".to_string());
@@ -9342,7 +9366,6 @@ pub fn process_pending_reload(
             new_sim.keybindings = preserved_keybindings;
             new_sim.session.world.particle_detail = preserved_particle_detail;
             new_sim.session.set_local_peer_id(preserved_peer_id);
-            new_sim.session.set_local_team(preserved_team);
             new_sim
                 .session
                 .set_match_options(preserved_time_limit, preserved_potato_sec);
@@ -9354,6 +9377,7 @@ pub fn process_pending_reload(
             {
                 new_sim.session.set_team_count(preserved_team_count);
             }
+            apply_local_team_and_relocate(&mut new_sim.session, preserved_team);
             new_sim.persisted_time_limit_min = preserved_time_limit;
             new_sim.persisted_condition_limit = preserved_condition_limit;
             new_sim.persisted_team_count = preserved_team_count;
@@ -10903,7 +10927,7 @@ mod wasm_entry {
                     }
                     WasmBridgeCmd::SetLocalTeam(team) => {
                         if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
-                            sim.session.set_local_team(team);
+                            apply_local_team_and_relocate(&mut sim.session, team);
                         } else {
                             loader.pending_mp.local_team = Some(team);
                         }
@@ -15811,6 +15835,52 @@ Vehicle_Data {
         assert_eq!(
             resolve_mission_music_state(Some(5), Some(&pres)),
             (Some(5), true)
+        );
+    }
+
+    #[test]
+    fn wave128_mp_team_assignment_relocates_to_team_base_spawn() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let Ok(msa_bytes) = vfs.read_bytes("m10.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut session = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            GameMode::CaptureTheTrout,
+            true,
+        );
+        let pidx = session.player_vehicle_index().unwrap();
+        assert_eq!(session.vehicles[pidx].team, 1);
+        let blue_spawn = session.vehicles[pidx].position;
+
+        apply_local_team_and_relocate(&mut session, 1);
+        assert_eq!(session.vehicles[pidx].position, blue_spawn);
+
+        apply_local_team_and_relocate(&mut session, 2);
+        assert_eq!(session.vehicles[pidx].team, 2);
+        assert!(
+            session.vehicles[pidx].position.distance(blue_spawn) > 10.0,
+            "Red player must relocate to Red team spawn rather than overlapping Blue base"
         );
     }
 }

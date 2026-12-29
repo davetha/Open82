@@ -2849,28 +2849,38 @@ mod tests {
         assert_eq!(rt.threads[0].pc, pc + 1, "did not reach PC {pc}");
     }
 
-    // Stage spatial inputs only. The retail threads own every change to
+    fn stage_trip_car(car: &mut VehicleState, position: Vec3, forward: Vec3, speed: f32) {
+        car.position = position;
+        car.rotation = Quat::from_rotation_arc(Vec3::Z, forward);
+        car.yaw = crate::vehicle::heading_angle(forward.x, forward.z);
+        car.velocity = forward * speed;
+        car.angular_velocity = Vec3::ZERO;
+    }
+
+    // Stage positions, input and low-HP targets. The retail threads own every change to
     // objectives, globals, control, timers and verdicts.
     #[test]
-    fn wave127_trip_progression() {
+    fn wave128_trip_progression() {
         use crate::PlayerCommand;
-
-        fn stage(car: &mut VehicleState, position: Vec3, forward: Vec3, speed: f32) {
-            car.position = position;
-            car.rotation = Quat::from_rotation_arc(Vec3::Z, forward);
-            car.yaw = crate::vehicle::heading_angle(forward.x, forward.z);
-            car.velocity = forward * speed;
-            car.angular_velocity = Vec3::ZERO;
-        }
 
         for (level, limit, expected_kills, expected) in [
             ("t03", 1050, 0, &[&[1, 2][..], &[2, 3], &[]][..]),
-            ("t04", 900, 2, &[&[1][..], &[1, 2]]),
-            ("t06", 1600, 2, &[&[1][..], &[3], &[4]]),
-            ("t07", 800, 3, &[&[1][..], &[], &[2]]),
+            ("t04", 3100, 7, &[&[1][..], &[1, 2], &[]]),
+            ("t06", 2800, 2, &[&[1][..], &[3], &[4], &[5], &[]]),
+            ("t07", 1600, 4, &[&[1][..], &[], &[2], &[]]),
             ("t12", 1500, 0, &[&[1][..], &[1, 2], &[]]),
-            ("t16", 600, 0, &[&[1][..], &[2]]),
-            ("t23", 400, 0, &[&[1][..], &[4]]),
+            (
+                "t16",
+                4300,
+                12,
+                &[&[1][..], &[2], &[2, 5], &[2, 6], &[2, 7], &[2, 8], &[]],
+            ),
+            (
+                "t23",
+                4400,
+                0,
+                &[&[1][..], &[4], &[3, 4], &[4], &[5], &[6], &[]],
+            ),
             ("t24", 2150, 1, &[&[1][..], &[2], &[]]),
         ] {
             let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
@@ -2884,7 +2894,9 @@ mod tests {
             for t in 0..limit {
                 let rt = sim.mission_runtime.as_ref().unwrap();
                 let mut cmd = PlayerCommand::default();
-                if t < 120 || matches!((level, t), ("t07" | "t12" | "t16", 200..) | ("t24", 850..))
+                // Allow the t16 guard threads to observe phase 1 before skipping.
+                if (t < 120 && (level != "t16" || t >= 20))
+                    || matches!((level, t), ("t07" | "t12" | "t16", 200..) | ("t24", 850..))
                 {
                     cmd.vehicle.throttle = 0.3;
                 }
@@ -2904,17 +2916,43 @@ mod tests {
                 if let Some((dest, radius, forward)) = approach {
                     let start = dest - forward * (radius + 8.);
                     let height = sim.world.sample_ground(start).height + 0.1;
-                    stage(&mut sim.vehicles[0], start.with_y(height), forward, 18.);
+                    stage_trip_car(&mut sim.vehicles[0], start.with_y(height), forward, 18.);
                 }
                 // The C wave starts hidden. Enter its activation radius
                 // before firing so the projectiles encounter live cars.
                 if level == "t07" && t == 190 {
                     let pos = sim.vehicles[actor(&sim, "C1")].position;
-                    stage(&mut sim.vehicles[0], pos - Vec3::Z * 25., Vec3::Z, 0.);
+                    stage_trip_car(&mut sim.vehicles[0], pos - Vec3::Z * 25., Vec3::Z, 0.);
                 }
+                // PC 6266 needs a surviving pursuer at chaseEndPoint.
+                // Leave the pursuers behind after the final teleport.
+                if level == "t06" && t == 1600 {
+                    let pos = rt.path_anchor(47).unwrap();
+                    let i = actor(&sim, "Dickie3");
+                    stage_trip_car(&mut sim.vehicles[i], pos, Vec3::Z, 0.);
+                    stage_trip_car(&mut sim.vehicles[0], pos - Vec3::Z * 30., Vec3::Z, 0.);
+                }
+                if level == "t06" && t == 2150 {
+                    let pos = rt.path_anchor(45).unwrap();
+                    stage_trip_car(&mut sim.vehicles[0], pos, Vec3::Z, 0.);
+                }
+                let guard = if level == "t16" && t >= 600 && t % 80 == 0 {
+                    (1..=12)
+                        .map(|i| format!("Bronco{i}"))
+                        .find(|n| sim.vehicles[actor(&sim, n)].is_active())
+                } else {
+                    None
+                };
                 let victim = match (level, t) {
                     ("t04", 660) => Some("A1"),
                     ("t04", 780) => Some("A2"),
+                    ("t04", 1000) => Some("A3"),
+                    ("t04", 1200) => Some("A4"),
+                    ("t04", 1450) => Some("B1"),
+                    ("t04", 1650) => Some("B2"),
+                    ("t04", 1850) => Some("B3"),
+                    ("t07", 850) => Some("realRank"),
+                    ("t16", _) => guard.as_deref(),
                     ("t06", 950) => Some("DickieLeader"),
                     ("t06", 1080) => Some("Dickie2"),
                     ("t07", 200) => Some("C1"),
@@ -2928,6 +2966,10 @@ mod tests {
                     let i = actor(&sim, name);
                     let victim = &mut sim.vehicles[i];
                     assert!(victim.is_active(), "{level} {name}");
+                    if level == "t04" && t >= 1000 {
+                        // Use the clear firing lane from A2 for the remaining waves.
+                        stage_trip_car(victim, Vec3::new(1077., 3., 707.), Vec3::Z, 0.);
+                    }
                     victim.armor = 0.;
                     victim.internal = 1.;
                     let pos = victim.position;
@@ -2937,25 +2979,73 @@ mod tests {
                         sim.pedestrian.yaw = 0.;
                         cmd.pedestrian.fire_handgun = true;
                     } else {
-                        stage(&mut sim.vehicles[0], pos - Vec3::Z * 10., Vec3::Z, 0.);
+                        stage_trip_car(&mut sim.vehicles[0], pos - Vec3::Z * 10., Vec3::Z, 0.);
                         cmd.fire_hardpoint = Some(0);
                     }
                 }
                 if level == "t23" {
-                    cmd.toggle_exit_enter = matches!(t, 150 | 210);
-                    if t == 150 {
-                        sim.vehicles[0].velocity = Vec3::ZERO;
-                    }
-                    if t == 210 {
-                        assert_eq!(sim.player_control, ControlMode::OnFoot);
-                        let sw = sim
-                            .world
-                            .switches
-                            .iter()
-                            .find(|s| s.name.eq_ignore_ascii_case("Switch1"))
-                            .unwrap();
-                        sim.pedestrian.position = sw.position + sw.forward;
-                        sim.pedestrian.yaw = (-sw.forward.x).atan2(-sw.forward.z);
+                    cmd.toggle_exit_enter = matches!(t, 150 | 210 | 310 | 2750 | 3000);
+                    let exit = rt.path_anchor(15).unwrap();
+                    match t {
+                        150 => sim.vehicles[0].velocity = Vec3::ZERO,
+                        210 | 310 | 2750 => {
+                            assert_eq!(sim.player_control, ControlMode::OnFoot);
+                            let name = match t {
+                                210 => "Switch1",
+                                310 => "Switch2",
+                                _ => "Switch4",
+                            };
+                            let sw = sim
+                                .world
+                                .switches
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case(name))
+                                .unwrap();
+                            sim.pedestrian.position = sw.position + sw.forward;
+                            sim.pedestrian.yaw = (-sw.forward.x).atan2(-sw.forward.z);
+                        }
+                        600 => sim.pedestrian.position = rt.path_anchor(37).unwrap(),
+                        700 => sim.pedestrian.position = rt.path_anchor(28).unwrap(),
+                        // Fire from the courtyard side of the two southern generators.
+                        800..=1900 if t % 100 == 0 => {
+                            let b = sim
+                                .world
+                                .breakables
+                                .iter_mut()
+                                .find(|b| b.name.starts_with("TurretPower") && !b.broken)
+                                .unwrap();
+                            b.hp = 1.;
+                            let dir = if b.center.z < 1800. {
+                                -Vec3::Z
+                            } else {
+                                Vec3::Z
+                            };
+                            sim.pedestrian.position =
+                                b.center - dir * (b.half_extents.z + 3.) - Vec3::Y;
+                            sim.pedestrian.velocity = Vec3::ZERO;
+                            sim.pedestrian.yaw = dir.x.atan2(dir.z);
+                            cmd.pedestrian.fire_handgun = true;
+                        }
+                        2600 => {
+                            stage_trip_car(&mut sim.vehicles[0], exit - Vec3::Z * 60., Vec3::Z, 0.)
+                        }
+                        3000 => {
+                            assert_eq!(rt.globals[94], 12);
+                            let car = &mut sim.vehicles[0];
+                            stage_trip_car(car, exit - Vec3::Z * 50., Vec3::Z, 0.);
+                            let d = car.rotation * car.spec.ped_door_local;
+                            sim.pedestrian.position = car.position + d;
+                            sim.pedestrian.yaw = (-d.x).atan2(-d.z);
+                        }
+                        3700 => {
+                            assert_eq!(
+                                sim.player_control,
+                                ControlMode::InVehicle(sim.vehicles[0].id)
+                            );
+                            assert_eq!(Some(rt.globals[20]), rt.vehicle_handle(&sim.vehicles[0]));
+                            stage_trip_car(&mut sim.vehicles[0], exit, Vec3::Z, 0.);
+                        }
+                        _ => {}
                     }
                 }
                 for event in sim.step(FIXED_DT, &cmd) {
@@ -2990,24 +3080,59 @@ mod tests {
                 "{level}"
             );
             assert_eq!(kills.len(), expected_kills, "{level}");
+            assert_eq!(results.len(), 1, "{level}");
+            assert!(
+                results[0].1 && results[0].0 > announced.unwrap() && rt.result_locked(),
+                "{level}"
+            );
             match level {
-                "t04" => assert_eq!((rt.globals[25], rt.globals[28]), (3, 2)),
-                "t06" => assert_eq!((rt.globals[23], rt.globals[26]), (6, 2)),
-                "t07" => assert_eq!(rt.globals[47], 4),
-                "t16" => assert_eq!(rt.globals[52], 4),
-                "t23" => {
-                    assert!(sim.world.is_open("Switch1") && rt.completed_objectives.contains(&1))
-                }
-                _ => {
-                    assert_eq!(results.len(), 1);
-                    assert!(
-                        results[0].1 && results[0].0 > announced.unwrap() && rt.result_locked()
-                    );
-                    continue;
+                "t04" => assert_eq!(rt.globals[25], 4),
+                "t06" => assert_eq!((rt.globals[22], rt.globals[23]), (5, 9)),
+                "t07" => assert_eq!(rt.globals[47], 5),
+                "t16" => assert_eq!((rt.globals[52], rt.globals[81]), (5, 12)),
+                "t23" => assert_eq!((rt.globals[74], rt.globals[94]), (3, 12)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn wave128_t06_no_survivors() {
+        let Some(mut sim) = load_test_session_mode("t06", GameMode::KillFest, true) else {
+            return;
+        };
+        let mut results = Vec::new();
+        for t in 0..1900 {
+            let mut cmd = crate::PlayerCommand::default();
+            if t < 120 {
+                cmd.vehicle.throttle = 0.3;
+            }
+            if let Some(i) = [950, 1080, 1160, 1240, 1320]
+                .iter()
+                .position(|&tick| tick == t)
+            {
+                let index = actor(
+                    &sim,
+                    ["DickieLeader", "Dickie2", "Dickie3", "Dickie4", "Dickie5"][i],
+                );
+                let victim = &mut sim.vehicles[index];
+                victim.armor = 0.;
+                victim.internal = 1.;
+                let pos = victim.position;
+                stage_trip_car(&mut sim.vehicles[0], pos - Vec3::Z * 10., Vec3::Z, 0.);
+                cmd.fire_hardpoint = Some(0);
+            }
+            for event in sim.step(FIXED_DT, &cmd) {
+                if let SimEvent::MissionResult { succeeded, .. } = event {
+                    results.push((t, succeeded));
                 }
             }
-            assert!(results.is_empty() && announced.is_none());
         }
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        println!("t06 loss {results:?} {:?}", &rt.globals[23..27]);
+        assert_eq!(rt.globals[26], 5);
+        assert!(rt.is_failed() && rt.result_locked());
+        assert!(matches!(results.as_slice(), [(_, false)]));
     }
 
     // Keep every retail thread and the live clock. Stage the approach

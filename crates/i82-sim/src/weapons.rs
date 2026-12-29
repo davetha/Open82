@@ -1713,8 +1713,29 @@ pub(crate) fn weapon_ray(
     trace_weapon(world, vehicles, owner, from, to).map(|h| (h.point, h.vehicle))
 }
 
+pub(crate) fn stall_ray_normal(
+    world: &SimWorld,
+    vehicles: &[VehicleState],
+    owner: u32,
+    from: Vec3,
+    to: Vec3,
+) -> Option<Vec3> {
+    let hit = trace_weapon(world, vehicles, owner, from, to)?;
+    if let Some(i) = hit.vehicle {
+        let car = &vehicles[i];
+        let local = car.rotation.inverse() * (hit.point - car.hull_center());
+        let half = (car.spec.bbox_max - car.spec.bbox_min) * 0.5;
+        return Some(car.rotation * crate::world::box_normal(local, half));
+    }
+    Some(
+        hit.normal
+            .unwrap_or_else(|| world.sample_ground(hit.point).normal),
+    )
+}
+
 struct RayHit {
     point: Vec3,
+    normal: Option<Vec3>,
     vehicle: Option<usize>,
     prop: Option<u32>,
 }
@@ -1731,19 +1752,20 @@ fn trace_weapon(
         return None;
     }
     let mut first = world
-        .weapon_contact(from, to, owner)
-        .map(|(t, id)| (t, None, id));
+        .weapon_contact_face(from, to, owner)
+        .map(|(t, id, normal)| (t, None, id, normal));
     for (i, car) in vehicles.iter().enumerate() {
         if car.id == owner || !car.is_active() {
             continue;
         }
         if let Some(enter) = car.hull_intersection(from, delta)
-            && first.is_none_or(|(t, _, _)| enter < t)
+            && first.is_none_or(|(t, ..)| enter < t)
         {
-            first = Some((enter, Some(i), None));
+            first = Some((enter, Some(i), None, None));
         }
     }
-    first.map(|(t, vehicle, prop)| RayHit {
+    first.map(|(t, vehicle, prop, normal)| RayHit {
+        normal,
         point: from + delta * t,
         vehicle,
         prop,
@@ -1972,6 +1994,44 @@ pub(crate) fn guide_missile(
     false
 }
 
+pub(crate) fn contact_strips(
+    hazards: &[Hazard],
+    vehicles: &mut [VehicleState],
+    mission: Option<&crate::mission::MissionRuntime>,
+    user_scripted: bool,
+    events: &mut Vec<SimEvent>,
+) {
+    if hazards.iter().any(|h| h.kind != HazardKind::ProximityMine) {
+        for i in 0..vehicles.len() {
+            if !vehicles[i].is_active() {
+                continue;
+            }
+            // CAR calls both pool queries before the managers age their
+            // strips (0x100616ce, 0x10061880, 0x100d9614..0x100d962d).
+            let position = vehicles[i].position;
+            if hazards.iter().any(|h| {
+                h.kind == HazardKind::OilSlick
+                    && h.arm_delay <= 0.
+                    && position.distance_squared(h.position) < h.radius * h.radius
+            }) {
+                vehicles[i].threats.oil_slick_timer = 4.5;
+            }
+            if let Some(h) = fire_contact(hazards, vehicles[i].position) {
+                let driver = h.source_driver.as_deref();
+                let scripted =
+                    source_scripted(driver, h.owner_vehicle_id, vehicles, mission, user_scripted);
+                ignite_from(
+                    &mut vehicles[i],
+                    h.owner_vehicle_id,
+                    driver,
+                    scripted,
+                    events,
+                );
+            }
+        }
+    }
+}
+
 pub fn step_projectiles_and_hazards(
     dt: f32,
     world: &SimWorld,
@@ -1982,6 +2042,7 @@ pub fn step_projectiles_and_hazards(
     events: &mut Vec<SimEvent>,
 ) {
     let mut visual_explosions = Vec::new();
+    contact_strips(hazards, vehicles, None, false, events);
     step_with_decoys(
         dt,
         ProjectileWorld::ReadOnly(world),
@@ -2339,40 +2400,21 @@ pub(crate) fn step_with_decoys(
         h.arm_delay = (h.arm_delay - dt).max(0.);
         h.kind == HazardKind::ProximityMine || h.remaining_life >= 0.
     });
-    if hazards.iter().any(|h| h.kind == HazardKind::FirePatch) {
-        for i in 0..vehicles.len() {
-            if !vehicles[i].is_active() {
-                continue;
-            }
-            if let Some(h) = fire_contact(hazards, vehicles[i].position) {
-                let driver = h.source_driver.as_deref();
-                let scripted = environment.source_scripted(driver, h.owner_vehicle_id, vehicles);
-                ignite_from(
-                    &mut vehicles[i],
-                    h.owner_vehicle_id,
-                    driver,
-                    scripted,
-                    events,
-                );
-            }
-        }
-    }
     let mut hi = 0;
     while hi < hazards.len() {
-        if hazards[hi].kind == HazardKind::FirePatch {
+        if hazards[hi].kind != HazardKind::ProximityMine {
             hi += 1;
             continue;
         }
         let mut consumed = false;
         let hpos = hazards[hi].position;
         let hrad = hazards[hi].radius;
-        let hkind = hazards[hi].kind;
         let hdmg = hazards[hi].damage;
         let howner = hazards[hi].owner_vehicle_id;
         let hcosmetic = hazards[hi].cosmetic;
 
         // Retail W-4 + X1: expired proximity mines detonate with 0.0025 * damage radius (18.75 m for 7500 dmg)
-        let expired_mine = hkind == HazardKind::ProximityMine && hazards[hi].remaining_life < 0.0;
+        let expired_mine = hazards[hi].remaining_life < 0.0;
         let mine_blast_r = hdmg * 0.0025;
 
         if hazards[hi].arm_delay <= 0.0 || expired_mine {
@@ -2381,13 +2423,7 @@ pub(crate) fn step_with_decoys(
             } else {
                 for veh in vehicles.iter_mut().filter(|v| v.is_active()) {
                     let d2 = veh.position.distance_squared(hpos);
-                    if hkind == HazardKind::OilSlick {
-                        // 0x101b93b2 and 0x100616ce. Strict 3D contact.
-                        if d2 < hrad * hrad {
-                            veh.threats.oil_slick_timer = 4.5;
-                        }
-                    } else if (hazards[hi].mine_sensor_is_driver || veh.id != howner)
-                        && d2 <= hrad * hrad
+                    if (hazards[hi].mine_sensor_is_driver || veh.id != howner) && d2 <= hrad * hrad
                     {
                         // 0x10180233..77 inclusive mine sensor. A restored
                         // driver cannot equal this VHCL (0x101b75cd).

@@ -2394,8 +2394,8 @@ fn wave98_patch_refreshes_one_vehicle_burn() {
             });
         }
         sim.step(FIXED_DT, &Default::default());
-        assert_eq!(sim.vehicles[0].armor, armor);
-        assert_eq!(sim.vehicles[0].threats.fire_timer, 7.);
+        assert_eq!(sim.vehicles[0].armor, armor - 900. * mult * FIXED_DT);
+        assert_eq!(sim.vehicles[0].threats.fire_timer, 7. - FIXED_DT);
         sim.step(FIXED_DT, &Default::default());
         let v = &sim.vehicles[0];
         println!(
@@ -2404,8 +2404,8 @@ fn wave98_patch_refreshes_one_vehicle_burn() {
             v.threats.fire_rate_mult.to_bits(),
             v.threats.fire_timer.to_bits()
         );
-        assert_eq!(sim.vehicles[0].armor, armor - 900. * mult * FIXED_DT);
-        assert_eq!(sim.vehicles[0].threats.fire_timer, 7.);
+        assert_eq!(sim.vehicles[0].armor, armor - 1800. * mult * FIXED_DT);
+        assert_eq!(sim.vehicles[0].threats.fire_timer, 7. - FIXED_DT);
     }
 }
 
@@ -3313,15 +3313,16 @@ fn wave102_retail_burn_reload() {
             });
         }
         sim.step(FIXED_DT, &Default::default());
-        assert_eq!(sim.vehicles[0].armor, armor);
+        let damage = if patch { 900. * FIXED_DT } else { 0. };
+        assert_eq!(sim.vehicles[0].armor, armor - damage);
         assert_eq!(
             sim.vehicles[0].threats.fire_timer,
-            if patch { 7. } else { 0. }
+            if patch { 7. - FIXED_DT } else { 0. }
         );
         sim.step(FIXED_DT, &Default::default());
         let car = &sim.vehicles[0];
         assert_eq!(car.threats.fire_owner, patch.then_some(99));
-        assert_eq!(armor - car.armor, if patch { 900. * FIXED_DT } else { 0. });
+        assert_eq!(armor - car.armor, 2. * damage);
         println!(
             "DAMAGE reload {patch} {:?} {:08x}",
             car.threats.fire_owner,
@@ -9373,7 +9374,8 @@ fn wave127_wreck_status() {
     assert_eq!((car.no2_timer, car.threats.fire_x_timer), (0., 0.));
     for i in 1..=65 {
         tick(&mut car);
-        assert!(!car.engine_running);
+        assert_eq!(car.engine_running, i == 65);
+        assert!(car.destroyed && car.gear == 0 && car.rpm == 0.);
         if i == 5 {
             let t = car.threats;
             assert_eq!((t.fire_timer, t.fire_owner), (2.25, Some(77)));
@@ -9664,6 +9666,10 @@ fn wave127_avoidance() {
     }
     world.box_colliders.clear();
     let mut blocker = cars.remove(0);
+    // Isolate one ray per actor. Default inflated spheres span both
+    // rays, and the reciprocal-root test favors the grazing hit.
+    blocker.spec.bounding_radius = 1.;
+    enemy.spec.bounding_radius = 1.;
     blocker.position = nose + bot.right() * 1.1 - blocker.spec.bbox_center;
     tactic.pop_interrupts(&bot, &enemy, &world, std::slice::from_ref(&blocker), 2.);
     assert!(matches!(tactic.handler, Handler::Avoid { .. }));
@@ -9709,4 +9715,237 @@ fn wave127_peer_wreck() {
         "DAMAGE w127 peer {} {}",
         peer.engine_running, peer.no2_timer
     );
+}
+
+#[test]
+fn wave128_reverse() {
+    use crate::{VehicleInput, ai::attack_tactic};
+    let mut cars = wave103_roster();
+    let mut bot = cars.remove(1);
+    let mut enemy = cars.remove(0);
+    enemy.position = bot.position + Vec3::Z * 45.;
+    let mut world = parked_session().world;
+    for sign in [-1., 1.] {
+        let mut wall = super::wave66::wall(bot.position + Vec3::Z * 4., 3., 0.1);
+        wall.rotation = Quat::from_rotation_y(sign * 0.45);
+        wall.inv_rotation = wall.rotation.inverse();
+        world.box_colliders = vec![wall];
+        let mut tactic = attack_tactic(&bot, &enemy, 0, 0., &mut 13).unwrap();
+        let mut input = VehicleInput {
+            throttle: 1.,
+            steer: sign,
+            ..Default::default()
+        };
+        tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+        assert_eq!(input.steer, sign * 0.49995);
+        assert!(tactic.reversing() && input.brake > 0.);
+        println!("MISSION w128 normal {sign} {:08x}", input.steer.to_bits());
+    }
+    bot.bot_nav_triangle = Some(0);
+    let mesh = attack_tactic(&bot, &enemy, 0, 0., &mut 1).unwrap();
+    bot.bot_path = vec![
+        bot.position + Vec3::Z * 6.,
+        bot.position + Vec3::Z * 6. + Vec3::X * 30.,
+    ];
+    assert_eq!(
+        crate::ai::path_aim(&bot, 11.),
+        Some(bot.position + Vec3::Z * 6. + Vec3::X * 5.)
+    );
+    for triangle in [Some(0), None] {
+        let mut tactic = mesh;
+        bot.bot_nav_triangle = triangle;
+        let mut input = VehicleInput {
+            throttle: 1.,
+            steer: -1.,
+            ..Default::default()
+        };
+        tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+        assert_eq!(
+            input.steer,
+            if triangle.is_some() {
+                0.49995
+            } else {
+                -0.49995
+            }
+        );
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 1.1);
+        assert!(tactic.reversing());
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 1.1_f32.next_up());
+        assert!(!tactic.reversing());
+        println!(
+            "MISSION w128 mesh {triangle:?} {:08x}",
+            input.steer.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave128_cursor() {
+    use crate::ai::attack_tactic;
+    let mut cars = wave103_roster();
+    let mut bot = cars.remove(1);
+    let mut enemy = cars.remove(0);
+    let world = parked_session().world;
+    bot.bot_nav_triangle = Some(0);
+    enemy.position = bot.position - Vec3::Z * 15.;
+    let mut tactic = attack_tactic(&bot, &enemy, 0, 0., &mut 1).unwrap();
+    tactic.advance(&bot, &enemy);
+    let goal = tactic.path_goal(&bot, &enemy);
+    assert_eq!(goal, bot.position + Vec3::Z * 70.);
+    bot.bot_path = vec![goal];
+    tactic.check_mesh(&bot, &enemy, &world, &[]);
+    bot.position = goal - Vec3::Z * 30.;
+    tactic.advance(&bot, &enemy);
+    assert_eq!(tactic.path_goal(&bot, &enemy), goal);
+    bot.position = goal - Vec3::Z * 9. + Vec3::Y * 50.;
+    // Both range and arrival now pass. Wrap returns to evade first.
+    tactic.advance(&bot, &enemy);
+    let next = tactic.path_goal(&bot, &enemy);
+    assert_ne!(next, goal);
+    assert_ne!(next, enemy.position);
+    bot.bot_path = vec![next];
+    tactic.check_mesh(&bot, &enemy, &world, &[]);
+    tactic.advance(&bot, &enemy);
+    assert_eq!(tactic.path_goal(&bot, &enemy), enemy.position);
+    println!("MISSION w128 reenter {next:?}");
+}
+
+#[test]
+fn wave128_probe() {
+    use crate::{
+        VehicleInput,
+        ai::{Handler, attack_order, probe_distance},
+    };
+    let ray = |center, limit| probe_distance(Vec3::ZERO, Vec3::Z, center, 1., limit);
+    let hit = ray(Vec3::Z * 5., 6.).unwrap();
+    assert!((hit - 4.5).abs() < 0.00001);
+    assert!(ray(Vec3::Z * 5., hit).is_none());
+    assert!(ray(Vec3::new(2., 0., 5.), 6.).is_none());
+    assert!(ray(Vec3::new(0., 1.2, 5.), 6.).is_none());
+    assert!(ray(-Vec3::Z, 6.).is_none());
+    let mut cars = wave103_roster();
+    let mut bot = cars.remove(1);
+    let mut enemy = cars.remove(0);
+    bot.velocity = Vec3::Z * 10.;
+    enemy.position = bot.position + Vec3::Z * 40.;
+    let mut world = parked_session().world;
+    let mut tactic = attack_order(&bot, &enemy, None, true, 0., &mut 1).unwrap();
+    let mut input = VehicleInput::default();
+    for (diff, expected) in [(0., -1.), (0.29, -1.), (0.31, 1.), (0., 1.)] {
+        let center = bot.position + Vec3::Z * 6.;
+        world.box_colliders = vec![
+            super::wave66::wall(center + bot.right() * 1.1, 0.5, 0.1),
+            super::wave66::wall(center - bot.right() * 1.1 - Vec3::Z * diff, 0.5, 0.1),
+        ];
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 1.);
+        tactic.interrupt(&bot, &enemy, &world, &[], 1., &mut input);
+        let Handler::Avoid { side, .. } = tactic.handler else {
+            panic!()
+        };
+        assert_eq!(side, expected);
+        println!("MISSION w128 probe {:08x} {diff} {side}", hit.to_bits());
+    }
+}
+
+#[test]
+fn wave128_object_order() {
+    use crate::{Hazard, HazardKind, WeaponClass};
+    let mut sim = wave107_session();
+    let car = &mut sim.vehicles[0];
+    let armor = car.armor;
+    car.spec.shields.fire_shield = false;
+    car.threats.fire_x_timer = FIXED_DT / 2.;
+    sim.hazards.push(Hazard {
+        id: 1,
+        kind: HazardKind::FirePatch,
+        fire_strip: None,
+        mine_sensor_is_driver: false,
+        owner_vehicle_id: 77,
+        source_driver: None,
+        position: car.position,
+        radius: 1.5,
+        damage: 3000.,
+        remaining_life: 15.,
+        arm_delay: 0.,
+        cosmetic: false,
+    });
+    // The oil pool expires later this frame, after CAR has sampled it.
+    sim.hazards.push(Hazard {
+        id: 2,
+        kind: HazardKind::OilSlick,
+        remaining_life: FIXED_DT * 0.5,
+        ..sim.hazards[0].clone()
+    });
+    sim.step(FIXED_DT, &Default::default());
+    let car = &sim.vehicles[0];
+    assert_eq!(sim.hazards.len(), 1);
+    assert_eq!(car.threats.oil_slick_timer, 4.5);
+    assert_eq!(
+        (car.armor, car.threats.fire_timer, car.threats.fire_x_timer),
+        (armor, 0., 0.)
+    );
+    sim.step(FIXED_DT, &Default::default());
+    let car = &mut sim.vehicles[0];
+    assert!(car.armor < armor);
+    assert_eq!(car.threats.fire_owner, Some(77));
+    car.armor = 0.;
+    car.internal = 1.;
+    let mut shot = super::wave67::shot(car.hull_center(), Vec3::Z * 10., WeaponClass::Slug, 1000.);
+    shot.owner_vehicle_id = 2;
+    sim.projectiles.push(shot);
+    let kills = sim
+        .step(FIXED_DT, &Default::default())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            SimEvent::VehicleDestroyed {
+                attacker_id,
+                target_id: 1,
+                ..
+            } => Some(attacker_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kills, [Some(2)]);
+    println!(
+        "DAMAGE w128 burn {kills:?} {}",
+        sim.vehicles[0].threats.fire_timer
+    );
+}
+
+#[test]
+fn wave128_story_wreck() {
+    let mut sim = parked_session();
+    let car = &mut wave103_roster().remove(0);
+    car.occupied = true;
+    car.script_controlled = false;
+    car.attach_havik();
+    car.threats.stall_timer = FIXED_DT * 0.5;
+    let toggle = crate::VehicleInput {
+        toggle_engine: true,
+        ..Default::default()
+    };
+    crate::step_vehicle(car, toggle, &sim.world, FIXED_DT);
+    assert_eq!(car.havik_count(), 0);
+    assert!(!car.engine_running);
+    crate::step_vehicle(car, toggle, &sim.world, FIXED_DT);
+    assert!(car.engine_running);
+
+    let car = &mut sim.vehicles[0];
+    car.occupied = true;
+    car.destroy();
+    car.engine_running = false;
+    car.respawn_timer = FIXED_DT;
+    sim.world.spawn_points.push(crate::world::SpawnPoint {
+        position: car.position + Vec3::X * 30.,
+        rotation: Quat::IDENTITY,
+        team: 0,
+    });
+    let mut input = crate::PlayerCommand::default();
+    input.vehicle.toggle_engine = true;
+    for _ in 0..3 {
+        sim.step(FIXED_DT, &input);
+        let car = &sim.vehicles[0];
+        assert!(car.destroyed && !car.engine_running);
+    }
+    println!("DAMAGE w128 story {}", sim.vehicles[0].respawn_timer);
 }
