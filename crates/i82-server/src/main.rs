@@ -162,7 +162,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.web_dir.as_deref(),
     );
 
-    let listener = tokio::net::TcpListener::bind(config.bind.as_str()).await?;
+    let listener = match tokio::net::TcpListener::bind(config.bind.as_str()).await {
+        Ok(l) => l,
+        Err(err) if double_click_launch && config.bind == "127.0.0.1:8080" => {
+            let mut bound = None;
+            for port in 8081..=8095 {
+                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    bound = Some(l);
+                    break;
+                }
+            }
+            match bound {
+                Some(l) => l,
+                None => tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|_| err)?,
+            }
+        }
+        Err(err) => return Err(Box::new(err)),
+    };
     let local_addr = listener.local_addr()?;
     print_banner(&config, &state, local_addr);
 

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.davetha.Open82</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Open82</name>
+  <summary>Clean-room cross-platform engine for Interstate '82 (1999)</summary>
+  <description>
+    <p>
+      Open82 is a clean-room Rust and Bevy reimplementation of the 1999 vehicular
+      combat classic Interstate '82. No copyrighted game files are bundled: on first
+      launch, Open82 automatically detects your GOG/retail install or opens a folder
+      picker so you can select the directory containing i82.zfs.
+    </p>
+    <p>
+      Includes the DynaDyne 8200 menu shell, Tetris weapon garage, modern WebSocket
+      multiplayer, Classic 1999 1:1 fidelity mode, optional Enhanced Graphics v4,
+      native desktop Ultra/Ray-Tracing modes, and custom map loading.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.davetha.Open82.desktop</launchable>
+  <url type="homepage">https://github.com/davetha/Open82</url>
+  <url type="bugtracker">https://github.com/davetha/Open82/issues</url>
+  <provides>
+    <binary>open82</binary>
+    <binary>open82-server</binary>
+  </provides>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-cartoon">moderate</content_attribute>
+    <content_attribute id="social-chat">mild</content_attribute>
+  </content_rating>
+</component>

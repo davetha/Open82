@@ -506,10 +506,12 @@ impl BakedBucket {
         }
     }
 
-    fn into_mesh(self) -> Mesh {
-        self.mesh
-            .with_tangents(self.tangents)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+    fn into_mesh(self, include_vertex_colors: bool) -> Mesh {
+        let mut mesh = self.mesh.with_tangents(self.tangents);
+        if include_vertex_colors {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        }
+        mesh
     }
 }
 
@@ -981,7 +983,7 @@ pub(crate) fn spawn_terrain_with_baker(
                 stats.chunk_count += usize::from(!buckets.is_empty());
                 for (tex_idx, bucket) in buckets {
                     let tris = bucket.mesh.triangle_count();
-                    spawn_bucket(tex_idx, bucket.into_mesh(), tris);
+                    spawn_bucket(tex_idx, bucket.into_mesh(!cfg.hardware_raytracing), tris);
                 }
             } else {
                 let (buckets, chunk_min_y) = build_terrain_chunk_buckets(mrm, tx, tz, chunk_tiles);
@@ -1040,13 +1042,15 @@ pub(crate) fn spawn_terrain_with_baker(
             metallic: 0.0,
             ..default()
         });
-        commands.spawn((
+        let mut road_ent = commands.spawn((
             Mesh3d(meshes.add(road_mesh)),
             MeshMaterial3d(mat),
-            NotShadowCaster,
             Transform::IDENTITY,
             ChildOf(parent),
         ));
+        if !cfg.hardware_raytracing {
+            road_ent.insert(NotShadowCaster);
+        }
         stats.road_count += 1;
     }
 
@@ -1097,7 +1101,7 @@ mod tests {
             assert_eq!(bucket.mesh.normals[a], bucket.mesh.normals[b]);
             assert_eq!(bucket.colors[a], bucket.colors[b]);
         }
-        let mesh = bucket.into_mesh();
+        let mesh = bucket.into_mesh(true);
         let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
         else {
             panic!("missing RT colors")

@@ -674,6 +674,15 @@ fn build_submesh_with_usage(
     Some(out)
 }
 
+/// Strips optional `ATTRIBUTE_COLOR` when hardware ray tracing (`bevy_solari`) is active so
+/// every SBX mesh strictly matches the 48-byte `[POSITION, NORMAL, UV_0, TANGENT]` BLAS layout.
+fn prepare_mesh_for_rt(mut mesh: Mesh, hardware_raytracing: bool) -> Mesh {
+    if hardware_raytracing {
+        mesh.remove_attribute(Mesh::ATTRIBUTE_COLOR);
+    }
+    mesh
+}
+
 fn build_submesh(mesh: &SbxMesh, faces: &[(usize, &SbxFace)]) -> Option<Mesh> {
     build_submesh_with_usage(mesh, faces, RenderAssetUsages::RENDER_WORLD)
 }
@@ -1730,6 +1739,7 @@ pub fn spawn_sbx_model_opts(
                     .cloned()
                     .unwrap_or_else(|| fallback_mat.clone())
             };
+            let bevy_mesh = prepare_mesh_for_rt(bevy_mesh, textures.hardware_raytracing);
             let mut submesh = commands.spawn((
                 Mesh3d(meshes.add(bevy_mesh)),
                 MeshMaterial3d(mat_handle.clone()),
@@ -2537,6 +2547,7 @@ fn spawn_sbx_animated_rig_inner(
                 let Some(bevy_mesh) = built else {
                     continue;
                 };
+                let bevy_mesh = prepare_mesh_for_rt(bevy_mesh, textures.hardware_raytracing);
                 let mat_handle = mat_handles
                     .get(mat_idx as usize)
                     .cloned()

@@ -1,0 +1,46 @@
+id: io.github.davetha.Open82
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: open82-launcher
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --filesystem=home:ro
+  - --filesystem=/run/media:ro
+  - --env=RUST_LOG=warn
+
+modules:
+  - name: open82
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 open82 /app/bin/open82
+      - install -Dm755 open82-server /app/bin/open82-server
+      - install -Dm755 open82-launcher /app/bin/open82-launcher
+      - mkdir -p /app/share/open82/web
+      - cp -r web/* /app/share/open82/web/
+      - install -Dm644 io.github.davetha.Open82.desktop /app/share/applications/io.github.davetha.Open82.desktop
+      - install -Dm644 io.github.davetha.Open82.metainfo.xml /app/share/metainfo/io.github.davetha.Open82.metainfo.xml
+      - install -Dm644 io.github.davetha.Open82.svg /app/share/icons/hicolor/scalable/apps/io.github.davetha.Open82.svg
+    sources:
+      - type: file
+        path: ../../dist/flatpak-stage/open82
+      - type: file
+        path: ../../dist/flatpak-stage/open82-server
+      - type: file
+        path: ../../dist/flatpak-stage/open82-launcher
+      - type: dir
+        path: ../../dist/flatpak-stage/web
+        dest: web
+      - type: file
+        path: io.github.davetha.Open82.desktop
+      - type: file
+        path: io.github.davetha.Open82.metainfo.xml
+      - type: file
+        path: ../open82.svg
+        dest-filename: io.github.davetha.Open82.svg

@@ -10,10 +10,14 @@ use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
 use bevy::anti_alias::fxaa::Fxaa;
 use bevy::asset::RenderAssetUsages;
 use bevy::audio::{AudioSink, AudioSource};
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+use bevy::camera::CameraMainTextureUsages;
 use bevy::camera::{CameraOutputMode, Hdr, Viewport};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::light::EnvironmentMapLight;
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
@@ -21,6 +25,13 @@ use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::post_process::motion_blur::MotionBlur;
 use bevy::prelude::*;
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+use bevy::render::render_resource::TextureUsages;
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+use bevy::solari::{
+    pathtracer::{Pathtracer, PathtracingPlugin},
+    prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
+};
 #[cfg(target_arch = "wasm32")]
 use i82_audio::{
     AnnouncerEvent, event_audio_cue_with_pos_opts, level_ambient_wav, mode_announcer_vo,
@@ -9545,7 +9556,26 @@ fn sync_enhanced_camera_fx_system(
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if render_cfg.ultra_post_fx {
+            #[cfg(feature = "raytracing")]
+            let use_hw_rt = render_cfg.hardware_raytracing;
+            #[cfg(not(feature = "raytracing"))]
+            let use_hw_rt = false;
+
+            #[cfg(feature = "raytracing")]
+            if use_hw_rt && (existing_bloom.is_none() || render_cfg.is_changed()) {
+                let mut ec = commands.entity(cam_ent);
+                ec.insert((
+                    Msaa::Off,
+                    CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
+                ));
+                if render_cfg.pathtracer {
+                    ec.insert(Pathtracer::default());
+                } else {
+                    ec.insert(i82_solari_lighting());
+                }
+            }
+
+            if render_cfg.ultra_post_fx && !use_hw_rt {
                 if existing_bloom.is_none() || render_cfg.is_changed() {
                     commands.entity(cam_ent).insert((
                         Msaa::Off,
@@ -9570,9 +9600,66 @@ fn sync_enhanced_camera_fx_system(
     }
 }
 
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+type PendingRtMeshQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Mesh3d,
+        &'static MeshMaterial3d<StandardMaterial>,
+    ),
+    (Without<RaytracingMesh3d>, Without<NotShadowCaster>),
+>;
+
+/// Attaches `RaytracingMesh3d` to all newly spawned opaque, lit, shadow-casting `Mesh3d`
+/// entities so Bevy Solari builds hardware BLAS/TLAS entries for the arena, vehicles, peds,
+/// and buildings. Transparent/unlit/road-decal meshes remain in raster only.
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+pub fn sync_raytracing_meshes_system(
+    mut commands: Commands,
+    render_cfg: Res<I82RenderConfig>,
+    materials: Res<Assets<StandardMaterial>>,
+    query: PendingRtMeshQuery<'_, '_>,
+) {
+    if !render_cfg.hardware_raytracing {
+        return;
+    }
+    for (entity, mesh, mat_handle) in &query {
+        let Some(mat) = materials.get(&mat_handle.0) else {
+            continue;
+        };
+        if mat.unlit || !matches!(mat.alpha_mode, AlphaMode::Opaque) {
+            continue;
+        }
+        let mut ec = commands.entity(entity);
+        ec.insert(RaytracingMesh3d(mesh.0.clone()));
+        if render_cfg.pathtracer {
+            ec.remove::<Mesh3d>();
+        }
+    }
+}
+
+/// Builds the default Solari ReSTIR DI+GI lighting component tuned for large outdoor Interstate '82 arenas.
+#[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+pub fn i82_solari_lighting() -> SolariLighting {
+    SolariLighting {
+        restir: true,
+        confidence_weight_cap: 16.0,
+        primary_di_samples: 16,
+        secondary_di_samples: 8,
+        max_bounces: 3,
+        world_cache_max_gi_ray_distance: 100.0,
+        world_cache_position_base_cell_size: 0.25,
+        ..default()
+    }
+}
+
 pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
     let (w, h) = launch.window_size;
     let mut app = App::new();
+    let hw_rt = launch.render_config.hardware_raytracing;
+    let hw_pt = launch.render_config.pathtracer;
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: format!("Interstate '82 - {}", launch.level),
@@ -9585,59 +9672,68 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         }),
         ..default()
     }))
-    .add_plugins((DrivingHudPlugin, RearViewMirrorPlugin))
-    .insert_resource(vfs)
-    .insert_resource(LaunchConfigRes(launch.clone()))
-    .insert_resource(launch.render_config)
-    .insert_resource(PendingSceneReload::default())
-    .init_resource::<No2FlameState>()
-    .add_systems(Startup, setup_initial_scene)
-    .add_systems(
-        Update,
-        (
-            fade_skid_ribbons.after(step_simulation_system),
-            sync_no2_flames_system.after(step_simulation_system),
-            sync_decoy_visuals_system.after(step_simulation_system),
-        ),
-    )
-    .add_systems(
-        Update,
-        (
-            step_simulation_system.after(process_pending_reload),
-            sync_sim_visuals_system.after(step_simulation_system),
-            sync_laser_beams_system.after(step_simulation_system),
-            sync_race_checkpoints_system.after(step_simulation_system),
+    .add_plugins((DrivingHudPlugin, RearViewMirrorPlugin));
+    #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
+    if hw_rt {
+        app.add_plugins(SolariPlugins);
+        if hw_pt {
+            app.add_plugins(PathtracingPlugin);
+        }
+        app.add_systems(Update, sync_raytracing_meshes_system);
+    }
+    let _ = (hw_rt, hw_pt);
+    app.insert_resource(vfs)
+        .insert_resource(LaunchConfigRes(launch.clone()))
+        .insert_resource(launch.render_config)
+        .insert_resource(PendingSceneReload::default())
+        .init_resource::<No2FlameState>()
+        .add_systems(Startup, setup_initial_scene)
+        .add_systems(
+            Update,
             (
-                sync_cockpit_lamps_system.after(step_simulation_system),
-                sync_regen_glow_system.after(sync_sim_visuals_system),
-                sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
+                fade_skid_ribbons.after(step_simulation_system),
+                sync_no2_flames_system.after(step_simulation_system),
+                sync_decoy_visuals_system.after(step_simulation_system),
             ),
-            spawn_sbx_vfx_system.after(step_simulation_system),
-            sync_vehicle_lights_system.after(sync_sim_visuals_system),
+        )
+        .add_systems(
+            Update,
             (
-                animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
-                animate_mortar_rigs_system.after(sync_sim_visuals_system),
-                mount_vehicle_handguns.after(sync_sim_visuals_system),
-                animate_vehicle_handguns
-                    .after(mount_vehicle_handguns)
-                    .after(camera_controller_system),
-                animate_hidden_chassis_rig_system,
-            )
-                .after(step_simulation_system),
-            animate_world_props_and_uvs_system.after(step_simulation_system),
-            sync_bunker_visuals_system.after(step_simulation_system),
-            sync_mission_actors_system.after(step_simulation_system),
-            sync_breakable_props_system.after(step_simulation_system),
-            step_flying_debris_system.after(sync_breakable_props_system),
-            step_vfx_and_extras_system.after(camera_controller_system),
-            sync_remote_pedestrians_system.after(step_simulation_system),
-            camera_controller_system.after(step_simulation_system),
-            sync_sky_to_camera.after(camera_controller_system),
-            handle_viewer_hotkeys,
-            process_pending_reload.after(handle_viewer_hotkeys),
-            sync_enhanced_camera_fx_system,
-        ),
-    );
+                step_simulation_system.after(process_pending_reload),
+                sync_sim_visuals_system.after(step_simulation_system),
+                sync_laser_beams_system.after(step_simulation_system),
+                sync_race_checkpoints_system.after(step_simulation_system),
+                (
+                    sync_cockpit_lamps_system.after(step_simulation_system),
+                    sync_regen_glow_system.after(sync_sim_visuals_system),
+                    sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
+                ),
+                spawn_sbx_vfx_system.after(step_simulation_system),
+                sync_vehicle_lights_system.after(sync_sim_visuals_system),
+                (
+                    animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
+                    animate_mortar_rigs_system.after(sync_sim_visuals_system),
+                    mount_vehicle_handguns.after(sync_sim_visuals_system),
+                    animate_vehicle_handguns
+                        .after(mount_vehicle_handguns)
+                        .after(camera_controller_system),
+                    animate_hidden_chassis_rig_system,
+                )
+                    .after(step_simulation_system),
+                animate_world_props_and_uvs_system.after(step_simulation_system),
+                sync_bunker_visuals_system.after(step_simulation_system),
+                sync_mission_actors_system.after(step_simulation_system),
+                sync_breakable_props_system.after(step_simulation_system),
+                step_flying_debris_system.after(sync_breakable_props_system),
+                step_vfx_and_extras_system.after(camera_controller_system),
+                sync_remote_pedestrians_system.after(step_simulation_system),
+                camera_controller_system.after(step_simulation_system),
+                sync_sky_to_camera.after(camera_controller_system),
+                handle_viewer_hotkeys,
+                process_pending_reload.after(handle_viewer_hotkeys),
+                sync_enhanced_camera_fx_system,
+            ),
+        );
     #[cfg(not(target_arch = "wasm32"))]
     i82_audio::register_stereo_audio(&mut app);
     app.run();

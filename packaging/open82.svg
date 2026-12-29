@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a1228"/>
+      <stop offset="58%" stop-color="#3b1d4a"/>
+      <stop offset="100%" stop-color="#140c18"/>
+    </linearGradient>
+    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffe169"/>
+      <stop offset="55%" stop-color="#ff8c24"/>
+      <stop offset="100%" stop-color="#d92b4b"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222a3a"/>
+      <stop offset="100%" stop-color="#0d111a"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="url(#bg)" stroke="#ff9f2e" stroke-width="6"/>
+  <circle cx="128" cy="112" r="74" fill="url(#sun)"/>
+  <g fill="#2b1438" opacity="0.72">
+    <rect x="48" y="114" width="160" height="6"/>
+    <rect x="48" y="128" width="160" height="8"/>
+    <rect x="48" y="144" width="160" height="10"/>
+    <rect x="48" y="162" width="160" height="14"/>
+  </g>
+  <path d="M52 56 Q128 36 204 56 L212 138 Q212 198 128 224 Q44 198 44 138 Z"
+        fill="url(#shield)" fill-opacity="0.88" stroke="#ffb347" stroke-width="7"/>
+  <path d="M50 86 L206 86" stroke="#d92b4b" stroke-width="8"/>
+  <text x="128" y="76" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="22" letter-spacing="4" fill="#ffe169">OPEN</text>
+  <text x="128" y="176" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="92" fill="#ffffff" stroke="#ff8c24" stroke-width="3">82</text>
+</svg>

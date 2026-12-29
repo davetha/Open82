@@ -51,6 +51,13 @@ pub struct I82RenderConfig {
     /// Optional Native-Desktop ULTRA mode: real-time SSAO, Screen-Space Reflections (SSR),
     /// Contact Shadows, Auto-Exposure, and speed-sensitive Motion Blur (default `false`).
     pub ultra_post_fx: bool,
+    /// Optional Native-Desktop Hardware Ray Tracing (`--features raytracing` / Bevy Solari):
+    /// builds 48-byte BLAS-compatible meshes without vertex color attributes, disables shadow
+    /// maps in favor of hardware `VK_KHR_ray_query` ReSTIR DI+GI shadows & multi-bounce GI.
+    pub hardware_raytracing: bool,
+    /// Optional Native-Desktop progressive unbiased hardware path tracer (`PathtracingPlugin`,
+    /// implies `hardware_raytracing`).
+    pub pathtracer: bool,
 }
 
 impl Default for I82RenderConfig {
@@ -68,6 +75,8 @@ impl Default for I82RenderConfig {
             raytraced_bake: false,
             mesh_subdivision: false,
             ultra_post_fx: false,
+            hardware_raytracing: false,
+            pathtracer: false,
         }
     }
 }
@@ -360,7 +369,11 @@ impl AnimatedWater {
     const SPAN: f32 = 4096.0;
 
     fn repeats(&self) -> f32 {
-        if self.enhanced { 96.0 } else { 64.0 }
+        if self.enhanced {
+            96.0
+        } else {
+            64.0
+        }
     }
 }
 

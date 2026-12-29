@@ -12,6 +12,10 @@ crate-type = ["cdylib", "rlib"]
 name = "i82-client"
 path = "src/main.rs"
 
+[features]
+default = []
+raytracing = ["bevy/bevy_solari", "bevy/zstd_rust"]
+
 [dependencies]
 bevy.workspace = true
 i82-audio = { path = "../i82-audio" }

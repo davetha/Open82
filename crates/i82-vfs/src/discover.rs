@@ -229,9 +229,14 @@ pub fn resolve_web_dir(explicit: Option<&Path>) -> Result<Option<PathBuf>, Strin
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        let beside = exe_dir.join("web");
-        if beside.is_dir() {
-            return Ok(Some(beside));
+        for candidate in [
+            exe_dir.join("web"),
+            exe_dir.join("../Resources/web"),
+            exe_dir.join("../share/open82/web"),
+        ] {
+            if candidate.is_dir() {
+                return Ok(Some(candidate));
+            }
         }
     }
     Ok(None)

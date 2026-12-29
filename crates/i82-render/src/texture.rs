@@ -31,6 +31,7 @@ pub struct TextureCache {
     pub anisotropic_filtering: bool,
     pub enhanced_lighting: bool,
     pub mesh_subdivision: bool,
+    pub hardware_raytracing: bool,
     /// Additional level-zero texels allocated by upscaling in this cache.
     pub extra_texels: usize,
 }
@@ -46,6 +47,7 @@ impl TextureCache {
             anisotropic_filtering: cfg.anisotropic_filtering,
             enhanced_lighting: cfg.enhanced_lighting,
             mesh_subdivision: cfg.mesh_subdivision,
+            hardware_raytracing: cfg.hardware_raytracing,
             ..Self::default()
         }
     }

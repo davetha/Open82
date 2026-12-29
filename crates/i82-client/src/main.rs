@@ -6,6 +6,8 @@ mod native {
     use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
     use bevy::anti_alias::fxaa::Fxaa;
     use bevy::asset::RenderAssetUsages;
+    #[cfg(feature = "raytracing")]
+    use bevy::camera::CameraMainTextureUsages;
     use bevy::camera::RenderTarget;
     use bevy::core_pipeline::tonemapping::Tonemapping;
     use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
@@ -13,20 +15,29 @@ mod native {
     use bevy::prelude::*;
     use bevy::render::RenderPlugin;
     use bevy::render::render_resource::TextureFormat;
+    #[cfg(feature = "raytracing")]
+    use bevy::render::render_resource::TextureUsages;
     use bevy::render::renderer::RenderDevice;
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+    #[cfg(feature = "raytracing")]
+    use bevy::solari::{
+        pathtracer::{Pathtracer, PathtracingPlugin},
+        prelude::SolariPlugins,
+    };
     use bevy::window::ExitCondition;
     use bevy::winit::WinitPlugin;
     use clap::{Parser, ValueEnum};
     use i82_client::{
-        ActiveVfs, CameraOverride, ClientLaunchConfig, KeyBindings, LaunchConfigRes, No2FlameState,
-        VfxAssets, animate_pedestrian_rig_system, build_layered_vfs, chase_camera_pose,
-        compute_camera_transform, mission_beacon_dist_m, run_interactive_app, spawn_playable_arena,
-        spawn_vehicle_showcase, step_flying_debris_system, step_vfx_and_extras_system,
-        sync_breakable_props_system, sync_cockpit_lamps_system, sync_decoy_visuals_system,
-        sync_mission_actors_system, sync_no2_flames_system, sync_race_checkpoints_system,
-        sync_sim_visuals_system, sync_sky_to_camera,
+        ActiveSim, ActiveVfs, CameraOverride, ClientLaunchConfig, KeyBindings, LaunchConfigRes,
+        No2FlameState, VfxAssets, animate_pedestrian_rig_system, build_layered_vfs,
+        chase_camera_pose, compute_camera_transform, mission_beacon_dist_m, run_interactive_app,
+        spawn_playable_arena, spawn_vehicle_showcase, step_flying_debris_system,
+        step_vfx_and_extras_system, sync_breakable_props_system, sync_cockpit_lamps_system,
+        sync_decoy_visuals_system, sync_mission_actors_system, sync_no2_flames_system,
+        sync_race_checkpoints_system, sync_sim_visuals_system, sync_sky_to_camera,
     };
+    #[cfg(feature = "raytracing")]
+    use i82_client::{i82_solari_lighting, sync_raytracing_meshes_system};
     use i82_render::{ArenaSkyEnvironmentMap, I82RenderConfig};
     use i82_sim::modes::GameMode;
     use i82_sim::{CameraMode, FIXED_DT, PlayerCommand};
@@ -127,6 +138,36 @@ mod native {
         /// Reflections, Contact Shadows, and Motion Blur).
         #[arg(long)]
         ultra_graphics: bool,
+
+        /// Native Desktop Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI + hardware shadows,
+        /// requires `--features raytracing` and a Vulkan/DX12/Metal ray-query GPU).
+        #[arg(long)]
+        ray_tracing: bool,
+
+        /// Native Desktop Progressive Unbiased Hardware Path Tracer via Bevy Solari Pathtracer
+        /// (implies `--ray-tracing`, requires `--features raytracing`).
+        #[arg(long)]
+        pathtracer: bool,
+
+        /// Warmup / path-tracer sample frames rendered before capturing each frame.
+        #[arg(long)]
+        spp: Option<u32>,
+
+        /// Record a headless PNG frame sequence (`frame_00000.png`..) to this directory for video encoding.
+        #[arg(long)]
+        record_dir: Option<PathBuf>,
+
+        /// Number of video frames to capture when `--record-dir` is set.
+        #[arg(long, default_value_t = 120)]
+        record_frames: u32,
+
+        /// Target video FPS when `--record-dir` is set (controls sim advancement per frame).
+        #[arg(long, default_value_t = 30)]
+        record_fps: u32,
+
+        /// Smoothly orbit the camera around the hero vehicle/pedestrian during `--record-dir` capture.
+        #[arg(long)]
+        record_orbit: bool,
 
         #[arg(long)]
         markers: bool,
@@ -276,7 +317,7 @@ mod native {
                 return Ok(dir);
             }
         }
-        if cli.screenshot.is_none() && !cli.no_picker {
+        if cli.screenshot.is_none() && cli.record_dir.is_none() && !cli.no_picker {
             return pick_game_dir_interactive(saved.as_deref());
         }
         Ok(PathBuf::from(".game-data/i82"))
@@ -295,11 +336,22 @@ mod native {
         Ok((Arc::new(local), Some(dir)))
     }
 
+    #[derive(Clone)]
+    enum OffscreenTarget {
+        Single(PathBuf),
+        Sequence {
+            dir: PathBuf,
+            frames: u32,
+            fps: u32,
+            orbit: bool,
+        },
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn render_offscreen_screenshot(
+    fn render_offscreen_output(
         vfs: ActiveVfs,
         launch: ClientLaunchConfig,
-        out_path: PathBuf,
+        output: OffscreenTarget,
         mode: CliMode,
         sim_steps: u32,
         fire: bool,
@@ -309,15 +361,26 @@ mod native {
         headlights: bool,
         show_scoreboard: bool,
         player_vdf: Option<String>,
+        spp_override: Option<u32>,
     ) -> Result<(), String> {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        match &output {
+            OffscreenTarget::Single(out_path) => {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+                }
+            }
+            OffscreenTarget::Sequence { dir, .. } => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+            }
         }
 
         let (width, height) = launch.window_size;
+        let hw_rt = launch.render_config.hardware_raytracing;
+        let hw_pt = launch.render_config.pathtracer;
 
         let mut app = App::new();
         app.add_plugins(
@@ -334,27 +397,36 @@ mod native {
                 .disable::<WinitPlugin>()
                 .disable::<bevy::audio::AudioPlugin>(),
         )
-        .add_plugins(DrivingHudPlugin)
-        .insert_resource(vfs)
-        .insert_resource(LaunchConfigRes(launch.clone()))
-        .insert_resource(launch.render_config.clone())
-        .init_resource::<No2FlameState>()
-        .add_systems(
-            Update,
-            (
-                sync_sim_visuals_system,
-                sync_no2_flames_system.after(sync_sim_visuals_system),
-                sync_decoy_visuals_system.after(sync_sim_visuals_system),
-                sync_cockpit_lamps_system.after(sync_sim_visuals_system),
-                sync_race_checkpoints_system,
-                animate_pedestrian_rig_system,
-                sync_mission_actors_system,
-                sync_breakable_props_system,
-                step_flying_debris_system.after(sync_breakable_props_system),
-                step_vfx_and_extras_system.after(sync_sim_visuals_system),
-                sync_sky_to_camera,
-            ),
-        );
+        .add_plugins(DrivingHudPlugin);
+        #[cfg(feature = "raytracing")]
+        if hw_rt {
+            app.add_plugins(SolariPlugins);
+            if hw_pt {
+                app.add_plugins(PathtracingPlugin);
+            }
+            app.add_systems(Update, sync_raytracing_meshes_system);
+        }
+        let _ = (hw_rt, hw_pt);
+        app.insert_resource(vfs)
+            .insert_resource(LaunchConfigRes(launch.clone()))
+            .insert_resource(launch.render_config.clone())
+            .init_resource::<No2FlameState>()
+            .add_systems(
+                Update,
+                (
+                    sync_sim_visuals_system,
+                    sync_no2_flames_system.after(sync_sim_visuals_system),
+                    sync_decoy_visuals_system.after(sync_sim_visuals_system),
+                    sync_cockpit_lamps_system.after(sync_sim_visuals_system),
+                    sync_race_checkpoints_system,
+                    animate_pedestrian_rig_system,
+                    sync_mission_actors_system,
+                    sync_breakable_props_system,
+                    step_flying_debris_system.after(sync_breakable_props_system),
+                    step_vfx_and_extras_system.after(sync_sim_visuals_system),
+                    sync_sky_to_camera,
+                ),
+            );
 
         app.finish();
         app.cleanup();
@@ -546,11 +618,16 @@ mod native {
                 world.insert_resource(active_sim);
             }
 
+            let output_label = match &output {
+                OffscreenTarget::Single(p) => p.display().to_string(),
+                OffscreenTarget::Sequence { dir, frames, .. } => {
+                    format!("{} ({frames} frames)", dir.display())
+                }
+            };
             println!(
-                "Rendering '{}' ({}) -> {} ({width}x{height}): chunks={} tris={} objs={} cars={} ctf_bases={}",
+                "Rendering '{}' ({}) -> {output_label} ({width}x{height}, hw_rt={hw_rt}, pathtracer={hw_pt}): chunks={} tris={} objs={} cars={} ctf_bases={}",
                 summary.level_name,
                 summary.description,
-                out_path.display(),
                 summary.terrain_chunks,
                 summary.terrain_triangles,
                 summary.static_objects_spawned,
@@ -589,7 +666,10 @@ mod native {
             if let Some(fog_comp) = fog {
                 cam.insert(fog_comp);
             }
-            if render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx
+            if render_cfg.enhanced_lighting
+                || render_cfg.raytraced_bake
+                || render_cfg.ultra_post_fx
+                || render_cfg.hardware_raytracing
             {
                 cam.insert((
                     Bloom {
@@ -613,7 +693,19 @@ mod native {
                     cam.insert(env_map);
                 }
             }
-            if render_cfg.ultra_post_fx {
+            #[cfg(feature = "raytracing")]
+            if render_cfg.hardware_raytracing {
+                cam.insert((
+                    Msaa::Off,
+                    CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
+                ));
+                if render_cfg.pathtracer {
+                    cam.insert(Pathtracer::default());
+                } else {
+                    cam.insert(i82_solari_lighting());
+                }
+            }
+            if render_cfg.ultra_post_fx && !render_cfg.hardware_raytracing {
                 cam.insert((
                     Msaa::Off,
                     ScreenSpaceAmbientOcclusion::default(),
@@ -634,39 +726,176 @@ mod native {
                 });
         };
 
-        pump(&mut sub_apps);
-        pump(&mut sub_apps);
-        pump(&mut sub_apps);
+        let capture_one =
+            |sub_apps: &mut bevy::app::SubApps, out_path: PathBuf| -> Result<(), String> {
+                if out_path.is_file() {
+                    let _ = std::fs::remove_file(&out_path);
+                }
+                let out_check = out_path.clone();
+                sub_apps
+                    .main
+                    .world_mut()
+                    .spawn(Screenshot::image(target_handle.clone()))
+                    .observe(save_to_disk(out_path));
 
-        if out_path.is_file() {
-            let _ = std::fs::remove_file(&out_path);
-        }
-        let out_check = out_path.clone();
-        sub_apps
-            .main
-            .world_mut()
-            .spawn(Screenshot::image(target_handle))
-            .observe(save_to_disk(out_path));
+                for _ in 0..24 {
+                    pump(sub_apps);
+                    if out_check.is_file() {
+                        break;
+                    }
+                }
 
-        for _ in 0..24 {
+                if !out_check.is_file() {
+                    return Err(format!(
+                        "screenshot file was not written to {}",
+                        out_check.display()
+                    ));
+                }
+                Ok(())
+            };
+
+        let warmup_frames = spp_override.unwrap_or(if hw_pt {
+            32
+        } else if hw_rt {
+            16
+        } else {
+            3
+        });
+        for _ in 0..warmup_frames.max(3) {
             pump(&mut sub_apps);
-            if out_check.is_file() {
-                break;
+        }
+
+        match output {
+            OffscreenTarget::Single(out_path) => capture_one(&mut sub_apps, out_path),
+            OffscreenTarget::Sequence {
+                dir,
+                frames,
+                fps,
+                orbit,
+            } => {
+                let fps = fps.max(1);
+                let sim_dt_per_frame = 1.0 / fps as f32;
+                let substeps = ((sim_dt_per_frame / FIXED_DT).round() as u32).max(1);
+                let base_orbit_center: Vec3 = sub_apps
+                    .main
+                    .world()
+                    .get_resource::<ActiveSim>()
+                    .and_then(|s| {
+                        s.session
+                            .vehicles
+                            .first()
+                            .map(|v| v.position + Vec3::Y * 1.1)
+                    })
+                    .unwrap_or(Vec3::new(0.0, 1.2, 0.0));
+                let settle_ticks = spp_override
+                    .unwrap_or(if hw_pt {
+                        12
+                    } else if hw_rt {
+                        2
+                    } else {
+                        1
+                    })
+                    .max(1);
+
+                for frame_idx in 0..frames {
+                    if orbit {
+                        let t = frame_idx as f32 / frames.max(1) as f32;
+                        let angle = t * std::f32::consts::TAU;
+                        let radius = 8.2 + (angle * 2.0).sin() * 1.1;
+                        let elev = 2.6 + (angle).sin() * 0.8;
+                        let pos = base_orbit_center
+                            + Vec3::new(angle.sin() * radius, elev, angle.cos() * radius);
+                        let world = sub_apps.main.world_mut();
+                        let mut q = world.query_filtered::<&mut Transform, With<Camera3d>>();
+                        for mut tf in q.iter_mut(world) {
+                            *tf = Transform::from_translation(pos)
+                                .looking_at(base_orbit_center, Vec3::Y);
+                        }
+                        #[cfg(feature = "raytracing")]
+                        if hw_pt {
+                            let mut pq = world.query::<&mut Pathtracer>();
+                            for mut pt in pq.iter_mut(world) {
+                                pt.reset = true;
+                            }
+                        }
+                    } else {
+                        let world = sub_apps.main.world_mut();
+                        let mut new_cam_pose = None;
+                        if let Some(mut active_sim) = world.get_resource_mut::<ActiveSim>() {
+                            for s in 0..substeps {
+                                let mut cmd = PlayerCommand::default();
+                                if matches!(mode, CliMode::Ped) {
+                                    cmd.pedestrian.move_forward = 1.0;
+                                    if fire && frame_idx % 8 == 0 && s == 0 {
+                                        cmd.pedestrian.fire_handgun = true;
+                                    }
+                                } else {
+                                    cmd.vehicle.throttle = 1.0;
+                                    // Gentle cinematic weaving so wheels turn & sun reflections sweep across fenders
+                                    let phase = (frame_idx as f32 / fps as f32) * 0.85;
+                                    cmd.vehicle.steer = (phase.sin() * 0.22).clamp(-0.35, 0.35);
+                                    if use_no2 && frame_idx == 15 && s == 0 {
+                                        cmd.vehicle.use_special = true;
+                                    }
+                                    if fire && frame_idx >= 30 && frame_idx % 4 == 0 {
+                                        cmd.vehicle.fire = true;
+                                    }
+                                }
+                                active_sim.session.step(FIXED_DT, &cmd);
+                            }
+                            active_sim.snapshot_previous_poses();
+                            if !matches!(mode, CliMode::Fly) {
+                                new_cam_pose = Some(chase_camera_pose(
+                                    &active_sim.session,
+                                    active_sim.cam_mode,
+                                ));
+                            }
+                        }
+                        if let Some((cpos, ctarget)) = new_cam_pose {
+                            let mut q = world.query_filtered::<&mut Transform, With<Camera3d>>();
+                            for mut tf in q.iter_mut(world) {
+                                *tf =
+                                    Transform::from_translation(cpos).looking_at(ctarget, Vec3::Y);
+                            }
+                        }
+                        if let Some(active_sim) = world.get_resource::<ActiveSim>() {
+                            let snap = active_sim.session.hud_snapshot();
+                            let beacon_dist = mission_beacon_dist_m(&active_sim.session);
+                            let cam_mode = active_sim.cam_mode;
+                            if let Some(mut hud) = world.get_resource_mut::<HudState>() {
+                                hud.snapshot = snap;
+                                hud.cam_mode = cam_mode;
+                                hud.mission_beacon_dist_m = beacon_dist;
+                            }
+                        }
+                    }
+
+                    for _ in 0..settle_ticks {
+                        pump(&mut sub_apps);
+                    }
+                    let frame_path = dir.join(format!("frame_{frame_idx:05}.png"));
+                    capture_one(&mut sub_apps, frame_path)?;
+                    if frame_idx == 0 || (frame_idx + 1) % 15 == 0 || frame_idx + 1 == frames {
+                        println!("  recorded frame {}/{frames}", frame_idx + 1);
+                    }
+                }
+                Ok(())
             }
         }
-
-        if !out_check.is_file() {
-            return Err(format!(
-                "screenshot file was not written to {}",
-                out_check.display()
-            ));
-        }
-        Ok(())
     }
 
     pub fn run() -> Result<(), String> {
         let cli = Cli::parse();
-        let interactive = cli.screenshot.is_none() && !cli.no_picker;
+        let hw_pt = cli.pathtracer;
+        let hw_rt = cli.ray_tracing || hw_pt;
+        #[cfg(not(feature = "raytracing"))]
+        if hw_rt {
+            return Err(
+                "Hardware ray tracing requires building with `--features raytracing` (e.g. `cargo run --release --features raytracing -- --ray-tracing`).".to_string(),
+            );
+        }
+
+        let interactive = cli.screenshot.is_none() && cli.record_dir.is_none() && !cli.no_picker;
         let (base, resolved_game_dir) = match open_base_vfs(&cli) {
             Ok(v) => v,
             Err(err) => {
@@ -696,7 +925,7 @@ mod native {
             .and_then(|dir| KeyBindings::load_from_file(&dir.join("bindings_open82.json")))
             .unwrap_or_default();
 
-        let enhanced = cli.enhanced_graphics || cli.ultra_graphics;
+        let enhanced = cli.enhanced_graphics || cli.ultra_graphics || hw_rt;
         let launch = ClientLaunchConfig {
             level: cli.level,
             vehicle_showcase: cli.vehicle,
@@ -715,17 +944,30 @@ mod native {
                 enhanced_lighting: enhanced,
                 raytraced_bake: enhanced,
                 mesh_subdivision: enhanced,
-                ultra_post_fx: cli.ultra_graphics,
+                ultra_post_fx: cli.ultra_graphics && !hw_rt,
+                hardware_raytracing: hw_rt,
+                pathtracer: hw_pt,
                 ..default()
             },
             window_size: cli.size,
         };
 
-        if let Some(out_path) = cli.screenshot {
-            render_offscreen_screenshot(
+        let offscreen = if let Some(dir) = cli.record_dir {
+            Some(OffscreenTarget::Sequence {
+                dir,
+                frames: cli.record_frames,
+                fps: cli.record_fps,
+                orbit: cli.record_orbit,
+            })
+        } else {
+            cli.screenshot.map(OffscreenTarget::Single)
+        };
+
+        if let Some(output) = offscreen {
+            render_offscreen_output(
                 vfs,
                 launch,
-                out_path,
+                output,
                 cli.mode,
                 cli.sim_steps,
                 cli.fire,
@@ -735,6 +977,7 @@ mod native {
                 cli.headlights,
                 cli.scoreboard,
                 cli.player_vdf,
+                cli.spp,
             )
         } else {
             run_interactive_app(vfs, launch);

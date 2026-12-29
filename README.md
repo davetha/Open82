@@ -32,12 +32,23 @@
 | ![3D Cockpit View](docs/screenshots/cockpit_3d.jpg) | ![In-Car .45 Side-Window Shooting](docs/screenshots/side_window_45.jpg) |
 | Live 3D dashboard, circular 1:1 reticle, radar sweep, warning lamps, and reflected Rear-View Mirror (`[N]`) | Retail `l_vshtta.sbx` / `r_vshtta.sbx` arm rigs firing out the side windows (`[K]` + Look Left/Right) |
 
-### Classic 1999 1:1 (Default) vs. Optional Enhanced Graphics v3
+### Classic 1999 1:1 (Default) vs. Enhanced Graphics v4 & Hardware Ray Tracing
 
-| Classic 1999 (Default 1:1 Parity) | Optional Enhanced Graphics v3 (Runtime) |
+| Classic 1999 (Default 1:1 Parity) | Optional Enhanced Graphics v4 (Web + Native) |
 | :---: | :---: |
-| ![Classic 1999 m10](docs/screenshots/m10_classic.jpg) | ![Enhanced Graphics v3 m10](docs/screenshots/m10_enhanced.jpg) |
-| Exact original 1999 nearest/bilinear look, fog, and lighting | On-the-fly 4× detail-synthesizing upscaler, full GPU mipmaps + 16× AF, Sobel normal maps, dynamic sun shadows & HDR bloom |
+| ![Classic 1999 m10](docs/screenshots/m10_classic.jpg) | ![Enhanced Graphics v4 m10](docs/screenshots/07_enhanced_v4_remaster.png) |
+| Exact original 1999 nearest/bilinear look, fog, and lighting | Map-load RT shadows/RTAO + 1-bounce GI, 2×2 smooth terrain, 9× rounded peds/cars, per-arena sky IBL, 16× AF, clearcoat & FXAA/Bloom |
+
+<details>
+<summary><b>Native Desktop Hardware Ray Tracing (Bevy Solari — ReSTIR DI+GI & Unbiased Path Tracer)</b></summary>
+
+<br/>
+
+![Native Hardware Path Tracing on Intel Arc B70 Pro](docs/screenshots/08_hardware_raytracing_b70pro.png)
+
+Built into native desktop releases via `--features raytracing` (Vulkan `VK_KHR_ray_query` / DX12 DXR / Metal RT). Run `open82 --ray-tracing` for real-time ReSTIR DI+GI ray-traced shadows and multi-bounce indirect lighting, or `open82 --pathtracer` for progressive unbiased hardware path tracing.
+
+</details>
 
 ### DynaDyne 8200 Shell, Multiplayer AI Bots & Lost Features Vault
 
@@ -89,13 +100,21 @@ Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliu
 
 ## Download & Play (Windows, macOS, Linux & Web)
 
-Pre-built binaries are packaged by [`.github/workflows/release.yml`](.github/workflows/release.yml) for **Windows (`.exe`)**, **macOS (Apple Silicon & Intel)**, **Linux**, and **WebAssembly**:
+Pre-built installers and bundles are built automatically on [GitHub Releases](https://github.com/davetha/Open82/releases) by [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
-1. **Download & unzip** the release archive for your OS (`Open82-windows-x64.zip`, `Open82-macos-arm64.tar.gz`, `Open82-macos-x64.tar.gz`, or `Open82-linux-x64.tar.gz`).
-2. **Double-click to launch — no terminal required:**
-   - **`open82-server.exe` / `open82-server`** *(Recommended — full DynaDyne 8200 menus, Tetris Garage, Trip Campaign & Multiplayer)*: automatically detects your GOG/retail *Interstate '82* install or opens a **native OS folder picker** so you can point Open82 to your game folder once, remembers it in `open82_config.json`, and opens your browser straight to `http://127.0.0.1:8080`.
-   - **`open82.exe` / `open82`** *(Native Desktop Vulkan / DX12 / Metal client)*: uses the exact same auto-detect + native OS folder picker + saved `open82_config.json` path. Pass `--pick-dir` anytime to pick a different folder.
-3. **Browser-only local folder mode:** Open any hosted Open82 web build and click **Load Custom Local Dir** (or drag-and-drop your extracted *Interstate '82* folder straight onto the window). All files stay 100% local in your browser.
+| Platform | Recommended Download | How to Run |
+| --- | --- | --- |
+| **Windows (x64)** | `Open82-Setup-windows-x64.exe` *(or portable `.zip`)* | Run the installer and launch **Open82** from the Start Menu or Desktop. |
+| **macOS (Apple Silicon / Intel)** | `Open82-macos-arm64.dmg` / `Open82-macos-x64.dmg` | Open the `.dmg`, drag **Open82.app** into **Applications**, and double-click it. |
+| **Linux (x64 / SteamOS)** | `Open82-linux-x64.flatpak` *(or portable `.tar.gz`)* | Install with `flatpak install --user Open82-linux-x64.flatpak` (or double-click in Discover / GNOME Software) and launch **Open82** from your app menu. |
+| **Web Browser (Any OS)** | `Open82-web-wasm.zip` | Host statically or open locally, then click **Load Custom Local Dir** to select your *Interstate '82* folder. |
+
+**Easy Game-Folder Setup (Zero Config):**
+1. On first launch, Open82 automatically checks common GOG/retail *Interstate '82* locations (`GOG Games/Interstate '82`, etc.).
+2. If not found, a **native OS folder picker** opens automatically (Windows Explorer, macOS Finder, or Linux XDG Desktop Portal) — just select the folder containing `i82.zfs` once.
+3. Open82 remembers your folder in `open82_config.json` and automatically opens the full **DynaDyne 8200** interface, Tetris Garage, Trip Campaign, and Multiplayer in your browser.
+4. Need to switch folders later? Use the **Choose Interstate '82 Game Folder...** shortcut (or run with `--pick-dir`).
+5. **Native Desktop 3D Client (`open82`):** Supports `--enhanced-graphics` (v4 remaster), `--ultra-graphics` (SSAO + SSR + Contact Shadows + Motion Blur), `--ray-tracing` (live Bevy Solari ReSTIR hardware ray tracing), and `--pathtracer` (progressive unbiased path tracing).
 
 ---
 

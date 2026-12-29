@@ -480,7 +480,14 @@ pub(crate) fn spawn_sky_with_fog(
     };
     let sun_transform =
         Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y);
-    if cfg.enhanced_lighting {
+    if cfg.hardware_raytracing {
+        // Bevy Solari traces hardware ray-traced sun shadows and multi-bounce GI directly
+        // against the TLAS, so disable raster shadow maps and synthetic fill lights.
+        sun.shadow_maps_enabled = false;
+        sun.illuminance = (lighting.surface_sun_illuminance * 1.45).max(16_000.0);
+        lighting.surface_sun_illuminance = sun.illuminance;
+        commands.spawn((sun, sun_transform, ChildOf(parent)));
+    } else if cfg.enhanced_lighting {
         sun.shadow_maps_enabled = true;
         sun.shadow_depth_bias = 0.025;
         sun.shadow_normal_bias = 1.6;
@@ -549,6 +556,14 @@ pub(crate) fn spawn_sky_with_fog(
             unlit: true,
             fog_enabled: false,
             cull_mode: None,
+            // Under Bevy Solari (deferred opaque pass), unlit opaque geometry is
+            // overwritten as zero-radiance black; routing the sky dome to the forward
+            // transparent pass preserves the crisp 1999 sky texture in ReSTIR RT mode.
+            alpha_mode: if cfg.hardware_raytracing {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
             ..default()
         });
         let mut background = commands.spawn((
@@ -584,7 +599,9 @@ pub(crate) fn spawn_sky_with_fog(
             unlit: true,
             fog_enabled: false,
             cull_mode: None,
-            alpha_mode: if has_alpha {
+            alpha_mode: if cfg.hardware_raytracing {
+                AlphaMode::Blend
+            } else if has_alpha {
                 AlphaMode::Mask(0.45)
             } else {
                 AlphaMode::Opaque
