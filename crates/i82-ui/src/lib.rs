@@ -800,6 +800,29 @@ pub fn map_overlay_blip_pos(u: f32, v: f32) -> (f32, f32, f32) {
     (cx, cy, size)
 }
 
+/// Replace Unicode symbols absent from Bevy's embedded subset font and retail
+/// `font.tga`/`font.met` with crisp ASCII equivalents so HUD banners never show
+/// missing-glyph boxes (e.g. `Race | Lap 1/∞` -> `Race | Lap 1/INF`).
+pub fn sanitize_hud_ascii(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 4);
+    for ch in input.chars() {
+        match ch {
+            '∞' => out.push_str("INF"),
+            '—' | '–' | '−' => out.push('-'),
+            '·' | '•' => out.push('.'),
+            '×' => out.push('x'),
+            '’' | '‘' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            c if c.is_ascii() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
 pub fn format_gear_glyph(gear: i8) -> &'static str {
     match gear {
         ..=-1 => "R",
@@ -2904,7 +2927,7 @@ fn update_driving_hud_panels_and_bars(
                     })
                     .cloned()
                     .unwrap_or_default();
-                **text = top_feed;
+                **text = sanitize_hud_ascii(&top_feed);
             }
             HudTextRole::ModeSub => {
                 let mut line = if snap.game_mode == GameMode::Race {
@@ -2935,7 +2958,7 @@ fn update_driving_hud_panels_and_bars(
                 if state.muted {
                     line.push_str(" | [MUTED]");
                 }
-                **text = line;
+                **text = sanitize_hud_ascii(&line);
             }
             HudTextRole::TimerBadge => {
                 **text = timer_badge_text
@@ -3060,11 +3083,15 @@ fn update_driving_hud_panels_and_bars(
                 };
             }
             HudTextRole::PromptBanner => {
-                **text = snap.nearby_car_prompt.clone().unwrap_or_default();
+                **text = snap
+                    .nearby_car_prompt
+                    .as_deref()
+                    .map(sanitize_hud_ascii)
+                    .unwrap_or_default();
             }
             HudTextRole::ScoreboardBody => {
                 if state.show_scoreboard {
-                    **text = format_scoreboard(snap, &state.mp_status);
+                    **text = sanitize_hud_ascii(&format_scoreboard(snap, &state.mp_status));
                 }
             }
         }
@@ -4832,5 +4859,18 @@ mod tests {
                 "missing loaded icon handle for slot {want_slot} ({file})"
             );
         }
+    }
+
+    #[test]
+    fn wave123_sanitize_hud_ascii_replaces_missing_font_glyphs() {
+        assert_eq!(
+            sanitize_hud_ascii("Race | Lap 1/∞ | CP 1/5"),
+            "Race | Lap 1/INF | CP 1/5"
+        );
+        assert_eq!(
+            sanitize_hud_ascii("Interstate ’82 — 2×2 · “Ready”"),
+            "Interstate '82 - 2x2 . \"Ready\""
+        );
+        assert!(sanitize_hud_ascii("Race | Lap 1/∞").is_ascii());
     }
 }

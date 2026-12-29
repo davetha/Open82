@@ -2525,6 +2525,7 @@ async function launchLostFeaturesMod() {
       }
       if (baseText) {
         let patched = baseText
+          .replace(/(Terrain_File\s*\{\s*File\s*:\s*)[^\r\n}]+/i, "$1m07a.mrm")
           .replace(/Terrain_File\s*:\s*[^\r\n]+/i, "Terrain_File: m07a.mrm")
           .replace(
             /Mission_Description\s*:\s*[^\r\n]+/i,

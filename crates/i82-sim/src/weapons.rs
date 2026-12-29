@@ -475,21 +475,28 @@ impl WeaponSlot {
         })
     }
 
-    // 0x100b6140, 0x100b6440: range is horizontal but the cone is
-    // measured in the mount's frame, including chassis pitch and roll.
+    // 0x100b61a0 and 0x100b6140 validate the tracked actor independently
+    // of the selected weapon. The range test ignores height.
+    pub(crate) fn valid_target(shooter: &VehicleState, target: &VehicleState) -> bool {
+        let offset = target.position - shooter.position;
+        shooter.id != target.id
+            && target.seeker_powered()
+            && offset.x * offset.x + offset.z * offset.z < 300.0 * 300.0
+    }
+
     pub(crate) fn can_lock(&self, shooter: &VehicleState, target: &VehicleState) -> bool {
         let Some((class, rear)) = self.seeker() else {
             return false;
         };
-        let offset = target.position - shooter.position;
-        if !shooter.seeker_powered()
-            || !target.seeker_powered()
+        // 0x100b64e8 -> 0x101cc320 tests the selected slot's ammo.
+        if self.ammo == 0
+            || !shooter.seeker_powered()
+            || !Self::valid_target(shooter, target)
             || target.threats.radar_cloak_timer > 0.0
-            || shooter.id == target.id
-            || offset.x * offset.x + offset.z * offset.z >= 300.0 * 300.0
         {
             return false;
         }
+        let offset = target.position - shooter.position;
         let f = offset.dot(shooter.forward()) * if rear { -1.0 } else { 1.0 };
         let u = offset.dot(shooter.up());
         let r = offset.dot(shooter.right());
@@ -1118,7 +1125,12 @@ pub fn step_turret_slew(
     // 0x100898c9..0x100899ab transforms the target's +0x5c center
     // into the current turret frame. Use the hull center and mount dummy
     // as proxies for the retail bounding sphere and turret pivot.
-    let (dy, dp) = if let Some(tgt) = target.filter(|t| t.is_active()) {
+    let (local, tolerance) = if let Some(tgt) = target {
+        // 0x100898b8 exits on an invalid reference. The next update
+        // receives a null pointer and takes the return branch.
+        if !tgt.is_active() {
+            return;
+        }
         let center = tgt.hull_center();
         let pivot = shooter.spec.mount_local(&slot.mount, true);
         let direction = shooter.rotation.inverse() * (center - shooter.position) - pivot;
@@ -1126,16 +1138,24 @@ pub fn step_turret_slew(
             * glam::Quat::from_rotation_y(-slot.turret_yaw)
             * direction)
             .normalize_or_zero();
-        // 0x100899ab..0x100899bf skips the aligned cone. The DLL
-        // limits pitch by the normalized vertical component itself
-        // (0x10089a46..0x10089a7b), before adding to the current pitch.
-        if 1. - local.z <= 1e-5 {
-            return;
-        }
-        (local.x.atan2(local.z), local.y)
+        (local, 1e-5)
     } else {
-        (-slot.turret_yaw, -slot.turret_pitch)
+        // 0x100893a4, 0x10089eb5..0x10089fd8. Project the neutral
+        // bore onto the current turret axes. Both axes depend on yaw.
+        let (sy, cy) = f64::from(slot.turret_yaw).sin_cos();
+        let (sp, cp) = f64::from(slot.turret_pitch).sin_cos();
+        (
+            Vec3::new(-sy as f32, -(cy * sp) as f32, (cy * cp) as f32),
+            1e-4,
+        )
     };
+    // Tracking and return use different alignment thresholds. Pitch
+    // advances by the local vertical component, not the elevation angle.
+    if 1. - f64::from(local.z) <= tolerance {
+        return;
+    }
+    let dy = f64::from(local.x).atan2(f64::from(local.z)) as f32;
+    let dp = local.y;
 
     let max_dy = slot.yaw_rate.max(0.) * dt;
     slot.turret_yaw += dy.clamp(-max_dy, max_dy);

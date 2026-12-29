@@ -174,7 +174,8 @@ pub(super) fn staggered(reverse: bool) {
             assert!(landed[0] < landed[1] && landed.iter().all(|t| (65..=100).contains(t)));
             assert!(!recovered.contains(&0));
             if lead == 1.1 && delay == 5 {
-                assert_eq!(recovered, if reverse { [315, 429] } else { [305, 395] });
+                // Post-Wave 123 recording with power assist through the bank.
+                assert_eq!(recovered, if reverse { [330, 404] } else { [306, 395] });
             }
             for k in cars {
                 let v = &sim.vehicles[k];
@@ -182,7 +183,7 @@ pub(super) fn staggered(reverse: bool) {
             }
             if !reverse && lead == 1.1 && delay == 10 {
                 assert_eq!(flips, [(1, 530)]);
-                assert_eq!(recovered[1], 608);
+                assert_eq!(recovered[1], 605);
             } else if !reverse && lead == 1.4 && delay == 5 {
                 assert_eq!(flips, [(0, 591)]);
                 assert_eq!(recovered[0], 658);
@@ -495,6 +496,7 @@ fn wave73_t17_displaced_driver() {
             sim_time: sim.sim_time,
             difficulty: sim.ai_skill,
             any_keypress: false,
+            potato: None,
             recent_attacks: &attacks,
         };
         let dst = rt.globals.len();

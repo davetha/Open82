@@ -11,7 +11,7 @@ use crate::{
 
 #[test]
 fn wave70_t11_ground_zero_boundary() {
-    for (offset, phase) in [(-1, 4), (0, 4), (1, 5)] {
+    for (offset, phase) in [(-1, 4), (0, 5), (1, 5)] {
         let Some((mut sim, i)) = survivor_session() else {
             return;
         };
@@ -23,7 +23,7 @@ fn wave70_t11_ground_zero_boundary() {
             }
         }
         // SSS7's thread exits after thread 36 has checked occupancy. Stage
-        // USER one world-coordinate ULP either side of the next XZ check.
+        // USER one world-coordinate ULP either side of the strict 3D check.
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(rt.pedestrians[&8].health > 0.);
         assert_eq!(rt.threads[36].pc, 4881);
@@ -34,9 +34,9 @@ fn wave70_t11_ground_zero_boundary() {
             1 => edge.next_up(),
             _ => edge,
         };
-        // Clear the ground to isolate horizontal distance from suspension drift.
-        sim.vehicles[0].reset_at(Vec3::new(x, origin.y + 10., origin.z), Quat::IDENTITY);
-        sim.step(FIXED_DT, &PlayerCommand::default());
+        // Hold Y at the anchor and sample the VM before suspension moves it.
+        sim.vehicles[0].reset_at(origin.with_x(x), Quat::IDENTITY);
+        sim.step_mission_runtime(FIXED_DT, false);
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert_eq!(rt.globals[17], phase, "offset={offset}");
         assert!(!rt.is_failed() && rt.threads[36].finished);

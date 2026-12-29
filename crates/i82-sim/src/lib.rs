@@ -945,6 +945,7 @@ impl SimSession {
         let first_target = vehicles.iter().find(|v| !v.is_player).map(|v| v.id);
         if let Some(rt) = &mut mission_runtime {
             let chassis = parked.map(|i| &msa.objects[i]).or(msa.user.as_ref());
+            rt.bind_regen_paths(msa, &world);
             rt.bind_vehicles(&mut vehicles, chassis.map_or("USERcar", |o| &o.name));
         }
 
@@ -3546,7 +3547,7 @@ impl SimSession {
                     let seeker = nearest_enemy.and_then(|enemy| {
                         self.vehicle_weapons[vi]
                             .iter()
-                            .find(|slot| slot.ammo != 0 && slot.can_lock(shooter, enemy))
+                            .find(|slot| slot.can_lock(shooter, enemy))
                             .map(|slot| slot.class)
                     });
                     let bot = &mut self.vehicles[vi];
@@ -4301,10 +4302,13 @@ impl SimSession {
 
     /// Retail DLL 0x100c6750 (F3 Target View): auto-acquire nearest living enemy if no valid target is selected.
     pub fn ensure_enemy_target(&mut self) -> bool {
+        let shooter = self.player_vehicle_index().map(|i| &self.vehicles[i]);
         let has_valid = self.target_lock.targeted_vehicle_id.is_some_and(|tid| {
-            self.vehicles
-                .iter()
-                .any(|v| v.id == tid && v.is_active() && !v.is_player)
+            self.vehicles.iter().any(|v| {
+                v.id == tid
+                    && !v.is_player
+                    && shooter.map_or_else(|| v.is_active(), |s| WeaponSlot::valid_target(s, v))
+            })
         });
         if !has_valid {
             self.cycle_target(Some(false));
@@ -4322,11 +4326,16 @@ impl SimSession {
             .map(|v| v.team)
             .or_else(|| self.mission_runtime.as_ref().and_then(|rt| rt.user_team))
             .unwrap_or(1);
+        // 0x100b6cca filters candidates with the same validator as lock maintenance.
+        let shooter = self.player_vehicle_index().map(|i| &self.vehicles[i]);
+        let eligible = |v: &VehicleState| {
+            shooter.map_or_else(|| v.is_active(), |s| WeaponSlot::valid_target(s, v))
+        };
         let filtered: Vec<u32> = self
             .vehicles
             .iter()
             .filter(|v| {
-                if Some(v.id) == p_vid || !v.is_active() {
+                if !eligible(v) {
                     return false;
                 }
                 match friendly_only {
@@ -4341,7 +4350,7 @@ impl SimSession {
         let candidates = if filtered.is_empty() && friendly_only == Some(false) {
             self.vehicles
                 .iter()
-                .filter(|v| Some(v.id) != p_vid && v.is_active())
+                .filter(|v| eligible(v))
                 .map(|v| v.id)
                 .collect()
         } else {
@@ -4397,15 +4406,19 @@ impl SimSession {
             self.target_lock.locked = false;
             return;
         };
-        let Some(tid) = self.target_lock.targeted_vehicle_id else {
-            return;
-        };
-        let Some(tgt) = self.vehicles.iter().find(|v| v.id == tid && v.is_active()) else {
+        let pv = &self.vehicles[pidx];
+        // 0x100b6883..0x100b68c3 releases the target only on failed
+        // actor validation. A failed seeker test just zeroes progress.
+        let Some(tgt) = self.target_lock.targeted_vehicle_id.and_then(|tid| {
+            self.vehicles
+                .iter()
+                .find(|v| v.id == tid && WeaponSlot::valid_target(pv, v))
+        }) else {
             self.target_lock = TargetLockState::default();
+            self.lock_seeker = None;
             return;
         };
 
-        let pv = &self.vehicles[pidx];
         // Exact DLL 0x100b6440..0x100b6940:
         // 2.0s lock ramp (+0.5/s), instant reset outside cone, 300m horizontal range, per-type IR/Radar cones,
         // and shields do NOT block lock progress (instead setting shielded=true to show targshld.tga at p=1).
@@ -4827,6 +4840,7 @@ impl SimSession {
             sim_time: self.sim_time,
             difficulty: self.ai_skill,
             any_keypress,
+            potato: self.mode_runtime.potato.as_ref(),
             recent_attacks: &recent_attacks,
         };
 
@@ -5019,6 +5033,7 @@ impl SimSession {
                     sim_time: self.sim_time,
                     difficulty: self.ai_skill,
                     any_keypress,
+                    potato: self.mode_runtime.potato.as_ref(),
                     recent_attacks: &recent_attacks,
                 });
             }

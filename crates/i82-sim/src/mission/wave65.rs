@@ -301,6 +301,7 @@ fn wave65_pedestrian_corner_detour_and_entry_limits() {
             sim_time: sim.sim_time,
             difficulty: sim.ai_skill,
             any_keypress: false,
+            potato: None,
             recent_attacks: &[],
         };
         assert_eq!(rt.enter_vehicle(driver, target, &mut view), attempt == 3);

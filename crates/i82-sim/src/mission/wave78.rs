@@ -5540,7 +5540,9 @@ fn wave109_seekers() {
         sim.vehicles[1].engine_running = false;
         sim.update_target_lock(FIXED_DT);
         assert_eq!(sim.target_lock.lock_progress, 0.);
+        assert_eq!(sim.target_lock.targeted_vehicle_id, None);
         sim.vehicles[1].engine_running = true;
+        sim.target_lock.targeted_vehicle_id = Some(target.id);
         sim.update_target_lock(2.);
         assert!(sim.target_lock.locked);
         sim.vehicles[0].velocity = Vec3::X * 25.;
@@ -8205,4 +8207,356 @@ fn wave122_missile_lock() {
         assert_eq!(sim.projectiles[0].target_vehicle_id, Some(2));
         println!("MISSION w122 {class:?} {}", sim.vehicle_weapons[0][0].ammo);
     }
+}
+
+fn script123() -> crate::SimSession {
+    let mut sim = parked_session();
+    sim.vehicles = wave103_roster();
+    sim.player_control = ControlMode::InVehicle(1);
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script.objects = ["Blue", "Red", "Sky", "Rose", "USER"]
+        .map(String::from)
+        .into();
+    rt.bind_vehicles(&mut sim.vehicles, "Blue");
+    rt.globals.push(-1);
+    rt.threads.push(VmThread {
+        pc: 0,
+        bp: 0,
+        stack: vec![],
+        cond: true,
+        args: vec![],
+        finished: false,
+    });
+    sim
+}
+
+fn builtin123(sim: &mut crate::SimSession, name: &str, args: &[StackCell]) -> (bool, i32) {
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    let mut view = MissionWorldView {
+        vehicles: &mut sim.vehicles,
+        world: &sim.world,
+        pedestrian: &mut sim.pedestrian,
+        control: &mut sim.player_control,
+        sim_time: 0.,
+        difficulty: sim.ai_skill,
+        any_keypress: false,
+        potato: sim.mode_runtime.potato.as_ref(),
+        recent_attacks: &[],
+    };
+    rt.script.commands = vec![name.into()];
+    rt.exec_builtin(0, 0, args, &mut view, &mut vec![]);
+    (rt.threads[0].cond, rt.globals[0])
+}
+
+#[test]
+fn wave123_dispatch() {
+    use StackCell::{GlobalRef, Int};
+    let mut sim = script123();
+    sim.vehicles[0].engine_running = false;
+    for cond in [false, true] {
+        sim.mission_runtime.as_mut().unwrap().threads[0].cond = cond;
+        for name in [
+            "isWithinEnemy",
+            "controlAll",
+            "controlDone",
+            "driveControl",
+            "isGroovesFault",
+            "startCar",
+            "toggleAvoid",
+            "playScene",
+            "playMovie",
+            "setSkill",
+        ] {
+            assert_eq!(
+                builtin123(&mut sim, name, &[Int(0), GlobalRef(0)]),
+                (cond, -1)
+            );
+        }
+    }
+    assert!(!sim.vehicles[0].engine_running);
+    let kind = |s: &mut crate::SimSession, actor| {
+        builtin123(s, "whichVehicle", &[Int(actor), GlobalRef(0)]).1
+    };
+    assert_eq!(kind(&mut sim, 4), 1);
+    sim.player_control = ControlMode::OnFoot;
+    assert_eq!(kind(&mut sim, 4), 0);
+    sim.vehicles[1].spec.locomotion = crate::ChassisLocomotion::TurretBunker;
+    assert_eq!(kind(&mut sim, 1), 4);
+    sim.vehicles[1].spec.locomotion = crate::ChassisLocomotion::HoverAircraft;
+    assert_eq!(kind(&mut sim, 1), 5);
+    sim.mission_runtime.as_mut().unwrap().globals[0] = i32::MAX;
+    assert_eq!(builtin123(&mut sim, "inc", &[GlobalRef(0)]).1, i32::MIN);
+    assert_eq!(builtin123(&mut sim, "dec", &[GlobalRef(0)]).1, i32::MAX);
+    println!("MISSION w123 dispatch {:?}", kind(&mut sim, 4));
+}
+
+#[test]
+fn wave123_trip_controls() {
+    use StackCell::Int;
+    let mut sim = script123();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script.strings = vec!["".into(), "voice.WAV".into(), "invalid".into()];
+    rt.objectives.objectives.push("first".into());
+    builtin123(&mut sim, "camSetFOV", &[Int(4500)]);
+    builtin123(&mut sim, "setAgg", &[Int(1), Int(3)]);
+    builtin123(&mut sim, "setAnimation", &[Int(1), Int(2), Int(7)]);
+    builtin123(&mut sim, "setNotify", &[Int(1)]);
+    builtin123(&mut sim, "musicPlay", &[Int(1)]);
+    builtin123(&mut sim, "musicPause", &[]);
+    builtin123(&mut sim, "musicPlay", &[Int(2)]);
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    assert_eq!(rt.actor_aggression("red"), Some(2));
+    let p = &rt.presentation;
+    assert_eq!(p.animations[&1], (2, 7));
+    assert_eq!(p.camera_fov_degrees, Some(45.));
+    assert_eq!(p.notification, Some(1));
+    assert_eq!((p.music_track, p.music_paused), (Some(1), true));
+    println!("MISSION w123 controls {p:?}");
+    builtin123(&mut sim, "setNotify", &[Int(2)]);
+    builtin123(&mut sim, "musicResume", &[]);
+    let p = &sim.mission_runtime.as_ref().unwrap().presentation;
+    assert!(!p.music_paused && p.notification.is_none());
+    builtin123(&mut sim, "musicStop", &[]);
+    assert_eq!(
+        sim.mission_runtime
+            .as_ref()
+            .unwrap()
+            .presentation
+            .music_track,
+        None
+    );
+}
+
+#[test]
+fn wave123_volumes() {
+    use StackCell::Int;
+    let mut sim = script123();
+    let origin = sim.vehicles[0].position;
+    sim.mission_runtime
+        .as_mut()
+        .unwrap()
+        .script
+        .paths
+        .push(i82_formats::slc::SlcPath {
+            name: "gate".into(),
+            points: vec![origin.to_array()],
+        });
+    let args = [Int(0), Int(1), Int(5)];
+    for (delta, sphere, square) in [
+        (Vec3::new(3., 4., 0.), false, true),
+        (Vec3::new(3., 3., 0.), true, true),
+        (Vec3::new(4., 20., 4.), false, true),
+        (Vec3::new(-5., 0., 0.), false, false),
+        (Vec3::new(0., 0., 5.), false, false),
+    ] {
+        sim.vehicles[1].position = origin + delta;
+        for name in ["isWithin", "isWithinNav"] {
+            assert_eq!(builtin123(&mut sim, name, &args).0, sphere);
+        }
+        assert_eq!(builtin123(&mut sim, "isWithinSqNav", &args).0, square);
+    }
+    let car = &mut sim.vehicles[1];
+    car.spec.max_internal = 100.;
+    car.spec.max_armor = 100.;
+    car.internal = 100.;
+    car.armor = 0.;
+    for (threshold, expected) in [(50, false), (51, true)] {
+        assert_eq!(
+            builtin123(&mut sim, "hpLesser", &[Int(1), Int(1), Int(threshold)]).0,
+            expected
+        );
+    }
+    println!(
+        "MISSION w123 volumes {:?}",
+        sim.vehicles[1].position.to_array()
+    );
+}
+
+#[test]
+fn wave123_arena_commands() {
+    use crate::modes::{GameMode, ModeRuntime};
+    use StackCell::{GlobalRef, Int};
+    let mut sim = script123();
+    let args = [Int(0), GlobalRef(0)];
+    assert!(!builtin123(&mut sim, "isNearestRegen", &[]).0);
+    assert_eq!(builtin123(&mut sim, "nearestRegen", &args).1, -1);
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    let origin = sim.vehicles[0].position;
+    rt.script.paths = [Vec3::Y * 10., Vec3::X * 4., Vec3::Z * 4.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, offset)| i82_formats::slc::SlcPath {
+            name: format!("regen{}", i + 1),
+            points: vec![(origin + offset).to_array()],
+        })
+        .collect();
+    assert!(builtin123(&mut sim, "isNearestRegen", &[]).0);
+    assert_eq!(builtin123(&mut sim, "nearestRegen", &args).1, 1);
+    sim.mode_runtime = ModeRuntime::new(GameMode::HotPotato, &sim.world, &sim.vehicles);
+    sim.mode_runtime.potato.as_mut().unwrap().carrier_vehicle_id = None;
+    assert!(!builtin123(&mut sim, "isPotato", &[]).0);
+    assert_eq!(builtin123(&mut sim, "whoHasPotato", &args[1..]).1, -1);
+    let potato = sim.mode_runtime.potato.as_mut().unwrap();
+    potato.carrier_vehicle_id = Some(1);
+    potato.giveback_timers.insert(2, 1.);
+    sim.vehicles[3].position.x += 12.;
+    assert!(builtin123(&mut sim, "isPotato", &[]).0);
+    assert_eq!(builtin123(&mut sim, "whoHasPotato", &args[1..]).1, 0);
+    assert_eq!(builtin123(&mut sim, "nearestPotatoTarget", &args).1, 3);
+    sim.vehicles[3].occupied = false;
+    assert_eq!(builtin123(&mut sim, "nearestPotatoTarget", &args).1, -1);
+    sim.vehicles[0].destroyed = true;
+    assert!(!builtin123(&mut sim, "isPotato", &[]).0);
+    builtin123(&mut sim, "respawn", &args[..1]);
+    let request = sim.vehicles[0].regen.as_mut().unwrap();
+    assert!(request.from_wreck);
+    request.age = 1.;
+    builtin123(&mut sim, "respawn", &args[..1]);
+    assert_eq!(sim.vehicles[0].regen.as_ref().unwrap().age, 1.);
+    println!("MISSION w123 arena {:?}", sim.vehicles[0].regen);
+}
+
+#[test]
+fn wave123_drop_lock() {
+    for name in ["IR_Missile", "Radar_Missile"] {
+        let mut sim = wave107_session();
+        let mut target = wave103_roster().remove(1);
+        let start = sim.vehicles[0].position;
+        target.position = start + Vec3::Z * 100.;
+        sim.vehicles.push(target);
+        sim.target_lock.targeted_vehicle_id = Some(2);
+        sim.vehicle_weapons[0] = vec![weapon108(name, 4, 1., 7500., "Front1")];
+        for _ in 0..159 {
+            sim.update_target_lock(FIXED_DT);
+        }
+        assert!(!sim.target_lock.locked);
+        sim.update_target_lock(FIXED_DT);
+        assert!(sim.target_lock.locked);
+        sim.vehicle_weapons[0][0].ammo = 0;
+        sim.update_target_lock(FIXED_DT);
+        assert_eq!(
+            (
+                sim.target_lock.targeted_vehicle_id,
+                sim.target_lock.lock_progress
+            ),
+            (Some(2), 0.)
+        );
+        sim.vehicle_weapons[0][0].ammo = 1;
+        sim.update_target_lock(2.);
+        assert!(sim.target_lock.locked);
+        sim.vehicles[1].position = start + Vec3::X * 100.;
+        sim.update_target_lock(FIXED_DT);
+        assert!(!sim.target_lock.locked && sim.target_lock.targeted_vehicle_id == Some(2));
+        sim.vehicles[1].position = start + Vec3::Z * 300.;
+        sim.update_target_lock(FIXED_DT);
+        assert_eq!(sim.target_lock.targeted_vehicle_id, None);
+        assert!(!sim.ensure_enemy_target());
+        sim.vehicles[1].position.z -= 1.;
+        assert!(sim.ensure_enemy_target());
+        sim.update_target_lock(2.);
+        assert!(sim.target_lock.locked);
+        sim.vehicles[1].destroyed = true;
+        sim.update_target_lock(FIXED_DT);
+        assert_eq!(sim.target_lock.targeted_vehicle_id, None);
+        println!("DAMAGE w123 {name} {:?}", sim.target_lock);
+    }
+}
+
+#[test]
+fn wave123_return_to_rest() {
+    let car = wave103_roster().remove(0);
+    let mut turret = weapon108("Turreted_Cutting_Laser", 5, 0.5, 4800., "Top1");
+    turret.turreted = true;
+    turret.yaw_rate = 2.;
+    turret.pitch_rate = 1.;
+    turret.turret_yaw = 0.01;
+    crate::weapons::step_turret_slew(&mut turret, &car, None, 0.1);
+    assert_eq!(turret.turret_yaw, 0.01);
+    turret.turret_yaw = 2.;
+    turret.turret_pitch = 0.3;
+    let mut invalid = car.clone();
+    invalid.destroyed = true;
+    crate::weapons::step_turret_slew(&mut turret, &car, Some(&invalid), 0.1);
+    assert_eq!((turret.turret_yaw, turret.turret_pitch), (2., 0.3));
+    crate::weapons::step_turret_slew(&mut turret, &car, None, 0.1);
+    assert_eq!((turret.turret_yaw, turret.turret_pitch), (1.8, 0.4));
+    turret.turret_yaw = 0.;
+    turret.turret_pitch = 0.5;
+    crate::weapons::step_turret_slew(&mut turret, &car, None, 1.);
+    assert!((turret.turret_pitch - (0.5 - 0.5_f32.sin())).abs() < 1e-6);
+    println!("DAMAGE w123 rest {:08x}", turret.turret_pitch.to_bits());
+}
+
+#[test]
+fn wave123_steering() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let sim = wave107_session();
+    for (speed, scale) in [(0., 1.), (-20., 0.566), (20., 0.566), (60., 0.1)] {
+        let mut car = sim.vehicles[0].clone();
+        car.rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        car.velocity = Vec3::new(40., 0., speed);
+        let input = VehicleInput {
+            steer: 1.,
+            steer_is_analog: true,
+            ..Default::default()
+        };
+        step_vehicle(&mut car, input, &sim.world, FIXED_DT);
+        assert!((car.steer_angle - std::f32::consts::FRAC_PI_4 * scale).abs() < 1e-6);
+        println!(
+            "MISSION w123 steer {speed} {:08x}",
+            car.steer_angle.to_bits()
+        );
+    }
+    let mut car = sim.vehicles[0].clone();
+    car.engine_running = false;
+    step_vehicle(
+        &mut car,
+        VehicleInput {
+            steer: -1.,
+            ..Default::default()
+        },
+        &sim.world,
+        FIXED_DT,
+    );
+    assert_eq!(car.steer_axis, -0.3);
+    assert!((car.steer_angle + std::f32::consts::FRAC_PI_4 * 0.09 * 0.2).abs() < 1e-6);
+    step_vehicle(&mut car, Default::default(), &sim.world, FIXED_DT);
+    assert_eq!(car.steer_axis, -0.25);
+    car.occupied = false;
+    step_vehicle(&mut car, Default::default(), &sim.world, FIXED_DT);
+    assert_eq!(car.steer_axis, 0.);
+}
+
+#[test]
+fn wave123_regen_slots() {
+    use i82_formats::ascii::{MsaLevel, ObjectPlacement};
+    let mut sim = script123();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.script.paths = REGEN_NAMES
+        .into_iter()
+        .map(|name| i82_formats::slc::SlcPath {
+            name: name.into(),
+            points: vec![[1.; 3]; 2],
+        })
+        .collect();
+    let msa = MsaLevel {
+        objects: vec![ObjectPlacement {
+            transform: glam::Mat3::IDENTITY.to_cols_array_2d(),
+            position: [100., 10., 100.],
+            file: "aagyrpt2.stf".into(),
+            driver: None,
+            driver_id: None,
+            name: "tube".into(),
+            team: 0,
+            extra_fields: vec![],
+        }],
+        ..Default::default()
+    };
+    rt.bind_regen_paths(&msa, &sim.world);
+    assert_eq!(rt.regen_paths().count(), 1);
+    let points = &rt.script.paths[0].points;
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[0], [100., 10., 62.]);
+    assert_eq!(points[4], [100., 10., 110.]);
+    println!("MISSION w123 tube {points:?}");
 }

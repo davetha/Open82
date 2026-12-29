@@ -10679,6 +10679,11 @@ mod wasm_entry {
                         }
                     }
                     WasmBridgeCmd::ApplyCustomVdf(vdf_text) => {
+                        loader.pending_vehicle = None;
+                        if let Some(sim) = active_sim.as_deref_mut() {
+                            sim.persisted_vehicle_vdf = None;
+                            sim.persisted_custom_vdf = Some(vdf_text.clone());
+                        }
                         if let Ok(parsed) = parse_vdf(&vdf_text) {
                             let cdf = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
                                 parsed.chassis.to_ascii_lowercase()
@@ -10719,7 +10724,9 @@ mod wasm_entry {
                                 enqueue_fetch(&mut loader, p);
                                 waiting_for_assets = true;
                             }
-                            let applied = !waiting_for_assets
+                            let applied = sim_is_ready
+                                && !waiting_for_assets
+                                && *loader.in_flight.lock().unwrap() == 0
                                 && active_sim.as_deref_mut().is_some_and(|sim| {
                                     sim.session.catalog =
                                         i82_sim::weapons::WeaponCatalog::load_from_vfs(
@@ -11632,6 +11639,14 @@ mod wasm_entry {
         {
             let mut missing_deps = Vec::new();
             if let Ok(parsed) = parse_vdf(&vdf_text) {
+                let variant_low = parsed.variant_name.to_ascii_lowercase();
+                if variant_low.contains("cut bike") || variant_low.contains("cut motorcycle") {
+                    for asset in ["ccelpasn.sbx", "comp2.tga", "wm41_s01.tga", "tirerub.bmp"] {
+                        if !vfs.overlay.exists(asset) && !loader.requested.contains(asset) {
+                            missing_deps.push(asset.to_string());
+                        }
+                    }
+                }
                 let cdf_name = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
                     parsed.chassis.to_ascii_lowercase()
                 } else {
@@ -13037,6 +13052,7 @@ mod tests {
             difficulty: i82_sim::modes::AiSkill::Medium,
             any_keypress: false,
             recent_attacks: &[],
+            potato: None,
         };
 
         // 1) Timed completion with mid-hold interruption resets hold timer for newer generation.

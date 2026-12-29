@@ -425,6 +425,7 @@ fn wave72_t17_team_swap() {
         sim_time: sim.sim_time,
         difficulty: sim.ai_skill,
         any_keypress: false,
+        potato: None,
         recent_attacks: &[],
     };
     assert_eq!(
@@ -453,7 +454,7 @@ fn wave72_t17_team_swap() {
     );
     let nearest = probe.vehicle_index(probe.globals[dst], &view).unwrap();
     assert_eq!(view.vehicles[nearest].team, 2);
-    view.vehicles[groove].position = original;
+    // Keep the ally in radar range for the friendly selection probe.
     sim.events.clear();
     sim.events.push(SimEvent::VehicleHit {
         target_id: id,
@@ -479,6 +480,7 @@ fn wave72_t17_team_swap() {
         sim.target_lock.targeted_vehicle_id,
         Some(sim.vehicles[groove].id)
     );
+    sim.vehicles[groove].position = original;
     sim.vehicles[ufo].destroyed = true;
     sim.step(FIXED_DT, &PlayerCommand::default());
     assert_eq!(
@@ -514,6 +516,7 @@ fn wave72_interrupted_guard_exit() {
             sim_time: sim.sim_time,
             difficulty: sim.ai_skill,
             any_keypress: false,
+            potato: None,
             recent_attacks: &[],
         };
         rt.exit_vehicle(car, &mut view);

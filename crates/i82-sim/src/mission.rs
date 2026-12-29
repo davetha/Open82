@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const MAX_STEPS_PER_THREAD_TICK: usize = 1000;
 const TIMER_TICKS_PER_SEC: f32 = 10.0;
 const DEFAULT_CB_CLIP_SECS: f32 = 1.6;
+const REGEN_NAMES: [&str; 8] = [
+    "regen1", "regen2", "regen3", "regen4", "regen5", "regen6", "regen7", "regen8",
+];
 
 #[derive(Debug, Clone, Copy)]
 enum StackCell {
@@ -212,6 +215,7 @@ pub struct MissionWorldView<'a> {
     pub sim_time: f32,
     pub difficulty: crate::AiSkill,
     pub any_keypress: bool,
+    pub potato: Option<&'a crate::modes::HotPotatoState>,
     pub recent_attacks: &'a [(String, String, bool)],
 }
 
@@ -227,6 +231,16 @@ struct ShotSource {
     team: i32,
 }
 
+/// Presentation requests retained for a host without running an audio or camera device.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MissionPresentation {
+    pub camera_fov_degrees: Option<f32>,
+    pub notification: Option<usize>,
+    pub music_track: Option<i32>,
+    pub music_paused: bool,
+    pub animations: BTreeMap<i32, (i32, i32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MissionRuntime {
     script: SlcScript,
@@ -235,6 +249,8 @@ pub struct MissionRuntime {
     threads: Vec<VmThread>,
     active_objectives: BTreeSet<usize>,
     completed_objectives: BTreeSet<usize>,
+    pub presentation: MissionPresentation,
+    aggression: HashMap<i32, i32>,
     actor_orders: HashMap<String, ActorOrder>,
     routes: HashMap<String, Route>,
     invincible_actors: BTreeSet<String>,
@@ -310,6 +326,8 @@ impl MissionRuntime {
             threads,
             active_objectives: BTreeSet::new(),
             completed_objectives: BTreeSet::new(),
+            presentation: MissionPresentation::default(),
+            aggression: HashMap::new(),
             actor_orders: HashMap::new(),
             routes: HashMap::new(),
             invincible_actors: BTreeSet::new(),
@@ -1116,6 +1134,11 @@ impl MissionRuntime {
         self.actor_name(id)
     }
 
+    /// Zero-based controller profile written by setAgg.
+    pub fn actor_aggression(&self, name: &str) -> Option<i32> {
+        self.aggression.get(&self.object_id(name)?).copied()
+    }
+
     pub fn actor_order(&self, name: &str) -> Option<&ActorOrder> {
         self.drive_order(name).map(|(order, _)| order)
     }
@@ -1502,6 +1525,74 @@ impl MissionRuntime {
         Some(Vec3::new(pt[0], pt[1], pt[2]))
     }
 
+    // Multiplayer paths replace the eight dummy regen paths in mbrawl and
+    // mpotat (0x10007b05..0x10007efc). Keep empty slots for absent tubes.
+    pub(crate) fn bind_regen_paths(
+        &mut self,
+        msa: &i82_formats::ascii::MsaLevel,
+        world: &SimWorld,
+    ) {
+        if self.script.paths.len() < 8
+            || !self
+                .script
+                .paths
+                .iter()
+                .zip(REGEN_NAMES)
+                .all(|(p, name)| p.name.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        let mut tubes = msa
+            .objects
+            .iter()
+            .filter(|p| p.file.trim().eq_ignore_ascii_case("aagyrpt2.stf"));
+        for path in self.script.paths.iter_mut().take(8) {
+            path.points.clear();
+            if let Some(tube) = tubes.next() {
+                let base = Vec3::from_array(tube.position);
+                let axis = crate::placement_rotation(tube) * Vec3::Z;
+                path.points
+                    .extend((0..5).map(|i| (base + axis * (12. * i as f32 - 38.)).to_array()));
+                // 0x10008cc3 rejects the entire slot if any point fails.
+                if let Some(nav) = &world.nav_mesh
+                    && path
+                        .points
+                        .iter()
+                        .any(|&p| nav.find_nearest_tri(p).is_none())
+                {
+                    path.points.clear();
+                }
+            }
+        }
+    }
+
+    fn regen_paths(&self) -> impl Iterator<Item = (i32, Vec3)> + '_ {
+        self.script
+            .paths
+            .iter()
+            .take(8)
+            .enumerate()
+            .filter_map(|(i, path)| {
+                let point = Vec3::from_array(*path.points.first()?);
+                path.name
+                    .eq_ignore_ascii_case(REGEN_NAMES[i])
+                    .then_some((i as i32, point))
+            })
+    }
+
+    fn potato_holder(&self, view: &MissionWorldView<'_>) -> Option<i32> {
+        let id = view.potato?.carrier_vehicle_id?;
+        let car = view.vehicles.iter().find(|v| v.id == id)?;
+        if car.is_player && *view.control == ControlMode::OnFoot {
+            return (view.pedestrian.health > 0.).then(|| self.object_id("USER"))?;
+        }
+        if !car.is_active() || !car.occupied {
+            return None;
+        }
+        self.vehicle_handle(car)
+            .or_else(|| self.object_id(car.mission_actor()))
+    }
+
     fn exec_builtin(
         &mut self,
         tidx: usize,
@@ -1608,9 +1699,146 @@ impl MissionRuntime {
                 self.camera_command = None;
                 self.pending_camera = None;
             }
-            "null" | "camSetFOV" | "setSkill" | "setAgg" | "setAvoid" | "setNotify"
-            | "setUserRadar" | "setHeliHeight" | "setMaxAttackers" | "behave" | "setAnimation"
-            | "musicPlay" | "musicStop" | "musicPause" | "musicResume" => {}
+            // These IDs point directly at the common epilogue (0x1000dfcc).
+            // In particular the predicate-shaped names leave cond untouched.
+            "null" | "behave" | "do" | "setSkill" | "setAvoid" | "setUserRadar"
+            | "setHeliHeight" | "setMaxAttackers" | "control" | "salvage" | "isWithinEnemy"
+            | "controlAll" | "controlDone" | "driveControl" | "isGroovesFault" | "startCar"
+            | "toggleAvoid" | "playScene" | "playMovie" => {}
+            "camSetFOV" => self.presentation.camera_fov_degrees = Some(arg_val(0) as f32 * 0.01),
+            "setNotify" => {
+                let index = arg_val(0);
+                self.presentation.notification = usize::try_from(index)
+                    .ok()
+                    .filter(|&i| self.objectives.get_one_based(i).is_some());
+            }
+            "musicPlay" => {
+                // The track number also indexes the WAV validity flag at
+                // +0x50 (0x10008e70..0x10008eef, 0x1000ba45).
+                let track = arg_val(0);
+                if self.script.string_at(track).is_some_and(|s| {
+                    s.as_bytes()
+                        .last_chunk::<3>()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(b"wav"))
+                }) {
+                    self.presentation.music_track = Some(track);
+                    self.presentation.music_paused = false;
+                }
+            }
+            "musicStop" => {
+                self.presentation.music_track = None;
+                self.presentation.music_paused = false;
+            }
+            "musicPause" => {
+                self.presentation.music_paused = self.presentation.music_track.is_some()
+            }
+            "musicResume" => self.presentation.music_paused = false,
+            "setAgg" => {
+                // 0x1000bb16..0x1000bb25 stores the index without clamping.
+                let actor = arg_val(0);
+                let value = arg_val(1).wrapping_sub(1);
+                if self.resolve_actor_pos(actor, view).is_some() {
+                    self.aggression.insert(actor, value);
+                }
+            }
+            "whichVehicle" => {
+                // 0x10010f40 uses PEDO, CAR and BUNK type tests in that order.
+                let actor = arg_val(0);
+                if let Some(&dst) = args.get(1) {
+                    let kind = if self.pedestrians.contains_key(&actor)
+                        || (*view.control == ControlMode::OnFoot
+                            && self
+                                .actor_name(actor)
+                                .is_some_and(|name| name.eq_ignore_ascii_case("user")))
+                    {
+                        0
+                    } else if self.artillery.contains_key(&actor) {
+                        4
+                    } else if let Some(i) = self.vehicle_index(actor, view) {
+                        match view.vehicles[i].spec.locomotion {
+                            crate::ChassisLocomotion::Wheeled => 1,
+                            crate::ChassisLocomotion::TurretBunker => 4,
+                            _ => 5,
+                        }
+                    } else {
+                        5
+                    };
+                    self.write_cell(tidx, dst, kind);
+                }
+            }
+            "isNearestRegen" => {
+                let available = self.regen_paths().next().is_some();
+                self.threads[tidx].cond = available;
+            }
+            "nearestRegen" => {
+                if let Some(&dst) = args.get(1) {
+                    let nearest =
+                        self.resolve_actor_pos(arg_val(0), view)
+                            .and_then(|(origin, _)| {
+                                self.regen_paths()
+                                    .map(|(id, point)| (id, point.distance_squared(origin)))
+                                    .filter(|(_, d)| *d < 1e10)
+                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                            });
+                    self.write_cell(tidx, dst, nearest.map_or(-1, |(id, _)| id));
+                }
+            }
+            "respawn" => {
+                // The request goes to the driver (+0x338) and is consumed by
+                // the spawn reservation code. Never teleport a live car here.
+                if let Some(i) = self.vehicle_index(arg_val(0), view) {
+                    let car = &mut view.vehicles[i];
+                    if car.destroyed && car.occupied && car.regen.is_none() {
+                        car.regen = Some(crate::RegenRequest {
+                            from_wreck: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            "isPotato" => self.threads[tidx].cond = self.potato_holder(view).is_some(),
+            "whoHasPotato" => {
+                if let Some(&dst) = args.first() {
+                    self.write_cell(tidx, dst, self.potato_holder(view).unwrap_or(-1));
+                }
+            }
+            "nearestPotatoTarget" => {
+                if let Some(&dst) = args.get(1) {
+                    let source = arg_val(0);
+                    let nearest = self.vehicle_index(source, view).and_then(|i| {
+                        let origin = &view.vehicles[i];
+                        let potato = view.potato?;
+                        view.vehicles
+                            .iter()
+                            .filter(|v| {
+                                v.id != origin.id
+                                    && origin.team != 0
+                                    && v.team != 0
+                                    && v.team != origin.team
+                                    && v.occupied
+                                    && v.is_active()
+                                    && !potato.giveback_timers.contains_key(&v.id)
+                            })
+                            .filter_map(|v| {
+                                Some((
+                                    self.vehicle_handle(v)?,
+                                    v.position.distance_squared(origin.position),
+                                ))
+                            })
+                            .filter(|(_, d)| *d < 1e10)
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                    });
+                    self.write_cell(tidx, dst, nearest.map_or(-1, |(id, _)| id));
+                }
+            }
+            "setAnimation" => {
+                // 0x1000df83..0x1000df90 forwards both arguments to the entity.
+                let actor = arg_val(0);
+                let request = (arg_val(1), arg_val(2));
+                if self.resolve_actor_pos(actor, view).is_some() {
+                    self.presentation.animations.insert(actor, request);
+                }
+            }
             "setCarjack" | "setLights" | "setSiren" => {
                 let id = arg_val(0);
                 let on = arg_val(1) != 0;
@@ -1955,13 +2183,13 @@ impl MissionRuntime {
             }
             "inc" => {
                 if let Some(&dst) = args.first() {
-                    let v = self.read_cell(tidx, dst).saturating_add(1);
+                    let v = self.read_cell(tidx, dst).wrapping_add(1);
                     self.write_cell(tidx, dst, v);
                 }
             }
             "dec" => {
                 if let Some(&dst) = args.first() {
-                    let v = self.read_cell(tidx, dst).saturating_sub(1);
+                    let v = self.read_cell(tidx, dst).wrapping_sub(1);
                     self.write_cell(tidx, dst, v);
                 }
             }
@@ -2091,9 +2319,11 @@ impl MissionRuntime {
                 let b_name = self.actor_name(arg_val(1)).unwrap_or("");
                 let a = self.resolve_actor_pos(arg_val(0), view).map(|x| x.0);
                 let b = self.resolve_actor_pos(arg_val(1), view).map(|x| x.0);
-                let radius = arg_val(2).max(0) as f32;
+                let radius = arg_val(2);
                 let within = match (a, b) {
-                    (Some(pa), Some(pb)) => pa.distance(pb) <= radius,
+                    (Some(pa), Some(pb)) => {
+                        pa.distance_squared(pb) < radius.wrapping_mul(radius) as f32
+                    }
                     _ => false,
                 };
                 if a_name.eq_ignore_ascii_case("USER") || a_name.eq_ignore_ascii_case("USERcar") {
@@ -2109,12 +2339,16 @@ impl MissionRuntime {
                 let nav = self.path_anchor(arg_val(0));
                 let actor_name = self.actor_name(arg_val(1)).unwrap_or("");
                 let actor = self.resolve_actor_pos(arg_val(1), view).map(|x| x.0);
-                let radius = arg_val(2).max(0) as f32;
+                let radius = arg_val(2);
                 let within = match (nav, actor) {
                     (Some(pn), Some(pa)) => {
-                        let dx = pa.x - pn.x;
-                        let dz = pa.z - pn.z;
-                        (dx * dx + dz * dz).sqrt() <= radius
+                        if name == "isWithinSqNav" {
+                            // 0x1000cfed..0x1000d02b is an open XZ square.
+                            let delta = (pa - pn).abs();
+                            delta.x < radius as f32 && delta.z < radius as f32
+                        } else {
+                            pa.distance_squared(pn) < radius.wrapping_mul(radius) as f32
+                        }
                     }
                     _ => false,
                 };
@@ -2147,7 +2381,8 @@ impl MissionRuntime {
                 } else {
                     self.vehicle_index(arg_val(0), view).is_some_and(|i| {
                         let v = &view.vehicles[i];
-                        v.internal / v.spec.max_internal.max(1.) * 100. < threshold as f32
+                        // 0x10011002..0x1001102f sums both pools before division.
+                        v.condition_fraction() * 100. < threshold as f32
                     })
                 };
             }

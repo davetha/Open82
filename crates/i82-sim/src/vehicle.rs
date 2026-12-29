@@ -2305,12 +2305,11 @@ fn integrate_vehicle(
         v.engine_running && !v.destroyed && engine_health > 0. && v.threats.stall_timer <= 0.;
     let can_drive = v.occupied && powered && up_world.y > 0.25;
 
-    let raw_steer = if v.occupied && !v.destroyed {
-        input.steer.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
-    if input.steer_is_analog {
+    let raw_steer = input.steer.clamp(-1.0, 1.0);
+    if !v.occupied || v.destroyed {
+        // 0x1005f963 clears the controller output immediately.
+        v.steer_axis = 0.;
+    } else if input.steer_is_analog {
         // Exact 0x100fd44c: analog devices bypass the keyboard 0.3 jump & 2.0/s ramp
         v.steer_axis = raw_steer;
     } else if raw_steer.abs() > 0.75 || (!v.is_player && raw_steer.abs() > 0.05) {
@@ -2331,12 +2330,14 @@ fn integrate_vehicle(
     }
 
     let mut steer_curved = v.steer_axis.signum() * v.steer_axis * v.steer_axis;
-    if !can_drive {
+    // 0x1005fb6f..0x1005fbdb checks only health, disable and ignition.
+    // A banked chassis still has steering assist even if it cannot drive.
+    if !powered {
         steer_curved *= 0.2;
     }
     let v_fwd = v.velocity.dot(fwd_world);
+    // 0x10067ed0..0x10067f10 uses forward speed, even in reverse.
     let speed_steer_scale = (1.0 - v_fwd.abs() * 0.0217).max(0.1);
-    // 0x10067ed0..0x10067f10 has no suspension or flat-tire term.
     v.steer_angle = std::f32::consts::FRAC_PI_4 * steer_curved * speed_steer_scale;
 
     // Ignition alone selects free rev (0x1007cee5). Zero health

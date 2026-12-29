@@ -220,6 +220,7 @@ fn probe(
         sim_time: sim.sim_time,
         difficulty: sim.ai_skill,
         any_keypress: false,
+        potato: None,
         recent_attacks: &recent,
     };
     let cmd = rt
