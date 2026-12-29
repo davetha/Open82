@@ -6,6 +6,7 @@ use glam::Vec3;
 #[derive(Clone)]
 pub(crate) struct Emitters {
     pub(super) dt: f32,
+    pub(super) gun_rng: u32,
     jets: Vec<Jet>,
     trails: Vec<Trail>,
 }
@@ -14,6 +15,7 @@ impl Default for Emitters {
     fn default() -> Self {
         Self {
             dt: crate::FIXED_DT,
+            gun_rng: RETAIL_SEED,
             jets: vec![],
             trails: vec![],
         }

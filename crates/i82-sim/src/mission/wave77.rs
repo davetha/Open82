@@ -204,13 +204,13 @@ fn wave77_t17_three_shooters() {
             p.max_speed *= 1.08;
             let target = &sim.vehicles[victim];
             let pos = target.position;
-            let radius = target.spec.collision_radius + 0.5;
+            let radius = -target.spec.bbox_min.x;
             sim.vehicles[third].reset_at(
                 pos - Vec3::X * 25.,
                 Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
             );
             let last = rocket(&mut sim, third, victim);
-            // Approach from the side. Cross the collision radius midway
+            // Approach from the side. Cross the left face midway
             // through flight step 25, synchronized with the shared launcher.
             let p = sim.projectiles.last_mut().unwrap();
             p.position = pos + Vec3::Y * 0.9 - Vec3::X * (radius + 24.5 * 60. * FIXED_DT);
@@ -283,7 +283,7 @@ fn wave77_t17_three_shooters() {
                 hits,
                 order.map(|i| (
                     sources[i],
-                    [2600., 1524.4714, 2600.][i],
+                    [2600., 1310.3234, 2600.][i],
                     Some(names[i]),
                     Some(teams[i])
                 ))
@@ -341,8 +341,7 @@ fn wave77_staggered_doors() {
     let (mut sim, gate, right, forward, uphill) = dual_gate();
     for (i, leaf) in sim.world.gates.iter_mut().enumerate() {
         leaf.open_progress = 0.8 + i as f32 * 0.95 * FIXED_DT;
-        leaf.hold_timer = 0.;
-        leaf.trigger_radius = 0.;
+        leaf.hold_timer = Some(0.);
     }
     let rt = sim.mission_runtime.as_mut().unwrap();
     let walkers = std::array::from_fn::<_, N, _>(|j| {
@@ -376,13 +375,13 @@ fn wave77_staggered_doors() {
     for tick in 0..800 {
         for (offset, leaf) in sim.world.gates.iter_mut().enumerate() {
             if tick == 150 + offset {
-                leaf.hold_timer = 10.;
+                leaf.hold_timer = Some(10.);
             }
             if tick == 193 + offset {
-                leaf.hold_timer = 0.;
+                leaf.hold_timer = Some(0.);
             }
             if tick == 320 + offset {
-                leaf.hold_timer = 10.;
+                leaf.hold_timer = Some(10.);
             }
             if tick == 33 + offset || tick == 202 + offset {
                 let rt = sim.mission_runtime.as_mut().unwrap();

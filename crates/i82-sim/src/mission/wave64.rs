@@ -107,21 +107,24 @@ fn wave64_continuous_objectives_and_live_beacons() {
         sim.vehicles[0].position.x = 130.;
         sim.world.gates.push(crate::world::GateInstance {
             prop_id: 1,
-            name: "yard".into(),
+            name: "door".into(),
             position: destination,
             open_progress: 0.,
-            hold_timer: 0.,
-            trigger_radius: 1.,
+            hold_timer: Some(0.),
+            model_file: String::new(),
+            animation_duration: 1. / 0.95,
             open_sound: String::new(),
             close_sound: String::new(),
             collider_idx: None,
             is_open_state: false,
         });
+        sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
         sim.world.switches.push(crate::world::SwitchInstance {
             prop_id: 2,
             position: sim.pedestrian.position - Vec3::X,
-            radius: 1.,
-            cooldown: 0.,
+            name: "yard".into(),
+            forward: Vec3::X,
+            is_open_state: false,
             sound: "click".into(),
         });
         let step = |sim: &mut SimSession, interact| {
@@ -140,7 +143,8 @@ fn wave64_continuous_objectives_and_live_beacons() {
         assert_eq!(sim.active_mission_beacon(), Some(sim.vehicles[0].position));
         assert!(!sim.world.gates[0].is_open_state);
         step(&mut sim, true);
-        assert!(sim.world.gates[0].is_open_state);
+        assert!(!sim.world.gates[0].is_open_state);
+        assert!(sim.world.is_open("yard"));
         assert!(sim.active_mission_beacon().is_none());
         step(&mut sim, false);
         assert_eq!(sim.active_mission_beacon(), Some(destination));
@@ -315,7 +319,7 @@ fn wave64_background_objective_keeps_its_own_target() {
         objects: vec!["user".into(), "van".into()],
         strings: vec![],
         paths: vec![SlcPath {
-            name: "yard".into(),
+            name: "door".into(),
             points: vec![point.to_array()],
         }],
         globals: vec![],

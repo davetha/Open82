@@ -553,8 +553,8 @@ fn gate_crossings() -> (usize, [usize; 6], [usize; 6], usize) {
     let mut err = 0f32;
     for tick in 0..900 {
         match tick {
-            40 | 130 | 220 => sim.world.gates[0].hold_timer = 10.,
-            79 | 168 => sim.world.gates[0].hold_timer = 0.,
+            40 | 130 | 220 => sim.world.gates[0].hold_timer = Some(10.),
+            79 | 168 => sim.world.gates[0].hold_timer = Some(0.),
             _ => {}
         }
         let peds = &sim.mission_runtime.as_ref().unwrap().pedestrians;

@@ -558,7 +558,8 @@ impl SimSession {
             } else if !input.fire {
                 continue;
             }
-            let slot_locked = locked && slot.can_lock(bot, enemy);
+            let slot_locked =
+                locked && bot.bot_seeker == Some(slot.class) && slot.can_lock(bot, enemy);
             if slot.class.requires_lock() && !slot_locked {
                 continue;
             }

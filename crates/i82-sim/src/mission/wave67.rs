@@ -21,6 +21,7 @@ pub(super) fn shot(position: Vec3, velocity: Vec3, class: WeaponClass, damage: f
         target_vehicle_id: None,
         cosmetic: false,
         from_handgun: false,
+        flight: Default::default(),
     }
 }
 
@@ -146,8 +147,9 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
                 lethal_hit(&mut sim, i);
             }
         }
+        // Let SSS1 clear the dip before firing the single rear CHIP.
         if !fired
-            && d < 50.
+            && d < 33.
             && rear_dot > 0.998
             && sim.vehicles[0].is_player
             && sim.vehicle_weapons[0]

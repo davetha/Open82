@@ -971,12 +971,6 @@ impl MissionRuntime {
         }
     }
 
-    pub(crate) fn pedestrian_positions(&self) -> impl Iterator<Item = Vec3> + '_ {
-        self.pedestrians.iter().filter_map(|(&id, ped)| {
-            (ped.health > 0. && !self.is_hidden(self.actor_name(id)?)).then_some(ped.position)
-        })
-    }
-
     pub fn is_hidden(&self, name: &str) -> bool {
         self.hidden_actors
             .iter()
@@ -2173,9 +2167,7 @@ impl MissionRuntime {
             }
             "isOpen" => {
                 let gname = self.actor_name(arg_val(0)).unwrap_or("");
-                self.threads[tidx].cond = view.world.gates.iter().any(|g| {
-                    (g.open_progress > 0.5 || g.is_open_state) && g.name.eq_ignore_ascii_case(gname)
-                });
+                self.threads[tidx].cond = view.world.is_open(gname);
             }
             "triggerGate" => {
                 if let Some(gname) = self.actor_name(arg_val(0)) {
@@ -3452,6 +3444,7 @@ mod tests {
             target_vehicle_id: None,
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         };
         for (i, cosmetic) in [true, false, false].into_iter().enumerate() {
             sim.projectiles.clear();

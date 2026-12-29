@@ -221,7 +221,7 @@ fn wave73_contested_gate() {
     let mut changes = vec![];
     for tick in 0..800 {
         if tick == 267 {
-            sim.world.gates[0].hold_timer = 10.;
+            sim.world.gates[0].hold_timer = Some(10.);
         }
         sim.step(FIXED_DT, &PlayerCommand::default());
         let now = [1, 2].map(|i| sim.world.mesh_colliders[i].active);
@@ -595,7 +595,7 @@ pub(super) fn dual_gate_at(gate: Vec3) -> (crate::SimSession, Vec3, Vec3, Vec3, 
         prop_id: 8,
         position: gate + right * 6.,
         open_progress: 1.,
-        hold_timer: 1.55,
+        hold_timer: Some(1.55),
         collider_idx: Some(2),
         ..sim.world.gates[0].clone()
     });

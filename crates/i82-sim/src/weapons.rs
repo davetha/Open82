@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::vehicle::VehicleState;
 
+mod flight;
+pub use flight::FlightState;
 mod streams;
 use crate::world::SimWorld;
 pub(crate) use streams::{Emitters, drop_mount};
@@ -290,7 +292,7 @@ impl WeaponSlot {
             ammo: max_ammo,
             max_ammo,
             bullet_velocity: if wdf.bullet_velocity > 0.0 {
-                if class == WeaponClass::Flame {
+                if class == WeaponClass::Flame || class.is_round() {
                     wdf.bullet_velocity
                 } else {
                     wdf.bullet_velocity.max(25.0)
@@ -299,7 +301,7 @@ impl WeaponSlot {
                 140.0
             },
             max_range: if wdf.max_range > 0.0 {
-                if class == WeaponClass::Flame {
+                if class == WeaponClass::Flame || class.is_round() {
                     wdf.max_range
                 } else {
                     wdf.max_range.max(30.0)
@@ -382,6 +384,15 @@ impl WeaponSlot {
         }
     }
 
+    pub(crate) fn shielded(&self, target: &VehicleState) -> bool {
+        target.threats.magma_beacon_timer <= 0.
+            && match self.class {
+                WeaponClass::IrMissile => target.spec.shields.heat_shield,
+                WeaponClass::RadarMissile => target.spec.shields.radar_shield,
+                _ => false,
+            }
+    }
+
     pub(crate) fn seeker(&self) -> Option<(WeaponClass, bool)> {
         self.class.requires_lock().then(|| {
             let mount = self.mount.to_ascii_lowercase();
@@ -399,10 +410,10 @@ impl WeaponSlot {
             return false;
         };
         let offset = target.position - shooter.position;
-        if !target.engine_running
-            || !target.is_active()
+        if !shooter.seeker_powered()
+            || !target.seeker_powered()
             || shooter.id == target.id
-            || offset.x * offset.x + offset.z * offset.z > 300.0 * 300.0
+            || offset.x * offset.x + offset.z * offset.z >= 300.0 * 300.0
         {
             return false;
         }
@@ -412,7 +423,8 @@ impl WeaponSlot {
         let d = offset.length();
         match class {
             WeaponClass::IrMissile => {
-                f >= std::f32::consts::FRAC_1_SQRT_2 * d && u.abs() < f && 7.5 * r * r < f * f
+                // 0x1022f69c is 0.7071, distinct from 1/sqrt(2).
+                f >= f32::from_bits(0x3f35_0481) * d && u.abs() < f && 7.5 * r * r < f * f
             }
             WeaponClass::RadarMissile => {
                 f >= 0.832 * d && 3.0 * u * u < f * f && 3.0 * r * r < f * f
@@ -592,6 +604,8 @@ pub struct Projectile {
     pub cosmetic: bool,
     #[serde(default)]
     pub from_handgun: bool,
+    #[serde(default)]
+    pub flight: FlightState,
 }
 
 impl Projectile {
@@ -611,6 +625,7 @@ impl Projectile {
             target_vehicle_id: None,
             cosmetic: false,
             from_handgun: true,
+            flight: Default::default(),
         }
     }
 
@@ -1090,6 +1105,7 @@ impl Emitters {
                     target_vehicle_id: None,
                     cosmetic: false,
                     from_handgun: false,
+                    flight: Default::default(),
                 });
             }
             WeaponClass::Mortar => {
@@ -1116,6 +1132,7 @@ impl Emitters {
                     target_vehicle_id: None,
                     cosmetic: false,
                     from_handgun: false,
+                    flight: Default::default(),
                 });
             }
             WeaponClass::Laser | WeaponClass::Flame => {
@@ -1140,6 +1157,7 @@ impl Emitters {
                     target_vehicle_id: None,
                     cosmetic: false,
                     from_handgun: false,
+                    flight: Default::default(),
                 });
             }
             WeaponClass::OrbitalUplink => {
@@ -1178,6 +1196,7 @@ impl Emitters {
                     target_vehicle_id: None,
                     cosmetic: false,
                     from_handgun: false,
+                    flight: Default::default(),
                 });
             }
             _ => {
@@ -1201,30 +1220,48 @@ impl Emitters {
                     }
                     _ => 0.0,
                 };
-                let max_speed = slot.bullet_velocity.max(60.0);
-                // Exact DLL 0x101ad080: missiles start at 1.0 m/s and accelerate at 0.5 * max_speed m/s^2
+                let max_speed = if slot.class.is_round() {
+                    slot.bullet_velocity
+                } else {
+                    slot.bullet_velocity.max(60.)
+                };
                 let init_vel = match slot.class {
                     WeaponClass::IrMissile | WeaponClass::RadarMissile => aim_dir,
-                    // 0x101c3c90..0x101c3cce overwrites +0x170, while the
-                    // shared Karpoon ctor adds to it (0x101b0866..0x101b08ce).
                     WeaponClass::Rocket => aim_dir * max_speed,
-                    WeaponClass::KarpoonChip
-                    | WeaponClass::KarpoonHavik
-                    | WeaponClass::KarpoonMagma => aim_dir * max_speed + shooter.velocity,
-                    _ => aim_dir * max_speed + shooter.velocity * 0.35,
-                };
-                let life = match slot.class {
-                    // Exact DLL 0x101c8226 (W2): Max_Range / Bullet_Velocity; allow up to 8.0 s so gccannon (750 m / 100 m/s = 7.5 s) reaches full range
-                    WeaponClass::IrMissile | WeaponClass::RadarMissile => {
-                        (slot.max_range / max_speed).clamp(4.0, 15.0)
+                    WeaponClass::Slug | WeaponClass::Cannon => {
+                        // 0x101a0363 / 0x1019fa83 / 0x1019eca2: signed
+                        // remainder in the transform's translation row.
+                        let dx = crate::vehicle::retail_draw(&mut self.gun_rng) as i16 % 2;
+                        shooter.velocity + (aim_dir * max_speed + Vec3::X * f32::from(dx))
                     }
-                    _ => (slot.max_range / max_speed).clamp(0.35, 8.0),
+                    _ => aim_dir * max_speed + shooter.velocity,
                 };
-                let homing_target = if slot.class.requires_lock() && locked {
-                    target.map(|t| t.id)
+                let life = if slot.class.is_round() {
+                    slot.max_range / max_speed
                 } else {
-                    None
+                    (slot.max_range / max_speed).clamp(0.35, 8.)
                 };
+                let homing_target = target
+                    .filter(|t| {
+                        locked && slot.class.requires_lock() && t.is_active() && !slot.shielded(t)
+                    })
+                    .map(|t| t.id);
+                // The launch transform uses local +X. VehicleState::right is -X.
+                let local_x = if slot.turreted {
+                    let (sin, cos) = slot.turret_yaw.sin_cos();
+                    Vec3::new(cos, 0., -sin)
+                } else if is_rear {
+                    -Vec3::X
+                } else {
+                    Vec3::X
+                };
+                let flight = FlightState::launch(
+                    slot.class,
+                    muzzle,
+                    aim_dir,
+                    shooter.rotation * local_x,
+                    world,
+                );
                 projectiles.push(Projectile {
                     id,
                     owner_vehicle_id: shooter.id,
@@ -1238,6 +1275,7 @@ impl Emitters {
                     target_vehicle_id: homing_target,
                     cosmetic: false,
                     from_handgun: false,
+                    flight,
                 });
             }
         }
@@ -1272,7 +1310,7 @@ pub(crate) const LARS_DELAY: f32 =
 
 pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
 
-// The three mode-2 weapons share a finite, first-contact segment.
+// The mode-2 weapons share a finite, first-contact segment.
 // Test in each car's local frame so a parallel near miss is not a hit.
 fn weapon_ray(
     world: &SimWorld,
@@ -1285,7 +1323,9 @@ fn weapon_ray(
     if delta.length_squared() < 1e-12 {
         return None;
     }
-    let mut first = world.weapon_ray_fraction(from, to).map(|t| (t, None));
+    let mut first = world
+        .weapon_ray_fraction(from, to, owner)
+        .map(|t| (t, None));
     for (i, car) in vehicles.iter().enumerate() {
         if car.id == owner || !car.is_active() {
             continue;
@@ -1326,12 +1366,7 @@ fn advance_projectile(
     }
     let swept = matches!(
         proj.class,
-        WeaponClass::Rocket
-            | WeaponClass::IrMissile
-            | WeaponClass::RadarMissile
-            | WeaponClass::KarpoonChip
-            | WeaponClass::KarpoonHavik
-            | WeaponClass::KarpoonMagma
+        WeaponClass::KarpoonChip | WeaponClass::KarpoonHavik | WeaponClass::KarpoonMagma
     );
     let steps = if swept {
         let speed_bound = proj.velocity.length() + world.gravity * travel_time;
@@ -1391,11 +1426,17 @@ pub(crate) fn guide_missile(
     decoys: &[crate::CountermeasureDecoy],
     events: &mut Vec<SimEvent>,
 ) -> bool {
-    let speed = shot.velocity.length().max(1.0);
+    let speed = shot
+        .flight
+        .speed()
+        .unwrap_or_else(|| shot.velocity.length().max(1.0));
     let mut dir = shot.velocity.normalize_or(Vec3::Z);
     let target = vehicles
         .iter()
         .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active());
+    if target.is_none() {
+        shot.target_vehicle_id = None;
+    }
     // Flare IRMS 0x101ac4f1 and chaff RDMS 0x101a2901 both register
     // 150 m fields (0x1019224a / 0x101a215f). The -0.3 dot test uses
     // the target-to-decoy offset divided by missile-to-decoy distance.
@@ -1417,6 +1458,7 @@ pub(crate) fn guide_missile(
             (d2 < 64.0 || dot >= -0.3).then_some((d2, d.position))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
+    let mut beacon_override = false;
     let aim = if let Some((d2, position)) = decoy {
         shot.target_vehicle_id = None;
         if d2 < 64.0 {
@@ -1441,6 +1483,7 @@ pub(crate) fn guide_missile(
             })
             .map(|v| v.id);
         if let Some(id) = beacon {
+            beacon_override = true;
             let tracking = shot.target_vehicle_id == Some(id);
             shot.target_vehicle_id = Some(id);
             // 0x101b65c2..0x101b65e2 checks the previous target first.
@@ -1467,36 +1510,21 @@ pub(crate) fn guide_missile(
                     deflect(v, index, events);
                     None
                 } else {
-                    Some(v.position + Vec3::Y * 0.9)
+                    Some(v.position)
                 }
             })
     };
-    // 0x101ad901 reads the *incoming* speed before 0x101ae610
-    // accelerates. Countermeasures use exactly the same turn budget.
-    if let Some(position) = aim {
-        let desired = (position - shot.position).normalize_or(dir);
-        let angle = dir.dot(desired).clamp(-1.0, 1.0).acos();
-        let turn = speed * dt / 10.0;
-        if angle <= turn {
-            dir = desired;
-        } else {
-            let cross = dir.cross(desired);
-            let axis = if cross.length_squared() > 1e-10 {
-                cross.normalize()
-            } else if dir.y.abs() < 0.9 {
-                dir.cross(Vec3::Y).normalize()
-            } else {
-                dir.cross(Vec3::X).normalize()
-            };
-            dir = glam::Quat::from_axis_angle(axis, turn) * dir;
-        }
-    }
-    let max_speed = if shot.max_speed > 1.0 {
+    dir = shot
+        .flight
+        .steer(dir, speed, shot.position, aim, dt, beacon_override);
+    let max_speed = if shot.max_speed > 0. {
         shot.max_speed
     } else {
-        100.0
+        100.
     };
-    shot.velocity = dir * (speed + 0.5 * max_speed * dt).min(max_speed);
+    let speed = (speed + 0.5 * max_speed * dt).min(max_speed);
+    shot.flight.set_speed(speed);
+    shot.velocity = dir * speed;
     false
 }
 
@@ -1519,7 +1547,7 @@ pub fn step_projectiles_and_hazards(
         hazards,
         active_laser_beams,
         events,
-        |_, _, _| None,
+        |_, _, _, _| None,
         &mut visual_explosions,
         &mut Vec::new(),
     );
@@ -1533,7 +1561,6 @@ pub(crate) enum ProjectileWorld<'a> {
     Live {
         world: &'a mut SimWorld,
         mission: Option<&'a mut crate::mission::MissionRuntime>,
-        exploded: &'a mut Vec<Vec3>,
         user_scripted: bool,
         emitters: &'a mut Emitters,
     },
@@ -1547,13 +1574,7 @@ impl ProjectileWorld<'_> {
         events: &mut Vec<SimEvent>,
         first: usize,
     ) {
-        let Self::Live {
-            world,
-            mission,
-            exploded,
-            ..
-        } = self
-        else {
+        let Self::Live { world, mission, .. } = self else {
             return;
         };
         if shot.cosmetic {
@@ -1568,18 +1589,13 @@ impl ProjectileWorld<'_> {
         if let Some(rt) = mission {
             rt.hit_artillery(world, shot, position, events);
         }
-        for i in world.damage_props(
+        world.damage_props(
             position,
             shot.damage,
             shot.splash_radius,
             shot.velocity * 0.25,
             events,
-        ) {
-            let p = &world.breakables[i];
-            if p.explodes {
-                exploded.push(p.center);
-            }
-        }
+        );
     }
 }
 
@@ -1619,6 +1635,7 @@ pub(crate) fn step_with_decoys(
     events: &mut Vec<SimEvent>,
     mut pedestrian_hit: impl FnMut(
         &Projectile,
+        Vec3,
         Option<Vec3>,
         &mut Vec<SimEvent>,
     ) -> Option<(Vec3, bool)>,
@@ -1638,22 +1655,49 @@ pub(crate) fn step_with_decoys(
             ProjectileWorld::ReadOnly(world) => world,
             ProjectileWorld::Live { world, .. } => world,
         };
-        // Clip the pedestrian query at the same solid/vehicle contact as
-        // the shell. Expiring shells explode in place without a sweep.
+        // The common round step expires before movement. A missile
+        // steers before casting, without the ballistic 1.7 m extension.
         let mortar = proj.class == WeaponClass::Mortar;
-        let expired = mortar && dt > proj.remaining_life;
-        let shell_hit = if expired {
+        let round = mortar || proj.class.is_round();
+        let expired = round && proj.flight.expired(&mut proj.remaining_life, dt);
+        if expired && proj.splash_radius <= 0. {
+            environment.finish_shot(proj, None, events, first);
+            return false;
+        }
+        let burst = expired
+            || (proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events));
+        let mut start = proj.position;
+        let mut end = proj.position;
+        let shell_hit = if burst {
             Some((proj.position, None))
-        } else if mortar {
-            let end = proj.position_after(dt);
-            let start = proj.position - (end - proj.position).normalize_or_zero() * 1.7;
-            weapon_ray(world, vehicles, proj.owner_vehicle_id, start, end)
+        } else if round {
+            end = proj.round_end(world, dt);
+            if !proj.class.requires_lock() {
+                // 0x101bd864 uses the float just two ULPs below 1.
+                let delta = end - start;
+                if delta.length_squared() > 0. {
+                    start -= delta * (f32::from_bits(0x3f7f_fffe) / delta.length()) * 1.7;
+                }
+            }
+            let hit = weapon_ray(world, vehicles, proj.owner_vehicle_id, start, end);
+            // 0x101ae8dd..0x101ae962 substitutes the new point for a
+            // mode-1 hit whose root is the tracked vehicle.
+            match hit {
+                Some((_, Some(i)))
+                    if proj.class.requires_lock()
+                        && proj.target_vehicle_id == Some(vehicles[i].id) =>
+                {
+                    Some((end, Some(i)))
+                }
+                _ => hit,
+            }
         } else {
             None
         };
+        let clip = round.then(|| shell_hit.map_or(end, |(p, _)| p));
         if !beam
-            && !expired
-            && let Some((position, local)) = pedestrian_hit(proj, shell_hit.map(|(p, _)| p), events)
+            && !burst
+            && let Some((position, local)) = pedestrian_hit(proj, start, clip, events)
         {
             if local
                 && !proj.cosmetic
@@ -1698,7 +1742,7 @@ pub(crate) fn step_with_decoys(
             // Both damage callbacks multiply the WDF rate by this update's dt.
             proj.damage *= dt;
             let ped = if ray.length_squared() > 0. {
-                pedestrian_hit(proj, Some(end_point), events)
+                pedestrian_hit(proj, origin, Some(end_point), events)
             } else {
                 None
             };
@@ -1750,19 +1794,16 @@ pub(crate) fn step_with_decoys(
             return false;
         }
 
-        let impact = if mortar {
-            if !expired {
-                proj.position = proj.position_after(dt);
-                proj.remaining_life -= dt;
+        let impact = if round {
+            proj.position = end;
+            if mortar && !expired {
                 proj.velocity.y -= world.gravity * dt;
             }
             shell_hit
-        } else if proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events) {
-            Some((proj.position, None))
         } else {
             advance_projectile(proj, dt, world, vehicles)
         };
-        if impact.is_some() || (proj.remaining_life <= 0. && proj.class != WeaponClass::Mortar) {
+        if impact.is_some() || (!round && proj.remaining_life <= 0.) {
             if let Some((hit_pos, hit_target_idx)) = impact {
                 if proj.class == WeaponClass::Slug && hit_target_idx.is_none() {
                     events.push(SimEvent::BulletRicochet { position: hit_pos });
@@ -2034,6 +2075,10 @@ pub fn apply_explosion_knockback(veh: &mut VehicleState, blast_pos: Vec3, dealt_
     }
     let dir = (veh.position - blast_pos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
     let impulse = dir * dealt_damage.min(15_000.0);
+    apply_impulse(veh, impulse);
+}
+
+fn apply_impulse(veh: &mut VehicleState, impulse: Vec3) {
     let scale = 2. / veh.spec.mass_kg.max(1.);
     let dv = impulse * scale;
     veh.velocity += dv.with_z(2. * dv.z);
@@ -2295,6 +2340,15 @@ pub(crate) fn apply_projectile_hit(
         if !radial && proj.from_handgun {
             // 0x1019f639 precedes the driver check at 0x1019f6f4.
             apply_weapon_status_effect(proj.class, true, veh, events);
+        }
+        if !radial && proj.class == WeaponClass::Cannon {
+            // 0x1019f09a reads the firing transform, not the sum of
+            // carrier velocity and muzzle velocity.
+            let bore = proj
+                .flight
+                .bore()
+                .unwrap_or_else(|| proj.velocity.normalize_or_zero());
+            apply_impulse(veh, bore * raw.min(15_000.));
         }
         if radial {
             // 0x10079ef0 uses the unscaled falloff product, even for scripted actors.

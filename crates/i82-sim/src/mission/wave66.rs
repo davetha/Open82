@@ -370,8 +370,9 @@ fn wave66_walkers_at_closing_and_reopening_gate() {
         name: "Gate_Object".into(),
         position: gate,
         open_progress: 1.,
-        hold_timer: 0.,
-        trigger_radius: 0.1,
+        hold_timer: Some(0.),
+        model_file: String::new(),
+        animation_duration: 1. / 0.95,
         open_sound: String::new(),
         close_sound: String::new(),
         collider_idx: Some(0),
@@ -398,7 +399,7 @@ fn wave66_walkers_at_closing_and_reopening_gate() {
     let mut previous = 0;
     for t in 0..600 {
         if t == 200 {
-            sim.world.gates[0].hold_timer = 4.;
+            sim.world.gates[0].hold_timer = Some(4.);
         }
         sim.step(FIXED_DT, &PlayerCommand::default());
         let count: usize = sim
@@ -476,6 +477,7 @@ fn wave66_irregular_prop_blast_and_late_join() {
             target_vehicle_id: None,
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         });
         sim.step(FIXED_DT, &PlayerCommand::default())
             .into_iter()

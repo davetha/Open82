@@ -50,6 +50,7 @@ fn rocket(position: Vec3, velocity: Vec3, splash_radius: f32) -> Projectile {
         target_vehicle_id: None,
         cosmetic: false,
         from_handgun: false,
+        flight: Default::default(),
     }
 }
 
@@ -88,8 +89,9 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
             name: "Span".into(),
             position: support,
             open_progress: 0.,
-            hold_timer: 0.,
-            trigger_radius: 1.,
+            hold_timer: Some(0.),
+            model_file: String::new(),
+            animation_duration: 1. / 0.95,
             open_sound: String::new(),
             close_sound: String::new(),
             collider_idx: Some(1),
@@ -182,7 +184,7 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
         );
         assert_eq!(sim.world.breakables[0].impact_velocity, first);
         assert_eq!(sim.events.iter().filter(|e| matches!(e, SimEvent::PropBroken { prop_id: 42, position, sound } if *position == center && sound == "break.wav")).count(), 1);
-        sim.world.step_gates_and_switches(&[], FIXED_DT);
+        sim.world.step_gates_and_switches(FIXED_DT);
         assert!(
             sim.world
                 .mesh_colliders

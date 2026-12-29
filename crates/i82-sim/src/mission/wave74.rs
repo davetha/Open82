@@ -116,7 +116,7 @@ fn wave74_moving_gate() {
             );
         }
         if tick == 267 {
-            sim.world.gates[0].hold_timer = 10.;
+            sim.world.gates[0].hold_timer = Some(10.);
         }
         let before = rt
             .pedestrians
@@ -175,7 +175,8 @@ fn wave74_moving_gate() {
 pub(super) fn rocket(sim: &mut crate::SimSession, src: usize, target: usize) -> u64 {
     use crate::weapons::fire_weapon_slot;
     let mut slot = WeaponSlot::from_wdf(sim.catalog.get("grlfirit").unwrap(), "Front");
-    slot.bullet_velocity = 60.;
+    // Schedule the staged volley against the chassis faces.
+    slot.bullet_velocity = 58.;
     let shooter = &sim.vehicles[src];
     let victim = &sim.vehicles[target];
     assert!(fire_weapon_slot(

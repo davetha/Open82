@@ -270,7 +270,7 @@ fn wave72_gate_held_then_reopened() {
         let mut solid = false;
         for tick in 0..600 {
             if reopen && tick == 120 {
-                sim.world.gates[0].hold_timer = 10.;
+                sim.world.gates[0].hold_timer = Some(10.);
             }
             sim.step(FIXED_DT, &PlayerCommand::default());
             let peds = &sim.mission_runtime.as_ref().unwrap().pedestrians;

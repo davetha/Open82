@@ -598,7 +598,7 @@ impl VehiclePhysicsSpec {
             coef_drag: (pick_tier(&cdf.chassis.coef_drag, vdf.engine, 0.0) * 0.1).max(0.0),
             rear_differential: rear_differential.clamp(1.5, 8.0),
             brakes_force: pick_tier(&cdf.chassis.brakes_force, vdf.brakes, 9.0).clamp(2.0, 40.0),
-            tire_friction: pick_tier(&cdf.chassis.tire_friction, vdf.suspension, 1.2).max(0.2),
+            tire_friction: pick_tier(&cdf.chassis.tire_friction, vdf.suspension, 2.0).max(0.2),
             tire_skid_friction: pick_tier(&cdf.chassis.tire_skid_friction, vdf.suspension, 1.0)
                 .max(0.1),
             springs: springs.clamp(0.5, 3.5),
@@ -943,6 +943,8 @@ pub struct VehicleState {
     #[serde(skip)]
     pub bot_lock_target: Option<u32>,
     #[serde(skip)]
+    pub(crate) bot_seeker: Option<crate::WeaponClass>,
+    #[serde(skip)]
     pub bot_lock_progress: f32,
     pub overturned: bool,
     pub braking: bool,
@@ -1004,6 +1006,14 @@ impl VehicleState {
         !self.destroyed && !self.mission_hidden && self.regen.is_none()
     }
 
+    pub(crate) fn seeker_powered(&self) -> bool {
+        self.is_active()
+            && self.occupied
+            && self.engine_running
+            && self.internal_damage.engine_multiplier() > 0.
+            && self.threats.stall_timer <= 0.
+    }
+
     // A replacement driver inherits the chassis, not the previous driver's
     // cached route, recovery maneuver or missile lock.
     pub(crate) fn seat_driver(&mut self, player: bool, mission_driver: Option<String>) {
@@ -1018,6 +1028,7 @@ impl VehicleState {
         self.bot_reverse_timer = 0.;
         self.bot_overturned_timer = 0.;
         self.bot_lock_target = None;
+        self.bot_seeker = None;
         self.bot_lock_progress = 0.;
     }
 
@@ -1193,6 +1204,7 @@ impl VehicleState {
             bot_path: Vec::new(),
             bot_path_timer: 0.0,
             bot_lock_target: None,
+            bot_seeker: None,
             bot_lock_progress: 0.0,
             overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
@@ -1471,6 +1483,7 @@ impl VehicleState {
         self.bot_path.clear();
         self.bot_path_timer = 0.;
         self.bot_lock_target = None;
+        self.bot_seeker = None;
         self.bot_lock_progress = 0.;
     }
 
@@ -1957,6 +1970,18 @@ fn wheel_slip(latched: bool, lateral: f32, forward: f32, spin: f32) -> bool {
     lateral.abs() > 5. || (latched && (spin * forward < 0. || spin.abs() - forward.abs() > 5.))
 }
 
+// 0x100cce99..0x100cced5 limits brake and lateral force together
+// without writing the slip latch. Drive already acted in pass one.
+fn friction_circle(lateral: f32, brake: f32, limit: f32) -> (f32, f32) {
+    let combined = lateral * lateral + brake * brake;
+    if combined > limit * limit {
+        let scale = limit / combined.sqrt();
+        (lateral * scale, brake * scale)
+    } else {
+        (lateral, brake)
+    }
+}
+
 pub fn step_vehicle(
     v: &mut VehicleState,
     input: VehicleInput,
@@ -2336,7 +2361,6 @@ fn integrate_vehicle(
     #[derive(Clone, Copy)]
     struct GroundedWheel {
         r_local: Vec3,
-        load: f32,
         f_grip_lat: f32,
         f_skid_lat: f32,
         normal_y: f32,
@@ -2477,7 +2501,6 @@ fn integrate_vehicle(
 
                 *gw_slot = Some(GroundedWheel {
                     r_local,
-                    load: f_spring,
                     f_grip_lat,
                     f_skid_lat,
                     normal_y: contact.normal.y,
@@ -2692,7 +2715,7 @@ fn integrate_vehicle(
 
         let mut f_brake_wheel = 0.0_f32;
         let wheel_brake_in = if gw.hb_wheel { 1.0 } else { service_brake };
-        if wheel_brake_in > 1e-4 {
+        if wheel_brake_in > 1e-5 {
             let brake_force_max = 1000.0 * v.spec.brakes_force / radii[i];
             let req_brake = (-wheel_brake_in * brake_force_max * 0.3 * v_loc_z)
                 .clamp(-brake_force_max, brake_force_max);
@@ -2715,23 +2738,15 @@ fn integrate_vehicle(
         };
         let corner_k = if v.is_player { 12.0 } else { 1.0 };
 
-        // All four contacts use the same pass-1 velocity. At 80 Hz the
-        // retail player gain can reverse a tiny slip in one step, feeding
-        // alternating yaw back into an otherwise straight ramp approach.
-        // Share the impulse that would stop slip at this contact among
-        // the four tires, including the rotational response at the hub.
+        // Guard against reversing small slip in one explicit solver step.
+        // 0x100cce32 uses grip for the gain even during a skid.
+        // The current latch limits the result, then the combined force.
         let lever = gw.r_local.cross(gw.wheel_local_rot * Vec3::X);
         let inv_contact_mass = inv_mass + lever.dot(lever * inv_i_body);
         let damping = (gw.f_grip_lat * corner_k).min(0.25 / (dt * inv_contact_mass));
         let mut f_lat = (-damping * v_loc_x).clamp(-f_active_lat, f_active_lat);
 
-        // Exact DLL 0x100cce99..0x100cced5 (K2): friction-circle rescale does NOT write the skid latch
-        let comb_sq = f_lat * f_lat + f_brake_wheel * f_brake_wheel;
-        if comb_sq > f_active_lat * f_active_lat {
-            let scale = f_active_lat / comb_sq.sqrt();
-            f_lat *= scale;
-            f_brake_wheel *= scale;
-        }
+        (f_lat, f_brake_wheel) = friction_circle(f_lat, f_brake_wheel, f_active_lat);
 
         #[cfg(test)]
         {
@@ -2772,16 +2787,9 @@ fn integrate_vehicle(
         );
         let f_p2_body = gw.wheel_local_rot * f_p2_wheel;
         force_pass2 += q_p1 * f_p2_body;
-        let mut torque = gw.r_local.cross(f_p2_body);
-        // The DLL can zero the whole vertical lever (0x10064853).
-        // For players retain visible lean but limit lateral load transfer
-        // to 70% of each spring's restoring moment on supported turns.
-        // Leave pitch, yaw, uneven landings and airborne rotation alone.
-        if v.is_player && wheels_on_ground >= 3 && up_world.y > 0.7 {
-            let limit = 0.7 * gw.r_local.x.abs() * gw.load;
-            torque.z = torque.z.clamp(-limit, limit);
-        }
-        torque_pass2_body += torque;
+        // 0x10064853 flattens the active AI arm only. The player's
+        // full moment is applied even with all four wheels loaded.
+        torque_pass2_body += gw.r_local.cross(f_p2_body);
     }
     // 0x10064490 uses the 3D speed and velocity in pass two, including
     // vertical motion and ticks without any wheel contact.
@@ -2802,7 +2810,7 @@ fn integrate_vehicle(
     // Retail DLL 0x10064190: player yaw stabiliser when all 4 wheel skid latches (+0x19a) are set
     // and speed > 8.1 m/s; linear in already-squared steer input with no reverse sign flip.
     if v.is_player && v.wheel_skidding.iter().all(|&s| s) && spd_mag > 8.1 {
-        let t = ((spd_mag - 8.1) / 5.3).clamp(0.0, 1.0);
+        let t = ((spd_mag - 8.1) / (13.4 - 8.1)).clamp(0.0, 1.0);
         let omega_body = rot_mat.transpose() * v.angular_velocity;
         let w_target = -std::f32::consts::PI * steer_curved;
         let w_goal = omega_body.y + (w_target - omega_body.y) * t;
@@ -3460,6 +3468,14 @@ mod tests {
     use super::*;
     use crate::FIXED_DT;
     use i82_formats::mrm::{MrmBounds, MrmTerrain, MrmTile};
+
+    #[test]
+    fn wave109_brake_and_corner_share_the_current_limit() {
+        assert_eq!(friction_circle(3., -4., 5.), (3., -4.));
+        assert_eq!(friction_circle(-6., 8., 5.), (-3., 4.));
+        assert_eq!(friction_circle(6., -8., 2.5), (1.5, -2.));
+        assert_eq!(friction_circle(0., 0., 0.), (0., 0.));
+    }
 
     #[test]
     fn wave108_static_damage_thresholds() {
@@ -4729,7 +4745,7 @@ mod tests {
         }
         println!("peak height step {max_step} plane error {max_error} speed drop {max_drop}");
         assert!(max_step < 0.11 && max_error < 0.0001 && max_drop < 0.9);
-        assert!((speed - 11.599204).abs() < 0.0001);
+        assert!((speed - 11.760683).abs() < 0.0001);
     }
 
     #[test]
@@ -4863,10 +4879,10 @@ mod tests {
         let a = Vec3::new(15.5, 9.99, 16.);
         let b = Vec3::new(16.5, 9.99, 16.);
         for (from, to) in [(a, b), (b, a)] {
-            let t = world.weapon_ray_fraction(from, to).unwrap();
+            let t = world.weapon_ray_fraction(from, to, 0).unwrap();
             assert!((t - 0.468).abs() < 0.0001);
             assert_eq!(
-                world.weapon_ray_fraction(from.with_y(10.01), to.with_y(10.01)),
+                world.weapon_ray_fraction(from.with_y(10.01), to.with_y(10.01), 0),
                 None
             );
         }

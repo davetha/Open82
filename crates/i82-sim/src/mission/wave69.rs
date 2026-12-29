@@ -484,8 +484,9 @@ fn wave69_distant_narrow_gap_and_closing_gate() {
             name: "Gate_Object".into(),
             position: gate,
             open_progress: 1.,
-            hold_timer: 60.,
-            trigger_radius: 0.1,
+            hold_timer: Some(60.),
+            model_file: String::new(),
+            animation_duration: 1. / 0.95,
             open_sound: String::new(),
             close_sound: String::new(),
             collider_idx: Some(0),
@@ -511,13 +512,13 @@ fn wave69_distant_narrow_gap_and_closing_gate() {
                 // threshold crosses while the walker straddles the panel.
                 assert!((ped.position.x - gate.x).abs() < 0.05);
                 closing = Some(t);
-                world.gates[0].hold_timer = 0.;
+                world.gates[0].hold_timer = Some(0.);
                 world.gates[0].open_progress = 0.525;
             }
             if closing.is_some_and(|c| t == c + 80) {
-                world.gates[0].hold_timer = 30.;
+                world.gates[0].hold_timer = Some(30.);
             }
-            world.step_gates_and_switches(&[], FIXED_DT);
+            world.step_gates_and_switches(FIXED_DT);
             let solid = world.mesh_colliders[0].active;
             if solid && !blocked {
                 let remaining = gate.z - ped.position.z;

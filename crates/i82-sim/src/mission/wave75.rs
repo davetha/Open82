@@ -288,9 +288,8 @@ fn wave75_gate_reversal() {
     const N: usize = 96;
     let (mut sim, gate, right, forward, uphill) = super::wave73::dual_gate();
     for leaf in &mut sim.world.gates {
-        leaf.hold_timer = 0.;
+        leaf.hold_timer = Some(0.);
         leaf.open_progress = 0.;
-        leaf.trigger_radius = 0.;
     }
     let rt = sim.mission_runtime.as_mut().unwrap();
     let walkers = std::array::from_fn::<_, N, _>(|j| {
@@ -321,7 +320,7 @@ fn wave75_gate_reversal() {
     for tick in 0..1200 {
         if tick == 120 || tick == 380 {
             for leaf in &mut sim.world.gates {
-                leaf.hold_timer = if tick == 120 { 0.85 } else { 12. };
+                leaf.hold_timer = Some(if tick == 120 { 0.85 } else { 12. });
             }
         }
         let dir = if (153..220).contains(&tick) { -1. } else { 1. };
@@ -618,7 +617,7 @@ fn wave75_delayed_splash() {
             hits,
             [
                 (sim.vehicles[0].id, 2600.),
-                (sim.vehicles[player].id, 1525.44),
+                (sim.vehicles[player].id, 1309.9302),
                 (sim.vehicles[0].id, 1788.8889)
             ]
         );

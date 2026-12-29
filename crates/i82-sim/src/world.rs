@@ -168,8 +168,10 @@ pub struct GateInstance {
     pub name: String,
     pub position: Vec3,
     pub open_progress: f32,
-    pub hold_timer: f32,
-    pub trigger_radius: f32,
+    /// A duration can be supplied by a scenario. Retail gate state latches.
+    pub hold_timer: Option<f32>,
+    pub animation_duration: f32,
+    pub model_file: String,
     pub open_sound: String,
     pub close_sound: String,
     pub collider_idx: Option<usize>,
@@ -180,8 +182,9 @@ pub struct GateInstance {
 pub struct SwitchInstance {
     pub prop_id: u32,
     pub position: Vec3,
-    pub radius: f32,
-    pub cooldown: f32,
+    pub name: String,
+    pub forward: Vec3,
+    pub is_open_state: bool,
     pub sound: String,
 }
 
@@ -394,6 +397,7 @@ pub struct SimWorld {
     pub radar_map: Option<MapRadarDef>,
     pub nav_mesh: Option<AimNavMesh>,
     pub box_colliders: Vec<SolidBoxCollider>,
+    tower_effects: BTreeMap<u32, Vec3>,
     pub(crate) breakable_boxes: BTreeMap<u32, Vec<SolidBoxCollider>>,
     pub(crate) bunker_colliders: BTreeMap<u32, SolidBoxCollider>,
     pub mesh_colliders: Vec<MeshCollider>,
@@ -703,6 +707,7 @@ impl SimWorld {
         let mut sbx_cache: HashMap<String, Option<SbxModel>> = HashMap::new();
 
         let mut box_colliders = Vec::new();
+        let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
         let mut bunker_colliders = BTreeMap::new();
         let mut mesh_colliders = Vec::new();
@@ -812,17 +817,23 @@ impl SimWorld {
                 });
             }
 
-            if stf_def.class == ObjectClass::Switch || file_low.contains("stsw") {
+            if stf_def.class == ObjectClass::Switch {
                 switches.push(SwitchInstance {
                     prop_id: placement_idx as u32,
                     position: pos,
-                    radius: stf_def.trigger_radius.unwrap_or(6.5).max(5.0),
-                    cooldown: 0.0,
+                    name: placement.name.clone(),
+                    forward: rot * Vec3::Z,
+                    is_open_state: false,
                     sound: stf_def
                         .open_sound
                         .clone()
                         .unwrap_or_else(|| "bswitchn.wav".to_string()),
                 });
+            }
+
+            if file_low == "aaeptwr1.stf" {
+                let y = terrain.sample_height(pos.x, pos.z).unwrap_or_default() + 10.;
+                tower_effects.insert(placement_idx as u32, pos.with_y(y));
             }
 
             if stf_def.window || stf_def.breakaway {
@@ -885,6 +896,42 @@ impl SimWorld {
                 || (stf_def.class == ObjectClass::Gate
                     && !stf_def.driveable
                     && !file_low.contains("mldpt"));
+            // 0x10087770 selects clip 0, flag 8 for reverse playback.
+            let gate = |position, collider_idx| {
+                let animation_duration = model
+                    .nodes
+                    .iter()
+                    .flat_map(|n| &n.animations)
+                    .filter_map(|a| match a {
+                        SbxNodeAnim::Transform {
+                            id: 0, duration, ..
+                        }
+                        | SbxNodeAnim::VertexMorph {
+                            id: 0, duration, ..
+                        } => Some(*duration),
+                        _ => None,
+                    })
+                    .fold(0., f32::max);
+                GateInstance {
+                    prop_id: placement_idx as u32,
+                    name: placement.name.clone(),
+                    model_file: file_low.clone(),
+                    position,
+                    animation_duration,
+                    open_progress: 0.,
+                    hold_timer: None,
+                    open_sound: stf_def
+                        .open_sound
+                        .clone()
+                        .unwrap_or_else(|| "bdoor49o.wav".to_string()),
+                    close_sound: stf_def
+                        .close_sound
+                        .clone()
+                        .unwrap_or_else(|| "bdoor49c.wav".to_string()),
+                    collider_idx,
+                    is_open_state: false,
+                }
+            };
             let is_support = stf_def.driveable
                 || stf_def.class == ObjectClass::CtfBase
                 || file_low.contains("ramp")
@@ -943,16 +990,14 @@ impl SimWorld {
                     mesh_colliders.push(mc);
                 }
                 let mut leaf_idx = None;
-                let mut gate_trigger_pos = pos;
                 if let Some(mc) = leaf_mc {
-                    gate_trigger_pos = mc.center;
                     leaf_idx = Some(mesh_colliders.len());
                     mesh_colliders.push(mc);
                 }
                 let added_collider_idx = leaf_idx.or(static_idx);
 
                 if stf_def.destructible || stf_def.explodes {
-                    let max_hp = stf_def.hit_points.unwrap_or(5000.0).max(200.0);
+                    let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
                     let default_snd = if stf_def.explodes {
                         "btowfall.wav"
                     } else {
@@ -981,24 +1026,7 @@ impl SimWorld {
                     });
                 }
                 if is_gate {
-                    gates.push(GateInstance {
-                        prop_id: placement_idx as u32,
-                        name: file_low.clone(),
-                        position: gate_trigger_pos,
-                        open_progress: 0.0,
-                        hold_timer: 0.0,
-                        trigger_radius: stf_def.trigger_radius.unwrap_or(24.0).max(22.0),
-                        open_sound: stf_def
-                            .open_sound
-                            .clone()
-                            .unwrap_or_else(|| "bdoor49o.wav".to_string()),
-                        close_sound: stf_def
-                            .close_sound
-                            .clone()
-                            .unwrap_or_else(|| "bdoor49c.wav".to_string()),
-                        collider_idx: added_collider_idx,
-                        is_open_state: false,
-                    });
+                    gates.push(gate(pos, added_collider_idx));
                 }
                 continue;
             }
@@ -1015,7 +1043,7 @@ impl SimWorld {
                 let world_center = pos + rot * local_center;
                 let bounding_radius_xz =
                     (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 1.0;
-                let max_hp = stf_def.hit_points.unwrap_or(5000.0).max(200.0);
+                let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
                 let default_snd = if stf_def.explodes {
                     "btowfall.wav"
                 } else {
@@ -1045,24 +1073,7 @@ impl SimWorld {
             }
 
             if is_gate {
-                gates.push(GateInstance {
-                    prop_id: placement_idx as u32,
-                    name: file_low.clone(),
-                    position: pos,
-                    open_progress: 0.0,
-                    hold_timer: 0.0,
-                    trigger_radius: stf_def.trigger_radius.unwrap_or(18.0).max(14.0),
-                    open_sound: stf_def
-                        .open_sound
-                        .clone()
-                        .unwrap_or_else(|| "bdoor49o.wav".to_string()),
-                    close_sound: stf_def
-                        .close_sound
-                        .clone()
-                        .unwrap_or_else(|| "bdoor49c.wav".to_string()),
-                    collider_idx: None,
-                    is_open_state: false,
-                });
+                gates.push(gate(pos, None));
             }
 
             let destination = if stf_def.destructible || stf_def.explodes {
@@ -1173,6 +1184,7 @@ impl SimWorld {
             radar_map,
             nav_mesh,
             box_colliders,
+            tower_effects,
             breakable_boxes,
             bunker_colliders,
             mesh_colliders,
@@ -1546,9 +1558,22 @@ impl SimWorld {
     // 0x100ea910 mode 2. A finite segment can cross a thin wall,
     // hit the underside of a bridge or start inside a solid.
     pub(crate) fn solid_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        self.solid_ray_except(from, to, None)
+    }
+
+    fn solid_ray_except(&self, from: Vec3, to: Vec3, owner: Option<u32>) -> Option<f32> {
         let delta = to - from;
         let mut first = f32::INFINITY;
-        for b in self.solid_boxes() {
+        for b in self
+            .box_colliders
+            .iter()
+            .chain(self.breakable_boxes.values().flatten())
+            .chain(
+                self.bunker_colliders
+                    .iter()
+                    .filter_map(|(&id, b)| (Some(id) != owner).then_some(b)),
+            )
+        {
             if let Some((lo, hi)) = box_interval(
                 b.inv_rotation * (from - b.center),
                 b.inv_rotation * delta,
@@ -1592,8 +1617,8 @@ impl SimWorld {
         first.is_finite().then_some(first)
     }
 
-    pub(crate) fn weapon_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        let mut first = self.solid_ray_fraction(from, to);
+    pub(crate) fn weapon_ray_fraction(&self, from: Vec3, to: Vec3, owner: u32) -> Option<f32> {
+        let mut first = self.solid_ray_except(from, to, Some(owner));
         let delta = to - from;
         if let Some(p) = self.breakaway_hit(from, to) {
             let t = (p - from).dot(delta) / delta.length_squared().max(f32::EPSILON);
@@ -2046,6 +2071,18 @@ impl SimWorld {
             position: prop.center,
             sound: prop.sound.clone(),
         });
+        // 0x100b24d2..0x100b25ff passes zero damage to the explosion
+        // constructor. Keep the effect separate from weapon blast damage.
+        if prop.explodes {
+            events.push(crate::SimEvent::Explosion {
+                position: self
+                    .tower_effects
+                    .get(&prop.prop_id)
+                    .copied()
+                    .unwrap_or(prop.center),
+                radius: 0.,
+            });
+        }
         Some(prop)
     }
 
@@ -2202,10 +2239,12 @@ impl SimWorld {
             let probe = crate::weapons::PROJECTILE_RADIUS;
             let distance = self.prop_distance(prop, pos, splash_radius.max(probe));
             let amount = if distance <= probe {
-                damage.max(40.)
+                damage
             } else {
                 damage * crate::weapons::quadratic_splash_falloff(distance, splash_radius)
             };
+            // 0x100794ed adds 1.5 * 2^52 before the integer dispatch.
+            let amount = amount.round_ties_even();
             if amount <= 0. {
                 continue;
             }
@@ -2218,69 +2257,57 @@ impl SimWorld {
         broken
     }
 
-    /// Exact DLL 0x1009a4a0 / 0x1009a712 (S1): on-foot pedestrian only, within 2.0 m
-    /// (`dist_sq < 4.0`) and facing the switch (`ped_forward.dot(to_switch) > 0.5`).
+    // 0x1009a712 compares the two actor axes, even at the same position.
     pub fn activate_switch_near(
         &mut self,
         ped_pos: Vec3,
         ped_forward: Vec3,
     ) -> Vec<(String, Vec3)> {
-        let mut sound_events = Vec::new();
-        let mut triggered_positions = Vec::new();
-        let fwd_xz = Vec3::new(ped_forward.x, 0.0, ped_forward.z).normalize_or(Vec3::Z);
-        for sw in &mut self.switches {
-            if sw.cooldown <= 0.0 {
-                let to_sw = sw.position - ped_pos;
-                let dist_sq_3d = to_sw.length_squared();
-                let dist_sq_xz = to_sw.x * to_sw.x + to_sw.z * to_sw.z;
-                if dist_sq_3d < 4.0 || (dist_sq_xz < 4.0 && to_sw.y.abs() < 2.2) {
-                    let facing_ok = if dist_sq_xz < 0.04 {
-                        true
-                    } else {
-                        let dir_xz = Vec3::new(to_sw.x, 0.0, to_sw.z) / dist_sq_xz.sqrt();
-                        fwd_xz.dot(dir_xz) > 0.5
-                    };
-                    if facing_ok {
-                        sw.cooldown = 3.0;
-                        sound_events.push((sw.sound.clone(), sw.position));
-                        triggered_positions.push(sw.position);
-                    }
-                }
-            }
+        let Some(sw) = self.switches.iter_mut().find(|sw| {
+            sw.position.distance_squared(ped_pos) < 4. && ped_forward.dot(sw.forward) < -0.5
+        }) else {
+            return vec![];
+        };
+        sw.is_open_state = !sw.is_open_state;
+        vec![(sw.sound.clone(), sw.position)]
+    }
+
+    // triggerGate and isOpen dispatch on the named placement. Linking
+    // a switch to one or more gates is done in SLC (e.g. t23).
+    pub(crate) fn trigger_gate(&mut self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
         }
-        if triggered_positions.is_empty() {
-            return sound_events;
+        if let Some(g) = self
+            .gates
+            .iter_mut()
+            .find(|g| g.name.eq_ignore_ascii_case(name))
+        {
+            g.is_open_state = !g.is_open_state;
+            g.hold_timer = None;
+            true
+        } else if let Some(sw) = self
+            .switches
+            .iter_mut()
+            .find(|sw| sw.name.eq_ignore_ascii_case(name))
+        {
+            sw.is_open_state = !sw.is_open_state;
+            true
+        } else {
+            false
         }
-        let mut remote_gates: Vec<usize> = Vec::new();
-        for sp in &triggered_positions {
-            let any_local = self
+    }
+
+    pub(crate) fn is_open(&self, name: &str) -> bool {
+        !name.is_empty()
+            && (self
                 .gates
                 .iter()
-                .any(|g| sp.distance_squared(g.position) <= 120.0 * 120.0);
-            if !any_local
-                && let Some((best_idx, _)) =
-                    self.gates.iter().enumerate().min_by(|(_, a), (_, b)| {
-                        sp.distance_squared(a.position)
-                            .total_cmp(&sp.distance_squared(b.position))
-                    })
-            {
-                remote_gates.push(best_idx);
-            }
-        }
-        for (gate_idx, gate) in self.gates.iter_mut().enumerate() {
-            let hit = triggered_positions
-                .iter()
-                .any(|sp| sp.distance_squared(gate.position) <= 120.0 * 120.0)
-                || remote_gates.contains(&gate_idx);
-            if hit {
-                gate.hold_timer = 6.0;
-                if !gate.is_open_state {
-                    gate.is_open_state = true;
-                    sound_events.push((gate.open_sound.clone(), gate.position));
-                }
-            }
-        }
-        sound_events
+                .any(|g| g.is_open_state && g.name.eq_ignore_ascii_case(name))
+                || self
+                    .switches
+                    .iter()
+                    .any(|s| s.is_open_state && s.name.eq_ignore_ascii_case(name)))
     }
 
     /// Supply the start poses of moving wall corners for this sample. Index
@@ -2327,31 +2354,16 @@ impl SimWorld {
         );
     }
 
-    pub fn step_gates_and_switches(
-        &mut self,
-        actor_positions: &[Vec3],
-        dt: f32,
-    ) -> Vec<(String, Vec3)> {
+    pub fn step_gates_and_switches(&mut self, dt: f32) -> Vec<(String, Vec3)> {
         self.wall_sweeps.clear();
         let mut sound_events = Vec::new();
-
-        for sw in &mut self.switches {
-            sw.cooldown = (sw.cooldown - dt).max(0.0);
-        }
-
         for gate in &mut self.gates {
-            let near_actor = actor_positions.iter().any(|p| {
-                let d = *p - gate.position;
-                d.x * d.x + d.z * d.z <= gate.trigger_radius * gate.trigger_radius
-                    && d.y.abs() < 12.0
-            });
-            if near_actor {
-                gate.hold_timer = 4.5;
+            let want_open = if let Some(timer) = &mut gate.hold_timer {
+                *timer = (*timer - dt).max(0.);
+                *timer > 0.
             } else {
-                gate.hold_timer = (gate.hold_timer - dt).max(0.0);
-            }
-
-            let want_open = gate.hold_timer > 0.0;
+                gate.is_open_state
+            };
             if want_open && !gate.is_open_state {
                 gate.is_open_state = true;
                 sound_events.push((gate.open_sound.clone(), gate.position));
@@ -2360,11 +2372,15 @@ impl SimWorld {
                 sound_events.push((gate.close_sound.clone(), gate.position));
             }
 
-            let speed = 0.95;
-            if want_open {
-                gate.open_progress = (gate.open_progress + speed * dt).min(1.0);
+            let advance = if gate.animation_duration > 0. {
+                dt / gate.animation_duration
             } else {
-                gate.open_progress = (gate.open_progress - speed * dt).max(0.0);
+                1.
+            };
+            if want_open {
+                gate.open_progress = (gate.open_progress + advance).min(1.0);
+            } else {
+                gate.open_progress = (gate.open_progress - advance).max(0.0);
             }
 
             if let Some(ci) = gate.collider_idx

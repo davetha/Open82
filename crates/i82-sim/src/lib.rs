@@ -2123,6 +2123,7 @@ impl SimSession {
             target_vehicle_id: local_target,
             cosmetic: true,
             from_handgun: false,
+            flight: Default::default(),
         });
         self.events.push(SimEvent::WeaponFired {
             vehicle_id: owner_vehicle_id,
@@ -3149,35 +3150,25 @@ impl SimSession {
                     let shooter = &vehicles_snapshot[vi];
                     let nearest_enemy = bot_targets[vi];
 
-                    // B5: per-bot realistic 2.0s / 300m / cone missile lock-on instead of instant lock
-                    let lock_rate = match self.ai_skill {
-                        AiSkill::Easy => 0.30,
-                        AiSkill::Medium | AiSkill::Hard => 0.50,
-                    };
-                    if let Some(enemy) = nearest_enemy {
-                        if self.vehicle_weapons[vi]
+                    let seeker = nearest_enemy.and_then(|enemy| {
+                        self.vehicle_weapons[vi]
                             .iter()
-                            .any(|slot| slot.can_lock(shooter, enemy))
-                        {
-                            if self.vehicles[vi].bot_lock_target == Some(enemy.id) {
-                                self.vehicles[vi].bot_lock_progress =
-                                    (self.vehicles[vi].bot_lock_progress + dt * lock_rate).min(1.0);
-                            } else {
-                                self.vehicles[vi].bot_lock_target = Some(enemy.id);
-                                self.vehicles[vi].bot_lock_progress = dt * lock_rate;
-                            }
-                        } else {
-                            self.vehicles[vi].bot_lock_progress = 0.0;
-                        }
-                    } else {
-                        self.vehicles[vi].bot_lock_target = None;
-                        self.vehicles[vi].bot_lock_progress = 0.0;
+                            .find(|slot| slot.ammo != 0 && slot.can_lock(shooter, enemy))
+                            .map(|slot| slot.class)
+                    });
+                    let bot = &mut self.vehicles[vi];
+                    let target = nearest_enemy.map(|e| e.id);
+                    if seeker != bot.bot_seeker || target != bot.bot_lock_target {
+                        bot.bot_lock_progress = 0.;
                     }
-                    let bot_missile_locked = self.vehicles[vi].bot_lock_progress >= 1.0
-                        && self.vehicles[vi].bot_lock_target == nearest_enemy.map(|e| e.id);
-
+                    bot.bot_seeker = seeker;
+                    bot.bot_lock_target = target;
+                    if seeker.is_some() {
+                        bot.bot_lock_progress = (bot.bot_lock_progress + dt * 0.5).min(1.);
+                    }
+                    let locked = bot.bot_lock_progress >= 1.;
                     if let Some(enemy) = nearest_enemy {
-                        self.fire_bot_weapons(vi, enemy, *b_in, bot_missile_locked);
+                        self.fire_bot_weapons(vi, enemy, *b_in, locked);
                     }
 
                     // Bot specials: Fire-X when burning, NO2 on long straightaways
@@ -3483,24 +3474,8 @@ impl SimSession {
             );
         }
 
-        // W2: only include pedestrian position in gate actor list when player is actually on foot
-        let mut actor_positions: Vec<Vec3> = self
-            .vehicles
-            .iter()
-            .filter(|v| v.is_active())
-            .map(|v| v.position)
-            .collect();
-        if self.player_control == ControlMode::OnFoot {
-            actor_positions.push(self.pedestrian.position);
-        }
-        if let Some(rt) = &self.mission_runtime {
-            actor_positions.extend(rt.pedestrian_positions());
-        }
-        for rp in &self.remote_pedestrians {
-            actor_positions.push(rp.position);
-        }
         let gate_revision = self.world.gate_revision;
-        for (sound, position) in self.world.step_gates_and_switches(&actor_positions, dt) {
+        for (sound, position) in self.world.step_gates_and_switches(dt) {
             self.events.push(SimEvent::GateSound { sound, position });
         }
 
@@ -3523,79 +3498,78 @@ impl SimSession {
         // These visual explosions have already dealt direct damage, or
         // belong to a cosmetic replay. Never feed them back into local splash.
         let mut visual_explosions = Vec::new();
-        let mut exploded_props = Vec::new();
         let mut ped_dmg_total = 0.0_f32;
         let mut ped_last_attacker: Option<u32> = None;
         let local_vid_for_ped = self.vehicles.first().map(|v| v.id).unwrap_or(1);
         // Sweep pedestrians before world contact for each shot, preserving
         // projectile order even for a blast that hits a pedestrian first.
-        let pedestrian_hit =
-            |shot: &Projectile, beam_end: Option<Vec3>, events: &mut Vec<SimEvent>| {
-                if shot.class == WeaponClass::OrbitalUplink {
-                    // Only the timed blast damages a pedestrian.
-                    return None;
+        let pedestrian_hit = |shot: &Projectile,
+                              p_start: Vec3,
+                              beam_end: Option<Vec3>,
+                              events: &mut Vec<SimEvent>| {
+            if shot.class == WeaponClass::OrbitalUplink {
+                // Only the timed blast damages a pedestrian.
+                return None;
+            }
+            let p_end = beam_end.unwrap_or_else(|| shot.position_after(dt));
+            let seg = p_end - p_start;
+            let seg_len_sq = seg.length_squared();
+            let closest_on_seg = |target: Vec3| -> Vec3 {
+                if seg_len_sq < 1e-6 {
+                    p_start
+                } else {
+                    let t = ((target - p_start).dot(seg) / seg_len_sq).clamp(0.0, 1.0);
+                    p_start + seg * t
                 }
-                let p_start = shot.position;
-                let p_end = beam_end.unwrap_or_else(|| shot.position_after(dt));
-                let seg = p_end - p_start;
-                let seg_len_sq = seg.length_squared();
-                let closest_on_seg = |target: Vec3| -> Vec3 {
-                    if seg_len_sq < 1e-6 {
-                        p_start
-                    } else {
-                        let t = ((target - p_start).dot(seg) / seg_len_sq).clamp(0.0, 1.0);
-                        p_start + seg * t
-                    }
-                };
-                let p_owner = shot.owner_vehicle_id;
-                let p_dmg = shot.damage;
-                let p_class = shot.class;
-                let p_cosmetic = shot.cosmetic;
-                let mut hit_ped = None;
+            };
+            let p_owner = shot.owner_vehicle_id;
+            let p_dmg = shot.damage;
+            let p_class = shot.class;
+            let p_cosmetic = shot.cosmetic;
+            let mut hit_ped = None;
 
-                if self.player_control == ControlMode::OnFoot
-                    && self.pedestrian.health > 0.0
-                    && p_owner != local_vid_for_ped
-                {
-                    let center = self.pedestrian.position + Vec3::Y * 0.95;
+            if self.player_control == ControlMode::OnFoot
+                && self.pedestrian.health > 0.0
+                && p_owner != local_vid_for_ped
+            {
+                let center = self.pedestrian.position + Vec3::Y * 0.95;
+                let contact = closest_on_seg(center);
+                if contact.distance_squared(center) <= 1.15 * 1.15 {
+                    hit_ped = Some(contact);
+                    if !p_cosmetic {
+                        ped_dmg_total += ped_hit(p_dmg);
+                        ped_last_attacker = Some(p_owner);
+                    }
+                }
+            }
+            let hit_local = hit_ped.is_some();
+            if !hit_local && !p_cosmetic {
+                for rp in &self.remote_pedestrians {
+                    if rp.peer_id == p_owner {
+                        continue;
+                    }
+                    let center = rp.position + Vec3::Y * 0.95;
                     let contact = closest_on_seg(center);
                     if contact.distance_squared(center) <= 1.15 * 1.15 {
                         hit_ped = Some(contact);
-                        if !p_cosmetic {
-                            ped_dmg_total += ped_hit(p_dmg);
-                            ped_last_attacker = Some(p_owner);
-                        }
+                        events.push(SimEvent::VehicleHit {
+                            target_id: rp.peer_id,
+                            attacker_id: p_owner,
+                            damage: p_dmg,
+                            position: center,
+                            weapon_class: p_class,
+                        });
+                        break;
                     }
                 }
-                let hit_local = hit_ped.is_some();
-                if !hit_local && !p_cosmetic {
-                    for rp in &self.remote_pedestrians {
-                        if rp.peer_id == p_owner {
-                            continue;
-                        }
-                        let center = rp.position + Vec3::Y * 0.95;
-                        let contact = closest_on_seg(center);
-                        if contact.distance_squared(center) <= 1.15 * 1.15 {
-                            hit_ped = Some(contact);
-                            events.push(SimEvent::VehicleHit {
-                                target_id: rp.peer_id,
-                                attacker_id: p_owner,
-                                damage: p_dmg,
-                                position: center,
-                                weapon_class: p_class,
-                            });
-                            break;
-                        }
-                    }
-                }
-                hit_ped.map(|position| (position, hit_local))
-            };
+            }
+            hit_ped.map(|position| (position, hit_local))
+        };
         weapons::step_with_decoys(
             dt,
             weapons::ProjectileWorld::Live {
                 world: &mut self.world,
                 mission: self.mission_runtime.as_mut(),
-                exploded: &mut exploded_props,
                 user_scripted: self.pedestrian.script_controlled,
                 emitters: &mut self.emitters,
             },
@@ -3609,24 +3583,6 @@ impl SimSession {
             &mut visual_explosions,
             &mut blasts,
         );
-        for blast_pos in exploded_props {
-            let blast_r = 18.0_f32;
-            self.events.push(SimEvent::Explosion {
-                position: blast_pos,
-                radius: blast_r,
-            });
-            for veh in &mut self.vehicles {
-                if !veh.is_active() {
-                    continue;
-                }
-                let d = veh.position.distance(blast_pos);
-                if d < blast_r {
-                    let frac = weapons::quadratic_splash_falloff(d, blast_r);
-                    veh.apply_actor_damage(1800.0 * frac, 1);
-                }
-            }
-        }
-
         let mut respawn_on_foot = false;
         let mut foot_death = None;
         // Pedestrian vulnerability: enemy vehicle ram (PED_RAM), explosions, fire patches & proximity mines
@@ -3646,7 +3602,7 @@ impl SimSession {
                 };
                 let source = blasts.iter().find(|b| b.event == index);
                 let distance = ped_pos.distance(epos);
-                if distance > erad {
+                if erad <= 0. || distance > erad {
                     continue;
                 }
                 let (raw, scripted) = if let Some(b) = source {
@@ -3991,16 +3947,11 @@ impl SimSession {
         // and shields do NOT block lock progress (instead setting shielded=true to show targshld.tga at p=1).
         let selected = self.vehicle_weapons[pidx].get(self.selected_weapon);
         let seeker = selected.and_then(WeaponSlot::seeker);
-        if self.lock_seeker != seeker {
+        if self.lock_seeker.map(|s| s.0) != seeker.map(|s| s.0) {
             self.target_lock.lock_progress = 0.0;
-            self.lock_seeker = seeker;
         }
-        let shield_blocked = tgt.threats.magma_beacon_timer <= 0.0
-            && selected.is_some_and(|w| match w.class {
-                WeaponClass::IrMissile => tgt.spec.shields.heat_shield,
-                WeaponClass::RadarMissile => tgt.spec.shields.radar_shield,
-                _ => false,
-            });
+        self.lock_seeker = seeker;
+        let shield_blocked = selected.is_some_and(|w| w.shielded(tgt));
 
         if selected.is_some_and(|w| w.can_lock(pv, tgt)) {
             self.target_lock.lock_progress = (self.target_lock.lock_progress + dt * 0.5).min(1.0);
@@ -4323,15 +4274,7 @@ impl SimSession {
         else {
             return;
         };
-        let Some(b) = self.world.break_prop(i, Vec3::ZERO, &mut self.events) else {
-            return;
-        };
-        if b.explodes {
-            self.events.push(SimEvent::Explosion {
-                position: b.center,
-                radius: 9.0,
-            });
-        }
+        self.world.break_prop(i, Vec3::ZERO, &mut self.events);
     }
 
     fn recent_mission_attacks(&self) -> Vec<(String, String, bool)> {
@@ -4510,11 +4453,8 @@ impl SimSession {
                     self.events.push(SimEvent::MissionVo { clip });
                 }
                 MissionAction::TriggerGate { name } => {
-                    for g in &mut self.world.gates {
-                        if g.name.eq_ignore_ascii_case(&name) {
-                            g.hold_timer = g.hold_timer.max(6.0);
-                        }
-                    }
+                    // The script issues any positional sound separately via objFrom.
+                    self.world.trigger_gate(&name);
                 }
                 MissionAction::DestroyActor { name } => {
                     for v in &mut self.vehicles {
@@ -6073,6 +6013,7 @@ mod tests {
             target_vehicle_id: Some(sim.vehicles[1].id),
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         });
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert_eq!(
@@ -6100,6 +6041,7 @@ mod tests {
             target_vehicle_id: Some(sim.vehicles[1].id),
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         });
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert_eq!(
@@ -6128,6 +6070,7 @@ mod tests {
             target_vehicle_id: None,
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         });
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert!(
@@ -7567,8 +7510,8 @@ mod tests {
             // Move parked car out of enter range so pressing [X] while facing away doesn't re-enter it
             m04.vehicles[0].position = sw.position + Vec3::new(30.0, 0.0, 0.0);
             // Position ped 1.2 m away facing AWAY -> must not flip
-            m04.pedestrian.position = sw.position + Vec3::new(1.2, 0.0, 0.0);
-            m04.pedestrian.yaw = std::f32::consts::FRAC_PI_2; // +X (away from switch at -X)
+            m04.pedestrian.position = sw.position + sw.forward * 1.2;
+            m04.pedestrian.yaw = sw.forward.x.atan2(sw.forward.z);
             let away_evs = m04.step(FIXED_DT, &press_x);
             assert!(
                 !away_evs
@@ -7576,8 +7519,8 @@ mod tests {
                     .any(|e| matches!(e, SimEvent::GateSound { sound, .. } if sound == &sw.sound)),
                 "S1: on-foot ped facing away from switch must NOT flip it"
             );
-            // Turn ped to face the switch (-X) within 2 m -> MUST flip
-            m04.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
+            // Turn ped to face the switch within 2 m -> MUST flip
+            m04.pedestrian.yaw += std::f32::consts::PI;
             let face_evs = m04.step(FIXED_DT, &press_x);
             assert!(
                 face_evs
@@ -7591,11 +7534,11 @@ mod tests {
             m04.player_control = ControlMode::InVehicle(m04.vehicles[0].id);
             m04.pedestrian.position = gate.position;
             m04.vehicles[0].position = gate.position + Vec3::new(200.0, 0.0, 0.0);
-            m04.world.gates[0].hold_timer = 0.0;
+            m04.world.gates[0].hold_timer = None;
             m04.world.gates[0].is_open_state = false;
             m04.step(FIXED_DT, &PlayerCommand::default());
             assert_eq!(
-                m04.world.gates[0].hold_timer, 0.0,
+                m04.world.gates[0].hold_timer, None,
                 "W2: stale pedestrian position while InVehicle must not hold gate open"
             );
         }
@@ -8190,6 +8133,7 @@ mod tests {
             target_vehicle_id: Some(sim.vehicles[0].id),
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         });
         let armor_before_decoy = sim.vehicles[0].armor;
         let decoy_evs = sim.step(FIXED_DT, &PlayerCommand::default());
@@ -8509,6 +8453,7 @@ mod tests {
             target_vehicle_id: None,
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         });
         m01.step(FIXED_DT, &PlayerCommand::default());
         assert!(
@@ -9755,13 +9700,13 @@ mod tests {
             .world
             .gates
             .iter()
-            .position(|g| g.name.contains("aaedrjp1"))
+            .position(|g| g.model_file.contains("aaedrjp1"))
             .expect("a01 must register aaedrjp1 as an interactive GateInstance");
-        let gate_pos = a01.world.gates[gate_idx].position;
         let door_ci = a01.world.gates[gate_idx]
             .collider_idx
             .expect("aaedrjp1 gate must link to its moving door-leaf collider");
 
+        let gate_pos = a01.world.mesh_colliders[door_ci].center;
         // Static side jump ramps must be in a separate permanent collider from the door leaves
         let ramp_mc = a01
             .world
@@ -9780,15 +9725,19 @@ mod tests {
             "aaedrjp1 door leaves must start solid when closed"
         );
 
-        // Approach the gate: door opens and door-leaf collider deactivates while ramps stay solid
+        // Approach alone cannot start clip 0. The arena script names Gate1.
+        a01.vehicles[0].position = gate_pos;
+        a01.world.step_gates_and_switches(FIXED_DT);
+        assert_eq!(a01.world.gates[gate_idx].open_progress, 0.);
+        assert!(a01.world.trigger_gate("Gate1"));
         for _ in 0..80 {
-            a01.world.step_gates_and_switches(&[gate_pos], FIXED_DT);
+            a01.world.step_gates_and_switches(FIXED_DT);
         }
-        assert!(
-            a01.world.gates[gate_idx].open_progress > 0.75,
-            "aaedrjp1 gate must open when approached, got {:.2}",
-            a01.world.gates[gate_idx].open_progress
-        );
+        assert!((a01.world.gates[gate_idx].open_progress - 0.5).abs() < 1e-5);
+        for _ in 0..80 {
+            a01.world.step_gates_and_switches(FIXED_DT);
+        }
+        assert!(a01.world.gates[gate_idx].open_progress > 0.999);
         assert!(
             !a01.world.mesh_colliders[door_ci].active,
             "open aaedrjp1 door-leaf collider must deactivate so cars drive cleanly through"
@@ -9817,11 +9766,17 @@ mod tests {
         // 2. m03.msa driveable mall doors (a_mldpd1) must also register as animated gates
         if let Some(m03) = load_test_session_mode("m03", GameMode::KillFest, false) {
             assert!(
-                m03.world.gates.iter().any(|g| g.name.contains("a_mldpd1")),
+                m03.world
+                    .gates
+                    .iter()
+                    .any(|g| g.model_file.contains("a_mldpd1")),
                 "m03 must register a_mldpd1 doors as interactive gates"
             );
             assert!(
-                !m03.world.gates.iter().any(|g| g.name.contains("a_mldpt3")),
+                !m03.world
+                    .gates
+                    .iter()
+                    .any(|g| g.model_file.contains("a_mldpt3")),
                 "m03 static department-store building a_mldpt3 must not lift as a gate"
             );
         }
@@ -10753,6 +10708,8 @@ Springs = 0
         assert!(radar.can_lock(&sim.vehicles[0], &target));
         assert!(!rear.can_lock(&sim.vehicles[0], &target));
         target.position = start - Vec3::Z * 300.0;
+        assert!(!rear.can_lock(&sim.vehicles[0], &target));
+        target.position.z += 0.01;
         assert!(rear.can_lock(&sim.vehicles[0], &target));
         target.position = start + Vec3::Z * 100.0;
         sim.vehicles[1] = target.clone();
@@ -10780,6 +10737,7 @@ Springs = 0
             target_vehicle_id: Some(vehicles[0].id),
             cosmetic: false,
             from_handgun: false,
+            flight: Default::default(),
         };
         for is_flare in [true, false] {
             let mut d = CountermeasureDecoy::launch(

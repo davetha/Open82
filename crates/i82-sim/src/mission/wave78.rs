@@ -34,8 +34,7 @@ fn wave78_chain_under_leaf() {
         let mut gate = dual_gate().0.world.gates.remove(0);
         gate.collider_idx = Some(2);
         gate.position = BASE + Vec3::X * 1.5;
-        gate.trigger_radius = 0.;
-        gate.hold_timer = 0.;
+        gate.hold_timer = Some(0.);
         gate.open_progress = 0.42;
         sim.world.gates.push(gate);
         sim.vehicles[0].reset_at(BASE, Quat::IDENTITY);
@@ -234,7 +233,7 @@ fn wave84_jamb_and_tip() {
 fn stagger_closure(world: &mut crate::world::SimWorld, first: usize) {
     for (g, leaf) in world.gates.iter_mut().enumerate() {
         leaf.open_progress = 0.4 + (if first == g { 0.5 } else { 1.5 }) * 0.95 * FIXED_DT;
-        leaf.hold_timer = 0.;
+        leaf.hold_timer = Some(0.);
         world.mesh_colliders[g + 1].active = false;
     }
 }
@@ -283,7 +282,7 @@ fn wave85_narrow_jamb_strides() {
                 for first in 0..2 {
                     stagger_closure(world, first);
                     if first != g {
-                        world.step_gates_and_switches(&[], FIXED_DT);
+                        world.step_gates_and_switches(FIXED_DT);
                         assert!(world.mesh_colliders[first + 1].active);
                         assert!(!world.mesh_colliders[g + 1].active);
                     }
@@ -304,7 +303,7 @@ fn wave85_narrow_jamb_strides() {
                         }
                     });
                     for tick in 0..STRIDES {
-                        world.step_gates_and_switches(&[], FIXED_DT);
+                        world.step_gates_and_switches(FIXED_DT);
                         assert!(world.mesh_colliders[g + 1].active);
                         assert_eq!(world.mesh_colliders[2 - g].active, first != g || tick > 0);
                         for (k, p) in walkers.iter_mut().enumerate() {
@@ -557,7 +556,7 @@ fn passage(gate: Vec3, gaps: &[f32], gait: Gait, phase: Option<usize>) {
                 for first in 0..2 {
                     stagger_closure(world, first);
                     for _ in 0..2 {
-                        world.step_gates_and_switches(&[], FIXED_DT);
+                        world.step_gates_and_switches(FIXED_DT);
                     }
                     assert!(world.mesh_colliders[1..3].iter().all(|m| m.active));
                     for (i, outward) in [-1., 1.].into_iter().enumerate() {
@@ -628,7 +627,7 @@ fn passage(gate: Vec3, gaps: &[f32], gait: Gait, phase: Option<usize>) {
                                 {
                                     let prior = tips;
                                     if moving && (reversing || tick < 6) {
-                                        world.step_gates_and_switches(&[], FIXED_DT);
+                                        world.step_gates_and_switches(FIXED_DT);
                                         let revision = world.gate_revision;
                                         tips = move_tips(world, tick + 1);
                                         assert_ne!(prior.1[i], tips.1[i]);
@@ -882,7 +881,7 @@ fn closing_tips(jambs: bool) {
             stagger_closure(world, first);
             for g in [first, 1 - first] {
                 let revision = world.gate_revision;
-                world.step_gates_and_switches(&[], FIXED_DT);
+                world.step_gates_and_switches(FIXED_DT);
                 assert_eq!(world.gate_revision, revision.wrapping_add(1));
                 assert!(world.mesh_colliders[g + 1].active);
                 assert_eq!(world.mesh_colliders[2 - g].active, first != g);
@@ -1015,8 +1014,7 @@ fn run_diversion(boundary: bool, phase: Option<[[[i32; 2]; 2]; 2]>, closures: Op
     let delay = if phase.is_some() { 200 } else { 0 };
     for (i, leaf) in sim.world.gates.iter_mut().enumerate() {
         leaf.open_progress = 0.8 + i as f32 * 2. * 0.95 * FIXED_DT;
-        leaf.hold_timer = 0.;
-        leaf.trigger_radius = 0.;
+        leaf.hold_timer = Some(0.);
     }
     let add_walker = |rt: &mut MissionRuntime, x: f32, sign: f32, distance: f32, speed: f32| {
         let id = rt.script.objects.len() as i32;
@@ -1082,7 +1080,7 @@ fn run_diversion(boundary: bool, phase: Option<[[[i32; 2]; 2]; 2]>, closures: Op
         }
         for (g, leaf) in sim.world.gates.iter_mut().enumerate() {
             if [150 + g, [295, 320][g] + delay, [810, 625][g] + delay].contains(&tick) {
-                leaf.hold_timer = 10.;
+                leaf.hold_timer = Some(10.);
             }
             // The motor needs 50 ticks from release to solid.
             let release = if let Some(times) = closures {
@@ -1096,7 +1094,7 @@ fn run_diversion(boundary: bool, phase: Option<[[[i32; 2]; 2]; 2]>, closures: Op
                 if !tight && phase.is_some() && tick == release {
                     assert_eq!(crossings[..N], [2; N], "phase {phase:?} last {last_return}");
                 }
-                leaf.hold_timer = 0.;
+                leaf.hold_timer = Some(0.);
             }
             let first = tick == 33 + 2 * g;
             if first || tick == 202 + g + delay {
@@ -1350,7 +1348,7 @@ fn wave78_t17_blast_transfer() {
                 survivor.vehicles[victim].armor = 6000.;
                 survivor.step(FIXED_DT, &PlayerCommand::default());
                 let v = &survivor.vehicles[victim];
-                assert_eq!(v.armor, 6000.0_f32 - 1524.4714 - 1788.8889 - 2600.);
+                assert_eq!(v.armor, 6000.0_f32 - 1310.3234 - 1788.8889 - 2600.);
                 assert_eq!(v.internal, 100.);
                 assert!(!v.destroyed);
                 assert_eq!(score(&survivor, launcher), (0, 1, 2));
@@ -1430,7 +1428,7 @@ fn wave78_t17_blast_transfer() {
             hits,
             [
                 guard_hit(wreck, 2600.),
-                guard_hit(car, 1524.4714),
+                guard_hit(car, 1310.3234),
                 guard_hit(car, 1788.8889),
                 guard_hit(nearby, 201.29538),
                 (car, 2600., Some("Groove"), Some(1)),
@@ -1471,7 +1469,7 @@ fn wave78_t17_blast_transfer() {
         assert_eq!(sim.player_vehicle_index(), aboard.then_some(victim));
         assert_eq!(
             sim.pedestrian.health,
-            if !driver && !aboard { 2134. } else { 100. }
+            if !driver && !aboard { 2472. } else { 100. }
         );
         println!(
             "driver {driver} aboard {aboard} health {} hits {hits:?} deaths {deaths:?}",
@@ -2022,7 +2020,13 @@ fn wave97_driver_damage_stream() {
             sim.pedestrian.position
         };
         for k in 0..hits {
-            let mut projectile = shot(feet + Vec3::Y * 0.95, Vec3::Z, crate::WeaponClass::Slug, 9.);
+            // Fire in from outside the door so the extended ray meets the driver first.
+            let mut projectile = shot(
+                feet + Vec3::Y * 0.95,
+                -Vec3::X,
+                crate::WeaponClass::Slug,
+                9.,
+            );
             projectile.id += k;
             projectile.owner_vehicle_id = 99;
             sim.projectiles.push(projectile);
@@ -5400,6 +5404,345 @@ fn wave108_chassis() {
             car.velocity.to_array().map(f32::to_bits),
             car.armor.to_bits(),
             ev.wall_impact_speed.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave109_ballistics() {
+    let mut sim = wave107_session();
+    let carrier = Vec3::new(24., -3., 11.);
+    sim.vehicles[0].velocity = carrier;
+    for (name, speed, range, dmg) in [
+        ("Light_Machine_Gun", 150., 300., 400.),
+        ("Turreted_Heavy_Machine_Gun", 300., 300., 400.),
+        ("Cannon", 100., 750., 6000.),
+        ("Turreted_Rocket_Launcher", 125., 500., 2600.),
+    ] {
+        let mut slot = weapon108(name, 5, 1., dmg, "Front1");
+        slot.bullet_velocity = speed;
+        slot.max_range = range;
+        slot.turreted = name.starts_with("Turreted");
+        if slot.turreted {
+            slot.turret_yaw = 0.4;
+        }
+        assert!(fire108(&mut sim, &mut slot, None));
+        let p = &sim.projectiles[0];
+        let axis = Vec3::new(slot.turret_yaw.sin(), 0., slot.turret_yaw.cos()).normalize();
+        let launch = p.velocity;
+        let muzzle = p.position;
+        if p.class == crate::WeaponClass::Rocket {
+            assert_eq!(launch, axis * speed);
+            assert_eq!(p.splash_radius, 6.5);
+        } else {
+            let diff = launch - carrier - axis * speed;
+            assert!(diff.x.abs() <= 1.00001 && diff.y.abs() < 1e-5 && diff.z.abs() < 1e-4);
+            assert_eq!(p.splash_radius, 0.);
+        }
+        assert_eq!(p.remaining_life, range / speed);
+        step108(&mut sim);
+        let p = &sim.projectiles[0];
+        assert_eq!(
+            (p.position, p.velocity),
+            (muzzle + launch * FIXED_DT, launch)
+        );
+        println!(
+            "MISSION w109 {name} {:08x?} {:08x?}",
+            launch.to_array().map(f32::to_bits),
+            p.position.to_array().map(f32::to_bits)
+        );
+        if p.class == crate::WeaponClass::Cannon {
+            // The car is already behind the next step, within its 1.7 m extension.
+            let mut victim = wave103_roster().remove(1);
+            victim.position = p.position - Vec3::Y * 0.5 - Vec3::Z * (victim.spec.bbox_max.z + 0.4);
+            victim.armor = 20000.;
+            sim.vehicles.push(victim);
+            step108(&mut sim);
+            let v = &sim.vehicles[1];
+            assert!(sim.projectiles.is_empty());
+            assert_eq!(v.velocity, Vec3::Z * (6000. * (2. / v.spec.mass_kg) * 2.));
+            println!(
+                "DAMAGE w109 bore {:08x} {:08x}",
+                v.armor.to_bits(),
+                v.velocity.z.to_bits()
+            );
+            sim.vehicles.pop();
+        }
+        sim.projectiles.clear();
+    }
+    let mut slot = weapon108("Rocket_Launcher", 5, 1., 2600., "Front1");
+    slot.bullet_velocity = 40.;
+    slot.max_range = 0.5;
+    sim.vehicles[0].position.y = 0.;
+    assert!(fire108(&mut sim, &mut slot, None));
+    let y = sim.projectiles[0].position.y;
+    assert!(y < 1.3);
+    step108(&mut sim);
+    let p = &sim.projectiles[0];
+    assert_eq!(p.position.y, y + (0.85 - y) * (2. * FIXED_DT / 0.15));
+    let at = p.position;
+    assert_eq!(p.remaining_life, 0.);
+    step108(&mut sim);
+    assert!(sim.projectiles.is_empty());
+    assert!(sim.events.iter().any(
+        |e| matches!(e,SimEvent::Explosion{position,radius} if *position==at && *radius==6.5)
+    ));
+    println!("MISSION w109 fuse {:08x?}", at.to_array().map(f32::to_bits));
+}
+
+#[test]
+fn wave109_seekers() {
+    for (name, radius) in [
+        ("IR_Missile_Launcher", 18.75),
+        ("Radar_Missile_Launcher", 25.),
+    ] {
+        let mut sim = wave107_session();
+        let mut slot = weapon108(name, 5, 1., radius / 0.0025, "Front1");
+        slot.bullet_velocity = 100.;
+        slot.max_range = if radius == 25. { 1200. } else { 1000. };
+        let mut target = wave103_roster().remove(1);
+        let origin = sim.vehicles[0].position;
+        for (delta, ok) in [
+            (Vec3::Z * 300., false),
+            (Vec3::new(0., 20., 299.), true),
+            (Vec3::new(40., 0., 100.), radius == 25.),
+            (Vec3::new(0., 60., 100.), radius != 25.),
+            (Vec3::new(55., 55., 100.), false),
+        ] {
+            target.position = origin + delta;
+            assert_eq!(
+                slot.can_lock(&sim.vehicles[0], &target),
+                ok,
+                "{name} {delta}"
+            );
+        }
+        target.position = origin + Vec3::new(20., 0., 160.);
+        sim.vehicles.push(target.clone());
+        sim.target_lock.targeted_vehicle_id = Some(target.id);
+        sim.vehicle_weapons[0] = vec![slot.clone()];
+        sim.update_target_lock(1.);
+        assert_eq!(sim.target_lock.lock_progress, 0.5);
+        sim.vehicles[1].engine_running = false;
+        sim.update_target_lock(FIXED_DT);
+        assert_eq!(sim.target_lock.lock_progress, 0.);
+        sim.vehicles[1].engine_running = true;
+        sim.update_target_lock(2.);
+        assert!(sim.target_lock.locked);
+        sim.vehicles[0].velocity = Vec3::X * 25.;
+        assert!(sim.emitters.fire(
+            &mut slot,
+            &sim.vehicles[0],
+            Some(&target),
+            true,
+            &sim.world,
+            &mut sim.next_id,
+            &mut sim.projectiles,
+            &mut sim.hazards,
+            &mut sim.events
+        ));
+        let p = &sim.projectiles[0];
+        assert_eq!((p.velocity, p.target_vehicle_id), (Vec3::Z, Some(2)));
+        assert_eq!(p.splash_radius, radius);
+        assert_eq!(p.remaining_life, slot.max_range / 100.);
+        // IRMS supplies no direct-victim exclusion to the blast.
+        let mut victims = [target.clone()];
+        victims[0].armor = 50_000.;
+        let mut events = vec![];
+        crate::weapons::apply_projectile_hit(
+            p,
+            target.position,
+            Some(0),
+            &mut victims,
+            &mut events,
+            &mut vec![],
+        );
+        let ir = radius == 18.75;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SimEvent::VehicleHit { .. }))
+                .count(),
+            if ir { 2 } else { 1 }
+        );
+        assert_eq!(victims[0].velocity.y > 0., ir);
+        println!(
+            "DAMAGE w109 {name} {:08x} {:08x}",
+            victims[0].armor.to_bits(),
+            victims[0].velocity.y.to_bits()
+        );
+        let mut last = Vec3::Z;
+        for tick in 1..=160 {
+            if tick == 100 {
+                sim.vehicles[1].destroyed = true;
+            }
+            if tick == 102 {
+                sim.vehicles[1].destroyed = false;
+            }
+            step108(&mut sim);
+            let p = &sim.projectiles[0];
+            assert_eq!(p.target_vehicle_id, (tick < 100).then_some(2));
+            let dir = p.velocity.normalize();
+            assert!((p.velocity.length() - (1. + tick as f32 * 0.625).min(100.)).abs() < 2e-5);
+            match tick {
+                1 => assert!((dir.y - FIXED_DT.sin()).abs() < 1e-6),
+                50..=80 | 100.. => assert!(dir.distance(last) < 2e-6),
+                85 => assert!(dir.x > 0. && dir.y < last.y),
+                _ => {}
+            }
+            if [1, 40, 80, 85, 99, 100, 160].contains(&tick) {
+                println!(
+                    "MISSION w109 {name} {tick} {:08x?} {:08x?}",
+                    p.position.to_array().map(f32::to_bits),
+                    p.velocity.to_array().map(f32::to_bits)
+                );
+            }
+            last = dir;
+        }
+    }
+}
+
+#[test]
+fn wave109_structures() {
+    use crate::world::{BreakableProp, GateInstance, SwitchInstance};
+    let mut sim = wave107_session();
+    let w = &mut sim.world;
+    let center = sim.vehicles[0].position;
+    w.breakables.push(BreakableProp {
+        prop_id: 1,
+        team: 0,
+        name: "tower".into(),
+        center,
+        half_extents: Vec3::ONE,
+        rotation: Quat::IDENTITY,
+        inv_rotation: Quat::IDENTITY,
+        bounding_radius_xz: 2.,
+        is_window: false,
+        weapon_only: true,
+        explodes: true,
+        hp: 100.,
+        max_hp: 100.,
+        sound: String::new(),
+        broken: false,
+        impact_velocity: Vec3::ZERO,
+    });
+    w.gates.push(GateInstance {
+        prop_id: 2,
+        name: "Gate1".into(),
+        model_file: "door.stf".into(),
+        position: center,
+        animation_duration: 2.,
+        open_progress: 0.,
+        hold_timer: None,
+        open_sound: String::new(),
+        close_sound: String::new(),
+        collider_idx: None,
+        is_open_state: false,
+    });
+    w.switches.push(SwitchInstance {
+        prop_id: 3,
+        name: "Switch1".into(),
+        forward: Vec3::Z,
+        position: center,
+        is_open_state: false,
+        sound: "click".into(),
+    });
+    for (damage, hp) in [
+        (0., 100.),
+        (2.5, 98.),
+        (3.5, 94.),
+        (93., 1.),
+        (1., 0.),
+        (100., 0.),
+    ] {
+        w.damage_props(center, damage, 0., Vec3::Z, &mut sim.events);
+        assert_eq!(w.breakables[0].hp, hp);
+        assert!(!w.is_open("Switch1") && !w.is_open("Gate1"));
+        println!("DAMAGE w109 prop {:08x} {}", hp.to_bits(), sim.events.len());
+    }
+    assert_eq!(
+        sim.events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::Explosion { radius: 0., .. }))
+            .count(),
+        1
+    );
+    assert_eq!(sim.events.len(), 2);
+    assert!(
+        w.activate_switch_near(center + Vec3::Y * 2., -Vec3::Z)
+            .is_empty()
+    );
+    assert!(
+        w.activate_switch_near(center, Vec3::new(0., 0., -0.5))
+            .is_empty()
+    );
+    assert_eq!(w.activate_switch_near(center + Vec3::X, -Vec3::Z).len(), 1);
+    assert!(w.is_open("switch1") && !w.is_open("Gate1"));
+    assert!(!w.trigger_gate("door.stf"));
+    assert!(w.trigger_gate("gate1"));
+    for dt in [0.25, 0.75, 1., 20.] {
+        w.step_gates_and_switches(dt);
+        println!(
+            "MISSION w109 gate {:08x} {}",
+            w.gates[0].open_progress.to_bits(),
+            w.is_open("Gate1")
+        );
+    }
+    assert_eq!(w.gates[0].open_progress, 1.);
+    w.trigger_gate("Gate1");
+    assert!(!w.is_open("Gate1"));
+    w.step_gates_and_switches(0.5);
+    assert_eq!(w.gates[0].open_progress, 0.75);
+    w.trigger_gate("Switch1");
+    assert!(!w.is_open("Switch1"));
+}
+
+#[test]
+fn wave109_handling() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let mut sim = wave107_session();
+    let car = &mut sim.vehicles[0];
+    for speed in [-60., -10., 0., 10., 60.] {
+        let mut v = car.clone();
+        v.velocity = Vec3::Z * speed;
+        step_vehicle(
+            &mut v,
+            VehicleInput {
+                steer: -0.5,
+                steer_is_analog: true,
+                ..Default::default()
+            },
+            &sim.world,
+            FIXED_DT,
+        );
+        assert_eq!(
+            v.steer_angle,
+            -std::f32::consts::FRAC_PI_4 * 0.25 * (1. - speed.abs() * 0.0217).max(0.1)
+        );
+        println!("MISSION w109 steer {speed} {:08x}", v.steer_angle.to_bits());
+    }
+    deck(&mut sim.world, car.position, Quat::IDENTITY);
+    car.velocity = Vec3::new(2., 0., 16.);
+    for tick in 0..12 {
+        let input = VehicleInput {
+            steer: if tick < 6 { 1. } else { 0. },
+            handbrake: tick < 8,
+            ..Default::default()
+        };
+        step_vehicle(car, input, &sim.world, FIXED_DT);
+        if tick == 0 {
+            assert_eq!(car.steer_axis, 0.3);
+            assert_eq!(&car.wheel_skidding[2..], &[true, true]);
+            let brakes = car.contact_sample.brakes;
+            assert!(brakes[0] == 0. && brakes[1] == 0. && brakes[2] < 0. && brakes[3] < 0.);
+        }
+        if tick == 6 {
+            assert!((car.steer_axis - 0.375).abs() < 1e-5);
+        }
+        println!(
+            "MISSION w109 slide {tick} {:08x} {:08x?} {:08x?}",
+            car.steer_axis.to_bits(),
+            car.contact_sample.brakes.map(f32::to_bits),
+            car.angular_velocity.to_array().map(f32::to_bits)
         );
     }
 }

@@ -96,9 +96,8 @@ fn wave76_driving_overhang() {
         if moving {
             let mut leaf = dual_gate().0.world.gates.remove(0);
             leaf.position = BASE;
-            leaf.trigger_radius = 0.;
             leaf.open_progress = 1.;
-            leaf.hold_timer = 0.;
+            leaf.hold_timer = Some(0.);
             sim.world.gates.push(leaf);
         }
         let v = &mut sim.vehicles[0];
@@ -211,9 +210,9 @@ fn wave76_shared_victim() {
             // hit alone can exhaust the 3000 points of armor and internal HP.
             let mut order = [(first, groove, "Groove", 1), (second, guard, "Bronco1", 2)];
             let mut damage = if splash_first {
-                [1525.44, 2600.]
+                [1309.9302, 2600.]
             } else {
-                [2600., 1524.4714]
+                [2600., 1310.3234]
             };
             if reverse {
                 sim.projectiles.reverse();
@@ -274,7 +273,7 @@ fn wave76_shared_victim() {
             );
             assert_eq!(
                 hits[0].0 + hits[1].0,
-                if splash_first { 4125.44 } else { 4124.4717 }
+                if splash_first { 3909.9302 } else { 3910.3232 }
             );
             assert_eq!(deaths, [(Some(order[1].2), Some(order[1].3))]);
             assert!(sim.vehicles[victim].destroyed && !sim.vehicles[0].destroyed);
@@ -308,8 +307,7 @@ fn wave76_occupied_doors() {
     let (mut sim, gate, right, forward, uphill) = dual_gate();
     for leaf in &mut sim.world.gates {
         leaf.open_progress = 0.8;
-        leaf.hold_timer = 0.;
-        leaf.trigger_radius = 0.;
+        leaf.hold_timer = Some(0.);
     }
     let rt = sim.mission_runtime.as_mut().unwrap();
     let walkers = std::array::from_fn::<_, N, _>(|j| {
@@ -354,7 +352,7 @@ fn wave76_occupied_doors() {
         }
         if tick == 150 {
             for leaf in &mut sim.world.gates {
-                leaf.hold_timer = 10.;
+                leaf.hold_timer = Some(10.);
             }
         }
         sim.step(FIXED_DT, &PlayerCommand::default());

@@ -243,8 +243,9 @@ pub(super) fn inclined_gate(world: &mut SimWorld, gate: Vec3, yaw: Quat, slope: 
         name: "Gate_Object".into(),
         position: gate,
         open_progress: 0.,
-        hold_timer: 0.,
-        trigger_radius: 0.01,
+        hold_timer: Some(0.),
+        model_file: String::new(),
+        animation_duration: 1. / 0.95,
         open_sound: String::new(),
         close_sound: String::new(),
         collider_idx: Some(1),
@@ -284,7 +285,7 @@ fn wave70_rotated_gate_walkers() {
     let mut reopened = None;
     for t in 0..900 {
         if t == 80 {
-            sim.world.gates[0].hold_timer = 30.;
+            sim.world.gates[0].hold_timer = Some(30.);
         }
         let peds = &sim.mission_runtime.as_ref().unwrap().pedestrians;
         let before = walkers.map(|(id, _)| peds[&id].position);
