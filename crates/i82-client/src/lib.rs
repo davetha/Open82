@@ -6261,6 +6261,7 @@ pub fn sync_sim_visuals_system(
     for (tv, mut tf, mut vis) in &mut trout_q {
         if let Some(trout) = sim.mode_runtime.trouts.iter().find(|t| t.team == tv.team)
             && !trout.at_home
+            && trout.carrier_vehicle_id.is_some()
         {
             *vis = Visibility::Inherited;
             tf.translation = trout.position;
@@ -6271,7 +6272,9 @@ pub fn sync_sim_visuals_system(
     }
 
     if let Ok((mut tf, mut vis)) = potato_q.single_mut() {
-        if let Some(potato) = &sim.mode_runtime.potato {
+        if let Some(potato) = &sim.mode_runtime.potato
+            && potato.carrier_vehicle_id.is_some()
+        {
             *vis = Visibility::Inherited;
             tf.translation = potato.position;
             tf.rotation = Quat::from_rotation_y(potato.spin_angle);

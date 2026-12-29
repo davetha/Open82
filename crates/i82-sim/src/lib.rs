@@ -2657,7 +2657,8 @@ impl SimSession {
                 let v = self.vehicles.remove(idx);
                 self.vehicle_weapons.remove(idx);
                 self.vehicle_specials.remove(idx);
-                (v.driver_name, v.position)
+                let position = v.objective_position();
+                (v.driver_name, position)
             });
         self.remote_vehicle_ids.retain(|&id| id != vehicle_id);
         self.remote_generations.remove(&vehicle_id);
@@ -2668,30 +2669,12 @@ impl SimSession {
             .retain(|r| r.vehicle_id != vehicle_id);
         self.mode_runtime.penalties.remove(&vehicle_id);
 
-        // Wave 42A: drop any Trout carried by disconnecting peer & reassign Hot Potato immediately
-        let mut dropped_trout_msg: Option<String> = None;
-        for trout in &mut self.mode_runtime.trouts {
-            if trout.carrier_vehicle_id == Some(vehicle_id) {
-                trout.carrier_vehicle_id = None;
-                trout.dropped_timer = 5.0;
-                if let Some((ref name, pos)) = removed_info {
-                    trout.position = pos + Vec3::Y * 1.4;
-                    dropped_trout_msg = Some(format!("{name} disconnected and dropped the trout!"));
-                }
-            }
-        }
-        if let Some(msg) = dropped_trout_msg {
-            self.push_feed(msg);
-        }
-        if let Some(hp) = self.mode_runtime.potato.as_mut()
-            && hp.carrier_vehicle_id == Some(vehicle_id)
+        if self
+            .mode_runtime
+            .remove_objective_holder(vehicle_id, removed_info.as_ref().map(|(_, pos)| *pos))
+            && let Some((name, _)) = removed_info
         {
-            hp.carrier_vehicle_id = self
-                .vehicles
-                .iter()
-                .find(|v| !v.destroyed && v.occupied)
-                .or_else(|| self.vehicles.iter().find(|v| !v.destroyed))
-                .map(|v| v.id);
+            self.push_feed(format!("{name} disconnected and dropped the trout!"));
         }
     }
 
@@ -3677,7 +3660,8 @@ impl SimSession {
             }
             if veh.destroyed {
                 veh.respawn_timer = (veh.respawn_timer - dt).max(0.0);
-                // Exact DLL 0x100d7fea: Fire button triggers immediate respawn after wreck settle, or auto-respawn at 0
+                // Open82 wreck timing. 0x100d7fea dispatches chat input,
+                // so it does not establish a retail fire-to-respawn delay.
                 let player_fire_respawn =
                     Some(veh.id) == p_vid && cmd.vehicle.fire && veh.respawn_timer <= 3.3;
                 if (veh.respawn_timer <= 0.0 || player_fire_respawn)
@@ -4428,6 +4412,9 @@ impl SimSession {
             .collect();
 
         for trout in &self.mode_runtime.trouts {
+            if !trout.at_home && trout.carrier_vehicle_id.is_none() {
+                continue;
+            }
             let dx = trout.position.x - p_pos.x;
             let dz = trout.position.z - p_pos.z;
             let rel_fwd = dx * sin_y + dz * cos_y;
@@ -4449,7 +4436,9 @@ impl SimSession {
             });
         }
 
-        if let Some(p) = &self.mode_runtime.potato {
+        if let Some(p) = &self.mode_runtime.potato
+            && p.carrier_vehicle_id.is_some()
+        {
             let dx = p.position.x - p_pos.x;
             let dz = p.position.z - p_pos.z;
             let rel_fwd = dx * sin_y + dz * cos_y;
@@ -5466,7 +5455,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .carrier_vehicle_id,
-            Some(1)
+            None, // 0x10044ffd requires two eligible holders.
         );
         host.apply_remote_bot_damage(FIRST_BOT_ID, 102, 100_000.0, None);
         host.apply_remote_bot_damage(FIRST_BOT_ID, 102, 100_000.0, None);
@@ -9101,12 +9090,6 @@ mod tests {
             .as_mut()
             .unwrap()
             .carrier_vehicle_id = Some(player_id);
-        hp_sim
-            .mode_runtime
-            .potato
-            .as_mut()
-            .unwrap()
-            .handoff_cooldown = 0.0;
         let mut evs = Vec::new();
         hp_sim.mode_runtime.handle_vehicle_collision(
             player_id,

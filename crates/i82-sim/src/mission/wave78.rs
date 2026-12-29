@@ -3521,8 +3521,9 @@ fn wave103_potato() {
     assert!(cars[1].destroyed);
     assert_eq!(
         stats(&mode),
-        [(1, 1, 0, 1), (1, 0, 1, -1), (1, 1, 2, -1), (0, 0, 0, 0)]
+        [(1, 1, 0, 1), (1, 0, 1, -1), (0, 1, 2, -1), (0, 0, 0, 0)]
     );
+    assert_eq!(mode.potato.as_ref().unwrap().carrier_vehicle_id, None);
     println!("MISSION potato {:?}", stats(&mode));
 }
 
@@ -6037,8 +6038,7 @@ fn wave110_ai() {
         }
         if let Some(p) = &mut runtime.potato {
             p.carrier_vehicle_id = Some(1);
-            p.no_giveback_timer = 5.;
-            p.last_giver_id = Some(2);
+            p.giveback_timers.insert(2, 5.);
         }
         let enemy = ai::combat_target(&cars[0], &cars, &runtime).unwrap();
         assert_eq!(enemy.id, target);
@@ -7636,4 +7636,180 @@ fn wave120_rollover_and_ram() {
     assert_eq!(car.angular_velocity.x, 0.);
     assert!(car.angular_velocity.y > 2.);
     println!("DAMAGE w120 ram {damage} {:08x}", ped.velocity.z.to_bits());
+}
+
+#[test]
+fn wave121_trout_contacts_and_scan() {
+    use crate::modes::{GameMode, ModeRuntime};
+    use crate::world::TroutZone;
+    let mut world = parked_session().world;
+    let mut cars = wave103_roster();
+    let home = cars[0].hull_center();
+    let away = home + Vec3::X * 50.;
+    world.trout_zones = [(1, home), (2, away)]
+        .map(|(team, position)| TroutZone {
+            team,
+            position,
+            radius: 1.,
+        })
+        .into();
+    for car in &mut cars {
+        car.position += Vec3::Z * 20.;
+    }
+    let mut mode = ModeRuntime::new(GameMode::CaptureTheTrout, &world, &cars);
+    let mut events = vec![];
+    let center = cars[0].spec.bbox_center;
+    let edge = 1. + cars[0].spec.half_width;
+    cars[0].position = away - center + Vec3::Y * 4.;
+    mode.step(1., &world, &mut cars, &mut events);
+    cars[0].position = away - center + Vec3::X * (edge + 0.01);
+    mode.step(1., &world, &mut cars, &mut events);
+    assert!(mode.trouts[1].at_home);
+    cars[0].position -= Vec3::X * 0.02;
+    mode.step(1., &world, &mut cars, &mut events);
+    assert_eq!(mode.trouts[1].carrier_vehicle_id, Some(1));
+    cars[0].position = home - center;
+    cars[1].position = home - center;
+    mode.step(1., &world, &mut cars, &mut events);
+    assert_eq!(mode.trouts[0].carrier_vehicle_id, Some(2));
+    assert_eq!(mode.scores[0].catches, 0);
+    mode.record_kill(2, Some(1), &cars, None, &mut events);
+    cars[1].destroyed = true;
+    assert_eq!(mode.trouts[0].dropped_timer, 1.);
+    assert_eq!(
+        mode.trouts[0].position,
+        cars[1].position + (cars[1].spec.pov_local + Vec3::Y)
+    );
+    mode.step(0.5, &world, &mut cars, &mut events);
+    assert!(!mode.trouts[0].at_home);
+    assert_eq!((mode.scores[0].saves, mode.scores[0].catches), (1, 0));
+    mode.step(0.5, &world, &mut cars, &mut events);
+    assert_eq!((mode.scores[0].saves, mode.scores[0].catches), (1, 1));
+    assert_eq!(mode.team_scores[1], 1);
+    assert!(!mode.trouts[1].at_home && mode.trouts[1].carrier_vehicle_id.is_none());
+    cars[0].position = away - center;
+    mode.step(4., &world, &mut cars, &mut events);
+    assert_eq!(mode.trouts[1].carrier_vehicle_id, None);
+    mode.step(1., &world, &mut cars, &mut events);
+    assert_eq!(mode.trouts[1].carrier_vehicle_id, Some(1));
+    cars[0].occupied = false;
+    mode.step(1., &world, &mut cars, &mut events);
+    assert_eq!(mode.trouts[1].carrier_vehicle_id, None);
+    assert_eq!(mode.trouts[1].dropped_timer, 4.);
+    assert_eq!(mode.trouts[1].position, cars[0].objective_position());
+    println!("MISSION w121 trout {:?} {:?}", mode.team_scores, events);
+}
+
+#[test]
+fn wave121_potato_chain_and_killer() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut mode = ModeRuntime::new(GameMode::HotPotato, &world, &cars);
+    let mut events = vec![];
+    mode.step(1., &world, &mut cars, &mut events);
+    for (a, b) in [(1, 2), (2, 3), (3, 1), (2, 3)] {
+        mode.handle_vehicle_collision(a, b, &cars, &mut events);
+    }
+    let hp = mode.potato.as_ref().unwrap();
+    assert_eq!((hp.carrier_vehicle_id, hp.timer), (Some(3), 59.));
+    assert_eq!(hp.giveback_timers.len(), 2);
+    assert_eq!(hp.position, cars[2].objective_position());
+    assert_eq!(hp.recipient(&cars[2], &cars).unwrap().id, 4);
+    mode.record_kill(3, Some(1), &cars, None, &mut events);
+    let hp = mode.potato.as_ref().unwrap();
+    assert_eq!((hp.carrier_vehicle_id, hp.timer), (Some(1), 59.));
+    assert_eq!(hp.giveback_timers.len(), 1);
+    assert_eq!(mode.scores[0].carries, 2);
+    assert_eq!((mode.scores[2].losses, mode.scores[2].deaths), (0, 0));
+    mode.step(4.99, &world, &mut cars, &mut events);
+    mode.handle_vehicle_collision(1, 2, &cars, &mut events);
+    assert_eq!(mode.potato.as_ref().unwrap().carrier_vehicle_id, Some(1));
+    mode.step(0.02, &world, &mut cars, &mut events);
+    mode.handle_vehicle_collision(1, 2, &cars, &mut events);
+    assert_eq!(mode.potato.as_ref().unwrap().carrier_vehicle_id, Some(2));
+    println!("MISSION w121 chain {:?}", events);
+}
+
+#[test]
+fn wave121_potato_expiry_and_reassignment() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut mode = ModeRuntime::new(GameMode::HotPotato, &world, &cars);
+    let mut events = vec![];
+    let hp = mode.potato.as_mut().unwrap();
+    hp.timer = FIXED_DT;
+    hp.max_timer = 45.;
+    cars[0].mission_invincible = true;
+    cars[1].occupied = false;
+    cars[2].destroyed = true;
+    let armor = cars[0].armor;
+    mode.step(FIXED_DT, &world, &mut cars, &mut events);
+    assert!(cars[0].destroyed && !cars[3].destroyed);
+    assert_eq!(cars[0].armor, armor);
+    assert_eq!((mode.scores[0].losses, mode.scores[0].deaths), (1, 0));
+    assert_eq!(
+        mode.scores.iter().map(|s| s.wins).collect::<Vec<_>>(),
+        [0, 0, 0, 1]
+    );
+    mode.step(5., &world, &mut cars, &mut events);
+    assert_eq!(mode.potato.as_ref().unwrap().carrier_vehicle_id, None);
+    cars[2].destroyed = false;
+    cars.reverse();
+    mode.step(5., &world, &mut cars, &mut events);
+    let hp = mode.potato.as_ref().unwrap();
+    assert_eq!(
+        (hp.carrier_vehicle_id, hp.timer, hp.spin_rate),
+        (Some(3), 45., std::f32::consts::TAU / 5.)
+    );
+    assert_eq!(mode.scores[2].carries, 1);
+    mode.remove_objective_holder(3, None);
+    assert_eq!(mode.potato.as_ref().unwrap().carrier_vehicle_id, None);
+    mode.step(5., &world, &mut cars, &mut events);
+    assert_eq!(mode.potato.as_ref().unwrap().carrier_vehicle_id, Some(4));
+    println!("MISSION w121 expiry {:?}", events);
+}
+
+#[test]
+fn wave121_scalar_armor_and_components() {
+    let mut car = wave103_roster().remove(0);
+    car.armor = 50.;
+    car.internal = 10000.;
+    car.spec.max_internal = 10000.;
+    assert!(!car.apply_damage(50., 0));
+    assert_eq!((car.armor, car.internal), (0., 10000.));
+    let mut split = car.clone();
+    car.armor = 10.;
+    assert!(!car.apply_damage(1510., 1));
+    for seed in 0..6 {
+        assert!(!split.apply_damage(250., seed));
+    }
+    // First three rolls miss. 6941 hits engine (1961), 23118 misses,
+    // then 4599 hits brakes (23972). Next roll is 25648.
+    for v in [&mut car, &mut split] {
+        let d = v.internal_damage;
+        assert_eq!((v.armor, v.internal), (0., 8500.));
+        assert_eq!(
+            (d.engine, d.transmission, d.suspension, d.brakes),
+            (0.25, 0., 0., 0.25)
+        );
+        assert_eq!(v.wheel_blown, [false; 4]);
+        assert_eq!(v.handgun_roll(), 25648. / 32767.);
+        println!("DAMAGE w121 components {} {} {:?}", v.armor, v.internal, d);
+    }
+    let mut d = crate::vehicle::InternalDamage::default();
+    d.degrade_bucket(4);
+    assert_eq!(d.transmission, 0.25);
+    d.transmission = 1.;
+    d.suspension = 1.;
+    d.brakes = 1.;
+    d.degrade_bucket(4);
+    assert_eq!(d.engine, 0.);
+    assert!(car.apply_damage(8500., 42));
+    assert!(car.destroyed);
+    println!(
+        "DAMAGE w121 wreck {} {:?}",
+        car.internal, car.internal_damage
+    );
 }

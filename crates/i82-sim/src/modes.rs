@@ -4,12 +4,13 @@ use glam::Vec3;
 use i82_formats::ascii::{ObjectPlacement, SimTextTable};
 use serde::{Deserialize, Serialize};
 
+const OBJECTIVE_INTERVAL: f32 = 5.;
 const HOT_POTATO_MIN_SPIN_RAD_S: f32 = std::f32::consts::TAU / 5.0;
 const HOT_POTATO_MAX_SPIN_RAD_S: f32 = std::f32::consts::TAU * 2.0;
 
 use crate::vehicle::{VehicleInput, VehicleState};
 use crate::weapons::SimEvent;
-use crate::world::SimWorld;
+use crate::world::{SimWorld, TroutZone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GameMode {
@@ -84,9 +85,11 @@ pub struct HotPotatoState {
     pub max_timer: f32,
     pub spin_angle: f32,
     pub spin_rate: f32,
-    pub handoff_cooldown: f32,
-    pub last_giver_id: Option<u32>,
-    pub no_giveback_timer: f32,
+    /// ACTR +0x2f8/+0x2fc belongs to each former holder independently.
+    #[serde(default)]
+    pub giveback_timers: BTreeMap<u32, f32>,
+    #[serde(default)]
+    pub previous_holder: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +173,9 @@ pub struct ModeRuntime {
     /// represent in Scored and CTT. Kill Fest uses score for net kills.
     #[serde(default)]
     pub penalties: std::collections::BTreeMap<u32, [u32; 2]>,
+    // Shared scan at 0x10030c78, independent of the time of a drop.
+    #[serde(default)]
+    objective_elapsed: f64,
     pub match_time: f32,
     pub time_limit_sec: f32,
     #[serde(default)]
@@ -360,7 +366,7 @@ impl ModeRuntime {
                 trouts.push(TroutState {
                     team: tz.team,
                     home_pos: tz.position,
-                    position: tz.position + Vec3::Y * 2.6,
+                    position: tz.position,
                     carrier_vehicle_id: None,
                     at_home: true,
                     dropped_timer: 0.0,
@@ -375,23 +381,22 @@ impl ModeRuntime {
                 .map(|t| t.position)
                 .or_else(|| world.spawn_points.first().map(|s| s.position))
                 .unwrap_or(Vec3::new(2048.0, 10.0, 2048.0));
-            let carrier = vehicles
-                .iter()
-                .find(|v| !v.destroyed && v.occupied)
-                .or_else(|| vehicles.first())
-                .map(|v| v.id);
-            Some(HotPotatoState {
+            let mut potato = HotPotatoState {
                 position: start_pos + Vec3::Y * 2.4,
-                carrier_vehicle_id: carrier,
+                carrier_vehicle_id: None,
                 // Exact DLL 0x10087ce1: retail default Hot Potato timer is 60.0s
                 timer: 60.0,
                 max_timer: 60.0,
                 spin_angle: 0.0,
                 spin_rate: std::f32::consts::TAU / 5.0,
-                handoff_cooldown: 0.0,
-                last_giver_id: None,
-                no_giveback_timer: 0.0,
-            })
+                giveback_timers: BTreeMap::new(),
+                previous_holder: None,
+            };
+            if let Some(car) = potato.next_holder(vehicles) {
+                potato.carrier_vehicle_id = Some(car.id);
+                potato.position = car.objective_position();
+            }
+            Some(potato)
         } else {
             None
         };
@@ -485,6 +490,7 @@ impl ModeRuntime {
             team_scores: [0; 5],
             scores,
             penalties: Default::default(),
+            objective_elapsed: 0.,
             match_time: 0.0,
             time_limit_sec: 0.0,
             condition_limit: 0,
@@ -635,9 +641,12 @@ impl ModeRuntime {
         let victim = self.scores.iter_mut().find(|r| r.vehicle_id == victim_id);
         let tracked = victim.is_some();
         if let Some(row) = victim {
-            row.deaths = row.deaths.wrapping_add(1);
+            // 0x1004158b..0x100415b9 only writes +0x38 in modes 0/1.
+            if matches!(self.mode, GameMode::KillFest | GameMode::Scored) || teams.mission {
+                row.deaths = row.deaths.wrapping_add(1);
+            }
             // Ordinary suicide / environment loss, independent of the
-            // detonation loop in step_hot_potato (0x100424ae..0x10042550).
+            // detonation loop in step_hot_potato (0x10042550..0x1004260c).
             if self.mode == GameMode::HotPotato && suicide {
                 row.losses = row.losses.wrapping_add(1);
                 row.score = row.points(self.mode);
@@ -697,20 +706,53 @@ impl ModeRuntime {
             events.push(SimEvent::FeedMessage(msg));
         }
 
+        if let Some(potato) = &mut self.potato
+            && potato.carrier_vehicle_id == Some(victim_id)
+        {
+            // 0x10088cf8..0x10088db1 clears the killer's immunity and
+            // transfers the live fuse. A suicide retires the objective.
+            potato.retire();
+            if let Some(id) = attacker_id.filter(|_| !suicide)
+                && let Some(car) = vehicles
+                    .iter()
+                    .find(|v| v.id == id && v.occupied && v.is_active())
+            {
+                potato.giveback_timers.remove(&id);
+                potato.assign(car, &mut self.scores, events);
+            }
+        }
         for trout in &mut self.trouts {
             if trout.carrier_vehicle_id == Some(victim_id) {
-                trout.carrier_vehicle_id = None;
-                // Exact DLL 0x10030c78: loose trout returns home within 5.0s
-                trout.dropped_timer = 5.0;
-                if let Some(v) = vehicles.iter().find(|v| v.id == victim_id) {
-                    trout.position = v.position + Vec3::Y * 1.4;
-                }
+                trout.retire(
+                    vehicles
+                        .iter()
+                        .find(|v| v.id == victim_id)
+                        .map(VehicleState::objective_position),
+                    self.objective_elapsed,
+                );
                 events.push(SimEvent::FeedMessage(format!(
                     "{victim_name} dropped {}'s trout!",
                     Self::team_name(trout.team)
                 )));
             }
         }
+    }
+
+    pub(crate) fn remove_objective_holder(&mut self, id: u32, position: Option<Vec3>) -> bool {
+        if let Some(potato) = &mut self.potato {
+            potato.giveback_timers.remove(&id);
+            if potato.carrier_vehicle_id == Some(id) {
+                potato.retire();
+            }
+        }
+        let mut dropped = false;
+        for trout in &mut self.trouts {
+            if trout.carrier_vehicle_id == Some(id) {
+                trout.retire(position, self.objective_elapsed);
+                dropped = true;
+            }
+        }
+        dropped
     }
 
     pub fn handle_vehicle_collision(
@@ -726,44 +768,26 @@ impl ModeRuntime {
         let Some(potato) = &mut self.potato else {
             return;
         };
-        if potato.handoff_cooldown > 0.0 {
+        let Some(holder) = potato.carrier_vehicle_id else {
             return;
-        }
-        let prev_carrier = potato.carrier_vehicle_id;
-        let new_carrier = if prev_carrier == Some(a_id) {
-            Some(b_id)
-        } else if prev_carrier == Some(b_id) {
-            Some(a_id)
-        } else {
-            None
         };
-        // Exact readme.txt:462-466 retail 5.0s "No Give-Back" immunity for the previous holder
-        if let Some(cid) = new_carrier
-            && potato.no_giveback_timer > 0.0
-            && potato.last_giver_id == Some(cid)
+        let to = if holder == a_id {
+            b_id
+        } else if holder == b_id {
+            a_id
+        } else {
+            return;
+        };
+        if holder == to
+            || !vehicles
+                .iter()
+                .any(|v| v.id == holder && v.occupied && v.is_active())
         {
             return;
         }
-        if let Some(cid) = new_carrier
-            && vehicles
-                .iter()
-                .any(|v| v.id == cid && !v.destroyed && v.occupied)
-        {
-            potato.last_giver_id = prev_carrier;
-            potato.no_giveback_timer = 5.0;
-            potato.carrier_vehicle_id = Some(cid);
-            potato.handoff_cooldown = 0.45;
-            if let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == cid) {
-                row.carries += 1;
-            }
-            let cname = vehicles
-                .iter()
-                .find(|v| v.id == cid)
-                .map(|v| v.driver_name.as_str())
-                .unwrap_or("Driver");
-            events.push(SimEvent::FeedMessage(format!(
-                "{cname} has the hot potato!"
-            )));
+        if let Some(car) = vehicles.iter().find(|v| v.id == to && potato.eligible(v)) {
+            potato.giveback_timers.insert(holder, 5.);
+            potato.assign(car, &mut self.scores, events);
         }
     }
 
@@ -857,9 +881,20 @@ impl ModeRuntime {
         for r in &mut self.scores {
             r.time_in_game += dt;
         }
+        let scan = if matches!(self.mode, GameMode::CaptureTheTrout | GameMode::HotPotato) {
+            self.objective_elapsed += f64::from(dt);
+            if self.objective_elapsed >= f64::from(OBJECTIVE_INTERVAL) {
+                self.objective_elapsed = 0.;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         match self.mode {
-            GameMode::CaptureTheTrout => self.step_ctt(dt, world, vehicles, events),
-            GameMode::HotPotato => self.step_hot_potato(dt, vehicles, events),
+            GameMode::CaptureTheTrout => self.step_ctt(scan, world, vehicles, events),
+            GameMode::HotPotato => self.step_hot_potato(dt, scan, vehicles, events),
             GameMode::Race => self.step_race(vehicles, events, limit),
             GameMode::KillFest if self.team_count >= 2 => {
                 let tc = usize::from(self.team_count.min(4));
@@ -918,80 +953,65 @@ impl ModeRuntime {
 
     fn step_ctt(
         &mut self,
-        dt: f32,
+        scan: bool,
         world: &SimWorld,
-        vehicles: &mut [VehicleState],
+        vehicles: &[VehicleState],
         events: &mut Vec<SimEvent>,
     ) {
         let mut carried_by_team: Vec<(u32, usize)> = Vec::new();
         for (ti, trout) in self.trouts.iter_mut().enumerate() {
             if let Some(cid) = trout.carrier_vehicle_id {
-                if let Some(carrier) = vehicles
-                    .iter()
-                    .find(|v| v.id == cid && !v.destroyed && v.occupied)
-                {
-                    trout.position = carrier.position + Vec3::Y * 2.55;
+                let former = vehicles.iter().find(|v| v.id == cid);
+                if let Some(carrier) = former.filter(|v| v.is_active() && v.occupied) {
+                    trout.position = carrier.objective_position();
                     trout.at_home = false;
                     carried_by_team.push((cid, ti));
-                } else {
-                    if let Some(former) = vehicles.iter().find(|v| v.id == cid) {
-                        trout.position = former.position + Vec3::Y * 1.4;
-                        events.push(SimEvent::FeedMessage(format!(
-                            "{} dropped {}'s trout!",
-                            former.driver_name,
-                            Self::team_name(trout.team)
-                        )));
-                    }
-                    trout.carrier_vehicle_id = None;
-                    trout.dropped_timer = 5.0;
+                    continue;
                 }
-            } else {
-                if !trout.at_home {
-                    trout.dropped_timer -= dt;
-                    if trout.dropped_timer <= 0.0 {
-                        trout.position = trout.home_pos + Vec3::Y * 2.6;
-                        trout.at_home = true;
-                        events.push(SimEvent::FeedMessage(format!(
-                            "{}'s trout returned home!",
-                            Self::team_name(trout.team)
-                        )));
-                    }
+                trout.retire(
+                    former.map(VehicleState::objective_position),
+                    self.objective_elapsed,
+                );
+                if let Some(former) = former {
+                    events.push(SimEvent::FeedMessage(format!(
+                        "{} dropped {}'s trout!",
+                        former.driver_name,
+                        Self::team_name(trout.team)
+                    )));
                 }
-                for v in vehicles.iter() {
-                    // Guard against neutral team-0 sinking a trout into never-displayed team_scores[0]
-                    if v.destroyed || !v.occupied || v.team < 1 {
-                        continue;
-                    }
-                    let d = Vec3::new(
-                        v.position.x - trout.position.x,
-                        0.0,
-                        v.position.z - trout.position.z,
-                    );
-                    if d.length_squared() <= 8.5 * 8.5 {
-                        if v.team == trout.team && !trout.at_home {
-                            trout.position = trout.home_pos + Vec3::Y * 2.6;
-                            trout.at_home = true;
-                            if let Some(r) = self.scores.iter_mut().find(|r| r.vehicle_id == v.id) {
-                                r.saves += 1;
-                                r.score += 1;
-                            }
-                            events.push(SimEvent::FeedMessage(format!(
-                                "{} has saved {}'s trout",
-                                v.driver_name,
-                                Self::team_name(trout.team)
-                            )));
-                            break;
-                        } else if v.team != trout.team {
-                            trout.carrier_vehicle_id = Some(v.id);
-                            trout.at_home = false;
-                            events.push(SimEvent::FeedMessage(format!(
-                                "{} has taken {}'s trout!",
-                                v.driver_name,
-                                Self::team_name(trout.team)
-                            )));
-                            break;
-                        }
-                    }
+            }
+            // A retired CTFF cannot be touched. The host restores it
+            // only with a matching team participant and base (0x10031760).
+            if !trout.at_home {
+                if !scan || !vehicles.iter().any(|v| v.team == trout.team && v.occupied) {
+                    trout.dropped_timer = OBJECTIVE_INTERVAL - self.objective_elapsed as f32;
+                    continue;
+                }
+                trout.position = trout.home_pos;
+                trout.at_home = true;
+                trout.dropped_timer = 0.;
+                events.push(SimEvent::FeedMessage(format!(
+                    "{}'s trout returned home!",
+                    Self::team_name(trout.team)
+                )));
+            }
+            let Some(base) = world.trout_zones.iter().find(|z| z.team == trout.team) else {
+                continue;
+            };
+            for v in vehicles {
+                if !v.is_active() || !v.occupied || v.team < 1 || v.team == trout.team {
+                    continue;
+                }
+                if base.touches(v) {
+                    trout.carrier_vehicle_id = Some(v.id);
+                    trout.position = v.objective_position();
+                    trout.at_home = false;
+                    events.push(SimEvent::FeedMessage(format!(
+                        "{} has taken {}'s trout!",
+                        v.driver_name,
+                        Self::team_name(trout.team)
+                    )));
+                    break;
                 }
             }
         }
@@ -1001,38 +1021,30 @@ impl ModeRuntime {
                 continue;
             };
             let own_base = world.trout_zones.iter().find(|z| z.team == carrier.team);
-            if let Some(base) = own_base {
-                let d = Vec3::new(
-                    carrier.position.x - base.position.x,
-                    0.0,
-                    carrier.position.z - base.position.z,
-                );
-                if d.length_squared() <= (base.radius + 3.5).powi(2) {
-                    let own_trout_home = self
-                        .trouts
-                        .iter()
-                        .find(|t| t.team == carrier.team)
-                        .is_none_or(|t| t.at_home);
-                    if !own_trout_home {
-                        continue;
-                    }
-                    let scored_team = self.trouts[ti].team;
-                    self.trouts[ti].carrier_vehicle_id = None;
-                    self.trouts[ti].position = self.trouts[ti].home_pos + Vec3::Y * 2.6;
-                    self.trouts[ti].at_home = true;
-                    let idx = (carrier.team as usize).min(4);
-                    self.team_scores[idx] += 1;
-                    if let Some(r) = self.scores.iter_mut().find(|r| r.vehicle_id == cid) {
-                        // Exact DLL 0x10043e30: CTF catch scores +1
-                        r.catches += 1;
-                        r.score += 1;
-                    }
-                    events.push(SimEvent::FeedMessage(format!(
-                        "{} has scored with {}'s trout!",
-                        carrier.driver_name,
-                        Self::team_name(scored_team)
-                    )));
+            if own_base.is_some_and(|base| base.touches(carrier)) {
+                let own_trout_home = self
+                    .trouts
+                    .iter()
+                    .find(|t| t.team == carrier.team)
+                    .is_some_and(|t| t.at_home);
+                if !own_trout_home {
+                    continue;
                 }
+                let scored_team = self.trouts[ti].team;
+                // The catch callback retires the flag at 0x100782f9.
+                self.trouts[ti].retire(None, self.objective_elapsed);
+                let idx = (carrier.team as usize).min(4);
+                self.team_scores[idx] += 1;
+                if let Some(r) = self.scores.iter_mut().find(|r| r.vehicle_id == cid) {
+                    // Exact DLL 0x10043e30: CTF catch scores +1
+                    r.catches += 1;
+                    r.score += 1;
+                }
+                events.push(SimEvent::FeedMessage(format!(
+                    "{} has scored with {}'s trout!",
+                    carrier.driver_name,
+                    Self::team_name(scored_team)
+                )));
             }
         }
 
@@ -1057,106 +1069,63 @@ impl ModeRuntime {
     fn step_hot_potato(
         &mut self,
         dt: f32,
+        scan: bool,
         vehicles: &mut [VehicleState],
         events: &mut Vec<SimEvent>,
     ) {
         let Some(potato) = &mut self.potato else {
             return;
         };
-        potato.handoff_cooldown = (potato.handoff_cooldown - dt).max(0.0);
-        potato.no_giveback_timer = (potato.no_giveback_timer - dt).max(0.0);
-        if potato.no_giveback_timer <= 0.0 {
-            potato.last_giver_id = None;
-        }
-        potato.timer = (potato.timer - dt).max(0.0);
-
-        // Exact DLL 0x10088a50: quadratic spin rate omega = (1 - x^2)*2pi/5 + x^2*4pi
-        let x = 1.0 - (potato.timer / potato.max_timer.max(1.0)).clamp(0.0, 1.0);
-        let x2 = x * x;
-        potato.spin_rate = ((1.0 - x2) * HOT_POTATO_MIN_SPIN_RAD_S
-            + x2 * HOT_POTATO_MAX_SPIN_RAD_S)
-            .min(HOT_POTATO_MAX_SPIN_RAD_S);
-        potato.spin_angle = (potato.spin_angle + potato.spin_rate * dt) % std::f32::consts::TAU;
-
-        // Exact DLL 0x10044eb0 (M1): round-robin strictly to living occupied drivers — never fall
-        // back to unoccupied parked arena vehicles (leave potato loose if everyone is on foot).
-        let pick_next_alive = |vehicles: &[VehicleState], last_owner: Option<u32>| {
-            let mut alive: Vec<u32> = vehicles
-                .iter()
-                .filter(|v| !v.destroyed && v.occupied)
-                .map(|v| v.id)
-                .collect();
-            alive.sort_unstable();
-            if alive.is_empty() {
-                return None;
-            }
-            if let Some(prev) = last_owner {
-                alive
-                    .iter()
-                    .copied()
-                    .find(|&id| id > prev)
-                    .or_else(|| alive.iter().copied().find(|&id| id != prev))
-                    .or_else(|| alive.first().copied())
-            } else {
-                alive.first().copied()
-            }
-        };
-        if let Some(cid) = potato.carrier_vehicle_id {
-            if let Some(carrier) = vehicles
-                .iter()
-                .find(|v| v.id == cid && !v.destroyed && v.occupied)
-            {
-                potato.position = carrier.position + Vec3::Y * 2.55;
-            } else {
-                potato.carrier_vehicle_id = pick_next_alive(vehicles, Some(cid));
-            }
-        } else {
-            potato.carrier_vehicle_id = pick_next_alive(vehicles, None);
-        }
-
-        if potato.timer <= 0.0 {
-            let prev_cid = potato.carrier_vehicle_id;
-            if let Some(cid) = prev_cid
-                && let Some(victim) = vehicles.iter_mut().find(|v| v.id == cid)
-            {
-                let vpos = victim.position;
-                let vname = victim.driver_name.clone();
-                // Exact DLL: carrier destroyed cleanly with no bystander explosion
-                victim.apply_damage(999_999.0, 0x7070);
+        potato.giveback_timers.retain(|_, time| {
+            *time -= dt;
+            *time > 0.
+        });
+        let holder = vehicles
+            .iter_mut()
+            .find(|v| Some(v.id) == potato.carrier_vehicle_id && v.is_active() && v.occupied);
+        if let Some(victim) = holder {
+            potato.position = victim.objective_position();
+            potato.timer = (potato.timer - dt).max(0.);
+            if potato.timer <= 0. {
+                let cid = victim.id;
+                victim.destroy();
                 events.push(SimEvent::VehicleDestroyed {
                     target_id: cid,
                     attacker_id: None,
-                    position: vpos,
-                    message: format!("{vname} held the hot potato too long!"),
+                    position: victim.position,
+                    message: format!("{} held the hot potato too long!", victim.driver_name),
                 });
-                let living_ids: Vec<u32> = vehicles
-                    .iter()
-                    .filter(|v| !v.destroyed && v.occupied && v.id != cid)
-                    .map(|v| v.id)
-                    .collect();
                 for row in &mut self.scores {
                     if row.vehicle_id == cid {
                         row.losses += 1;
-                    } else if living_ids.contains(&row.vehicle_id) {
+                    } else if vehicles
+                        .iter()
+                        .any(|v| v.id == row.vehicle_id && !v.destroyed && v.occupied)
+                    {
                         row.wins += 1;
                     }
-                    // Exact DLL 0x10043e30: Hot Potato score = wins - losses
                     row.score = row.points(self.mode);
                 }
+                potato.retire();
+            } else {
+                // 0x10088aa0..0x10088b0b only advances a live fuse.
+                let x = 1. - potato.timer / potato.max_timer;
+                potato.spin_rate = ((1. - x * x) * HOT_POTATO_MIN_SPIN_RAD_S
+                    + x * x * HOT_POTATO_MAX_SPIN_RAD_S)
+                    .min(HOT_POTATO_MAX_SPIN_RAD_S);
+                potato.spin_angle =
+                    (potato.spin_angle + potato.spin_rate * dt) % std::f32::consts::TAU;
             }
+        } else {
+            potato.retire();
+        }
+        if scan
+            && potato.carrier_vehicle_id.is_none()
+            && let Some(car) = potato.next_holder(vehicles)
+        {
             potato.timer = potato.max_timer;
-            potato.carrier_vehicle_id = pick_next_alive(vehicles, prev_cid);
-            if let Some(cid) = potato.carrier_vehicle_id {
-                if let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == cid) {
-                    row.carries += 1;
-                }
-                if let Some(v) = vehicles.iter().find(|v| v.id == cid) {
-                    events.push(SimEvent::FeedMessage(format!(
-                        "{} has the hot potato!",
-                        v.driver_name
-                    )));
-                }
-            }
+            potato.spin_rate = HOT_POTATO_MIN_SPIN_RAD_S;
+            potato.assign(car, &mut self.scores, events);
         }
 
         let holder_name = potato
@@ -1187,7 +1156,7 @@ impl ModeRuntime {
             race.total_laps.to_string()
         };
         for v in vehicles {
-            if v.destroyed || !v.occupied {
+            if !v.is_active() || !v.occupied {
                 continue;
             }
             if let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == v.id) {
@@ -1261,7 +1230,62 @@ impl ModeRuntime {
     }
 }
 
+impl TroutZone {
+    // The base contact callback dispatches both flags (0x100761c1..0x10076209).
+    // Approximate the touching car with its oriented chassis bounds.
+    fn touches(&self, car: &VehicleState) -> bool {
+        let local = car.rotation.conjugate() * (self.position - car.position);
+        local.distance_squared(local.clamp(car.spec.bbox_min, car.spec.bbox_max))
+            <= self.radius * self.radius
+    }
+}
+
+impl TroutState {
+    fn retire(&mut self, position: Option<Vec3>, elapsed: f64) {
+        self.carrier_vehicle_id = None;
+        self.at_home = false;
+        self.dropped_timer = OBJECTIVE_INTERVAL - elapsed as f32;
+        if let Some(pos) = position {
+            self.position = pos;
+        }
+    }
+}
+
 impl HotPotatoState {
+    fn eligible(&self, car: &VehicleState) -> bool {
+        car.occupied && car.is_active() && !self.giveback_timers.contains_key(&car.id)
+    }
+
+    // 0x10044fb0..0x1004501e requires two eligible records, then
+    // chooses the next higher ID or wraps to the lowest.
+    fn next_holder<'a>(&self, cars: &'a [VehicleState]) -> Option<&'a VehicleState> {
+        let mut eligible = cars.iter().filter(|v| self.eligible(v));
+        let first = eligible.next()?;
+        let second = eligible.next()?;
+        [first, second]
+            .into_iter()
+            .chain(eligible)
+            .min_by_key(|v| (Some(v.id) <= self.previous_holder, v.id))
+    }
+
+    fn retire(&mut self) {
+        if let Some(id) = self.carrier_vehicle_id.take() {
+            self.previous_holder = Some(id);
+        }
+    }
+
+    fn assign(&mut self, car: &VehicleState, scores: &mut [ScoreRow], events: &mut Vec<SimEvent>) {
+        self.carrier_vehicle_id = Some(car.id);
+        self.position = car.objective_position();
+        if let Some(row) = scores.iter_mut().find(|r| r.vehicle_id == car.id) {
+            row.carries += 1;
+        }
+        events.push(SimEvent::FeedMessage(format!(
+            "{} has the hot potato!",
+            car.driver_name
+        )));
+    }
+
     // mpotat.slc PC 3410 / 3472: nearestPotatoTarget returns an
     // eligible recipient. Ignore unoccupied shells and the immune giver.
     pub(super) fn recipient<'a>(
@@ -1270,12 +1294,7 @@ impl HotPotatoState {
         cars: &'a [VehicleState],
     ) -> Option<&'a VehicleState> {
         cars.iter()
-            .filter(|v| {
-                v.id != bot.id
-                    && v.occupied
-                    && v.is_active()
-                    && !(self.no_giveback_timer > 0. && self.last_giver_id == Some(v.id))
-            })
+            .filter(|v| v.id != bot.id && self.eligible(v))
             .min_by(|a, b| {
                 a.position
                     .distance_squared(bot.position)
@@ -1373,11 +1392,6 @@ pub(super) fn bot_goal(
                     if let Some(carrier) = enemy_has_ours {
                         goal = Some(carrier.position);
                         allow_fire_at_goal = true;
-                    } else if let Some(loose_own) =
-                        own_trout.filter(|t| !t.at_home && t.carrier_vehicle_id.is_none())
-                    {
-                        // B3: recover our dropped trout before chasing another flag
-                        goal = Some(loose_own.position);
                     } else {
                         // B3: pick nearest enemy trout NOT already carried by a teammate (never ram allies!)
                         let enemy_trout = mode
@@ -1385,6 +1399,7 @@ pub(super) fn bot_goal(
                             .iter()
                             .filter(|t| {
                                 t.team != bot.team
+                                    && (t.at_home || t.carrier_vehicle_id.is_some())
                                     && !t.carrier_vehicle_id.is_some_and(|cid| {
                                         all_vehicles
                                             .iter()

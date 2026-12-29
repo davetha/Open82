@@ -1661,7 +1661,7 @@ export class TetrisGarage {
               <img class="tg-part-thumb" src="${this.uiAssetUrl(part.sprite_file)}" alt="${part.name}">
               <div class="tg-part-meta">
                 <div class="tg-part-name">${part.name}</div>
-                <div class="tg-part-sub">$${part.cost} &middot; ${part.weight}lb &middot; <span>${badge}</span>${banTag}</div>
+                <div class="tg-part-sub">$${part.cost} &middot; ${part.weight} lb &middot; <span>${badge}</span>${banTag}</div>
               </div>
             `;
             item.addEventListener("mouseenter", () => {

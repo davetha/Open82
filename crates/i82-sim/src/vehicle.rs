@@ -801,14 +801,20 @@ impl InternalDamage {
         [4, 4, 2, 1, 0][Self::tier(self.transmission)]
     }
 
-    pub fn degrade_bucket(&mut self, seed: u32) {
-        let mut idx = (seed as usize) & 3;
+    pub fn degrade_bucket(&mut self, index: u32) {
+        // 0x10079486 rounds to nearest, so the first probe may hit the
+        // unused zero-health entry 4. It still consumes one of four probes.
+        let mut idx = index as usize;
         for _ in 0..4 {
             let slot = match idx {
                 0 => &mut self.engine,
                 1 => &mut self.transmission,
                 2 => &mut self.suspension,
-                _ => &mut self.brakes,
+                3 => &mut self.brakes,
+                _ => {
+                    idx = 1;
+                    continue;
+                }
             };
             if Self::tier(*slot) < 4 {
                 *slot = (*slot + 0.25).min(1.0);
@@ -1055,6 +1061,12 @@ fn unit_damage_scale() -> f32 {
 impl VehicleState {
     pub(crate) fn hull_center(&self) -> Vec3 {
         self.position + self.rotation * self.spec.bbox_center
+    }
+
+    // CAR vtable 0x1022d618 -> 0x1004a1c0 copies H_POV and adds
+    // one metre to local Y before the parent transform.
+    pub(crate) fn objective_position(&self) -> Vec3 {
+        self.position + self.rotation * (self.spec.pov_local + Vec3::Y)
     }
 
     /// A hidden mission actor can still be queried by the VM, but cannot
@@ -1548,7 +1560,7 @@ impl VehicleState {
         self.apply_damage(amount * self.damage_scale, seed)
     }
 
-    pub fn apply_damage(&mut self, amount: f32, seed: u32) -> bool {
+    pub fn apply_damage(&mut self, amount: f32, _seed: u32) -> bool {
         if self.destroyed || self.regen.is_some() || self.mission_invincible || amount <= 0.0 {
             return false;
         }
@@ -1569,24 +1581,30 @@ impl VehicleState {
             let bucket = |hp: f32| (f64::from(hp) * 10_000. / f64::from(max_i)) as i32 / 250;
             let prev_bucket = bucket(prev_internal);
             let next_bucket = bucket(self.internal);
-            for b in next_bucket..prev_bucket {
-                let h = seed
-                    .wrapping_mul(1_103_515_245)
-                    .wrapping_add((b as u32).wrapping_mul(12_345) ^ 0x5bd1_e995);
-                if ((h >> 8) % 100) < 25 {
-                    self.internal_damage.degrade_bucket(h >> 16);
+            // 0x10079447..0x100794ad takes one draw per crossed band
+            // and a second draw only on success, from the damage stream.
+            for _ in next_bucket..prev_bucket {
+                if retail_draw(&mut self.damage_rng) & 0x7fff < 8192 {
+                    let roll = retail_draw(&mut self.damage_rng) & 0x7fff;
+                    let index = (f32::from(roll) / 8192.).round_ties_even() as u32;
+                    self.internal_damage.degrade_bucket(index);
                 }
             }
         }
         if self.internal <= 0.0 {
-            self.destroyed = true;
-            self.respawn_timer = 4.5;
-            self.engine_running = false;
-            self.tire_audio = TireAudio::default();
-            self.threats.fire_timer = 12.0;
+            self.destroy();
             return true;
         }
         false
+    }
+
+    // Hot Potato calls the destruction slot directly (0x10088b84).
+    pub(crate) fn destroy(&mut self) {
+        self.destroyed = true;
+        self.respawn_timer = 4.5;
+        self.engine_running = false;
+        self.tire_audio = TireAudio::default();
+        self.threats.fire_timer = 12.0;
     }
 
     // 0x10034f0b passes zero forward speed. 0x10060b3d starts a metre

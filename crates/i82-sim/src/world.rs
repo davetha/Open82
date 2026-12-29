@@ -832,10 +832,13 @@ impl SimWorld {
                 } else {
                     1
                 };
+                // 0x10075b92..0x10075c09 creates the contact sphere at
+                // frm-H_FLAG. All four shipped bases use a_flgbs1.sbx
+                // (translation 0,2.5,0) and the default radius 0x100756ee.
                 trout_zones.push(TroutZone {
                     team,
-                    position: pos,
-                    radius: 8.0,
+                    position: pos + rot * Vec3::Y * 2.5,
+                    radius: 1.0,
                 });
             }
 
