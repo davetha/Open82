@@ -131,7 +131,9 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
             cmd.pedestrian.strafe = 1.;
             cmd.pedestrian.sprint = true;
         }
-        if fired && sim.vehicles[0].is_player {
+        // USER now takes incoming fire before the VM tests isDead.
+        // Stay inside until the first burst passes, then exit during gas.
+        if fired && t >= 3750 && sim.vehicles[0].is_player {
             cmd.toggle_exit_enter = true;
         }
         // Keep the other approaching Creepers from killing the player.

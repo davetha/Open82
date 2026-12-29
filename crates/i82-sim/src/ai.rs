@@ -136,6 +136,188 @@ impl RegenApproach {
     }
 }
 
+fn evade_destination(mut delta: Vec3, flags: u32) -> bool {
+    // 0x10005c1e..0x10005c84 weights height only for acceptance.
+    delta.y *= 2.5;
+    delta.length_squared() > if flags & 2 != 0 { 3600. } else { 14400. }
+}
+
+// Return the directed shared edges, followed separately by the goal.
+// AIM's public find_path smooths centroids and loses those edge pairs.
+fn mesh_route(
+    nav: &i82_formats::aim::AimNavMesh,
+    start: usize,
+    target: usize,
+    evade: bool,
+) -> Option<(Vec<[Vec3; 2]>, Vec3)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let center = |i: usize| Vec3::from_array(nav.tris[i].centroid);
+    let mut parent = vec![usize::MAX; nav.tris.len()];
+    let mut costs = vec![f32::INFINITY; nav.tris.len()];
+    let mut open = BinaryHeap::new();
+    costs[start] = 0.;
+    open.push(Reverse((0u32, start, 0u32)));
+    let mut expanded = 0;
+    while let Some(Reverse((_, i, g))) = open.pop() {
+        if g != costs[i].to_bits() {
+            continue;
+        }
+        let tri = &nav.tris[i];
+        let done = if evade {
+            // 0x10005b4c/69 pops before 0x10005b71 checks whether
+            // the tree still has a root. Its last candidate is skipped.
+            // The synthetic start here precedes the retail neighbor list.
+            while open
+                .peek()
+                .is_some_and(|&Reverse((_, j, g))| g != costs[j].to_bits())
+            {
+                open.pop();
+            }
+            if expanded > 200 || (i != start && open.is_empty()) {
+                return None;
+            }
+            i != start && evade_destination(center(i) - center(target), tri.tri_flags)
+        } else {
+            i == target
+        };
+        if done {
+            let mut path = Vec::new();
+            let mut cursor = i;
+            while cursor != start {
+                let prev = parent[cursor];
+                let edge = nav.tris[prev]
+                    .edges
+                    .iter()
+                    .find(|e| e.neighbor_tri == cursor as i32)?;
+                let mut pair =
+                    [edge.v_start, edge.v_end].map(|v| Vec3::from_array(nav.vertices[v as usize]));
+                if crossed(pair, center(prev)) {
+                    pair.swap(0, 1);
+                }
+                path.push(pair);
+                cursor = prev;
+            }
+            path.reverse();
+            return Some((path, center(i)));
+        }
+        expanded += 1;
+        for edge in &tri.edges {
+            let Ok(j) = usize::try_from(edge.neighbor_tri) else {
+                continue;
+            };
+            let next = &nav.tris[j];
+            let flags = next.tri_flags;
+            // 0x10002a30 filters successors when already on a road.
+            if evade && tri.tri_flags & 1 != 0 && flags & 1 == 0 {
+                continue;
+            }
+            let step = center(i) - center(j);
+            let delta = (center(j) - center(target)).with_y(0.);
+            let weight = if flags & 1 == 0 {
+                15.
+            } else if flags & 32 != 0 {
+                0.6
+            } else if flags & 16 != 0 {
+                0.8
+            } else if flags & 8 != 0 {
+                0.9
+            } else {
+                1.
+            };
+            let factor = if next.traversal_cost.is_finite() && next.traversal_cost > 0. {
+                next.traversal_cost
+            } else {
+                1.
+            };
+            // 0x10002e20 and 0x10003060 use squared XZ distances.
+            let (cost, h) = if evade {
+                (
+                    step.with_y(0.).length_squared() * weight,
+                    (16777216. - delta.length_squared()) * factor / 25.,
+                )
+            } else {
+                (step.length() * factor.clamp(0.5, 8.), delta.length() * 0.5)
+            };
+            let g = costs[i] + cost;
+            if g < costs[j] {
+                costs[j] = g;
+                parent[j] = i;
+                // Monotone key for signed f32 scores, then triangle ID.
+                let score = (g + h).to_bits();
+                let key = if score >> 31 == 0 {
+                    score ^ 0x8000_0000
+                } else {
+                    !score
+                };
+                open.push(Reverse((key, j, g.to_bits())));
+            }
+        }
+    }
+    None
+}
+
+// 0x1001aa90..0x1001ab50 advances on equality. The signed line
+// equation is independent of the steering interpolation fraction.
+fn crossed([a, b]: [Vec3; 2], p: Vec3) -> bool {
+    let c = (f64::from(b.x) * f64::from(a.z) - f64::from(a.x) * f64::from(b.z)) as f32;
+    f64::from(b.z - a.z) * f64::from(p.x) + f64::from(a.x - b.x) * f64::from(p.z) + f64::from(c)
+        <= 0.
+}
+
+fn refresh_mesh(
+    bot: &mut VehicleState,
+    world: &SimWorld,
+    goal: Vec3,
+    tactic: AttackTactic,
+    dt: f32,
+) {
+    let evade = tactic.escape_from.is_some();
+    bot.bot_path_timer -= dt;
+    let following = evade && tactic.mesh_drive == MeshDrive::Follow && !bot.bot_path.is_empty();
+    if !following
+        && (tactic.mesh_drive == MeshDrive::Reenter
+            || bot.bot_path_timer <= 0.
+            || (!evade
+                && bot
+                    .bot_path
+                    .last()
+                    .is_some_and(|p| p.distance_squared(goal) > 324.)))
+    {
+        bot.bot_path.clear();
+        bot.bot_portals.clear();
+        bot.bot_path_timer = 0.5;
+        if let (Some(nav), Some(start), Some(target)) = (
+            &world.nav_mesh,
+            nav_triangle(world, bot.position, bot.bot_nav_triangle),
+            nav_triangle(world, goal, None),
+        ) && let Some((portals, end)) = mesh_route(nav, start, target, evade)
+        {
+            bot.bot_portals = portals;
+            bot.bot_path.push(if evade { end } else { goal });
+        }
+    }
+    let Some(&end) = bot.bot_path.last() else {
+        return;
+    };
+    let passed = bot
+        .bot_portals
+        .iter()
+        .take_while(|&&pair| crossed(pair, bot.position))
+        .count();
+    bot.bot_portals.drain(..passed);
+    // Modes 1 and 2 at 0x1026bc20.
+    let blend = if bot.position.distance_squared(goal) < 8100. {
+        0.5
+    } else {
+        0.7
+    };
+    bot.bot_path.clear();
+    bot.bot_path
+        .extend(bot.bot_portals.iter().map(|&[a, b]| b + (a - b) * blend));
+    bot.bot_path.push(end);
+}
+
 pub(super) fn refresh_bot_nav_path(
     bot: &mut VehicleState,
     goal: Option<Vec3>,
@@ -144,9 +326,17 @@ pub(super) fn refresh_bot_nav_path(
 ) {
     let (Some(nav), Some(goal)) = (&world.nav_mesh, goal) else {
         bot.bot_path.clear();
+        bot.bot_portals.clear();
         bot.bot_path_timer = 0.0;
         return;
     };
+    if bot.bot_reverse_timer <= 0.
+        && let Some(tactic) = bot.bot_tactic.filter(|t| t.kind == Tactic::Mesh)
+    {
+        refresh_mesh(bot, world, goal, tactic, dt);
+        return;
+    }
+    bot.bot_portals.clear();
     if bot.bot_reverse_timer > 0.0
         || goal.distance_squared(bot.position) < 5.0 * 5.0
         || world
@@ -157,12 +347,6 @@ pub(super) fn refresh_bot_nav_path(
         bot.bot_path.clear();
         bot.bot_path_timer = 0.0;
         return;
-    }
-    if bot
-        .bot_tactic
-        .is_some_and(|t| t.kind == Tactic::Mesh && t.mesh_drive == MeshDrive::Reenter)
-    {
-        bot.bot_path_timer = 0.;
     }
     bot.bot_path_timer -= dt;
     if bot.bot_path_timer <= 0.0
@@ -1113,7 +1297,7 @@ fn obstacles(
         // These casts originate at chassis base height. A weapon ray
         // would report the supporting terrain itself as an obstacle.
         let mut first = world
-            .solid_ray_fraction(start, start + delta)
+            .probe_fraction(start, start + delta)
             .map(|f| (f * reach, true));
         for car in cars {
             // +4 validity and owner exclusion, not the wreck bit.
@@ -1917,4 +2101,39 @@ mod tests {
             enemy.rotation = Quat::IDENTITY;
         }
     }
+}
+
+#[test]
+fn wave129_evade_portals() {
+    assert!(!evade_destination(Vec3::Y * 24., 2));
+    assert!(evade_destination(Vec3::Y * 24.1, 2));
+    assert!(!evade_destination(Vec3::X * 120., 0));
+    assert!(evade_destination(Vec3::X * 120.1, 0));
+    let edge = [Vec3::new(1., 0., 4.), Vec3::new(-1., 0., 4.)];
+    assert!(crossed(edge, Vec3::Z * 4.));
+    assert!(!crossed(edge, Vec3::Z * 5.));
+    assert!(crossed([edge[1], edge[0]], Vec3::Z * 5.));
+    let Some(sim) =
+        crate::tests::load_test_session_mode("m01", crate::modes::GameMode::KillFest, false)
+    else {
+        return;
+    };
+    let nav = sim.world.nav_mesh.as_ref().unwrap();
+    // Triangle 0 has just one successor. The same successor can
+    // still be selected by the ordinary point-to-point search.
+    assert!(mesh_route(nav, 0, 0, true).is_none());
+    assert_eq!(mesh_route(nav, 0, 1, false).unwrap().0.len(), 1);
+    let (path, goal) = mesh_route(nav, 1, 1, true).unwrap();
+    assert!(!path.is_empty());
+    assert!(!crossed(path[0], Vec3::from_array(nav.tris[1].centroid)));
+    let last = nav
+        .tris
+        .iter()
+        .position(|tri| tri.centroid == goal.to_array())
+        .unwrap();
+    assert!(evade_destination(
+        goal - Vec3::from_array(nav.tris[1].centroid),
+        nav.tris[last].tri_flags
+    ));
+    println!("MISSION w129 escape {} {last}", path.len());
 }

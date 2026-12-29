@@ -458,6 +458,7 @@ pub struct SimWorld {
     entity_audio: surfaces::EntityAudio,
     prop_audio: HashMap<u32, String>,
     box_props: Vec<u32>,
+    probe_excluded: Vec<bool>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
     pub level_name: String,
@@ -810,6 +811,7 @@ impl SimWorld {
         let mut prop_audio = HashMap::new();
         let mut box_props = Vec::new();
         let mut box_colliders = Vec::new();
+        let mut probe_excluded = vec![false; msa.objects.len()];
         let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
         let mut bunker_colliders = BTreeMap::new();
@@ -891,6 +893,10 @@ impl SimWorld {
                 continue;
             };
 
+            // STRU +0x248 and +0x24b are STF tokens 6 and 8. AI_Ignore
+            // is a different token (10) and is not tested by this cast.
+            probe_excluded[placement_idx] =
+                stf_def.driveable || stf_def.breakaway || stf_def.class == ObjectClass::CtfBase;
             if let Some(name) = &stf_def.entity.surface_audio_type {
                 prop_audio.insert(placement_idx as u32, name.to_ascii_lowercase());
             }
@@ -1294,6 +1300,7 @@ impl SimWorld {
 
         Self {
             prop_audio,
+            probe_excluded,
             box_props,
             entity_audio,
             texture_materials,
@@ -1686,7 +1693,60 @@ impl SimWorld {
     // 0x100ea910 mode 2. A finite segment can cross a thin wall,
     // hit the underside of a bridge or start inside a solid.
     pub(crate) fn solid_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
-        self.solid_ray_except(from, to, None).map(|h| h.0)
+        self.solid_ray_except(from, to, None, false).map(|h| h.0)
+    }
+
+    // Mode 3 adds projected walls for steep terrain, without treating
+    // ordinary ground under the chassis as a forward obstruction.
+    pub(crate) fn probe_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        use i82_formats::mrm::{GRID_TILES, TILE_SIZE};
+        let mut first = self
+            .solid_ray_except(from, to, None, true)
+            .map_or(f32::INFINITY, |h| h.0);
+        let a = from.xz();
+        let b = to.xz();
+        let origin = Vec2::new(self.terrain.bounds.x0 as f32, self.terrain.bounds.z0 as f32);
+        let low = ((a.min(b) - origin) / TILE_SIZE)
+            .floor()
+            .as_ivec2()
+            .max(glam::IVec2::ZERO);
+        let high = ((a.max(b) - origin) / TILE_SIZE)
+            .floor()
+            .as_ivec2()
+            .min(glam::IVec2::splat(GRID_TILES as i32 - 1));
+        for z in low.y..=high.y {
+            for x in low.x..=high.x {
+                let Some(tile) = self.terrain.tile_at(x as usize, z as usize) else {
+                    continue;
+                };
+                for q in 0..4 {
+                    let base =
+                        origin + Vec2::new((x * 2 + q % 2) as f32, (z * 2 + q / 2) as f32) * 16.;
+                    if a.max(b).cmplt(base).any() || a.min(b).cmpgt(base + Vec2::splat(16.)).any() {
+                        continue;
+                    }
+                    // 0x100e5140 samples the two normal Ys in each
+                    // quadrant. The split changes the sample pair.
+                    let split = tile.diagonal_mask & (1 << q) != 0;
+                    let steep = |x, z| {
+                        self.terrain
+                            .sample(base.x + x, base.y + z)
+                            .is_some_and(|s| s.normal[1] <= 0.74)
+                    };
+                    let flags = if steep(if split { 12. } else { 4. }, 4.) {
+                        0x40
+                    } else {
+                        0
+                    } | if steep(if split { 4. } else { 12. }, 12.) {
+                        0x20
+                    } else {
+                        0
+                    };
+                    probe_edges(a - base, b - base, flags, &mut first);
+                }
+            }
+        }
+        first.is_finite().then_some(first)
     }
 
     fn solid_ray_except(
@@ -1694,7 +1754,11 @@ impl SimWorld {
         from: Vec3,
         to: Vec3,
         owner: Option<u32>,
+        probe: bool,
     ) -> Option<(f32, Option<u32>, Vec3)> {
+        let excluded = |id: Option<u32>| {
+            probe && id.is_some_and(|i| self.probe_excluded.get(i as usize) == Some(&true))
+        };
         let delta = to - from;
         let mut first = f32::INFINITY;
         let mut prop = None;
@@ -1715,6 +1779,9 @@ impl SimWorld {
                     .filter_map(|(&id, b)| (Some(id) != owner).then_some((b, None))),
             )
         {
+            if excluded(id) {
+                continue;
+            }
             if let Some((lo, hi)) = box_interval(
                 b.inv_rotation * (from - b.center),
                 b.inv_rotation * delta,
@@ -1733,6 +1800,7 @@ impl SimWorld {
         let hi = from.max(to);
         for mesh in &self.mesh_colliders {
             if !mesh.active
+                || excluded(mesh.prop_id)
                 || hi.x < mesh.min_x
                 || lo.x > mesh.max_x
                 || hi.y < mesh.min_y
@@ -1788,7 +1856,7 @@ impl SimWorld {
         owner: u32,
     ) -> Option<(f32, Option<u32>, Option<Vec3>)> {
         let mut first = self
-            .solid_ray_except(from, to, Some(owner))
+            .solid_ray_except(from, to, Some(owner), false)
             .map(|(t, id, normal)| (t, id, Some(normal)));
         let delta = to - from;
         if let Some((t, p)) = self.breakaway_contact(from, to)
@@ -2640,6 +2708,36 @@ impl SimWorld {
     }
 }
 
+// 0x100ecb12..0x100ed253 always tests the descending diagonal for
+// either bit. Each half adds its two outer edges. Height is immaterial.
+fn probe_edges(from: Vec2, to: Vec2, flags: u8, first: &mut f32) {
+    if flags & 0x60 == 0 {
+        return;
+    }
+    let delta = to - from;
+    let mut edge = |p: Vec2, q: Vec2| {
+        let v = q - p;
+        let det = delta.perp_dot(v);
+        if det.abs() < 1e-6 {
+            return;
+        }
+        let t = (p - from).perp_dot(v) / det;
+        let u = (p - from).perp_dot(delta) / det;
+        if (0.0..=1.).contains(&u) && (0.0..=1.).contains(&t) && t < *first {
+            *first = t;
+        }
+    };
+    let a = Vec2::Y * 16.;
+    let b = Vec2::X * 16.;
+    edge(a, b);
+    for (mask, corner) in [(0x40, Vec2::ZERO), (0x20, a + b)] {
+        if flags & mask != 0 {
+            edge(a, corner);
+            edge(b, corner);
+        }
+    }
+}
+
 fn tri_height_at_xz(tri: &MeshTri, x: f32, z: f32) -> Option<f32> {
     let v0x = tri.c.x - tri.a.x;
     let v0z = tri.c.z - tri.a.z;
@@ -2764,4 +2862,63 @@ fn wave112_weather_clocks_and_draw_order() {
         storm.advance(WeatherKind::Snowing, forward, 0.5, &mut rng),
         Vec3::ZERO
     );
+}
+
+#[test]
+fn wave129_probe_edges() {
+    let mut world = SimWorld::from_arena(
+        "flat",
+        &MsaLevel::default(),
+        crate::tests::flat_terrain(),
+        &i82_vfs::MemoryOverlayProvider::new(),
+    );
+    let mut wall = |id, z| {
+        world.box_props.push(id);
+        world.box_colliders.push(SolidBoxCollider {
+            center: Vec3::Z * z,
+            rotation: Quat::IDENTITY,
+            inv_rotation: Quat::IDENTITY,
+            half_extents: Vec3::ONE,
+            bounding_radius_xz: 2.,
+        });
+    };
+    wall(0, 2.);
+    wall(1, 5.);
+    world.probe_excluded = vec![true, false];
+    let end = Vec3::Z * 8.;
+    assert_eq!(world.solid_ray_fraction(Vec3::ZERO, end), Some(0.125));
+    assert_eq!(world.probe_fraction(Vec3::ZERO, end), Some(0.5));
+    for (bits, expected) in [(0x40, 0.125), (0x20, 0.875), (0x60, 0.125), (0x10, 1.)] {
+        let mut first = 1.;
+        probe_edges(Vec2::new(-2., 4.), Vec2::new(14., 4.), bits, &mut first);
+        assert_eq!(first, expected);
+        println!("MISSION w129 edge {bits} {first}");
+    }
+
+    // A 32 m drop across 16 m gives a steep low corner. The
+    // descending diagonal is eleven metres ahead, independent of Y.
+    world.terrain.tiles.push(i82_formats::mrm::MrmTile {
+        x0: 0,
+        z0: 0,
+        x1: 32,
+        z1: 32,
+        detail_level: 0,
+        grid_dim: 3,
+        step: 16,
+        heights: vec![3200, 0, 0, 0, 0, 0, 0, 0, 0],
+        normal_indices: vec![0; 9],
+        diagonal_mask: 0,
+        tex_flip_u: 0,
+        tex_flip_v: 0,
+        tex_rotations: [0; 4],
+        texture_indices: [0; 4],
+        extra_flags: 0,
+        bounding_center: [0.; 3],
+        bounding_radius: 32.,
+    });
+    let a = Vec3::new(1., 60., 4.);
+    let b = a + Vec3::X * 14.;
+    assert_eq!(world.probe_fraction(a, b), Some(11. / 14.));
+    world.terrain.tiles[0].heights.fill(0);
+    assert_eq!(world.probe_fraction(a, b), None);
 }

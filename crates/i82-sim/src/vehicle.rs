@@ -851,6 +851,12 @@ pub struct ThreatFlags {
     pub fire_rate_mult: f32,
     #[serde(default)]
     pub fire_owner: Option<u32>,
+    // 0x10079815 prepends a node. The registration survives refresh and
+    // the final damage tick, until the next status pass unlinks the node.
+    #[serde(default)]
+    pub(crate) fire_order: Option<u64>,
+    #[serde(default)]
+    pub(crate) acid_order: Option<u64>,
     /// Exact DLL 0x10186c60 (S3): Fire-X 0.5 s countdown before extinguishing fire.
     #[serde(default)]
     pub fire_x_timer: f32,
@@ -877,9 +883,22 @@ pub struct ThreatFlags {
 }
 
 impl ThreatFlags {
+    pub(crate) fn register_damage(&mut self, next: &mut u64) {
+        for (timer, order) in [
+            (self.acid_timer, &mut self.acid_order),
+            (self.fire_timer, &mut self.fire_order),
+        ] {
+            if timer > 0. && order.is_none() {
+                *order = Some(*next);
+                *next += 1;
+            }
+        }
+    }
+
     pub(crate) fn clear_acid(&mut self) {
         self.acid_timer = 0.;
         self.acid_owner = None;
+        self.acid_order = None;
         self.acid_rate_mult = 0.;
     }
 }
@@ -992,6 +1011,8 @@ pub struct VehicleState {
     pub bot_overturned_timer: f32,
     #[serde(skip)]
     pub bot_path: Vec<Vec3>,
+    #[serde(skip)]
+    pub(crate) bot_portals: Vec<[Vec3; 2]>,
     #[serde(skip)]
     pub bot_path_timer: f32,
     #[serde(skip)]
@@ -1125,6 +1146,7 @@ impl VehicleState {
         self.is_player = player;
         self.mission_driver = mission_driver;
         self.bot_path.clear();
+        self.bot_portals.clear();
         self.bot_path_timer = 0.;
         self.bot_stuck_timer = 0.;
         self.bot_reverse_timer = 0.;
@@ -1307,6 +1329,7 @@ impl VehicleState {
             bot_reverse_timer: 0.0,
             bot_overturned_timer: 0.0,
             bot_path: Vec::new(),
+            bot_portals: Vec::new(),
             bot_path_timer: 0.0,
             bot_lock_target: None,
             bot_seeker: None,
@@ -1745,6 +1768,7 @@ impl VehicleState {
         self.reset_at(pos, rot);
         self.shield_flash_timers.fill(0.);
         self.bot_path.clear();
+        self.bot_portals.clear();
         self.bot_path_timer = 0.;
         self.bot_lock_target = None;
         self.bot_seeker = None;
@@ -1819,6 +1843,7 @@ impl VehicleState {
         self.threats.fire_timer = 0.0;
         self.threats.fire_rate_mult = 0.0;
         self.threats.fire_owner = None;
+        self.threats.fire_order = None;
         self.fire_driver = None;
     }
 
@@ -2290,62 +2315,70 @@ pub fn step_vehicle(
 ) -> VehicleStepEvents {
     let mut ev = step_chassis(v, input, world, dt);
     v.tick_attachments(dt);
-    if let Some(attacker) = tick_status(v, dt) {
-        ev.burned_out = true;
-        ev.burn_attacker = attacker;
+    let order = if v.threats.acid_order > v.threats.fire_order {
+        [DamageStatus::Acid, DamageStatus::Fire]
+    } else {
+        [DamageStatus::Fire, DamageStatus::Acid]
+    };
+    for kind in order {
+        if let Some(attacker) = tick_status(v, dt, kind) {
+            ev.burned_out = true;
+            ev.burn_attacker = attacker;
+        }
     }
     ev
 }
 
-// In a session the shared status manager runs after the object passes
-// and mission VM. Standalone vehicle callers still get a complete tick.
-pub(crate) fn tick_status(v: &mut VehicleState, dt: f32) -> Option<Option<u32>> {
-    let mut death = None;
-    if v.threats.fire_timer > 0.0 {
-        v.threats.fire_timer = (v.threats.fire_timer - dt).max(0.0);
-        // Exact DLL 0x10079620 / 0x10078f66 (F1): Type 4 fire burns at 900/s for 7.0 s,
-        // scaled by the status owner and target controller flags.
-        let fire_mult = if v.threats.fire_rate_mult > 0.0 {
-            v.threats.fire_rate_mult
-        } else {
-            1.0
-        };
-        if !v.spec.shields.fire_shield
-            && !v.destroyed
-            && v.apply_actor_damage(900.0 * fire_mult * dt, (v.position.x as u32) ^ 0x55aa)
-        {
-            // 0x100790c6..0x100790e8 passes the stored source before
-            // subtracting time. A refresh did not replace this actor.
-            death = Some(v.threats.fire_owner);
-        }
-        if v.threats.fire_timer <= 0.0 {
-            v.threats.fire_rate_mult = 0.0;
-            v.threats.fire_owner = None;
-            v.fire_driver = None;
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum DamageStatus {
+    Fire,
+    Acid,
+}
 
-    // Type 2 at 0x10079669..0x1007967e uses 500/s for 7 seconds.
-    // The same mask (0x6) as fire selects the controller scaling and
-    // full final damage step at 0x10078f66..0x100790e8.
-    if v.threats.acid_timer > 0.0 {
-        let mult = if v.threats.acid_rate_mult > 0. {
-            v.threats.acid_rate_mult
-        } else {
-            1.
-        };
-        if !v.spec.shields.acid_shield
-            && !v.destroyed
-            && v.apply_actor_damage(500. * mult * dt, (v.position.z as u32) ^ 0xAC1D)
-        {
-            death = Some(v.threats.acid_owner);
+// 0x10078e8b checks time on entry. A positive remainder buys a full
+// damage step, even when shorter than dt. Only the next pass unlinks it.
+pub(crate) fn tick_status(
+    v: &mut VehicleState,
+    dt: f32,
+    kind: DamageStatus,
+) -> Option<Option<u32>> {
+    let t = &v.threats;
+    let (rate, mult, owner, shield, seed) = match kind {
+        DamageStatus::Fire => {
+            if t.fire_timer <= 0. {
+                v.clear_burn();
+                return None;
+            }
+            (
+                900.,
+                t.fire_rate_mult,
+                t.fire_owner,
+                v.spec.shields.fire_shield,
+                (v.position.x as u32) ^ 0x55aa,
+            )
         }
-        v.threats.acid_timer -= dt;
-        if v.threats.acid_timer <= 0. {
-            v.threats.clear_acid();
+        DamageStatus::Acid => {
+            if t.acid_timer <= 0. {
+                v.threats.clear_acid();
+                return None;
+            }
+            (
+                500.,
+                t.acid_rate_mult,
+                t.acid_owner,
+                v.spec.shields.acid_shield,
+                (v.position.z as u32) ^ 0xAC1D,
+            )
         }
-    }
-    death
+    };
+    let damage = rate * (if mult > 0. { mult } else { 1. }) * dt;
+    let killed = !shield && !v.destroyed && v.apply_actor_damage(damage, seed);
+    let timer = match kind {
+        DamageStatus::Fire => &mut v.threats.fire_timer,
+        DamageStatus::Acid => &mut v.threats.acid_timer,
+    };
+    *timer = (*timer - dt).max(0.);
+    killed.then_some(owner)
 }
 
 pub(crate) fn step_chassis(

@@ -187,7 +187,78 @@ fn fatal_landing(drop: f32, velocity: Vec3) -> bool {
     drop > 6. || velocity.length_squared() > 100.
 }
 
+type FootHit = (usize, f32, Option<u32>);
+
 impl PedestrianState {
+    pub(crate) fn collect_blasts(
+        &mut self,
+        events: &[crate::SimEvent],
+        first: usize,
+        blasts: &[crate::weapons::BlastSource],
+        scale: f32,
+        hits: &mut Vec<FootHit>,
+    ) {
+        use crate::{SimEvent, weapons};
+        let ped_pos = self.position;
+        for (index, event) in events.iter().enumerate().skip(first) {
+            let SimEvent::Explosion {
+                position: epos,
+                radius: erad,
+            } = *event
+            else {
+                continue;
+            };
+            let source = blasts.iter().find(|b| b.event == index);
+            let distance = ped_pos.distance(epos);
+            if erad <= 0. || distance > erad {
+                continue;
+            }
+            let (raw, scripted) = if let Some(b) = source {
+                (
+                    b.damage * weapons::splash_falloff(b.class, distance, erad),
+                    b.scripted,
+                )
+            } else {
+                // Unattributed scenery and destruction effects.
+                (
+                    110. * weapons::quadratic_splash_falloff(distance, erad),
+                    false,
+                )
+            };
+            if raw != 0. {
+                let both = self.script_controlled && scripted;
+                hits.push((
+                    index,
+                    crate::difficulty::pedestrian_damage(if both { raw * 0.4 } else { raw }, scale),
+                    source.and_then(|b| b.owner),
+                ));
+                // PEDO +0x364 accumulates the unscaled blast kick (0x1007a039).
+                let push = (ped_pos - epos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
+                self.velocity += push * ((raw + 5000.).min(15000.) / 600.) + Vec3::Y * 2.;
+                self.position.y += 0.2;
+                self.grounded = false;
+            }
+        }
+    }
+
+    // Once a hit kills USER, a later nonlethal hit cannot steal credit.
+    pub(crate) fn take_hits(
+        &mut self,
+        hits: &mut Vec<FootHit>,
+        invincible: bool,
+    ) -> Option<Option<u32>> {
+        hits.sort_by_key(|h| h.0);
+        for (_, damage, owner) in hits.drain(..) {
+            if !invincible && self.health > 0. {
+                self.health = (self.health - damage).max(0.);
+                if self.health == 0. {
+                    return Some(owner);
+                }
+            }
+        }
+        None
+    }
+
     pub fn spawn_beside_vehicle(veh_pos: Vec3, veh_yaw: f32, world: &SimWorld) -> Self {
         let side = Vec3::new(veh_yaw.cos(), 0.0, -veh_yaw.sin());
         Self::try_exit_vehicle(veh_pos, veh_pos + side * 2.4, veh_yaw, world).unwrap_or_else(|| {

@@ -2069,6 +2069,7 @@ pub(crate) enum ProjectileWorld<'a> {
         user_scripted: bool,
         emitters: &'a mut Emitters,
         next_field_id: &'a mut u64,
+        next_status_id: &'a mut u64,
     },
 }
 
@@ -2170,8 +2171,52 @@ pub(crate) fn step_with_decoys(
     // and 0x101b33ac..0x101b33f0 retires the visual below -0.001.
     active_laser_beams.retain(|b| b.remaining_life > -0.001);
 
+    // 0x100616bc walks the sensor list for each CAR. The callback
+    // detonates immediately, before later projectiles can kill the car.
+    // 0x101b6c0a appends sensors, so removing one must preserve order.
+    if hazards.iter().any(|h| h.kind == HazardKind::ProximityMine) {
+        for i in 0..vehicles.len() {
+            if !vehicles[i].is_active() {
+                continue;
+            }
+            let (id, position) = (vehicles[i].id, vehicles[i].position);
+            hazards.retain(|h| {
+                if h.kind == HazardKind::ProximityMine
+                    && h.arm_delay <= dt
+                    && (h.mine_sensor_is_driver || id != h.owner_vehicle_id)
+                    && position.distance_squared(h.position) <= h.radius * h.radius
+                {
+                    detonate(h, &environment, vehicles, events, visual_explosions, blasts);
+                    return false;
+                }
+                true
+            });
+        }
+    }
+    // Only surviving mines have a fuse pass (+0x38, 0x101b70eb).
+    // Locally created rounds and mines share the next_id sequence.
+    let mut expired = Vec::new();
+    hazards.retain_mut(|h| {
+        h.remaining_life -= dt;
+        h.arm_delay = (h.arm_delay - dt).max(0.);
+        if h.remaining_life < 0. && h.kind == HazardKind::ProximityMine {
+            expired.push(h.clone());
+        }
+        h.remaining_life >= 0.
+    });
+    let mut fuses = expired.into_iter().peekable();
     // Stable order matters when a shot opens a hole for the next shot.
     projectiles.retain_mut(|proj| {
+        while let Some(mine) = fuses.next_if(|mine| mine.id < proj.id) {
+            detonate(
+                &mine,
+                &environment,
+                vehicles,
+                events,
+                visual_explosions,
+                blasts,
+            );
+        }
         let first = events.len();
         let beam = matches!(proj.class, WeaponClass::Laser | WeaponClass::Flame);
         let world: &SimWorld = match &environment {
@@ -2322,6 +2367,11 @@ pub(crate) fn step_with_decoys(
                 environment.finish_shot(proj, None, events, first);
             } else if hit_something {
                 apply_projectile_hit(proj, end_point, hit_target_idx, vehicles, events, blasts);
+                if let Some(index) = hit_target_idx
+                    && let ProjectileWorld::Live { next_status_id, .. } = &mut environment
+                {
+                    vehicles[index].threats.register_damage(next_status_id);
+                }
                 // 0x10185bf4..0x10185ce2 and 0x101b3983..0x101b39e8
                 // dispatch only the selected actor, even for adjacent props.
                 if !proj.cosmetic
@@ -2375,11 +2425,17 @@ pub(crate) fn step_with_decoys(
                     });
                 }
                 apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events, blasts);
-                if proj.class == WeaponClass::KarpoonMagma
-                    && let Some(index) = hit_target_idx
-                    && let ProjectileWorld::Live { next_field_id, .. } = &mut environment
+                if let Some(index) = hit_target_idx
+                    && let ProjectileWorld::Live {
+                        next_status_id,
+                        next_field_id,
+                        ..
+                    } = &mut environment
                 {
-                    vehicles[index].register_magma(next_field_id);
+                    vehicles[index].threats.register_damage(next_status_id);
+                    if proj.class == WeaponClass::KarpoonMagma {
+                        vehicles[index].register_magma(next_field_id);
+                    }
                 }
             }
             environment.finish_shot(proj, impact.map(|(pos, _)| pos), events, first);
@@ -2395,124 +2451,99 @@ pub(crate) fn step_with_decoys(
         }
     });
 
-    hazards.retain_mut(|h| {
-        h.remaining_life -= dt;
-        h.arm_delay = (h.arm_delay - dt).max(0.);
-        h.kind == HazardKind::ProximityMine || h.remaining_life >= 0.
+    for mine in fuses {
+        detonate(
+            &mine,
+            &environment,
+            vehicles,
+            events,
+            visual_explosions,
+            blasts,
+        );
+    }
+}
+
+fn detonate(
+    mine: &Hazard,
+    environment: &ProjectileWorld<'_>,
+    vehicles: &mut [VehicleState],
+    events: &mut Vec<SimEvent>,
+    visual_explosions: &mut Vec<SimEvent>,
+    blasts: &mut Vec<BlastSource>,
+) {
+    let Hazard {
+        position: hpos,
+        radius: hrad,
+        damage: hdmg,
+        owner_vehicle_id: howner,
+        cosmetic: hcosmetic,
+        ..
+    } = *mine;
+    let mine_blast_r = hdmg * 0.0025;
+    let owner_scripted =
+        environment.source_scripted(mine.source_driver.as_deref(), howner, vehicles);
+    // The cut Pop-Up shares the wire kind with a BM21. The
+    // launcher gives its sensor a distinct 4.2 m radius.
+    let (class, blast_pos) = if hrad == POP_UP_RADIUS {
+        events.push(SimEvent::MineBounce { position: hpos });
+        (WeaponClass::DropperPopUpMine, hpos + Vec3::Y * 2.2)
+    } else {
+        (WeaponClass::DropperMine, hpos)
+    };
+    let explosion = SimEvent::Explosion {
+        position: blast_pos,
+        radius: mine_blast_r,
+    };
+    if hcosmetic {
+        visual_explosions.push(explosion);
+        return;
+    }
+    blasts.push(BlastSource {
+        event: events.len(),
+        owner: Some(howner),
+        damage: hdmg,
+        scripted: owner_scripted,
+        class,
     });
-    let mut hi = 0;
-    while hi < hazards.len() {
-        if hazards[hi].kind != HazardKind::ProximityMine {
-            hi += 1;
+    events.push(explosion);
+    let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
+    for v_splash in vehicles.iter_mut() {
+        if !v_splash.is_active() {
             continue;
         }
-        let mut consumed = false;
-        let hpos = hazards[hi].position;
-        let hrad = hazards[hi].radius;
-        let hdmg = hazards[hi].damage;
-        let howner = hazards[hi].owner_vehicle_id;
-        let hcosmetic = hazards[hi].cosmetic;
-
-        // Retail W-4 + X1: expired proximity mines detonate with 0.0025 * damage radius (18.75 m for 7500 dmg)
-        let expired_mine = hazards[hi].remaining_life < 0.0;
-        let mine_blast_r = hdmg * 0.0025;
-
-        if hazards[hi].arm_delay <= 0.0 || expired_mine {
-            if expired_mine {
-                consumed = true;
+        let dist = v_splash.position.distance(blast_pos);
+        if dist < mine_blast_r {
+            // 0x101b71dc -> 0x10083a83 selects ordinary
+            // quadratic falloff, including the owner in range.
+            let falloff = quadratic_splash_falloff(dist, mine_blast_r);
+            let mult = if v_splash.script_controlled && owner_scripted {
+                0.4
             } else {
-                for veh in vehicles.iter_mut().filter(|v| v.is_active()) {
-                    let d2 = veh.position.distance_squared(hpos);
-                    if (hazards[hi].mine_sensor_is_driver || veh.id != howner) && d2 <= hrad * hrad
-                    {
-                        // 0x10180233..77 inclusive mine sensor. A restored
-                        // driver cannot equal this VHCL (0x101b75cd).
-                        consumed = true;
-                        break;
-                    }
-                }
-            }
-            if consumed {
-                let owner_scripted = environment.source_scripted(
-                    hazards[hi].source_driver.as_deref(),
-                    howner,
-                    vehicles,
-                );
-                // The cut Pop-Up shares the wire kind with a BM21. The
-                // launcher gives its sensor a distinct 4.2 m radius.
-                let (class, blast_pos) = if hrad == POP_UP_RADIUS {
-                    events.push(SimEvent::MineBounce { position: hpos });
-                    (WeaponClass::DropperPopUpMine, hpos + Vec3::Y * 2.2)
-                } else {
-                    (WeaponClass::DropperMine, hpos)
-                };
-                let explosion = SimEvent::Explosion {
-                    position: blast_pos,
-                    radius: mine_blast_r,
-                };
-                if hcosmetic {
-                    visual_explosions.push(explosion);
-                    hazards.swap_remove(hi);
-                    continue;
-                }
-                blasts.push(BlastSource {
-                    event: events.len(),
-                    owner: Some(howner),
-                    damage: hdmg,
-                    scripted: owner_scripted,
-                    class,
+                1.
+            };
+            let dmg = hdmg * falloff * mult;
+            let killed = v_splash.apply_actor_damage(dmg, v_splash.id ^ 7);
+            apply_explosion_knockback(v_splash, blast_pos, hdmg * falloff);
+            events.push(SimEvent::VehicleHit {
+                target_id: v_splash.id,
+                attacker_id: howner,
+                damage: dmg,
+                position: v_splash.position,
+                weapon_class: class,
+            });
+            if killed {
+                death_blasts.push((v_splash.position, Some(howner)));
+                events.push(SimEvent::VehicleDestroyed {
+                    target_id: v_splash.id,
+                    attacker_id: Some(howner),
+                    position: v_splash.position,
+                    message: format!("{} was roasted by a proximity mine!", v_splash.driver_name),
                 });
-                events.push(explosion);
-                let mut death_blasts: Vec<(Vec3, Option<u32>)> = Vec::new();
-                for v_splash in vehicles.iter_mut() {
-                    if !v_splash.is_active() {
-                        continue;
-                    }
-                    let dist = v_splash.position.distance(blast_pos);
-                    if dist < mine_blast_r {
-                        // 0x101b71dc -> 0x10083a83 selects ordinary
-                        // quadratic falloff, including the owner in range.
-                        let falloff = quadratic_splash_falloff(dist, mine_blast_r);
-                        let mult = if v_splash.script_controlled && owner_scripted {
-                            0.4
-                        } else {
-                            1.
-                        };
-                        let dmg = hdmg * falloff * mult;
-                        let killed = v_splash.apply_actor_damage(dmg, v_splash.id ^ 7);
-                        apply_explosion_knockback(v_splash, blast_pos, hdmg * falloff);
-                        events.push(SimEvent::VehicleHit {
-                            target_id: v_splash.id,
-                            attacker_id: howner,
-                            damage: dmg,
-                            position: v_splash.position,
-                            weapon_class: class,
-                        });
-                        if killed {
-                            death_blasts.push((v_splash.position, Some(howner)));
-                            events.push(SimEvent::VehicleDestroyed {
-                                target_id: v_splash.id,
-                                attacker_id: Some(howner),
-                                position: v_splash.position,
-                                message: format!(
-                                    "{} was roasted by a proximity mine!",
-                                    v_splash.driver_name
-                                ),
-                            });
-                        }
-                    }
-                }
-                for (bpos, battacker) in death_blasts {
-                    death_blast(bpos, battacker, vehicles, events, blasts);
-                }
             }
         }
-
-        if consumed {
-            hazards.swap_remove(hi);
-        } else {
-            hi += 1;
-        }
+    }
+    for (bpos, battacker) in death_blasts {
+        death_blast(bpos, battacker, vehicles, events, blasts);
     }
 }
 
@@ -2554,7 +2585,7 @@ fn ignite_from(
     scripted: bool,
     events: &mut Vec<SimEvent>,
 ) {
-    let fresh = veh.threats.fire_timer <= 0.;
+    let fresh = veh.threats.fire_timer <= 0. && veh.threats.fire_order.is_none();
     ignite_vehicle(veh, driver.is_none() && veh.id == owner, scripted, events);
     if fresh && veh.threats.fire_timer > 0. {
         veh.threats.fire_owner = Some(owner);
@@ -2618,7 +2649,9 @@ pub fn ignite_vehicle(
     if !veh.spec.shields.fire_shield {
         // 0x100796cb updates only time remaining. A second patch
         // cannot replace the original attacker.
-        if veh.threats.fire_timer <= 0. || veh.threats.fire_rate_mult <= 0. {
+        if veh.threats.fire_order.is_none()
+            && (veh.threats.fire_timer <= 0. || veh.threats.fire_rate_mult <= 0.)
+        {
             veh.fire_driver = None;
             veh.threats.fire_owner = self_inflicted.then_some(veh.id);
             veh.threats.fire_rate_mult = burn_multiplier(veh, self_inflicted, owner_scripted);
@@ -2781,7 +2814,7 @@ fn apply_status_at(
             if !veh.spec.shields.acid_shield {
                 // Lost Features connects the dormant acid callback to
                 // type 2. 0x10079648..0x10079688 refreshes time only.
-                if veh.threats.acid_timer <= 0. {
+                if veh.threats.acid_timer <= 0. && veh.threats.acid_order.is_none() {
                     veh.threats.acid_owner = source.map(|(id, _)| id);
                     veh.threats.acid_rate_mult = burn_multiplier(
                         veh,

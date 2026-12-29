@@ -2729,6 +2729,7 @@ fn delayed_result(sim: &mut crate::SimSession, seconds: i32) -> Vec<SimEvent> {
 
 #[cfg(test)]
 mod tests {
+    mod wave129;
     use super::*;
     use crate::{FIXED_DT, SimSession, modes::GameMode, tests::load_test_session_mode};
     use i82_formats::slc::{SlcInstruction, SlcThreadInit};
@@ -2970,8 +2971,11 @@ mod tests {
                         // Use the clear firing lane from A2 for the remaining waves.
                         stage_trip_car(victim, Vec3::new(1077., 3., 707.), Vec3::Z, 0.);
                     }
-                    victim.armor = 0.;
-                    victim.internal = 1.;
+                    // Keep blockG2 alive for the nearest-enemy branch at PC 4427.
+                    if name != "blockG2" {
+                        victim.armor = 0.;
+                        victim.internal = 1.;
+                    }
                     let pos = victim.position;
                     if level == "t04" {
                         assert_eq!(sim.player_control, ControlMode::OnFoot);
@@ -2982,6 +2986,12 @@ mod tests {
                         stage_trip_car(&mut sim.vehicles[0], pos - Vec3::Z * 10., Vec3::Z, 0.);
                         cmd.fire_hardpoint = Some(0);
                     }
+                }
+                if level == "t24" && t == 1120 {
+                    let i = actor(&sim, "blockG2");
+                    assert!(sim.vehicles[i].is_active());
+                    let pos = rt.path_anchor(3).unwrap() - Vec3::X * 90.;
+                    stage_trip_car(&mut sim.vehicles[i], pos, Vec3::Z, 0.);
                 }
                 if level == "t23" {
                     cmd.toggle_exit_enter = matches!(t, 150 | 210 | 310 | 2750 | 3000);

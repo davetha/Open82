@@ -332,6 +332,7 @@ pub struct SimSession {
     pub vehicle_specials: Vec<Vec<WeaponSlot>>,
     pub decoys: Vec<CountermeasureDecoy>,
     next_field_id: u64,
+    next_status_id: u64,
     effects_rng: u32,
     spawn_rng: u32,
     ai_gun_rng: u32,
@@ -972,6 +973,7 @@ impl SimSession {
             vehicle_specials,
             decoys: Vec::new(),
             next_field_id: 1,
+            next_status_id: 1,
             effects_rng: vehicle::RETAIL_SEED,
             spawn_rng: 1,
             ai_gun_rng: 1,
@@ -2478,6 +2480,9 @@ impl SimSession {
             ) else {
                 return;
             };
+            self.vehicles[pidx]
+                .threats
+                .register_damage(&mut self.next_status_id);
             self.vehicles[pidx].register_magma(&mut self.next_field_id);
             self.events.push(SimEvent::VehicleHit {
                 target_id: vid,
@@ -2519,6 +2524,7 @@ impl SimSession {
             .map(WeaponClass::from_slug)
             .unwrap_or(WeaponClass::Slug);
         let hit = weapons::remote_hit(v, attacker_id, class, amount, &mut self.events);
+        v.threats.register_damage(&mut self.next_status_id);
         v.register_magma(&mut self.next_field_id);
         if let Some((_, true)) = hit {
             // Remote hits arrive between ticks, before step clears the event queue.
@@ -3573,7 +3579,7 @@ impl SimSession {
                             goal.0 = Some(waypoint);
                         }
                         let path_goal = match (veh.bot_tactic, bot_targets[vi]) {
-                            (Some(tactic), Some(enemy)) => Some(tactic.path_goal(veh, enemy)),
+                            (Some(_), Some(enemy)) => Some(enemy.position),
                             _ => goal.0,
                         };
                         ai::refresh_bot_nav_path(veh, path_goal, &self.world, dt);
@@ -3945,8 +3951,13 @@ impl SimSession {
         // These visual explosions have already dealt direct damage, or
         // belong to a cosmetic replay. Never feed them back into local splash.
         let mut visual_explosions = Vec::new();
-        let mut ped_dmg_total = 0.0_f32;
-        let mut ped_last_attacker: Option<u32> = None;
+        let mut foot_hits = Vec::new();
+        // PEDO +0x38 queries fire before the strip manager retires it.
+        if self.player_control == ControlMode::OnFoot
+            && let Some(h) = weapons::fire_contact(&self.hazards, self.pedestrian.position)
+        {
+            foot_hits.push((0, self.pedestrian.health, Some(h.owner_vehicle_id)));
+        }
         let local_vid_for_ped = self.vehicles.first().map(|v| v.id).unwrap_or(1);
         // A car checks the strip in +0x38 (0x100618e7). Existing
         // attachments follow their host, ahead of newly fired rounds.
@@ -3958,6 +3969,7 @@ impl SimSession {
             &mut self.events,
         );
         for veh in &mut self.vehicles {
+            veh.threats.register_damage(&mut self.next_status_id);
             if !veh.mission_hidden && veh.regen.is_none() {
                 if self.remote_vehicle_ids.contains(&veh.id) {
                     veh.tick_magma(dt);
@@ -4004,8 +4016,11 @@ impl SimSession {
                             weapon_class: shot.class,
                         });
                     } else {
-                        ped_dmg_total += ped_hit(shot.damage);
-                        ped_last_attacker = Some(shot.owner_vehicle_id);
+                        foot_hits.push((
+                            events.len(),
+                            ped_hit(shot.damage),
+                            Some(shot.owner_vehicle_id),
+                        ));
                     }
                 }
                 return Some((position, peer.is_none()));
@@ -4035,8 +4050,7 @@ impl SimSession {
                 if contact.distance_squared(center) <= 1.15 * 1.15 {
                     hit_ped = Some(contact);
                     if !p_cosmetic && p_class != WeaponClass::AcidThrower {
-                        ped_dmg_total += ped_hit(p_dmg);
-                        ped_last_attacker = Some(p_owner);
+                        foot_hits.push((events.len(), ped_hit(p_dmg), Some(p_owner)));
                     }
                 }
             }
@@ -4074,6 +4088,7 @@ impl SimSession {
                 user_scripted: self.pedestrian.script_controlled,
                 emitters: &mut self.emitters,
                 next_field_id: &mut self.next_field_id,
+                next_status_id: &mut self.next_status_id,
             },
             &self.decoys,
             &mut self.vehicles,
@@ -4085,6 +4100,62 @@ impl SimSession {
             &mut visual_explosions,
             &mut blasts,
         );
+        // PEDO +0x38 and +0x3c both precede the mission pass. Hit
+        // indices merge direct rounds with blasts in dispatch order.
+        let mut respawn_on_foot = false;
+        let mut foot_death = None;
+        if self.player_control == ControlMode::OnFoot {
+            let ped_pos = self.pedestrian.position;
+            self.pedestrian.collect_blasts(
+                &self.events,
+                0,
+                &blasts,
+                pedestrian_scale,
+                &mut foot_hits,
+            );
+            for i in pedestrian_cuts {
+                let v = &self.vehicles[i];
+                foot_hits.push((
+                    self.events.len(),
+                    ped_hit(v.contact_damage_bonus * dt),
+                    Some(v.id),
+                ));
+                self.events.push(SimEvent::GateSound {
+                    sound: "wcarbcut.wav".into(),
+                    position: ped_pos,
+                });
+            }
+            for v in &mut self.vehicles {
+                if let Some((damage, bumper)) = self.pedestrian.car_impact(v) {
+                    self.events.push(if bumper {
+                        SimEvent::GateSound {
+                            sound: "structo.wav".into(),
+                            position: ped_pos,
+                        }
+                    } else {
+                        self.world.pedestrian_impact(ped_pos)
+                    });
+                    if damage > 0. {
+                        foot_hits.push((self.events.len(), damage, Some(v.id)));
+                        self.events.push(SimEvent::FeedMessage(format!(
+                            "Run over by {}!",
+                            v.driver_name
+                        )));
+                    }
+                }
+            }
+            let death = if fatal_landing {
+                Some(None)
+            } else {
+                self.pedestrian
+                    .take_hits(&mut foot_hits, self.user_invincible())
+            };
+            if let Some(owner) = death {
+                foot_death = self.foot_death_event(local_vid_for_ped, owner);
+                respawn_on_foot = true;
+            }
+        }
+        let before_vm = self.events.len();
         // 0x100d91a4 precedes the status list at 0x100d963f. A lethal
         // burn is visible to isDead on the following VM pass.
         if self.local_peer_id.is_none() && self.mission_runtime.is_some() {
@@ -4121,15 +4192,28 @@ impl SimSession {
                     weapons::burn_multiplier(v, driver.is_none() && owner == v.id, scripted);
             }
         }
-        for i in 0..self.vehicles.len() {
-            let veh = &mut self.vehicles[i];
+        // Global newest-first order matters even across targets: the
+        // first wreck can kill the next target with its own blast.
+        let mut statuses = Vec::new();
+        for (i, veh) in self.vehicles.iter().enumerate() {
             if veh.mission_hidden
                 || veh.regen.is_some()
                 || self.remote_vehicle_ids.contains(&veh.id)
             {
                 continue;
             }
-            if let Some(attacker_id) = vehicle::tick_status(veh, dt) {
+            let t = &veh.threats;
+            if let Some(order) = t.fire_order {
+                statuses.push((order, i, vehicle::DamageStatus::Fire));
+            }
+            if let Some(order) = t.acid_order {
+                statuses.push((order, i, vehicle::DamageStatus::Acid));
+            }
+        }
+        statuses.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        for (_, i, kind) in statuses {
+            let veh = &mut self.vehicles[i];
+            if let Some(attacker_id) = vehicle::tick_status(veh, dt, kind) {
                 let position = veh.position;
                 self.events.push(SimEvent::VehicleDestroyed {
                     target_id: veh.id,
@@ -4146,119 +4230,26 @@ impl SimSession {
                 );
             }
         }
-        let mut respawn_on_foot = false;
-        let mut foot_death = None;
-        // Pedestrian vulnerability: enemy vehicle ram (PED_RAM), explosions, fire patches & proximity mines
-        if self.player_control == ControlMode::OnFoot {
-            let ped_pos = self.pedestrian.position;
-            let mut ped_dmg = ped_dmg_total;
-            let mut attacker_for_ped = ped_last_attacker;
-
-            // Explosions fired this tick hurt on-foot pedestrians within splash radius
-            for (index, event) in self.events.iter().enumerate() {
-                let SimEvent::Explosion {
-                    position: epos,
-                    radius: erad,
-                } = *event
-                else {
-                    continue;
-                };
-                let source = blasts.iter().find(|b| b.event == index);
-                let distance = ped_pos.distance(epos);
-                if erad <= 0. || distance > erad {
-                    continue;
-                }
-                let (raw, scripted) = if let Some(b) = source {
-                    (
-                        b.damage * weapons::splash_falloff(b.class, distance, erad),
-                        b.scripted,
-                    )
-                } else {
-                    // Unattributed scenery and destruction effects.
-                    (
-                        110. * weapons::quadratic_splash_falloff(distance, erad),
-                        false,
-                    )
-                };
-                if raw != 0. {
-                    let both = self.pedestrian.script_controlled && scripted;
-                    ped_dmg += ped_hit(if both { raw * 0.4 } else { raw });
-                    if let Some(b) = source {
-                        attacker_for_ped = b.owner;
-                    }
-                    // PEDO +0x364 accumulates the unscaled blast kick (0x1007a039).
-                    let push = (ped_pos - epos + Vec3::Y * 1.3).normalize_or(Vec3::Y);
-                    self.pedestrian.velocity +=
-                        push * ((raw + 5000.).min(15000.) / 600.) + Vec3::Y * 2.;
-                    self.pedestrian.position.y += 0.2;
-                    self.pedestrian.grounded = false;
-                }
-            }
-
-            // PEDO calls its death slot directly for a patch contact
-            // (0x100955db..0x100955fa), bypassing status and HP scaling.
-            if let Some(h) = weapons::fire_contact(&self.hazards, ped_pos) {
-                ped_dmg = self.pedestrian.health;
-                attacker_for_ped = Some(h.owner_vehicle_id);
-            }
-
-            for i in pedestrian_cuts {
-                let v = &self.vehicles[i];
-                ped_dmg += ped_hit(v.contact_damage_bonus * dt);
-                attacker_for_ped = Some(v.id);
-                self.events.push(SimEvent::GateSound {
-                    sound: "wcarbcut.wav".into(),
-                    position: ped_pos,
-                });
-            }
-            for v in &mut self.vehicles {
-                if let Some((damage, bumper)) = self.pedestrian.car_impact(v) {
-                    self.events.push(if bumper {
-                        SimEvent::GateSound {
-                            sound: "structo.wav".into(),
-                            position: ped_pos,
-                        }
-                    } else {
-                        self.world.pedestrian_impact(ped_pos)
-                    });
-                    if damage > 0. {
-                        ped_dmg += damage;
-                        attacker_for_ped = Some(v.id);
-                        self.events.push(SimEvent::FeedMessage(format!(
-                            "Run over by {}!",
-                            v.driver_name
-                        )));
-                    }
-                }
-            }
-            if fatal_landing {
-                // The landing dispatch precedes subsequent contacts this tick.
-                attacker_for_ped = None;
-            }
-            if fatal_landing || (ped_dmg != 0.0 && !self.user_invincible()) {
-                self.pedestrian.health = (self.pedestrian.health - ped_dmg).max(0.0);
-                if self.pedestrian.health <= 0.0 {
-                    // USER and the parked chassis share one score row. A
-                    // simultaneous wreck already carries the firing identity.
-                    if !self.events.iter().any(|e| matches!(e,
-                        SimEvent::VehicleDestroyed { target_id, .. } if *target_id == local_vid_for_ped
-                    )) {
-                        foot_death = Some(self.events.len());
-                        if let Some(rt) = &mut self.mission_runtime {
-                            rt.credit_user_death(self.events.len(), attacker_for_ped);
-                        }
-                        self.events.push(SimEvent::VehicleDestroyed {
-                            target_id: local_vid_for_ped,
-                            attacker_id: attacker_for_ped,
-                            position: ped_pos,
-                            message: "You were wasted on foot!".to_string(),
-                        });
-                    }
-                    respawn_on_foot = true;
-                }
+        // A status death can create a second, post-VM wave of blasts.
+        if !respawn_on_foot
+            && self.player_control == ControlMode::OnFoot
+            && self.events.len() > before_vm
+        {
+            self.pedestrian.collect_blasts(
+                &self.events,
+                before_vm,
+                &blasts,
+                pedestrian_scale,
+                &mut foot_hits,
+            );
+            if let Some(owner) = self
+                .pedestrian
+                .take_hits(&mut foot_hits, self.user_invincible())
+            {
+                foot_death = self.foot_death_event(local_vid_for_ped, owner);
+                respawn_on_foot = true;
             }
         }
-
         self.events.extend(visual_explosions);
         let destroyed_events: Vec<_> = self
             .events
@@ -5002,6 +4993,28 @@ impl SimSession {
         }
 
         recent_attacks
+    }
+
+    fn foot_death_event(&mut self, id: u32, owner: Option<u32>) -> Option<usize> {
+        // USER and the parked chassis share one score row.
+        if self
+            .events
+            .iter()
+            .any(|e| matches!(e, SimEvent::VehicleDestroyed { target_id, .. } if *target_id == id))
+        {
+            return None;
+        }
+        let index = self.events.len();
+        if let Some(rt) = &mut self.mission_runtime {
+            rt.credit_user_death(index, owner);
+        }
+        self.events.push(SimEvent::VehicleDestroyed {
+            target_id: id,
+            attacker_id: owner,
+            position: self.pedestrian.position,
+            message: "You were wasted on foot!".to_string(),
+        });
+        Some(index)
     }
 
     fn step_mission_runtime(&mut self, dt: f32, any_keypress: bool) {

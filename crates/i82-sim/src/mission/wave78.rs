@@ -6928,6 +6928,8 @@ fn wave115_acid_contacts_and_cure() {
     }
     assert_eq!(ticks, 561);
     assert_eq!(victim.armor, 20000. - 561. * 6.25);
+    assert_eq!(victim.threats.acid_owner, Some(77));
+    crate::step_vehicle(&mut victim, Default::default(), &sim.world, FIXED_DT);
     assert_eq!(victim.threats.acid_owner, None);
     sim.vehicles[0].threats.fire_timer = 4.;
     sim.vehicle_specials[0] =
@@ -9948,4 +9950,164 @@ fn wave128_story_wreck() {
         assert!(car.destroyed && !car.engine_running);
     }
     println!("DAMAGE w128 story {}", sim.vehicles[0].respawn_timer);
+}
+
+#[test]
+fn wave129_status_order() {
+    for reverse in [false, true] {
+        let mut sim = wave107_session();
+        let mut hits = [("flame", 77), ("acid_thrower", 88)];
+        if reverse {
+            hits.reverse();
+        }
+        for (class, id) in hits {
+            sim.apply_remote_damage(id, 1., Some(class));
+        }
+        // Refreshing the older effect must not promote it.
+        sim.apply_remote_damage(99, 1., Some(hits[0].0));
+        let v = &mut sim.vehicles[0];
+        assert_eq!(
+            (v.threats.fire_owner, v.threats.acid_owner),
+            (Some(77), Some(88))
+        );
+        v.armor = 0.;
+        v.internal = 1.;
+        let kills = sim
+            .step(FIXED_DT, &Default::default())
+            .into_iter()
+            .filter_map(|ev| match ev {
+                SimEvent::VehicleDestroyed { attacker_id, .. } => attacker_id,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kills, [hits[1].1]);
+        println!("DAMAGE w129 newest {reverse} {kills:?}");
+    }
+    // Add the second car's effect last: its blast must beat the
+    // player's own pending lethal burn despite the reverse roster order.
+    let mut sim = wave107_session();
+    sim.apply_remote_damage(77, 1., Some("flame"));
+    let mut other = wave103_roster().remove(1);
+    other.position += Vec3::X * 5.;
+    other.occupied = false;
+    other.threats.acid_timer = FIXED_DT;
+    other.threats.acid_owner = Some(88);
+    sim.vehicles.push(other);
+    sim.vehicle_weapons.push(vec![]);
+    sim.vehicle_specials.push(vec![]);
+    for v in &mut sim.vehicles {
+        v.armor = 0.;
+        v.internal = 1.;
+    }
+    let deaths = sim
+        .step(FIXED_DT, &Default::default())
+        .into_iter()
+        .filter_map(|e| match e {
+            SimEvent::VehicleDestroyed {
+                target_id,
+                attacker_id,
+                ..
+            } => Some((target_id, attacker_id)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deaths, [(2, Some(88)), (1, Some(88))]);
+    println!("DAMAGE w129 wreck {deaths:?}");
+
+    let mut sim = wave107_session();
+    sim.apply_remote_damage(77, 1., Some("flame"));
+    sim.vehicles[0].threats.fire_timer = FIXED_DT * 0.5;
+    let hp = sim.vehicles[0].armor;
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(
+        sim.vehicles[0].armor,
+        hp - 900. * FIXED_DT * sim.vehicles[0].damage_scale
+    );
+    sim.apply_remote_damage(88, 1., Some("flame"));
+    assert_eq!(sim.vehicles[0].threats.fire_owner, Some(77));
+    sim.vehicles[0].threats.fire_timer = FIXED_DT;
+    sim.step(FIXED_DT, &Default::default());
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.vehicles[0].threats.fire_owner, None);
+    sim.apply_remote_damage(88, 1., Some("flame"));
+    assert_eq!(sim.vehicles[0].threats.fire_owner, Some(88));
+}
+
+#[test]
+fn wave129_mine_order() {
+    use crate::{Hazard, HazardKind, WeaponClass};
+    // A CAR sensor precedes a live slug. Without contact, the mine's
+    // position in the object list decides whether its fuse beats the slug.
+    for (id, offset, expected) in [(601, 0., 77), (599, 4., 77), (601, 4., 2)] {
+        let mut sim = wave107_session();
+        sim.apply_remote_damage(88, 1., Some("flame"));
+        sim.apply_remote_damage(99, 1., Some("acid_thrower"));
+        let v = &mut sim.vehicles[0];
+        v.armor = 0.;
+        v.internal = 1.;
+        let mut shot =
+            super::wave67::shot(v.hull_center(), Vec3::Z * 10., WeaponClass::Slug, 1000.);
+        shot.owner_vehicle_id = 2;
+        sim.projectiles.push(shot);
+        sim.hazards.push(Hazard {
+            id,
+            kind: HazardKind::ProximityMine,
+            fire_strip: None,
+            mine_sensor_is_driver: false,
+            owner_vehicle_id: 77,
+            source_driver: None,
+            position: v.position + Vec3::X * offset,
+            radius: 3.,
+            damage: 7500.,
+            remaining_life: 0.,
+            arm_delay: 0.,
+            cosmetic: false,
+        });
+        let kills = sim
+            .step(FIXED_DT, &Default::default())
+            .into_iter()
+            .filter_map(|ev| match ev {
+                SimEvent::VehicleDestroyed { attacker_id, .. } => attacker_id,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kills, [expected]);
+        assert!(sim.hazards.is_empty());
+        println!("DAMAGE w129 mine {id} {offset} {kills:?}");
+    }
+}
+
+#[test]
+fn wave129_ped_contact() {
+    use crate::{Hazard, HazardKind, WeaponClass};
+    let mut sim = parked_session();
+    let pos = sim.pedestrian.position;
+    sim.hazards.push(Hazard {
+        id: 1,
+        kind: HazardKind::FirePatch,
+        fire_strip: None,
+        mine_sensor_is_driver: false,
+        owner_vehicle_id: 77,
+        source_driver: None,
+        position: pos,
+        radius: 2.,
+        damage: 3000.,
+        remaining_life: 0.,
+        arm_delay: 0.,
+        cosmetic: false,
+    });
+    let mut shot = super::wave67::shot(pos + Vec3::Y, Vec3::Z * 10., WeaponClass::Slug, 1000.);
+    shot.owner_vehicle_id = 88;
+    sim.projectiles.push(shot);
+    let events = sim.step(FIXED_DT, &Default::default());
+    let kills = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SimEvent::VehicleDestroyed { attacker_id, .. } => *attacker_id,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kills, [77]);
+    assert!(sim.hazards.is_empty());
+    println!("DAMAGE w129 pedestrian {kills:?}");
 }
