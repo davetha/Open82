@@ -2301,7 +2301,10 @@ async function launchLostFeaturesMod() {
     }
   }
 
-  if (!(await ensureClientStarted({ arena }))) return;
+  const wasStarted = Boolean(shell.wasm);
+  if (!(await ensureClientStarted({ arena: arena === "m07a" && !wasStarted ? "m07" : arena }))) {
+    return;
+  }
   if (dom.modeSelect) dom.modeSelect.value = mode;
   shell.wasm?.set_lost_features_mode?.(restoreAudio);
   shell.wasm?.set_game_mode?.(mode);
