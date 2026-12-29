@@ -10111,3 +10111,130 @@ fn wave129_ped_contact() {
     assert!(sim.hazards.is_empty());
     println!("DAMAGE w129 pedestrian {kills:?}");
 }
+
+#[test]
+fn wave131_uplink_and_mortar() {
+    // At exactly 100 and 200 m, sideways and retreating shots qualify
+    // even when the drive controller hasn't requested conventional fire.
+    let mut sim = wave107_session();
+    let mut enemy = wave103_roster().remove(1);
+    let origin = sim.vehicles[0].position;
+    enemy.velocity = Vec3::Z * 3.;
+    for (offset, velocity, cooldown, accept) in [
+        (Vec3::X * 99.99, Vec3::ZERO, 0., false),
+        (Vec3::X * 100., Vec3::Z, 0., true),
+        (Vec3::X * 100., Vec3::X * 0.001, 0., false),
+        (-Vec3::Z * 200., Vec3::Z, 0., true),
+        (Vec3::X * 200. + Vec3::Y, Vec3::ZERO, 0., false),
+        (Vec3::new(80., 60., 0.), Vec3::Y, 0., false),
+        (Vec3::new(80., 60., 0.), -Vec3::Y, 0., true),
+        (Vec3::X * 120., Vec3::ZERO, 0.001, false),
+    ] {
+        let mut slot = weapon108("Turreted_LARS_Uplink", 5, 0.15, 70000., "Top1");
+        slot.cooldown = cooldown;
+        sim.vehicle_weapons[0] = vec![slot];
+        enemy.position = origin + offset;
+        sim.vehicles[0].velocity = velocity;
+        let id = sim.next_id;
+        sim.events.clear();
+        sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+        let shot = sim.projectiles.pop();
+        assert_eq!(shot.is_some(), accept, "{offset:?} {velocity:?}");
+        if let Some(p) = shot {
+            assert_eq!(
+                p.position.with_y(0.),
+                (enemy.position + enemy.velocity * 2.).with_y(0.)
+            );
+            assert_eq!(sim.vehicle_weapons[0][0].cooldown, 1. / 0.15);
+            sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+            assert!(sim.projectiles.is_empty());
+            println!("MISSION w131 uplink {id} {:?}", p.position);
+        } else {
+            assert!(sim.events.is_empty());
+            assert_eq!(sim.next_id, id);
+            assert_eq!(sim.vehicle_weapons[0][0].ammo, 5);
+        }
+    }
+    sim.vehicles[0].velocity = Vec3::ZERO;
+    sim.vehicle_weapons[0] = vec![weapon108("Mortar", 10, 1., 7000., "Top1")];
+    enemy.position = origin + Vec3::Z * 67.;
+    enemy.velocity = Vec3::ZERO;
+    sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+    assert_eq!(
+        sim.projectiles.pop().unwrap().class,
+        crate::WeaponClass::Mortar
+    );
+}
+
+#[test]
+fn wave131_direct_structure_hit() {
+    for name in ["Cannon", "Light_Machine_Gun"] {
+        let mut sim = wave107_session();
+        let mut slot = weapon108(name, 10, 1., 100., "Front1");
+        assert!(fire108(&mut sim, &mut slot, None));
+        let shot = &mut sim.projectiles[0];
+        shot.velocity = Vec3::Z * 800.;
+        for (id, z) in [(2, 5.2), (1, 5.)] {
+            let mut panel = wave120_glass(id, shot.position + Vec3::Z * z);
+            panel.explodes = true;
+            sim.world.breakables.push(panel);
+        }
+        let events = sim.step(FIXED_DT, &Default::default());
+        assert_eq!(sim.world.breakables[0].hp, 100.);
+        assert!(sim.world.breakables[1].broken);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SimEvent::Explosion { radius: 0., .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SimEvent::Explosion { radius, .. } if *radius > 0.))
+        );
+        println!(
+            "DAMAGE w131 {name} {:?}",
+            sim.world.breakables[1].impact_velocity
+        );
+    }
+}
+
+#[test]
+fn wave131_wreck_chain() {
+    let origin = Vec3::new(100., 12., 100.);
+    let base = wave103_roster().remove(0);
+    let mut cars: Vec<_> = (1..=20)
+        .map(|i| {
+            let mut v = base.clone();
+            v.id = i;
+            v.position = origin + Vec3::X * (i as f32 * 6.);
+            v.armor = 0.;
+            v.internal = 1.;
+            v
+        })
+        .collect();
+    let mut events = Vec::new();
+    crate::weapons::trigger_vehicle_death_blast(origin, Some(99), &mut cars, &mut events);
+    let kills: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SimEvent::VehicleDestroyed {
+                target_id,
+                attacker_id: Some(99),
+                ..
+            } => Some(*target_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kills, (1..=20).collect::<Vec<_>>());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::Explosion { radius: 7.5, .. }))
+            .count(),
+        21
+    );
+    println!("DAMAGE w131 chain {kills:?}");
+}

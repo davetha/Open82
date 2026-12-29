@@ -467,9 +467,17 @@ fn mortar_trigger(shot: &Projectile, enemy: &VehicleState) -> bool {
     landing.distance_squared(target) < 64.
 }
 
+// 0x10233ea8 + 0xb4 -> 0x101b24d0. The uplink uses the
+// carrier's velocity, not its bore or the target's predicted position.
+fn uplink_trigger(delta: Vec3, velocity: Vec3) -> bool {
+    (10_000. ..=40_000.).contains(&delta.length_squared()) && delta.dot(velocity) <= 0.
+}
+
 fn usable(slot: &WeaponSlot) -> bool {
     slot.cooldown <= 0.0
-        && (slot.ammo > 0 || (slot.class == WeaponClass::DropperPaint && slot.recharge_accum > 0.))
+        && (slot.class == WeaponClass::OrbitalUplink
+            || slot.ammo > 0
+            || (slot.class == WeaponClass::DropperPaint && slot.recharge_accum > 0.))
 }
 
 // Single-precision sin/cos round differently across targets even at
@@ -1310,22 +1318,6 @@ pub(crate) struct Probes {
     right: f32,
 }
 
-// The mode-3 actor test subtracts 0x1013ac80, a reciprocal square
-// root, even here. Recreate the requested byte of the 0x1013ac10
-// seed table and the single biased Newton step.
-fn probe_recip_sqrt(x: f64) -> f64 {
-    let slot = (x.to_bits() >> 45) & 255;
-    let byte = if slot == 128 {
-        255
-    } else {
-        let bucket = f64::from_bits((0x3fe << 52) | (slot << 45));
-        ((bucket.sqrt().recip().to_bits() + (0x400 << 32)) >> 44) & 255
-    };
-    let exponent = (0xbfc - (x.to_bits() >> 52)) >> 1;
-    let seed = f64::from_bits((exponent << 52) | (byte << 44));
-    seed * 0.5 * (3. - seed * seed * x) * 1.00001
-}
-
 // 0x100eb4af..0x100eb4f5 and 0x100eb8e0. Height is tested
 // before inflation. A negative entry distance is not a contact.
 pub(crate) fn probe_distance(
@@ -1345,7 +1337,7 @@ pub(crate) fn probe_distance(
     if projected < 0. || square <= 0. {
         return None;
     }
-    let hit = (f64::from(projected) - probe_recip_sqrt(f64::from(square))) as f32;
+    let hit = (f64::from(projected) - crate::retail_recip_sqrt(f64::from(square))) as f32;
     (hit >= 0. && hit < limit).then_some(hit)
 }
 
@@ -1997,6 +1989,10 @@ impl SimSession {
                         continue;
                     }
                 }
+            } else if slot.class == WeaponClass::OrbitalUplink {
+                if !uplink_trigger(offset, bot.velocity) {
+                    continue;
+                }
             } else if slot.class == WeaponClass::Laser {
                 if bot.bot_weapon_bursts[index] <= 0. {
                     let Some(duration) = laser_burst(bot, enemy, slot, &mut self.effects_rng)
@@ -2055,10 +2051,10 @@ impl SimSession {
                     }
                 }
             } else if !slot.class.requires_lock()
+                && slot.class != WeaponClass::Mortar
                 && (!input.fire
                     || offset.length_squared() > slot.max_range * slot.max_range
-                    || (slot.class != WeaponClass::Mortar
-                        && slot.bore(bot).dot(offset) <= fire_dot * offset.length()))
+                    || slot.bore(bot).dot(offset) <= fire_dot * offset.length())
             {
                 continue;
             }

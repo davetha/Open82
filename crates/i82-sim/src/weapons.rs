@@ -2088,7 +2088,7 @@ impl ProjectileWorld<'_> {
     fn finish_shot(
         &mut self,
         shot: &Projectile,
-        position: Option<Vec3>,
+        impact: Option<(Vec3, Option<u32>)>,
         events: &mut Vec<SimEvent>,
         first: usize,
     ) {
@@ -2105,9 +2105,24 @@ impl ProjectileWorld<'_> {
         if shot.class == WeaponClass::AcidThrower {
             return;
         }
-        let Some(position) = position else {
+        let Some((position, prop)) = impact else {
             return;
         };
+        // 0x101bd9fd -> 0x1019f017 / 0x1019f639 dispatch the actor
+        // selected by the sweep. An adjacent pane gets no second hit.
+        if shot.splash_radius <= 0. {
+            if let Some(id) = prop {
+                world.damage_direct_prop(
+                    id,
+                    shot.class.contact_damage(shot.damage),
+                    shot.velocity * 0.25,
+                    events,
+                );
+            } else if let Some(rt) = mission {
+                rt.hit_artillery(world, shot, position, events);
+            }
+            return;
+        }
         if let Some(rt) = mission {
             rt.hit_artillery(world, shot, position, events);
         }
@@ -2296,7 +2311,7 @@ pub(crate) fn step_with_decoys(
             }
             environment.finish_shot(
                 proj,
-                (proj.splash_radius > 0.).then_some(position),
+                (proj.splash_radius > 0.).then_some((position, None)),
                 events,
                 first,
             );
@@ -2438,7 +2453,7 @@ pub(crate) fn step_with_decoys(
                     }
                 }
             }
-            environment.finish_shot(proj, impact.map(|(pos, _)| pos), events, first);
+            environment.finish_shot(proj, impact.map(|(pos, _)| (pos, prop)), events, first);
             false
         } else {
             if let ProjectileWorld::Live {
@@ -2707,7 +2722,9 @@ pub(crate) fn death_blast(
 
     let mut queue: Vec<(Vec3, Option<u32>)> = vec![(origin, attacker_id)];
     let mut head = 0usize;
-    while head < queue.len() && head < 16 {
+    // Every enqueue requires a fresh destruction. The roster bounds
+    // the chain, including missions with more than 16 vehicles.
+    while head < queue.len() {
         let (blast_pos, att) = queue[head];
         head += 1;
         let scripted = vehicles

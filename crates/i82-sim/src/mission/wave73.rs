@@ -57,7 +57,7 @@ pub(super) fn staggered(reverse: bool) {
         .midpoint(rear.center)
         .with_y(base.vehicles[i].position.y);
     let speed = base.vehicles[i].velocity.z;
-    assert_eq!(speed.to_bits(), 0x41ae_4e22);
+    assert_eq!(speed.to_bits(), 0x41ae_4d9a);
     // Longitudinal stagger of 3.5 m. Opposite yaw offsets bring each
     // rear wheel to the seam at a different time.
     for lead in [1.1, 1.4] {
@@ -124,7 +124,14 @@ pub(super) fn staggered(reverse: bool) {
             let mut upright = [0; 2];
             let mut recovered = [0; 2];
             let mut landed = [0; 2];
-            for tick in 1..=1600 {
+            // The 10-tick reverse case crosses another bank at tick 1600.
+            // Follow it through the second recovery before checking posture.
+            let end = if reverse && lead == 1.1 && delay == 10 {
+                1720
+            } else {
+                1600
+            };
+            for tick in 1..=end {
                 let before = cars.map(|k| {
                     (
                         sim.vehicles[k].position.y,
@@ -174,8 +181,8 @@ pub(super) fn staggered(reverse: bool) {
             assert!(landed[0] < landed[1] && landed.iter().all(|t| (65..=100).contains(t)));
             assert!(!recovered.contains(&0));
             if lead == 1.1 && delay == 5 {
-                // Post-Wave 123 recording with power assist through the bank.
-                assert_eq!(recovered, if reverse { [330, 404] } else { [306, 395] });
+                // Wave 131 recording with first-pass scraping.
+                assert_eq!(recovered, if reverse { [300, 400] } else { [306, 395] });
             }
             for k in cars {
                 let v = &sim.vehicles[k];
@@ -183,12 +190,12 @@ pub(super) fn staggered(reverse: bool) {
             }
             if !reverse && lead == 1.1 && delay == 10 {
                 assert_eq!(flips, [(1, 530)]);
-                assert_eq!(recovered[1], 605);
+                assert_eq!(recovered[1], 599);
             } else if !reverse && lead == 1.4 && delay == 5 {
-                assert_eq!(flips, [(0, 591)]);
-                assert_eq!(recovered[0], 658);
+                assert!(flips.is_empty());
+                assert_eq!(recovered[0], 341);
             } else if reverse && lead == 1.4 && delay == 15 {
-                assert_eq!(flips, [(1, 638)]);
+                assert_eq!(flips, [(1, 641)]);
             } else {
                 assert!(flips.is_empty());
             }

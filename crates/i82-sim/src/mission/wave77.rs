@@ -483,8 +483,8 @@ pub(super) struct LandingLoads {
 impl LandingLoads {
     pub(super) fn observe(&mut self, tick: usize, v: &VehicleState, world: &SimWorld) {
         let (start, end, normal, expected) = match tick {
-            93..=114 => (94, 113, 0.5098024, [653492.9, 384872.34]),
-            235..=259 => (236, 258, 1., [820498.1, 683322.9]),
+            93..=115 => (94, 114, 0.5098024, [653492.9, 384872.34]),
+            235..=258 => (236, 257, 1., [820498.1, 753772.94]),
             _ => return,
         };
         let s = v.contact_sample;

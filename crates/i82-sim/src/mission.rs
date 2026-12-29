@@ -2937,7 +2937,9 @@ mod tests {
                     let pos = rt.path_anchor(45).unwrap();
                     stage_trip_car(&mut sim.vehicles[0], pos, Vec3::Z, 0.);
                 }
-                let guard = if level == "t16" && t >= 600 && t % 80 == 0 {
+                // Start the firing cadence at 630, before the ninth guard
+                // can die to another actor during the approach.
+                let guard = if level == "t16" && t >= 630 && (t - 630) % 80 == 0 {
                     (1..=12)
                         .map(|i| format!("Bronco{i}"))
                         .find(|n| sim.vehicles[actor(&sim, n)].is_active())

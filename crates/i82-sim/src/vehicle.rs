@@ -2261,7 +2261,9 @@ pub(crate) fn skid_yaw(
 }
 
 fn grade_grip(normal_y: f32) -> f32 {
-    (1.0 + SLOPE_CUTOFF_30DEG * (normal_y - 1.0)).max(0.0)
+    // 0x100ccbd0..0x100ccbe2 stores only after the subtraction.
+    let k = f64::from(SLOPE_CUTOFF_30DEG);
+    (k * f64::from(normal_y) + 1. - k).max(0.) as f32
 }
 
 // 0x100ccbc6..0x100ccc58. Grip and skid are already multiplied by effective
@@ -2305,11 +2307,34 @@ fn wheel_slip(latched: bool, lateral: f32, forward: f32, spin: f32) -> bool {
 fn friction_circle(lateral: f32, brake: f32, limit: f32) -> (f32, f32) {
     let combined = lateral * lateral + brake * brake;
     if combined > limit * limit {
-        let scale = limit / combined.sqrt();
+        // 0x100cceb2..0x100ccec3 multiplies before rounding the scale.
+        let scale = (crate::retail_recip_sqrt(f64::from(combined)) * f64::from(limit)) as f32;
         (lateral * scale, brake * scale)
     } else {
         (lateral, brake)
     }
+}
+
+// 0x10064bc0..0x10064f10. Resolve point velocity along the surface
+// before applying the low-speed ramp. A wreck ignores orientation.
+fn scrape_force(velocity: Vec3, normal: Vec3, up_dot_n: f32, wreck: bool, load: f32) -> Vec3 {
+    if !wreck && up_dot_n >= 0. {
+        return Vec3::ZERO;
+    }
+    let tangent = velocity - normal * velocity.dot(normal);
+    let squared = tangent.length_squared();
+    if squared <= 0.01 {
+        return Vec3::ZERO;
+    }
+    let speed = squared.sqrt();
+    let mut force = 4. * load;
+    if speed < 20. {
+        force *= 0.05 * speed;
+    }
+    if !wreck {
+        force *= -up_dot_n;
+    }
+    tangent * (-force / speed)
 }
 
 pub fn step_vehicle(
@@ -3001,29 +3026,18 @@ fn integrate_vehicle(
                 {
                     v.contact_sample.roof_n += f_n;
                 }
-                let f_vec = cg.normal * f_n;
+                // 0x10062e02 precedes the first rigid-body pass at 0x10062e7a.
                 let r_c = cworld - cg_world;
-                force_pass1 += f_vec;
-                torque_pass1_body += rot_mat.transpose() * r_c.cross(f_vec);
-
-                // Exact 0x10064bc0: scraping friction only when destroyed or inverted, scaled by -(up.n) when upright-intact
-                let up_dot_n = up_world.dot(cg.normal);
-                if v.destroyed || up_dot_n < 0.0 {
-                    let v_c = v.velocity + v.angular_velocity.cross(r_c);
-                    let v_tan = v_c - cg.normal * v_c.dot(cg.normal);
-                    let tan_spd = v_tan.length();
-                    if tan_spd > 0.1 {
-                        let inv_scale = if v.destroyed {
-                            1.0
-                        } else {
-                            (-up_dot_n).clamp(0.0, 1.0)
-                        };
-                        let f_fric = -(v_tan / tan_spd)
-                            * (4.0 * f_n * (0.05 * tan_spd).min(1.0) * inv_scale);
-                        force_pass2 += f_fric;
-                        torque_pass2_body += rot_mat.transpose() * r_c.cross(f_fric);
-                    }
-                }
+                let friction = scrape_force(
+                    v.velocity + v.angular_velocity.cross(r_c),
+                    cg.normal,
+                    up_world.dot(cg.normal),
+                    v.destroyed,
+                    f_n,
+                );
+                let force = cg.normal * f_n + friction;
+                force_pass1 += force;
+                torque_pass1_body += rot_mat.transpose() * r_c.cross(force);
             }
         } else {
             v.prev_bumper_pen[ci] = 0.0;
@@ -3976,9 +3990,48 @@ mod tests {
     #[test]
     fn wave109_brake_and_corner_share_the_current_limit() {
         assert_eq!(friction_circle(3., -4., 5.), (3., -4.));
-        assert_eq!(friction_circle(-6., 8., 5.), (-3., 4.));
-        assert_eq!(friction_circle(6., -8., 2.5), (1.5, -2.));
+        let clipped = friction_circle(-6., 8., 5.);
+        assert!((clipped.0 + 3.).abs() < 0.00003 && (clipped.1 - 4.).abs() < 0.00003);
+        assert_eq!(
+            friction_circle(6., -8., 2.5),
+            (-clipped.0 * 0.5, -clipped.1 * 0.5)
+        );
         assert_eq!(friction_circle(0., 0., 0.), (0., 0.));
+    }
+
+    #[test]
+    fn wave131_contact_limits() {
+        let wall = Vec3::X;
+        let sliding = Vec3::new(-5., 0., 10.);
+        assert_eq!(scrape_force(sliding, wall, 0., false, 10.), Vec3::ZERO);
+        assert_eq!(
+            scrape_force(sliding, wall, -0.5, false, 10.),
+            -Vec3::Z * 10.
+        );
+        assert_eq!(scrape_force(sliding, wall, 1., true, 10.), -Vec3::Z * 20.);
+        for speed in [20., 40.] {
+            assert_eq!(
+                scrape_force(Vec3::X * speed, Vec3::Y, -1., false, 10.),
+                -Vec3::X * 40.
+            );
+        }
+        let slow = Vec3::X * 0.1_f32.next_down();
+        assert_eq!(scrape_force(slow, Vec3::Y, -1., false, 10.), Vec3::ZERO);
+        let spin = Vec3::new(3., -4., 0.);
+        assert_eq!(limit_spin(spin), spin);
+        let capped = limit_spin(2. * spin);
+        assert!(capped.length() < 5. && capped.distance(spin) < 1e-6);
+        assert_eq!(grade_grip(0.866), 0.);
+        let slope = grade_grip(0.866_f32.next_up());
+        assert_eq!(slope, 4.2371607e-7);
+        let forces = friction_circle(-6., 8., 5.);
+        assert_eq!(forces.0.to_bits(), 0xc040_0056);
+        assert_eq!(forces.1.to_bits(), 0x4080_0039);
+        println!(
+            "DAMAGE w131 limits {:08x?} {:08x} {forces:?}",
+            capped.to_array().map(f32::to_bits),
+            slope.to_bits()
+        );
     }
 
     #[test]

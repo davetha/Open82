@@ -36,6 +36,22 @@ use crate::world::{SimWorld, placement_rotation};
 
 pub const FIXED_DT: f32 = 1.0 / 80.0;
 
+// 0x1013ac10 builds the seed table. Recreate just the selected byte
+// and apply the single biased Newton step at 0x1013ac80, shared by
+// actor probes and the wheel force limiter.
+fn retail_recip_sqrt(x: f64) -> f64 {
+    let slot = (x.to_bits() >> 45) & 255;
+    let byte = if slot == 128 {
+        255
+    } else {
+        let bucket = f64::from_bits((0x3fe << 52) | (slot << 45));
+        ((bucket.sqrt().recip().to_bits() + (0x400 << 32)) >> 44) & 255
+    };
+    let exponent = (0xbfc - (x.to_bits() >> 52)) >> 1;
+    let seed = f64::from_bits((exponent << 52) | (byte << 44));
+    seed * 0.5 * (3. - seed * seed * x) * 1.00001
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CameraMode {
     #[default]

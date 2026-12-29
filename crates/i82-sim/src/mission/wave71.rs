@@ -222,7 +222,7 @@ fn wave71_t09_delayed_break() {
         let mut contact = [None; 2];
         let mut penetration = [0f32; 2];
         let mut rebound = [false; 2];
-        for tick in 1..=600 {
+        for tick in 1..=720 {
             let before = cars.map(|k| (sim.vehicles[k].position.y, sim.vehicles[k].velocity.y));
             sim.step(FIXED_DT, &PlayerCommand::default());
             for (j, k) in cars.into_iter().enumerate() {
@@ -247,7 +247,7 @@ fn wave71_t09_delayed_break() {
                 rebound[j] |= contact[j].is_some() && v.velocity.y >= 0.;
                 assert!(!ground.on_driveable_prop && v.prev_wheel_on_prop == [false; 4]);
                 assert!(gap >= -1.15, "tick {tick} car {k} gap {gap}");
-                if tick >= 580 {
+                if tick >= 700 {
                     // Either driving on the bed or resting on the roof. An
                     // inverted car has no tire load even when fully supported.
                     assert!(v.velocity.y.abs() < 0.05);

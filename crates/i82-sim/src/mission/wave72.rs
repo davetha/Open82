@@ -66,14 +66,14 @@ fn wave72_t11_recording() {
             assert_eq!(rt.globals[26], 6);
         }
         if tick == 3924 {
-            assert_eq!(sim.vehicles[survivor].steer_axis.to_bits(), 0xbda3_868c);
+            assert_eq!(sim.vehicles[survivor].steer_axis.to_bits(), 0xbda3_8772);
         }
         if rt.globals[33] == 1 {
             escape.get_or_insert(tick);
         }
         if rt.is_failed() {
-            assert_eq!(escape, Some(3296 + 9496));
-            assert_eq!(tick, 3296 + 9946);
+            assert_eq!(escape, Some(3296 + 9501));
+            assert_eq!(tick, 3296 + 9954);
             println!("t11 escape {escape:?} failure {tick}");
             return;
         }
@@ -104,7 +104,7 @@ fn wave72_t09_sweep() {
     };
     // Clone after the 6,856-step recording so every break starts with
     // identical AI, VM, collision and suspension state.
-    assert_eq!(base.vehicles[i].velocity.z.to_bits(), 0x41ae_4e22);
+    assert_eq!(base.vehicles[i].velocity.z.to_bits(), 0x41ae_4d9a);
     for front_first in [false, true] {
         for delay in [4, 5, 6] {
             for ds in [0., -0.25, 0.25] {
@@ -206,7 +206,7 @@ fn wave72_t09_sweep() {
                 }
                 let origins = contacts.map(|c| c[2]);
                 if front_first && delay == 6 && ds == 0. {
-                    assert_eq!(origins, [567, 436]);
+                    assert_eq!(origins, [627, 437]);
                 } else {
                     assert!(origins.iter().all(|t| (80..=500).contains(t)));
                 }
@@ -218,7 +218,7 @@ fn wave72_t09_sweep() {
                     }
                 }
                 if front_first && delay == 5 && ds == 0. {
-                    assert!((peak[1] - 0.007143736).abs() < 0.00001);
+                    assert!((peak[1] - 0.056447).abs() < 0.00001);
                 }
                 println!(
                     "sweep front_first={front_first} {delay} {speed:.6} {contacts:?} peak={peak:.6?} jump={jump:.5?} settled={settled:?} clips={clips:?}"
