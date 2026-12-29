@@ -205,6 +205,32 @@ pub struct WeaponSlot {
 }
 
 impl WeaponSlot {
+    /// 0x101c4fed..0x101c5010 checks elapsed time per special, ignoring Fire_Rate.
+    pub(crate) const SPECIAL_LOCKOUT: f32 = 2.5;
+
+    fn rear_mount(&self) -> bool {
+        let mount = self.mount.to_ascii_lowercase();
+        mount.starts_with("back") || mount.starts_with("rear")
+    }
+
+    pub(crate) fn bore(&self, shooter: &VehicleState) -> Vec3 {
+        let fwd = shooter.forward();
+        // Retail T-1 & W1: turreted guns fire along actual slewed yaw/pitch; Back* mounts fire rearward (-fwd)
+        if self.turreted {
+            let cp = self.turret_pitch.cos();
+            let local_aim = Vec3::new(
+                self.turret_yaw.sin() * cp,
+                self.turret_pitch.sin(),
+                self.turret_yaw.cos() * cp,
+            );
+            (shooter.rotation * local_aim).normalize_or(fwd)
+        } else if self.rear_mount() {
+            -fwd
+        } else {
+            fwd
+        }
+    }
+
     pub fn from_wdf(wdf: &WeaponDef, mount: &str) -> Self {
         let class = WeaponClass::classify(&wdf.id, &wdf.name);
         // Retail parity (W-1): only dedicated turret weapons with Yaw_Rate auto-aim; fixed Top roof guns fire forward.
@@ -437,7 +463,11 @@ impl WeaponSlot {
         if self.continuous() {
             return self.ammo_fraction();
         }
-        let interval = 1.0 / self.fire_rate.max(0.05);
+        let interval = if self.class.is_special() {
+            Self::SPECIAL_LOCKOUT
+        } else {
+            1.0 / self.fire_rate.max(0.05)
+        };
         (1.0 - (self.cooldown / interval)).clamp(0.0, 1.0)
     }
 
@@ -987,22 +1017,7 @@ impl Emitters {
         }
 
         let fwd = shooter.forward();
-        let mount_low = slot.mount.to_ascii_lowercase();
-        let is_rear = mount_low.starts_with("back") || mount_low.starts_with("rear");
-        // Retail T-1 & W1: turreted guns fire along actual slewed yaw/pitch; Back* mounts fire rearward (-fwd)
-        let aim_dir = if slot.turreted {
-            let cp = slot.turret_pitch.cos();
-            let local_aim = Vec3::new(
-                slot.turret_yaw.sin() * cp,
-                slot.turret_pitch.sin(),
-                slot.turret_yaw.cos() * cp,
-            );
-            (shooter.rotation * local_aim).normalize_or(fwd)
-        } else if is_rear {
-            -fwd
-        } else {
-            fwd
-        };
+        let aim_dir = slot.bore(shooter);
 
         // 0x101c1baa passes the mount unchanged. In gmortar.sbx, composing
         // GMOP11GN and GMOP1_PF (+Z = 0,.510769,.521551) gives 44.402°.
@@ -1250,7 +1265,7 @@ impl Emitters {
                 let local_x = if slot.turreted {
                     let (sin, cos) = slot.turret_yaw.sin_cos();
                     Vec3::new(cos, 0., -sin)
-                } else if is_rear {
+                } else if slot.rear_mount() {
                     -Vec3::X
                 } else {
                     Vec3::X

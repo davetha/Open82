@@ -2513,6 +2513,9 @@ impl SimSession {
     }
 
     fn reset_boarding_controls(&mut self) {
+        // Window recoil belongs to the new car's arm controller. The
+        // previous PEDO clip has no bearing on the first window shot.
+        self.pedestrian.handgun_cooldown = 0.;
         self.selected_weapon = 0;
         self.selected_special = 0;
         if let ControlMode::InVehicle(id) = self.player_control
@@ -2558,12 +2561,79 @@ impl SimSession {
         }
     }
 
+    fn activate_special(&mut self, vi: usize, index: usize, announce: bool) {
+        let Some(slot) = self.vehicle_specials[vi].get_mut(index) else {
+            return;
+        };
+        let car = &mut self.vehicles[vi];
+        let class = slot.class;
+        if !class.is_special() || slot.cooldown > 0. || slot.ammo == 0 || !car.is_active() {
+            return;
+        }
+        slot.ammo -= 1;
+        slot.cooldown = WeaponSlot::SPECIAL_LOCKOUT;
+        let sound = slot.firing_sound.clone();
+        let position = car.position;
+        let vehicle_id = car.id;
+        let message = match class {
+            // The CAR check follows the slot lockout and charge debit.
+            WeaponClass::SpecialNo2 if car.spec.locomotion == ChassisLocomotion::Wheeled => {
+                car.no2_timer += 5.;
+                "NO2 Boost engaged!"
+            }
+            WeaponClass::SpecialSuccler if car.spec.locomotion == ChassisLocomotion::Wheeled => {
+                // 0x101c545c..0x101c57da: no ground test or auto-righting.
+                let fwd = car.forward();
+                let sign = if car.velocity.dot(fwd) < 0. {
+                    -0.25
+                } else {
+                    0.25
+                };
+                car.velocity += car.up() * 14. + fwd * sign;
+                car.grounded = false;
+                "SuCCLeR Jump Jets fired!"
+            }
+            WeaponClass::SpecialExtinguisher => {
+                car.threats.fire_x_timer = 0.5;
+                "Fire-X Extinguisher deployed"
+            }
+            WeaponClass::SpecialFlare | WeaponClass::SpecialChaff => {
+                let flare = class == WeaponClass::SpecialFlare;
+                let velocity = if flare {
+                    car.velocity + Vec3::Y * 15.
+                } else {
+                    Vec3::Y * 38.
+                };
+                self.deploy_decoy(vehicle_id, flare, position, velocity);
+                if flare {
+                    "Sure-Hot IR Flare deployed!"
+                } else {
+                    "Threat-be-gone Radar Chaff deployed!"
+                }
+            }
+            _ => return,
+        };
+        if announce {
+            self.push_feed(message.into());
+        }
+        self.events.push(SimEvent::WeaponFired {
+            vehicle_id,
+            class,
+            sound,
+            position,
+            projectile_id: None,
+        });
+    }
+
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
         self.sim_time += dt;
         self.emitters.begin_tick(dt);
         self.events.clear();
         for veh in &mut self.vehicles {
             veh.init_controller(&mut self.effects_rng);
+            for burst in &mut veh.bot_drop_bursts {
+                *burst = (*burst - dt).max(0.);
+            }
         }
         // 0x100c97cf skips wind on the first weather update. Particles
         // with bit 0x20 receive this displacement separately from velocity.
@@ -2667,7 +2737,7 @@ impl SimSession {
             {
                 mission_target(target)
             } else {
-                ai::nearest_enemy(shooter, &vehicles_snapshot)
+                ai::combat_target(shooter, &vehicles_snapshot, &self.mode_runtime)
             };
             for w in wlist {
                 w.step_cooldown(dt);
@@ -2770,6 +2840,7 @@ impl SimSession {
 
         self.update_target_lock(dt);
 
+        let mut fatal_landing = false;
         if let Some(pidx) = self.player_vehicle_index() {
             if let Some(hp_idx) = cmd.fire_hardpoint
                 && hp_idx < self.vehicle_weapons[pidx].len()
@@ -2842,66 +2913,8 @@ impl SimSession {
             let want_spec_idx = cmd
                 .use_special_slot
                 .or_else(|| cmd.vehicle.use_special.then_some(self.selected_special));
-            if let Some(sidx) = want_spec_idx
-                && let Some(spec_slot) = self.vehicle_specials[pidx].get_mut(sidx)
-                && spec_slot.cooldown <= 0.0
-                && spec_slot.ammo > 0
-            {
-                spec_slot.ammo -= 1;
-                // Retail DLL 0x101c4fed..0x101c5009 (N-2): fixed 2.5s lockout per special object
-                spec_slot.cooldown = 2.5;
-                let class = spec_slot.class;
-                let sound = spec_slot.firing_sound.clone();
-                let pos = self.vehicles[pidx].position;
-                let vid = self.vehicles[pidx].id;
-                match class {
-                    WeaponClass::SpecialNo2 => {
-                        // Retail DLL 0x1007d900 (N-1): NO2 adds 5.0s (presses stack!)
-                        self.vehicles[pidx].no2_timer += 5.0;
-                        self.push_feed("N02 Boost engaged!".to_string());
-                    }
-                    WeaponClass::SpecialSuccler => {
-                        // Exact DLL 0x101c5479: impulse along body up axis (+14) and +/-0.25 fwd, no auto-flip
-                        let up_b = self.vehicles[pidx].up();
-                        let fwd_b = self.vehicles[pidx].forward();
-                        let fwd_sign = if self.vehicles[pidx].velocity.dot(fwd_b) >= 0.0 {
-                            0.25
-                        } else {
-                            -0.25
-                        };
-                        self.vehicles[pidx].velocity += up_b * 14.0 + fwd_b * fwd_sign;
-                        self.vehicles[pidx].grounded = false;
-                        self.push_feed("SuCCLeR Jump Jets fired!".to_string());
-                    }
-                    WeaponClass::SpecialExtinguisher => {
-                        // Exact DLL 0x10186c60 (S3): Fire-X takes 0.5 s to extinguish active fire.
-                        self.vehicles[pidx].threats.fire_x_timer = 0.5;
-                        self.push_feed("Fire-X Extinguisher deployed".to_string());
-                    }
-                    WeaponClass::SpecialFlare | WeaponClass::SpecialChaff => {
-                        let flare = class == WeaponClass::SpecialFlare;
-                        // Both use the owner's translation, with no body offset.
-                        let velocity = if flare {
-                            self.vehicles[pidx].velocity + Vec3::Y * 15.
-                        } else {
-                            Vec3::Y * 38.
-                        };
-                        self.deploy_decoy(vid, flare, pos, velocity);
-                        self.push_feed(if flare {
-                            "Sure-Hot IR Flare deployed!".into()
-                        } else {
-                            "Threat-be-gone Radar Chaff deployed!".into()
-                        });
-                    }
-                    _ => {}
-                }
-                self.events.push(SimEvent::WeaponFired {
-                    vehicle_id: vid,
-                    class,
-                    sound,
-                    position: pos,
-                    projectile_id: None,
-                });
+            if let Some(sidx) = want_spec_idx {
+                self.activate_special(pidx, sidx, true);
             }
 
             // Retail manual W-5 + R5: .45 Handgun carries pv.id so MP damage works while from_handgun keeps headshot ejection
@@ -2910,7 +2923,8 @@ impl SimSession {
                 && self.pedestrian.handgun_cooldown <= 0.0
                 && !self.vehicles[pidx].destroyed
             {
-                self.pedestrian.handgun_cooldown = pedestrian::HANDGUN_INTERVAL;
+                self.pedestrian.handgun_cooldown =
+                    pedestrian::window_interval(cmd.in_car_handgun_yaw, dt);
                 let pv = &self.vehicles[pidx];
                 let side_yaw = if cmd.in_car_handgun_yaw.abs() >= 0.05 {
                     cmd.in_car_handgun_yaw
@@ -2938,7 +2952,15 @@ impl SimSession {
                 });
             }
         } else {
+            let health = self.pedestrian.health;
             self.pedestrian.step(cmd.pedestrian, &self.world, dt);
+            if health > 0. && self.pedestrian.health <= 0. {
+                if self.user_invincible() {
+                    self.pedestrian.health = health;
+                } else {
+                    fatal_landing = true;
+                }
+            }
             // 0x1009c2e0 removes PEDO immediately and requests a new
             // vehicle. The driver regains max HP at reboarding, not here.
             let ppos = self.pedestrian.position;
@@ -2962,7 +2984,10 @@ impl SimSession {
                     sound: "regen.wav".into(),
                     position: ppos,
                 });
-            } else if cmd.pedestrian.fire_handgun && self.pedestrian.handgun_cooldown <= 0.0 {
+            } else if cmd.pedestrian.fire_handgun
+                && self.pedestrian.health > 0.
+                && self.pedestrian.handgun_cooldown <= 0.0
+            {
                 self.pedestrian.handgun_cooldown = pedestrian::HANDGUN_INTERVAL;
                 let dir = Vec3::new(self.pedestrian.yaw.sin(), 0.0, self.pedestrian.yaw.cos());
                 let origin = self.pedestrian.position + Vec3::Y * 1.45 + dir * 0.6;
@@ -3057,7 +3082,7 @@ impl SimSession {
                     Some((ActorOrder::Sit | ActorOrder::Goto(_) | ActorOrder::Follow(_), _)) => {
                         None
                     }
-                    _ => ai::nearest_enemy(veh, &vehicles_snapshot),
+                    _ => ai::combat_target(veh, &vehicles_snapshot, &self.mode_runtime),
                 };
                 if matches!(order, Some((ActorOrder::Sit, _))) {
                     bot_inputs[vi] = VehicleInput {
@@ -3127,6 +3152,9 @@ impl SimSession {
                         &self.world,
                         self.ai_skill,
                     );
+                    if order.is_none() {
+                        ai::smooth_steering(veh, &mut bot_inputs[vi], dt);
+                    }
                     if let Some(limit) = speed_limit {
                         ai::pace_route(veh, &mut bot_inputs[vi], limit);
                     }
@@ -3171,38 +3199,11 @@ impl SimSession {
                         self.fire_bot_weapons(vi, enemy, *b_in, locked);
                     }
 
-                    // Bot specials: Fire-X when burning, NO2 on long straightaways
-                    if b_in.use_special {
-                        for sslot in &mut self.vehicle_specials[vi] {
-                            if sslot.cooldown <= 0.0 && sslot.ammo > 0 {
-                                if sslot.class == WeaponClass::SpecialExtinguisher
-                                    && self.vehicles[vi].threats.fire_timer > 0.0
-                                    && self.vehicles[vi].threats.fire_x_timer <= 0.0
-                                {
-                                    sslot.ammo -= 1;
-                                    sslot.cooldown = 2.5;
-                                    self.vehicles[vi].threats.fire_x_timer = 0.5;
-                                    let bvid = self.vehicles[vi].id;
-                                    let bpos = self.vehicles[vi].position;
-                                    self.events.push(SimEvent::WeaponFired {
-                                        vehicle_id: bvid,
-                                        class: WeaponClass::SpecialExtinguisher,
-                                        sound: "exting.wav".to_string(),
-                                        position: bpos,
-                                        projectile_id: None,
-                                    });
-                                    break;
-                                } else if sslot.class == WeaponClass::SpecialNo2
-                                    && self.vehicles[vi].no2_timer <= 0.0
-                                    && self.vehicles[vi].threats.fire_timer <= 0.0
-                                {
-                                    sslot.ammo -= 1;
-                                    sslot.cooldown = 2.5;
-                                    self.vehicles[vi].no2_timer += 5.0;
-                                    break;
-                                }
-                            }
-                        }
+                    if b_in.use_special
+                        && let Some(index) =
+                            ai::bot_special(&self.vehicles[vi], &self.vehicle_specials[vi])
+                    {
+                        self.activate_special(vi, index, false);
                     }
                 }
             }
@@ -3674,7 +3675,11 @@ impl SimSession {
                     }
                 }
             }
-            if ped_dmg != 0.0 && !self.user_invincible() {
+            if fatal_landing {
+                // The landing dispatch precedes subsequent contacts this tick.
+                attacker_for_ped = None;
+            }
+            if fatal_landing || (ped_dmg != 0.0 && !self.user_invincible()) {
                 self.pedestrian.health = (self.pedestrian.health - ped_dmg).max(0.0);
                 if self.pedestrian.health <= 0.0 {
                     // USER and the parked chassis share one score row. A
@@ -9487,7 +9492,11 @@ mod tests {
             "a_eramp1 must not bounce off back wall at lip"
         );
         assert!(
-            r_eramp1.max_y > 41.0 && r_eramp1.max_vy > 15.0 && r_eramp1.end_pos.x < 1750.0,
+            // Projecting onto the inclined chassis axis gives an earlier
+            // upshift on this slope. Pin the apex as well as lip clearance.
+            (r_eramp1.max_y - 40.66).abs() < 0.05
+                && r_eramp1.max_vy > 15.0
+                && r_eramp1.end_pos.x < 1750.0,
             "a_eramp1 must launch cleanly airborne past lip (max_y={:.2}, max_vy={:.2}, end_x={:.1})",
             r_eramp1.max_y,
             r_eramp1.max_vy,
@@ -10934,8 +10943,9 @@ Springs = 0
                 radius: 3.0,
             });
         }
-        sim.vehicles[1].armor = 0.34 * sim.vehicles[1].spec.max_armor;
-        assert!(sim.vehicles[1].condition_fraction() > 0.35);
+        sim.vehicles[1].armor = 0.49 * sim.vehicles[1].spec.max_armor;
+        sim.vehicles[1].internal = 0.49 * sim.vehicles[1].spec.max_internal;
+        assert!((0.35..0.5).contains(&sim.vehicles[1].condition_fraction()));
         let goal = |s: &SimSession| {
             compute_bot_goal(&s.vehicles[1], &s.vehicles, &s.mode_runtime, &s.world, true)
         };
@@ -10944,10 +10954,14 @@ Springs = 0
         let p = sim.mode_runtime.potato.as_mut().unwrap();
         p.carrier_vehicle_id = Some(2);
         p.timer = 7.99;
-        sim.vehicles[1].internal = 100.0;
-        assert_eq!(goal(&sim).0, Some(sim.vehicles[0].position));
+        // mpotat PC 3533 tests HP on the carrier's attack branch.
+        assert_eq!(goal(&sim).0, Some(near));
         sim.mode_runtime.potato.as_mut().unwrap().timer = 8.0;
         assert_eq!(goal(&sim).0, Some(near));
+        sim.vehicles[1].armor = 0.5 * sim.vehicles[1].spec.max_armor;
+        sim.vehicles[1].internal = 0.5 * sim.vehicles[1].spec.max_internal;
+        assert_eq!(goal(&sim), (Some(sim.vehicles[0].position), true));
+        sim.vehicles[1].armor = 0.34 * sim.vehicles[1].spec.max_armor;
         sim.set_game_mode(GameMode::CaptureTheTrout);
         sim.mode_runtime.trouts[0].carrier_vehicle_id = Some(2);
         assert_ne!(goal(&sim).0, Some(near));

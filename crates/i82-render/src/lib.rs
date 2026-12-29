@@ -223,6 +223,12 @@ pub struct GateAnimNode {
 }
 
 #[derive(Component, Debug, Clone, Copy)]
+pub struct SwitchAnimNode {
+    pub prop_id: u32,
+    pub progress: f32,
+}
+
+#[derive(Component, Debug, Clone, Copy)]
 pub struct TrafficLightVisual {
     pub phase_offset: f32,
 }
@@ -299,7 +305,11 @@ impl AnimatedWater {
     const SPAN: f32 = 4096.0;
 
     fn repeats(&self) -> f32 {
-        if self.enhanced { 96.0 } else { 64.0 }
+        if self.enhanced {
+            96.0
+        } else {
+            64.0
+        }
     }
 }
 

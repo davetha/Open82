@@ -32,9 +32,9 @@ use i82_formats::sbx::SbxModel;
 use i82_render::model::{
     HANDGUN_READY, ModelLod, composite_cockpit_radar_panel, composite_cockpit_weapons_panel,
     resolve_sbx_bytes, sample_sbx_clip, sample_sbx_clip_clamped, sample_uv_offsets,
-    sample_vehicle_handgun, spawn_sbx_animated_rig, spawn_sbx_damage_shards, spawn_sbx_model,
-    spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun, spawn_vehicle_with_lod,
-    spawn_vehicle_with_opts, update_cockpit_gauge_mesh,
+    sample_vehicle_handgun, sbx_clip_duration, spawn_sbx_animated_rig, spawn_sbx_damage_shards,
+    spawn_sbx_model, spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun,
+    spawn_vehicle_with_lod, spawn_vehicle_with_opts, update_cockpit_gauge_mesh,
 };
 use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
@@ -43,7 +43,7 @@ use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, BreakablePropVisual, BunkerVisual,
     FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
     LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode, SbxUvAnim, SkyFollowCamera,
-    TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
+    SwitchAnimNode, TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
     VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight,
     VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade,
     VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
@@ -1169,7 +1169,9 @@ pub struct VfxAssets {
     pub smoke_mat: Handle<StandardMaterial>,
     pub tire_smoke_mat: Handle<StandardMaterial>,
     pub dust_mat: Handle<StandardMaterial>,
-    pub no2_mat: Handle<StandardMaterial>,
+    /// Retail 16-frame animated NO2 exhaust flame sequence (`GrdFir01.bmp..GrdFir16.bmp`,
+    /// DLL `0x10184290`, 25 fps / 0.04 s per frame, additive blend).
+    pub grdfir_mats: [Handle<StandardMaterial>; 16],
     pub skid_mat: Handle<StandardMaterial>,
     pub brass_mat: Handle<StandardMaterial>,
     pub oil_mat: Handle<StandardMaterial>,
@@ -1278,6 +1280,20 @@ impl VfxAssets {
                 ..default()
             })
         });
+        let grdfir_mats: [Handle<StandardMaterial>; 16] = std::array::from_fn(|i| {
+            let fname = format!("grdfir{:02}.bmp", i + 1);
+            let t = load(&mut tex, images, &fname).or_else(|| flam_tex.clone());
+            materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: t,
+                emissive: LinearRgba::new(2.2, 1.45, 0.65, 1.0),
+                alpha_mode: AlphaMode::Add,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
         let paint_tex = load(&mut tex, images, "pfxpaint.tga").or_else(|| smoke_tex.clone());
         let ir_trail_tex = load(&mut tex, images, "tfx_irm.tga").or_else(|| smoke_tex.clone());
         let radar_trail_tex = load(&mut tex, images, "tfx_radm.tga").or_else(|| smoke_tex.clone());
@@ -1379,17 +1395,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            // Authentic 1999 NO2 exhaust flame: pfx_flam.tga golden-orange-white additive sprite
-            no2_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.92, 0.74, 0.95),
-                base_color_texture: flam_tex.clone(),
-                emissive: LinearRgba::new(4.2, 2.4, 0.55, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            grdfir_mats,
             skid_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.12, 0.12, 0.12, 0.65),
                 base_color_texture: skid_tex,
@@ -5246,6 +5252,327 @@ fn decoy_visual_transform(
     }
 }
 
+/// Retail NO2 twin-exhaust 4.0 m flame-ribbon system (`i82sim.unpacked.dll`
+/// `0x100599d0..0x10059f40` placement, `0x10184290..0x10185138` emitter & ribbons,
+/// `0x10061245..0x100612d0` `Engine::IsNO2Active` toggle).
+pub const NO2_JET_LENGTH_M: f32 = 4.0;
+pub const NO2_FRAME_DT_SECS: f32 = 0.04;
+pub const NO2_ANIM_DURATION_SECS: f32 = 0.64;
+pub const NO2_SPAWN_INTERVAL_SECS: f32 = 0.025;
+
+/// Compute the two retail local-space NO2 exhaust emitter positions for a vehicle
+/// (`0x10059aa0..0x10059f3c`): interpolate 20% and 80% between `GNR1` and `GNR2`
+/// under `H_WEAPONS`, lowered 0.20 m along local up, falling back to symmetric
+/// rear tailpipes when a chassis lacks `GNR1`/`GNR2`.
+pub fn no2_emitter_local_offsets(spec: &i82_sim::vehicle::VehiclePhysicsSpec) -> [Vec3; 2] {
+    let find_gnr = |suffix: &str| -> Option<Vec3> {
+        spec.weapon_hardpoints
+            .iter()
+            .find(|(name, _)| name == suffix || name.ends_with(&format!("_{suffix}")))
+            .map(|(_, pos)| *pos)
+    };
+    if let (Some(p1), Some(p2)) = (find_gnr("gnr1"), find_gnr("gnr2")) {
+        let delta = p2 - p1;
+        let base = p1 - Vec3::Y * 0.20 + delta * 0.20;
+        let second = base + delta * 0.60;
+        return [base, second];
+    }
+    let tail_z = spec.bbox_min.z - 0.08;
+    let exh_x = (spec.half_width * 0.42).clamp(0.28, 0.65);
+    [
+        Vec3::new(-exh_x, 0.34, tail_z),
+        Vec3::new(exh_x, 0.34, tail_z),
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct No2FlameRibbon {
+    pub vehicle_id: u32,
+    pub emitter_idx: u8,
+    pub t0: f32,
+    pub t1: f32,
+    pub v0: f32,
+    pub v1: f32,
+    pub w0: f32,
+    pub w1: f32,
+    pub rad0: f32,
+    pub rad1: f32,
+    pub age: f32,
+}
+
+impl No2FlameRibbon {
+    pub fn frame_index(&self) -> usize {
+        ((self.age / NO2_FRAME_DT_SECS).floor() as usize).min(15)
+    }
+
+    fn step(&mut self, dt: f32, rng: &mut u32) -> bool {
+        self.t1 += dt * self.v1;
+        if self.t1 > 1.0 {
+            return false;
+        }
+        self.t0 += dt * self.v0;
+        if self.t0 > 1.0 {
+            return false;
+        }
+        self.age += dt;
+        if self.age >= NO2_ANIM_DURATION_SECS {
+            return false;
+        }
+        // DLL 0x10183855..0x101838f6: rad = max(0.08, 3.0 * t^2 * (1.0 + 0.3 * jitter))
+        let jitter = no2_rand_signed(rng);
+        let scale = 1.0 + 0.3 * jitter;
+        self.rad0 = (3.0 * self.t0 * self.t0 * scale).max(0.08);
+        self.rad1 = (3.0 * self.t1 * self.t1 * scale).max(0.08);
+        true
+    }
+
+    /// Build the exact 4 world-space quad vertices (`0x101839a0..0x10184239`) along
+    /// the 4.0 m emitter spine `(origin, jet_dir)`.
+    pub fn quad_vertices(&self, origin: Vec3, jet_dir: Vec3) -> [Vec3; 4] {
+        let p0 = origin + jet_dir * (self.t0 * NO2_JET_LENGTH_M);
+        let p1 = origin + jet_dir * (self.t1 * NO2_JET_LENGTH_M);
+        let seg = (p1 - p0).normalize_or(jet_dir);
+        let side = seg.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = Vec3::Y;
+        let off0 = up * (self.rad0 * (1.0 - self.w0.abs())) + side * (self.rad0 * self.w0);
+        let off1 = up * (self.rad1 * (1.0 - self.w1.abs())) + side * (self.rad1 * self.w1);
+        [p0, p0 + off0, p1 + off1, p1]
+    }
+}
+
+#[derive(Debug, Clone)]
+struct No2EmitterClock {
+    accum: f32,
+    sign: f32,
+}
+
+impl Default for No2EmitterClock {
+    fn default() -> Self {
+        Self {
+            accum: 0.0,
+            sign: 1.0,
+        }
+    }
+}
+
+#[derive(Resource, Debug, Clone)]
+pub struct No2FlameState {
+    clocks: HashMap<(u32, u8), No2EmitterClock>,
+    pub ribbons: Vec<No2FlameRibbon>,
+    rng: u32,
+    batch_arena_root: Option<Entity>,
+    batch_meshes: Vec<Handle<Mesh>>,
+    batch_entities: Vec<Entity>,
+}
+
+impl Default for No2FlameState {
+    fn default() -> Self {
+        Self {
+            clocks: HashMap::new(),
+            ribbons: Vec::new(),
+            rng: 0x1982_4e4f,
+            batch_arena_root: None,
+            batch_meshes: Vec::new(),
+            batch_entities: Vec::new(),
+        }
+    }
+}
+
+fn no2_rand_u16(state: &mut u32) -> u16 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    (*state >> 16) as u16
+}
+
+fn no2_rand_signed(state: &mut u32) -> f32 {
+    (no2_rand_u16(state) as i16 as f32) / 33_000.0
+}
+
+impl No2FlameState {
+    pub fn step_vehicles(&mut self, vehicles: &[VehicleState], dt: f32) {
+        let clamped_dt = dt.clamp(0.0, 1.0);
+        if clamped_dt <= 0.0 {
+            return;
+        }
+        // Advance existing ribbons and drop expired or dead-vehicle ribbons.
+        let mut rng = self.rng;
+        self.ribbons.retain_mut(|r| {
+            let alive = vehicles
+                .iter()
+                .any(|v| v.id == r.vehicle_id && !v.destroyed);
+            alive && r.step(clamped_dt, &mut rng)
+        });
+
+        // Emit new ribbons at 40 Hz (0.025 s) per tailpipe while NO2 is active (0x10184b88).
+        for v in vehicles {
+            let active = v.no2_timer > 0.0 && !v.destroyed;
+            for emitter_idx in 0u8..2u8 {
+                let clock = self.clocks.entry((v.id, emitter_idx)).or_default();
+                if !active {
+                    clock.accum = 0.0;
+                    continue;
+                }
+                clock.accum += clamped_dt;
+                let mut spawned_this_step = 0usize;
+                while clock.accum > 0.0 && spawned_this_step < 12 {
+                    clock.accum -= NO2_SPAWN_INTERVAL_SECS;
+                    spawned_this_step += 1;
+                    let r1 = no2_rand_signed(&mut rng);
+                    let r2 = ((no2_rand_u16(&mut rng) as f32) * 0.55 / 33_000.0).clamp(0.0, 1.0);
+                    let sign = clock.sign;
+                    clock.sign = -clock.sign;
+                    let (t0, t1, v0, v1, w0, w1) = if r1 > 0.0 {
+                        (
+                            0.0,
+                            0.1,
+                            1.0 + 0.3 * r1,
+                            1.1 + 0.4 * r1,
+                            sign * 0.01,
+                            sign * r2,
+                        )
+                    } else {
+                        (
+                            0.1,
+                            0.0,
+                            1.1 + 0.4 * r1,
+                            1.0 + 0.3 * r1,
+                            sign * r2,
+                            sign * 0.01,
+                        )
+                    };
+                    let mut ribbon = No2FlameRibbon {
+                        vehicle_id: v.id,
+                        emitter_idx,
+                        t0,
+                        t1,
+                        v0,
+                        v1,
+                        w0,
+                        w1,
+                        rad0: 0.08,
+                        rad1: 0.08,
+                        age: 0.0,
+                    };
+                    let pre_dt = clock.accum.max(0.0);
+                    if ribbon.step(pre_dt, &mut rng) {
+                        self.ribbons.push(ribbon);
+                    }
+                }
+            }
+        }
+        self.rng = rng;
+        self.clocks
+            .retain(|(vid, _), _| vehicles.iter().any(|v| v.id == *vid));
+    }
+}
+
+#[derive(Component)]
+pub struct No2FlameBatch;
+
+pub fn sync_no2_flames_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    active_sim: Option<Res<ActiveSim>>,
+    vfx: Option<Res<VfxAssets>>,
+    mut state: ResMut<No2FlameState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut vis_q: Query<&mut Visibility, With<No2FlameBatch>>,
+) {
+    let (Some(sim_res), Some(vfx_a)) = (active_sim, vfx) else {
+        return;
+    };
+
+    // Rebuild the 16 pooled frame-batch entities whenever the arena reloads.
+    if state.batch_arena_root != Some(sim_res.arena_root) || state.batch_meshes.len() != 16 {
+        state.batch_meshes.clear();
+        state.batch_entities.clear();
+        state.ribbons.clear();
+        state.clocks.clear();
+        state.batch_arena_root = Some(sim_res.arena_root);
+        for frame in 0..16 {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
+            mesh.insert_indices(Indices::U32(Vec::new()));
+            let mesh_h = meshes.add(mesh);
+            let ent = commands
+                .spawn((
+                    No2FlameBatch,
+                    Mesh3d(mesh_h.clone()),
+                    MeshMaterial3d(vfx_a.grdfir_mats[frame].clone()),
+                    Transform::IDENTITY,
+                    Visibility::Hidden,
+                    ChildOf(sim_res.arena_root),
+                ))
+                .id();
+            state.batch_meshes.push(mesh_h);
+            state.batch_entities.push(ent);
+        }
+    }
+
+    let dt = time.delta_secs().min(0.1);
+    let sim = &sim_res.session;
+    state.step_vehicles(&sim.vehicles, dt);
+
+    // Precompute live emitter world origin + rearward jet direction per vehicle.
+    let mut emitters: HashMap<u32, ([Vec3; 2], Vec3)> = HashMap::new();
+    for v in &sim.vehicles {
+        if v.destroyed {
+            continue;
+        }
+        let local = no2_emitter_local_offsets(&v.spec);
+        let p0 = v.position + v.rotation * local[0];
+        let p1 = v.position + v.rotation * local[1];
+        emitters.insert(v.id, ([p0, p1], -v.forward()));
+    }
+
+    let mut buckets_pos: [Vec<[f32; 3]>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut buckets_uv: [Vec<[f32; 2]>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut buckets_idx: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+
+    for r in &state.ribbons {
+        let Some((origins, jet_dir)) = emitters.get(&r.vehicle_id) else {
+            continue;
+        };
+        let origin = origins[(r.emitter_idx as usize).min(1)];
+        let verts = r.quad_vertices(origin, *jet_dir);
+        let f = r.frame_index();
+        let base = buckets_pos[f].len() as u32;
+        for v in verts {
+            buckets_pos[f].push(v.to_array());
+        }
+        // DLL 0x10184074..0x101841f6: V=1 along spine (v0, v3), V=0 at flame tips (v1, v2)
+        buckets_uv[f].extend_from_slice(&[[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+        buckets_idx[f].extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    for frame in 0..16 {
+        let has_quads = !buckets_idx[frame].is_empty();
+        if let Some(ent) = state.batch_entities.get(frame).copied()
+            && let Ok(mut vis) = vis_q.get_mut(ent)
+        {
+            *vis = if has_quads {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+        }
+        if has_quads && let Some(mut mesh) = meshes.get_mut(&state.batch_meshes[frame]) {
+            let n = buckets_pos[frame].len();
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                std::mem::take(&mut buckets_pos[frame]),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; n]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, std::mem::take(&mut buckets_uv[frame]));
+            mesh.insert_indices(Indices::U32(std::mem::take(&mut buckets_idx[frame])));
+        }
+    }
+}
+
 /// Keeps live 3D `mflare1.sbx` flare meshes and billowing `a_chaf1.tga` chaff bursts locked
 /// to `SimSession::decoys` for their full DLL lifetimes.
 #[allow(clippy::too_many_arguments)]
@@ -5839,7 +6166,13 @@ pub fn sync_sim_visuals_system(
                         tf.scale = Vec3::new(w, w, 42.0);
                         (vfx.laser_beam_mesh.clone(), vfx.lars_mat.clone())
                     }
-                    WeaponClass::Flame => (vfx.billboard_mesh.clone(), vfx.flame_mat.clone()),
+                    WeaponClass::Flame => {
+                        tf.scale = Vec3::splat(1.65);
+                        (
+                            vfx.billboard_mesh.clone(),
+                            vfx.grdfir_mats[(p.id as usize) % 16].clone(),
+                        )
+                    }
                     _ => (vfx.slug_mesh.clone(), vfx.slug_mat.clone()),
                 };
                 commands.spawn((
@@ -7059,16 +7392,50 @@ pub fn sync_mission_actors_system(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Advance a retail `Switch_Object` clip-0 lever progress (`0x100b5480`).
+/// Retail plays clip 0 forward (`flags=0`, `0.0 -> 1.0`) when `is_open_state == true`
+/// and reverses clip 0 (`flags=8`, `1.0 -> 0.0`) when `is_open_state == false`.
+pub fn advance_switch_anim_progress(
+    current: f32,
+    is_open_state: bool,
+    clip_duration_secs: f32,
+    dt: f32,
+) -> f32 {
+    let clamped = current.clamp(0.0, 1.0);
+    if dt <= 0.0 {
+        return clamped;
+    }
+    let duration = if clip_duration_secs > 1e-4 {
+        clip_duration_secs
+    } else {
+        0.35
+    };
+    let step = dt / duration;
+    if is_open_state {
+        (clamped + step).min(1.0)
+    } else {
+        (clamped - step).max(0.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_breakable_props_system(
     mut commands: Commands,
+    time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
     vfs: Res<ActiveVfs>,
     breakable_q: Query<(Entity, &BreakablePropVisual)>,
-    mut gate_q: Query<(&GatePropVisual, &mut Transform), Without<GateAnimNode>>,
+    mut gate_q: Query<
+        (&GatePropVisual, &mut Transform),
+        (Without<GateAnimNode>, Without<SwitchAnimNode>),
+    >,
     mut gate_anim_q: Query<
         (&GateAnimNode, &SbxAnimatedNode, &mut Transform),
-        Without<GatePropVisual>,
+        (Without<GatePropVisual>, Without<SwitchAnimNode>),
+    >,
+    mut switch_anim_q: Query<
+        (&mut SwitchAnimNode, &SbxAnimatedNode, &mut Transform),
+        (Without<GatePropVisual>, Without<GateAnimNode>),
     >,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -7077,6 +7444,7 @@ pub fn sync_breakable_props_system(
     let Some(sim_res) = active_sim else {
         return;
     };
+    let dt = time.delta_secs().min(0.1);
     for (gp, mut tf) in &mut gate_q {
         if let Some(gate) = sim_res
             .session
@@ -7098,6 +7466,27 @@ pub fn sync_breakable_props_system(
             && let Some(clip) = anim.clips.first()
         {
             let target = sample_sbx_clip_clamped(clip, gate.open_progress, anim.base_transform);
+            tf.translation = target.translation;
+            tf.rotation = target.rotation;
+            tf.scale = target.scale;
+        }
+    }
+    for (mut sa, anim, mut tf) in &mut switch_anim_q {
+        if let Some(sw) = sim_res
+            .session
+            .world
+            .switches
+            .iter()
+            .find(|s| s.prop_id == sa.prop_id)
+            && let Some(clip) = anim.clips.first()
+        {
+            sa.progress = advance_switch_anim_progress(
+                sa.progress,
+                sw.is_open_state,
+                sbx_clip_duration(clip),
+                dt,
+            );
+            let target = sample_sbx_clip_clamped(clip, sa.progress, anim.base_transform);
             tf.translation = target.translation;
             tf.rotation = target.rotation;
             tf.scale = target.scale;
@@ -7716,45 +8105,8 @@ pub fn step_vfx_and_extras_system(
                     ));
                 }
             }
-            if v.no2_timer > 0.0 && !v.destroyed {
-                // Authentic twin-tailpipe NO2 exhaust flame puffs (pfx_flam.tga + pfx_smk2.tga)
-                let tail_z = v.spec.bbox_min.z - 0.12;
-                let exh_x = (v.spec.half_width * 0.42).clamp(0.28, 0.65);
-                for side in [-exh_x, exh_x] {
-                    let pipe = v.position + v.rotation * Vec3::new(side, 0.34, tail_z);
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: -v.forward() * 6.5 + Vec3::Y * 0.25,
-                            age: 0.0,
-                            max_age: 0.16,
-                            start_scale: 0.34,
-                            end_scale: 0.62,
-                            gravity: 0.0,
-                        },
-                        Mesh3d(vfx_a.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_a.no2_mat.clone()),
-                        Transform::from_translation(pipe).with_rotation(cam_rot),
-                        ChildOf(sim_res.arena_root),
-                    ));
-                    if tick_phase.is_multiple_of(4) {
-                        commands.spawn((
-                            ParticleVfx {
-                                velocity: -v.forward() * 3.8 + Vec3::Y * 0.85,
-                                age: 0.0,
-                                max_age: 0.34,
-                                start_scale: 0.28,
-                                end_scale: 0.88,
-                                gravity: -0.3,
-                            },
-                            Mesh3d(vfx_a.billboard_mesh.clone()),
-                            MeshMaterial3d(vfx_a.smoke_mat.clone()),
-                            Transform::from_translation(pipe - v.forward() * 0.25)
-                                .with_rotation(cam_rot),
-                            ChildOf(sim_res.arena_root),
-                        ));
-                    }
-                }
-            }
+            // NO2 twin-tailpipe animated 16-frame GrdFir01..16.bmp flame ribbons are driven
+            // directly by `sync_no2_flames_system` (DLL 0x10184290 / 0x10059aa0).
             let cond = v.condition_fraction();
             if (v.threats.fire_timer > 0.0 || v.destroyed || cond < 0.18)
                 && tick_phase.is_multiple_of(4)
@@ -8574,14 +8926,16 @@ pub fn process_pending_reload(
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct RearViewMirrorEnabled(bool);
 
 struct RearViewMirrorPlugin;
 
 impl Plugin for RearViewMirrorPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(RearViewMirrorEnabled(true))
+        // Retail 1999 Interstate '82 leaves RearViewMirror unimplemented/off (0x1006eea4);
+        // keep OFF by default for 1:1 HUD parity, toggleable anytime with [N] / Options.
+        app.insert_resource(RearViewMirrorEnabled(false))
             .add_systems(PostStartup, spawn_rear_view_mirror)
             .add_systems(Update, sync_rear_view_mirror.after(sync_sky_to_camera));
 
@@ -8767,11 +9121,13 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
     .insert_resource(LaunchConfigRes(launch.clone()))
     .insert_resource(launch.render_config)
     .insert_resource(PendingSceneReload::default())
+    .init_resource::<No2FlameState>()
     .add_systems(Startup, setup_initial_scene)
     .add_systems(
         Update,
         (
             fade_skid_ribbons.after(step_simulation_system),
+            sync_no2_flames_system.after(step_simulation_system),
             sync_decoy_visuals_system.after(step_simulation_system),
         ),
     )
@@ -9093,6 +9449,14 @@ mod wasm_entry {
         {
             return;
         }
+        // Serve overlay files (custom mods, Lost Features Vault m07a/lost_orph*.stf) locally
+        // so their .sbx/.tga/.bmp dependency walk runs without firing bogus HTTP 404s.
+        if let Some(overlay) = WASM_OVERLAY.get()
+            && let Ok(bytes) = overlay.read_bytes(&key)
+        {
+            loader.queue.lock().unwrap().push((key, bytes));
+            return;
+        }
         let url = format!("{}/assets/file/{key}", loader.base_url);
         let queue = loader.queue.clone();
         let in_flight = loader.in_flight.clone();
@@ -9271,6 +9635,22 @@ mod wasm_entry {
             "mstreak3.bmp",
             "pfx_flam.tga",
             "pfx_flame.tga",
+            "grdfir01.bmp",
+            "grdfir02.bmp",
+            "grdfir03.bmp",
+            "grdfir04.bmp",
+            "grdfir05.bmp",
+            "grdfir06.bmp",
+            "grdfir07.bmp",
+            "grdfir08.bmp",
+            "grdfir09.bmp",
+            "grdfir10.bmp",
+            "grdfir11.bmp",
+            "grdfir12.bmp",
+            "grdfir13.bmp",
+            "grdfir14.bmp",
+            "grdfir15.bmp",
+            "grdfir16.bmp",
             "pfx_oilfire.tga",
             "pfx_smk2.tga",
             "pfx_tsmk.tga",
@@ -11457,11 +11837,13 @@ mod wasm_entry {
             peer_conn_gens: HashMap::new(),
             pending_mp: super::PendingMpWelcomeBuffer::default(),
         })
+        .init_resource::<No2FlameState>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
         .add_systems(
             Update,
             (
                 fade_skid_ribbons.after(step_simulation_system),
+                sync_no2_flames_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_mission_actors_system.after(step_simulation_system),
             ),
@@ -11605,7 +11987,9 @@ mod tests {
         assert_eq!(arm.side, None);
         arm.advance(car, cockpit, 0.0, true, 0.05);
         assert_eq!(arm.side, Some(HandgunSide::Right));
-        for _ in 0..10 {
+        // Wave 110A: DLL HANDGUN_INTERVAL is 0.45 s (clip 23), so 12 x 0.05 s ticks
+        // finish the compressed draw + recoil hold and enter holstering (0 < draw < 1).
+        for _ in 0..12 {
             arm.advance(car, cockpit, 0.0, false, 0.05);
         }
         assert!(arm.shot_age.is_none() && arm.draw > 0.0 && arm.draw < 1.0);
@@ -14493,5 +14877,86 @@ Vehicle_Data {
         assert!((lars_beam_width(total - 1.5) - 4.25).abs() < 1e-5);
         assert!((lars_beam_width(total - 2.0) - 8.0).abs() < 1e-5);
         assert!((lars_beam_width(0.0) - 8.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wave110_switch_anim_progress_advances_forward_and_reverses_per_retail_0x100b5480() {
+        // Closed at rest stays clamped at 0.0.
+        assert_eq!(advance_switch_anim_progress(0.0, false, 0.5, 0.1), 0.0);
+        // Zero dt preserves current progress without NaN/drift.
+        assert_eq!(advance_switch_anim_progress(0.4, true, 0.5, 0.0), 0.4);
+        // Flipping ON plays clip 0 forward (0.0 -> 1.0) over clip duration.
+        let p1 = advance_switch_anim_progress(0.0, true, 0.5, 0.25);
+        assert!((p1 - 0.5).abs() < 1e-5);
+        let p2 = advance_switch_anim_progress(p1, true, 0.5, 0.5);
+        assert_eq!(p2, 1.0);
+        // Flipping OFF plays clip 0 in reverse (flags=8: 1.0 -> 0.0).
+        let p3 = advance_switch_anim_progress(p2, false, 0.5, 0.125);
+        assert!((p3 - 0.75).abs() < 1e-5);
+        let p4 = advance_switch_anim_progress(p3, false, 0.5, 1.0);
+        assert_eq!(p4, 0.0);
+        // Degenerate zero-duration clip uses bounded fallback instead of inf/NaN.
+        let p5 = advance_switch_anim_progress(0.0, true, 0.0, 0.175);
+        assert!((p5 - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wave110_rear_view_mirror_defaults_off_matching_retail_1999() {
+        assert!(!RearViewMirrorEnabled::default().0);
+    }
+
+    #[test]
+    fn wave110_no2_flames_match_retail_grdfir_ribbons_and_gnr_offsets() {
+        let mut spec = i82_sim::vehicle::VehiclePhysicsSpec::fallback_muscle();
+        spec.weapon_hardpoints = vec![
+            ("col_gnr1".to_string(), Vec3::new(-0.8, 0.7, -2.1)),
+            ("col_gnr2".to_string(), Vec3::new(0.8, 0.7, -2.1)),
+        ];
+        let [e0, e1] = no2_emitter_local_offsets(&spec);
+        // Retail 0x10059c3b..0x10059ee0: P1 - 0.2*Y + 0.2*(P2-P1) and + 0.8*(P2-P1)
+        assert!((e0 - Vec3::new(-0.48, 0.5, -2.1)).length() < 1e-5);
+        assert!((e1 - Vec3::new(0.48, 0.5, -2.1)).length() < 1e-5);
+
+        let mut v = VehicleState::spawn(1, 0, "Test", true, true, spec, Vec3::ZERO, Quat::IDENTITY);
+        v.no2_timer = 5.0;
+        let mut flames = No2FlameState::default();
+        // Step 0.25 s at 40 Hz spawn cadence -> 10 spawns per pipe across 2 pipes (20 ribbons)
+        for _ in 0..10 {
+            flames.step_vehicles(std::slice::from_ref(&v), 0.025);
+        }
+        assert!(
+            flames.ribbons.len() >= 16,
+            "expected twin-pipe 40 Hz NO2 ribbon stream, got {}",
+            flames.ribbons.len()
+        );
+        assert!(
+            flames.ribbons.iter().any(|r| r.emitter_idx == 0)
+                && flames.ribbons.iter().any(|r| r.emitter_idx == 1),
+            "both GNR1 and GNR2 tailpipe emitters must spawn ribbons"
+        );
+        // Frame index advances across 16 GrdFir01..16.bmp frames at 0.04 s/frame.
+        let max_frame = flames
+            .ribbons
+            .iter()
+            .map(No2FlameRibbon::frame_index)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_frame >= 5,
+            "ribbons should animate through GrdFir frames, max_frame={max_frame}"
+        );
+        let q = flames.ribbons[0].quad_vertices(Vec3::ZERO, -Vec3::Z);
+        assert!(q[0].z <= 0.0 && q[3].z <= 0.0);
+        assert!(q[1].y > q[0].y || (q[1].x - q[0].x).abs() > 1e-3);
+
+        // Turn NO2 off and advance past 0.64 s -> all ribbons expire cleanly.
+        v.no2_timer = 0.0;
+        for _ in 0..40 {
+            flames.step_vehicles(std::slice::from_ref(&v), 0.025);
+        }
+        assert!(
+            flames.ribbons.is_empty(),
+            "all NO2 ribbons must expire within 0.64 s after boost ends"
+        );
     }
 }

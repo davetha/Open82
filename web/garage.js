@@ -29,7 +29,50 @@ const VERIFIED_GRID_PLATE_RIMS = new Set([
   "svcgric3.rim",
   "svcgric4.rim",
   "svcgric5.rim",
+  "cftbik01.rim",
+  "cftbik02.rim",
 ]);
+
+// Cut 1999 Motorcycle weapon grid reconstructed from ui565.zfs cftbik01.rim (2x3)
+// & cftbik02.rim (2x2) + i82.ldl motorcycletab.
+const CUT_MOTORCYCLE_GRID_DEF = {
+  class: "Bike",
+  spaces: [
+    {
+      name: "FrontSpace",
+      x: 438,
+      y: 120,
+      width: 2,
+      height: 3,
+      mask: 0xfc000000 >>> 0,
+      max_cell: 6,
+      turreted: false,
+      filename: "cftbik01.rim",
+    },
+    {
+      name: "IntSpace1",
+      x: 438,
+      y: 242,
+      width: 2,
+      height: 2,
+      mask: 0xf0000000 >>> 0,
+      max_cell: 4,
+      turreted: false,
+      filename: "svcgric4.rim",
+    },
+    {
+      name: "RearSpace1",
+      x: 438,
+      y: 344,
+      width: 2,
+      height: 2,
+      mask: 0xf0000000 >>> 0,
+      max_cell: 4,
+      turreted: false,
+      filename: "cftbik02.rim",
+    },
+  ],
+};
 
 function resolveGridPlateRim(car, sp, lockedCount = 0) {
   const spaceKey = String(sp?.name || "").toLowerCase();
@@ -298,6 +341,42 @@ function partAllowedInSpace(part, space) {
 
 const LOST_VAULT_GARAGE_VEHICLES = [
   {
+    vdf: "lostbike.vdf",
+    name: "[LOST] Cut Motorcycle Prototype (cftbik01/02.rim)",
+    class: "Lost",
+    grid_key: "Bike",
+    chassis: "cshiva.cdf",
+    cost: 12500,
+    weight_lb: 1150,
+    armor: 6500,
+    internal: 5500,
+    engine_power: 420,
+    engine_power_tiers: [420, 520, 610, 700],
+    coef_drag: 6.0,
+    snap_file: "shvsnap.rim",
+    silhouette_file: "svcwcr01.rim",
+    paints: ["cshiva.tga", "cshiv2.tga"],
+    weapons: [],
+    variants: [
+      {
+        vdf: "lostbike.vdf",
+        variant_name: "Cut Bike Prototype",
+        cost: 0,
+        engine: 2,
+        transmission: 2,
+        suspension: 0,
+        brakes: 0,
+        paint: null,
+        weapons: [
+          { mount: "Front", name: "Light_Machine_Gun", x: 0, y: 0, extra_fields: [] },
+          { mount: "Back1", name: "Rocket_Launcher", x: 0, y: 0, extra_fields: [] },
+        ],
+        specials: [{ mount: "Front", name: "NO2_Special_1", x: 0, y: 2, extra_fields: [] }],
+        shields: [],
+      },
+    ],
+  },
+  {
     vdf: "ufogen01.vdf",
     name: "[LOST] Area 49 UFO",
     class: "Lost",
@@ -529,7 +608,7 @@ export class TetrisGarage {
     this.lostUnlocked = false;
     this.vehicles = [...this.baseVehicles];
     this.weapons = catalog.weapons || [];
-    this.grids = catalog.grids || {};
+    this.grids = { Bike: CUT_MOTORCYCLE_GRID_DEF, ...(catalog.grids || {}) };
     this.weaponByKey = new Map();
     for (const w of this.weapons) {
       this.weaponByKey.set(w.id.toLowerCase(), w);

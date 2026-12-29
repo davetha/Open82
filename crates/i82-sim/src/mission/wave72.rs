@@ -66,14 +66,14 @@ fn wave72_t11_recording() {
             assert_eq!(rt.globals[26], 6);
         }
         if tick == 3924 {
-            assert_eq!(sim.vehicles[survivor].steer_axis.to_bits(), 0xbda3_89af);
+            assert_eq!(sim.vehicles[survivor].steer_axis.to_bits(), 0xbda3_868c);
         }
         if rt.globals[33] == 1 {
             escape.get_or_insert(tick);
         }
         if rt.is_failed() {
-            assert_eq!(escape, Some(3296 + 9481));
-            assert_eq!(tick, 3296 + 9938);
+            assert_eq!(escape, Some(3296 + 9496));
+            assert_eq!(tick, 3296 + 9946);
             println!("t11 escape {escape:?} failure {tick}");
             return;
         }

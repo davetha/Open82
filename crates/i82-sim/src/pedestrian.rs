@@ -1,7 +1,7 @@
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::vehicle::{GRAVITY, VehicleState};
+use crate::vehicle::VehicleState;
 use crate::world::SimWorld;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +70,9 @@ pub struct PedestrianState {
     pub jog_speed: f32,
     pub run_speed: f32,
     pub jump_height: f32,
+    // PEDO +0x358 retains the takeoff support through the airborne state.
+    #[serde(default)]
+    pub(crate) fall_origin: Option<f32>,
     pub handgun_cooldown: f32,
     pub roll_timer: f32,
     pub roll_dir: f32,
@@ -123,6 +126,7 @@ impl Default for PedestrianState {
             jog_speed: 4.62,
             run_speed: 6.84,
             jump_height: 2.0,
+            fall_origin: None,
             handgun_cooldown: 0.0,
             roll_timer: 0.0,
             roll_dir: 0.0,
@@ -155,7 +159,22 @@ const HALF_HEIGHT: f32 = 0.85;
 const STEP_HEIGHT: f32 = 0.35;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub const ROLL_DURATION: f32 = 0.36;
-pub const HANDGUN_INTERVAL: f32 = 0.35;
+// 0x10092434 indexes clip 23 on Taurus (0x1026eec8 + 0x28).
+// PEDO advances the clip clock as a stored float at 0x10097889.
+pub const HANDGUN_INTERVAL: f32 = 0.45;
+const PED_GRAVITY: f32 = 9.8;
+
+// 0x1007b1e0..0x1007b295 plays the last part of each side's clip.
+// One update starts recoil and another returns the arm to ready.
+pub(crate) fn window_interval(yaw: f32, dt: f32) -> f32 {
+    let end = if yaw < 0. { 0.966_667 } else { 1. };
+    end - 0.666_667 - 0.0001 + 2. * dt
+}
+
+fn fatal_landing(drop: f32, velocity: Vec3) -> bool {
+    // 0x10099258..0x1009930e tests the entire velocity before the snap.
+    drop > 6. || velocity.length_squared() > 100.
+}
 
 impl PedestrianState {
     pub fn spawn_beside_vehicle(veh_pos: Vec3, veh_yaw: f32, world: &SimWorld) -> Self {
@@ -322,6 +341,7 @@ impl PedestrianState {
     // within 5.5 m, after enterVehicle's tighter 4.5 m gate.
     pub(crate) fn scripted_entry(&self, car: &VehicleState, world: &SimWorld) -> bool {
         self.health > 0.
+            && (car.position - self.position).with_y(0.).length_squared() < 30.25
             && car.velocity.length_squared() <= 25.
             && self
                 .approach_door(car, world)
@@ -725,9 +745,6 @@ impl PedestrianState {
             return;
         }
         self.handgun_cooldown = (self.handgun_cooldown - dt).max(0.0);
-        if self.handgun_cooldown < 1e-6 {
-            self.handgun_cooldown = 0.0;
-        }
         // 0x10096d1c probes the ground and 0x10097261 uses its friction.
         // There is no separate support plane or locomotion state for water.
         self.swimming = false;
@@ -767,7 +784,7 @@ impl PedestrianState {
                 + (target - horizontal).clamp_length_max(acceleration * dt))
             .with_y(self.velocity.y);
             if self.grounded && input.jump {
-                self.velocity.y = (2.0 * GRAVITY * self.jump_height).sqrt();
+                self.velocity.y = (2.0 * PED_GRAVITY * self.jump_height).sqrt();
                 self.grounded = false;
             }
         }
@@ -1383,11 +1400,12 @@ impl PedestrianState {
 
     fn advance(&mut self, world: &SimWorld, dt: f32, interval: [f32; 2]) {
         let start = self.position;
-        let mut pos = start + self.velocity * dt;
         if !self.grounded {
-            pos.y -= 0.5 * GRAVITY * dt * dt;
-            self.velocity.y -= GRAVITY * dt;
+            // 0x10096bde..0x10096cb9 integrates and limits velocity first.
+            self.fall_origin.get_or_insert(start.y);
+            self.velocity.y = (self.velocity.y - PED_GRAVITY * dt).max(-40.);
         }
+        let mut pos = start + self.velocity * dt;
         let travel = (pos - start).with_y(0.).length();
         // Include the far side of a spacing boundary in the rounding budget.
         let scale = start.x.abs().max(start.z.abs()) + travel;
@@ -1455,10 +1473,19 @@ impl PedestrianState {
         }
         let snap = if supported { 0.12 } else { 0.0 };
         if self.velocity.y <= 0.0 && pos.y <= ground.height + snap {
+            if let Some(origin) = self.fall_origin.take()
+                && !supported
+                && fatal_landing(origin - pos.y, self.velocity)
+            {
+                self.health = 0.;
+            }
             pos.y = ground.height;
             self.velocity.y = 0.0;
             self.grounded = true;
         } else {
+            if supported {
+                self.fall_origin = Some(start.y);
+            }
             self.grounded = false;
         }
         self.position = pos;
@@ -1770,12 +1797,25 @@ mod tests {
     }
 
     #[test]
+    fn wave110_fatal_drop_and_terminal_speed() {
+        assert!(!fatal_landing(6., Vec3::new(6., -8., 0.)));
+        assert!(fatal_landing(6_f32.next_up(), Vec3::ZERO));
+        assert!(fatal_landing(1., Vec3::new(6.01, -8., 0.)));
+        let mut ped = standing();
+        ped.position.y = 100.;
+        ped.velocity.y = -40.;
+        ped.grounded = false;
+        ped.step(PedestrianInput::default(), &flat_world(), FIXED_DT);
+        assert_eq!((ped.position.y, ped.velocity.y), (99.5, -40.));
+    }
+
+    #[test]
     fn jump_apex_landing_and_handgun_clock_match_the_simulation() {
         let world = flat_world();
         let mut ped = standing();
         ped.handgun_cooldown = HANDGUN_INTERVAL;
         let mut apex = 0.0_f32;
-        for frame in 0..80 {
+        for frame in 0..110 {
             ped.step(
                 PedestrianInput {
                     jump: frame == 0,
@@ -1785,9 +1825,11 @@ mod tests {
                 FIXED_DT,
             );
             apex = apex.max(ped.position.y);
-            assert_eq!(ped.handgun_cooldown > 0.0, frame < 27);
+            assert_eq!(ped.handgun_cooldown > 0.0, frame < 36);
         }
-        assert!((apex - ped.jump_height).abs() < 0.001);
+        // Velocity-first integration loses half a step of launch distance.
+        assert!((apex - 1.961).abs() < 0.001);
+        assert_eq!(ped.health, ped.max_health);
         assert!(ped.grounded && ped.position.y == 0.0 && ped.velocity.y == 0.0);
     }
 

@@ -1215,6 +1215,7 @@ function applyDynaDyneSkins() {
         b2.dataset.boundUrl = u2;
       }
     }
+    populateLostVaultInspector();
   }
   if (dom.ddScreenTrip) {
     dom.ddScreenTrip.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.74), rgba(6,11,17,0.82)), url("${uiAssetUrl("sls2bx11.rim")}")`;
@@ -2236,6 +2237,128 @@ function setMuted(muted) {
   updateMusicButton();
 }
 
+const LOST_ORPHAN_SBX_MUSEUM = [
+  "a_49swl1",
+  "a_49tnst",
+  "a_bmdno1",
+  "a_frzro1",
+  "a_mlstrt",
+  "a_swsts1",
+  "mfcannon",
+  "ped_arm1",
+  "ref-road",
+  "sd16txc00",
+];
+
+const LOST_ORPHAN_VFX_GALLERY = [
+  ["pfx_boil.tga", "pfx_boil.tga (Cut Boil)"],
+  ["pfx_dirt.tga", "pfx_dirt.tga (Orphan Dirt)"],
+  ["wfx_burn.tga", "wfx_burn.tga (Orphan Scorch)"],
+  ["grdfir01.bmp", "GrdFir01..16 (Retail NO2)"],
+];
+
+const LOST_UNUSED_WAV_JUKEBOX = [
+  ["eufo.wav", "UFO Hum"],
+  ["wacidthr.wav", "Acid Thrower"],
+  ["wgrdfire.wav", "Ground Fire"],
+  ["bchaincl.wav", "Chain Clank"],
+  ["bpowline.wav", "Powerline"],
+  ["brockamb.wav", "Rock Ambient"],
+  ["bwolvesh.wav", "Wolves Howl"],
+  ["envdrop1.wav", "Cave Drop"],
+  ["balarmsb.wav", "Sub Alarm"],
+  ["bbarndes.wav", "Barn Destroy"],
+  ["bcrkshut.wav", "Crack/Shut"],
+  ["bguardbk.wav", "Guard Break"],
+  ["brobsera.wav", "Robot Servo"],
+];
+
+const LOST_BIKE_VDF_TEXT = [
+  "Vehicle_Object",
+  "Vehicle_Data {",
+  "\tVariant_Name = Cut Bike Prototype",
+  "\tCost = 18175.00",
+  "\tChassis = cshiva.cdf",
+  "\tWeight = 1950",
+  "\tTopSpeed = 0",
+  "\tZeroToSixty = 0.00",
+  "\tTurn = 0",
+  "\tLateral = 0.00",
+  "\tStop = 0",
+  "\tArmor = 6500",
+  "\tEngine = 2",
+  "\tTransmission = 2",
+  "\tSuspension = 0",
+  "\tBrakes = 0",
+  "\tIndex = 0",
+  "\tStock_Index = 0",
+  "\tWeapons {",
+  "\t\tFront {",
+  "\t\t\tName = Light_Machine_Gun",
+  "\t\t\tX = 0",
+  "\t\t\tY = 0",
+  "\t\t}",
+  "\t\tBack1 {",
+  "\t\t\tName = Rocket_Launcher",
+  "\t\t\tX = 0",
+  "\t\t\tY = 0",
+  "\t\t}",
+  "\t}",
+  "\tSpecials {",
+  "\t\tFront {",
+  "\t\t\tName = NO2_Special_1",
+  "\t\t\tX = 0",
+  "\t\t\tY = 2",
+  "\t\t}",
+  "\t}",
+  "\tShields {",
+  "\t}",
+  "}",
+].join("\r\n");
+
+function populateLostVaultInspector() {
+  const vfxEl = document.getElementById("lost-vfx-gallery");
+  if (vfxEl && !vfxEl.dataset.populated) {
+    vfxEl.dataset.populated = "1";
+    for (const [fname, label] of LOST_ORPHAN_VFX_GALLERY) {
+      const card = document.createElement("div");
+      card.style.cssText =
+        "display:flex;flex-direction:column;align-items:center;gap:2px;background:#08101c;border:1px solid rgba(255,190,59,0.35);border-radius:3px;padding:3px 4px;width:78px;";
+      const img = document.createElement("img");
+      img.src = uiAssetUrl(fname);
+      img.alt = label;
+      img.style.cssText = "width:34px;height:34px;object-fit:contain;background:#000;border-radius:2px;";
+      const cap = document.createElement("span");
+      cap.textContent = label;
+      cap.style.cssText = "font:9px/1.15 var(--mono);color:#d7e6f5;text-align:center;";
+      card.append(img, cap);
+      vfxEl.appendChild(card);
+    }
+  }
+  const jukeEl = document.getElementById("lost-wav-jukebox");
+  if (jukeEl && !jukeEl.dataset.populated) {
+    jukeEl.dataset.populated = "1";
+    for (const [wav, label] of LOST_UNUSED_WAV_JUKEBOX) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dd-pushbtn";
+      btn.style.cssText = "padding:3px 7px;font-size:10px;color:#9ce6b0;";
+      btn.title = `Play original ${wav} from wav.zfs`;
+      btn.textContent = `▶ ${label}`;
+      btn.addEventListener("click", () => {
+        playWebAudioOneShot(wav, 0.92);
+        const st = document.getElementById("lost-status");
+        if (st) st.textContent = `Playing original 1999 disc clip: wav.zfs/${wav}`;
+      });
+      jukeEl.appendChild(btn);
+    }
+  }
+}
+
+function ensureLostBikeOverlayVdf() {
+  addOverlayFile("lostbike.vdf", new TextEncoder().encode(LOST_BIKE_VDF_TEXT));
+}
+
 async function launchLostFeaturesMod() {
   const statusEl = document.getElementById("lost-status");
   const vdf = document.getElementById("lost-vehicle")?.value || "ufogen01.vdf";
@@ -2243,9 +2366,13 @@ async function launchLostFeaturesMod() {
   const mode = document.getElementById("lost-mode")?.value || "killfest";
   const bots = Math.max(0, Math.min(7, Number(document.getElementById("lost-bots")?.value ?? 3)));
   const restoreAudio = Boolean(document.getElementById("lost-opt-audio")?.checked ?? true);
+  const includeMuseum = Boolean(document.getElementById("lost-opt-museum")?.checked ?? true);
 
   shell.lostFeaturesActive = true;
   shell.wasm?.set_lost_features_mode?.(restoreAudio);
+  if (vdf.toLowerCase() === "lostbike.vdf") {
+    ensureLostBikeOverlayVdf();
+  }
   const unlockToggle = document.getElementById("lost-opt-unlock");
   if (unlockToggle && !unlockToggle.checked) {
     unlockToggle.checked = true;
@@ -2267,12 +2394,26 @@ async function launchLostFeaturesMod() {
         if (res.ok) baseText = await res.text();
       }
       if (baseText) {
-        const patched = baseText
+        let patched = baseText
           .replace(/Terrain_File\s*:\s*[^\r\n]+/i, "Terrain_File: m07a.mrm")
           .replace(
             /Mission_Description\s*:\s*[^\r\n]+/i,
-            'Mission_Description: "Lost Terrain: Construction Site Alt (m07a.mrm)"',
+            'Mission_Description: "Lost Terrain: Construction Site Alt (m07a.mrm) + Orphan Vault"',
           );
+        if (includeMuseum) {
+          // Place all 10 unplaced orphan .sbx models in an open exhibition row right ahead of spawn (982, 5.2, 452).
+          let museumBlocks = "";
+          LOST_ORPHAN_SBX_MUSEUM.forEach((stem, idx) => {
+            const stfName = `lost_orph${idx}.stf`;
+            const stfText = `Structure_Object\r\nEntity_Data {\r\n\tGeometry_Files {\r\n\t\tMax_Radius = 40.0\r\n\t\t${stem}.six\r\n\t}\r\n\tSurface_Audio_Type\tConcrete\r\n}\r\nStructure_Data {\r\n}\r\n`;
+            addOverlayFile(stfName, new TextEncoder().encode(stfText));
+            const px = (944.0 + idx * 9.0).toFixed(4);
+            const py = "5.3500";
+            const pz = "432.0000";
+            museumBlocks += `\r\nObject_Header {\r\n\tTransform {\r\n\t\t1.000000; 0.000000; 0.000000;\r\n\t\t0.000000; 1.000000; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t${px}; ${py}; ${pz};\r\n\t}\r\n\tFile: ${stfName}\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_${stem}\r\n\tTeam: 0\r\n}\r\n`;
+          });
+          patched += museumBlocks;
+        }
         const bytes = new TextEncoder().encode(patched);
         addOverlayFile("m07a.msa", bytes);
         if (!shell.arenas.some((a) => a.id.toLowerCase() === "m07a")) {
@@ -2319,7 +2460,11 @@ async function launchLostFeaturesMod() {
   shell.pendingCustomVdf = null;
   shell.mpUsingCustomVdf = false;
   shell.mpPendingClearCustomVdf = false;
-  shell.wasm?.set_player_vehicle?.(vdf);
+  if (vdf.toLowerCase() === "lostbike.vdf" && shell.wasm?.apply_custom_vdf) {
+    shell.wasm.apply_custom_vdf(LOST_BIKE_VDF_TEXT);
+  } else {
+    shell.wasm?.set_player_vehicle?.(vdf);
+  }
   if (dom.vehicleSelect) {
     const low = String(vdf).toLowerCase();
     if ([...dom.vehicleSelect.options].some((o) => o.value.toLowerCase() === low)) {
@@ -3825,8 +3970,8 @@ function wireTouchControls() {
       } else if (action === "toggle_mirror") {
         const next = !shell.rearViewMirror;
         shell.rearViewMirror = next;
-        try { localStorage.setItem("i82_rear_view_mirror_v1", next ? "1" : "0"); } catch {}
-        const chk = document.getElementById("opt-rear-mirror");
+        try { localStorage.setItem("i82_rear_view_mirror_v2", next ? "1" : "0"); } catch {}
+        const chk = document.getElementById("opt-rear-view-mirror");
         if (chk) chk.checked = next;
         shell.wasm?.set_rear_view_mirror?.(next);
       } else if (action) {
@@ -3962,6 +4107,15 @@ function wireUi() {
       else if (act === "pick-folder") pickLocalFolder();
       else if (act === "launch-lost") {
         await launchLostFeaturesMod();
+      } else if (act === "open-lost-bike-garage") {
+        localStorage.setItem("i82_lost_unlock", "1");
+        window.__i82SyncLostRides?.();
+        ensureLostBikeOverlayVdf();
+        if (shell.tetris) {
+          shell.tetris.setLostUnlocked(true);
+          shell.tetris.loadVehicle("lostbike.vdf", "Cut Bike Prototype");
+        }
+        showDynaDyne("garage");
       } else if (act === "launch-quick") {
         shell.activeFlow = null;
         shell.lostFeaturesActive = false;
@@ -4280,12 +4434,12 @@ function wireUi() {
     });
   }
   const mirrorToggle = document.getElementById("opt-rear-view-mirror");
-  shell.rearViewMirror = readGfxFlag("i82_rear_view_mirror", true);
+  shell.rearViewMirror = readGfxFlag("i82_rear_view_mirror_v2", false);
   mirrorToggle.checked = shell.rearViewMirror;
   const setRearViewMirror = (enabled) => {
     shell.rearViewMirror = enabled;
     mirrorToggle.checked = enabled;
-    localStorage.setItem("i82_rear_view_mirror", enabled ? "1" : "0");
+    localStorage.setItem("i82_rear_view_mirror_v2", enabled ? "1" : "0");
     shell.wasm?.set_rear_view_mirror?.(enabled);
   };
   mirrorToggle.addEventListener("change", () => setRearViewMirror(mirrorToggle.checked));
@@ -4400,8 +4554,9 @@ function wireUi() {
       dom.canvas.focus();
     }
   });
-  // Wave 49B: Optional Lost Features ride unlock in top-bar Ride picker (OFF by default for 1:1 stock mode)
+  // Wave 49B + 111A: Optional Lost Features ride unlock in top-bar Ride picker (OFF by default for 1:1 stock mode)
   const LOST_PICKER_RIDES = [
+    ["lostbike.vdf", "[LOST] Cut Motorcycle Prototype (cftbik01/02.rim)"],
     ["ufogen01.vdf", "[LOST] UFO (Hover Aircraft + eufo.wav)"],
     ["helgen01.vdf", "[LOST] Attack Helicopter (Hover Aircraft)"],
     ["rbtgen01.vdf", "[LOST] '82rina Giant Boss Robot"],
@@ -4447,6 +4602,9 @@ function wireUi() {
   syncLostRidesInPicker();
 
   dom.vehicleSelect.addEventListener("change", () => {
+    if (String(dom.vehicleSelect.value || "").toLowerCase() === "lostbike.vdf") {
+      ensureLostBikeOverlayVdf();
+    }
     shell.selectedGarageVdf = dom.vehicleSelect.value;
     shell.pendingCustomVdf = null;
     shell.mpUsingCustomVdf = false;

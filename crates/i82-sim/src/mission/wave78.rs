@@ -5746,3 +5746,347 @@ fn wave109_handling() {
         );
     }
 }
+
+#[test]
+fn wave110_suspension() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let mut sim = wave107_session();
+    sim.vehicles[0].position.y = 0.;
+    let car = &sim.vehicles[0];
+    let mut previous = None;
+    for gravity in [19.6, 9.8] {
+        sim.world.gravity = gravity;
+        let mut v = car.clone();
+        let mut loads = Vec::new();
+        for y in [0., 0.005, 0., 0.3] {
+            v.position = car.position - Vec3::Y * y;
+            v.velocity = Vec3::ZERO;
+            v.rotation = Quat::IDENTITY;
+            v.angular_velocity = Vec3::ZERO;
+            step_vehicle(&mut v, VehicleInput::default(), &sim.world, FIXED_DT);
+            loads.push(v.contact_sample.wheel_n);
+        }
+        assert!(loads[1] > loads[0] && loads[0] > loads[2] && loads[3] > loads[1]);
+        if let Some(normal) = previous {
+            assert_eq!(loads, normal);
+        }
+        println!(
+            "MISSION w110 support {gravity} {:08x?}",
+            loads.iter().map(|f| f.to_bits()).collect::<Vec<_>>()
+        );
+        previous = Some(loads);
+    }
+    for speed in [20., 21., 56.] {
+        let mut v = car.clone();
+        v.grounded = false;
+        v.position.y -= 0.125;
+        v.velocity = -Vec3::Y * speed;
+        step_vehicle(&mut v, VehicleInput::default(), &sim.world, FIXED_DT);
+        let damage = car.armor - v.armor;
+        assert_eq!(damage, 5. * speed * (speed - 20.));
+        assert_eq!(
+            v.internal_damage.suspension,
+            if speed == 56. { 0.25 } else { 0. }
+        );
+        println!(
+            "DAMAGE w110 landing {speed} {damage} {} {:08x?}",
+            v.internal_damage.suspension,
+            v.wheel_travel.map(f32::to_bits)
+        );
+    }
+}
+
+#[test]
+fn wave110_drivetrain() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let mut sim = wave107_session();
+    deck(&mut sim.world, sim.vehicles[0].position, Quat::IDENTITY);
+    for (speed, throttle, brake, transmission, gear) in [
+        (4., 0., 0.4, 0., 1),
+        (4., 0., 0.41, 0., -1),
+        (4.01, 0., 1., 0., 1),
+        (-4.01, 1., 0., 0., -1),
+        (0., 1., 0., 1., 0),
+        (15., 0.8, 0., 0., 2),
+        (15., 0.81, 0., 0., 1),
+    ] {
+        let mut v = sim.vehicles[0].clone();
+        v.spec.rear_differential = 3.538;
+        v.spec.wheel_offsets[2].y = 0.5;
+        v.velocity = Vec3::Z * speed;
+        v.internal_damage.transmission = transmission;
+        step_vehicle(
+            &mut v,
+            VehicleInput {
+                throttle,
+                brake,
+                ..Default::default()
+            },
+            &sim.world,
+            FIXED_DT,
+        );
+        assert_eq!(v.gear, gear, "speed {speed}, pedal {throttle} {brake}");
+        println!(
+            "MISSION w110 gear {speed} {throttle} {brake} {gear} {:08x} {:08x}",
+            v.rpm.to_bits(),
+            v.contact_sample.axle_drive.to_bits()
+        );
+    }
+    sim.vehicle_specials[0] = vec![
+        weapon108("NO2_Special_1", 5, 0.15, 0., "Special1"),
+        weapon108("NO2_Special_2", 5, 0.15, 0., "Special2"),
+        weapon108("SuCCLeR_Special_1", 5, 0.2, 0., "Special3"),
+        weapon108("SuCCLeR_Special_2", 5, 0.2, 0., "Special4"),
+    ];
+    for index in [0, 0, 1] {
+        sim.activate_special(0, index, false);
+    }
+    assert_eq!(sim.vehicles[0].no2_timer, 10.);
+    assert_eq!(sim.vehicle_specials[0][0].recharge_fraction(), 0.);
+    let mut base = 0.;
+    for (timer, multiplier) in [(0., 1.), (1. + FIXED_DT, 3.75), (10., 5.)] {
+        let mut v = sim.vehicles[0].clone();
+        v.no2_timer = timer;
+        step_vehicle(
+            &mut v,
+            VehicleInput {
+                throttle: 1.,
+                ..Default::default()
+            },
+            &sim.world,
+            FIXED_DT,
+        );
+        let drive = v.contact_sample.axle_drive;
+        if timer == 0. {
+            base = drive;
+        }
+        assert!((drive / base - multiplier).abs() < 1e-5);
+        println!("MISSION w110 boost {timer} {:08x}", drive.to_bits());
+    }
+    sim.vehicles[0].rotation = Quat::from_xyzw(0., 0., 1., 0.);
+    sim.activate_special(0, 2, false);
+    assert_eq!(sim.vehicles[0].velocity, Vec3::new(0., -14., 0.25));
+    assert!(!sim.vehicles[0].grounded);
+    sim.vehicles[0].velocity.z = -1.;
+    sim.activate_special(0, 3, false);
+    assert_eq!(sim.vehicles[0].velocity, Vec3::new(0., -28., -1.25));
+    assert!(
+        sim.vehicle_specials[0]
+            .iter()
+            .all(|s| s.ammo == 4 && s.cooldown == 2.5)
+    );
+    let slot = &mut sim.vehicle_specials[0][2];
+    for _ in 0..199 {
+        slot.step_cooldown(FIXED_DT);
+    }
+    assert!(slot.cooldown > 0.);
+    sim.activate_special(0, 2, false);
+    assert_eq!(sim.vehicle_specials[0][2].ammo, 4);
+    sim.vehicle_specials[0][2].step_cooldown(FIXED_DT);
+    sim.activate_special(0, 2, false);
+    assert_eq!(sim.vehicle_specials[0][2].ammo, 3);
+    assert_eq!(sim.vehicles[0].velocity, Vec3::new(0., -42., -1.5));
+    println!(
+        "MISSION w110 jets {:?} {}",
+        sim.vehicles[0].velocity,
+        sim.events.len()
+    );
+}
+
+#[test]
+fn wave110_pedestrian() {
+    for (foot, yaw, repeat) in [(true, 0., 37), (false, 1., 29), (false, -1., 26)] {
+        let mut sim = if foot {
+            parked_session()
+        } else {
+            wave107_session()
+        };
+        if !foot {
+            deck(&mut sim.world, sim.vehicles[0].position, Quat::IDENTITY);
+        }
+        let mut cmd = PlayerCommand {
+            fire_in_car_handgun: !foot,
+            in_car_handgun_yaw: yaw,
+            ..Default::default()
+        };
+        cmd.pedestrian.fire_handgun = foot;
+        let mut shots = Vec::new();
+        for tick in 0..=repeat * 3 {
+            if sim.step(FIXED_DT, &cmd).iter().any(|e| {
+                matches!(
+                    e,
+                    SimEvent::WeaponFired {
+                        class: crate::WeaponClass::Slug,
+                        ..
+                    }
+                )
+            }) {
+                shots.push(tick);
+            }
+        }
+        assert_eq!(shots, [0, repeat, 2 * repeat, 3 * repeat]);
+        println!("MISSION w110 pistol {foot} {yaw} {shots:?}");
+    }
+    let mut sim = parked_session();
+    let car = &mut sim.vehicles[0];
+    let ped = &mut sim.pedestrian;
+    ped.position = car.position + car.rotation * car.spec.ped_door_local + Vec3::Z;
+    ped.yaw = std::f32::consts::PI;
+    for (speed, enter) in [(5., true), (5.001, false)] {
+        car.velocity = Vec3::Y * speed;
+        assert_eq!(ped.entry_distance(car, &sim.world).is_some(), enter);
+        assert_eq!(ped.scripted_entry(car, &sim.world), enter);
+        println!("MISSION w110 board {speed} {enter}");
+    }
+    car.velocity = Vec3::ZERO;
+    car.occupied = true;
+    car.carjack_allowed = false;
+    assert_eq!(sim.entry_target(), None);
+    sim.vehicles[0].carjack_allowed = true;
+    assert_eq!(sim.entry_target(), Some(0));
+    sim.pedestrian.handgun_cooldown = 0.45;
+    let events = sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            toggle_exit_enter: true,
+            fire_in_car_handgun: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sim.player_vehicle_index(), Some(0));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SimEvent::WeaponFired {
+            class: crate::WeaponClass::Slug,
+            ..
+        }
+    )));
+    for (height, fatal) in [(2., false), (7., true)] {
+        let mut sim = parked_session();
+        sim.pedestrian.position.y = height;
+        sim.pedestrian.grounded = false;
+        let mut death = None;
+        for tick in 0..120 {
+            let events = sim.step(FIXED_DT, &PlayerCommand::default());
+            if events.iter().any(|e| {
+                matches!(
+                    e,
+                    SimEvent::VehicleDestroyed {
+                        attacker_id: None,
+                        ..
+                    }
+                )
+            }) {
+                death = Some(tick);
+                break;
+            }
+            if sim.pedestrian.grounded {
+                break;
+            }
+        }
+        assert_eq!(death.is_some(), fatal);
+        println!("DAMAGE w110 fall {height} {death:?}");
+    }
+}
+
+#[test]
+fn wave110_ai() {
+    use crate::ai;
+    use crate::modes::{GameMode, ModeRuntime};
+    use crate::vehicle::VehicleInput;
+    let mut sim = wave107_session();
+    let mut cars = wave103_roster();
+    let base = cars[0].position;
+    cars[1].position += Vec3::Z * 12.;
+    cars[2].position += Vec3::Z * 2.;
+    cars[2].occupied = false;
+    cars[3].position += Vec3::Z * 32.;
+    sim.world.trout_zones.push(crate::world::TroutZone {
+        team: 1,
+        position: base,
+        radius: 5.,
+    });
+    sim.world.race_checkpoints = vec![
+        base + Vec3::X * 10.,
+        base + Vec3::X * 30.,
+        base + Vec3::Z * 15.,
+    ];
+    for (mode, target, goal) in [
+        (GameMode::KillFest, 2, cars[1].position),
+        (GameMode::CaptureTheTrout, 4, cars[3].position),
+        (GameMode::HotPotato, 4, cars[3].position),
+        (GameMode::Race, 2, sim.world.race_checkpoints[0]),
+    ] {
+        let mut runtime = ModeRuntime::new(mode, &sim.world, &cars);
+        if let Some(t) = runtime.trouts.first_mut() {
+            t.carrier_vehicle_id = Some(4);
+        }
+        if let Some(p) = &mut runtime.potato {
+            p.carrier_vehicle_id = Some(1);
+            p.no_giveback_timer = 5.;
+            p.last_giver_id = Some(2);
+        }
+        let enemy = ai::combat_target(&cars[0], &cars, &runtime).unwrap();
+        assert_eq!(enemy.id, target);
+        let objective = ai::compute_bot_goal(&cars[0], &cars, &runtime, &sim.world, true);
+        assert_eq!(objective.0, Some(goal));
+        println!("MISSION w110 goal {mode:?} {target} {objective:?}");
+    }
+    let mut input = VehicleInput {
+        steer: 1.,
+        fire: true,
+        ..Default::default()
+    };
+    ai::smooth_steering(&cars[0], &mut input, FIXED_DT);
+    assert!(input.steer_is_analog && input.steer == 0.0625);
+    sim.vehicles[0].is_player = false;
+    sim.vehicle_weapons[0] = ["Front1", "Back1", "Front2"]
+        .map(|mount| weapon108("Machine_Gun", 5, 5., 100., mount))
+        .into();
+    sim.fire_bot_weapons(0, &cars[1], input, false);
+    assert_eq!(sim.projectiles.len(), 2);
+    cars[1].position = base - Vec3::Z * 20.;
+    sim.fire_bot_weapons(0, &cars[1], input, false);
+    assert_eq!(sim.projectiles.len(), 3);
+    assert!(sim.vehicle_weapons[0].iter().all(|s| s.ammo == 4));
+    sim.vehicle_specials[0] = ["Flare", "Chaff", "NO2", "Fire_X"]
+        .map(|id| weapon108(id, 5, 0.15, 0., "Special1"))
+        .into();
+    for (fire, index) in [(0., 2), (1., 3)] {
+        sim.vehicles[0].threats.fire_timer = fire;
+        let choice = ai::bot_special(&sim.vehicles[0], &sim.vehicle_specials[0]);
+        assert_eq!(choice, Some(index));
+        sim.activate_special(0, index, false);
+        assert_eq!(
+            ai::bot_special(&sim.vehicles[0], &sim.vehicle_specials[0]),
+            None
+        );
+    }
+    // The initial trigger spends both draws. A latched oil stream keeps
+    // emitting even after the pursuing car slows below the entry gate.
+    sim.vehicles[0].speed_mps = 7.;
+    sim.vehicles[0].velocity = Vec3::Z * 7.;
+    sim.vehicles[0].position.y = 0.1;
+    cars[1].position.y = 0.1;
+    cars[1].speed_mps = 4.;
+    sim.vehicle_weapons[0] = vec![weapon108("Oil_Dropper", 14, 0.25, 0., "Dropper1")];
+    sim.emitters.begin_tick(FIXED_DT);
+    sim.fire_bot_weapons(0, &cars[1], input, false);
+    assert_eq!(sim.vehicles[0].bot_drop_bursts, [0.8]);
+    assert_eq!(sim.hazards.len(), 2);
+    let rng = sim.effects_rng;
+    cars[1].speed_mps = 0.;
+    sim.emitters.begin_tick(FIXED_DT);
+    sim.vehicle_weapons[0][0].step_cooldown(FIXED_DT);
+    sim.vehicles[0].position.z += 2.;
+    sim.fire_bot_weapons(0, &cars[1], input, false);
+    assert_eq!(sim.effects_rng, rng);
+    assert_eq!(sim.hazards.len(), 3);
+    println!("MISSION w110 pursuit {rng:08x} {}", sim.hazards.len());
+    println!(
+        "MISSION w110 mounts {} {} {}",
+        input.steer,
+        sim.projectiles.len(),
+        sim.events.len()
+    );
+}

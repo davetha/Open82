@@ -1259,7 +1259,30 @@ impl ModeRuntime {
     }
 }
 
-fn find_nearest_enemy<'a>(
+impl HotPotatoState {
+    // mpotat.slc PC 3410 / 3472: nearestPotatoTarget returns an
+    // eligible recipient. Ignore unoccupied shells and the immune giver.
+    pub(super) fn recipient<'a>(
+        &self,
+        bot: &VehicleState,
+        cars: &'a [VehicleState],
+    ) -> Option<&'a VehicleState> {
+        cars.iter()
+            .filter(|v| {
+                v.id != bot.id
+                    && v.occupied
+                    && v.is_active()
+                    && !(self.no_giveback_timer > 0. && self.last_giver_id == Some(v.id))
+            })
+            .min_by(|a, b| {
+                a.position
+                    .distance_squared(bot.position)
+                    .total_cmp(&b.position.distance_squared(bot.position))
+            })
+    }
+}
+
+pub(super) fn find_nearest_enemy<'a>(
     bot: &VehicleState,
     all_vehicles: &'a [VehicleState],
 ) -> Option<&'a VehicleState> {
@@ -1267,7 +1290,7 @@ fn find_nearest_enemy<'a>(
         .iter()
         .filter(|v| {
             v.id != bot.id
-                && !v.destroyed
+                && v.is_active()
                 && v.occupied
                 && (v.team == 0 || bot.team == 0 || v.team != bot.team)
         })
@@ -1299,9 +1322,14 @@ pub(super) fn bot_goal(
     let mut goal: Option<Vec3> = None;
     let mut allow_fire_at_goal = false;
 
-    // Low-health bots seek nearest Regen Pad (matches nearestRegen in i82sim.dll 0x100078c4)
+    // mbrawl.slc PC 3501 and mpotat.slc PC 3533 use hpLesser(actor,1,50).
+    // 0x10010fc0 tests combined HP, including while carrying the potato.
+    let needs_repair = match mode.mode {
+        GameMode::KillFest | GameMode::HotPotato => bot.condition_fraction() < 0.5,
+        _ => bot.condition_fraction() < 0.35 || bot.armor < 0.35 * bot.spec.max_armor,
+    };
     if multiplayer
-        && bot.condition_fraction() < 0.35
+        && needs_repair
         && !world.regen_pads.is_empty()
         && !mode
             .trouts
@@ -1332,9 +1360,14 @@ pub(super) fn bot_goal(
                         .map(|z| z.position);
                 } else {
                     let own_trout = mode.trouts.iter().find(|t| t.team == bot.team);
-                    let enemy_has_ours = own_trout
-                        .and_then(|t| t.carrier_vehicle_id)
-                        .and_then(|cid| all_vehicles.iter().find(|v| v.id == cid && !v.destroyed));
+                    let enemy_has_ours =
+                        own_trout
+                            .and_then(|t| t.carrier_vehicle_id)
+                            .and_then(|cid| {
+                                all_vehicles
+                                    .iter()
+                                    .find(|v| v.id == cid && v.occupied && v.is_active())
+                            });
                     if let Some(carrier) = enemy_has_ours {
                         goal = Some(carrier.position);
                         allow_fire_at_goal = true;
@@ -1373,33 +1406,13 @@ pub(super) fn bot_goal(
             GameMode::HotPotato => {
                 if let Some(p) = &mode.potato {
                     if p.carrier_vehicle_id == Some(bot.id) {
-                        // B3: avoid chasing last_giver while No Give-Back timer prevents handoff
-                        let eligible = all_vehicles.iter().filter(|v| {
-                            v.id != bot.id
-                                && !v.destroyed
-                                && !(p.no_giveback_timer > 0.0 && p.last_giver_id == Some(v.id))
-                        });
-                        goal = eligible
-                            .min_by(|a, b| {
-                                a.position
-                                    .distance_squared(bot.position)
-                                    .total_cmp(&b.position.distance_squared(bot.position))
-                            })
-                            .or_else(|| {
-                                all_vehicles
-                                    .iter()
-                                    .filter(|v| v.id != bot.id && !v.destroyed)
-                                    .min_by(|a, b| {
-                                        a.position
-                                            .distance_squared(bot.position)
-                                            .total_cmp(&b.position.distance_squared(bot.position))
-                                    })
-                            })
-                            .map(|v| v.position);
-                    } else if let Some(carrier) = p
-                        .carrier_vehicle_id
-                        .and_then(|cid| all_vehicles.iter().find(|v| v.id == cid && !v.destroyed))
-                    {
+                        goal = p.recipient(bot, all_vehicles).map(|v| v.position);
+                        allow_fire_at_goal = goal.is_some();
+                    } else if let Some(carrier) = p.carrier_vehicle_id.and_then(|cid| {
+                        all_vehicles
+                            .iter()
+                            .find(|v| v.id == cid && v.occupied && v.is_active())
+                    }) {
                         let away = (bot.position - carrier.position).normalize_or(Vec3::Z);
                         goal = Some(bot.position + away * 70.0);
                     }

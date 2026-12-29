@@ -7,64 +7,62 @@ use crate::weapons::{Projectile, WeaponClass, WeaponSlot};
 use crate::world::SimWorld;
 use crate::{SimSession, weapons::fire_weapon_slot};
 
-pub(super) fn nearest_enemy<'a>(
+// Keep turret tracking, seeker acquisition and firing on the same target.
+// An explicit mission attack order takes precedence at both call sites.
+pub(super) fn combat_target<'a>(
     bot: &VehicleState,
     cars: &'a [VehicleState],
-) -> Option<&'a VehicleState> {
-    cars.iter()
-        .filter(|v| {
-            v.id != bot.id && v.occupied && !v.destroyed && (bot.team == 0 || v.team != bot.team)
-        })
-        .min_by(|a, b| {
-            a.position
-                .distance_squared(bot.position)
-                .total_cmp(&b.position.distance_squared(bot.position))
-        })
-}
-
-pub(super) fn compute_bot_goal(
-    bot: &VehicleState,
-    cars: &[VehicleState],
     mode: &ModeRuntime,
-    world: &SimWorld,
-    multiplayer: bool,
-) -> (Option<Vec3>, bool) {
-    // An imminent handoff takes priority even when combined health is low
-    // enough to trigger the generic mode planner's emergency repair goal.
-    if let Some(p) = &mode.potato
-        && p.carrier_vehicle_id == Some(bot.id)
-        && p.timer < 8.0
-    {
-        let recipient = cars
-            .iter()
-            .filter(|v| v.id != bot.id && v.occupied && !v.destroyed)
-            .min_by(|a, b| {
-                let immune =
-                    |v: &VehicleState| p.no_giveback_timer > 0.0 && p.last_giver_id == Some(v.id);
-                immune(a).cmp(&immune(b)).then_with(|| {
-                    a.position
-                        .distance_squared(bot.position)
-                        .total_cmp(&b.position.distance_squared(bot.position))
-                })
-            });
-        return (recipient.map(|v| v.position), false);
-    }
-    if multiplayer
-        && bot.armor < 0.35 * bot.spec.max_armor
-        && !mode
+) -> Option<&'a VehicleState> {
+    if !mode
+        .trouts
+        .iter()
+        .any(|t| t.carrier_vehicle_id == Some(bot.id))
+        && let Some(id) = mode
             .trouts
             .iter()
-            .any(|t| t.carrier_vehicle_id == Some(bot.id))
-        && let Some(pad) = world.regen_pads.iter().min_by(|a, b| {
-            a.position
-                .distance_squared(bot.position)
-                .total_cmp(&b.position.distance_squared(bot.position))
-        })
+            .find(|t| t.team == bot.team)
+            .and_then(|t| t.carrier_vehicle_id)
+        && let Some(carrier) = cars
+            .iter()
+            .find(|v| v.id == id && v.team != bot.team && v.occupied && v.is_active())
     {
-        return (Some(pad.position), false);
+        return Some(carrier);
     }
-    modes::bot_goal(bot, cars, mode, world, multiplayer)
+    if let Some(p) = &mode.potato
+        && p.carrier_vehicle_id == Some(bot.id)
+        && let Some(recipient) = p.recipient(bot, cars)
+        && (bot.team == 0 || bot.team != recipient.team)
+    {
+        return Some(recipient);
+    }
+    modes::find_nearest_enemy(bot, cars)
 }
+
+// 0x100260d4 / 0x10026ced -> 0x10103910. The controller supplies
+// an analog axis. Applying the keyboard minimum here doubles the ramp.
+pub(super) fn smooth_steering(bot: &VehicleState, input: &mut VehicleInput, dt: f32) {
+    input.steer = bot.steer_axis + (input.steer - bot.steer_axis) * (dt / 0.2).min(1.);
+    input.steer_is_analog = true;
+}
+
+pub(super) fn bot_special(bot: &VehicleState, slots: &[WeaponSlot]) -> Option<usize> {
+    let class = if bot.threats.fire_timer > 0. {
+        if bot.threats.fire_x_timer > 0. {
+            return None;
+        }
+        WeaponClass::SpecialExtinguisher
+    } else if bot.no2_timer <= 0. {
+        WeaponClass::SpecialNo2
+    } else {
+        return None;
+    };
+    slots
+        .iter()
+        .position(|slot| slot.class == class && slot.ammo > 0 && slot.cooldown <= 0.)
+}
+
+pub(super) use crate::modes::bot_goal as compute_bot_goal;
 
 // The retail Tube is one way. A direct path to the elevated H_REGEN
 // marker from the back or side leads into its skirt, below the trigger.
@@ -267,10 +265,10 @@ pub(super) fn drive(
         };
     }
 
-    let (cruise, fire_range, fire_dot) = match skill {
-        AiSkill::Easy => (0.62, 70.0, 0.94),
-        AiSkill::Medium => (0.82, 95.0, 0.88),
-        AiSkill::Hard => (0.98, 125.0, 0.80),
+    let (cruise, fire_range) = match skill {
+        AiSkill::Easy => (0.62, 70.0),
+        AiSkill::Medium => (0.82, 95.0),
+        AiSkill::Hard => (0.98, 125.0),
     };
     let mut target = if bot.bot_path.len() > 1 {
         bot.bot_path[0]
@@ -343,7 +341,7 @@ pub(super) fn drive(
     let fire = enemy.is_some_and(|v| {
         let offset = (v.position - bot.position).with_y(0.0);
         let d = offset.length();
-        d > 2.0 && d < fire_range && fwd.dot(offset) > fire_dot * d
+        d > 2.0 && d < fire_range
     });
     VehicleInput {
         throttle: if braking || distance < 1.0 {
@@ -515,6 +513,47 @@ fn safe_explosive(
     true
 }
 
+// 0x101c2530 (mine), 0x101b4c70 (oil/fire), 0x101bbbe0 (paint).
+// Sample in branch order: speed rejects consume nothing, then the ammo
+// draw, then both 80 m spheres, then the distance draw and pursuit lane.
+fn drop_trigger(
+    bot: &VehicleState,
+    enemy: &VehicleState,
+    slot: &WeaponSlot,
+    rng: &mut u32,
+) -> bool {
+    let (minimum, fraction) = match slot.class {
+        WeaponClass::DropperOil | WeaponClass::DropperFire => (7., 0.35),
+        WeaponClass::DropperMine => (8., 0.4),
+        WeaponClass::DropperPaint => (3., 1.),
+        _ => return false,
+    };
+    if bot.speed_mps < minimum || enemy.speed_mps < 4. {
+        return false;
+    }
+    let mut draw = || f32::from(crate::vehicle::retail_draw(rng) & 0x7fff);
+    let fwd = bot.forward();
+    let paint = slot.class == WeaponClass::DropperPaint;
+    if (slot.ammo as f32) < draw() * fraction * slot.max_ammo as f32 / 33000.
+        || (!paint && fwd.dot(bot.velocity) < 0.)
+    {
+        return false;
+    }
+    let delta = bot.position - enemy.position;
+    let d2 = delta.length_squared();
+    if (delta - 20. * fwd).length_squared() > 6400. || d2 > 6400. || d2 > draw() * 6400. / 33000. {
+        return false;
+    }
+    let pursuit = enemy.forward();
+    let width = if paint {
+        6.
+    } else {
+        6. + 8. * (1. - pursuit.dot(fwd).abs())
+    };
+    let along = pursuit.dot(delta.with_y(0.));
+    along >= 0. && d2 - along * along <= width * width
+}
+
 impl SimSession {
     pub(super) fn fire_bot_weapons(
         &mut self,
@@ -523,12 +562,17 @@ impl SimSession {
         input: VehicleInput,
         locked: bool,
     ) {
-        let bot = &self.vehicles[vi];
-        let offset = enemy.position - bot.position;
-        let pursued = offset.length_squared() > 9.0
-            && offset.length_squared() < 32.0 * 32.0
-            && bot.forward().dot(offset.normalize_or_zero()) < -0.55;
+        let offset = enemy.position - self.vehicles[vi].position;
+        let fire_dot = match self.ai_skill {
+            AiSkill::Easy => 0.94,
+            AiSkill::Medium => 0.88,
+            AiSkill::Hard => 0.80,
+        };
+
+        let bursts = &mut self.vehicles[vi].bot_drop_bursts;
+        bursts.resize(self.vehicle_weapons[vi].len(), 0.);
         for index in 0..self.vehicle_weapons[vi].len() {
+            let bot = &self.vehicles[vi];
             let slot = &self.vehicle_weapons[vi][index];
             if !usable(slot) {
                 continue;
@@ -541,10 +585,21 @@ impl SimSession {
                     | WeaponClass::DropperPaint
             );
             if dropper {
-                if !pursued || bot.bot_reverse_timer > 0.0 || input.brake > 0.0 {
-                    continue;
+                let stream = matches!(
+                    slot.class,
+                    WeaponClass::DropperOil | WeaponClass::DropperFire
+                );
+                if !stream || bot.bot_drop_bursts[index] <= 0. {
+                    if !drop_trigger(bot, enemy, slot, &mut self.effects_rng) {
+                        continue;
+                    }
+                    if stream {
+                        // +0x1fc bypasses pursuit checks for the rest of the burst.
+                        self.vehicles[vi].bot_drop_bursts[index] = 0.8;
+                    }
                 }
                 if slot.class == WeaponClass::DropperMine {
+                    let bot = &self.vehicles[vi];
                     // The sensor is live immediately. The 0.75 s lookahead
                     // is an AI escape prediction, not an arming delay.
                     let drop = crate::weapons::drop_mount(bot, slot);
@@ -555,9 +610,14 @@ impl SimSession {
                         continue;
                     }
                 }
-            } else if !input.fire {
+            } else if !input.fire
+                || offset.length_squared() > slot.max_range * slot.max_range
+                || (!slot.class.requires_lock()
+                    && slot.bore(bot).dot(offset) <= fire_dot * offset.length())
+            {
                 continue;
             }
+            let bot = &self.vehicles[vi];
             let slot_locked =
                 locked && bot.bot_seeker == Some(slot.class) && slot.can_lock(bot, enemy);
             if slot.class.requires_lock() && !slot_locked {
@@ -595,22 +655,68 @@ impl SimSession {
                     self.next_id = next;
                     self.projectiles.push(shot);
                     self.events.extend(events);
-                    break;
                 }
-            } else if self.emitters.fire(
-                &mut self.vehicle_weapons[vi][index],
-                bot,
-                Some(enemy),
-                slot_locked,
-                &self.world,
-                &mut self.next_id,
-                &mut self.projectiles,
-                &mut self.hazards,
-                &mut self.events,
-            ) && !dropper
-            {
-                break;
+            } else {
+                self.emitters.fire(
+                    &mut self.vehicle_weapons[vi][index],
+                    bot,
+                    Some(enemy),
+                    slot_locked,
+                    &self.world,
+                    &mut self.next_id,
+                    &mut self.projectiles,
+                    &mut self.hazards,
+                    &mut self.events,
+                );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vehicle::{RETAIL_SEED, VehiclePhysicsSpec};
+    use glam::Quat;
+
+    #[test]
+    fn wave110_drop_gate_draw_order_and_pursuit_width() {
+        let mut bot = VehicleState::spawn(
+            1,
+            1,
+            "Bot",
+            true,
+            false,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        let mut enemy = bot.clone();
+        enemy.speed_mps = 4.;
+        enemy.position = Vec3::new(6., 0., -20.);
+        let mut slot = WeaponSlot::from_wdf(&Default::default(), "Back1");
+        for (class, minimum) in [
+            (WeaponClass::DropperPaint, 3.),
+            (WeaponClass::DropperOil, 7.),
+            (WeaponClass::DropperFire, 7.),
+            (WeaponClass::DropperMine, 8.),
+        ] {
+            slot.class = class;
+            let mut rng = RETAIL_SEED;
+            bot.speed_mps = minimum - 0.01;
+            assert!(!drop_trigger(&bot, &enemy, &slot, &mut rng));
+            assert_eq!(rng, RETAIL_SEED);
+            bot.speed_mps = minimum;
+            bot.velocity = Vec3::Z * minimum;
+            enemy.position.x = 6.;
+            assert!(drop_trigger(&bot, &enemy, &slot, &mut rng));
+            assert_eq!(rng & 0x7fff, 15226);
+            enemy.position.x = 6.01;
+            assert!(!drop_trigger(&bot, &enemy, &slot, &mut rng));
+            enemy.position.x = 0.;
+            enemy.rotation = Quat::from_rotation_y(std::f32::consts::PI);
+            assert!(!drop_trigger(&bot, &enemy, &slot, &mut rng));
+            enemy.rotation = Quat::IDENTITY;
         }
     }
 }

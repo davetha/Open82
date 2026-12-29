@@ -1895,11 +1895,12 @@ body.touch-hud-active .ingame-chat {
             <div class="dd-bay">
               <div style="color:var(--amber);font:700 11px var(--mono);margin-bottom:4px;">SHOWCASE INSTANT ACTION LAUNCHER</div>
               <div class="dd-form-row">
-                <label for="lost-vehicle">Hidden / Boss / Easter-Egg Ride (Original i82.zfs)</label>
+                <label for="lost-vehicle">Hidden / Boss / Easter-Egg / Cut-Bike Ride (Original i82.zfs)</label>
                 <select id="lost-vehicle">
                   <option value="ufogen01.vdf">UFO (cheliufo.cdf / aavhrcg1.sbx + original eufo.wav)</option>
                   <option value="rbtgen01.vdf">'82rina Giant Boss Robot (crobot.cdf &mdash; 300,000 Armor!)</option>
                   <option value="helgen01.vdf">Attack Helicopter (chelicop1.cdf / aavhrcg2.sbx &mdash; 120k Armor)</option>
+                  <option value="lostbike.vdf">Cut Motorcycle Prototype (cftbik01/02.rim Grid + 700 HP Compact)</option>
                   <option value="t07rank.vdf">Rank's Rig ('80 Drill King MoleMaster Boss &mdash; cxmindr2.cdf)</option>
                   <option value="bnkgen01.vdf">Area 49 Armored Turret Bunker (aaebnkr1.cdf)</option>
                   <option value="t24bnkr.vdf">Police Armored Turret Bunker (aaepbkr1.cdf)</option>
@@ -1948,32 +1949,33 @@ body.touch-hud-active .ingame-chat {
                 </div>
               </div>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
-                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-unlock" type="checkbox" style="margin-top:2px;"><span>Unlock Lost Features rides (UFO, Helicopter, '82rina Robot, Rank's Rig, Bunkers, Egg 1&ndash;5) in Ride picker &amp; Garage</span></label>
+                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-unlock" type="checkbox" style="margin-top:2px;"><span>Unlock Lost Features rides (Cut Bike, UFO, Helicopter, '82rina Robot, Rank's Rig, Bunkers, Egg 1&ndash;5) in Ride picker &amp; Garage</span></label>
+                <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-museum" type="checkbox" checked style="margin-top:2px;"><span>Spawn 3D Orphan Model Museum Row on <code>m07a.mrm</code> (all 10 unplaced <code>i82.zfs</code> <code>.sbx</code> props lined up right ahead of spawn)</span></label>
                 <label class="dd-chk-row" style="display:flex;align-items:flex-start;gap:6px;"><input id="lost-opt-audio" type="checkbox" checked style="margin-top:2px;"><span>Restore 11 unshipped DLL WAV slots (trnsdmg/engndmg/regen/ppushcar) + orphan <code>wfx_burn.tga</code> scorch decals</span></label>
               </div>
               <div id="lost-status" style="font:11.5px/1.4 var(--mono);color:#9ce6b0;margin-top:6px;">
-                All rides &amp; terrains load 100% original 1999 disc files directly from i82.zfs / mrm.zfs. Normal play keeps cut audio off.
+                Pick any ride + arena above and click <b>Launch Lost Features!</b> (or click <b>Cut Bike &amp; Boss Garage</b> below to customize weapons on the cut <code>cftbik01/02.rim</code> Tetris grid).
               </div>
             </div>
-            <div class="dd-bay" style="font:11px/1.55 var(--mono);color:#c7d8e8;overflow:auto;">
-              <div style="color:var(--amber);font-weight:700;margin-bottom:4px;">UNEARTHED 1999 DISC &amp; DLL DISCOVERIES</div>
-              <div>&bull; <b>6 Non-Playable Chassis:</b> UFO (<code>cheliufo</code> + <code>eufo.wav</code>), Attack Heli (<code>chelicop1</code>), <code>'82rina</code> Boss Robot (<code>crobot</code>), Rank's Drill Rig (<code>cxmindr2</code>), &amp; 2 Turret Bunkers</div>
-              <div>&bull; <b>5 Easter-Egg VDFs:</b> <code>egg1.vdf</code> &ndash; <code>egg5.vdf</code> (incl. <code>spaz1</code>) hidden outside <code>carlist.def</code></div>
-              <div>&bull; <b>Orphan 35th Terrain:</b> <code>m07a.mrm</code> sits in <code>mrm.zfs</code> referenced by zero shipped <code>.msa</code> files</div>
-              <div>&bull; <b>11 Missing DLL WAVs:</b> <code>engndmg</code>, <code>trnsdmg</code>, <code>suspdmg</code>, <code>brakdmg</code>, <code>regencar</code>, <code>regenped</code>, <code>ppushcar</code>, <code>pmetwalk</code>, <code>picewalk</code>, <code>whmgun</code>, <code>wvulcan</code> (silent in stock mode)</div>
-              <div>&bull; <b>Orphan VFX &amp; Models:</b> <code>wfx_burn.tga</code>, <code>anim-gmortar.sbx</code>, <code>ped_arm1.sbx</code>, <code>l/r_vshtta.sbx</code></div>
-              <div>&bull; <b>Cut Bike Tetris Grids &amp; Chassis:</b> <code>cftbik01/02.rim</code> (2&times;3 &amp; 2&times;2 motorcycle weapon grids) &amp; commented <code>cdelirim.cdf</code> ("Delirium")</div>
-              <div style="display:flex;gap:8px;margin:6px 0;align-items:center;">
-                <img id="lost-bike-art-1" alt="Cut motorcycle UI cftbik01.rim" style="height:54px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
-                <img id="lost-bike-art-2" alt="Cut motorcycle UI cftbik02.rim" style="height:54px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
+            <div class="dd-bay" style="font:11px/1.5 var(--mono);color:#c7d8e8;overflow:auto;">
+              <div style="color:var(--amber);font-weight:700;margin-bottom:4px;">1999 DISC VAULT &mdash; CUT ART, ORPHAN VFX &amp; UNUSED AUDIO</div>
+              <div>&bull; <b>All 39/39 Disc Chassis Playable:</b> 33 stock + UFO, Heli, <code>'82rina</code> Robot, Rank's Drill Rig, 2 Bunkers, plus <b>Cut Bike Prototype</b> (<code>cftbik01/02.rim</code> 2&times;3 &amp; 2&times;2 grids; no 3D bike <code>.sbx</code> shipped on disc).</div>
+              <div style="display:flex;gap:8px;margin:5px 0;align-items:center;flex-wrap:wrap;">
+                <img id="lost-bike-art-1" alt="Cut motorcycle UI cftbik01.rim" title="cftbik01.rim (2x3 front bike grid)" style="height:48px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
+                <img id="lost-bike-art-2" alt="Cut motorcycle UI cftbik02.rim" title="cftbik02.rim (2x2 rear bike grid)" style="height:48px;border:1px solid rgba(255,190,59,0.45);background:#08101c;border-radius:3px;">
+                <button type="button" class="dd-pushbtn" data-dd-action="open-lost-bike-garage" style="color:#ffd066;padding:6px 10px;font-size:11px;">Customize Cut Bike Grid &rarr;</button>
               </div>
-              <div>&bull; <b>Unused DLL Systems:</b> 30 stubbed FSM opcodes, unused <code>isFlipped</code>/<code>Water_Tidal_Rate</code>/<code>Fire_Deviation</code>, &amp; debug codes <code>NUKEME</code>/<code>MRFREEZE</code></div>
+              <div style="color:var(--amber);font-weight:700;margin:6px 0 3px;">ORPHAN VFX &amp; RETAIL NO2 FLAME GALLERY (ORIGINAL ARCHIVES)</div>
+              <div id="lost-vfx-gallery" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;"></div>
+              <div style="color:var(--amber);font-weight:700;margin:4px 0 3px;">UNUSED / RARE <code>wav.zfs</code> AUDIO JUKEBOX (CLICK TO PLAY)</div>
+              <div id="lost-wav-jukebox" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;"></div>
+              <div>&bull; <b>10 Unplaced Orphan <code>.sbx</code> Models</b> (lined up in 3D on <code>m07a.mrm</code>): <code>a_49swl1</code>, <code>a_49tnst</code>, <code>a_bmdno1</code>, <code>a_frzro1</code>, <code>a_mlstrt</code>, <code>a_swsts1</code>, <code>mfcannon</code>, <code>ped_arm1</code>, <code>ref-road</code>, <code>sd16txc00</code>.</div>
             </div>
           </div>
           <div class="dd-keys">
             <button class="dd-key dd-key-red" data-dd-nav="main">Main Menu</button>
-            <button class="dd-key dd-key-orange" data-dd-nav="instant">Standard Instant Action</button>
-            <button class="dd-key dd-key-blue" data-dd-nav="options">Options</button>
+            <button class="dd-key dd-key-orange" data-dd-action="open-lost-bike-garage">Cut Bike &amp; Boss Garage</button>
+            <button class="dd-key dd-key-blue" data-dd-nav="instant">Standard Instant Action</button>
             <button class="dd-key dd-key-green" data-dd-action="launch-lost">Launch Lost Features!</button>
           </div>
         </section>
@@ -2072,7 +2074,7 @@ body.touch-hud-active .ingame-chat {
                   </select>
                 </div>
               </div>
-              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:6px;"><input id="opt-rear-view-mirror" type="checkbox" checked> Rear-View Mirror [N] &mdash; Cockpit &amp; Chase</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:6px;"><input id="opt-rear-view-mirror" type="checkbox"> Rear-View Mirror [N] &mdash; Optional (Off by Default for 1999 Parity)</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-subtitles" type="checkbox" checked> Subtitles (optional <code>subtitle.txt</code> VO captions)</label>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
                 <div style="color:var(--amber);font:700 10.5px var(--mono);margin-bottom:2px;">GRAPHICS ENHANCEMENTS (100% ORIGINAL ASSETS)</div>

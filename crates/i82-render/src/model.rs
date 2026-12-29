@@ -17,11 +17,11 @@ use i82_vfs::VfsProvider;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AmbientPropAnimNode, CockpitGaugeKind, CockpitLampKind, GateAnimNode, HandgunSide, RenderError,
-    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, VehicleBrakeLight, VehicleCockpitGauge,
-    VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
-    VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePoliceLight,
-    VehiclePovHandgunRig, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel,
+    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleBrakeLight,
+    VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit,
+    VehicleCockpitWeaponPanel, VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar,
+    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotLimb, VehicleRotorBlade,
+    VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1261,13 +1261,13 @@ fn mat4_from_d3d_rows(rows: &[[f32; 4]; 4]) -> Mat4 {
 }
 
 /// Sample an SBX animation clip clamped to `[0.0, 1.0]` progress (no wrap-around at `1.0`),
-/// used by `Gate_Object` doors (`t = 0` closed -> `t = duration` fully open).
+/// used by `Gate_Object` doors and `Switch_Object` levers (`t = 0` closed/off -> `t = duration` open/on).
 pub fn sample_sbx_clip_clamped(clip: &SbxAnimClip, progress: f32, base: Transform) -> Transform {
-    sample_sbx_at(clip, progress.clamp(0.0, 1.0) * clip_duration(clip), base)
+    sample_sbx_at(clip, progress.clamp(0.0, 1.0) * sbx_clip_duration(clip), base)
 }
 
-// Use one clock for every channel, including tracks ending before the last key.
-fn clip_duration(clip: &SbxAnimClip) -> f32 {
+/// Effective duration in seconds across all channels of an SBX clip.
+pub fn sbx_clip_duration(clip: &SbxAnimClip) -> f32 {
     clip.duration
         .max(clip.rotations.last().map_or(0.0, |k| k.0))
         .max(clip.positions.last().map_or(0.0, |k| k.0))
@@ -1290,7 +1290,7 @@ pub fn sbx_has_moving_animation(model: &SbxModel) -> bool {
 }
 
 pub fn sample_sbx_clip(clip: &SbxAnimClip, time: f32, base: Transform) -> Transform {
-    let duration = clip_duration(clip);
+    let duration = sbx_clip_duration(clip);
     let t = if duration > 1e-5 {
         time.rem_euclid(duration)
     } else {
@@ -1360,6 +1360,14 @@ fn sample_vec3_keys(keys: &[(f32, Vec3)], t: f32) -> Vec3 {
     keys.last().map(|k| k.1).unwrap_or(Vec3::ZERO)
 }
 
+#[derive(Clone, Copy)]
+enum PropAnimKind {
+    None,
+    Ambient(usize),
+    Gate(u32),
+    Switch(u32),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sbx_animated_rig(
     commands: &mut Commands,
@@ -1374,7 +1382,16 @@ pub fn spawn_sbx_animated_rig(
     images: &mut Assets<Image>,
 ) -> RenderResult<Entity> {
     spawn_sbx_animated_rig_inner(
-        commands, parent, transform, model, lod, None, None, vfs, textures, meshes, materials,
+        commands,
+        parent,
+        transform,
+        model,
+        lod,
+        PropAnimKind::None,
+        vfs,
+        textures,
+        meshes,
+        materials,
         images,
     )
     .map(|(root, _)| root)
@@ -1418,8 +1435,7 @@ pub fn spawn_sbx_ambient_prop_clip(
         transform,
         model,
         lod,
-        Some(clip_index),
-        None,
+        PropAnimKind::Ambient(clip_index),
         vfs,
         textures,
         meshes,
@@ -1449,8 +1465,37 @@ pub fn spawn_sbx_gate_prop(
         transform,
         model,
         lod,
-        Some(0),
-        Some(prop_id),
+        PropAnimKind::Gate(prop_id),
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )
+    .map(|(root, _)| root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sbx_switch_prop(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    model: &SbxModel,
+    lod: ModelLod,
+    prop_id: u32,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
+    spawn_sbx_animated_rig_inner(
+        commands,
+        parent,
+        transform,
+        model,
+        lod,
+        PropAnimKind::Switch(prop_id),
         vfs,
         textures,
         meshes,
@@ -1504,8 +1549,7 @@ pub fn spawn_vehicle_pov_handgun(
         Transform::from_translation(eye),
         &model,
         ModelLod::Lod1,
-        None,
-        None,
+        PropAnimKind::None,
         vfs,
         textures,
         meshes,
@@ -1567,15 +1611,14 @@ fn spawn_sbx_animated_rig_inner(
     transform: Transform,
     model: &SbxModel,
     lod: ModelLod,
-    ambient_clip: Option<usize>,
-    gate_prop_id: Option<u32>,
+    prop_anim: PropAnimKind,
     vfs: &dyn VfsProvider,
     textures: &mut TextureCache,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> RenderResult<(Entity, Vec<Entity>)> {
-    let tag_ambient_prop = ambient_clip.is_some();
+    let tag_ambient_prop = !matches!(prop_anim, PropAnimKind::None);
     let root = match parent {
         Some(p) => commands
             .spawn((transform, Visibility::default(), ChildOf(p)))
@@ -1751,10 +1794,20 @@ fn spawn_sbx_animated_rig_inner(
                 clips,
                 base_transform: local_tf,
             });
-            if let Some(prop_id) = gate_prop_id {
-                ec.insert(GateAnimNode { prop_id });
-            } else if let Some(clip_index) = ambient_clip {
-                ec.insert(AmbientPropAnimNode { clip_index });
+            match prop_anim {
+                PropAnimKind::Gate(prop_id) => {
+                    ec.insert(GateAnimNode { prop_id });
+                }
+                PropAnimKind::Switch(prop_id) => {
+                    ec.insert(SwitchAnimNode {
+                        prop_id,
+                        progress: 0.0,
+                    });
+                }
+                PropAnimKind::Ambient(clip_index) => {
+                    ec.insert(AmbientPropAnimNode { clip_index });
+                }
+                PropAnimKind::None => {}
             }
         }
 
@@ -2984,6 +3037,88 @@ mod tests {
         assert_eq!(
             [rdr_dst[bi], rdr_dst[bi + 1], rdr_dst[bi + 2]],
             [255, 40, 40]
+        );
+    }
+
+    #[test]
+    fn aastsw00_switch_spawns_switch_anim_node_not_ambient() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("aastsw00.sbx").unwrap()).unwrap();
+        assert!(
+            sbx_has_moving_animation(&model),
+            "retail aastsw00.sbx switch lever must carry multi-keyframe animation"
+        );
+
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        let mut textures = TextureCache::new();
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                    let mut commands = world.commands();
+                    spawn_sbx_switch_prop(
+                        &mut commands,
+                        None,
+                        Transform::IDENTITY,
+                        &model,
+                        ModelLod::Lod1,
+                        42,
+                        &vfs,
+                        &mut textures,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    )
+                    .expect("spawn_sbx_switch_prop should succeed");
+                });
+            });
+        });
+        world.flush();
+
+        let switch_nodes: Vec<(SwitchAnimNode, SbxAnimatedNode)> = world
+            .query::<(&SwitchAnimNode, &SbxAnimatedNode)>()
+            .iter(&world)
+            .map(|(s, a)| (*s, a.clone()))
+            .collect();
+        assert!(
+            !switch_nodes.is_empty(),
+            "aastsw00.sbx must tag animated lever nodes with SwitchAnimNode"
+        );
+        assert_eq!(
+            world.query::<&AmbientPropAnimNode>().iter(&world).count(),
+            0,
+            "Switch_Object must not be tagged with looping AmbientPropAnimNode"
+        );
+        assert_eq!(
+            world.query::<&GateAnimNode>().iter(&world).count(),
+            0,
+            "Switch_Object must not be tagged with GateAnimNode"
+        );
+        let mut found_moving_clip = false;
+        for (sw, anim) in &switch_nodes {
+            assert_eq!(sw.prop_id, 42);
+            assert_eq!(sw.progress, 0.0);
+            if let Some(clip) = anim.clips.first() {
+                let dur = sbx_clip_duration(clip);
+                let closed = sample_sbx_clip_clamped(clip, 0.0, anim.base_transform);
+                let open = sample_sbx_clip_clamped(clip, 1.0, anim.base_transform);
+                if dur > 0.0
+                    && ((closed.translation - open.translation).length() > 1e-4
+                        || closed.rotation.angle_between(open.rotation) > 1e-3)
+                {
+                    found_moving_clip = true;
+                }
+            }
+        }
+        assert!(
+            found_moving_clip,
+            "at least one SwitchAnimNode clip 0 must move between closed (0.0) and open (1.0)"
         );
     }
 }

@@ -566,8 +566,8 @@ impl VehiclePhysicsSpec {
         // t07rank selects 1423 hp, 5.2 differential and 1.3 springs.
         // Only substitute missing/stub tiers, keeping the real CDF tuning.
         let mut rear_differential =
-            pick_tier(&cdf.chassis.rear_differential, vdf.transmission, 3.1);
-        let mut springs = pick_tier(&cdf.chassis.springs, vdf.suspension, 1.3);
+            pick_tier(&cdf.chassis.rear_differential, vdf.transmission, 3.538);
+        let mut springs = pick_tier(&cdf.chassis.springs, vdf.suspension, 1.0);
         if rig {
             if pick_tier(&cdf.chassis.engine_power, vdf.engine, 0.0) < 100.0 {
                 engine_power = 1423.0;
@@ -575,7 +575,7 @@ impl VehiclePhysicsSpec {
             if cdf.chassis.rear_differential.is_empty() || rear_differential < 1.5 {
                 rear_differential = 5.2;
             }
-            if springs < 0.5 {
+            if cdf.chassis.springs.is_empty() || springs < 0.5 {
                 springs = 1.3;
             }
         }
@@ -946,6 +946,9 @@ pub struct VehicleState {
     pub(crate) bot_seeker: Option<crate::WeaponClass>,
     #[serde(skip)]
     pub bot_lock_progress: f32,
+    // Per mount, in the same order as SimSession::vehicle_weapons.
+    #[serde(default)]
+    pub(crate) bot_drop_bursts: Vec<f32>,
     pub overturned: bool,
     pub braking: bool,
     pub gear: i8,
@@ -978,8 +981,8 @@ pub struct VehicleState {
     starter_rng: u32,
     #[serde(default)]
     pub(crate) chip_ages: Vec<f32>,
-    #[serde(default = "handgun_seed")]
-    handgun_rng: u32,
+    #[serde(default = "damage_seed", rename = "handgun_rng")]
+    damage_rng: u32,
     /// VehicleHit index for this step's fatal driver shot.
     #[serde(skip)]
     pub(crate) headshot_hit: Option<usize>,
@@ -987,7 +990,7 @@ pub struct VehicleState {
 
 pub(crate) const RETAIL_SEED: u32 = 0xacdc_3494; // 0x10274e50
 
-fn handgun_seed() -> u32 {
+fn damage_seed() -> u32 {
     RETAIL_SEED
 }
 
@@ -1030,6 +1033,7 @@ impl VehicleState {
         self.bot_lock_target = None;
         self.bot_seeker = None;
         self.bot_lock_progress = 0.;
+        self.bot_drop_bursts.clear();
     }
 
     pub(crate) fn has_forward_drive(&self) -> bool {
@@ -1206,6 +1210,7 @@ impl VehicleState {
             bot_lock_target: None,
             bot_seeker: None,
             bot_lock_progress: 0.0,
+            bot_drop_bursts: Vec::new(),
             overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
             gear: 1,
@@ -1224,7 +1229,7 @@ impl VehicleState {
             internal_damage: InternalDamage::default(),
             threats: ThreatFlags::default(),
             chip_ages: Vec::new(),
-            handgun_rng: handgun_seed(),
+            damage_rng: damage_seed(),
             headshot_hit: None,
             fire_driver: None,
             shield_flash_timers: [0.0; 7],
@@ -1255,7 +1260,20 @@ impl VehicleState {
     // 0x1013b6b0 advances 16 bits per draw. Keep a local stream as
     // with the starter, so unrelated actors cannot change a hit.
     pub(crate) fn handgun_roll(&mut self) -> f32 {
-        (retail_draw(&mut self.handgun_rng) & 0x7fff) as f32 / 32767.
+        (retail_draw(&mut self.damage_rng) & 0x7fff) as f32 / 32767.
+    }
+
+    // 0x10063293..0x100632f8 consumes a draw even at rounded 0% and 100%.
+    fn roll_suspension_damage(&mut self, damage: f32, wheel_hit: bool) {
+        if wheel_hit && damage > 3000. {
+            let percent = ((damage - 3000.) * 0.015).round_ties_even() as u32;
+            if u32::from(retail_draw(&mut self.damage_rng) & 0x7fff) % 100 < percent {
+                // Named subtraction at 0x1006da70 -> 0x1006d920 stops at
+                // zero health. A wrecked spring cannot redirect this hit.
+                let suspension = &mut self.internal_damage.suspension;
+                *suspension = (*suspension + 0.25).min(1.);
+            }
+        }
     }
 
     pub(crate) fn init_controller(&mut self, rng: &mut u32) {
@@ -1485,6 +1503,7 @@ impl VehicleState {
         self.bot_lock_target = None;
         self.bot_seeker = None;
         self.bot_lock_progress = 0.;
+        self.bot_drop_bursts.clear();
     }
 
     pub fn reset_at(&mut self, pos: Vec3, rot: Quat) {
@@ -2177,11 +2196,16 @@ fn integrate_vehicle(
     // changeover band. With the rear wheels locked, keep the service
     // pedal braking the front axle until the handbrake is released.
     let changeover = if powered { 4. } else { 0. };
+    // 0x100ff824..0x100ff864: the combined player pedal must cross
+    // ±0.4 to change direction. AI writes its own signed control bank.
+    let pedal = throttle - brake_in;
+    let request_reverse = if v.is_player {
+        pedal < -0.4 || (pedal <= 0.4 && v.gear < 0)
+    } else {
+        brake_in > 0. || (throttle == 0. && v.gear < 0)
+    };
     let reverse_engaged = v_fwd < -changeover
-        || (v_fwd <= changeover
-            && can_drive
-            && !input.handbrake
-            && (brake_in > 0.0 || (throttle == 0.0 && v.gear < 0)));
+        || (v_fwd <= changeover && can_drive && !input.handbrake && request_reverse);
     let (eff_throttle, eff_brake) = if reverse_engaged && v.occupied && !v.destroyed {
         (brake_in, throttle)
     } else {
@@ -2207,13 +2231,12 @@ fn integrate_vehicle(
     // of locked wheels below the speed threshold is not a free rev.
     let free_rev_mode = !v.grounded || v.skidding;
 
-    // Use road speed for the automatic gearbox. Vertical velocity on a ramp
-    // must not cause an early upshift before the car reaches the lip.
-    let road_speed = v
-        .velocity
-        .dot(fwd_world.with_y(0.0).normalize_or(Vec3::Z))
-        .abs();
-    let wheel_rpm = (road_speed / (std::f32::consts::TAU * v.spec.wheel_radius.max(0.25))) * 60.0;
+    // 0x1006267f..0x100626e6 projects onto the full chassis forward axis.
+    // 0x10062835..0x10062892 uses WHLB's reciprocal radius.
+    let radii = v.spec.wheel_radii();
+    let wheel_rpm = v_fwd.abs() * 9.549_296 * radii[2].recip();
+    let differential = v.spec.rear_differential;
+    let gear_rpm = |ratio: f32| IDLE_RPM + wheel_rpm * (ratio * differential);
     let select_forward_gear = |cap: i8| {
         let shift_rpm = if eff_throttle > 0.8 {
             SHIFT_RPM_FULL_THROTTLE
@@ -2221,10 +2244,7 @@ fn integrate_vehicle(
             SHIFT_RPM_CRUISE
         };
         (1..cap)
-            .find(|&g| {
-                let ratio = FORWARD_GEAR_RATIOS[(g - 1) as usize];
-                IDLE_RPM + wheel_rpm * ratio * v.spec.rear_differential < shift_rpm
-            })
+            .find(|&g| gear_rpm(FORWARD_GEAR_RATIOS[(g - 1) as usize]) < shift_rpm)
             .unwrap_or(cap)
     };
     // 0x1007cfbb..0x1007d079 applies ENGINE only after the RPM update.
@@ -2255,7 +2275,7 @@ fn integrate_vehicle(
         v.rpm = approach_rpm(v.rpm, target, dt);
     } else if reverse_engaged {
         v.gear = -1;
-        let target = IDLE_RPM + wheel_rpm * REVERSE_GEAR_RATIO * v.spec.rear_differential;
+        let target = gear_rpm(REVERSE_GEAR_RATIO);
         v.rpm = approach_rpm(v.rpm, target, dt);
     } else if max_gear == 0 {
         // 0x1007ce62..0x1007ce9a caps to index 1 (neutral)
@@ -2265,7 +2285,7 @@ fn integrate_vehicle(
     } else {
         v.gear = select_forward_gear(max_gear);
         let active_ratio = FORWARD_GEAR_RATIOS[(v.gear - 1) as usize];
-        let target = IDLE_RPM + wheel_rpm * active_ratio * v.spec.rear_differential;
+        let target = gear_rpm(active_ratio);
         v.rpm = approach_rpm(v.rpm, target, dt);
     }
     // Retail 0x1007d140: play trnsdmg.wav on a gear change when transmission is damaged
@@ -2327,9 +2347,9 @@ fn integrate_vehicle(
     {
         v.contact_sample.axle_drive = net_rear_drive;
     }
-    let radii = v.spec.wheel_radii();
     let droops = v.spec.rest_droops();
-    let quarter_mass = 0.25 * v.spec.mass_kg;
+    // 0x1005644a and 0x100cb016 use literal 19.6 even with Gravity_Scale.
+    let static_load = 0.25 * v.spec.mass_kg * GRAVITY;
     let ai_anti_roll = !v.is_player;
 
     let cg_world = v.position + v.rotation * v.spec.cg_local;
@@ -2381,8 +2401,8 @@ fn integrate_vehicle(
         let rest_droop = droops[i];
         let max_up_travel = 0.20 * r_wheel;
         let max_compression = rest_droop + max_up_travel;
-        let k_wheel = quarter_mass * world.gravity / rest_droop;
-        let c_wheel = 1.5 * (quarter_mass * k_wheel).sqrt();
+        let k_wheel = static_load / rest_droop;
+        let c_wheel = 1.5 * (static_load / GRAVITY * k_wheel).sqrt();
         let mount_local = v.spec.wheel_offsets[i];
         let hub_world = v.position + v.rotation * mount_local;
         let full_droop_probe = hub_world - up_world * (r_wheel + rest_droop);
@@ -2435,7 +2455,9 @@ fn integrate_vehicle(
                     f_spring *= 2.0;
                     bottomed_out_wheels += 1;
                 }
-                f_spring = f_spring.min(v.spec.mass_kg * world.gravity * 4.5);
+                // Bound the explicit chassis impulse at a discontinuous support
+                // change, after applying the bump stop.
+                f_spring = f_spring.min(18. * static_load);
 
                 #[cfg(test)]
                 {
@@ -2547,7 +2569,7 @@ fn integrate_vehicle(
         Vec3::new(bmin.x, bmax.y, bmax.z),
         Vec3::new(bmax.x, bmax.y, bmax.z),
     ];
-    let k_bump = 1.22 * world.gravity * v.spec.mass_kg;
+    let k_bump = 1.22 * GRAVITY * v.spec.mass_kg;
     let c_bump = 3.0 * (v.spec.mass_kg * k_bump).sqrt();
     // Exact 0x1006081c: underbody corners 0..3 only active when destroyed; roof corners 4..7 always active
     let start_corner = if v.destroyed { 0 } else { 4 };
@@ -2582,8 +2604,8 @@ fn integrate_vehicle(
                     v.velocity = (v.velocity - cg.normal * (2.0 * vn)) * 0.2;
                 }
             } else {
-                let f_n = (k_bump * pen + c_bump * v_pen)
-                    .clamp(0.0, v.spec.mass_kg * world.gravity * 6.0);
+                let f_n =
+                    (k_bump * pen + c_bump * v_pen).clamp(0.0, v.spec.mass_kg * GRAVITY * 6.0);
                 #[cfg(test)]
                 {
                     v.contact_sample.roof_n += f_n;
@@ -2643,22 +2665,7 @@ fn integrate_vehicle(
             }
             if dmg > 0.0 {
                 v.apply_actor_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 });
-                // 0x10063293..0x100632f8 requires a bottomed wheel (ebp-0x78).
-                // A roof-only strike cannot trigger the additional SUSPENSI roll.
-                // (dmg - 3000) * 0.015 % chance of one SUSPENSI damage level (+0.25)
-                if dmg > 3000.0 && bottomed_out_wheels > 0 {
-                    // 0x100632b9..0x100632e3 rounds to integer percent
-                    // before comparing with the remainder modulo 100.
-                    let susp_chance = ((dmg - 3000.0) * 0.015).round_ties_even() as u32;
-                    let hash = v.position.x.to_bits().wrapping_mul(73856093)
-                        ^ v.position.z.to_bits().wrapping_mul(19349663)
-                        ^ (dmg as u32).wrapping_mul(83492791);
-                    if hash % 100 < susp_chance {
-                        // Named damage also wraps past exhausted components
-                        // (0x1006da9b -> 0x1006d920).
-                        v.internal_damage.degrade_bucket(2);
-                    }
-                }
+                v.roll_suspension_damage(dmg, bottomed_out_wheels > 0);
             }
         }
         v.air_peak_y = v.position.y;
@@ -3468,6 +3475,58 @@ mod tests {
     use super::*;
     use crate::FIXED_DT;
     use i82_formats::mrm::{MrmBounds, MrmTerrain, MrmTile};
+
+    #[test]
+    fn wave110_landing_roll_is_conditional_and_sequential() {
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Landing",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        car.roll_suspension_damage(3000., true);
+        car.roll_suspension_damage(5400., false);
+        assert_eq!(car.damage_rng, RETAIL_SEED);
+        // Remainders 36 and 26 straddle the strict 36% threshold.
+        car.roll_suspension_damage(5400., true);
+        assert_eq!(car.internal_damage.suspension, 0.);
+        car.roll_suspension_damage(5400., true);
+        assert_eq!(car.internal_damage.suspension, 0.25);
+        car.roll_suspension_damage(3001., true);
+        assert_eq!(car.damage_rng & 0x7fff, 32435);
+        car.roll_suspension_damage(10000., true);
+        assert_eq!(car.damage_rng & 0x7fff, 6941);
+        assert_eq!(car.internal_damage.suspension, 0.5);
+        car.internal_damage.suspension = 1.;
+        car.roll_suspension_damage(10000., true);
+        assert_eq!(car.internal_damage.brakes, 0.);
+    }
+
+    #[test]
+    fn wave110_engine_curve_and_independent_radii() {
+        let mut spec = VehiclePhysicsSpec::fallback_muscle();
+        spec.wheel_offsets[2].y = 0.5;
+        spec.wheel_offsets[3].y = 0.25;
+        assert_eq!(spec.rest_droops()[2], 2. * spec.rest_droops()[3]);
+        let power = |rpm, gear, burnout| {
+            engine_power_watts(&spec, rpm, gear, burnout) / (746. * spec.engine_power)
+        };
+        for (rpm, gear, burnout, expected) in [
+            (3500., -1, false, 1.),
+            (4250., -1, false, 0.75),
+            (5100., -1, false, 0.),
+            (4000., 1, true, 2.),
+            (5000., 1, false, 1.),
+            (6000., 1, false, 0.5),
+            (6500., 1, false, 0.),
+        ] {
+            assert!((power(rpm, gear, burnout) - expected).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn wave109_brake_and_corner_share_the_current_limit() {

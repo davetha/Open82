@@ -12,7 +12,7 @@ use i82_vfs::VfsProvider;
 use crate::model::{
     ModelLod, resolve_sbx_bytes, safe_transform_from_mat4, sbx_has_moving_animation,
     spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
-    spawn_vehicle,
+    spawn_sbx_switch_prop, spawn_vehicle,
 };
 use crate::sky::{build_distance_fog, spawn_sky_and_lighting};
 use crate::terrain::spawn_terrain_and_roads;
@@ -273,12 +273,30 @@ pub fn spawn_arena(
                 let is_animated_gate = stf_def.class == ObjectClass::Gate
                     && !stf_def.window
                     && sbx_has_moving_animation(&model);
+                let is_animated_switch = stf_def.class == ObjectClass::Switch
+                    && !stf_def.window
+                    && sbx_has_moving_animation(&model);
                 let is_node_animated_prop = !stf_def.window
                     && !is_animated_gate
+                    && !is_animated_switch
                     && (model.header_flags & i82_formats::sbx::HEADER_FLAG_NODE_ANIM) != 0
                     && model.nodes.iter().any(|n| !n.animations.is_empty());
                 let spawn_res = if is_animated_gate {
                     spawn_sbx_gate_prop(
+                        commands,
+                        Some(root),
+                        tf,
+                        &model,
+                        ModelLod::Lod1,
+                        placement_idx as u32,
+                        vfs,
+                        &mut textures,
+                        meshes,
+                        materials,
+                        images,
+                    )
+                } else if is_animated_switch {
+                    spawn_sbx_switch_prop(
                         commands,
                         Some(root),
                         tf,
