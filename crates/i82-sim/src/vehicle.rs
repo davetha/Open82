@@ -1085,6 +1085,9 @@ pub struct VehicleState {
     pub armor: f32,
     pub internal: f32,
     pub destroyed: bool,
+    // Local actor record +0x60. The first eligible observation starts the clock.
+    #[serde(skip)]
+    wreck_ticks: Option<f64>,
     /// Legacy snapshot field. Melee uses the reservation in `regen`.
     pub respawn_timer: f32,
     pub internal_damage: InternalDamage,
@@ -1416,6 +1419,7 @@ impl VehicleState {
             armor,
             internal,
             destroyed: false,
+            wreck_ticks: None,
             respawn_timer: 0.0,
             internal_damage: InternalDamage::default(),
             threats: ThreatFlags::default(),
@@ -1644,11 +1648,14 @@ impl VehicleState {
         self.siren_active = on;
     }
 
-    // 0x1007d7e0. Keep the vehicle-local CRT stream independent of
-    // unrelated actors. The caller checks the starter delay.
+    // Both ignition and the wreck axis use CRT rand() % 4.
+    fn draw_quadrant(state: &mut u32) -> u32 {
+        *state = state.wrapping_mul(214013).wrapping_add(2531011);
+        (*state >> 16) & 3
+    }
+
     fn start_engine(&mut self) {
-        self.starter_rng = self.starter_rng.wrapping_mul(214013).wrapping_add(2531011);
-        let roll = (self.starter_rng >> 16) & 3;
+        let roll = Self::draw_quadrant(&mut self.starter_rng);
         self.engine_running = roll < 4 - InternalDamage::tier(self.internal_damage.engine) as u32;
         self.ignition_delay = if self.engine_running { 1. } else { 3. };
     }
@@ -1842,21 +1849,66 @@ impl VehicleState {
 
     // Hot Potato calls the destruction slot directly (0x10088b84).
     pub(crate) fn destroy(&mut self) {
+        if self.destroyed {
+            return;
+        }
         self.mark_wreck();
+        if self.spec.locomotion == ChassisLocomotion::Wheeled {
+            // 0x10069770..0x1006986b. Preserve horizontal momentum, replace
+            // spin, and cap the resulting vertical velocity only from above.
+            // Keep launch draws independent of ignition and damage rolls.
+            let mut axis_seed = self.id ^ self.damage_rng;
+            let axis = Self::draw_quadrant(&mut axis_seed);
+            let mut launch_rng = self.damage_rng;
+            let mut draw = || f32::from(retail_draw(&mut launch_rng) & 0x7fff) / 65535.;
+            let spin = (2. + 2. * draw()) * std::f32::consts::FRAC_PI_8;
+            self.velocity.y = (self.velocity.y + (6. + 6. * draw())).min(20.);
+            self.angular_velocity = Vec3::new(
+                if axis & 2 == 0 { spin } else { -spin },
+                0.,
+                if axis & 1 == 0 { spin } else { -spin } * 0.5,
+            );
+        }
     }
 
-    // Script and network wrecks share the teardown. Neither the status
-    // list nor attached darts use the
-    // wreck bit as their object-lifetime test.
+    // Replication already carries the owner's launch velocity. The status
+    // list and attached darts outlive the wreck transition.
     pub(crate) fn mark_wreck(&mut self) {
         self.destroyed = true;
         self.engine_running = false;
+        self.grounded = false;
+        self.skidding = false;
+        self.braking = false;
+        self.reset_wakes();
+        for (i, droop) in self.spec.rest_droops().into_iter().enumerate() {
+            self.unload_wheel(i, droop);
+        }
         self.tire_audio = TireAudio::default();
         // 0x1006838e -> 0x1007d9a0 resets engine +0x40 and +0x3c.
         self.no2_timer = 0.;
         // 0x10186f1b..38 retires FIRX before it can remove type 4.
         self.threats.fire_x_timer = 0.;
         self.prior_fire_x.clear();
+    }
+
+    pub(crate) fn wreck_expired(&mut self, dt: f32, carrying: bool) -> bool {
+        // 0x10030594..0x10030701. A held objective skips the comparison,
+        // but does not reset a timestamp already recorded.
+        if !self.destroyed || self.occupied || self.regen.is_some() {
+            return false;
+        }
+        if let Some(ticks) = &mut self.wreck_ticks {
+            *ticks += if dt == crate::FIXED_DT {
+                1.
+            } else {
+                f64::from(dt) * 80.
+            };
+            return !carrying && *ticks > 30. * 80.;
+        }
+        if !carrying {
+            self.wreck_ticks = Some(0.);
+        }
+        false
     }
 
     // 0x10034f0b passes zero forward speed. 0x10060b3d starts a metre
@@ -1957,9 +2009,10 @@ impl VehicleState {
         self.wheel_skidding = [false; 4];
         self.wheel_blown = [false; 4];
         self.on_regen_pad = false;
-        if self.regen.take().is_some() {
+        if self.regen.take().is_some() || self.wreck_ticks.is_some() {
             self.mission_hidden = false;
         }
+        self.wreck_ticks = None;
         self.paint_steering = PaintSteering::default();
         self.air_peak_y = pos.y;
         self.bot_stuck_timer = 0.0;
@@ -2777,12 +2830,12 @@ fn integrate_vehicle(
     } else {
         0.0
     };
-    let brake_in = if v.occupied && !v.destroyed {
+    let brake_in = if v.destroyed {
+        0.
+    } else if v.occupied {
         input.brake.clamp(0.0, 1.0)
-    } else if !v.occupied {
-        0.5
     } else {
-        0.7
+        0.5
     };
 
     // 0x100ff7bf..0x100ff862: both directions use the same 4 m/s
@@ -2825,7 +2878,8 @@ fn integrate_vehicle(
         // directly, bypassing the player controller's pedal thresholds.
         eff_brake
     };
-    v.braking = service_brake > 0. || input.handbrake || (reverse_engaged && brake_in > 0.05);
+    v.braking = !v.destroyed
+        && (service_brake > 0. || input.handbrake || (reverse_engaged && brake_in > 0.05));
 
     if service_brake > 0. && prev_speed > 0.2 {
         ev.brake_noise = [0, 40, 60, 80, 100][InternalDamage::tier(v.internal_damage.brakes)];
@@ -3016,6 +3070,12 @@ fn integrate_vehicle(
     v.in_water = false;
 
     for (i, gw_slot) in grounded_wheels.iter_mut().enumerate() {
+        // 0x100620b4 -> 0x10063690 runs the corner springs instead of
+        // suspension. Pass two skips all four wheel calls at 0x10064553.
+        if v.destroyed {
+            v.unload_wheel(i, droops[i]);
+            continue;
+        }
         let is_front = i < 2;
         let r_wheel = radii[i];
         let rest_droop = droops[i];
@@ -3170,9 +3230,9 @@ fn integrate_vehicle(
     // Wheel +0x804, before and after pass one. 0x100ccac0 reports
     // compression divided by full stroke, not metres of travel.
     let stroke = droops[0] + 0.20 * radii[0];
-    ev.suspension_clunk = v
-        .internal_damage
-        .suspension_clunk(previous_left / stroke - v.prev_wheel_comp[0] / stroke);
+    ev.suspension_clunk = !v.destroyed
+        && v.internal_damage
+            .suspension_clunk(previous_left / stroke - v.prev_wheel_comp[0] / stroke);
 
     let was_grounded = v.grounded;
     // Exact 0x100630d8: vehicle is grounded if ANY wheel is in contact
@@ -3245,6 +3305,10 @@ fn integrate_vehicle(
         } else {
             v.prev_bumper_pen[ci] = 0.0;
         }
+    }
+
+    if v.destroyed {
+        v.grounded = corner_hit;
     }
 
     // Track airborne height independently of wheel grounding. A soft touch may
@@ -3493,7 +3557,9 @@ fn integrate_vehicle(
             v.velocity -= hit.normal * v.velocity.dot(hit.normal).min(0.0);
             // This sweep has consumed the impact. Do not differentiate
             // the positional correction as a second shock next tick.
-            v.prev_wheel_comp = droops;
+            if !v.destroyed {
+                v.prev_wheel_comp = droops;
+            }
             v.grounded = true;
         }
         for &corner in &corners[4..] {
@@ -3599,8 +3665,11 @@ fn integrate_vehicle(
 
     v.resolve_roof(world);
     v.speed_mps = Vec3::new(v.velocity.x, 0.0, v.velocity.z).length();
-    let signed_spd = v.velocity.dot(v.forward());
-    v.wheel_spin = (v.wheel_spin + (signed_spd / v.spec.wheel_radius) * dt) % std::f32::consts::TAU;
+    if !v.destroyed {
+        let signed_spd = v.velocity.dot(v.forward());
+        v.wheel_spin =
+            (v.wheel_spin + (signed_spd / v.spec.wheel_radius) * dt) % std::f32::consts::TAU;
+    }
 
     ev
 }
@@ -3631,7 +3700,7 @@ pub fn resolve_vehicle_pair_with_iter(
     pass: usize,
 ) -> Option<(f32, f32, f32)> {
     let cuts = |source: &VehicleState, target: &VehicleState| {
-        if pass != 0 {
+        if pass != 0 || !target.is_active() {
             return 0.;
         }
         let hits =
@@ -3829,7 +3898,9 @@ pub(crate) fn resolve_vehicle_contact(
     support_order: std::cmp::Ordering,
     support_forward: Option<Vec3>,
 ) -> Option<VehicleContact> {
-    if a.mission_hidden || b.mission_hidden || a.regen.is_some() || b.regen.is_some() {
+    // 0x1006844f unregisters the CAR collision body. Corner springs
+    // continue independently until the actor is removed or replaced.
+    if !a.is_active() || !b.is_active() {
         return None;
     }
     let offset_a = a.rotation * a.spec.bbox_center;

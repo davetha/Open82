@@ -3556,16 +3556,12 @@ pub fn step_simulation_system(
     } else if keys.just_pressed(KeyCode::F7) {
         sim_res.cam_mode = CameraMode::Hood;
     }
-    // Retail 0x100c2d40 instant Look Left (+90 deg), Right (-90 deg), Back (180 deg) snap
-    sim_res.look_yaw_offset = if keys.pressed(KeyCode::KeyV) {
-        std::f32::consts::PI
-    } else if keys.pressed(KeyCode::BracketLeft) {
-        std::f32::consts::FRAC_PI_2
-    } else if keys.pressed(KeyCode::BracketRight) {
-        -std::f32::consts::FRAC_PI_2
-    } else {
-        0.0
-    };
+    // Retail 0x100c2d40..0x100c2dbf: snapped side look (+90° left / -90° right) wins over simultaneous Look Back (180°).
+    sim_res.look_yaw_offset = resolve_snapped_look_yaw(
+        keys.pressed(KeyCode::BracketLeft),
+        keys.pressed(KeyCode::BracketRight),
+        keys.pressed(KeyCode::KeyV),
+    );
     if keys.just_pressed(KeyCode::F5)
         || keys.just_pressed(KeyCode::KeyB)
         || keys.just_pressed(KeyCode::Delete)
@@ -4743,7 +4739,11 @@ pub fn step_simulation_system(
         }
     }
 
-    let active_weapon_loop_wav: Option<String> = if (cmd.vehicle.fire || cmd.fire_hardpoints != 0)
+    let side_view_primary =
+        (cmd.in_car_handgun_yaw.abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-5;
+    let primary_vehicle_fire = cmd.vehicle.fire && !side_view_primary;
+    let active_weapon_loop_wav: Option<String> = if (primary_vehicle_fire
+        || cmd.fire_hardpoints != 0)
         && sim_res.session.player_control != ControlMode::OnFoot
         && let Some(pidx) = sim_res.session.player_vehicle_index()
         && sim_res.session.vehicles[pidx].is_active()
@@ -4759,7 +4759,7 @@ pub fn step_simulation_system(
             }
             None
         };
-        let active_mask = (if cmd.vehicle.fire {
+        let active_mask = (if primary_vehicle_fire {
             i82_sim::weapons::linked_weapon_mask(slots, sel, sim_res.session.weapons_grouped)
         } else {
             0
@@ -6320,13 +6320,19 @@ pub fn sync_sim_visuals_system(
                 for (ci, (cent, cpos)) in chunks.into_iter().enumerate() {
                     let a = (ci as f32) * 1.37 + v.id as f32;
                     let radial = (cpos - v.position).normalize_or(Vec3::new(a.cos(), 0.6, a.sin()));
+                    // Retail 0x1006923b..0x10069453: 10s lifetime, full parent velocity,
+                    // ~5 m/s radial direction + upward scatter up to 15 m/s + spin up to 2π rad/s.
                     commands.entity(cent).insert(FlyingDebris {
-                        velocity: v.velocity * 0.45
-                            + radial * (9.0 + (ci % 4) as f32 * 3.5)
-                            + Vec3::Y * (12.0 + (ci % 3) as f32 * 4.0),
-                        angular_velocity: Vec3::new(a.cos() * 11.0, 9.0, a.sin() * 11.0),
+                        velocity: v.velocity
+                            + radial * 5.0
+                            + Vec3::new(a.cos() * 2.0, 5.0 + (ci % 4) as f32 * 3.0, a.sin() * 2.0),
+                        angular_velocity: Vec3::new(
+                            a.cos() * std::f32::consts::TAU,
+                            std::f32::consts::PI,
+                            a.sin() * std::f32::consts::TAU,
+                        ),
                         age: 0.0,
-                        max_age: 4.5,
+                        max_age: 10.0,
                         floor_y,
                         emit_fire_smoke: true,
                     });
@@ -8322,16 +8328,16 @@ pub fn step_flying_debris_system(
         }
         if tf.translation.y < debris.floor_y + 0.12 {
             tf.translation.y = debris.floor_y + 0.12;
-            if debris.velocity.y < -1.2 {
-                debris.velocity.y = -debris.velocity.y * 0.34;
+            // Retail 0x1006cf2f..0x1006d038: multiply vertical speed by -0.5 and halt below rebound speed 5.0.
+            let rebound_y = -debris.velocity.y * 0.5;
+            if rebound_y >= 5.0 {
+                debris.velocity.y = rebound_y;
                 debris.velocity.x *= 0.72;
                 debris.velocity.z *= 0.72;
                 debris.angular_velocity *= 0.65;
             } else {
-                debris.velocity.y = 0.0;
-                debris.velocity.x *= 0.85;
-                debris.velocity.z *= 0.85;
-                debris.angular_velocity *= 0.75;
+                debris.velocity = Vec3::ZERO;
+                debris.angular_velocity = Vec3::ZERO;
             }
         }
     }
@@ -8999,10 +9005,27 @@ pub fn sync_remote_pedestrians_system(
 }
 
 pub fn resolve_camera_fov_rad(in_interior: bool, mission_fov_degrees: Option<f32>) -> f32 {
+    resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, 1.0)
+}
+
+/// Retail 0x10169cb0..0x10169d27: `camSetFOV` supplies horizontal degrees; convert to Bevy's
+/// vertical FOV via `2 * atan(tan(horizontal / 2) / aspect)` with invalid-projection guards.
+pub fn resolve_camera_fov_rad_for_aspect(
+    in_interior: bool,
+    mission_fov_degrees: Option<f32>,
+    aspect_ratio: f32,
+) -> f32 {
     if let Some(deg) = mission_fov_degrees
         && deg.is_finite()
+        && deg > 0.0
     {
-        return deg.clamp(10.0, 120.0).to_radians();
+        let h_rad = deg.clamp(10.0, 120.0).to_radians();
+        let aspect = if aspect_ratio.is_finite() && aspect_ratio > 0.1 {
+            aspect_ratio
+        } else {
+            1.0
+        };
+        return (2.0 * ((h_rad * 0.5).tan() / aspect).atan()).clamp(0.1, 2.6);
     }
     if in_interior {
         75.0_f32.to_radians()
@@ -9054,7 +9077,8 @@ pub fn camera_controller_system(
     });
     if let Projection::Perspective(ref mut persp) = *proj {
         let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
-        let target_fov = resolve_camera_fov_rad(in_interior, mission_fov_degrees);
+        let target_fov =
+            resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, persp.aspect_ratio);
         if (persp.near - target_near).abs() > 1e-4 {
             persp.near = target_near;
         }
@@ -12948,6 +12972,19 @@ pub(crate) fn debris_launch_velocity(impact_velocity: Vec3) -> Vec3 {
     }
 }
 
+fn resolve_snapped_look_yaw(look_left: bool, look_right: bool, look_back: bool) -> f32 {
+    let side_axis = (look_left as i8 - look_right as i8) as f32;
+    if side_axis > 0.5 {
+        std::f32::consts::FRAC_PI_2
+    } else if side_axis < -0.5 {
+        -std::f32::consts::FRAC_PI_2
+    } else if look_back {
+        std::f32::consts::PI
+    } else {
+        0.0
+    }
+}
+
 fn resolve_vehicle_steer_input(
     digital_steer: f32,
     gamepad: Option<(f32, f32, f32, bool, bool, bool, bool)>,
@@ -16222,6 +16259,42 @@ Vehicle_Data {
                 Some("elg5star.wav"),
             ),
             Some("gearwalk.wav".to_string())
+        );
+    }
+
+    #[test]
+    fn wave139_snapped_look_priority_and_horizontal_fov_conversion() {
+        // Retail 0x100c2d40..0x100c2dbf: side look (+90°/-90°) overrides simultaneous back (180°).
+        assert!(
+            (resolve_snapped_look_yaw(true, false, true) - std::f32::consts::FRAC_PI_2).abs()
+                < 1e-6
+        );
+        assert!(
+            (resolve_snapped_look_yaw(false, true, true) + std::f32::consts::FRAC_PI_2).abs()
+                < 1e-6
+        );
+        // Simultaneous opposing left+right cancels to neutral axis, letting back apply if held, else 0.
+        assert!((resolve_snapped_look_yaw(true, true, false)).abs() < 1e-6);
+        assert!((resolve_snapped_look_yaw(true, true, true) - std::f32::consts::PI).abs() < 1e-6);
+        assert!((resolve_snapped_look_yaw(false, false, true) - std::f32::consts::PI).abs() < 1e-6);
+
+        // Retail 0x10169cb0..0x10169d27: horizontal camSetFOV converts to vertical FOV for 16:9.
+        let aspect = 16.0_f32 / 9.0;
+        let expected_v = 2.0 * ((90.0_f32.to_radians() * 0.5).tan() / aspect).atan();
+        assert!(
+            (resolve_camera_fov_rad_for_aspect(false, Some(90.0), aspect) - expected_v).abs()
+                < 1e-5
+        );
+        // Non-positive or NaN horizontal FOV falls back to safe default projection.
+        assert!(
+            (resolve_camera_fov_rad_for_aspect(false, Some(-10.0), aspect) - 65.0_f32.to_radians())
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (resolve_camera_fov_rad_for_aspect(true, Some(0.0), aspect) - 75.0_f32.to_radians())
+                .abs()
+                < 1e-5
         );
     }
 }

@@ -119,7 +119,9 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
                     cmd.vehicle.brake = 0.55;
                 }
                 cmd.vehicle.steer_is_analog = true;
-                cmd.vehicle.steer = (-lateral * 1.5).clamp(-0.75, 0.75);
+                // Without wreck pushes (0x1006844f), gain 1.5 leaves
+                // the shot over two metres off axis at 33 m.
+                cmd.vehicle.steer = (-lateral * 2.5).clamp(-0.75, 0.75);
             } else {
                 cmd.vehicle.handbrake = true;
             }

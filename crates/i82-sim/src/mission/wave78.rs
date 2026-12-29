@@ -11683,3 +11683,218 @@ fn wave138_weather_flight() {
         );
     }
 }
+
+#[test]
+fn wave139_wreck() {
+    use crate::vehicle::{resolve_vehicle_pair, step_vehicle};
+    let world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut car = cars.remove(0);
+    car.velocity = Vec3::new(3., 1., -4.);
+    car.prev_wheel_comp = [0.1; 4];
+    car.wheel_spin = 1.;
+    car.destroy();
+    let kick = car.velocity;
+    let spin = car.angular_velocity;
+    assert_eq!(kick.with_y(0.), Vec3::new(3., 0., -4.));
+    assert!((7.0..10.0).contains(&kick.y));
+    assert_eq!(spin.x.abs(), spin.z.abs() * 2.);
+    assert_eq!(spin.y, 0.);
+    car.destroy();
+    assert!(resolve_vehicle_pair(&mut car, &mut cars[0]).is_none());
+    assert_eq!((car.velocity, car.angular_velocity), (kick, spin));
+    step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+    assert_eq!(car.wheel_spin, 1.);
+    assert_eq!(car.prev_wheel_comp, [0.; 4]);
+    assert!(!car.braking && !car.skidding);
+    let other = &mut cars[0];
+    other.velocity.y = 19.;
+    other.destroy();
+    assert_eq!(other.velocity.y, 20.);
+    assert!(!car.wreck_expired(31., false));
+    car.occupied = false;
+    assert!(!car.wreck_expired(31., true));
+    assert!(!car.wreck_expired(FIXED_DT, false));
+    for _ in 0..2400 {
+        assert!(!car.wreck_expired(FIXED_DT, false));
+    }
+    assert!(!car.wreck_expired(FIXED_DT, true));
+    let mut sim = wave107_session();
+    sim.player_control = ControlMode::OnFoot;
+    sim.vehicles[0] = car.clone();
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(sim.vehicles[0].mission_hidden);
+    assert!(car.wreck_expired(FIXED_DT, false));
+    println!(
+        "DAMAGE w139 launch {:08x} {:08x?} {:08x?}",
+        kick.y.to_bits(),
+        spin.to_array().map(f32::to_bits),
+        car.position.to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn wave139_destroy() {
+    use SlcOpcode::{ArgVal, CallBuiltin, Return};
+    use i82_formats::slc::{SlcInstruction, SlcThreadInit};
+    let mut sim = script123();
+    sim.vehicles.truncate(2);
+    sim.vehicles[0].position.x += 4.;
+    sim.vehicles[0].armor = 10000.;
+    let mut script = sim.mission_runtime.take().unwrap().script;
+    script.commands = vec!["destroy".into()];
+    script.globals = vec![1];
+    script.instructions = [
+        (ArgVal, -2),
+        (CallBuiltin, 0),
+        (ArgVal, -2),
+        (CallBuiltin, 0),
+        (Return, 1),
+    ]
+    .map(|(op, arg)| SlcInstruction {
+        opcode: op as i32,
+        arg,
+    })
+    .into();
+    script.threads = vec![SlcThreadInit {
+        initial_pc: 0,
+        param_count: 1,
+        initial_slots: vec![0],
+    }];
+    sim.mission_runtime = Some(MissionRuntime::new(script, ObxObjectives::default()));
+    let blasts = sim.step_mission_runtime(FIXED_DT, false);
+    assert_eq!(blasts.len(), 1);
+    assert!(sim.vehicles[1].destroyed && sim.vehicles[1].velocity.y >= 6.);
+    assert!(sim.vehicles[0].armor < 10000.);
+    println!(
+        "DAMAGE w139 destroy {} {:08x}",
+        blasts.len(),
+        sim.vehicles[0].armor.to_bits()
+    );
+}
+
+#[test]
+fn wave139_window() {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    for (yaw, direct, side) in [
+        (0., false, 0),
+        (PI, false, 0),
+        (FRAC_PI_2, false, 1),
+        (-FRAC_PI_2, true, -1),
+    ] {
+        let mut sim = wave107_session();
+        let mut cmd = PlayerCommand {
+            in_car_handgun_yaw: yaw,
+            fire_hardpoint: direct.then_some(0),
+            ..Default::default()
+        };
+        cmd.vehicle.fire = true;
+        sim.step(FIXED_DT, &cmd);
+        let ammo = sim.vehicle_weapons[0][0].ammo;
+        assert_eq!(ammo, if direct || side == 0 { 49 } else { 50 });
+        let shots: Vec<_> = sim.projectiles.iter().filter(|p| p.from_handgun).collect();
+        assert_eq!(shots.len(), usize::from(side != 0));
+        if let Some(p) = shots.first() {
+            assert!(p.velocity.x * side as f32 > 99.);
+        }
+        println!(
+            "MISSION w139 window {side} {direct} {ammo} {:08x}",
+            sim.pedestrian.handgun_cooldown.to_bits()
+        );
+    }
+}
+
+#[test]
+fn wave139_tactics() {
+    use crate::ai::{Tactic, attack_order};
+    let mut cars = wave103_roster();
+    let mut bot = cars.remove(0);
+    let mut enemy = cars.remove(0);
+    bot.bot_nav_triangle = Some(0);
+    let mut rng = 1;
+    let ram = attack_order(&bot, &enemy, None, true, 0., &mut rng).unwrap();
+    assert!(ram.kind == Tactic::Ram && ram.track && ram.until.is_infinite());
+    assert_eq!(rng, 1);
+    let mut mesh = attack_order(&bot, &enemy, Some(0), false, 0., &mut rng).unwrap();
+    assert!(mesh.kind == Tactic::Mesh && mesh.track);
+    assert!((14.0..18.0).contains(&mesh.until));
+    for (offset, evade) in [
+        (Vec3::Y * 18., false),
+        (Vec3::Z * 17., true),
+        (Vec3::Z * 70., true),
+        (Vec3::Z * 71., false),
+    ] {
+        enemy.position = bot.position + offset;
+        mesh.advance(&bot, &enemy);
+        let goal = mesh.path_goal(&bot, &enemy);
+        assert_eq!(goal != enemy.position, evade);
+        println!(
+            "MISSION w139 tactics {} {evade} {:08x?}",
+            mesh.until,
+            goal.to_array().map(f32::to_bits)
+        );
+    }
+}
+
+#[test]
+fn wave139_controls() {
+    use StackCell::{GlobalRef, Int};
+    let mut sim = script123();
+    builtin123(&mut sim, "setAgg", &[Int(1), Int(5)]);
+    builtin123(&mut sim, "setSkill", &[Int(1), Int(0)]);
+    assert_eq!(
+        sim.mission_runtime
+            .as_ref()
+            .unwrap()
+            .actor_aggression("red"),
+        Some(4)
+    );
+    let difficulty = builtin123(&mut sim, "getDifficulty", &[GlobalRef(0)]).1;
+    assert_eq!(difficulty, sim.ai_skill as i32);
+    builtin123(&mut sim, "camSetFOV", &[Int(-1250)]);
+    assert_eq!(
+        sim.mission_runtime
+            .as_ref()
+            .unwrap()
+            .presentation
+            .camera_fov_degrees,
+        Some(-12.5)
+    );
+    let Some(trip) =
+        crate::tests::load_test_session_mode("t14", crate::modes::GameMode::KillFest, true)
+    else {
+        return;
+    };
+    let gun = trip
+        .mission_runtime
+        .as_ref()
+        .unwrap()
+        .artillery("t01")
+        .unwrap();
+    for level in [0, 5] {
+        sim.mission_runtime
+            .as_mut()
+            .unwrap()
+            .artillery
+            .insert(1, gun.clone());
+        builtin123(&mut sim, "setArtillerySkill", &[Int(1), Int(level)]);
+        let gun = sim
+            .mission_runtime
+            .as_mut()
+            .unwrap()
+            .artillery
+            .get_mut(&1)
+            .unwrap();
+        assert_eq!(gun.skill, level as f32 * 0.2);
+        gun.shooter.yaw = 0.;
+        gun.shooter.pitch = 0.;
+        gun.slew = Vec2::ONE;
+        gun.track(gun.pivot() + Vec3::Z * 40., 1., FIXED_DT);
+        assert_eq!(gun.slew == Vec2::ZERO, level == 5);
+        println!(
+            "MISSION w139 controls {difficulty} {level} {:08x?} {:08x}",
+            gun.slew.to_array().map(f32::to_bits),
+            gun.next_burst.to_bits()
+        );
+    }
+}

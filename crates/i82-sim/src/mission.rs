@@ -3108,18 +3108,22 @@ mod tests {
                 "t04" => assert_eq!(rt.globals[25], 4),
                 "t06" => assert_eq!((rt.globals[22], rt.globals[23]), (5, 9)),
                 "t07" => assert_eq!(rt.globals[47], 5),
-                "t16" => assert_eq!((rt.globals[52], rt.globals[81]), (5, 12)),
+                "t16" => {
+                    // CAR leaves the collision list at 0x1006844f.
+                    assert_eq!(kills[8], (1351, 11));
+                    assert_eq!((rt.globals[52], rt.globals[81]), (5, 12));
+                }
                 "t23" => assert_eq!((rt.globals[74], rt.globals[94]), (3, 12)),
                 "t24" => {
-                    // The skid at 1111 retains first gear (0x1007cec3).
-                    // It changes the approach to path 3 by one tick.
+                    // No push from the wreck at 852 after 0x1006844f.
+                    // Path 3 and the result both move three ticks later.
                     assert_eq!(
                         phases.iter().map(|p| p.0).collect::<Vec<_>>(),
-                        [744, 1152, 1809]
+                        [744, 1152, 1812]
                     );
                     assert_eq!(kills, [(852, 7)]);
-                    assert_eq!(announced, Some(1809));
-                    assert_eq!(results, [(2049, true)]);
+                    assert_eq!(announced, Some(1812));
+                    assert_eq!(results, [(2052, true)]);
                 }
                 _ => {}
             }

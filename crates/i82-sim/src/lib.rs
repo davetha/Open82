@@ -102,6 +102,8 @@ pub struct PlayerCommand {
     /// Zero-based fitted bank for 7, 8, 9, 0 or minus.
     pub use_special_slot: Option<usize>,
     pub fire_in_car_handgun: bool,
+    /// Snapped look yaw in radians, including when only primary fire is held.
+    /// A side view redirects primary fire. Looking back leaves it on the car.
     pub in_car_handgun_yaw: f32,
     pub cycle_target_enemy: bool,
     pub cycle_target_friendly: bool,
@@ -486,7 +488,7 @@ struct CutterStrikes {
 impl SimSession {
     // 0x101a130e..0x101a13ea traces once per blade per update, before
     // requiring any chassis overlap. A hit blocks the fallback ray even
-    // when the first obstruction is scenery or a wreck.
+    // when the first obstruction is scenery.
     fn cutter_strikes(&self) -> CutterStrikes {
         let mut strikes = CutterStrikes::default();
         for (i, car) in self.vehicles.iter().enumerate() {
@@ -496,8 +498,7 @@ impl SimSession {
                 let mut victim = None;
                 for (j, other) in self.vehicles.iter().enumerate() {
                     if i != j
-                        && !other.mission_hidden
-                        && other.regen.is_none()
+                        && other.is_active()
                         && let Some(t) = other.hull_intersection(from, delta)
                         && first.is_none_or(|best| t < best)
                     {
@@ -3389,7 +3390,11 @@ impl SimSession {
             if let Some(index) = cmd.fire_hardpoint.filter(|&i| i < 6) {
                 triggers |= 1 << index;
             }
-            if cmd.vehicle.fire {
+            // 0x1006021f..0x10060303 and 0x1007bd00..0x1007bda1 use
+            // the same look axis. Hosts pass the resulting ±90° snap.
+            let side_view =
+                (cmd.in_car_handgun_yaw.abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-5;
+            if cmd.vehicle.fire && !side_view {
                 triggers |=
                     weapons::linked_weapon_mask(slots, self.selected_weapon, self.weapons_grouped);
             }
@@ -3429,7 +3434,7 @@ impl SimSession {
 
             // Retail manual W-5 + R5: .45 Handgun carries pv.id so MP damage works while from_handgun keeps headshot ejection
             self.pedestrian.handgun_cooldown = (self.pedestrian.handgun_cooldown - dt).max(0.0);
-            if cmd.fire_in_car_handgun
+            if (cmd.fire_in_car_handgun || (cmd.vehicle.fire && side_view))
                 && self.pedestrian.handgun_cooldown <= 0.0
                 && !self.vehicles[pidx].destroyed
             {
@@ -3831,11 +3836,31 @@ impl SimSession {
                 if veh.position.y < g.height {
                     veh.position.y = g.height;
                 }
-                if veh.spec.locomotion == ChassisLocomotion::Wheeled {
+                if !veh.destroyed && veh.spec.locomotion == ChassisLocomotion::Wheeled {
                     let signed_speed = veh.velocity.dot(veh.rotation * Vec3::Z);
                     veh.wheel_spin += signed_speed / veh.spec.wheel_radius.max(0.01) * dt;
                 }
                 continue;
+            }
+            // The local Melee manager retires abandoned wrecks. Keep the
+            // roster slot for score identity and a later PEDO replacement.
+            if self.mission_runtime.is_none() && veh.destroyed && !veh.occupied {
+                let carrying = self
+                    .mode_runtime
+                    .potato
+                    .as_ref()
+                    .is_some_and(|p| p.carrier_vehicle_id == Some(veh.id))
+                    || self
+                        .mode_runtime
+                        .trouts
+                        .iter()
+                        .any(|t| t.carrier_vehicle_id == Some(veh.id));
+                if veh.wreck_expired(dt, carrying) {
+                    veh.mission_hidden = true;
+                    veh.clear_threats();
+                    self.emitters.retire_mounts(veh.id);
+                    continue;
+                }
             }
             // 0x100d808b..813e latches the request without a delay.
             // Host bots have no input bank, so request automatically.
@@ -4223,7 +4248,7 @@ impl SimSession {
         // 0x100d91a4 precedes the status list at 0x100d963f. A lethal
         // burn is visible to isDead on the following VM pass.
         if self.local_peer_id.is_none() && self.mission_runtime.is_some() {
-            self.step_mission_runtime(dt, any_keypress);
+            blasts.extend(self.step_mission_runtime(dt, any_keypress));
         }
 
         // 0x100796cb refreshes duration only. An intervening mission
@@ -5145,7 +5170,8 @@ impl SimSession {
         Some(index)
     }
 
-    fn step_mission_runtime(&mut self, dt: f32, any_keypress: bool) {
+    fn step_mission_runtime(&mut self, dt: f32, any_keypress: bool) -> Vec<weapons::BlastSource> {
+        let mut blasts = Vec::new();
         let previous_control = self.player_control;
         let recent_attacks = self.recent_mission_attacks();
 
@@ -5175,7 +5201,7 @@ impl SimSession {
         };
 
         let Some(rt) = self.mission_runtime.as_mut() else {
-            return;
+            return blasts;
         };
         let actions = rt.step(&mut view, dt);
         // t17 teleports the incoming target in the handoff tick. The
@@ -5275,15 +5301,22 @@ impl SimSession {
                     self.world.trigger_gate(&name);
                 }
                 MissionAction::DestroyActor { name } => {
-                    for v in &mut self.vehicles {
-                        if v.matches_actor(&name) {
-                            v.mark_wreck();
+                    // 0x1000c4da calls the ordinary +0x88 destruction slot.
+                    for i in 0..self.vehicles.len() {
+                        let v = &mut self.vehicles[i];
+                        if v.matches_actor(&name) && !v.destroyed {
+                            v.destroy();
                             v.armor = 0.0;
                             v.internal = 0.0;
-                            self.events.push(SimEvent::Explosion {
-                                position: v.position,
-                                radius: 7.5,
-                            });
+                            if !v.mission_hidden {
+                                weapons::death_blast(
+                                    v.position,
+                                    None,
+                                    &mut self.vehicles,
+                                    &mut self.events,
+                                    &mut blasts,
+                                );
+                            }
                         }
                     }
                     if let Some(b) = self
@@ -5389,6 +5422,7 @@ impl SimSession {
                 },
             );
         }
+        blasts
     }
 }
 

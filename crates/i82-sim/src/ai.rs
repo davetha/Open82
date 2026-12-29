@@ -1229,8 +1229,8 @@ fn obstacles(
             .probe_fraction(start, start + delta)
             .map(|f| (f * reach, true));
         for car in cars {
-            // +4 validity and owner exclusion, not the wreck bit.
-            if car.id == bot.id || car.mission_hidden || car.regen.is_some() {
+            // Wrecks have already left the +0x78 list (0x1006844f).
+            if car.id == bot.id || !car.is_active() {
                 continue;
             }
             let distance = first.map_or(reach, |h| h.0);
