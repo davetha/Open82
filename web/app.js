@@ -1118,6 +1118,8 @@ const DYNA_RIM_VARS = [
   ["--dd-widebtn-bg", "ssbtl11.rim"],
   ["--dd-widebtn-hover", "ssbtl12.rim"],
   ["--dd-widebtn-active", "ssbtl13.rim"],
+  ["--dd-keyslot-bg", "sokeys01.rim"],
+  ["--dd-keyslot-focus", "sokeys02.rim"],
   ["--dd-check-unchecked-bg", "sscheku1.rim"],
   ["--dd-check-unchecked-hover", "sscheku2.rim"],
   ["--dd-check-unchecked-active", "sscheku3.rim"],
@@ -5123,10 +5125,9 @@ function renderKeyConfigTable() {
   for (const [id, label] of KEYBINDING_LABELS) {
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "dd-mp-stage-btn";
-    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:4px 7px;height:auto;font-size:10.5px;text-align:left;";
     const active = shell.rebindingKey === id;
-    row.innerHTML = `<span>${escapeHtml(label)}</span><b style="color:${active ? "#ffe066" : "#7be89a"};">${active ? "PRESS KEY..." : escapeHtml(formatKeyCodeLabel(kb[id]))}</b>`;
+    row.className = active ? "dd-kb-row is-active" : "dd-kb-row";
+    row.innerHTML = `<span>${escapeHtml(label)}</span><b class="dd-kb-keycap">${active ? "PRESS KEY..." : escapeHtml(formatKeyCodeLabel(kb[id]))}</b>`;
     row.addEventListener("click", () => {
       shell.rebindingKey = id;
       const st = document.getElementById("opt-kb-status");

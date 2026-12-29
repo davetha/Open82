@@ -306,6 +306,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 }
 .dd-pushbtn small { margin-left: auto; color: #8c98a6; font: 600 8px var(--mono); font-style: normal; opacity: 0.8; white-space: nowrap; }
 .dd-pushbtn:hover small, .dd-pushbtn.active small { color: #d8cfa6; opacity: 1; }
+.dd-screen:not(#dd-screen-main) .dd-pushbtn { max-width: 268px; }
 
 /* Retail i82.ldl 800x600 DynaDyne 8200 hardware keys:
    4x 104x67 glowing push-buttons (x=214,334,452,572 y=527) with labels directly above (y=512).
@@ -358,7 +359,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 .dd-key-green:active { background-image: var(--dd-key-green-active, var(--dd-key-green-bg, none)); }
 
 /* Retail ssbnm11/12/13.rim green CRT beveled button sprite for secondary shell actions */
-.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain) {
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-car-item):not(.dd-kb-row):not(.dd-btn-inline-plain) {
   border: none;
   border-radius: 0;
   background-color: #000;
@@ -372,13 +373,51 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   text-shadow: 0 1px 2px #000;
   padding: 0 10px;
 }
-.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain):hover:not(:disabled) {
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-car-item):not(.dd-kb-row):not(.dd-btn-inline-plain):hover:not(:disabled) {
   background-image: var(--dd-smallbtn-hover, var(--dd-smallbtn-bg, none));
   color: #fff6cf;
 }
-.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain):active:not(:disabled),
-.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-btn-inline-plain):disabled {
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-car-item):not(.dd-kb-row):not(.dd-btn-inline-plain):active:not(:disabled),
+.dd-screen button:not(.dd-key):not(.dd-pushbtn):not(.tg-tab-btn):not(.dd-escmenu-btn):not(.dd-mp-stage-btn):not(.tg-placed):not(.dd-car-item):not(.dd-kb-row):not(.dd-btn-inline-plain):disabled {
   background-image: var(--dd-smallbtn-active, var(--dd-smallbtn-bg, none));
+}
+.dd-kb-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px;
+  background: rgba(6, 12, 18, 0.88);
+  border: 1px solid #244058;
+  border-radius: 2px;
+  color: #cde0ef;
+  font: 600 10.5px var(--mono);
+  text-align: left;
+}
+.dd-kb-row:hover, .dd-kb-row.is-active {
+  border-color: #36c959;
+  color: #ffffff;
+}
+.dd-kb-keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 68px;
+  height: 16px;
+  padding: 0 6px;
+  background-color: #000;
+  background-image: var(--dd-keyslot-bg, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  color: #20ff40;
+  font: 700 9.5px/16px var(--mono);
+  letter-spacing: 0.04em;
+}
+.dd-kb-row:hover .dd-kb-keycap, .dd-kb-row.is-active .dd-kb-keycap {
+  background-image: var(--dd-keyslot-focus, var(--dd-keyslot-bg, none));
+  color: #ffe866;
 }
 
 .dd-main-grid { flex: 1; display: grid; grid-template-columns: 312px 1fr; gap: 14px; min-height: 0; }
