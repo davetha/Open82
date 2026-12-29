@@ -681,6 +681,48 @@ fn gun_trigger(
     shot_passes(enemy.position - origin, velocity - enemy.velocity, error).then_some(origin)
 }
 
+// 0x101a54f0..5724. Rate 0.2 indexes entry zero of the charge
+// and duration tables. Default controller skill 1 indexes width four.
+fn laser_burst(
+    bot: &VehicleState,
+    enemy: &VehicleState,
+    slot: &WeaponSlot,
+    rng: &mut u32,
+) -> Option<f32> {
+    let draw = f32::from(crate::vehicle::retail_draw(rng) & 0x7fff);
+    if draw * 1.5 * slot.max_ammo as f32 / 33000. > slot.ammo as f32 + slot.recharge_accum {
+        return None;
+    }
+    let mount = bot.position + bot.rotation * bot.spec.mount_local(&slot.mount, slot.turreted);
+    let delta = enemy.position + Vec3::Y * 0.6 - mount;
+    let d2 = delta.length_squared();
+    let along = delta.dot(slot.bore(bot));
+    if d2 > 22500. || along < 0. || d2 - along * along > 2.75 * 2.75 {
+        return None;
+    }
+    let jitter = f32::from(crate::vehicle::retail_draw(rng) as i16) * 0.3 / 33000.;
+    Some(0.5 + jitter)
+}
+
+// 0x101abe55..101ac149. The effect copies +0x1a8 to +0x1e4 at
+// 0x10185813, so its sampled tip velocity after that update is zero.
+// Test both crossings of the 5 m sphere, not closest approach.
+fn flame_crossing(tip: Vec3, enemy: &VehicleState) -> bool {
+    let delta = tip - enemy.position;
+    let a = enemy.velocity.length_squared();
+    let b = -2. * delta.dot(enemy.velocity);
+    let c = delta.length_squared() - 25.;
+    let disc = b * b - 4. * a * c;
+    if a == 0. || disc < 0. {
+        return false;
+    }
+    let root = disc.sqrt();
+    let scale = 0.5 / a;
+    [(-b + root) * scale, (-b - root) * scale]
+        .into_iter()
+        .any(|t| (0. ..=1.).contains(&t))
+}
+
 impl SimSession {
     pub(super) fn fire_bot_weapons(
         &mut self,
@@ -742,6 +784,23 @@ impl SimSession {
                         continue;
                     }
                 }
+            } else if slot.class == WeaponClass::Laser {
+                if bot.bot_weapon_bursts[index] <= 0. {
+                    let Some(duration) = laser_burst(bot, enemy, slot, &mut self.effects_rng)
+                    else {
+                        continue;
+                    };
+                    self.vehicles[vi].bot_weapon_bursts[index] += duration;
+                }
+            } else if slot.class == WeaponClass::Flame {
+                let tip = self.emitters.flame_tip(slot, bot);
+                if bot.bot_weapon_bursts[index] <= 0. {
+                    if tip.is_some_and(|tip| flame_crossing(tip, enemy)) {
+                        self.vehicles[vi].bot_weapon_bursts[index] = 0.9;
+                    }
+                    // Both successful paths set the latch, then return false.
+                    continue;
+                }
             } else if matches!(
                 slot.class,
                 WeaponClass::Slug
@@ -782,15 +841,17 @@ impl SimSession {
                         self.vehicles[vi].bot_weapon_bursts[index] = 1.3;
                     }
                 }
-            } else if !input.fire
-                || offset.length_squared() > slot.max_range * slot.max_range
-                || (slot.class != WeaponClass::Mortar
-                    && !slot.class.requires_lock()
-                    && slot.bore(bot).dot(offset) <= fire_dot * offset.length())
+            } else if !slot.class.requires_lock()
+                && (!input.fire
+                    || offset.length_squared() > slot.max_range * slot.max_range
+                    || (slot.class != WeaponClass::Mortar
+                        && slot.bore(bot).dot(offset) <= fire_dot * offset.length()))
             {
                 continue;
             }
             let bot = &self.vehicles[vi];
+            // 0x101c29a0..2a46 checks complete lock, with no second
+            // AI difficulty range gate. Keep the launch clearance check.
             let slot_locked =
                 locked && bot.bot_seeker == Some(slot.class) && slot.can_lock(bot, enemy);
             if slot.class.requires_lock() && !slot_locked {

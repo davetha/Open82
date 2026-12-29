@@ -153,9 +153,9 @@ impl Default for PedestrianState {
     }
 }
 
-const RADIUS: f32 = 0.55;
+pub(crate) const RADIUS: f32 = 0.55;
 const GATE_HOLD_SECS: f32 = 1.1;
-const HALF_HEIGHT: f32 = 0.85;
+pub(crate) const HALF_HEIGHT: f32 = 0.85;
 const STEP_HEIGHT: f32 = 0.35;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub const ROLL_DURATION: f32 = 0.36;

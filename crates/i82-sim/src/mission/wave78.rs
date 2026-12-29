@@ -7813,3 +7813,396 @@ fn wave121_scalar_armor_and_components() {
         car.internal, car.internal_damage
     );
 }
+
+#[test]
+fn wave122_ordered_race() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let mut sim = wave107_session();
+    let world = &mut sim.world;
+    let cars = &mut sim.vehicles;
+    let start = cars[0].position;
+    world.race_checkpoints = (0..4)
+        .map(|i| start + Vec3::Z * (100. * i as f32))
+        .collect();
+    world.race_finish = Some(start + Vec3::X * 3.);
+    let mut mode = ModeRuntime::new(GameMode::Race, world, cars);
+    mode.condition_limit = 1;
+    let mut events = vec![];
+    let mut visit = |p, expected| {
+        cars[0].position = p;
+        mode.step(0.25, world, cars, &mut events);
+        assert_eq!(mode.scores[0].next_checkpoint, expected);
+        assert_eq!(mode.match_over, mode.scores[0].laps == 1);
+    };
+    visit(world.race_checkpoints[2], 0);
+    visit(start + Vec3::Y * 30., 0);
+    visit(start + Vec3::X * 29.99, 1);
+    visit(world.race_finish.unwrap(), 1);
+    for i in 1..4 {
+        visit(world.race_checkpoints[i], i + 1);
+    }
+    visit(world.race_finish.unwrap() + Vec3::Y * 10., 4);
+    visit(world.race_finish.unwrap() + Vec3::Y * 9.99, 0);
+    assert!(mode.match_over);
+    assert_eq!(mode.scores[0].score, (2 << 22) - 225);
+    println!("MISSION w122 race {} {events:?}", mode.scores[0].score);
+}
+
+#[test]
+fn wave122_team_race() {
+    use crate::modes::GameMode;
+    let mut sim = wave107_session();
+    sim.vehicles = wave103_roster();
+    sim.set_game_mode(GameMode::Race);
+    sim.set_team_count(2);
+    assert_eq!(sim.mode_runtime.team_count, 2);
+    for (timed, values, expected) in [
+        (false, [3, 2, 3, 2], "Blue team has won! (Blue leads)"),
+        (false, [3, 4, 0, 0], "Red team has won! (Red leads)"),
+        (false, [3, 2, 1, 4], "DRAW"),
+        (true, [3, 2, 1, 4], "Red team has won! (Rose leads)"),
+        (true, [3, 2, 3, 4], "Red team has won! (Rose leads)"),
+    ] {
+        let mut mode = sim.mode_runtime.clone();
+        mode.condition_limit = 3;
+        if timed {
+            mode.time_limit_sec = FIXED_DT;
+        }
+        for (row, value) in mode.scores.iter_mut().zip(values) {
+            row.score = value << 22;
+        }
+        mode.step(2. * FIXED_DT, &sim.world, &mut sim.vehicles, &mut vec![]);
+        assert!(
+            mode.match_over && mode.status_banner.contains(expected),
+            "{}",
+            mode.status_banner
+        );
+        println!(
+            "MISSION w122 team {timed} {values:?} {}",
+            mode.status_banner
+        );
+    }
+}
+
+#[test]
+fn wave122_foot_trout() {
+    use crate::modes::{GameMode, ModeRuntime};
+    use crate::world::TroutZone;
+    let mut sim = wave107_session();
+    let home = Vec3::new(150., 2.5, 100.);
+    let enemy = home + Vec3::Z * 50.;
+    sim.world.trout_zones = [(1, home), (2, enemy)]
+        .map(|(team, position)| TroutZone {
+            team,
+            position,
+            radius: 1.,
+        })
+        .into();
+    sim.upsert_remote_vehicle(
+        2,
+        "Red".into(),
+        2,
+        String::new(),
+        home + Vec3::X * 100.,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        false,
+    );
+    sim.mode_runtime = ModeRuntime::new(GameMode::CaptureTheTrout, &sim.world, &sim.vehicles);
+    sim.vehicles[0].position = enemy - sim.vehicles[0].spec.bbox_center;
+    sim.mode_runtime
+        .step(FIXED_DT, &sim.world, &mut sim.vehicles, &mut sim.events);
+    assert_eq!(sim.mode_runtime.trouts[1].carrier_vehicle_id, Some(1));
+    assert!(sim.force_exit_to_pedestrian());
+    assert_eq!(
+        sim.mode_runtime.trouts[1].position,
+        sim.pedestrian.position + Vec3::Y * 2.
+    );
+    sim.pedestrian.position = home.with_y(0.);
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.mode_runtime.team_scores[1], 1);
+    assert_eq!(sim.mode_runtime.scores[0].catches, 1);
+    // Restore the enemy flag, then take it on foot away from the shell.
+    sim.mode_runtime.trouts[1].at_home = true;
+    sim.vehicles[0].position += Vec3::X * 50.;
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.mode_runtime.trouts[1].carrier_vehicle_id, None);
+    sim.pedestrian.position = enemy.with_y(0.);
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(sim.mode_runtime.trouts[1].carrier_vehicle_id, Some(1));
+    let mount = sim.pedestrian.position + Vec3::Y * 2.;
+    sim.events.clear();
+    sim.apply_remote_damage(2, 100000., None);
+    let red = &sim.mode_runtime.scores[1];
+    assert_eq!((red.kills, red.saves), (1, 0));
+    assert!(
+        matches!(&sim.events[..], [SimEvent::VehicleDestroyed {..}, SimEvent::FeedMessage(drop), SimEvent::FeedMessage(kill), ..] if drop.contains("dropped") && kill.contains("Red"))
+    );
+    let flag = &sim.mode_runtime.trouts[1];
+    assert_eq!(
+        (flag.carrier_vehicle_id, flag.at_home, flag.position),
+        (None, false, mount)
+    );
+    assert!(flag.dropped_timer > 0.);
+    println!(
+        "DAMAGE w122 trout {:?} {:?} {}",
+        sim.mode_runtime.team_scores,
+        flag.position,
+        flag.dropped_timer.to_bits()
+    );
+}
+
+#[test]
+fn wave122_foot_potato() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let mut sim = wave107_session();
+    sim.vehicles[0].position.y = 0.;
+    let p = Vec3::new(150., 0., 100.);
+    sim.upsert_remote_vehicle(
+        2,
+        "Red".into(),
+        2,
+        String::new(),
+        p,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        false,
+    );
+    sim.mode_runtime = ModeRuntime::new(GameMode::HotPotato, &sim.world, &sim.vehicles);
+    sim.mode_runtime.potato.as_mut().unwrap().timer = 8.;
+    assert!(sim.force_exit_to_pedestrian());
+    let holder = |s: &crate::SimSession| s.mode_runtime.potato.as_ref().unwrap().carrier_vehicle_id;
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(holder(&sim), Some(1));
+    assert_eq!(sim.mode_runtime.scores[0].carries, 1);
+    sim.pedestrian.position = p;
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(holder(&sim), Some(2));
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(holder(&sim), Some(2));
+    sim.mode_runtime
+        .potato
+        .as_mut()
+        .unwrap()
+        .giveback_timers
+        .clear();
+    sim.step(FIXED_DT, &Default::default());
+    assert_eq!(holder(&sim), Some(1));
+    assert_eq!(sim.mode_runtime.scores[0].carries, 2);
+    let fuse = sim.mode_runtime.potato.as_ref().unwrap().timer;
+    assert!(fuse < 8. && fuse > 7.);
+    let mut killed = sim.clone();
+    killed.apply_remote_damage(2, 100000., None);
+    assert_eq!(holder(&killed), Some(2));
+    assert_eq!(killed.mode_runtime.potato.as_ref().unwrap().timer, fuse);
+    sim.mode_runtime.potato.as_mut().unwrap().timer = FIXED_DT;
+    let events = sim.step(FIXED_DT, &Default::default());
+    assert_eq!(holder(&sim), None);
+    assert_eq!(
+        (
+            sim.mode_runtime.scores[0].losses,
+            sim.mode_runtime.scores[1].wins
+        ),
+        (1, 1)
+    );
+    assert!(matches!(sim.player_control, ControlMode::InVehicle(1)));
+    assert!(events.iter().any(|e| matches!(e, SimEvent::VehicleDestroyed {target_id: 1, position, ..} if position.distance(p)<1.)));
+    println!(
+        "MISSION w122 potato {} {:?} {:?}",
+        fuse.to_bits(),
+        holder(&killed),
+        sim.player_control
+    );
+}
+
+#[test]
+fn wave122_potato_boarding() {
+    use crate::modes::{GameMode, ModeRuntime};
+    let mut sim = wave107_session();
+    sim.vehicles[0].position.y = 0.;
+    let p = sim.vehicles[0].position;
+    let shell = p + Vec3::X * 60.;
+    sim.upsert_remote_peer_state(
+        2,
+        "Red".into(),
+        2,
+        String::new(),
+        None,
+        shell,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        false,
+        true,
+        shell,
+        0.,
+        Vec3::ZERO,
+        true,
+    );
+    sim.mode_runtime = ModeRuntime::new(GameMode::HotPotato, &sim.world, &sim.vehicles);
+    // The remote peer is already on foot. The next scan counts both
+    // pedestrians even though neither shell has a driver.
+    assert!(sim.force_exit_to_pedestrian());
+    let feet = sim.objective_pedestrians();
+    sim.mode_runtime.step_with_pedestrians(
+        6.,
+        &sim.world,
+        &mut sim.vehicles,
+        &feet,
+        &mut sim.events,
+    );
+    let car = &sim.vehicles[0];
+    let door = car.position + car.rotation * car.spec.ped_door_local;
+    let facing = car.position - door;
+    sim.pedestrian.position = door;
+    sim.pedestrian.yaw = facing.x.atan2(facing.z);
+    let fuse = sim.mode_runtime.potato.as_ref().unwrap().timer;
+    sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            toggle_exit_enter: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sim.player_control, ControlMode::InVehicle(1));
+    let potato = sim.mode_runtime.potato.as_ref().unwrap();
+    assert_eq!(potato.carrier_vehicle_id, Some(1));
+    assert_eq!(potato.timer, fuse - FIXED_DT);
+    assert_eq!(sim.mode_runtime.scores[0].carries, 1);
+    assert!(sim.force_exit_to_pedestrian());
+    sim.remote_pedestrians[0].position = sim.pedestrian.position;
+    sim.step(FIXED_DT, &Default::default());
+    let potato = sim.mode_runtime.potato.as_ref().unwrap();
+    assert_eq!(potato.carrier_vehicle_id, Some(2));
+    assert_eq!(
+        potato.position,
+        sim.remote_pedestrians[0].position + Vec3::Y * 2.
+    );
+    assert_eq!(sim.mode_runtime.scores[1].carries, 1);
+    println!(
+        "MISSION w122 boarding {:?} {}",
+        potato.position,
+        potato.timer.to_bits()
+    );
+}
+
+#[test]
+fn wave122_wreck_requests() {
+    use crate::world::SpawnPoint;
+    for automatic in [false, true] {
+        let mut sim = wave107_session();
+        sim.set_local_peer_id(Some(42));
+        let spawn = Vec3::new(150., 0., 170.);
+        sim.world.spawn_points = vec![SpawnPoint {
+            position: spawn,
+            rotation: Quat::IDENTITY,
+            team: 0,
+        }];
+        sim.vehicles[0].destroy();
+        sim.mp_auto_respawn = automatic;
+        let mut cmd = PlayerCommand::default();
+        if !automatic {
+            let mut waiting = sim.clone();
+            for _ in 0..400 {
+                waiting.step(FIXED_DT, &cmd);
+            }
+            assert!(waiting.vehicles[0].destroyed && waiting.vehicles[0].regen.is_none());
+            cmd.vehicle.fire = true;
+        }
+        for tick in 0..=123 {
+            let events = sim.step(FIXED_DT, &cmd);
+            cmd.vehicle.fire = false;
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, SimEvent::RegenCar { .. }))
+            );
+            let v = &sim.vehicles[0];
+            assert_eq!(v.destroyed, tick < 123);
+            assert_eq!(v.regen_glow_fraction(), 0.);
+            if tick < 123 {
+                assert_eq!(v.regen.as_ref().unwrap().sends, 1 + tick / 41);
+            }
+        }
+        assert_eq!(sim.vehicles[0].position.with_y(0.), spawn);
+        println!(
+            "MISSION w122 respawn {automatic} {:?}",
+            sim.vehicles[0].position
+        );
+    }
+}
+
+#[test]
+fn wave122_laser_and_flame() {
+    use crate::vehicle::VehicleInput;
+    let mut sim = wave107_session();
+    let mut enemy = wave103_roster().remove(1);
+    let car = &sim.vehicles[0];
+    let origin = car.position + car.spec.mount_local("Front1", false);
+    sim.vehicle_weapons[0] = vec![weapon108("Cutting_Laser", 5, 0.5, 4800., "Front1")];
+    let mut shoot = |s: &mut crate::SimSession, pos| {
+        enemy.position = pos;
+        s.vehicle_weapons[0][0].step_cooldown(FIXED_DT);
+        s.effects_rng = 1;
+        s.fire_bot_weapons(0, &enemy, VehicleInput::default(), false);
+    };
+    let aim = origin - Vec3::Y * 0.6;
+    let mut rejected = sim.clone();
+    let mut aligned = wave103_roster().remove(1);
+    aligned.position = aim + Vec3::Z * 100.;
+    rejected.effects_rng = 0x1555_0000;
+    rejected.fire_bot_weapons(0, &aligned, VehicleInput::default(), false);
+    assert_eq!(rejected.effects_rng, 0x7ffe);
+    assert!(rejected.projectiles.is_empty());
+    for delta in [-Vec3::Z, Vec3::Z * 150.01, Vec3::X * 2.76 + Vec3::Z * 100.] {
+        shoot(&mut sim, aim + delta);
+        assert!(sim.projectiles.is_empty());
+    }
+    shoot(&mut sim, aim + Vec3::Z * 150.);
+    let burst = sim.vehicles[0].bot_weapon_bursts[0];
+    assert_eq!(burst.to_bits(), 0x3f00_0393);
+    shoot(&mut sim, aim - Vec3::Z * 20.);
+    assert_eq!(sim.projectiles.len(), 2);
+    assert_eq!(sim.effects_rng, 1);
+    let mut sim = wave107_session();
+    sim.vehicle_weapons[0] = vec![weapon108("Flame_Thrower", 12, 1000., 1200., "Front1")];
+    let car = &sim.vehicles[0];
+    let tip = car.position + car.spec.muzzle_local_for_mount("Front1", false) + Vec3::Z * 14.85
+        - Vec3::Y * 0.3;
+    enemy.position = tip + Vec3::Z * 10.;
+    for speed in [0., 4., 5.] {
+        enemy.velocity = -Vec3::Z * speed;
+        sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+        assert!(sim.projectiles.is_empty());
+        assert_eq!(
+            sim.vehicles[0].bot_weapon_bursts[0],
+            if speed == 5. { 0.9 } else { 0. }
+        );
+    }
+    sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+    assert_eq!(sim.projectiles.len(), 1);
+    println!(
+        "MISSION w122 streams {:08x} {:?}",
+        burst.to_bits(),
+        sim.vehicles[0].bot_weapon_bursts
+    );
+}
+
+#[test]
+fn wave122_missile_lock() {
+    for name in ["IR_Missile", "Radar_Missile"] {
+        let mut sim = wave107_session();
+        let mut enemy = wave103_roster().remove(1);
+        let mut slot = weapon108(name, 10, 0.5, 7500., "Front1");
+        slot.bullet_velocity = 100.;
+        let class = slot.class;
+        sim.vehicle_weapons[0] = vec![slot];
+        sim.vehicles[0].bot_seeker = Some(class);
+        enemy.position.z += 160.;
+        sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+        assert!(sim.projectiles.is_empty());
+        sim.fire_bot_weapons(0, &enemy, Default::default(), true);
+        assert_eq!(sim.projectiles.len(), 1);
+        assert_eq!(sim.projectiles[0].target_vehicle_id, Some(2));
+        println!("MISSION w122 {class:?} {}", sim.vehicle_weapons[0][0].ammo);
+    }
+}

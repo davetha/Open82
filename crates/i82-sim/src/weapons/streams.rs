@@ -9,6 +9,7 @@ pub(crate) struct Emitters {
     pub(super) gun_rng: u32,
     pub(crate) laser_targets: Vec<(u32, Vec3)>,
     jets: Vec<Jet>,
+    flame_sights: Vec<(u32, String, Vec3)>,
     trails: Vec<Trail>,
     paint: Vec<PaintStream>,
 }
@@ -20,6 +21,7 @@ impl Default for Emitters {
             gun_rng: RETAIL_SEED,
             laser_targets: vec![],
             jets: vec![],
+            flame_sights: vec![],
             trails: vec![],
             paint: vec![],
         }
@@ -76,6 +78,31 @@ impl Emitters {
             count += 1;
         }
         count
+    }
+
+    // The retail flame effect is allocated even with the trigger
+    // released (0x101aba57..abafb). Track its idle tip for AI tests.
+    pub(crate) fn flame_tip(&mut self, slot: &WeaponSlot, shooter: &VehicleState) -> Option<Vec3> {
+        let axis = slot.bore(shooter);
+        let origin = shooter.position
+            + shooter.rotation
+                * shooter
+                    .spec
+                    .muzzle_local_for_mount(&slot.mount, slot.turreted);
+        let lead = if slot.turreted { 1.1 } else { 0.85 };
+        let goal = origin + axis * (lead + 14.) - Vec3::Y * 0.3;
+        let sample = self
+            .flame_sights
+            .iter_mut()
+            .find(|(owner, mount, _)| *owner == shooter.id && *mount == slot.mount);
+        if let Some((_, _, tip)) = sample {
+            *tip = (*tip + goal) * 0.5;
+            Some(*tip)
+        } else {
+            self.flame_sights
+                .push((shooter.id, slot.mount.clone(), goal));
+            None
+        }
     }
 
     pub(super) fn jet(

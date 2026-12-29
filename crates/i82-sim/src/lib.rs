@@ -225,6 +225,8 @@ pub(crate) struct RegenRequest {
     sends: u8,
     spawn: Option<usize>,
     pub(crate) from_ped: bool,
+    #[serde(default)]
+    from_wreck: bool,
 }
 
 impl RegenRequest {
@@ -355,6 +357,8 @@ pub struct SimSession {
     pub mp_ai_bots: u8,
     pub mp_ai_difficulty: u8,
     pub mp_is_host: bool,
+    /// Online wreck request without Weapon Fire (settings +0x39).
+    pub mp_auto_respawn: bool,
     pub mission_runtime: Option<MissionRuntime>,
     /// Lost Features classic DLL cheat flags (`0x100f4053`, strictly disabled in online MP).
     pub cheat_god_mode: bool,
@@ -1003,6 +1007,7 @@ impl SimSession {
             mp_ai_bots: 0,
             mp_ai_difficulty: 1,
             mp_is_host: false,
+            mp_auto_respawn: false,
             mission_runtime,
             cheat_god_mode: false,
             cheat_unlimited_ammo: false,
@@ -1173,14 +1178,16 @@ impl SimSession {
         } else {
             mode
         };
-        // B2 + M1: keep teams balanced in CTT (1/2) or Team Kill Fest (1..=team_count), and FFA-hostile (0) otherwise
+        // B2 + M1: keep teams balanced in CTT (1/2), Team Kill Fest or Race (1..=team_count), and FFA-hostile (0) otherwise
         if self.mission_runtime.is_none()
             && self.local_peer_id.is_none()
             && self.remote_vehicle_ids.is_empty()
         {
             let team_n = if effective == GameMode::CaptureTheTrout {
                 2usize
-            } else if effective == GameMode::KillFest && self.match_team_count >= 2 {
+            } else if matches!(effective, GameMode::KillFest | GameMode::Race)
+                && self.match_team_count >= 2
+            {
                 (self.match_team_count as usize).clamp(2, 4)
             } else {
                 0usize
@@ -1221,7 +1228,9 @@ impl SimSession {
         }
         self.mode_runtime.condition_limit = self.match_condition_limit;
         self.mode_runtime.team_count =
-            if self.mode_runtime.mode == GameMode::KillFest && self.match_team_count >= 2 {
+            if matches!(self.mode_runtime.mode, GameMode::KillFest | GameMode::Race)
+                && self.match_team_count >= 2
+            {
                 self.match_team_count.clamp(2, 4)
             } else {
                 0
@@ -1584,7 +1593,7 @@ impl SimSession {
     fn mp_bot_team(&self, id: u32) -> i32 {
         let teams = match self.mode_runtime.mode {
             GameMode::CaptureTheTrout => 2,
-            GameMode::KillFest => i32::from(self.mode_runtime.team_count),
+            GameMode::KillFest | GameMode::Race => i32::from(self.mode_runtime.team_count),
             _ => 0,
         };
         (1..=teams)
@@ -2291,7 +2300,7 @@ impl SimSession {
         self.apply_persisted_match_options();
     }
 
-    /// M1: Configure 2..=4 Team Kill Fest (0 = FFA Kill Fest).
+    /// Configure two to four teams in Kill Fest or Race, or zero for FFA.
     pub fn set_team_count(&mut self, team_count: u8) {
         let next = if team_count >= 2 {
             team_count.clamp(2, 4)
@@ -2302,7 +2311,9 @@ impl SimSession {
             return;
         }
         self.match_team_count = next;
-        if self.mission_runtime.is_none() && self.mode_runtime.mode == GameMode::KillFest {
+        if self.mission_runtime.is_none()
+            && matches!(self.mode_runtime.mode, GameMode::KillFest | GameMode::Race)
+        {
             self.set_game_mode(self.requested_mode);
         } else {
             self.apply_persisted_match_options();
@@ -2428,7 +2439,8 @@ impl SimSession {
                         position: pos,
                         message: "You were gunned down on foot!".to_string(),
                     });
-                    self.pedestrian.health = 100.0;
+                    self.record_kill(p_vid, Some(attacker_id));
+                    self.pedestrian.health = self.pedestrian.max_health;
                     self.respawn_player_vehicle();
                 }
             }
@@ -2460,6 +2472,7 @@ impl SimSession {
                     position: pos,
                     message: "You were roasted in a burning wreck!".to_string(),
                 });
+                self.record_kill(vid, Some(attacker_id));
             }
         }
     }
@@ -2516,6 +2529,31 @@ impl SimSession {
         }
     }
 
+    fn objective_pedestrians(&self) -> Vec<modes::FootActor> {
+        if !matches!(
+            self.mode_runtime.mode,
+            GameMode::CaptureTheTrout | GameMode::HotPotato
+        ) {
+            return Vec::new();
+        }
+        let mut feet = Vec::new();
+        if self.player_control == ControlMode::OnFoot
+            && let Some(car) = self.vehicles.first()
+        {
+            feet.push(modes::FootActor {
+                id: car.id,
+                team: self.pedestrian.driver_team.unwrap_or(car.team),
+                position: self.pedestrian.position,
+            });
+        }
+        feet.extend(self.remote_pedestrians.iter().map(|p| modes::FootActor {
+            id: p.peer_id,
+            team: p.team,
+            position: p.position,
+        }));
+        feet
+    }
+
     fn record_kill(&mut self, victim: u32, attacker: Option<u32>) {
         self.record_kill_for_team(victim, attacker, modes::KillTeams::default());
     }
@@ -2540,11 +2578,15 @@ impl SimSession {
         if let Some(killer) = attacker {
             self.score_solo_cash(victim, killer, &teams);
         }
+        let pedestrians = self.objective_pedestrians();
         self.mode_runtime.record_kill_for_team(
             victim,
             attacker.filter(|&id| id != victim),
             teams,
-            &self.vehicles,
+            modes::Roster {
+                cars: &self.vehicles,
+                pedestrians: &pedestrians,
+            },
             self.simtext.as_ref(),
             &mut self.events,
         );
@@ -2736,6 +2778,12 @@ impl SimSession {
             self.sync_driver_teams();
         } else {
             self.vehicles[idx].team = 0;
+            // 0x100be983..e9a4 hands the attachment to the released PEDO.
+            self.mode_runtime.change_body(
+                self.vehicles[idx].id,
+                self.vehicles[0].id,
+                self.pedestrian.position + Vec3::Y * 2.,
+            );
         }
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
         self.push_feed("Exited vehicle - On foot (.45 Handgun)".to_string());
@@ -3110,6 +3158,12 @@ impl SimSession {
                                     self.vehicles[vi].team = team;
                                 }
                                 self.vehicles[vi].seat_driver(true, None);
+                                let car = &self.vehicles[vi];
+                                self.mode_runtime.change_body(
+                                    self.vehicles[0].id,
+                                    car.id,
+                                    car.objective_position(),
+                                );
                             }
                             self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
                             self.reset_boarding_controls();
@@ -3619,15 +3673,29 @@ impl SimSession {
                 }
                 continue;
             }
+            // 0x100d808b..813e latches the request without a delay.
+            // Host bots have no input bank, so request automatically.
+            if veh.destroyed
+                && self.local_peer_id.is_some()
+                && veh.regen.is_none()
+                && (drives_bot(veh.id)
+                    || (Some(veh.id) == p_vid && (cmd.vehicle.fire || self.mp_auto_respawn)))
+            {
+                veh.regen = Some(RegenRequest {
+                    from_wreck: true,
+                    ..Default::default()
+                });
+            }
             if let Some(request) = &mut veh.regen {
+                let wreck = request.from_wreck;
                 // The actor sound is separate from the structure's entry cue.
-                if !request.from_ped && request.age < 0.4 && request.age + dt >= 0.4 {
+                if !wreck && !request.from_ped && request.age < 0.4 && request.age + dt >= 0.4 {
                     self.events.push(SimEvent::RegenCar {
                         position: veh.position,
                     });
                 }
                 // +0x754 stage 3 drops the old car from the scene at .8 s.
-                veh.mission_hidden = request.from_ped || request.age + dt >= 0.8;
+                veh.mission_hidden = !wreck && (request.from_ped || request.age + dt >= 0.8);
                 living_positions.retain(|&(id, _)| id != veh.id);
                 if let Some(index) = request.advance(
                     dt,
@@ -3650,15 +3718,19 @@ impl SimSession {
                     living_positions.push((veh.id, veh.position));
                     if Some(veh.id) == p_vid {
                         self.pedestrian.health = self.pedestrian.max_health;
-                        self.events
-                            .push(SimEvent::FeedMessage("Vehicle regenerated!".into()));
+                        let message = if wreck {
+                            "Vehicle respawned!"
+                        } else {
+                            "Vehicle regenerated!"
+                        };
+                        self.events.push(SimEvent::FeedMessage(message.into()));
                     }
                 } else if let Some(i) = request.spawn {
                     living_positions.push((veh.id, self.world.spawn_points[i].position));
                 }
                 continue;
             }
-            if veh.destroyed {
+            if veh.destroyed && self.local_peer_id.is_none() {
                 veh.respawn_timer = (veh.respawn_timer - dt).max(0.0);
                 // Open82 wreck timing. 0x100d7fea dispatches chat input,
                 // so it does not establish a retail fire-to-respawn delay.
@@ -4103,6 +4175,18 @@ impl SimSession {
             if self.remote_vehicle_ids.contains(&tid) {
                 continue;
             }
+            if tid == local_vid_for_ped
+                && self.player_control == ControlMode::OnFoot
+                && !respawn_on_foot
+                && self.mission_runtime.is_none()
+                && matches!(
+                    self.mode_runtime.mode,
+                    GameMode::CaptureTheTrout | GameMode::HotPotato
+                )
+            {
+                // Only the parked shell died. The PEDO is still carrying.
+                continue;
+            }
             self.record_kill_for_team(tid, aid, team);
         }
 
@@ -4157,8 +4241,19 @@ impl SimSession {
             self.respawn_player_vehicle();
         }
 
-        self.mode_runtime
-            .step(dt, &self.world, &mut self.vehicles, &mut self.events);
+        let pedestrians = self.objective_pedestrians();
+        let expired = self.mode_runtime.step_with_pedestrians(
+            dt,
+            &self.world,
+            &mut self.vehicles,
+            &pedestrians,
+            &mut self.events,
+        );
+        if expired == Some(local_vid_for_ped) && self.player_control == ControlMode::OnFoot {
+            // Expiry already charged a loss. Do not score a second suicide.
+            self.pedestrian.health = self.pedestrian.max_health;
+            self.respawn_player_vehicle();
+        }
 
         if self.local_peer_id.is_none() && self.mission_runtime.is_some() {
             self.step_mission_runtime(dt, any_keypress);
@@ -4382,14 +4477,14 @@ impl SimSession {
                     .potato
                     .as_ref()
                     .is_some_and(|p| p.carrier_vehicle_id == Some(v.id));
-                let kind = if let Some(tt) = carried_trout_team {
+                let kind = if let Some(tt) = carried_trout_team.filter(|_| v.occupied) {
                     match tt {
                         1 => RadarBlipKind::TroutBlue,
                         2 => RadarBlipKind::TroutRed,
                         3 => RadarBlipKind::TroutGold,
                         _ => RadarBlipKind::TroutGrey,
                     }
-                } else if carrying_potato {
+                } else if carrying_potato && v.occupied {
                     RadarBlipKind::HotPotato
                 } else if !v.occupied {
                     RadarBlipKind::EmptyCar
@@ -7583,8 +7678,12 @@ mod tests {
             "a01.msa should parse 4 retail CheckPoint1..4 path gates"
         );
         let race = a01_sim.mode_runtime.race.as_ref().expect("race runtime");
-        assert_eq!(race.checkpoints.len(), 4);
-        assert!((race.checkpoints[0].x - 2843.146).abs() < 2.0);
+        assert_eq!(race.checkpoints.len(), 5);
+        assert_eq!(race.checkpoints[0], Vec3::new(2800., 35., 1088.));
+        assert_eq!(
+            race.checkpoints[4],
+            Vec3::new(2800.634, 35.883057, 1091.4395)
+        );
 
         // WeaponClass::from_slug round-trips every variant
         for cls in [
@@ -9136,7 +9235,7 @@ mod tests {
             "Dropped trout must arm retail 5.0s return timer"
         );
 
-        // Carrier exiting car also drops trout on next mode tick
+        // A vacant shell without a PEDO successor loses the trout
         let pid = ctt_sim.vehicles[0].id;
         ctt_sim.mode_runtime.trouts[0].carrier_vehicle_id = Some(pid);
         ctt_sim.vehicles[0].occupied = false;
@@ -9145,7 +9244,7 @@ mod tests {
             .step(FIXED_DT, &ctt_sim.world, &mut ctt_sim.vehicles, &mut evs);
         assert_eq!(
             ctt_sim.mode_runtime.trouts[0].carrier_vehicle_id, None,
-            "Exiting car while holding trout must drop it"
+            "A vacant shell cannot carry a trout"
         );
 
         // 3. Race preserves VICTORY banner after crossing final lap checkpoint

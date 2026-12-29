@@ -474,6 +474,7 @@ pub struct SimWorld {
     pub trout_zones: Vec<TroutZone>,
     pub spawn_points: Vec<SpawnPoint>,
     pub race_checkpoints: Vec<Vec3>,
+    pub(crate) race_finish: Option<Vec3>,
     pub user_spawn: Option<SpawnPoint>,
     pub restrictions: i82_formats::ascii::MapWeaponRestrictions,
 }
@@ -1196,6 +1197,13 @@ impl SimWorld {
             team: u.team,
         });
 
+        // a01.slc thread 3785 uses the first point of each path, then
+        // a separate isWithin(USER, racebanner, 10) before each inc.
+        let race_finish = msa
+            .objects
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case("racebanner"))
+            .map(|p| Vec3::from_array(p.position));
         let mut numbered_cps: Vec<(u32, Vec3)> = Vec::new();
         for path in &msa.paths {
             let low = path.name.trim().to_ascii_lowercase();
@@ -1205,11 +1213,17 @@ impl SimWorld {
             let Ok(num) = rest.trim().parse::<u32>() else {
                 continue;
             };
-            let center = path.segments.first().map(|seg| match seg {
+            let anchor = path.segments.first().map(|seg| match seg {
+                i82_formats::ascii::RoadSegment::Straight([a, _])
+                | i82_formats::ascii::RoadSegment::Curved([a, _, _, _])
+                    if race_finish.is_some() =>
+                {
+                    *a
+                }
                 i82_formats::ascii::RoadSegment::Straight([a, b]) => (*a + *b) * 0.5,
                 i82_formats::ascii::RoadSegment::Curved([a, _, _, d]) => (*a + *d) * 0.5,
             });
-            if let Some(pos) = center {
+            if let Some(pos) = anchor {
                 numbered_cps.push((num, pos));
             }
         }
@@ -1296,6 +1310,7 @@ impl SimWorld {
             trout_zones,
             spawn_points,
             race_checkpoints,
+            race_finish,
             user_spawn,
             restrictions: msa.world.restrictions,
         }

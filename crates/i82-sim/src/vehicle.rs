@@ -1081,7 +1081,7 @@ impl VehicleState {
         let Some(req) = self.regen.as_ref() else {
             return 0.0;
         };
-        if req.from_ped {
+        if req.from_ped || req.from_wreck {
             return 0.0;
         }
         if req.age < 0.4 {

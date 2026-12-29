@@ -3505,8 +3505,9 @@ export async function indexGameDir(root) {
       if (handle.kind === "file") {
         if (/\.zfs$/i.test(name)) {
           const archive = await handle.getFile();
+          const zfsPriority = /^addon\//i.test(rel) ? PRIORITY.addon : PRIORITY.zfsMember;
           for (const member of await readZfsDirectory(archive)) {
-            add(member.name, PRIORITY.zfsMember, { archive, offset: member.offset, size: member.size });
+            add(member.name, zfsPriority, { archive, offset: member.offset, size: member.size });
           }
         } else {
           add(name, /^addon\//i.test(rel) ? PRIORITY.addon : PRIORITY.loose, { handle });
