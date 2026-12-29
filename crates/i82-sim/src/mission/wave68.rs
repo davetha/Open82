@@ -281,10 +281,18 @@ fn wave68_mixed_damage_late_join() {
     hit_span(&mut host, 60.);
     assert_eq!(host.world.breakables[0].hp, 90.);
     assert!(host.vehicles[0].grounded && host.vehicles[0].prev_wheel_on_prop == [true; 4]);
+    // The deck supports the tires. Strike a breakaway rail on that same
+    // placement, since rolling over a flat deck is not a chassis impact.
+    for sim in [&mut host, &mut late] {
+        let rail = &mut sim.world.breakables[0];
+        rail.center = SPAN + Vec3::new(0., 1., 2.8);
+        rail.half_extents = Vec3::new(4., 1., 0.2);
+        rail.bounding_radius_xz = 4.1;
+    }
     host.vehicles[0].velocity = Vec3::Z * 6.;
     host.step(FIXED_DT, &PlayerCommand::default());
     let prop = &host.world.breakables[0];
-    assert!(prop.broken && prop.impact_velocity.z > 5.);
+    assert!(prop.broken && prop.impact_velocity.z < -5_000.);
     late.apply_remote_prop_broken(prop.prop_id, prop.impact_velocity);
     late.apply_remote_prop_broken(prop.prop_id, Vec3::ZERO);
     for sim in [&host, &late] {

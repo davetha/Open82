@@ -3633,7 +3633,9 @@ impl SimSession {
             }
         }
 
-        // M2: only simulate AI weapons/droppers/specials for live bots (never for remote MP peers or idle bots in MP!)
+        // 0x10026862 walks weapons at +0x20 only. The five specials
+        // at +0x58 are activated separately by input or replicated state.
+        // Do not synthesize special key presses from AI driving or alarms.
         if (solo_ai || host_ai) && !(self.cheat_freeze_ai && self.local_peer_id.is_none()) {
             for (vi, b_in) in bot_inputs.iter().enumerate() {
                 let vid = self.vehicles[vi].id;
@@ -3664,13 +3666,15 @@ impl SimSession {
                     let locked = bot.bot_lock_progress >= 1.;
                     if let Some(enemy) = nearest_enemy {
                         self.fire_bot_weapons(vi, enemy, *b_in, locked);
-                    }
-
-                    if b_in.use_special
-                        && let Some(index) =
-                            ai::bot_special(&self.vehicles[vi], &self.vehicle_specials[vi])
-                    {
-                        self.activate_special(vi, index, false);
+                    } else if self.vehicles[vi].seeker_powered() {
+                        // The weapon callback still updates idle flame tips
+                        // when there is no controller target this frame.
+                        for slot in &self.vehicle_weapons[vi] {
+                            if slot.class == WeaponClass::Flame {
+                                self.emitters
+                                    .flame_tip(slot, &self.vehicles[vi], &self.world);
+                            }
+                        }
                     }
                 }
             }
@@ -3923,17 +3927,7 @@ impl SimSession {
                     position: veh.position,
                 });
             }
-            if veh.speed_mps > 1.0 {
-                let hit_r = veh.spec.half_width.max(1.2);
-                let impact = veh.velocity;
-                for i in self.world.ram_targets(veh.position, hit_r) {
-                    if let Some(prop) = self.world.break_prop(i, impact, &mut self.events) {
-                        let slow = if prop.is_window { 0.96 } else { 0.92 };
-                        veh.velocity.x *= slow;
-                        veh.velocity.z *= slow;
-                    }
-                }
-            }
+            self.world.drive_through(veh, &mut self.events);
         }
         let mut blasts = Vec::new();
         let gate_revision = self.world.gate_revision;
@@ -11629,7 +11623,7 @@ Springs = 0
     }
 
     #[test]
-    fn wave53_bot_no_point_blank_self_kill_and_regen_seeking() {
+    fn wave53_bot_point_blank_fire_and_regen_seeking() {
         let Some(mut sim) = wave53_bot_strip() else {
             return;
         };
@@ -11640,7 +11634,7 @@ Springs = 0
         let ammo: Vec<_> = sim.vehicle_weapons[1].iter().map(|w| w.ammo).collect();
         sim.vehicles[1].bot_lock_target = Some(1);
         sim.vehicles[1].bot_lock_progress = 1.0;
-        // Force accepted trigger rolls so this still exercises blast safety.
+        // Force accepted rolls. The rocket has no extra minimum blast range.
         sim.ai_gun_rng = 904946;
         let events = sim.step(FIXED_DT, &PlayerCommand::default());
         let fired: Vec<_> = events
@@ -11654,8 +11648,9 @@ Springs = 0
                 _ => None,
             })
             .collect();
-        assert_eq!(fired, [WeaponClass::Slug]);
-        for (slot, before) in sim.vehicle_weapons[1].iter().zip(ammo).take(4) {
+        assert_eq!(fired, [WeaponClass::Rocket, WeaponClass::Slug]);
+        assert_eq!(sim.vehicle_weapons[1][0].ammo, ammo[0] - 1);
+        for (slot, before) in sim.vehicle_weapons[1].iter().zip(ammo).take(4).skip(1) {
             assert_eq!((slot.ammo, slot.cooldown), (before, 0.0));
         }
         let origin = sim.vehicles[1].position;
@@ -11705,7 +11700,7 @@ Springs = 0
     }
 
     #[test]
-    fn wave53_bot_explosive_clearance_lob_and_mines() {
+    fn wave53_bot_rocket_lock_lob_and_mines() {
         let Some(mut sim) = wave53_bot_strip() else {
             return;
         };
@@ -11723,7 +11718,8 @@ Springs = 0
             s.fire_bot_weapons(1, &enemy, fire, true);
             s.projectiles.pop().map(|p| p.class)
         };
-        for name in ["grlfirit", "grlirmis", "grradmis", "gmortar"] {
+        assert_eq!(shoot(&mut sim, "grlfirit", 8.), Some(WeaponClass::Rocket));
+        for name in ["grlirmis", "grradmis", "gmortar"] {
             assert_eq!(shoot(&mut sim, name, 8.0), None);
         }
         sim.world.box_colliders.push(world::SolidBoxCollider {
@@ -11733,11 +11729,22 @@ Springs = 0
             inv_rotation: Quat::IDENTITY,
             bounding_radius_xz: 5.1,
         });
-        for name in ["grlfirit", "grlirmis", "grradmis", "gmortar"] {
+        // Only the USER team has the additional raised gun ray.
+        assert_eq!(shoot(&mut sim, "grlfirit", 36.), Some(WeaponClass::Rocket));
+        sim.vehicles[1].team = sim.vehicles[0].team;
+        assert_eq!(shoot(&mut sim, "grlfirit", 36.), None);
+        sim.vehicles[1].team = 2;
+        for name in ["grlirmis", "grradmis", "gmortar"] {
             assert_eq!(shoot(&mut sim, name, 36.0), None);
         }
-        assert_eq!(shoot(&mut sim, "gmortar", 67.0), None);
-        assert!(sim.events.is_empty());
+        assert_eq!(shoot(&mut sim, "gmortar", 67.0), Some(WeaponClass::Mortar));
+        assert_eq!(
+            sim.events
+                .iter()
+                .filter(|e| matches!(e, SimEvent::WeaponFired { .. }))
+                .count(),
+            3
+        );
         sim.world.box_colliders.clear();
         assert_eq!(shoot(&mut sim, "grlfirit", 36.0), Some(WeaponClass::Rocket));
         assert_eq!(shoot(&mut sim, "gmortar", 22.0), None);
@@ -11751,7 +11758,7 @@ Springs = 0
         teammate.id = 3;
         teammate.position += Vec3::Z * 35.0 + Vec3::X * 4.0;
         sim.vehicles.push(teammate);
-        assert_eq!(shoot(&mut sim, "grlfirit", 36.0), None);
+        assert_eq!(shoot(&mut sim, "grlfirit", 36.0), Some(WeaponClass::Rocket));
         assert_eq!(shoot(&mut sim, "gdmine", -12.0), None);
         assert!(sim.hazards.is_empty());
     }

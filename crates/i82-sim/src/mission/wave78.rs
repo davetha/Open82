@@ -6079,15 +6079,10 @@ fn wave110_ai() {
     sim.vehicle_specials[0] = ["Flare", "Chaff", "NO2", "Fire_X"]
         .map(|id| weapon108(id, 5, 0.15, 0., "Special1"))
         .into();
-    for (fire, index) in [(0., 2), (1., 3)] {
-        sim.vehicles[0].threats.fire_timer = fire;
-        let choice = ai::bot_special(&sim.vehicles[0], &sim.vehicle_specials[0]);
-        assert_eq!(choice, Some(index));
+    for index in [2, 3] {
         sim.activate_special(0, index, false);
-        assert_eq!(
-            ai::bot_special(&sim.vehicles[0], &sim.vehicle_specials[0]),
-            None
-        );
+        sim.activate_special(0, index, false);
+        assert_eq!(sim.vehicle_specials[0][index].ammo, 4);
     }
     // The initial trigger spends both draws. A latched oil stream keeps
     // emitting even after the pursuing car slows below the entry gate.
@@ -6744,7 +6739,8 @@ fn wave114_mortar_sight() {
     let mut ally = wave103_roster().remove(2);
     ally.position = aim;
     sim.vehicles.push(ally);
-    assert!(!shoot(&mut sim, aim, Vec3::ZERO));
+    // 0x101c2d6b accepts the landing point without scanning allies.
+    assert!(shoot(&mut sim, aim, Vec3::ZERO));
     sim.vehicles[1].regen = Some(Default::default());
     assert!(shoot(&mut sim, aim, Vec3::ZERO));
     println!("MISSION w114 mortar {flight} {aim:?}");
@@ -10282,8 +10278,12 @@ fn wave132_controller_fire_and_tip_history() {
     flame.fire_bot_weapons(0, enemy, Default::default(), false);
     assert_eq!(flame.vehicles[0].bot_weapon_bursts, [0.]);
     // A 25 cm move shifts the filtered tip 12.5 cm in 1/80 s.
-    // A stationary target now crosses the sphere in relative motion.
+    // The callback also copied it to history. Shooter motion alone cannot arm.
     flame.vehicles[0].position.z += 0.25;
+    flame.emitters.begin_tick(FIXED_DT);
+    flame.fire_bot_weapons(0, enemy, Default::default(), false);
+    assert_eq!(flame.vehicles[0].bot_weapon_bursts, [0.]);
+    enemy.velocity = -Vec3::Z * 5.;
     flame.emitters.begin_tick(FIXED_DT);
     flame.fire_bot_weapons(0, enemy, Default::default(), false);
     assert_eq!(flame.vehicles[0].bot_weapon_bursts, [0.9]);
@@ -10336,4 +10336,175 @@ fn wave132_blast_and_solid_ram() {
     assert!(losses[1] > 0. && (losses[2] - losses[1] * 3.).abs() <= 1.);
     assert_eq!(losses[3], 12000.);
     println!("DAMAGE w132 blast {impulse:?} ram {losses:?}");
+}
+
+#[test]
+fn wave133_special_inventory() {
+    use crate::{WeaponClass::*, weapons::Projectile};
+    let mut snapshots = Vec::new();
+    for incoming in [RadarMissile, IrMissile] {
+        let mut sim = wave107_session();
+        sim.bots_enabled = true;
+        sim.vehicles[0].position.z += 100.;
+        let mut bot = wave103_roster().remove(1);
+        bot.threats.radar_lock = incoming == RadarMissile;
+        bot.threats.ir_lock = incoming == IrMissile;
+        let mut shot = Projectile::handgun(88, 1, bot.position + Vec3::Z * 50., -Vec3::Z);
+        shot.class = incoming;
+        shot.target_vehicle_id = Some(bot.id);
+        sim.projectiles.push(shot);
+        sim.vehicles.push(bot);
+        sim.vehicle_weapons
+            .push(vec![weapon108("Machine_Gun", 5, 5., 400., "Front1")]);
+        sim.vehicle_specials.push(
+            ["NO2", "Flare", "Fire-X", "Chaff", "SuCCLeR"]
+                .map(|name| weapon108(name, 5, 1., 0., "Internal"))
+                .into(),
+        );
+        sim.ai_gun_rng = 904946;
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert_eq!(sim.vehicle_weapons[1][0].ammo, 4);
+        assert_eq!(sim.vehicles[1].no2_timer, 0.);
+        sim.vehicles[1].threats.fire_timer = 3.;
+        sim.vehicles[1].rotation = Quat::from_rotation_x(std::f32::consts::PI);
+        sim.vehicles[1].overturned = true;
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!(
+            sim.vehicle_specials[1]
+                .iter()
+                .all(|s| s.ammo == 5 && s.cooldown == 0.)
+        );
+        assert!(sim.decoys.is_empty());
+        // The independent input path can still activate all five classes.
+        for i in 0..5 {
+            sim.activate_special(1, i, false);
+            sim.activate_special(1, i, false);
+        }
+        assert!(
+            sim.vehicle_specials[1]
+                .iter()
+                .all(|s| s.ammo == 4 && s.cooldown == 2.5)
+        );
+        assert_eq!(sim.vehicles[1].no2_timer, 5.);
+        assert!(sim.vehicles[1].threats.fire_x_timer > 0.);
+        assert!(sim.vehicles[1].velocity.y < -13.);
+        assert_eq!(
+            sim.decoys.iter().map(|d| d.is_flare).collect::<Vec<_>>(),
+            [true, false]
+        );
+        snapshots.push((
+            incoming,
+            sim.vehicles[1].velocity.y.to_bits(),
+            sim.decoys.len(),
+        ));
+    }
+    println!("MISSION w133 specials {snapshots:?}");
+}
+
+#[test]
+fn wave133_pursuit_mine() {
+    let mut outcomes = Vec::new();
+    for velocity in [Vec3::Z * 7.99, -Vec3::Z * 8., Vec3::X * 8., Vec3::Z * 8.] {
+        let mut sim = wave107_session();
+        sim.vehicle_weapons[0] = vec![weapon108("Mine_Dropper", 20, 1., 7500., "Dropper1")];
+        sim.vehicle_weapons[0][0].class = crate::WeaponClass::DropperMine;
+        sim.vehicles[0].velocity = velocity;
+        let mut enemy = wave103_roster().remove(1);
+        enemy.position.z -= 20.;
+        enemy.velocity = Vec3::Z * 4.;
+        sim.effects_rng = crate::vehicle::RETAIL_SEED;
+        sim.fire_bot_weapons(0, &enemy, Default::default(), false);
+        outcomes.push((sim.hazards.len(), sim.vehicle_weapons[0][0].ammo));
+    }
+    assert_eq!(outcomes, [(0, 20), (0, 20), (1, 19), (1, 19)]);
+    println!("MISSION w133 mines {outcomes:?}");
+}
+
+#[test]
+fn wave133_breakaway_contacts() {
+    let mut impulses = Vec::new();
+    for (window, speed) in [(true, 0.), (true, 0.5), (false, 25.), (true, 25.)] {
+        let mut sim = wave107_session();
+        let car = &mut sim.vehicles[0];
+        car.spec.mass_kg = 1500.;
+        car.spec.cg_local.x = 0.;
+        car.velocity = Vec3::Z * speed;
+        let mut pane = wave120_glass(
+            133,
+            car.position + Vec3::Y + Vec3::Z * (car.spec.bbox_max.z - 0.15),
+        );
+        pane.is_window = window;
+        pane.half_extents = Vec3::new(4., 2., 0.2);
+        pane.hp = 100_000.;
+        sim.world.breakables.push(pane);
+        let before = (car.velocity, car.angular_velocity, car.armor, car.internal);
+        sim.world.drive_through(car, &mut sim.events);
+        sim.world.drive_through(car, &mut sim.events);
+        assert_eq!(
+            before,
+            (car.velocity, car.angular_velocity, car.armor, car.internal)
+        );
+        assert_eq!(sim.events.len(), 1);
+        assert!(sim.world.breakables[0].broken);
+        let j = sim.world.breakables[0].impact_velocity;
+        let expected = if window {
+            1.2 * (speed + 0.15)
+        } else {
+            1.5 * (speed + 0.4)
+        };
+        assert!((j + Vec3::Z * (expected * 1500.)).length() < 0.1, "{j:?}");
+        impulses.push(j.z.to_bits());
+    }
+    let mut sim = wave107_session();
+    let car = &mut sim.vehicles[0];
+    let mut pane = wave120_glass(
+        134,
+        car.position + Vec3::Y + Vec3::Z * (car.spec.bbox_max.z - 0.15),
+    );
+    pane.half_extents = Vec3::new(4., 2., 0.2);
+    sim.world.breakables.push(pane);
+    car.velocity = -Vec3::Z * 0.15;
+    sim.world.drive_through(car, &mut sim.events);
+    car.velocity = Vec3::Z * 25.;
+    car.position.y += 5.;
+    sim.world.drive_through(car, &mut sim.events);
+    assert!(!sim.world.breakables[0].broken && sim.events.is_empty());
+    println!("DAMAGE w133 breakaway {impulses:?}");
+}
+
+#[test]
+fn wave133_solid_face_and_flame() {
+    let mut sim = wave107_session();
+    let car = &sim.vehicles[0];
+    let corners = car.chassis_corners();
+    let front = corners[2].z;
+    let face = Vec3::new(car.position.x, car.position.y, front);
+    sim.world
+        .breakable_boxes
+        .insert(133, vec![super::wave66::wall(face, 4., 0.25)]);
+    let (n, p) = sim
+        .world
+        .structure_contact(133, car.position, &corners, -Vec3::Z)
+        .unwrap();
+    assert_eq!(n, -Vec3::Z);
+    let center = (corners[2] + corners[7]) * 0.5;
+    assert!((p - center.with_z(front - 0.25)).length() < 1e-4);
+    assert!(
+        sim.world
+            .structure_contact(134, car.position, &corners, n)
+            .is_none()
+    );
+    let slot = weapon108("Flame_Thrower", 12, 1000., 1200., "Front1");
+    let tip = slot.muzzle(car, Vec3::Z, &sim.world) + Vec3::Z * 14. - Vec3::Y * 0.3;
+    assert_eq!(sim.emitters.flame_tip(&slot, car, &sim.world), None);
+    let car = &mut sim.vehicles[0];
+    car.position.x += 2.;
+    sim.emitters.begin_tick(FIXED_DT);
+    assert_eq!(sim.emitters.flame_tip(&slot, car, &sim.world), Some(tip));
+    sim.emitters.begin_tick(FIXED_DT);
+    assert_eq!(
+        sim.emitters.flame_tip(&slot, car, &sim.world),
+        Some(tip + Vec3::X)
+    );
+    println!("DAMAGE w133 solid {n:?} {p:?} flame {tip:?}");
 }

@@ -143,7 +143,8 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
         let rt = MissionRuntime::new(script, ObxObjectives::default());
         match source {
             "ram" => {
-                sim.vehicles[0].position = center - Vec3::Y;
+                // Enter the front face instead of spawning inside the prop.
+                sim.vehicles[0].position = center - Vec3::Y - Vec3::Z * 3.6;
                 sim.vehicles[0].velocity = Vec3::Z * 9.;
                 sim.step(FIXED_DT, &PlayerCommand::default());
             }
@@ -168,7 +169,7 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
         assert!(sim.world.breakables[0].broken, "{source}");
         assert_eq!(sim.world.breakables[0].hp, 0.);
         match source {
-            "ram" => assert!(first.z > 8.),
+            "ram" => assert!(first.z < -10_000.),
             "direct" => assert_eq!(first, -Vec3::Z),
             "splash" => assert_eq!(first, Vec3::ZERO),
             "remote" => assert_eq!(first, Vec3::X * 8.),

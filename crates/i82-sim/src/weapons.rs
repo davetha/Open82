@@ -303,6 +303,31 @@ impl WeaponSlot {
         }
     }
 
+    pub(crate) fn muzzle(&self, shooter: &VehicleState, aim_dir: Vec3, world: &SimWorld) -> Vec3 {
+        // Retail V1 (PARITY_AUDIT_WAVE37.md): fire from the chassis's actual `H_WEAPONS` hardpoint
+        // dummy (`GNF`/`GNT`/`GNR`/`GND`) instead of hardcoded 2.8 m offsets (crucial on Semi/Bus/6x6).
+        let hp_local = if self.turreted && shooter.spec.is_hidden() {
+            shooter
+                .spec
+                .clear_muzzle(&self.mount, true, shooter.rotation.inverse() * aim_dir)
+        } else {
+            shooter
+                .spec
+                .muzzle_local_for_mount(&self.mount, self.turreted)
+        };
+        let hp_world = shooter.position + shooter.rotation * hp_local;
+        let barrel_lead = if self.turreted { 1.1 } else { 0.85 };
+        let muzzle = hp_world + aim_dir * barrel_lead;
+        world
+            .bunker_colliders
+            .get(&shooter.id)
+            .map_or(muzzle, |body| body.clear_bunker_muzzle(muzzle, aim_dir))
+    }
+
+    pub(crate) fn mortar_velocity(&self, shooter: &VehicleState, axis: Vec3) -> Vec3 {
+        axis * (self.bullet_velocity * 0.25) + shooter.velocity
+    }
+
     pub(crate) fn mortar_bore(&self, shooter: &VehicleState) -> Vec3 {
         // 0x101c1baa passes the mount unchanged. In gmortar.sbx, composing
         // GMOP11GN and GMOP1_PF (+Z = 0,.510769,.521551) gives 44.402°.
@@ -909,12 +934,6 @@ impl Projectile {
             self.position + self.velocity * dt.min(self.remaining_life.max(0.0))
         }
     }
-
-    pub(crate) fn mortar_prediction(&self, dt: f32, gravity: f32) -> Vec3 {
-        // Closed form of the 80 Hz position-first updates for AI aim.
-        self.position + self.velocity * dt
-            - Vec3::Y * (0.5 * gravity * dt * (dt - crate::FIXED_DT).max(0.))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1336,24 +1355,7 @@ impl Emitters {
             slot.bore(shooter)
         };
 
-        // Retail V1 (PARITY_AUDIT_WAVE37.md): fire from the chassis's actual `H_WEAPONS` hardpoint
-        // dummy (`GNF`/`GNT`/`GNR`/`GND`) instead of hardcoded 2.8 m offsets (crucial on Semi/Bus/6x6).
-        let hp_local = if slot.turreted && shooter.spec.is_hidden() {
-            shooter
-                .spec
-                .clear_muzzle(&slot.mount, true, shooter.rotation.inverse() * aim_dir)
-        } else {
-            shooter
-                .spec
-                .muzzle_local_for_mount(&slot.mount, slot.turreted)
-        };
-        let hp_world = shooter.position + shooter.rotation * hp_local;
-        let barrel_lead = if slot.turreted { 1.1 } else { 0.85 };
-        let muzzle = hp_world + aim_dir * barrel_lead;
-        let muzzle = world
-            .bunker_colliders
-            .get(&shooter.id)
-            .map_or(muzzle, |body| body.clear_bunker_muzzle(muzzle, aim_dir));
+        let muzzle = slot.muzzle(shooter, aim_dir, world);
 
         let mut spawned_proj_id: Option<u64> = None;
         let mut sound_position = muzzle;
@@ -1460,7 +1462,7 @@ impl Emitters {
                 spawned_proj_id = Some(id);
                 // 0x101bc8d4 initializes +0x170 with the launcher's velocity.
                 // 0x101b7707..0x101b775f adds the pitched quarter-speed shot.
-                let vel = aim_dir * (slot.bullet_velocity * 0.25) + shooter.velocity;
+                let vel = slot.mortar_velocity(shooter, aim_dir);
                 let dmg = slot.damage;
                 // Exact DLL 0x10083a40 (X1): shared explosion radius = 0.0025 * damage (7000 -> 17.5 m)
                 let splash = dmg * 0.0025;

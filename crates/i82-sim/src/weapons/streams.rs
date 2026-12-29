@@ -89,31 +89,23 @@ impl Emitters {
         &mut self,
         slot: &WeaponSlot,
         shooter: &VehicleState,
-    ) -> Option<(Vec3, Vec3)> {
+        world: &SimWorld,
+    ) -> Option<Vec3> {
         let axis = slot.bore(shooter);
-        let origin = shooter.position
-            + shooter.rotation
-                * shooter
-                    .spec
-                    .muzzle_local_for_mount(&slot.mount, slot.turreted);
-        let lead = if slot.turreted { 1.1 } else { 0.85 };
-        let goal = origin + axis * (lead + 14.) - Vec3::Y * 0.3;
+        let goal = slot.muzzle(shooter, axis, world) + axis * 14. - Vec3::Y * 0.3;
         let sample = self
             .flame_sights
             .iter_mut()
             .find(|(owner, mount, _, _)| *owner == shooter.id && *mount == slot.mount);
         if let Some((_, _, tip, sampled)) = sample {
-            // 0x101abe55..0x101abf6f uses (+1a8 - +1e4) / frame time.
-            // Sample before copying the new endpoint to history.
+            // The controller reads the last completed effect. The
+            // weapon update (+0x38 at 0x101abc71) supplies the next tip.
             let previous = *tip;
-            *tip = (previous + goal) * 0.5;
-            *sampled = true;
-            let velocity = if self.dt > 0. {
-                (*tip - previous) * self.dt.recip()
-            } else {
-                Vec3::ZERO
-            };
-            Some((*tip, velocity))
+            if !*sampled {
+                *tip = (previous + goal) * 0.5;
+                *sampled = true;
+            }
+            Some(previous)
         } else {
             self.flame_sights
                 .push((shooter.id, slot.mount.clone(), goal, true));
@@ -152,7 +144,15 @@ impl Emitters {
         jet.shot = Some(id);
         // 0x1018546c..0x101859da. Cubic Hermite curve with a smoothed
         // world-space tip. Motion bends the jet without a carrier impulse.
-        jet.tip = (jet.tip + goal) * 0.5;
+        // An AI mount keeps updating while idle. Use that same filtered
+        // endpoint on the first live frame instead of restarting the curve.
+        jet.tip = self
+            .flame_sights
+            .iter()
+            .find(|(owner, mount, _, sampled)| {
+                *sampled && *owner == shooter.id && *mount == slot.mount
+            })
+            .map_or_else(|| (jet.tip + goal) * 0.5, |sight| sight.2);
         let up = shooter.rotation
             * (glam::Quat::from_rotation_y(slot.turret_yaw)
                 * glam::Quat::from_rotation_x(-slot.turret_pitch)

@@ -12841,8 +12841,17 @@ fn queue_wasm_one_shot(
 
 pub(crate) fn debris_launch_velocity(impact_velocity: Vec3) -> Vec3 {
     let len_sq = impact_velocity.length_squared();
-    if len_sq > 4.0 {
-        impact_velocity
+    if len_sq > 10_000.0 {
+        let len = len_sq.sqrt();
+        let speed = (len * (0.8 / 1500.0)).clamp(8.0, 36.0);
+        (impact_velocity / len) * speed + Vec3::Y * 4.0
+    } else if len_sq > 4.0 {
+        let len = len_sq.sqrt();
+        if len > 36.0 {
+            (impact_velocity / len) * 36.0
+        } else {
+            impact_velocity
+        }
     } else if len_sq > 1e-4 {
         impact_velocity.normalize() * 14.0 + Vec3::Y * 4.0
     } else {
@@ -13116,6 +13125,20 @@ mod tests {
 
         let fast_vec = Vec3::new(3.0, 5.0, -18.0);
         assert_eq!(debris_launch_velocity(fast_vec), fast_vec);
+
+        let low_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -270.0));
+        assert!((low_jn.z - (-8.0)).abs() < 1e-4);
+        assert!((low_jn.y - 4.0).abs() < 1e-4);
+
+        let bsp_25ms_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -45_270.0));
+        assert!((bsp_25ms_jn.z - (-45_270.0 * 0.8 / 1500.0)).abs() < 1e-3);
+        assert!((bsp_25ms_jn.y - 4.0).abs() < 1e-4);
+
+        let box_25ms_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -57_150.0));
+        assert!((box_25ms_jn.z - (-57_150.0 * 0.8 / 1500.0)).abs() < 1e-3);
+
+        let huge_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -250_000.0));
+        assert!((huge_jn.z - (-36.0)).abs() < 1e-4);
     }
 
     #[test]

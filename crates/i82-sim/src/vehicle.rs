@@ -1549,6 +1549,12 @@ impl VehicleState {
         }))
     }
 
+    pub(crate) fn chassis_corners(&self) -> [Vec3; 8] {
+        self.spec
+            .scrape_corners()
+            .map(|p| self.position + self.rotation * p)
+    }
+
     pub(crate) fn hull_intersection(&self, from: Vec3, delta: Vec3) -> Option<f32> {
         let inv = self.rotation.inverse();
         let (lo, hi) = crate::world::box_interval(
@@ -3373,9 +3379,16 @@ fn integrate_vehicle(
     v.pitch = pitch;
     v.roll = roll;
 
-    if let Some((hit, contact_pt, prop)) =
+    if let Some((mut hit, mut contact_pt, prop)) =
         resolve_pill_world_collision(v.position, v.rotation, &v.spec, world)
     {
+        if let Some(id) = prop
+            && let Some((normal, point)) =
+                world.structure_contact(id, v.position, &v.chassis_corners(), hit.normal)
+        {
+            hit.normal = normal;
+            contact_pt = point;
+        }
         // Use the CG at the contact pose, before translating the entire
         // body out of penetration. 0x10080480 uses the entire contact
         // offset for point velocity even on the single-body path.

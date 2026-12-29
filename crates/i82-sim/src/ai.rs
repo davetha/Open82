@@ -3,11 +3,11 @@ use glam::Vec3;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use crate::SimSession;
 use crate::modes::{self, AiSkill, ModeRuntime};
 use crate::vehicle::{VehicleInput, VehicleState};
-use crate::weapons::{Projectile, WeaponClass, WeaponSlot};
+use crate::weapons::{WeaponClass, WeaponSlot};
 use crate::world::SimWorld;
-use crate::{SimSession, weapons::fire_weapon_slot};
 
 // Keep turret tracking, seeker acquisition and firing on the same target.
 // An explicit mission attack order takes precedence at both call sites.
@@ -89,22 +89,6 @@ fn tactical_turn(angle: f32, dt: f32) -> f32 {
 
 fn write_turn(bot: &VehicleState, target: f32) -> f32 {
     bot.steer_axis + (target - bot.steer_axis) * 0.5
-}
-
-pub(super) fn bot_special(bot: &VehicleState, slots: &[WeaponSlot]) -> Option<usize> {
-    let class = if bot.threats.fire_timer > 0. {
-        if bot.threats.fire_x_timer > 0. {
-            return None;
-        }
-        WeaponClass::SpecialExtinguisher
-    } else if bot.no2_timer <= 0. {
-        WeaponClass::SpecialNo2
-    } else {
-        return None;
-    };
-    slots
-        .iter()
-        .position(|slot| slot.class == class && slot.ammo > 0 && slot.cooldown <= 0.)
 }
 
 pub(super) use crate::modes::bot_goal as compute_bot_goal;
@@ -459,24 +443,12 @@ pub(super) fn refresh_bot_nav_path(
     bot.bot_path.drain(..reached);
 }
 
-fn lob_time(height: f32, vertical_speed: f32, gravity: f32) -> f32 {
-    if gravity <= 0. {
-        return 0.;
-    }
-    let vertical_speed = vertical_speed + gravity * crate::FIXED_DT * 0.5;
-    (vertical_speed
-        + (vertical_speed * vertical_speed + 2.0 * gravity * height)
-            .max(0.0)
-            .sqrt())
-        / gravity
-}
-
 // Class 11, 0x101c2a50..0x101c2d74. This is a firing decision, not a
 // simulation of the shell. The sight uses a literal 9.8 even on maps
 // with scaled gravity, and flattens only the shell's displacement.
-fn mortar_trigger(shot: &Projectile, enemy: &VehicleState) -> bool {
-    let time = 2. * shot.velocity.y / 9.8;
-    let landing = shot.position + shot.velocity.with_y(0.) * time;
+fn mortar_trigger(origin: Vec3, velocity: Vec3, enemy: &VehicleState) -> bool {
+    let time = 2. * velocity.y / 9.8;
+    let landing = origin + velocity.with_y(0.) * time;
     let target = enemy.position + enemy.velocity * time;
     landing.distance_squared(target) < 64.
 }
@@ -523,7 +495,6 @@ pub(super) fn pace_route(bot: &VehicleState, input: &mut VehicleInput, limit: f3
     if bot.bot_reverse_timer > 0. {
         return;
     }
-    input.use_special = bot.threats.fire_timer > 0.;
     let speed = bot.velocity.with_y(0.).length();
     input.throttle = input.throttle.min(((limit - speed) * 0.5 + 0.2).max(0.));
     if speed > limit + 0.5 {
@@ -748,8 +719,6 @@ pub(super) fn plan_drive(
         steer_is_analog: tactical_dt.is_some(),
         handbrake: hold.is_none() && braking && forward < 0.1 && bot.speed_mps > 12.0,
         fire,
-        use_special: bot.threats.fire_timer > 0.0
-            || (!braking && limit > 25.0 && distance > 60.0 && forward > 0.95),
         ..Default::default()
     }
 }
@@ -841,128 +810,6 @@ pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impac
     }
 }
 
-fn blast_clear(
-    bot: &VehicleState,
-    cars: &[VehicleState],
-    point: Vec3,
-    time: f32,
-    radius: f32,
-) -> bool {
-    cars.iter()
-        .filter(|v| v.is_active() && (v.id == bot.id || (bot.team != 0 && v.team == bot.team)))
-        .all(|v| (v.position + v.velocity * time).distance_squared(point) >= (radius + 6.0).powi(2))
-}
-
-fn safe_explosive(
-    sim: &SimSession,
-    bot: &VehicleState,
-    enemy: &VehicleState,
-    shot: &Projectile,
-) -> bool {
-    let radius = shot.splash_radius;
-    let distance = bot.position.distance(enemy.position);
-    if distance < radius + 6.0 {
-        return false;
-    }
-    if shot.class == WeaponClass::OrbitalUplink {
-        return blast_clear(
-            bot,
-            &sim.vehicles,
-            shot.position.with_y(enemy.position.y),
-            shot.remaining_life,
-            radius,
-        );
-    }
-
-    let mortar = shot.class == WeaponClass::Mortar;
-    let missile = shot.class.requires_lock();
-    let direction = shot.velocity.normalize_or_zero();
-    let target = enemy.position + Vec3::Y * 0.9;
-    let range = target.distance(shot.position);
-    let flight = if mortar {
-        if !mortar_trigger(shot, enemy) {
-            return false;
-        }
-        // Retain the port's safety check on the actual shell trajectory.
-        let t = lob_time(
-            shot.position.y - enemy.position.y,
-            shot.velocity.y,
-            sim.world.gravity,
-        );
-        if t <= 0.0 || t > shot.remaining_life {
-            return false;
-        }
-        t
-    } else {
-        if direction.dot(target - shot.position) < range * 0.85 {
-            return false;
-        }
-        if missile {
-            if sim.decoys.iter().any(|d| {
-                d.is_flare == (shot.class == WeaponClass::IrMissile)
-                    && d.position.distance_squared(shot.position) < 64.0
-            }) {
-                return false;
-            }
-            // Missile starts at 1 m/s and accelerates at half max speed.
-            (2.0 * range / (shot.max_speed * 0.5)).sqrt()
-        } else {
-            range / shot.velocity.length().max(1.0)
-        }
-    };
-    let impact = if mortar {
-        shot.mortar_prediction(flight, sim.world.gravity)
-    } else {
-        target
-    };
-    if !blast_clear(bot, &sim.vehicles, impact, flight, radius) {
-        return false;
-    }
-
-    // Probe the actual launch line, not just the vector to the enemy.
-    // For homing rounds also require a clear route to the lock target.
-    let steps = ((range + if mortar { 15.0 } else { 0.0 }) / 0.55).ceil() as u32;
-    let mut prev = shot.position;
-    for i in 0..steps {
-        let fraction = i as f32 / steps as f32;
-        let time = flight * fraction;
-        let point = if mortar {
-            shot.mortar_prediction(time, sim.world.gravity)
-        } else {
-            shot.position + direction * (range * fraction)
-        };
-        if sim
-            .world
-            .resolve_horizontal_collision(point, 0.45, 0.35)
-            .is_some()
-            || sim.world.ceiling_hit(prev, point).is_some()
-            || point.y
-                <= sim
-                    .world
-                    .sample_ground_below(point, prev.y.max(point.y))
-                    .height
-            || (missile
-                && sim
-                    .world
-                    .resolve_horizontal_collision(shot.position.lerp(target, fraction), 0.45, 0.35)
-                    .is_some())
-        {
-            return false;
-        }
-        if sim.vehicles.iter().any(|v| {
-            v.is_active()
-                && v.id != bot.id
-                && v.id != enemy.id
-                && (v.position + Vec3::Y * 0.9).distance_squared(point)
-                    <= (v.spec.collision_radius + 0.5).powi(2)
-        }) {
-            return false;
-        }
-        prev = point;
-    }
-    true
-}
-
 // 0x101c2530 (mine), 0x101b4c70 (oil/fire), 0x101bbbe0 (paint).
 // Sample in branch order: speed rejects consume nothing, then the ammo
 // draw, then both 80 m spheres, then the distance draw and pursuit lane.
@@ -1010,6 +857,7 @@ fn drop_trigger(
         6. + 8. * (1. - pursuit.dot(fwd).abs())
     };
     let along = pursuit.dot(delta.with_y(0.));
+    // 0x101c2962 accepts pursuit directly, even at zero forward speed.
     // The vertical component is cleared only for the projection. The
     // squared range still includes it (0x101b5056..0x101b50c9).
     along >= 0. && f64::from(d2) - f64::from(along).powi(2) <= f64::from(width).powi(2)
@@ -1931,9 +1779,11 @@ fn laser_burst(
 
 // 0x101abe55..101ac149. Either root in [0,1] arms the next
 // decision, including a jet exiting the sphere from inside it.
-fn flame_crossing(tip: Vec3, velocity: Vec3, enemy: &VehicleState) -> bool {
+fn flame_crossing(tip: Vec3, enemy: &VehicleState) -> bool {
     let delta = tip - enemy.position;
-    let relative = velocity - enemy.velocity;
+    // 0x10185813 copies the filtered tip to history before returning.
+    // Between effect callbacks the two fields are identical.
+    let relative = -enemy.velocity;
     let a = relative.length_squared();
     let b = 2. * delta.dot(relative);
     let c = delta.length_squared() - 25.;
@@ -1999,20 +1849,14 @@ impl SimSession {
                         self.vehicles[vi].bot_weapon_bursts[index] = 0.8;
                     }
                 }
-                if matches!(
-                    slot.class,
-                    WeaponClass::DropperMine | WeaponClass::DropperPopUpMine
+            } else if slot.class == WeaponClass::Mortar {
+                let axis = slot.mortar_bore(bot);
+                if !mortar_trigger(
+                    slot.muzzle(bot, axis, &self.world),
+                    slot.mortar_velocity(bot, axis),
+                    enemy,
                 ) {
-                    let bot = &self.vehicles[vi];
-                    // The sensor is live immediately. The 0.75 s lookahead
-                    // is an AI escape prediction, not an arming delay.
-                    let drop = crate::weapons::drop_mount(bot, slot);
-                    let radius = slot.damage * 0.0025;
-                    if bot.velocity.dot(bot.forward()) <= 0.0
-                        || !blast_clear(bot, &self.vehicles, drop, 0.75, radius)
-                    {
-                        continue;
-                    }
+                    continue;
                 }
             } else if slot.class == WeaponClass::OrbitalUplink {
                 if !uplink_trigger(offset, bot.velocity) {
@@ -2027,9 +1871,9 @@ impl SimSession {
                     self.vehicles[vi].bot_weapon_bursts[index] += duration;
                 }
             } else if slot.class == WeaponClass::Flame {
-                let tip = self.emitters.flame_tip(slot, bot);
+                let tip = self.emitters.flame_tip(slot, bot, &self.world);
                 if bot.bot_weapon_bursts[index] <= 0. {
-                    if tip.is_some_and(|(tip, velocity)| flame_crossing(tip, velocity, enemy)) {
+                    if tip.is_some_and(|tip| flame_crossing(tip, enemy)) {
                         self.vehicles[vi].bot_weapon_bursts[index] = 0.9;
                     }
                     // Both successful paths set the latch, then return false.
@@ -2075,7 +1919,6 @@ impl SimSession {
                     }
                 }
             } else if !slot.class.requires_lock()
-                && slot.class != WeaponClass::Mortar
                 && (!input.fire
                     || offset.length_squared() > slot.max_range * slot.max_range
                     || slot.bore(bot).dot(offset) <= fire_dot * offset.length())
@@ -2084,58 +1927,23 @@ impl SimSession {
             }
             let bot = &self.vehicles[vi];
             // 0x101c29a0..2a46 checks complete lock, with no second
-            // AI difficulty range gate. Keep the launch clearance check.
+            // AI range, blast radius or trajectory veto.
             let slot_locked =
                 locked && bot.bot_seeker == Some(slot.class) && self.bot_can_lock(vi, slot, enemy);
             if slot.class.requires_lock() && !slot_locked {
                 continue;
             }
-            if matches!(
-                slot.class,
-                WeaponClass::Rocket
-                    | WeaponClass::IrMissile
-                    | WeaponClass::RadarMissile
-                    | WeaponClass::Mortar
-                    | WeaponClass::OrbitalUplink
-            ) {
-                // Stage the real projectile so safety checks share the weapon
-                // code's damage, muzzle and launch physics. Commit only safe
-                // shots. A failed check leaves ammo, cooldown and events alone.
-                let mut candidate = slot.clone();
-                let mut shots = Vec::new();
-                let mut events = Vec::new();
-                let mut next = self.next_id;
-                if fire_weapon_slot(
-                    &mut candidate,
-                    bot,
-                    Some(enemy),
-                    slot_locked,
-                    &self.world,
-                    &mut next,
-                    &mut shots,
-                    &mut Vec::new(),
-                    &mut events,
-                ) && let Some(shot) = shots.pop()
-                    && safe_explosive(self, bot, enemy, &shot)
-                {
-                    self.vehicle_weapons[vi][index] = candidate;
-                    self.next_id = next;
-                    self.projectiles.push(shot);
-                    self.events.extend(events);
-                }
-            } else {
-                self.emitters.fire(
-                    &mut self.vehicle_weapons[vi][index],
-                    bot,
-                    Some(enemy),
-                    slot_locked,
-                    &self.world,
-                    &mut self.next_id,
-                    &mut self.projectiles,
-                    &mut self.hazards,
-                    &mut self.events,
-                );
-            }
+            self.emitters.fire(
+                &mut self.vehicle_weapons[vi][index],
+                bot,
+                Some(enemy),
+                slot_locked,
+                &self.world,
+                &mut self.next_id,
+                &mut self.projectiles,
+                &mut self.hazards,
+                &mut self.events,
+            );
         }
     }
 }
@@ -2211,15 +2019,14 @@ mod tests {
             decisions.push((reverse, rng));
         }
         target.position = Vec3::Z * 10.;
-        assert!(!flame_crossing(Vec3::ZERO, target.velocity, &target));
-        assert!(!flame_crossing(Vec3::ZERO, Vec3::Z * 8.99, &target));
-        assert!(flame_crossing(Vec3::ZERO, Vec3::Z * 9., &target));
-        assert!(flame_crossing(target.position, -Vec3::Z, &target));
-        assert!(flame_crossing(
-            target.position + 5. * Vec3::X,
-            Vec3::X,
-            &target
-        ));
+        target.velocity = Vec3::ZERO;
+        assert!(!flame_crossing(Vec3::ZERO, &target));
+        target.velocity = -Vec3::Z * 4.99;
+        assert!(!flame_crossing(Vec3::ZERO, &target));
+        target.velocity = -Vec3::Z * 5.;
+        assert!(flame_crossing(Vec3::ZERO, &target));
+        assert!(flame_crossing(target.position, &target));
+        assert!(flame_crossing(target.position + 5. * Vec3::X, &target));
         println!("MISSION w132 pursuit {decisions:?}");
     }
 

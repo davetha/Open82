@@ -114,12 +114,12 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
                 .dot(sim.vehicles[0].rotation * Vec3::Z);
             // Reverse gently onto the open road behind the player so Back1 aligns dead-center
             // with SSS1 without nosing into the parked vehicles ahead of spawn.
-            if d < 120.0 && d > 20.0 && rear_dot < 0.9992 {
+            if d < 150.0 && d > 20.0 && rear_dot < 0.9992 {
                 if speed_fwd > -5.0 {
                     cmd.vehicle.brake = 0.55;
                 }
                 cmd.vehicle.steer_is_analog = true;
-                cmd.vehicle.steer = (-lateral * 2.).clamp(-0.75, 0.75);
+                cmd.vehicle.steer = (-lateral * 1.5).clamp(-0.75, 0.75);
             } else {
                 cmd.vehicle.handbrake = true;
             }

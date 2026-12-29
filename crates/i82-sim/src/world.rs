@@ -1,3 +1,4 @@
+mod contacts;
 mod surfaces;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -459,6 +460,7 @@ pub struct SimWorld {
     prop_audio: HashMap<u32, String>,
     box_props: Vec<u32>,
     probe_excluded: Vec<bool>,
+    bsp_breakaways: Vec<bool>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
     pub level_name: String,
@@ -814,6 +816,7 @@ impl SimWorld {
         let mut box_props = Vec::new();
         let mut box_colliders = Vec::new();
         let mut probe_excluded = vec![false; msa.objects.len()];
+        let mut bsp_breakaways = vec![false; msa.objects.len()];
         let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
         let mut bunker_colliders = BTreeMap::new();
@@ -954,6 +957,7 @@ impl SimWorld {
             }
 
             if stf_def.window || stf_def.breakaway {
+                bsp_breakaways[placement_idx] = stf_def.bsp_collision;
                 let (boxes, _, _, _, _) =
                     extract_mesh_tris_and_coll_boxes(&model, &[], pos, rot, false, false);
                 let mut min_p = Vec3::splat(f32::INFINITY);
@@ -1303,6 +1307,7 @@ impl SimWorld {
         Self {
             prop_audio,
             probe_excluded,
+            bsp_breakaways,
             box_props,
             entity_audio,
             texture_materials,
@@ -2358,7 +2363,7 @@ impl SimWorld {
         Some(prop)
     }
 
-    pub(crate) fn ram_targets(&self, pos: Vec3, radius: f32) -> Vec<usize> {
+    fn ram_targets(&self, pos: Vec3, radius: f32) -> Vec<usize> {
         self.breakables
             .iter()
             .enumerate()

@@ -1809,7 +1809,6 @@ pub fn compute_bot_input_with_skill(
         steer,
         handbrake: forward_dot < 0.1 && bot.speed_mps > 12.0,
         fire: should_fire,
-        use_special: bot.threats.fire_timer > 0.0 || (dist > 60.0 && forward_dot > 0.95),
         toggle_engine: false,
         ..Default::default()
     }
