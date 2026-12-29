@@ -5082,10 +5082,15 @@ function formatKeyCodeLabel(code) {
   return String(code || "")
     .replace(/^Key/, "")
     .replace(/^Arrow/, "Arrow ")
+    .replace(/^Numpad/, "Num ")
     .replace("ShiftLeft", "L-Shift")
     .replace("ShiftRight", "R-Shift")
     .replace("ControlLeft", "L-Ctrl")
-    .replace("ControlRight", "R-Ctrl");
+    .replace("ControlRight", "R-Ctrl")
+    .replace("AltLeft", "L-Alt")
+    .replace("AltRight", "R-Alt")
+    .replace("BracketLeft", "[")
+    .replace("BracketRight", "]");
 }
 
 function renderKeyConfigTable() {

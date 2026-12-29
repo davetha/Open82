@@ -224,6 +224,22 @@ impl WeaponClass {
         matches!(self, Self::IrMissile | Self::RadarMissile)
     }
 
+    // Inventory +0x220. This key is independent of the weapon's firing
+    // class and mount. -1 in the common constructor means no group.
+    fn link_group(self) -> Option<u8> {
+        Some(match self {
+            Self::Slug | Self::Cannon => 0,
+            Self::Rocket => 1,
+            Self::IrMissile => 2,
+            Self::RadarMissile => 3,
+            Self::KarpoonChip | Self::KarpoonHavik | Self::KarpoonMagma => 4,
+            Self::Mortar => 6,
+            Self::Flame => 7,
+            Self::Laser => 8,
+            _ => return None,
+        })
+    }
+
     // The three attachment callbacks and the two sprayers never dispatch
     // ordinary contact damage, even if a definition lists a damage value.
     pub(crate) fn contact_damage(self, amount: f32) -> f32 {
@@ -286,6 +302,87 @@ pub struct WeaponSlot {
     #[serde(default)]
     pub recharge_accum: f32,
     pub firing_sound: String,
+}
+
+// 0x101cad50 compares +0x220 only for mount codes 0, 1 and 2.
+// The selected weapon always counts, including rear and ungrouped slots.
+pub fn linked_weapon_mask(slots: &[WeaponSlot], selected: usize, linked: bool) -> u8 {
+    let Some(slot) = slots.get(selected).filter(|_| selected < 6) else {
+        return 0;
+    };
+    let mut mask = 1 << selected;
+    if linked && let Some(group) = slot.front_group() {
+        for (i, other) in slots.iter().take(6).enumerate() {
+            if other.front_group() == Some(group) {
+                mask |= 1 << i;
+            }
+        }
+    }
+    mask
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WeaponSelection {
+    pub(crate) selected: usize,
+    pub(crate) linked: bool,
+    empty_time: f32,
+}
+
+impl Default for WeaponSelection {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            linked: true,
+            empty_time: 0.,
+        }
+    }
+}
+
+impl WeaponSelection {
+    // 0x101cb4c0 skips every member of the current group. Only manual
+    // cycling may fall back to the first unloaded alternative.
+    fn cycle(&mut self, slots: &[WeaponSlot], manual: bool) {
+        let mask = linked_weapon_mask(slots, self.selected, self.linked);
+        let mut first = None;
+        for offset in 1..slots.len() {
+            let i = (self.selected + offset) % slots.len();
+            if mask & (1 << i) != 0 {
+                continue;
+            }
+            if slots[i].loaded() {
+                self.selected = i;
+                return;
+            }
+            first.get_or_insert(i);
+        }
+        if manual && let Some(i) = first {
+            self.selected = i;
+        }
+    }
+
+    pub(crate) fn update(&mut self, slots: &[WeaponSlot], manual: bool, toggle: bool, dt: f32) {
+        let slots = &slots[..slots.len().min(6)];
+        self.selected %= slots.len().max(1);
+        if manual {
+            self.cycle(slots, true);
+        }
+        self.linked ^= toggle;
+        let mask = linked_weapon_mask(slots, self.selected, self.linked);
+        if mask == 0
+            || slots
+                .iter()
+                .enumerate()
+                .any(|(i, w)| mask & (1 << i) != 0 && w.loaded())
+        {
+            self.empty_time = 0.;
+        } else {
+            self.empty_time += dt;
+            if self.empty_time > 0.8 {
+                self.cycle(slots, false);
+                self.empty_time = 0.;
+            }
+        }
+    }
 }
 
 // Keep the public HUD/loadout vector compact. Physical indices are stable
@@ -386,6 +483,23 @@ impl SpecialBanks {
 impl WeaponSlot {
     /// 0x101c4fed..0x101c5010 checks elapsed time per special, ignoring Fire_Rate.
     pub(crate) const SPECIAL_LOCKOUT: f32 = 2.5;
+
+    fn front_group(&self) -> Option<u8> {
+        let mount = crate::mount_group(&self.mount).trim_end_matches(|c: char| c.is_ascii_digit());
+        if ["Front", "Top", "Top_Turret"]
+            .iter()
+            .any(|m| mount.eq_ignore_ascii_case(m))
+        {
+            self.class.link_group()
+        } else {
+            None
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.max_ammo > 0
+            && (self.ammo > 0 || (self.class == WeaponClass::Flame && self.recharge_accum > 0.))
+    }
 
     fn rear_mount(&self) -> bool {
         let mount = self.mount.to_ascii_lowercase();
@@ -589,12 +703,12 @@ impl WeaponSlot {
     }
 
     pub(crate) fn shielded(&self, target: &VehicleState) -> bool {
-        target.threats.magma_beacon_timer <= 0.
-            && match self.class {
-                WeaponClass::IrMissile => target.spec.shields.heat_shield,
-                WeaponClass::RadarMissile => target.spec.shields.radar_shield,
-                _ => false,
-            }
+        // 0x100b69e0 reads the shield bits even with MaGMA attached.
+        match self.class {
+            WeaponClass::IrMissile => target.spec.shields.heat_shield,
+            WeaponClass::RadarMissile => target.spec.shields.radar_shield,
+            _ => false,
+        }
     }
 
     pub(crate) fn seeker(&self) -> Option<(WeaponClass, bool)> {
@@ -858,7 +972,7 @@ impl WeaponCatalog {
         vdf: &VehicleDef,
         ensure_starter_kit: bool,
     ) -> (Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
-        let mut weapons = Vec::new();
+        let mut weapons: Vec<WeaponSlot> = Vec::new();
         let mut specials = Vec::new();
         let mut contact_bonus = 0.0_f32;
 
@@ -875,7 +989,17 @@ impl WeaponCatalog {
                     WeaponClass::ContactCutters => contact_bonus += slot.damage,
                     c if c.is_special() => specials.push(slot),
                     WeaponClass::Shield => {}
-                    _ => weapons.push(slot),
+                    // 0x101cbd00 inserts after the LAST matching group,
+                    // including rear members even though they cannot link.
+                    _ if weapons.len() < 6 => {
+                        let after = slot.class.link_group().and_then(|group| {
+                            weapons
+                                .iter()
+                                .rposition(|w| w.class.link_group() == Some(group))
+                        });
+                        weapons.insert(after.map_or(weapons.len(), |i| i + 1), slot);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1708,7 +1832,14 @@ impl Emitters {
                 let life = FlightState::lifetime(slot.max_range, max_speed);
                 let homing_target = target
                     .filter(|t| {
-                        locked && slot.class.requires_lock() && t.is_active() && !slot.shielded(t)
+                        // 0x100b6a30 passes the acquisition flags to +98/+9c.
+                        // The AI validator can admit a stopped target, but launch
+                        // still needs ignition unless a MaGMA field overrides it.
+                        locked
+                            && slot.class.requires_lock()
+                            && t.is_active()
+                            && (t.threats.magma_beacon_timer > 0.
+                                || (t.engine_running && !slot.shielded(t)))
                     })
                     .map(|t| t.id);
                 // The launch transform uses local +X. VehicleState::right is -X.
@@ -1978,7 +2109,6 @@ pub(crate) fn guide_missile(
     dt: f32,
     vehicles: &mut [VehicleState],
     decoys: &[crate::CountermeasureDecoy],
-    events: &mut Vec<SimEvent>,
 ) -> bool {
     let speed = shot
         .flight
@@ -2084,16 +2214,15 @@ pub(crate) fn guide_missile(
                 shot.target_vehicle_id = Some(host);
             }
             Field::Vehicle(id) => {
-                let v = vehicles.iter_mut().find(|v| v.id == id)?;
-                let shield = match shot.class {
-                    WeaponClass::IrMissile if v.spec.shields.heat_shield => Some(1),
-                    WeaponClass::RadarMissile if v.spec.shields.radar_shield => Some(0),
-                    _ => None,
+                let v = vehicles.iter().find(|v| v.id == id)?;
+                let blocked = if flare {
+                    v.spec.shields.heat_shield
+                } else {
+                    v.spec.shields.radar_shield
                 };
-                if let Some(index) = shield
-                    && v.threats.magma_beacon_timer <= 0.
-                {
-                    deflect(v, index, events);
+                // The in-flight callback drops the pointer silently. The
+                // USER warning panel, not homing failure, flashes shields.
+                if blocked && v.threats.magma_beacon_timer <= 0. {
                     return None;
                 }
                 shot.target_vehicle_id = Some(id);
@@ -2365,8 +2494,8 @@ pub(crate) fn step_with_decoys(
             environment.finish_shot(proj, None, events, first);
             return false;
         }
-        let burst = expired
-            || (proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys, events));
+        let burst =
+            expired || (proj.class.requires_lock() && guide_missile(proj, dt, vehicles, decoys));
         let mut start = proj.position;
         let mut end = proj.position;
         let mut prop = None;
@@ -2736,6 +2865,20 @@ fn deflect(veh: &mut VehicleState, index: usize, events: &mut Vec<SimEvent>) {
         });
     }
     veh.trigger_shield_flash(index);
+}
+
+// 0x101421d0 takes the highest warning per channel. Only warning 1
+// (acquisition) tests the shield at 0x1014184a. Incoming rounds use 2.
+pub(crate) fn seeker_warnings(car: &mut VehicleState, levels: [u8; 2], events: &mut Vec<SimEvent>) {
+    let [radar, heat] = levels;
+    car.threats.radar_lock = radar != 0;
+    car.threats.ir_lock = heat != 0;
+    if radar == 1 && car.spec.shields.radar_shield {
+        deflect(car, 0, events);
+    }
+    if heat == 1 && car.spec.shields.heat_shield {
+        deflect(car, 1, events);
+    }
 }
 
 // Peer packets carry the authoritative damage amount, but the receiver

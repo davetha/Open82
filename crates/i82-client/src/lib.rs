@@ -3551,11 +3551,11 @@ pub fn step_simulation_system(
         sim_res.cam_mode = CameraMode::Hood;
     }
     // Retail 0x100c2d40 instant Look Left (+90 deg), Right (-90 deg), Back (180 deg) snap
-    sim_res.look_yaw_offset = if keys.pressed(KeyCode::KeyV) || keys.pressed(KeyCode::Numpad2) {
+    sim_res.look_yaw_offset = if keys.pressed(KeyCode::KeyV) {
         std::f32::consts::PI
-    } else if keys.pressed(KeyCode::BracketLeft) || keys.pressed(KeyCode::Numpad4) {
+    } else if keys.pressed(KeyCode::BracketLeft) {
         std::f32::consts::FRAC_PI_2
-    } else if keys.pressed(KeyCode::BracketRight) || keys.pressed(KeyCode::Numpad6) {
+    } else if keys.pressed(KeyCode::BracketRight) {
         -std::f32::consts::FRAC_PI_2
     } else {
         0.0
@@ -3735,6 +3735,7 @@ pub fn step_simulation_system(
             cmd.cycle_target_friendly = keys.just_pressed(KeyCode::KeyY);
             cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
             cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
+            cmd.target_view = sim_res.cam_mode == CameraMode::Target;
             for (slot_i, kc) in [
                 KeyCode::Digit1,
                 KeyCode::Digit2,
@@ -3747,7 +3748,7 @@ pub fn step_simulation_system(
             .enumerate()
             {
                 if keys.pressed(kc) {
-                    cmd.fire_hardpoint = Some(slot_i);
+                    cmd.fire_hardpoints |= 1u8 << slot_i;
                 }
             }
             for (spec_i, kc) in [
@@ -3884,6 +3885,12 @@ pub fn step_simulation_system(
         }
         let was_driving = sim_res.session.player_control != ControlMode::OnFoot;
         let evs = sim_res.session.step(FIXED_DT, &sub_cmd);
+        if sim_res.session.target_view_expired {
+            sim_res.session.target_view_expired = false;
+            if sim_res.cam_mode == CameraMode::Target {
+                sim_res.cam_mode = CameraMode::Chase;
+            }
+        }
         {
             let sim_mut = &mut *sim_res;
             if let Some(rt) = sim_mut.session.mission_runtime.as_mut() {
@@ -4716,7 +4723,7 @@ pub fn step_simulation_system(
         }
     }
 
-    let active_weapon_loop_wav: Option<String> = if cmd.vehicle.fire
+    let active_weapon_loop_wav: Option<String> = if (cmd.vehicle.fire || cmd.fire_hardpoints != 0)
         && sim_res.session.player_control != ControlMode::OnFoot
         && let Some(pidx) = sim_res.session.player_vehicle_index()
         && !sim_res.session.vehicles[pidx].destroyed
@@ -4732,13 +4739,16 @@ pub fn step_simulation_system(
             }
             None
         };
-        slots.get(sel).and_then(pick_loop).or_else(|| {
-            if sim_res.session.weapons_grouped {
-                slots.iter().find_map(pick_loop)
-            } else {
-                None
-            }
-        })
+        let active_mask = (if cmd.vehicle.fire {
+            i82_sim::weapons::linked_weapon_mask(slots, sel, sim_res.session.weapons_grouped)
+        } else {
+            0
+        }) | cmd.fire_hardpoints;
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx < 8 && (active_mask & (1u8 << idx)) != 0)
+            .find_map(|(_, w)| pick_loop(w))
     } else {
         None
     };
@@ -6972,13 +6982,18 @@ pub fn sync_cockpit_lamps_system(
         let snap = sim.hud_snapshot();
 
         if !wpn_panel_q.is_empty() {
+            let linked_mask = i82_sim::weapons::linked_weapon_mask(
+                &snap.weapons,
+                snap.selected_weapon,
+                snap.weapons_grouped,
+            );
             let mut sig: u64 = (snap.selected_weapon as u64)
                 | ((snap.selected_special as u64) << 8)
-                | ((snap.weapons_grouped as u64) << 16);
+                | ((linked_mask as u64) << 16);
             let mut w_rows: Vec<(u8, bool, f32)> = Vec::new();
             for (idx, w) in snap.weapons.iter().take(6).enumerate() {
                 let k = retail_weapon_icon_slot(w);
-                let sel = snap.weapons_grouped || idx == snap.selected_weapon;
+                let sel = idx == snap.selected_weapon || (linked_mask & (1u8 << idx)) != 0;
                 let af = w.ammo_fraction();
                 sig = sig
                     .wrapping_mul(31)

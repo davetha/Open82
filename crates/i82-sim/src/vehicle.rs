@@ -1065,6 +1065,10 @@ pub struct VehicleState {
     pub no2_timer: f32,
     #[serde(default)]
     pub(crate) special_banks: crate::weapons::SpecialBanks,
+    #[serde(default)]
+    pub(crate) weapon_selection: crate::weapons::WeaponSelection,
+    #[serde(skip)]
+    pub(crate) target_age: f32,
     pub skidding: bool,
     #[serde(skip)]
     pub tire_audio: TireAudio,
@@ -1375,6 +1379,8 @@ impl VehicleState {
             headlights_on: false,
             no2_timer: 0.0,
             special_banks: Default::default(),
+            weapon_selection: Default::default(),
+            target_age: 3.,
             skidding: false,
             tire_audio: TireAudio::default(),
             surface_index: 1,

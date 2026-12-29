@@ -4063,24 +4063,16 @@ fn wave105_shields() {
         let mut missile = shot(pos - 20. * Vec3::Z, Vec3::Z, class, 500.);
         missile.target_vehicle_id = Some(car.id);
         car.threats.magma_beacon_timer = 0.;
-        weapons::guide_missile(
-            &mut missile,
-            FIXED_DT,
-            std::slice::from_mut(&mut car),
-            &[],
-            &mut events,
-        );
+        weapons::guide_missile(&mut missile, FIXED_DT, std::slice::from_mut(&mut car), &[]);
         assert_eq!(missile.target_vehicle_id, None);
+        assert_eq!(car.shield_flash_timers[index], 0.);
+        let mut levels = [0; 2];
+        levels[index] = 1;
+        weapons::seeker_warnings(&mut car, levels, &mut events);
         assert_eq!(car.shield_flash_timers[index], 2.5);
         weapons::apply_weapon_status_effect(KarpoonMagma, false, &mut car, &mut events);
         assert_eq!(car.threats.magma_beacon_timer, 8.);
-        weapons::guide_missile(
-            &mut missile,
-            FIXED_DT,
-            std::slice::from_mut(&mut car),
-            &[],
-            &mut events,
-        );
+        weapons::guide_missile(&mut missile, FIXED_DT, std::slice::from_mut(&mut car), &[]);
         assert_eq!(missile.target_vehicle_id, Some(car.id));
     }
     car.spec.shields.surge_shield = false;
@@ -6628,7 +6620,7 @@ fn wave114_magma_identity() {
         ));
         let p = &mut sim.projectiles[0];
         let guide = |p: &mut crate::weapons::Projectile, cars: &mut [VehicleState]| {
-            guide_missile(p, FIXED_DT, cars, &[], &mut Vec::new())
+            guide_missile(p, FIXED_DT, cars, &[])
         };
         p.position = center;
         cars[1].position = center + Vec3::Z * 7.;
@@ -7142,7 +7134,7 @@ fn wave115_same_car_fields() {
         car.tick_magma(4.);
         assert_eq!(car.beacons().count(), 2);
         let guide = |p: &mut crate::weapons::Projectile, car: &mut VehicleState| {
-            guide_missile(p, FIXED_DT, std::slice::from_mut(car), &[], &mut Vec::new())
+            guide_missile(p, FIXED_DT, std::slice::from_mut(car), &[])
         };
         assert!(!guide(p, car));
         assert!(guide(&mut p.clone(), car));
@@ -8601,7 +8593,7 @@ fn wave124_countermeasure_references() {
         shot.velocity = Vec3::Z;
         shot.remaining_life = 5.;
         let guide = |sim: &mut crate::SimSession, p: &mut Projectile| {
-            guide_missile(p, 0., &mut sim.vehicles, &sim.decoys, &mut sim.events)
+            guide_missile(p, 0., &mut sim.vehicles, &sim.decoys)
         };
         sim.spawn_remote_decoy(1, !flare, origin + Vec3::Z, Vec3::ZERO);
         sim.spawn_remote_decoy(1, flare, origin + Vec3::Z * 151., Vec3::ZERO);
@@ -8991,7 +8983,7 @@ fn wave125_field_order() {
             p.flight =
                 FlightState::launch(p.class, origin, Vec3::Z, Vec3::X, p.velocity, &sim.world);
             let guide = |sim: &mut crate::SimSession, p: &mut Projectile| {
-                guide_missile(p, FIXED_DT, &mut sim.vehicles, &sim.decoys, &mut sim.events)
+                guide_missile(p, FIXED_DT, &mut sim.vehicles, &sim.decoys)
             };
             let magnet = origin - Vec3::Z * 300.;
             sim.vehicles[0].position = magnet;
@@ -9440,7 +9432,7 @@ fn wave127_wreck_seekers() {
         let mut p = super::wave67::shot(car.position - Vec3::Z * 30., Vec3::Z, class, 100.);
         p.target_vehicle_id = Some(car.id);
         let guide = |p: &mut crate::weapons::Projectile, car: &mut VehicleState| {
-            guide_missile(p, FIXED_DT, std::slice::from_mut(car), &[], &mut vec![])
+            guide_missile(p, FIXED_DT, std::slice::from_mut(car), &[])
         };
         car.destroy();
         assert!(!guide(&mut p, &mut car));
@@ -10705,4 +10697,223 @@ fn wave134_damage_routes() {
     }
     assert!(results.iter().all(|r| *r == results[0]));
     println!("DAMAGE w134 six directions {results:?}");
+}
+
+#[test]
+fn wave135_inventory() {
+    use crate::{WeaponClass::*, weapons::linked_weapon_mask};
+    let Some(retail) = crate::tests::load_test_session_mode("t03", crate::GameMode::Scored, false)
+    else {
+        return;
+    };
+    // a02car.vdf with passive and out-of-group entries interleaved.
+    let mut text =
+        String::from("Vehicle_Object\nVehicle_Data {\nChassis = cfwagonn.cdf\nWeapons {\n");
+    for (mount, name) in [
+        ("Bumper", "Carbide_Cutters"),
+        ("Front", "Light_Machine_Gun"),
+        ("Front", "Light_Machine_Gun"),
+        ("Top", "Rocket_Launcher"),
+        ("Top_Turret", "Turreted_Cannon"),
+        ("Dropper1", "Mine_Dropper"),
+        ("Back2", "Heavy_Machine_Gun"),
+        ("Bumper", "Structo_Bumper"),
+    ] {
+        text.push_str(&format!("{mount} {{\nName = {name}\n}}\n"));
+    }
+    text.push_str("}\nShields {\nIntSpace1 {\nName = Energy_Shielding\n}\n}\n}");
+    let def = i82_formats::ascii::parse_vdf(&text).unwrap();
+    let (slots, _, damage) = retail.catalog.build_loadout(&def, false);
+    assert!(damage > 0.);
+    let order: Vec<_> = slots.iter().map(|w| w.class).collect();
+    assert_eq!(order, [Slug, Slug, Cannon, Slug, Rocket, DropperMine]);
+    assert_eq!(linked_weapon_mask(&slots, 2, true), 7);
+    assert_eq!(linked_weapon_mask(&slots, 3, true), 8);
+    assert_eq!(linked_weapon_mask(&slots, 1, false), 2);
+    let mut sim = wave107_session();
+    sim.vehicle_weapons[0] = slots;
+    let before: Vec<_> = sim.vehicle_weapons[0].iter().map(|w| w.ammo).collect();
+    let mut cmd = PlayerCommand {
+        fire_hardpoint: Some(4),
+        fire_hardpoints: 0b1110_0001,
+        ..Default::default()
+    };
+    cmd.vehicle.fire = true;
+    sim.step(FIXED_DT, &cmd);
+    let spent: Vec<_> = sim.vehicle_weapons[0]
+        .iter()
+        .zip(before)
+        .map(|(w, n)| n - w.ammo)
+        .collect();
+    assert_eq!(spent, [1, 1, 1, 0, 1, 1]);
+    assert_eq!(sim.selected_weapon, 0);
+    sim.step(
+        FIXED_DT,
+        &PlayerCommand {
+            cycle_weapon: true,
+            toggle_group_weapons: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sim.selected_weapon, 3);
+    assert!(!sim.weapons_grouped);
+    println!(
+        "MISSION w135 inventory {order:?} {spent:?} {}",
+        sim.selected_weapon
+    );
+}
+
+#[test]
+fn wave135_empty_group() {
+    use crate::weapons::{WeaponSelection, linked_weapon_mask};
+    let mut slots = vec![
+        weapon108("CHIP_Launcher", 2, 1., 0., "Front"),
+        weapon108("HaVIK_Launcher", 2, 1., 0., "Top"),
+        weapon108("MaGMA_Launcher", 2, 1., 0., "Top"),
+        weapon108("Rocket_Launcher", 2, 1., 0., "Front"),
+        weapon108("Mortar", 2, 1., 0., "Top"),
+    ];
+    let mut state = WeaponSelection::default();
+    assert_eq!(linked_weapon_mask(&slots, 0, true), 7);
+    for i in [0, 1, 3] {
+        slots[i].ammo = 0;
+    }
+    state.update(&slots, false, false, 1.);
+    assert_eq!(state.selected, 0);
+    slots[2].ammo = 0;
+    state.update(&slots, false, false, 0.8);
+    assert_eq!(state.selected, 0);
+    state.update(&slots, false, false, FIXED_DT);
+    assert_eq!(state.selected, 4);
+    state.update(&slots, true, false, 0.);
+    assert_eq!(state.selected, 0);
+    slots[4].ammo = 0;
+    state.update(&slots, false, false, 1.);
+    assert_eq!(state.selected, 0);
+    state.update(&slots, true, false, 0.);
+    assert_eq!(state.selected, 3);
+    state.update(&slots, true, true, 0.);
+    assert_eq!(state.selected, 4);
+    state.update(&slots, true, false, 0.);
+    state.update(&slots, true, false, 0.);
+    assert_eq!(state.selected, 1);
+    println!("MISSION w135 empty {} {}", state.selected, state.linked);
+}
+
+#[test]
+fn wave135_targets() {
+    let mut sim = wave107_session();
+    sim.vehicles = wave103_roster();
+    sim.vehicles[1].position.z += 150.;
+    sim.vehicles[2].position.z += 10.;
+    sim.vehicles[3].position.z += 60.;
+    sim.vehicle_weapons[0] = vec![weapon108("Radar_Missile", 5, 1., 500., "Front")];
+    sim.auto_target(FIXED_DT, false);
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(4));
+    sim.update_target_lock(1.);
+    sim.cycle_target(Some(false));
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(2));
+    assert_eq!(sim.target_lock.lock_progress, 0.);
+    sim.update_target_lock(1.);
+    sim.vehicles[3].mission_hidden = true;
+    sim.cycle_target(Some(false));
+    assert_eq!(sim.target_lock.lock_progress, 0.5);
+    sim.cycle_target(Some(true));
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(3));
+    sim.vehicles[1].engine_running = false;
+    sim.cycle_target(Some(false));
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(3));
+    sim.vehicles[2].destroyed = true;
+    sim.update_target_lock(FIXED_DT);
+    assert_eq!(sim.target_lock.targeted_vehicle_id, None);
+    sim.target_idle = 0.;
+    sim.auto_target(1.8, true);
+    assert!(!sim.target_view_expired);
+    sim.auto_target(1.2, true);
+    assert!(!sim.target_view_expired);
+    sim.auto_target(FIXED_DT, true);
+    assert!(sim.target_view_expired);
+    sim.vehicles[1].engine_running = true;
+    sim.vehicles[1].team = 1;
+    sim.local_peer_id = Some(10);
+    sim.match_team_count = 0;
+    sim.auto_target(1.8, true);
+    assert_eq!(sim.target_lock.targeted_vehicle_id, None);
+    sim.auto_target(FIXED_DT, true);
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(2));
+    sim.update_target_lock(1.);
+    sim.vehicle_weapons[0][0].mount = "Top".into();
+    sim.update_target_lock(1.);
+    assert!(sim.target_lock.locked);
+    sim.vehicle_weapons[0][0] = weapon108("Turreted_LARS_Uplink", 5, 1., 500., "Top_Turret");
+    sim.update_target_lock(2.);
+    assert!(!sim.target_lock.locked);
+    assert_eq!(sim.target_lock.targeted_vehicle_id, Some(2));
+    println!("MISSION w135 targets {:?}", sim.target_lock);
+}
+
+#[test]
+fn wave135_seekers() {
+    use crate::{
+        WeaponClass::*,
+        weapons::{guide_missile, seeker_warnings},
+    };
+    let mut sim = wave107_session();
+    let mut target = wave103_roster().remove(1);
+    target.position += Vec3::new(40., 0., 100.);
+    sim.vehicle_weapons[0] = vec![
+        weapon108("IR_Missile", 3, 1., 500., "Front"),
+        weapon108("Radar_Missile", 3, 1., 500., "Top"),
+    ];
+    assert!(!sim.update_bot_lock(0, Some(&target), 2.));
+    assert_eq!(sim.vehicles[0].bot_lock_progress, 0.);
+    target.position.x -= 40.;
+    assert!(sim.update_bot_lock(0, Some(&target), 2.));
+    sim.fire_bot_weapons(0, &target, Default::default(), true);
+    assert_eq!(sim.projectiles.len(), 2);
+    assert_eq!(sim.projectiles[0].target_vehicle_id, Some(2));
+    assert_eq!(sim.projectiles[1].target_vehicle_id, None);
+    sim.vehicle_weapons[0][0].ammo = 0;
+    assert!(!sim.update_bot_lock(0, Some(&target), 0.5));
+    assert_eq!(sim.vehicles[0].bot_lock_progress, 0.25);
+    assert_eq!(sim.vehicles[0].bot_seeker, Some(RadarMissile));
+    target.engine_running = false;
+    let mut p = super::wave67::shot(target.position - Vec3::Z * 30., Vec3::Z, RadarMissile, 200.);
+    p.target_vehicle_id = Some(2);
+    guide_missile(&mut p, FIXED_DT, std::slice::from_mut(&mut target), &[]);
+    assert_eq!(p.target_vehicle_id, Some(2));
+    target.spec.shields.radar_shield = true;
+    target.spec.shields.heat_shield = true;
+    guide_missile(&mut p, FIXED_DT, std::slice::from_mut(&mut target), &[]);
+    assert_eq!(p.target_vehicle_id, None);
+    assert_eq!(target.shield_flash_timers, [0.; 7]);
+    let mut events = Vec::new();
+    seeker_warnings(&mut target, [1, 2], &mut events);
+    assert_eq!(&target.shield_flash_timers[..2], &[2.5, 0.]);
+    assert_eq!(events.len(), 1);
+    target.engine_running = true;
+    target.threats.magma_beacon_timer = 8.;
+    sim.vehicles.push(target);
+    sim.target_lock.targeted_vehicle_id = Some(2);
+    sim.selected_weapon = 1;
+    sim.update_target_lock(2.);
+    assert!(sim.target_lock.shielded && sim.target_lock.locked);
+    let mut radar = sim.vehicle_weapons[0][1].clone();
+    radar.cooldown = 0.;
+    assert!(sim.emitters.fire(
+        &mut radar,
+        &sim.vehicles[0],
+        Some(&sim.vehicles[1]),
+        true,
+        &sim.world,
+        &mut sim.next_id,
+        &mut sim.projectiles,
+        &mut sim.hazards,
+        &mut sim.events
+    ));
+    assert_eq!(sim.projectiles.last().unwrap().target_vehicle_id, Some(2));
+    println!(
+        "DAMAGE w135 seekers {:?} {:?}",
+        sim.target_lock, sim.vehicles[1].shield_flash_timers
+    );
 }

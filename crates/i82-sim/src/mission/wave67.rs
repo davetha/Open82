@@ -148,10 +148,12 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
                 lethal_hit(&mut sim, i);
             }
         }
-        // Let SSS1 clear the dip before firing the single rear CHIP.
+        // With the retail inventory order the later .998 alignment leaves
+        // the player exposed until mission failure. Fire on the first
+        // close pass within ~5 degrees and still require the full handoff.
         if !fired
             && d < 33.
-            && rear_dot > 0.998
+            && rear_dot > 0.996
             && sim.vehicles[0].is_player
             && sim.vehicle_weapons[0]
                 .last()

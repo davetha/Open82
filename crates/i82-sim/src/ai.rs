@@ -1928,9 +1928,10 @@ impl SimSession {
             let bot = &self.vehicles[vi];
             // 0x101c29a0..2a46 checks complete lock, with no second
             // AI range, blast radius or trajectory veto.
-            let slot_locked =
-                locked && bot.bot_seeker == Some(slot.class) && self.bot_can_lock(vi, slot, enemy);
-            if slot.class.requires_lock() && !slot_locked {
+            // All missile mounts see the same +0x1c. The constructor
+            // separately requires matching +0x20 for guided flight.
+            let slot_locked = locked && bot.bot_seeker == Some(slot.class);
+            if slot.class.requires_lock() && (!locked || bot.bot_seeker.is_none()) {
                 continue;
             }
             self.emitters.fire(

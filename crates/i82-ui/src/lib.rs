@@ -2858,10 +2858,15 @@ fn update_driving_hud_panels_and_bars(
     // using the retail 32x32 `wpselect.tga` radial glow sprite (DLL 0x102757c4).
     let blink_phase = time.elapsed_secs().rem_euclid(0.10);
     let active_blink = 0.68 + 0.32 * (1.0 - (-10.0 * blink_phase).exp());
+    let linked_mask = i82_sim::weapons::linked_weapon_mask(
+        &snap.weapons,
+        snap.selected_weapon,
+        snap.weapons_grouped,
+    );
     for (dot, mut img, mut bg) in &mut wpn_dot_q {
-        let active = snap.control_mode == ControlMode::OnFoot && dot.0 == 0
-            || snap.weapons_grouped
-            || dot.0 == snap.selected_weapon;
+        let active = (snap.control_mode == ControlMode::OnFoot && dot.0 == 0)
+            || dot.0 == snap.selected_weapon
+            || (dot.0 < 8 && (linked_mask & (1u8 << dot.0)) != 0);
         let tint = if active {
             Color::srgba(0.12, 0.96, 1.0, active_blink)
         } else {
