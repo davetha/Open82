@@ -63,8 +63,10 @@ use i82_render::{
     HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode,
     SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
     VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
-    VehicleMortar, VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig,
+    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel, build_opaque_paint_image_from_rgba,
+    decode_raw_rgba_for_paint, raycast_bdy_paint_uv, stamp_paint_damage_rgba,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
@@ -72,8 +74,9 @@ use i82_sim::vehicle::VehicleState;
 use i82_sim::weapons::{HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
 use i82_ui::{
-    DrivingHudPlugin, HudArtwork, HudState, RearViewMirrorCamera, WorldNameLabel, WorldNameLabels,
-    ctt_base_label, retail_weapon_icon_slot, world_label_font_size, world_label_team_color,
+    DrivingHudPlugin, HudArtwork, HudState, LensFlareOverlayState, RearViewMirrorCamera,
+    RetailHudOverlays, WorldNameLabel, WorldNameLabels, ctt_base_label, retail_weapon_icon_slot,
+    world_label_font_size, world_label_team_color,
 };
 use i82_vfs::{LayeredVfs, MemoryOverlayProvider, VfsProvider};
 
@@ -304,6 +307,10 @@ pub struct ActiveSim {
     pub pending_muzzle_flashes: Vec<(Vec3, Quat, u8)>,
     pub pending_sbx_props: Vec<(&'static str, Vec3, f32, f32)>,
     pub pending_water_wakes: Vec<(Vec3, Vec3)>,
+    /// Wave 142A/B (R2): vehicle-local `paintdmg.tga` hit queue captured per fixed sim step.
+    pub pending_paint_dents: Vec<(u32, i82_sim::vehicle::PaintDentHit)>,
+    /// Wave 142A/B (H4): periodic 30 s retail score ticker string captured per fixed sim step.
+    pub pending_score_ticker: Option<String>,
     pub last_banner_text: String,
     pub prev_internal_damage: [f32; 4],
     pub prev_in_water: bool,
@@ -2851,6 +2858,8 @@ pub fn spawn_playable_arena(
             pending_muzzle_flashes: Vec::new(),
             pending_sbx_props: Vec::new(),
             pending_water_wakes: Vec::new(),
+            pending_paint_dents: Vec::new(),
+            pending_score_ticker: None,
             last_banner_text: String::new(),
             prev_internal_damage: [0.0; 4],
             prev_in_water: false,
@@ -3909,6 +3918,20 @@ pub fn step_simulation_system(
         }
         let was_driving = sim_res.session.player_control != ControlMode::OnFoot;
         let evs = sim_res.session.step(FIXED_DT, &sub_cmd);
+        // Wave 142A/B host hooks: capture single-step score ticker & paint dents after EVERY step.
+        if let Some(ticker) = sim_res.session.score_ticker.as_deref() {
+            sim_res.pending_score_ticker = Some(ticker.to_string());
+        }
+        {
+            let sim_mut = &mut *sim_res;
+            for v in &sim_mut.session.vehicles {
+                for &hit in &v.paint_dents {
+                    if sim_mut.pending_paint_dents.len() < 64 {
+                        sim_mut.pending_paint_dents.push((v.id, hit));
+                    }
+                }
+            }
+        }
         if sim_res.session.target_view_expired {
             sim_res.session.target_view_expired = false;
             if sim_res.cam_mode == CameraMode::Target {
@@ -8563,6 +8586,362 @@ pub fn sync_world_name_labels_system(
     wl.labels = entries.into_iter().take(16).map(|(_, l)| l).collect();
 }
 
+/// Retail DLL `0x1008ca6a..0x1008cb65` (R6): projects the arena directional sun into screen space,
+/// checks terrain occlusion along the sightline, and updates `LensFlareOverlayState` for the
+/// 7 `lffwhite.tga` screen-space lens-flare ghosts in `i82-ui`.
+#[allow(clippy::type_complexity)]
+pub fn sync_lens_flare_overlay_system(
+    active_sim: Option<Res<ActiveSim>>,
+    mut flare: Option<ResMut<LensFlareOverlayState>>,
+    cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+    sun_q: Query<(&DirectionalLight, &GlobalTransform)>,
+) {
+    let Some(flare) = flare.as_deref_mut() else {
+        return;
+    };
+    flare.sun_screen_norm = None;
+    flare.intensity = 0.0;
+    if !flare.enabled {
+        return;
+    }
+    let (Some(sim_res), Ok((camera, cam_gtf))) = (active_sim, cam_q.single()) else {
+        return;
+    };
+    // Pick the brightest directional light (the arena sun).
+    let Some((sun_light, sun_gtf)) = sun_q
+        .iter()
+        .max_by(|a, b| a.0.illuminance.total_cmp(&b.0.illuminance))
+    else {
+        return;
+    };
+    if sun_light.illuminance < 3500.0 {
+        return;
+    }
+    let to_sun = sun_gtf.back().as_vec3().normalize_or_zero();
+    if to_sun.y < 0.03 {
+        return;
+    }
+    let cam_fwd = cam_gtf.forward().as_vec3().normalize_or_zero();
+    let align = cam_fwd.dot(to_sun);
+    if align < 0.35 {
+        return;
+    }
+    let cam_pos = cam_gtf.translation();
+    // Quick terrain occlusion march along the sightline toward the sun.
+    for step in 1..=14 {
+        let dist = step as f32 * 36.0;
+        let sample_pt = cam_pos + to_sun * dist;
+        let ground = sim_res.session.world.sample_ground(sample_pt);
+        if sample_pt.y < ground.height + 0.5 {
+            return;
+        }
+    }
+    let far_sun = cam_pos + to_sun * 4000.0;
+    let Some(ndc) = camera.world_to_ndc(cam_gtf, far_sun) else {
+        return;
+    };
+    if ndc.z <= 0.0 || ndc.x.abs() > 1.12 || ndc.y.abs() > 1.12 {
+        return;
+    }
+    let sx = (ndc.x + 1.0) * 0.5;
+    let sy = (1.0 - ndc.y) * 0.5;
+    // Retail DLL 0x1008cae1..0x1008cb12: intensity ramps down smoothly away from screen center.
+    let edge_dist = ((sx - 0.5).hypot(sy - 0.5) / 0.72).clamp(0.0, 1.0);
+    let edge_fade = (1.0 - edge_dist * 0.65).clamp(0.0, 1.0);
+    let daylight = ((sun_light.illuminance - 3500.0) / 14000.0).clamp(0.0, 1.0);
+    flare.sun_screen_norm = Some([sx, sy]);
+    flare.intensity =
+        (((align - 0.35) / 0.65).clamp(0.0, 1.0) * edge_fade * daylight).clamp(0.0, 1.0);
+}
+
+/// Per-vehicle mutable CPU+GPU paint buffer for retail `paintdmg.tga` dent stamping (`0x1006b6b0`, R2).
+pub struct VehiclePaintCanvas {
+    pub paint_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub base_rgba: Vec<u8>,
+    pub current_rgba: Vec<u8>,
+    pub image_handle: Handle<Image>,
+    pub material_handle: Handle<StandardMaterial>,
+    pub applied_generation: u32,
+    pub dirty_dents: u32,
+}
+
+/// Resource storing the decoded retail `paintdmg.tga` 32x32 stamp and active per-vehicle paint canvases.
+#[derive(Resource, Default)]
+pub struct VehiclePaintDamageState {
+    pub stamp_loaded: bool,
+    pub stamp_w: usize,
+    pub stamp_h: usize,
+    pub stamp_rgba: Vec<u8>,
+    pub canvases: HashMap<Entity, VehiclePaintCanvas>,
+}
+
+impl VehiclePaintDamageState {
+    pub fn ensure_stamp_loaded(&mut self, vfs: &dyn VfsProvider) -> bool {
+        if self.stamp_loaded {
+            return !self.stamp_rgba.is_empty();
+        }
+        self.stamp_loaded = true;
+        if let Some((w, h, rgba)) = decode_raw_rgba_for_paint("paintdmg.tga", vfs) {
+            self.stamp_w = w as usize;
+            self.stamp_h = h as usize;
+            self.stamp_rgba = rgba;
+        }
+        !self.stamp_rgba.is_empty()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stamp_vehicle_entity(
+        &mut self,
+        veh_entity: Entity,
+        surface: &VehiclePaintSurface,
+        paint_generation: u32,
+        local_point: Vec3,
+        local_normal: Vec3,
+        anisotropic: bool,
+        vfs: &dyn VfsProvider,
+        children_q: &Query<&Children>,
+        paint_mesh_q: &mut Query<&mut MeshMaterial3d<StandardMaterial>, With<VehiclePaintMesh>>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> bool {
+        if !self.ensure_stamp_loaded(vfs) {
+            return false;
+        }
+        let Some([u, v]) = raycast_bdy_paint_uv(&surface.bdy_triangles, local_point, local_normal)
+        else {
+            return false;
+        };
+
+        // Ensure this vehicle entity owns a cloned paint material + image canvas.
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.canvases.entry(veh_entity) {
+            let Some((w, h, base_rgba)) = decode_raw_rgba_for_paint(&surface.paint_name, vfs)
+            else {
+                return false;
+            };
+            // Find the existing StandardMaterial on any painted body child to clone its PBR settings.
+            let mut template_mat: Option<StandardMaterial> = None;
+            let mut stack = vec![veh_entity];
+            let mut painted_entities = Vec::new();
+            while let Some(e) = stack.pop() {
+                if let Ok(mat_ref) = paint_mesh_q.get(e) {
+                    painted_entities.push(e);
+                    if template_mat.is_none()
+                        && let Some(m) = materials.get(&mat_ref.0)
+                    {
+                        template_mat = Some(m.clone());
+                    }
+                }
+                if let Ok(kids) = children_q.get(e) {
+                    for kid in kids.iter() {
+                        stack.push(kid);
+                    }
+                }
+            }
+            if painted_entities.is_empty() {
+                return false;
+            }
+            let img = build_opaque_paint_image_from_rgba(w, h, &base_rgba, anisotropic);
+            let img_h = images.add(img);
+            let mut cloned_mat = template_mat.unwrap_or_else(|| StandardMaterial {
+                base_color: Color::WHITE,
+                ..default()
+            });
+            cloned_mat.base_color_texture = Some(img_h.clone());
+            let mat_h = materials.add(cloned_mat);
+            for pe in painted_entities {
+                if let Ok(mut mat_ref) = paint_mesh_q.get_mut(pe) {
+                    mat_ref.0 = mat_h.clone();
+                }
+            }
+            slot.insert(VehiclePaintCanvas {
+                paint_name: surface.paint_name.clone(),
+                width: w,
+                height: h,
+                current_rgba: base_rgba.clone(),
+                base_rgba,
+                image_handle: img_h,
+                material_handle: mat_h,
+                applied_generation: paint_generation,
+                dirty_dents: 0,
+            });
+        }
+
+        let Some(canvas) = self.canvases.get_mut(&veh_entity) else {
+            return false;
+        };
+        let changed = stamp_paint_damage_rgba(
+            &mut canvas.current_rgba,
+            canvas.width as usize,
+            canvas.height as usize,
+            &self.stamp_rgba,
+            self.stamp_w,
+            self.stamp_h,
+            u,
+            v,
+        );
+        if changed {
+            canvas.dirty_dents = canvas.dirty_dents.saturating_add(1);
+            if let Some(mut img) = images.get_mut(&canvas.image_handle) {
+                *img = build_opaque_paint_image_from_rgba(
+                    canvas.width,
+                    canvas.height,
+                    &canvas.current_rgba,
+                    anisotropic,
+                );
+            }
+        }
+        changed
+    }
+
+    pub fn reset_if_generation_changed(
+        &mut self,
+        veh_entity: Entity,
+        paint_generation: u32,
+        anisotropic: bool,
+        images: &mut Assets<Image>,
+    ) {
+        let Some(canvas) = self.canvases.get_mut(&veh_entity) else {
+            return;
+        };
+        if canvas.applied_generation == paint_generation {
+            return;
+        }
+        canvas.applied_generation = paint_generation;
+        if canvas.dirty_dents > 0 {
+            canvas.current_rgba.copy_from_slice(&canvas.base_rgba);
+            canvas.dirty_dents = 0;
+            if let Some(mut img) = images.get_mut(&canvas.image_handle) {
+                *img = build_opaque_paint_image_from_rgba(
+                    canvas.width,
+                    canvas.height,
+                    &canvas.current_rgba,
+                    anisotropic,
+                );
+            }
+        }
+    }
+}
+
+/// Active timer state for periodic `H4` score ticker and `H5` SALVAGE cash banners.
+#[derive(Resource, Default)]
+pub struct RetailHudOverlayTimers {
+    pub score_ticker_text: String,
+    pub score_ticker_timer: f32,
+}
+
+fn unpack_argb_color(argb: u32) -> Color {
+    let a = ((argb >> 24) & 0xff) as u8;
+    let r = ((argb >> 16) & 0xff) as u8;
+    let g = ((argb >> 8) & 0xff) as u8;
+    let b = (argb & 0xff) as u8;
+    Color::srgba_u8(r, g, b, a)
+}
+
+/// Wave 142A/B (H4/H5): feeds the periodic 30s retail score ticker and live animated Scored-mode
+/// `SALVAGE` / `BAD FORM` / `TOTAL` cash banner from `SimSession` into `i82_ui::RetailHudOverlays`.
+pub fn sync_retail_hud_overlays_system(
+    time: Res<Time>,
+    mut active_sim: Option<ResMut<ActiveSim>>,
+    mut timers: Option<ResMut<RetailHudOverlayTimers>>,
+    mut overlays: Option<ResMut<RetailHudOverlays>>,
+) {
+    let (Some(sim_res), Some(timers), Some(overlays)) = (
+        active_sim.as_deref_mut(),
+        timers.as_deref_mut(),
+        overlays.as_deref_mut(),
+    ) else {
+        return;
+    };
+    if let Some(ticker) = sim_res.pending_score_ticker.take() {
+        timers.score_ticker_text = ticker;
+        timers.score_ticker_timer = 8.0;
+    } else if timers.score_ticker_timer > 0.0 {
+        timers.score_ticker_timer = (timers.score_ticker_timer - time.delta_secs()).max(0.0);
+    }
+    overlays.score_ticker =
+        if timers.score_ticker_timer > 0.0 && !timers.score_ticker_text.is_empty() {
+            Some(timers.score_ticker_text.clone())
+        } else {
+            None
+        };
+
+    overlays.salvage_banner = sim_res.session.salvage_hud().map(|sh| {
+        let line = format!("{}  {}", sh.label.trim(), sh.amount.trim());
+        (line, unpack_argb_color(sh.argb))
+    });
+}
+
+/// Wave 142A/B (R2): consumes per-step `PaintDentHit` records from `SimSession` and stamps
+/// retail `paintdmg.tga` dents onto each vehicle's private paint canvas (`0x1006b6b0`, `0x1017d520`),
+/// restoring pristine paint whenever `paint_generation` increments (respawn/regen/model swap).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_vehicle_paint_damage_system(
+    mut active_sim: Option<ResMut<ActiveSim>>,
+    vfs: Res<ActiveVfs>,
+    render_cfg: Res<I82RenderConfig>,
+    mut paint_damage: Option<ResMut<VehiclePaintDamageState>>,
+    veh_q: Query<(Entity, &SimVehicleVisual, Option<&VehiclePaintSurface>)>,
+    children_q: Query<&Children>,
+    mut paint_mesh_q: Query<&mut MeshMaterial3d<StandardMaterial>, With<VehiclePaintMesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let (Some(sim_res), Some(paint_damage)) =
+        (active_sim.as_deref_mut(), paint_damage.as_deref_mut())
+    else {
+        return;
+    };
+    let pending = std::mem::take(&mut sim_res.pending_paint_dents);
+    let mut live_entities: HashMap<u32, (Entity, Option<&VehiclePaintSurface>)> = HashMap::new();
+    for (ent, vis, surf) in &veh_q {
+        live_entities.insert(vis.vehicle_id, (ent, surf));
+    }
+    // Prune canvases for despawned/rebuilt vehicle entities or changed paint names.
+    paint_damage.canvases.retain(|ent, canvas| {
+        veh_q.get(*ent).is_ok_and(|(_, _, surf)| {
+            surf.is_some_and(|s| s.paint_name.eq_ignore_ascii_case(&canvas.paint_name))
+        })
+    });
+
+    let aniso = render_cfg.anisotropic_filtering;
+    for v in &sim_res.session.vehicles {
+        if let Some(&(ent, _)) = live_entities.get(&v.id) {
+            paint_damage.reset_if_generation_changed(ent, v.paint_generation, aniso, &mut images);
+        }
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+    for (veh_id, hit) in pending {
+        let Some(&(ent, Some(surface))) = live_entities.get(&veh_id) else {
+            continue;
+        };
+        let paint_gen = sim_res
+            .session
+            .vehicles
+            .iter()
+            .find(|v| v.id == veh_id)
+            .map(|v| v.paint_generation)
+            .unwrap_or(0);
+        paint_damage.stamp_vehicle_entity(
+            ent,
+            surface,
+            paint_gen,
+            hit.local_point,
+            hit.local_normal,
+            aniso,
+            vfs.provider.as_ref(),
+            &children_q,
+            &mut paint_mesh_q,
+            &mut materials,
+            &mut images,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
@@ -10248,9 +10627,16 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 sync_enhanced_camera_fx_system,
             ),
         )
+        .init_resource::<VehiclePaintDamageState>()
+        .init_resource::<RetailHudOverlayTimers>()
         .add_systems(
             Update,
-            sync_world_name_labels_system.after(camera_controller_system),
+            (
+                sync_world_name_labels_system.after(camera_controller_system),
+                sync_lens_flare_overlay_system.after(camera_controller_system),
+                sync_retail_hud_overlays_system.after(step_simulation_system),
+                sync_vehicle_paint_damage_system.after(sync_sim_visuals_system),
+            ),
         );
     #[cfg(not(target_arch = "wasm32"))]
     i82_audio::register_stereo_audio(&mut app);
@@ -10337,6 +10723,7 @@ mod wasm_entry {
         ApplyCheat(String),
         EndMissionIncomplete,
         SetRearViewMirror(bool),
+        SetLensFlares(bool),
         SetGraphicsOptions {
             upscale_2x: bool,
             anisotropic: bool,
@@ -10681,7 +11068,43 @@ mod wasm_entry {
             "DLevel.cfg",
             "ais.cfg",
             "ais00.cfg",
+            "ais01.cfg",
+            "ais02.cfg",
+            "ais03.cfg",
             "ais04.cfg",
+            "ais05.cfg",
+            "ais06.cfg",
+            // Retail loose variant/*.vdf AI driver vehicles referenced by ais00..ais06.cfg (A1).
+            "vaL_X999.vdf",
+            "vaLal999.vdf",
+            "vaLer999.vdf",
+            "vaLle999.vdf",
+            "vaLom999.vdf",
+            "vaLon998.vdf",
+            "vaLon999.vdf",
+            "vaLup998.vdf",
+            "vaLup999.vdf",
+            "vaMAm998.vdf",
+            "vaM_J999.vdf",
+            "vaMeo999.vdf",
+            "vaMna999.vdf",
+            "vaMno999.vdf",
+            "vaMra998.vdf",
+            "vaMta998.vdf",
+            "vaOan999.vdf",
+            "vaOen999.vdf",
+            "vaOer995.vdf",
+            "vaOer996.vdf",
+            "vaOer997.vdf",
+            "vaOer998.vdf",
+            "vaOer999.vdf",
+            "vaS0x999.vdf",
+            "vaS3s999.vdf",
+            "vaSBs999.vdf",
+            "vaSau999.vdf",
+            "vaSht999.vdf",
+            "vaSny999.vdf",
+            "vaSpe999.vdf",
             "mhakarpo.sbx",
             "fptaurus.sbx",
             "l_vshtta.sbx",
@@ -11043,6 +11466,7 @@ mod wasm_entry {
         mut pending: ResMut<PendingSceneReload>,
         mut render_cfg: ResMut<I82RenderConfig>,
         mut mirror: ResMut<RearViewMirrorEnabled>,
+        mut lens_flare: Option<ResMut<LensFlareOverlayState>>,
         mut sun_q: Query<&mut DirectionalLight>,
         mut audio_bank: Option<ResMut<I82AudioBank>>,
         mut active_sim: Option<ResMut<ActiveSim>>,
@@ -11262,6 +11686,11 @@ mod wasm_entry {
                         }
                     }
                     WasmBridgeCmd::SetRearViewMirror(enabled) => mirror.0 = enabled,
+                    WasmBridgeCmd::SetLensFlares(enabled) => {
+                        if let Some(lf) = lens_flare.as_deref_mut() {
+                            lf.enabled = enabled;
+                        }
+                    }
                     WasmBridgeCmd::SetGraphicsOptions {
                         upscale_2x,
                         anisotropic,
@@ -12482,6 +12911,11 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn set_lens_flares(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetLensFlares(enabled));
+    }
+
+    #[wasm_bindgen]
     pub fn set_graphics_options(
         upscale_2x: bool,
         anisotropic: bool,
@@ -13131,9 +13565,16 @@ mod wasm_entry {
                 sync_enhanced_camera_fx_system,
             ),
         )
+        .init_resource::<VehiclePaintDamageState>()
+        .init_resource::<RetailHudOverlayTimers>()
         .add_systems(
             Update,
-            sync_world_name_labels_system.after(camera_controller_system),
+            (
+                sync_world_name_labels_system.after(camera_controller_system),
+                sync_lens_flare_overlay_system.after(camera_controller_system),
+                sync_retail_hud_overlays_system.after(step_simulation_system),
+                sync_vehicle_paint_damage_system.after(sync_sim_visuals_system),
+            ),
         );
         app.run();
     }

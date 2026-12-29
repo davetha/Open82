@@ -5,7 +5,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use i82_formats::image_fmt::decode_texture_by_ext;
+use i82_formats::image_fmt::{decode_bmp, decode_texture_by_ext, decode_tga};
 use i82_vfs::VfsProvider;
 
 use crate::I82RenderConfig;
@@ -1027,6 +1027,118 @@ pub fn synthesize_metallic_roughness_map(
     out
 }
 
+/// Decode a retail vehicle paint `.tga`/`.bmp` preserving its original 32-bit RGBA bytes
+/// (including the raw shine-mask alpha channel required by retail `0x1017d520` dent stamping).
+pub fn decode_raw_rgba_for_paint(name: &str, vfs: &dyn VfsProvider) -> Option<(u32, u32, Vec<u8>)> {
+    let key = name.trim().replace('\\', "/");
+    if key.is_empty() {
+        return None;
+    }
+    let bytes = vfs.read_bytes(&key).ok()?;
+    let lower = key.to_ascii_lowercase();
+    let decoded = if lower.ends_with(".bmp") {
+        decode_bmp(&bytes).ok()?
+    } else if lower.ends_with(".tga") {
+        decode_tga(&bytes).ok()?
+    } else {
+        decode_tga(&bytes).or_else(|_| decode_bmp(&bytes)).ok()?
+    };
+    if decoded.width == 0
+        || decoded.height == 0
+        || decoded.rgba8.len() < (decoded.width * decoded.height * 4) as usize
+    {
+        return None;
+    }
+    Some((decoded.width, decoded.height, decoded.rgba8))
+}
+
+/// Exact retail DLL `0x1017d520` (called via `0x1006b6b0` -> `0x1017ee80` -> `0x1017cfd0` mode 4)
+/// `paintdmg.tga` dent/scuff stamper onto a vehicle's 32-bit RGBA paint texture.
+///
+/// For each overlapping texel centered at wrapped UV `(center_u, center_v)`:
+/// - If `dst_a > 128` (chrome/glass/lights), the pixel is skipped untouched.
+/// - Otherwise RGB applies signed offset around mid-grey (`(src + dst - 128).clamp(0, 255)`)
+///   and alpha scales shine (`(src_a * dst_a) >> 8`).
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_paint_damage_rgba(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    stamp: &[u8],
+    stamp_w: usize,
+    stamp_h: usize,
+    center_u: f32,
+    center_v: f32,
+) -> bool {
+    if dst_w == 0
+        || dst_h == 0
+        || stamp_w == 0
+        || stamp_h == 0
+        || dst.len() < dst_w * dst_h * 4
+        || stamp.len() < stamp_w * stamp_h * 4
+    {
+        return false;
+    }
+    // Retail DLL 0x1006b6b0 -> 0x1017ee80 -> 0x1017cfd0: truncates raw UV * size directly
+    // (no wrapping; UV 1.0 clips off-edge) and places the 32x32 stamp upper-left at (x0, y0).
+    let x0 = (center_u * dst_w as f32).trunc() as i32;
+    let y0 = (center_v * dst_h as f32).trunc() as i32;
+
+    let mut changed = false;
+    for sy in 0..stamp_h {
+        let dy = y0 + sy as i32;
+        if dy < 0 || dy >= dst_h as i32 {
+            continue;
+        }
+        for sx in 0..stamp_w {
+            let dx = x0 + sx as i32;
+            if dx < 0 || dx >= dst_w as i32 {
+                continue;
+            }
+            let di = (dy as usize * dst_w + dx as usize) * 4;
+            let dst_a = dst[di + 3];
+            // DLL 0x1017d5c1: `cmp dx, 0x80; jg skip` protects chrome/glass (alpha > 128).
+            if dst_a > 128 {
+                continue;
+            }
+            let si = (sy * stamp_w + sx) * 4;
+            let nr = (stamp[si] as i32 + dst[di] as i32 - 128).clamp(0, 255) as u8;
+            let ng = (stamp[si + 1] as i32 + dst[di + 1] as i32 - 128).clamp(0, 255) as u8;
+            let nb = (stamp[si + 2] as i32 + dst[di + 2] as i32 - 128).clamp(0, 255) as u8;
+            let na = ((stamp[si + 3] as u16 * dst_a as u16) >> 8) as u8;
+            if dst[di] != nr || dst[di + 1] != ng || dst[di + 2] != nb || dst[di + 3] != na {
+                dst[di] = nr;
+                dst[di + 1] = ng;
+                dst[di + 2] = nb;
+                dst[di + 3] = na;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Builds an opaque GPU `Image` from a mutable vehicle paint RGBA buffer (setting GPU alpha to 255
+/// while keeping the caller's shine-mask alpha intact in CPU memory for subsequent dent stamps).
+pub fn build_opaque_paint_image_from_rgba(
+    w: u32,
+    h: u32,
+    rgba_with_shine_alpha: &[u8],
+    anisotropic: bool,
+) -> Image {
+    let mut gpu = rgba_with_shine_alpha.to_vec();
+    for px in gpu.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    build_mipmapped_rgba8_image(
+        w,
+        h,
+        gpu,
+        TextureFormat::Rgba8UnormSrgb,
+        TextureEdges::REPEAT.sampler(anisotropic),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1357,5 +1469,54 @@ mod tests {
             .load("atclfnc1.tga", TextureRole::Prop, &vfs, &mut images)
             .expect("atclfnc1.tga should load");
         assert!(fence_alpha, "chain-link fence must preserve TGA alpha");
+    }
+
+    #[test]
+    fn wave142_stamp_paint_damage_matches_dll_0x1017d520() {
+        // 4x4 destination paint: left half painted steel (alpha=64), right half chrome (alpha=200).
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 4;
+                dst[i..i + 4].copy_from_slice(&[100, 120, 160, if x < 2 { 64 } else { 200 }]);
+            }
+        }
+        // 2x2 stamp: top row mid-grey identity (128,128,128,255), bottom row dark dent (40,40,40,96).
+        let stamp = vec![
+            128, 128, 128, 255, 128, 128, 128, 255, //
+            40, 40, 40, 96, 40, 40, 40, 96,
+        ];
+        // Stamp with upper-left at (1, 1): covers x in 1..3, y in 1..3.
+        let changed = stamp_paint_damage_rgba(&mut dst, 4, 4, &stamp, 2, 2, 0.25, 0.25);
+        assert!(changed);
+        // Pixel (1,2) is painted steel under bottom-left dent: (40 + 100 - 128) = 12, a = (96*64)>>8 = 24
+        let p_steel = (2 * 4 + 1) * 4;
+        assert_eq!(&dst[p_steel..p_steel + 4], &[12, 32, 72, 24]);
+        // Pixel (2,2) is chrome (dst_a=200 > 128): must remain completely untouched!
+        let p_chrome = (2 * 4 + 2) * 4;
+        assert_eq!(&dst[p_chrome..p_chrome + 4], &[100, 120, 160, 200]);
+
+        // Also test against real retail paintdmg.tga + colight2.tga when game data is present.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let (sw, sh, dmg) = decode_raw_rgba_for_paint("paintdmg.tga", &vfs).expect("paintdmg.tga");
+        let (pw, ph, mut paint) =
+            decode_raw_rgba_for_paint("colight2.tga", &vfs).expect("colight2.tga");
+        assert_eq!((sw, sh), (32, 32));
+        let orig = paint.clone();
+        assert!(stamp_paint_damage_rgba(
+            &mut paint,
+            pw as usize,
+            ph as usize,
+            &dmg,
+            sw as usize,
+            sh as usize,
+            0.5,
+            0.5
+        ));
+        assert_ne!(paint, orig);
     }
 }

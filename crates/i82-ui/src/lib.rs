@@ -19,6 +19,20 @@ const MAX_WEAPON_ROWS: usize = 8;
 const MAX_SPECIAL_ROWS: usize = 5;
 const MAX_SHIELD_SLOTS: usize = 6;
 const MAX_WORLD_LABELS: usize = 16;
+const LENS_FLARE_GHOST_COUNT: usize = 7;
+
+/// Retail DLL `0x1008b8dd..0x1008bf22` + `0x1008ca6a..0x1008cb65` (R6):
+/// exact 7 lens-flare ghosts along the line from screen center through the sun/light flare:
+/// `(axis_pos, size_mult, [r, g, b])`.
+pub const RETAIL_LENS_FLARE_GHOSTS: [(f32, f32, [f32; 3]); LENS_FLARE_GHOST_COUNT] = [
+    (2.0, 0.25, [0.75, 0.75, 1.0]),
+    (1.5, 0.50, [0.75, 1.0, 0.75]),
+    (0.75, 0.67, [1.0, 0.75, 0.75]),
+    (0.25, 1.00, [0.75, 0.75, 1.0]),
+    (-0.75, 0.50, [1.0, 0.75, 0.75]),
+    (-1.0, 0.50, [0.75, 0.75, 1.0]),
+    (-2.0, 0.25, [0.75, 1.0, 0.75]),
+];
 
 #[derive(Resource, Default, Clone)]
 pub struct HudArtwork {
@@ -59,6 +73,8 @@ pub struct HudArtwork {
     pub text_bg2: Option<Handle<Image>>,
     /// Retail DLL 0x10275788: 7 yellow shield icons from left columns of `shldicon.bmp` (32x32 inset 1px).
     pub shield_icons: HashMap<u8, Handle<Image>>,
+    /// Retail DLL 0x1008ca6a (R6): `lffwhite.tga` soft halo texture for the 7 screen-space lens-flare ghosts.
+    pub lens_flare_ghost: Option<Handle<Image>>,
 }
 
 fn load_radar_sweep_centered(
@@ -443,8 +459,91 @@ impl HudArtwork {
             text_bg: load_ui_image("textbg.tga", vfs, images, false),
             text_bg2: load_ui_image("textbg2.tga", vfs, images, false),
             shield_icons,
+            lens_flare_ghost: load_lens_flare_ghost_image(vfs, images),
         }
     }
+}
+
+fn load_lens_flare_ghost_image(
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let bytes = vfs.read_bytes("lffwhite.tga").ok()?;
+    let decoded = decode_tga(&bytes).ok()?;
+    let w = decoded.width;
+    let h = decoded.height;
+    if w == 0 || h == 0 || decoded.rgba8.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for px in 0..(w * h) as usize {
+        let o = px * 4;
+        let luma = decoded.rgba8[o]
+            .max(decoded.rgba8[o + 1])
+            .max(decoded.rgba8[o + 2]);
+        // `lffwhite.tga` is a dark additive disc (center RGB 64, alpha 64); normalize its radial
+        // falloff so UI alpha-blending preserves the smooth translucent retail ghost glow.
+        let glow = ((luma as u16) * 4).min(255) as u8;
+        out[o] = 255;
+        out[o + 1] = 255;
+        out[o + 2] = 255;
+        out[o + 3] = glow;
+    }
+    Some(images.add(Image::new(
+        Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        out,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )))
+}
+
+/// Retail DLL `0x1008ca6a..0x1008cb65` (R6): screen-space sun/light lens-flare ghost state.
+#[derive(Resource, Clone, Debug)]
+pub struct LensFlareOverlayState {
+    pub enabled: bool,
+    /// Normalized screen position `[0..1, 0..1]` of the unoccluded sun/light source.
+    pub sun_screen_norm: Option<[f32; 2]>,
+    /// Overall intensity `[0..1]` (modulated by camera look angle, occlusion, and daylight).
+    pub intensity: f32,
+}
+
+impl Default for LensFlareOverlayState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sun_screen_norm: None,
+            intensity: 0.0,
+        }
+    }
+}
+
+/// Retail HUD overlays fed by `i82-sim` / `i82-client` (`H4` score ticker, `H5` SALVAGE cash).
+#[derive(Resource, Default, Clone, Debug)]
+pub struct RetailHudOverlays {
+    /// Periodic retail `simtext.txt` #1/#2/#3 score ticker string (`H4`).
+    pub score_ticker: Option<String>,
+    /// Large Scored-mode `SALVAGE $XX.XX` / `BAD FORM` / `TOTAL` banner (`H5`, `0x101402c0`).
+    pub salvage_banner: Option<(String, Color)>,
+}
+
+/// Computes the normalized screen position `(x, y)` and pixel size of retail ghost `idx` (`0..7`).
+pub fn retail_lens_flare_ghost_rect(
+    idx: usize,
+    sun_screen_norm: [f32; 2],
+    viewport_min_dim: f32,
+) -> Option<([f32; 2], f32, [f32; 3])> {
+    let &(axis_pos, size_mult, rgb) = RETAIL_LENS_FLARE_GHOSTS.get(idx)?;
+    let dx = sun_screen_norm[0] - 0.5;
+    let dy = sun_screen_norm[1] - 0.5;
+    let gx = 0.5 + axis_pos * dx;
+    let gy = 0.5 + axis_pos * dy;
+    let size_px = (viewport_min_dim * 0.14 * size_mult).clamp(14.0, 140.0);
+    Some(([gx, gy], size_px, rgb))
 }
 
 /// A single projected world-space floating label for multiplayer/melee cars, pedestrians,
@@ -519,7 +618,12 @@ pub fn rasterize_retail_font_line(
         total_w += adv;
     }
     let out_w = (total_w.ceil() as usize).clamp(4, 1024);
-    let out_h: usize = 18;
+    // Retail `font.met` `height` is each glyph's vertical bottom coordinate relative to the top of
+    // the line: quotes `"`/`'` = 9.0, `-` = 14.0, baseline glyphs (`A`, `0`, `a`, `.`) = 18.0,
+    // descenders (`g`, `p`, `q`, `y`, `_`) = 22.0. Each cell in `font.tga` is 16×16 bottom-aligned,
+    // so `glyph_top = (g.height - 16.0) - 2.0` places cap-top at row 2, baseline at row 15, and
+    // descenders cleanly at rows 16..19 with 1px drop shadow inside `out_h = 22`.
+    let out_h: usize = 22;
     let mut buf = vec![0u8; out_w * out_h * 4];
 
     let mut cursor_x = 1.0_f32;
@@ -539,11 +643,13 @@ pub fn rasterize_retail_font_line(
             let gw = sx1.saturating_sub(sx0).min(16);
             let gh = sy1.saturating_sub(sy0).min(16);
             let base_x = (cursor_x + g.x_offset.clamp(-2.0, 2.0)).round() as i32;
+            let base_y = (g.height - 16.0).round() as i32 - 2;
             for py in 0..gh {
-                let dy = py + 1;
-                if dy >= out_h {
-                    break;
+                let dy_i = base_y + py as i32;
+                if dy_i < 0 || (dy_i as usize) >= out_h {
+                    continue;
                 }
+                let dy = dy_i as usize;
                 for px in 0..gw {
                     let dx = base_x + px as i32;
                     if dx < 0 || (dx as usize) >= out_w {
@@ -625,6 +731,8 @@ impl Plugin for DrivingHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudArtwork>()
             .init_resource::<WorldNameLabels>()
+            .init_resource::<LensFlareOverlayState>()
+            .init_resource::<RetailHudOverlays>()
             .init_resource::<BitmapFontLineCache>()
             .add_systems(Startup, setup_driving_hud_system)
             .add_systems(
@@ -635,6 +743,7 @@ impl Plugin for DrivingHudPlugin {
                     sync_retail_bitmap_hud_system
                         .after(update_driving_hud_panels_and_bars)
                         .after(update_driving_hud_images_and_radar),
+                    sync_lens_flare_ghosts_system,
                     sync_cockpit_duplicate_visibility,
                     sync_shield_hud_icons_system,
                     sync_compact_hud_scale_system,
@@ -922,7 +1031,12 @@ struct LockOnContainer;
 enum HudBitmapBanner {
     FeedTop,
     ModeSub,
+    ScoreTicker,
+    Salvage,
 }
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct LensFlareGhostSprite(usize);
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 struct HudWorldLabelRoot(usize);
@@ -1370,9 +1484,58 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                         ),
                     ],
                 ),
+                (
+                    HudBitmapBanner::ScoreTicker,
+                    ImageNode::default(),
+                    Node {
+                        display: Display::None,
+                        ..default()
+                    },
+                ),
             ],
         ))
         .id();
+
+    // Retail DLL 0x101402c0 (H5): large Scored-mode `SALVAGE $XX.XX` / `BAD FORM` / `TOTAL` banner
+    commands.spawn((
+        ChildOf(root),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Percent(22.0),
+            left: Val::Percent(10.0),
+            right: Val::Percent(10.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        children![(
+            HudBitmapBanner::Salvage,
+            ImageNode::default(),
+            Node {
+                display: Display::None,
+                ..default()
+            },
+        )],
+    ));
+
+    // Retail DLL 0x1008ca6a..0x1008cb65 (R6): 7 screen-space lens-flare ghosts along the sun axis.
+    for idx in 0..LENS_FLARE_GHOST_COUNT {
+        commands.spawn((
+            ChildOf(root),
+            LensFlareGhostSprite(idx),
+            ImageNode::default(),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                top: Val::Percent(50.0),
+                width: Val::Px(32.0),
+                height: Val::Px(32.0),
+                display: Display::None,
+                ..default()
+            },
+            ZIndex(-5),
+        ));
+    }
 
     commands.spawn((
         ChildOf(top_center),
@@ -1483,6 +1646,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             .spawn((
                 ChildOf(wpn_col),
                 WeaponRowContainer(idx),
+                BorderColor::all(Color::srgba(0.55, 0.92, 0.65, 0.72)),
                 Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(2.0),
@@ -2575,6 +2739,7 @@ fn sync_retail_bitmap_hud_system(
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
     world_labels: Res<WorldNameLabels>,
+    overlays: Res<RetailHudOverlays>,
     mut cache: ResMut<BitmapFontLineCache>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut banner_text_q: Query<
@@ -2584,6 +2749,7 @@ fn sync_retail_bitmap_hud_system(
             Without<HudWorldLabelRoot>,
             Without<HudWorldLabelImage>,
             Without<HudWorldLabelText>,
+            Without<LensFlareGhostSprite>,
         ),
     >,
     mut banner_img_q: Query<
@@ -2593,6 +2759,7 @@ fn sync_retail_bitmap_hud_system(
             Without<HudWorldLabelRoot>,
             Without<HudWorldLabelImage>,
             Without<HudWorldLabelText>,
+            Without<LensFlareGhostSprite>,
         ),
     >,
     mut wl_root_q: Query<
@@ -2602,6 +2769,7 @@ fn sync_retail_bitmap_hud_system(
             Without<HudBitmapBanner>,
             Without<HudWorldLabelImage>,
             Without<HudWorldLabelText>,
+            Without<LensFlareGhostSprite>,
         ),
     >,
     mut wl_img_q: Query<
@@ -2611,6 +2779,7 @@ fn sync_retail_bitmap_hud_system(
             Without<HudBitmapBanner>,
             Without<HudWorldLabelRoot>,
             Without<HudWorldLabelText>,
+            Without<LensFlareGhostSprite>,
         ),
     >,
     mut wl_txt_q: Query<
@@ -2626,6 +2795,7 @@ fn sync_retail_bitmap_hud_system(
             Without<HudBitmapBanner>,
             Without<HudWorldLabelRoot>,
             Without<HudWorldLabelImage>,
+            Without<LensFlareGhostSprite>,
         ),
     >,
 ) {
@@ -2687,7 +2857,7 @@ fn sync_retail_bitmap_hud_system(
             HudBitmapBanner::FeedTop => (
                 feed_top_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
                 feed_top_val.as_ref().map(|v| v.1).unwrap_or(Color::WHITE),
-                1.05_f32,
+                1.0_f32,
             ),
             HudBitmapBanner::ModeSub => (
                 mode_sub_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
@@ -2695,7 +2865,25 @@ fn sync_retail_bitmap_hud_system(
                     .as_ref()
                     .map(|v| v.1)
                     .unwrap_or(Color::srgba(0.75, 0.98, 0.80, 0.88)),
-                0.86_f32,
+                0.84_f32,
+            ),
+            HudBitmapBanner::ScoreTicker => (
+                overlays.score_ticker.as_deref().unwrap_or(""),
+                Color::srgba(0.95, 0.96, 0.65, 0.94),
+                0.82_f32,
+            ),
+            HudBitmapBanner::Salvage => (
+                overlays
+                    .salvage_banner
+                    .as_ref()
+                    .map(|(s, _)| s.as_str())
+                    .unwrap_or(""),
+                overlays
+                    .salvage_banner
+                    .as_ref()
+                    .map(|(_, c)| *c)
+                    .unwrap_or(Color::srgb(0.28, 1.0, 0.36)),
+                1.75_f32,
             ),
         };
         if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw) {
@@ -2752,6 +2940,78 @@ fn sync_retail_bitmap_hud_system(
             node.display = Display::None;
         }
     }
+}
+
+fn sync_lens_flare_ghosts_system(
+    state: Option<Res<HudState>>,
+    art: Res<HudArtwork>,
+    flare: Res<LensFlareOverlayState>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut ghosts: Query<(&LensFlareGhostSprite, &mut ImageNode, &mut Node)>,
+) {
+    let show = flare.enabled
+        && flare.intensity > 0.02
+        && state
+            .as_ref()
+            .is_none_or(|s| s.visible && !s.show_scoreboard);
+    let Some(ghost_img) = art.lens_flare_ghost.as_ref() else {
+        for (_, _, mut node) in &mut ghosts {
+            node.display = Display::None;
+        }
+        return;
+    };
+    let sun = if show { flare.sun_screen_norm } else { None };
+    let min_dim = windows
+        .single()
+        .map(|w| w.width().min(w.height()))
+        .unwrap_or(720.0);
+
+    for (LensFlareGhostSprite(idx), mut img, mut node) in &mut ghosts {
+        let Some(sun_pos) = sun else {
+            node.display = Display::None;
+            continue;
+        };
+        let Some(([gx, gy], size_px, [r, g, b])) =
+            retail_lens_flare_ghost_rect(*idx, sun_pos, min_dim)
+        else {
+            node.display = Display::None;
+            continue;
+        };
+        if !(-0.15..=1.15).contains(&gx) || !(-0.15..=1.15).contains(&gy) {
+            node.display = Display::None;
+            continue;
+        }
+        if img.image != *ghost_img {
+            img.image = ghost_img.clone();
+        }
+        let alpha = (flare.intensity * 0.42).clamp(0.0, 0.55);
+        img.color = Color::srgba(r, g, b, alpha);
+        node.left = Val::Percent(gx * 100.0);
+        node.top = Val::Percent(gy * 100.0);
+        node.width = Val::Px(size_px);
+        node.height = Val::Px(size_px);
+        node.margin = UiRect {
+            left: Val::Px(-size_px * 0.5),
+            top: Val::Px(-size_px * 0.5),
+            ..default()
+        };
+        node.display = Display::Flex;
+    }
+}
+
+fn is_rear_or_dropper_weapon(slot: &i82_sim::weapons::WeaponSlot) -> bool {
+    let m = slot.mount.trim().to_ascii_lowercase();
+    m.contains("rear")
+        || m.contains("drop")
+        || matches!(
+            slot.class,
+            WeaponClass::DropperFire
+                | WeaponClass::DropperOil
+                | WeaponClass::DropperMine
+                | WeaponClass::DropperPopUpMine
+                | WeaponClass::DropperPaint
+                | WeaponClass::DropperSmoke
+        )
 }
 
 fn scoreboard_vehicle_label<'a>(snap: &HudSnapshot, row: &'a i82_sim::modes::ScoreRow) -> &'a str {
@@ -3286,6 +3546,21 @@ fn update_driving_hud_panels_and_bars(
         } else {
             Display::None
         };
+        // Retail DLL 0x10155900..0x10155dc0 (H7): horizontal bar between front/turret and rear/dropper weapons.
+        let show_divider = snap.control_mode != ControlMode::OnFoot
+            && idx > 0
+            && snap.weapons.get(idx).is_some_and(is_rear_or_dropper_weapon)
+            && snap
+                .weapons
+                .get(idx - 1)
+                .is_some_and(|prev| !is_rear_or_dropper_weapon(prev));
+        if show_divider {
+            node.border = UiRect::top(Val::Px(1.0));
+            node.padding = UiRect::top(Val::Px(3.0));
+        } else {
+            node.border = UiRect::ZERO;
+            node.padding = UiRect::ZERO;
+        }
     }
 
     // H8 (DLL PHYSICS_RE.md §11.2): active weapon lamp blinks at 0.10s period with 1 - exp(-10t) fade
@@ -3481,19 +3756,11 @@ fn update_driving_hud_panels_and_bars(
                     **text = String::new();
                 }
             }
-            HudTextRole::WeaponAmmoCount(idx) => {
-                if snap.control_mode == ControlMode::OnFoot {
-                    text_node.display = Display::None;
-                    **text = String::new();
-                } else if let Some(slot) = snap.weapons.get(idx)
-                    && slot.max_ammo > 0
-                {
-                    text_node.display = Display::Flex;
-                    **text = hud_display_ammo(slot.class, slot.ammo, slot.max_ammo).to_string();
-                } else {
-                    text_node.display = Display::None;
-                    **text = String::new();
-                }
+            HudTextRole::WeaponAmmoCount(_idx) => {
+                // Retail DLL 0x101552c0..0x10156aa7 (H2): weapon ammo is a plain shrinking green
+                // bar box with no numeric digits printed over it (matching og_00/04/08/25.jpg).
+                text_node.display = Display::None;
+                **text = String::new();
             }
             HudTextRole::SpecialLabel(idx) => {
                 if let Some(slot) = snap.specials.get(idx) {
@@ -3509,19 +3776,10 @@ fn update_driving_hud_panels_and_bars(
                     **text = String::new();
                 }
             }
-            HudTextRole::SpecialAmmoCount(idx) => {
-                if snap.control_mode == ControlMode::OnFoot {
-                    text_node.display = Display::None;
-                    **text = String::new();
-                } else if let Some(slot) = snap.specials.get(idx)
-                    && slot.max_ammo > 0
-                {
-                    text_node.display = Display::Flex;
-                    **text = hud_display_ammo(slot.class, slot.ammo, slot.max_ammo).to_string();
-                } else {
-                    text_node.display = Display::None;
-                    **text = String::new();
-                }
+            HudTextRole::SpecialAmmoCount(_idx) => {
+                // Retail DLL 0x101552c0..0x10156aa7 (H2): specials use shrinking green bars only.
+                text_node.display = Display::None;
+                **text = String::new();
             }
             HudTextRole::ReticleStatus => {
                 **text = if snap.respawn_pending {
@@ -5539,22 +5797,56 @@ mod tests {
         let vfs = i82_vfs::LocalDirProvider::open(&game_dir).unwrap();
         let metrics = BitmapFontMetrics::parse(&vfs.read_bytes("font.met").unwrap()).unwrap();
         let font_tga = decode_tga(&vfs.read_bytes("font.tga").unwrap()).unwrap();
-        let (img, w, h) =
+        let (_img, w, h) =
             rasterize_retail_font_line("A", &metrics, &font_tga.rgba8).expect("rasterize 'A'");
-        assert!(w >= 10.0 && h == 18.0);
-        let data = img.data.as_ref().expect("rgba bytes");
-        // Verify top apex of upright 'A' has opaque white pixels (rows 3..5), proving top-origin V.
-        let iw = w as usize;
-        let top_white = (2..6)
-            .flat_map(|y| (0..iw).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let o = (y * iw + x) * 4;
-                data[o] == 255 && data[o + 3] > 128
-            })
-            .count();
+        assert!(w >= 10.0 && h == 22.0);
+        let white_y_bounds = |s: &str| -> (usize, usize) {
+            let (im, rw, rh) =
+                rasterize_retail_font_line(s, &metrics, &font_tga.rgba8).expect("rasterize");
+            let d = im.data.as_ref().expect("rgba bytes");
+            let iw = rw as usize;
+            let ih = rh as usize;
+            let mut ymin = ih;
+            let mut ymax = 0usize;
+            for y in 0..ih {
+                for x in 0..iw {
+                    let o = (y * iw + x) * 4;
+                    if d[o] == 255 && d[o + 3] > 128 {
+                        ymin = ymin.min(y);
+                        ymax = ymax.max(y);
+                    }
+                }
+            }
+            (ymin, ymax)
+        };
+        let (a_min, a_max) = white_y_bounds("A");
+        let (q_min, q_max) = white_y_bounds("\"");
+        let (d_min, d_max) = white_y_bounds("-");
+        let (g_min, g_max) = white_y_bounds("g");
         assert!(
-            top_white >= 4,
-            "expected upright 'A' apex white pixels in rows 2..6, got {top_white}"
+            a_min <= 3 && a_max >= 14,
+            "expected upright 'A' spanning cap..baseline, got {a_min}..{a_max}"
         );
+        assert!(
+            q_min <= a_min + 1 && q_max < d_min,
+            "expected quote '\"' ({q_min}..{q_max}) near cap-top above hyphen '-' ({d_min}..{d_max})"
+        );
+        assert!(
+            d_min > a_min + 4 && d_max < a_max - 1,
+            "expected hyphen '-' ({d_min}..{d_max}) vertically centered within 'A' ({a_min}..{a_max})"
+        );
+        assert!(
+            g_min > a_min + 2 && g_max > a_max + 2,
+            "expected descender 'g' ({g_min}..{g_max}) below 'A' baseline ({a_max})"
+        );
+
+        // Verify R6 7-ghost retail lens-flare axis layout.
+        let (g0_pos, g0_sz, _) =
+            retail_lens_flare_ghost_rect(0, [0.7, 0.3], 720.0).expect("ghost 0");
+        let (_g3_pos, g3_sz, _) =
+            retail_lens_flare_ghost_rect(3, [0.7, 0.3], 720.0).expect("ghost 3");
+        let (g6_pos, _, _) = retail_lens_flare_ghost_rect(6, [0.7, 0.3], 720.0).expect("ghost 6");
+        assert!(g0_pos[0] > 0.7 && g6_pos[0] < 0.3);
+        assert!(g3_sz > g0_sz);
     }
 }

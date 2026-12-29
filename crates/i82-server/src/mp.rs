@@ -366,6 +366,10 @@ pub enum ClientPacket {
         text: String,
         #[serde(default)]
         channel: Option<String>,
+        #[serde(default)]
+        target_peer_id: Option<u32>,
+        #[serde(default)]
+        target_name: Option<String>,
     },
 }
 
@@ -556,6 +560,8 @@ pub enum ServerPacket {
         channel: String,
         #[serde(default)]
         team: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
 }
 
@@ -2538,39 +2544,100 @@ impl MpHub {
                                 }
                             }
                         }
-                        ClientPacket::Chat { text, channel } => {
+                        ClientPacket::Chat {
+                            text,
+                            channel,
+                            target_peer_id,
+                            target_name,
+                        } => {
                             if let Some(rk) = &joined_room {
                                 let clean_text: String = text.trim().chars().take(300).collect();
                                 if clean_text.is_empty() {
                                     continue;
                                 }
-                                let is_team = channel
+                                let is_whisper = channel
                                     .as_deref()
-                                    .is_some_and(|c| c.eq_ignore_ascii_case("team"));
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("whisper"));
+                                let is_team = !is_whisper
+                                    && channel
+                                        .as_deref()
+                                        .is_some_and(|c| c.eq_ignore_ascii_case("team"));
                                 let rooms = self.rooms.read().await;
                                 if let Some(r) = rooms.get(rk)
                                     && let Some(sender) = r.peers.get(&peer_id)
-                                    && let Ok(j) = serde_json::to_string(&ServerPacket::Chat {
-                                        from: sender.name.clone(),
-                                        text: clean_text,
-                                        channel: if is_team { "team" } else { "all" }.to_string(),
-                                        team: sender.team,
-                                    })
                                 {
-                                    // Team chat is addressed to the sender's team by the room's own
-                                    // team records, so no other socket ever gets it on the wire.
-                                    let message = if is_team {
-                                        let teammates: Vec<u32> = r
-                                            .peers
-                                            .iter()
-                                            .filter(|(_, peer)| peer.team == sender.team)
-                                            .map(|(id, _)| *id)
-                                            .collect();
-                                        RoomMessage::to_peers(j, teammates)
-                                    } else {
-                                        RoomMessage::to_room(j)
-                                    };
-                                    let _ = r.tx.send(message);
+                                    if is_whisper {
+                                        let target = target_peer_id
+                                            .and_then(|tid| r.peers.get(&tid).map(|p| (tid, p)))
+                                            .or_else(|| {
+                                                let needle = target_name
+                                                    .as_deref()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())?;
+                                                r.peers
+                                                    .iter()
+                                                    .find(|(_, p)| {
+                                                        p.name.eq_ignore_ascii_case(needle)
+                                                    })
+                                                    .or_else(|| {
+                                                        let low = needle.to_ascii_lowercase();
+                                                        r.peers.iter().find(|(_, p)| {
+                                                            p.name
+                                                                .to_ascii_lowercase()
+                                                                .starts_with(&low)
+                                                        })
+                                                    })
+                                                    .map(|(id, p)| (*id, p))
+                                            });
+                                        if let Some((tid, recipient)) = target {
+                                            if let Ok(j) = serde_json::to_string(&ServerPacket::Chat {
+                                                from: sender.name.clone(),
+                                                text: clean_text,
+                                                channel: "whisper".to_string(),
+                                                team: sender.team,
+                                                to: Some(recipient.name.clone()),
+                                            }) {
+                                                let mut targets = vec![peer_id];
+                                                if tid != peer_id {
+                                                    targets.push(tid);
+                                                }
+                                                let _ = r.tx.send(RoomMessage::to_peers(j, targets));
+                                            }
+                                        } else if let Ok(err) =
+                                            serde_json::to_string(&ServerPacket::Error {
+                                                message: "Whisper target not found in room."
+                                                    .to_string(),
+                                                fatal: false,
+                                            })
+                                        {
+                                            let _ =
+                                                r.tx.send(RoomMessage::to_peers(err, vec![peer_id]));
+                                        }
+                                    } else if let Ok(j) =
+                                        serde_json::to_string(&ServerPacket::Chat {
+                                            from: sender.name.clone(),
+                                            text: clean_text,
+                                            channel: if is_team { "team" } else { "all" }
+                                                .to_string(),
+                                            team: sender.team,
+                                            to: None,
+                                        })
+                                    {
+                                        // Team chat is addressed to the sender's team by the room's own
+                                        // team records, so no other socket ever gets it on the wire.
+                                        let message = if is_team {
+                                            let teammates: Vec<u32> = r
+                                                .peers
+                                                .iter()
+                                                .filter(|(_, peer)| peer.team == sender.team)
+                                                .map(|(id, _)| *id)
+                                                .collect();
+                                            RoomMessage::to_peers(j, teammates)
+                                        } else {
+                                            RoomMessage::to_room(j)
+                                        };
+                                        let _ = r.tx.send(message);
+                                    }
                                 }
                             }
                         }
@@ -4618,6 +4685,8 @@ Vehicle_Data {
         let chat = |text: &str, channel: &str| ClientPacket::Chat {
             text: text.to_string(),
             channel: Some(channel.to_string()),
+            target_peer_id: None,
+            target_name: None,
         };
         // However the channel is spelled, the text itself must stay off the other team's wire.
         let alpha_secrets = ["alpha one", "alpha two"];
@@ -5589,6 +5658,86 @@ Vehicle_Data {
         assert!(
             g2 > g1,
             "rejoin with same peer_id must receive strictly higher conn_gen: g1={g1}, g2={g2}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave142_whisper_chat_is_private_to_sender_and_recipient() {
+        let hub = MpHub::new();
+        let room = hub
+            .create_room(CreateRoomRequest {
+                name: "Whisper Test".to_string(),
+                description: String::new(),
+                password: String::new(),
+                arena: "m10".to_string(),
+                mode: "killfest".to_string(),
+                max_players: 8,
+                ai_bots: 0,
+                ai_difficulty: 1,
+                time_limit_min: 0,
+                condition_limit: 0,
+                team_count: 0,
+                potato_timer_sec: 30,
+                max_value: 0,
+                max_weight_class: String::new(),
+                restrict_flags: Vec::new(),
+                host: "Alice".to_string(),
+            })
+            .await
+            .expect("create room");
+        let (addr, server) = serve(hub.clone()).await;
+
+        let mut alice = Client::connect(addr).await;
+        let (_, _) = join(&mut alice, &room.room, "killfest", "Alice").await;
+        let mut bob = Client::connect(addr).await;
+        let (_, _) = join(&mut bob, &room.room, "killfest", "Bob").await;
+        let mut eve = Client::connect(addr).await;
+        let (_, _) = join(&mut eve, &room.room, "killfest", "Eve").await;
+
+        alice
+            .send(&ClientPacket::Chat {
+                text: "secret rendezvous".to_string(),
+                channel: Some("whisper".to_string()),
+                target_peer_id: None,
+                target_name: Some("Bob".to_string()),
+            })
+            .await;
+
+        let is_secret = |p: &ServerPacket| {
+            matches!(
+                p,
+                ServerPacket::Chat {
+                    from,
+                    text,
+                    channel,
+                    to: Some(to_name),
+                    ..
+                } if from == "Alice" && text == "secret rendezvous" && channel == "whisper" && to_name == "Bob"
+            )
+        };
+        alice.expect("alice sees own whisper echo", is_secret).await;
+        bob.expect("bob receives private whisper", is_secret).await;
+
+        // Eve sends a public sentinel so we confirm Eve never saw the private whisper before it.
+        alice
+            .send(&ClientPacket::Chat {
+                text: "public hello".to_string(),
+                channel: Some("all".to_string()),
+                target_peer_id: None,
+                target_name: None,
+            })
+            .await;
+        let eve_pkts = eve
+            .expect(
+                "eve sees public chat only",
+                |p| matches!(p, ServerPacket::Chat { text, .. } if text == "public hello"),
+            )
+            .await;
+        assert!(
+            !eve_pkts.iter().any(is_secret),
+            "eavesdropper Eve must never receive Alice->Bob private whisper"
         );
 
         server.abort();

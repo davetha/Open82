@@ -2335,16 +2335,83 @@ const LOST_UNUSED_WAV_JUKEBOX = [
 ];
 
 const LOST_UNUSED_VO_JUKEBOX = [
-  ["ep006v00.wav", "Cut Epilogue 06"],
-  ["ep013x00.wav", "Cut Epilogue 13"],
-  ["ep014x00.wav", "Cut Epilogue 14"],
-  ["gngrov04.wav", "Groove Cut Line"],
-  ["gnskyv09.wav", "Skeeter Cut #1"],
-  ["gnskyx24.wav", "Skeeter Cut #2"],
-  ["gntauv31.wav", "Taurus Cut #1"],
-  ["gntauv34.wav", "Taurus Cut #2"],
-  ["an001x05.wav", "Announcer Cut #1"],
-  ["an014x00.wav", "Announcer Cut #2"],
+  // 4 Cut Epilogue / Extended Cutscene clips
+  ["ep006v00.wav", "Epilogue 06 (407 KB)", "ep"],
+  ["ep006x01.wav", "Epilogue 06 Alt (102 KB)", "ep"],
+  ["ep013x00.wav", "Epilogue 13 (48 KB)", "ep"],
+  ["ep014x00.wav", "Epilogue 14 (353 KB)", "ep"],
+  // 4 Cut Groove & Skye / Skeeter lines
+  ["gngrov04.wav", "Groove Cut #04", "crew"],
+  ["gnskyv09.wav", "Skye Cut v09", "crew"],
+  ["gnskyv11.wav", "Skye Cut v11", "crew"],
+  ["gnskyx24.wav", "Skye Cut x24", "crew"],
+  // 12 Cut Taurus quips / poetry takes
+  ["gntauv31.wav", "Taurus Cut v31", "taurus"],
+  ["gntauv34.wav", "Taurus Cut v34", "taurus"],
+  ["gntauv49.wav", "Taurus Cut v49", "taurus"],
+  ["gntauv63.wav", "Taurus Cut v63", "taurus"],
+  ["gntaux34.wav", "Taurus Alt x34", "taurus"],
+  ["gntaux50.wav", "Taurus Alt x50", "taurus"],
+  ["gntaux51.wav", "Taurus Alt x51", "taurus"],
+  ["gntaux57.wav", "Taurus Alt x57", "taurus"],
+  ["gntaux59.wav", "Taurus Alt x59", "taurus"],
+  ["gntaux63.wav", "Taurus Alt x63", "taurus"],
+  ["gntaux69.wav", "Taurus Alt x69", "taurus"],
+  ["gntaux88.wav", "Taurus Alt x88", "taurus"],
+  // 53 Cut Story / Mission / Announcer clips
+  ["an001x05.wav", "an001x05", "story"],
+  ["an004x16.wav", "an004x16", "story"],
+  ["an005v06.wav", "an005v06 (170 KB)", "story"],
+  ["an005x01.wav", "an005x01", "story"],
+  ["an006v11.wav", "an006v11 (96 KB)", "story"],
+  ["an006v12.wav", "an006v12", "story"],
+  ["an006v22.wav", "an006v22", "story"],
+  ["an008x01.wav", "an008x01", "story"],
+  ["an008x11.wav", "an008x11", "story"],
+  ["an008x20.wav", "an008x20", "story"],
+  ["an010v23.wav", "an010v23", "story"],
+  ["an012v13.wav", "an012v13", "story"],
+  ["an012v15.wav", "an012v15", "story"],
+  ["an012x07.wav", "an012x07 (95 KB)", "story"],
+  ["an012x13.wav", "an012x13", "story"],
+  ["an012x15.wav", "an012x15", "story"],
+  ["an014x00.wav", "an014x00 (146 KB)", "story"],
+  ["an015v06.wav", "an015v06 (97 KB)", "story"],
+  ["an016v10.wav", "an016v10", "story"],
+  ["an016x02.wav", "an016x02 (84 KB)", "story"],
+  ["an017x01.wav", "an017x01", "story"],
+  ["an017x03.wav", "an017x03", "story"],
+  ["an017x05.wav", "an017x05 (140 KB)", "story"],
+  ["an017x10.wav", "an017x10 (116 KB)", "story"],
+  ["an020v03.wav", "an020v03", "story"],
+  ["an020v12.wav", "an020v12", "story"],
+  ["an020x04.wav", "an020x04", "story"],
+  ["an021x00.wav", "an021x00", "story"],
+  ["an021x01.wav", "an021x01 (77 KB)", "story"],
+  ["an021x04.wav", "an021x04", "story"],
+  ["an021x14.wav", "an021x14 (155 KB)", "story"],
+  ["an022v12.wav", "an022v12", "story"],
+  ["an023x06.wav", "an023x06", "story"],
+  ["an023x11.wav", "an023x11", "story"],
+  ["an025x06.wav", "an025x06", "story"],
+  ["an102x05.wav", "an102x05 (116 KB)", "story"],
+  ["an103x02.wav", "an103x02 (92 KB)", "story"],
+  ["an103x05.wav", "an103x05", "story"],
+  ["an103x10.wav", "an103x10", "story"],
+  ["an114v18.wav", "an114v18", "story"],
+  ["an114x06.wav", "an114x06", "story"],
+  ["an114x13.wav", "an114x13", "story"],
+  ["an116x01.wav", "an116x01", "story"],
+  ["an116x03.wav", "an116x03", "story"],
+  ["an116x06.wav", "an116x06", "story"],
+  ["an123v16.WAV", "an123v16", "story"],
+  ["an123v17.wav", "an123v17", "story"],
+  ["an123v18.wav", "an123v18", "story"],
+  ["an123x04.wav", "an123x04", "story"],
+  ["an124x04.wav", "an124x04", "story"],
+  ["an218v23.wav", "an218v23", "story"],
+  ["an218v24.wav", "an218v24", "story"],
+  ["an218v25.wav", "an218v25", "story"],
 ];
 
 const LOST_DLL_CHEATS = [
@@ -2510,22 +2577,72 @@ function populateLostVaultInspector() {
     }
   }
   const voEl = document.getElementById("lost-vo-jukebox");
+  const voCatsEl = document.getElementById("lost-vo-cats");
+  const voFilterEl = document.getElementById("lost-vo-filter");
   if (voEl && !voEl.dataset.populated) {
     voEl.dataset.populated = "1";
-    for (const [wav, label] of LOST_UNUSED_VO_JUKEBOX) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dd-pushbtn";
-      btn.style.cssText = "padding:3px 7px;font-size:10px;color:#8ad4ff;";
-      btn.title = `Play unreferenced original Data/VO/${wav}`;
-      btn.textContent = `▶ ${label}`;
-      btn.addEventListener("click", () => {
-        playVoClip(wav, 0.95);
-        const st = document.getElementById("lost-status");
-        if (st) st.textContent = `Playing unreferenced 1999 voice clip: Data/VO/${wav}`;
-      });
-      voEl.appendChild(btn);
+    let activeCat = "all";
+    const cats = [
+      ["all", `All (${LOST_UNUSED_VO_JUKEBOX.length})`],
+      ["ep", "Epilogue (4)"],
+      ["taurus", "Taurus (12)"],
+      ["crew", "Skye & Groove (4)"],
+      ["story", "Story/Mission (53)"],
+    ];
+    const renderVoList = () => {
+      const q = (voFilterEl?.value || "").trim().toLowerCase();
+      voEl.innerHTML = "";
+      let shown = 0;
+      for (const [wav, label, cat] of LOST_UNUSED_VO_JUKEBOX) {
+        if (activeCat !== "all" && cat !== activeCat) continue;
+        if (q && !wav.toLowerCase().includes(q) && !label.toLowerCase().includes(q)) continue;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "dd-pushbtn";
+        btn.style.cssText = "padding:3px 7px;font-size:10px;color:#8ad4ff;";
+        btn.title = `Play unreferenced original Data/VO/${wav}`;
+        btn.textContent = `▶ ${label}`;
+        btn.addEventListener("click", () => {
+          playVoClip(wav, 0.95);
+          const st = document.getElementById("lost-status");
+          if (st) st.textContent = `Playing unreferenced 1999 voice clip: Data/VO/${wav}`;
+        });
+        voEl.appendChild(btn);
+        shown++;
+      }
+      if (shown === 0) {
+        const empty = document.createElement("span");
+        empty.style.cssText = "font:11px var(--mono);color:#8aa0b8;";
+        empty.textContent = "No clips match that filter.";
+        voEl.appendChild(empty);
+      }
+    };
+    if (voCatsEl) {
+      voCatsEl.innerHTML = "";
+      for (const [catId, catLabel] of cats) {
+        const cbtn = document.createElement("button");
+        cbtn.type = "button";
+        cbtn.className = "dd-pushbtn";
+        cbtn.dataset.voCat = catId;
+        cbtn.style.cssText =
+          catId === "all"
+            ? "padding:2px 7px;font-size:10px;color:#ffd066;border-color:#ffd066;"
+            : "padding:2px 7px;font-size:10px;color:#b8d4ee;";
+        cbtn.textContent = catLabel;
+        cbtn.addEventListener("click", () => {
+          activeCat = catId;
+          voCatsEl.querySelectorAll("button").forEach((b) => {
+            const on = b.dataset.voCat === activeCat;
+            b.style.color = on ? "#ffd066" : "#b8d4ee";
+            b.style.borderColor = on ? "#ffd066" : "";
+          });
+          renderVoList();
+        });
+        voCatsEl.appendChild(cbtn);
+      }
     }
+    voFilterEl?.addEventListener("input", renderVoList);
+    renderVoList();
   }
 }
 
@@ -2576,16 +2693,32 @@ async function launchLostFeaturesMod() {
             'Mission_Description: "Lost Terrain: Construction Site Alt (m07a.mrm) + Orphan Vault"',
           );
         if (includeMuseum) {
-          // Place all 10 unplaced orphan .sbx models in an open exhibition row right ahead of spawn (982, 5.2, 452).
+          // Place all 10 unplaced orphan .sbx models in a clean exhibition promenade directly ahead
+          // of m07 User_Header (1126.72, 5.27, 959.77) along +Z, with smaller props in front and
+          // larger architectural pieces (a_49swl1, a_49tnst, a_bmdno1, ref-road) spaced behind
+          // so every model stands clearly visible without clipping into its neighbors.
+          const museumLayout = [
+            ["mfcannon", -4.0, 14.0, 6.8],
+            ["ped_arm1", 4.0, 14.0, 6.8],
+            ["sd16txc00", -8.0, 22.0, 5.4],
+            ["a_frzro1", 9.0, 30.0, 5.4],
+            ["a_bmdno1", -12.0, 44.0, 5.4],
+            ["a_swsts1", 12.0, 56.0, 5.4],
+            ["a_mlstrt", -14.0, 74.0, 5.4],
+            ["a_49tnst", 14.0, 88.0, 5.4],
+            ["ref-road", -10.0, 102.0, 5.4],
+            ["a_49swl1", 0.0, 120.0, 5.4],
+          ];
+          const spawnX = 1126.72;
+          const spawnZ = 959.77;
           let museumBlocks = "";
-          LOST_ORPHAN_SBX_MUSEUM.forEach((stem, idx) => {
+          museumLayout.forEach(([stem, lane, ahead, py], idx) => {
             const stfName = `lost_orph${idx}.stf`;
             const stfText = `Structure_Object\r\nEntity_Data {\r\n\tGeometry_Files {\r\n\t\tMax_Radius = 40.0\r\n\t\t${stem}.six\r\n\t}\r\n\tSurface_Audio_Type\tConcrete\r\n}\r\nStructure_Data {\r\n}\r\n`;
             addOverlayFile(stfName, new TextEncoder().encode(stfText));
-            const px = (944.0 + idx * 9.0).toFixed(4);
-            const py = "5.3500";
-            const pz = "432.0000";
-            museumBlocks += `\r\nObject_Header {\r\n\tTransform {\r\n\t\t1.000000; 0.000000; 0.000000;\r\n\t\t0.000000; 1.000000; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t${px}; ${py}; ${pz};\r\n\t}\r\n\tFile: ${stfName}\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_${stem}\r\n\tTeam: 0\r\n}\r\n`;
+            const px = (spawnX + lane).toFixed(4);
+            const pz = (spawnZ + ahead).toFixed(4);
+            museumBlocks += `\r\nObject_Header {\r\n\tTransform {\r\n\t\t1.000000; 0.000000; 0.000000;\r\n\t\t0.000000; 1.000000; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t${px}; ${py.toFixed(4)}; ${pz};\r\n\t}\r\n\tFile: ${stfName}\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_${stem}\r\n\tTeam: 0\r\n}\r\n`;
           });
           patched += museumBlocks;
         }
@@ -3257,7 +3390,11 @@ async function toggleMultiplayer(opts = null) {
         leaveMultiplayer();
       }
     } else if (msg.type === "chat") {
-      if (msg.channel === "team") {
+      if (msg.channel === "whisper") {
+        const sender = msg.from || msg.name || "Driver";
+        const target = msg.to ? ` -> ${msg.to}` : "";
+        appendLobbyChat(`[WHISPER ${sender}${target}]`, msg.text || "");
+      } else if (msg.channel === "team") {
         if (msg.team && msg.team === shell.mpTeam) {
           appendLobbyChat(`[TEAM] ${msg.from || msg.name || "Driver"}`, msg.text || "");
         }
@@ -3368,6 +3505,7 @@ async function startClient() {
     shell.wasm = mod;
     shell.wasm.set_rear_view_mirror?.(shell.rearViewMirror);
     shell.wasm.set_auto_respawn?.(Boolean(shell.autoRespawn));
+    shell.wasm.set_lens_flares?.(shell.lensFlares !== false);
   } catch (err) {
     showFatal(
       "The WebAssembly client did not start.",
@@ -4528,14 +4666,27 @@ function wireUi() {
       if (dom.hostErr) dom.hostErr.textContent = String(e);
     }
   });
+  const buildChatPacket = (raw, forceTeam = false) => {
+    const whisperMatch = raw.match(/^\/(?:w|whisper)\s+(\S+)\s+([\s\S]+)$/i);
+    if (whisperMatch) {
+      return {
+        type: "chat",
+        channel: "whisper",
+        target_name: whisperMatch[1].trim(),
+        text: whisperMatch[2].trim(),
+      };
+    }
+    const isTeam = forceTeam || /^\/t\s+/i.test(raw);
+    const text = /^\/t\s+/i.test(raw) ? raw.replace(/^\/t\s+/i, "") : raw;
+    return { type: "chat", text, channel: isTeam ? "team" : "all" };
+  };
   const sendChat = () => {
     const raw = dom.ddChatInput?.value.trim();
     if (!raw) return;
     dom.ddChatInput.value = "";
     if (shell.mpWs?.readyState === WebSocket.OPEN) {
-      const isTeam = /^\/t\s+/i.test(raw);
-      const text = isTeam ? raw.replace(/^\/t\s+/i, "") : raw;
-      shell.mpWs.send(JSON.stringify({ type: "chat", text, channel: isTeam ? "team" : "all" }));
+      const pkt = buildChatPacket(raw, false);
+      if (pkt.text) shell.mpWs.send(JSON.stringify(pkt));
     } else {
       appendLobbyChat("System", "Connect to a room first to chat.");
     }
@@ -4666,6 +4817,17 @@ function wireUi() {
     });
   }
 
+  const lensFlareToggle = document.getElementById("opt-lens-flares");
+  shell.lensFlares = readGfxFlag("i82_lens_flares", true);
+  if (lensFlareToggle) {
+    lensFlareToggle.checked = shell.lensFlares;
+    lensFlareToggle.addEventListener("change", () => {
+      shell.lensFlares = lensFlareToggle.checked;
+      localStorage.setItem("i82_lens_flares", shell.lensFlares ? "1" : "0");
+      shell.wasm?.set_lens_flares?.(shell.lensFlares);
+    });
+  }
+
   shell.gfxOpts = {
     upscale: readGfxFlag("i82_gfx_upscale", false),
     aniso: readGfxFlag("i82_gfx_aniso", false),
@@ -4768,11 +4930,11 @@ function wireUi() {
       if (dom.ingameChatBar) dom.ingameChatBar.hidden = true;
       dom.canvas.focus();
       if (raw) {
-        const text = /^\/t\s+/i.test(raw) ? raw.replace(/^\/t\s+/i, "") : raw;
+        const pkt = buildChatPacket(raw, isTeam);
         if (shell.mpWs?.readyState === WebSocket.OPEN) {
-          shell.mpWs.send(JSON.stringify({ type: "chat", text, channel: isTeam ? "team" : "all" }));
+          if (pkt.text) shell.mpWs.send(JSON.stringify(pkt));
         } else {
-          appendLobbyChat(shell.mpName, text);
+          appendLobbyChat(shell.mpName, pkt.text || raw);
         }
       }
     } else if (e.key === "Escape") {
@@ -4860,10 +5022,9 @@ function wireUi() {
     const raw = dom.ddResultChatInput?.value?.trim();
     if (!raw) return;
     if (shell.mpWs?.readyState === WebSocket.OPEN) {
-      const isTeam = /^\/t\s+/i.test(raw);
-      const text = isTeam ? raw.replace(/^\/t\s+/i, "") : raw;
-      if (text) {
-        shell.mpWs.send(JSON.stringify({ type: "chat", text, channel: isTeam ? "team" : "all" }));
+      const pkt = buildChatPacket(raw, false);
+      if (pkt.text) {
+        shell.mpWs.send(JSON.stringify(pkt));
       }
     }
     if (dom.ddResultChatInput) dom.ddResultChatInput.value = "";

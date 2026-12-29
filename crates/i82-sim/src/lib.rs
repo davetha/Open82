@@ -4,9 +4,12 @@ mod messages;
 pub mod mission;
 pub mod modes;
 pub mod pedestrian;
+mod roster;
 pub mod vehicle;
 #[cfg(test)]
 mod wave130;
+#[cfg(test)]
+mod wave142;
 pub mod weapons;
 pub mod world;
 
@@ -20,11 +23,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::ai::compute_bot_goal;
 use crate::mission::{ActorOrder, MissionAction, MissionRuntime, MissionWorldView};
+pub use crate::modes::SalvageHud;
 use crate::modes::{AiSkill, GameMode, ModeRuntime, ScoreRow};
 use crate::pedestrian::{ControlMode, PedestrianInput, PedestrianState, RemotePedestrian};
-pub use crate::vehicle::ChassisLocomotion;
 #[cfg(test)]
 use crate::vehicle::step_vehicle;
+pub use crate::vehicle::{ChassisLocomotion, PaintDentHit};
 use crate::vehicle::{
     InternalDamage, ThreatFlags, VehicleInput, VehiclePhysicsSpec, VehicleState,
     resolve_vehicle_contact,
@@ -391,6 +395,8 @@ pub struct SimSession {
     pub match_team_count: u8,
     pub mode_runtime: ModeRuntime,
     solo_cash: modes::SoloCash,
+    /// Present for the simulation step which dispatches the 30 s ticker.
+    pub score_ticker: Option<String>,
     pub player_control: ControlMode,
     pub pedestrian: PedestrianState,
     // +0x2d8 on the current local input actor (PEDO or VHCL).
@@ -871,6 +877,14 @@ impl SimSession {
         vehicle_specials.push(p_specs);
         next_vid += 1;
 
+        // Clown Town already has seven SSS driver placeholders. Do not
+        // count those as extra players alongside the selected AI list.
+        let clown_town = mission_runtime.is_none()
+            && matches!(
+                world.level_name.to_ascii_lowercase().as_str(),
+                "m06" | "m06.msa"
+            )
+            && vfs.exists("ais02.cfg");
         let mut placed_bot_idx = 0usize;
         let mut occupied_bots = 0usize;
         for (placement, obj) in msa.objects.iter().enumerate() {
@@ -881,6 +895,12 @@ impl SimSession {
             // B1: never spawn static armored bunker emplacements (t14bnk01.vdf / aaebnkr1.cdf) as driving bots
             if !low.ends_with(".vdf")
                 || (low == "user.vdf" && mission_runtime.is_none())
+                || (clown_town
+                    && low == "roygen01.vdf"
+                    && obj
+                        .driver
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case("sss.stf")))
                 || low.contains("bnk")
                 || low.contains("bunker")
             {
@@ -955,16 +975,29 @@ impl SimSession {
 
         // Spawn retail arena roster bots when the arena has no driven placed cars (m10, m02, etc.)
         if occupied_bots == 0 {
+            let retail_roster = roster::load(&world.level_name, vfs);
+            let starting = if retail_roster.is_empty() || mission_runtime.is_some() {
+                3
+            } else {
+                retail_roster
+                    .iter()
+                    .filter(|r| r.active)
+                    .count()
+                    .min(BOT_PRESETS.len())
+            };
             let extra_spawns: Vec<_> = world
                 .spawn_points
                 .iter()
                 .filter(|s| s.position.distance(player_pos) > 25.0)
-                .take(3)
+                .take(starting)
                 .collect();
-            let retail_roster = Self::bot_roster(&world.level_name, vfs);
             for (idx, sp) in extra_spawns.into_iter().enumerate() {
-                let (mut spec, mut wpns, mut specs, mut contact) =
-                    load_vehicle_spec_and_loadout(BOT_PRESETS[idx], vfs, &catalog, true);
+                let (mut spec, mut wpns, mut specs, mut contact) = load_vehicle_spec_and_loadout(
+                    roster::vehicle(retail_roster.get(idx), idx),
+                    vfs,
+                    &catalog,
+                    retail_roster.get(idx).is_none_or(|d| d.vdf.is_none()),
+                );
                 apply_map_restrictions(
                     &world.restrictions,
                     &mut spec,
@@ -979,7 +1012,9 @@ impl SimSession {
                 } else {
                     2
                 };
-                let bot_name = retail_roster.get(idx).cloned().unwrap_or_else(|| {
+                let driver = retail_roster.get(idx);
+                let team = driver.filter(|d| d.team > 0).map_or(team, |d| d.team);
+                let bot_name = driver.map(|r| r.name.clone()).unwrap_or_else(|| {
                     if team == 1 {
                         format!("Wingman {}", idx + 1)
                     } else {
@@ -996,6 +1031,7 @@ impl SimSession {
                     sp.position,
                     sp.rotation,
                 );
+                veh.bot_aggression = driver.and_then(|r| r.aggression);
                 veh.contact_damage_bonus = contact;
                 let g = world.sample_ground(veh.position);
                 veh.position.y = g.height + 0.04;
@@ -1049,6 +1085,7 @@ impl SimSession {
             match_team_count: 0,
             mode_runtime,
             solo_cash,
+            score_ticker: None,
             player_control: if parked.is_some() {
                 ControlMode::OnFoot
             } else {
@@ -1313,6 +1350,7 @@ impl SimSession {
         }
         self.mode_runtime = ModeRuntime::new(effective, &self.world, &self.vehicles);
         self.solo_cash.reset_score();
+        self.score_ticker = None;
         // M2: re-apply persisted match options so mode changes never drop time/potato/condition limits
         self.apply_persisted_match_options();
         if self.mission_runtime.is_none() {
@@ -1507,7 +1545,7 @@ impl SimSession {
         }
         if current_bots.len() < target {
             let need = target - current_bots.len();
-            let retail_roster = Self::bot_roster(&self.world.level_name, vfs);
+            let retail_roster = roster::load(&self.world.level_name, vfs);
             let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
             let p_pos = self.player_position();
             let base_vid = self.vehicles.iter().map(|v| v.id).max().unwrap_or(1) + 1;
@@ -1531,7 +1569,8 @@ impl SimSession {
                         )
                     });
                 pos.y = self.world.sample_ground(pos).height + 0.04;
-                let (spec, wpns, specs, contact) = self.bot_loadout(idx, vfs);
+                let driver = retail_roster.get(idx);
+                let (spec, wpns, specs, contact) = self.bot_loadout(idx, driver, vfs);
                 let team = if !is_team_mode {
                     0
                 } else if idx.is_multiple_of(2) {
@@ -1539,11 +1578,12 @@ impl SimSession {
                 } else {
                     1
                 };
-                let bot_name = retail_roster
-                    .get(idx % retail_roster.len().max(1))
-                    .cloned()
+                let team = driver.filter(|d| d.team > 0).map_or(team, |d| d.team);
+                let bot_name = driver
+                    .map(|r| r.name.clone())
                     .unwrap_or_else(|| format!("Driver {}", idx + 1));
                 let mut veh = VehicleState::spawn(vid, team, bot_name, true, false, spec, pos, rot);
+                veh.bot_aggression = driver.and_then(|r| r.aggression);
                 veh.contact_damage_bonus = contact;
                 self.mode_runtime.ensure_score_row(&veh);
                 self.vehicles.push(veh);
@@ -1553,33 +1593,18 @@ impl SimSession {
         }
     }
 
-    fn bot_roster(level: &str, vfs: &dyn VfsProvider) -> Vec<String> {
-        let load = |file| {
-            let bytes = vfs.read_bytes(file).ok()?;
-            let entries = i82_formats::ais::parse_ais_cfg(&bytes).ok()?;
-            (!entries.is_empty()).then_some(entries)
-        };
-        let level = level.trim().to_ascii_lowercase();
-        let arena = match level.strip_suffix(".msa").unwrap_or(&level) {
-            "m02" => load("ais00.cfg"),
-            "m12" => load("ais04.cfg"),
-            _ => None,
-        };
-        arena
-            .or_else(|| load("ais.cfg"))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.name)
-            .collect()
-    }
-
     fn bot_loadout(
         &self,
         slot: usize,
+        driver: Option<&roster::Driver>,
         vfs: &dyn VfsProvider,
     ) -> (VehiclePhysicsSpec, Vec<WeaponSlot>, Vec<WeaponSlot>, f32) {
-        let (mut spec, mut weapons, mut specials, mut contact) =
-            load_vehicle_spec_and_loadout(BOT_PRESETS[slot], vfs, &self.catalog, true);
+        let (mut spec, mut weapons, mut specials, mut contact) = load_vehicle_spec_and_loadout(
+            roster::vehicle(driver, slot),
+            vfs,
+            &self.catalog,
+            driver.is_none_or(|d| d.vdf.is_none()),
+        );
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -1660,9 +1685,13 @@ impl SimSession {
                     // score and any carried objective, but restore a drivable local loadout.
                     self.remote_vehicle_ids.retain(|&remote| remote != id);
                     self.remote_generations.remove(&id);
-                    let (spec, weapons, specials, contact) = self.bot_loadout(slot, vfs);
+                    let driver = roster
+                        .get_or_insert_with(|| roster::load(&self.world.level_name, vfs))
+                        .get(slot);
+                    let (spec, weapons, specials, contact) = self.bot_loadout(slot, driver, vfs);
                     let v = &mut self.vehicles[idx];
                     v.spec = spec;
+                    v.bot_aggression = driver.and_then(|r| r.aggression);
                     v.contact_damage_bonus = contact;
                     v.engine_running = !v.destroyed;
                     self.vehicle_weapons[idx] = weapons;
@@ -1670,13 +1699,12 @@ impl SimSession {
                 }
                 continue;
             }
-            let roster =
-                roster.get_or_insert_with(|| Self::bot_roster(&self.world.level_name, vfs));
-            let name = roster
-                .get(slot)
-                .cloned()
+            let roster = roster.get_or_insert_with(|| roster::load(&self.world.level_name, vfs));
+            let driver = roster.get(slot);
+            let name = driver
+                .map(|r| r.name.clone())
                 .unwrap_or_else(|| format!("Driver {}", slot + 1));
-            let (spec, weapons, specials, contact) = self.bot_loadout(slot, vfs);
+            let (spec, weapons, specials, contact) = self.bot_loadout(slot, driver, vfs);
             let team = self.mp_bot_team(id);
             let occupied: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
             let (mut pos, rot) =
@@ -1689,6 +1717,7 @@ impl SimSession {
             }
             pos.y = self.world.sample_ground(pos).height + 0.04;
             let mut v = VehicleState::spawn(id, team, name, true, false, spec, pos, rot);
+            v.bot_aggression = driver.and_then(|r| r.aggression);
             v.contact_damage_bonus = contact;
             self.mode_runtime.ensure_score_row(&v);
             self.vehicles.push(v);
@@ -3178,6 +3207,7 @@ impl SimSession {
         }
         self.events.clear();
         for veh in &mut self.vehicles {
+            veh.paint_dents.clear();
             veh.init_controller(&mut self.effects_rng);
             for burst in &mut veh.bot_weapon_bursts {
                 *burst = (*burst - dt).max(0.);
@@ -3652,10 +3682,17 @@ impl SimSession {
                     .and_then(|rt| rt.vehicle_order(veh));
                 // setAgg changes the tactic row, not gun accuracy or damage.
                 // Unprofiled controllers start at row 4 (0x100256ea).
-                veh.bot_tactic = match (order, bot_targets[vi], &self.mission_runtime) {
-                    (Some((ActorOrder::Attack(_), route)), Some(enemy), Some(rt))
-                        if veh.spec.locomotion == ChassisLocomotion::Wheeled =>
-                    {
+                let arena_goal = (order.is_none() && self.mission_runtime.is_none()).then(|| {
+                    compute_bot_goal(
+                        &vehicles_snapshot[vi],
+                        &vehicles_snapshot,
+                        &self.mode_runtime,
+                        &self.world,
+                        true,
+                    )
+                });
+                let attack = match (order, &self.mission_runtime) {
+                    (Some((ActorOrder::Attack(_), route)), Some(rt)) => {
                         let profile = rt
                             .actor_aggression(
                                 veh.mission_driver.as_deref().unwrap_or(&veh.driver_name),
@@ -3665,6 +3702,20 @@ impl SimSession {
                                     .as_deref()
                                     .and_then(|name| rt.actor_aggression(name))
                             });
+                        Some((profile, matches!(route, Some(mission::Route::Ram))))
+                    }
+                    // Keep checkpoint, repair and objective navigation in control.
+                    (None, None)
+                        if veh.bot_aggression.is_some() && arena_goal.is_some_and(|g| g.1) =>
+                    {
+                        Some((veh.bot_aggression, false))
+                    }
+                    _ => None,
+                };
+                veh.bot_tactic = match (attack, bot_targets[vi]) {
+                    (Some((profile, forced)), Some(enemy))
+                        if veh.spec.locomotion == ChassisLocomotion::Wheeled =>
+                    {
                         veh.bot_nav_triangle =
                             ai::nav_triangle(&self.world, veh.position, veh.bot_nav_triangle);
                         // A preceding route may still have a generic reverse
@@ -3685,7 +3736,7 @@ impl SimSession {
                             veh,
                             enemy,
                             profile,
-                            matches!(route, Some(mission::Route::Ram)),
+                            forced,
                             self.sim_time,
                             &mut self.ai_gun_rng,
                         )
@@ -3738,13 +3789,15 @@ impl SimSession {
                                 });
                             (target, false)
                         }
-                        _ => compute_bot_goal(
-                            &vehicles_snapshot[vi],
-                            &vehicles_snapshot,
-                            &self.mode_runtime,
-                            &self.world,
-                            self.mission_runtime.is_none(),
-                        ),
+                        _ => arena_goal.unwrap_or_else(|| {
+                            compute_bot_goal(
+                                &vehicles_snapshot[vi],
+                                &vehicles_snapshot,
+                                &self.mode_runtime,
+                                &self.world,
+                                self.mission_runtime.is_none(),
+                            )
+                        }),
                     };
                     if self.cheat_freeze_ai && self.local_peer_id.is_none() {
                         bot_inputs[vi] = VehicleInput {
@@ -4555,6 +4608,7 @@ impl SimSession {
 
         let pedestrians = self.objective_pedestrians();
         let before_mode = self.events.len();
+        let before_tick = self.mode_runtime.match_time;
         let expired = self.mode_runtime.step_with_pedestrians(
             dt,
             &self.world,
@@ -4563,6 +4617,7 @@ impl SimSession {
             self.simtext.as_ref(),
             &mut self.events,
         );
+        self.step_score_hud(before_tick, dt);
         if expired == Some(local_vid_for_ped) && self.player_control == ControlMode::OnFoot {
             // Expiry already charged a loss. Do not score a second suicide.
             self.foot_death();
@@ -5822,8 +5877,9 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82"),
         )
         .unwrap();
-        let roster =
+        let mut roster =
             i82_formats::ais::parse_ais_cfg(&vfs.read_bytes("ais00.cfg").unwrap()).unwrap();
+        roster.sort_by_key(|r| r.active == 0);
         let check = |sim: &SimSession, n| {
             let expected = std::iter::once("You")
                 .chain(roster.iter().take(n).map(|r| r.name.as_str()))
@@ -5845,6 +5901,8 @@ mod tests {
             }
         };
         assert_eq!(sim.vehicles.iter().filter(|v| !v.occupied).count(), 9);
+        check(&sim, 6);
+        sim.set_solo_bot_count(3, &vfs);
         check(&sim, 3);
         sim.set_solo_bot_count(7, &vfs);
         sim.set_game_mode(GameMode::KillFest);
@@ -5916,7 +5974,9 @@ mod tests {
             ("m12", "ais04.cfg", "Ping Envy"),
         ] {
             let mut sim = load_test_session_mode(level, GameMode::KillFest, true).unwrap();
-            let roster = i82_formats::ais::parse_ais_cfg(&vfs.read_bytes(file).unwrap()).unwrap();
+            let mut roster =
+                i82_formats::ais::parse_ais_cfg(&vfs.read_bytes(file).unwrap()).unwrap();
+            roster.sort_by_key(|r| r.active == 0);
             let expected: Vec<_> = roster.iter().map(|e| e.name.as_str()).collect();
             let names = |sim: &SimSession| {
                 sim.vehicles
@@ -5925,19 +5985,19 @@ mod tests {
                     .map(|v| v.driver_name.clone())
                     .collect::<Vec<_>>()
             };
-            assert_eq!(names(&sim), expected[..3]);
+            assert_eq!(names(&sim), expected[..6]);
             sim.set_solo_bot_count(7, &vfs);
             assert_eq!(names(&sim), expected);
             sim.set_local_peer_id(Some(1));
             sim.set_mp_ai_config(7, 1, true, &vfs);
             assert_eq!(names(&sim), expected);
-            assert_eq!(expected[6], last);
+            assert_eq!(expected[5], last);
             if level == "m02" {
-                assert_eq!(expected[4..], ["Golfer1", "Golfer2", "Golfer3"]);
+                assert_eq!(expected[3..6], ["Golfer1", "Golfer2", "Golfer3"]);
             }
             assert_eq!(
-                SimSession::bot_roster(level, &fallback),
-                SimSession::bot_roster("m10", &vfs)
+                roster::load(level, &fallback),
+                roster::load("m10", &fallback)
             );
         }
     }

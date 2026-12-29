@@ -138,7 +138,7 @@ impl ScoreRow {
         self.score = self.cash;
     }
 
-    fn points(&self, mode: GameMode) -> i32 {
+    pub(crate) fn points(&self, mode: GameMode) -> i32 {
         match mode {
             GameMode::KillFest | GameMode::Race => self.score,
             GameMode::Scored => self.cash,
@@ -204,6 +204,8 @@ pub(crate) struct SoloCash {
     drivers: BTreeMap<String, f32>,
     user_team: i32,
     balance: f32,
+    displayed_cash: Option<f32>,
+    settled: Option<f32>,
 }
 
 impl SoloCash {
@@ -239,6 +241,8 @@ impl SoloCash {
 
     pub(crate) fn reset_score(&mut self) {
         self.balance = 0.;
+        self.displayed_cash = None;
+        self.settled = None;
     }
 
     pub(crate) fn forget(&mut self, id: u32) {
@@ -1966,5 +1970,97 @@ pub fn compute_bot_input_with_skill(
         fire: should_fire,
         toggle_engine: false,
         ..Default::default()
+    }
+}
+
+/// The animated cash amount in the Scored HUD. Color is packed AARRGGBB.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SalvageHud {
+    pub label: String,
+    pub amount: String,
+    pub argb: u32,
+}
+
+impl crate::SimSession {
+    // USER's score retains fractions. Network snapshots and cheats can
+    // replace the integer row without passing through score_solo_cash.
+    fn user_cash(&self) -> f32 {
+        let row = self
+            .mode_runtime
+            .scores
+            .iter()
+            .find(|r| r.vehicle_id == 1)
+            .map_or(0, |r| r.cash);
+        if self.solo_cash.balance as i64 as i32 == row {
+            self.solo_cash.balance
+        } else {
+            row as f32
+        }
+    }
+
+    pub(crate) fn step_score_hud(&mut self, before: f32, dt: f32) {
+        let mode = &self.mode_runtime;
+        self.score_ticker = None;
+        if self.mission_runtime.is_none()
+            && !mode.match_over
+            && (before / 30.).floor() < (mode.match_time / 30.).floor()
+            && let Some(table) = self.simtext.as_ref()
+        {
+            let line = crate::messages::score_ticker(table, mode, self.user_cash());
+            if !line.is_empty() {
+                self.score_ticker = Some(line);
+            }
+        }
+        if mode.mode != GameMode::Scored {
+            return;
+        }
+        let target = (10_000. + self.user_cash()).max(0.);
+        let cash = &mut self.solo_cash;
+        let dt = dt.min(0.1);
+        let displayed = cash.displayed_cash.unwrap_or(10_000.);
+        let diff = target - displayed;
+        if diff == 0. {
+            if let Some(time) = &mut cash.settled {
+                *time += dt;
+                if *time > 2.4 {
+                    cash.settled = None;
+                }
+            }
+        } else if diff.abs() < 0.01 {
+            cash.displayed_cash = Some(target);
+            cash.settled = Some(0.);
+        } else {
+            cash.displayed_cash =
+                Some((f64::from(displayed) + f64::from(diff) * f64::from(dt) * 5.) as f32);
+        }
+    }
+
+    /// Sample every render frame. Returns None once the TOTAL has faded.
+    pub fn salvage_hud(&self) -> Option<SalvageHud> {
+        if self.mode_runtime.mode != GameMode::Scored {
+            return None;
+        }
+        let table = self.simtext.as_ref()?;
+        let displayed = self.solo_cash.displayed_cash.unwrap_or(10_000.);
+        let target = (10_000. + self.user_cash()).max(0.);
+        let (id, argb) = if target > displayed {
+            (137, 0xff60ff90)
+        } else if target < displayed {
+            (138, 0xffff4040)
+        } else {
+            let fade = (-1.25 * self.solo_cash.settled?).exp();
+            if fade < 0.15 {
+                return None;
+            }
+            // 0x10140490 adds 1.5 * 2^20 and takes the low word of the
+            // high dword of the double. For these channels this truncates.
+            let channel = (255. * f64::from(fade)) as u32;
+            (139, channel * 0x01010101)
+        };
+        Some(SalvageHud {
+            label: crate::messages::entry(table, id).to_owned(),
+            amount: format!("${displayed:.2}"),
+            argb,
+        })
     }
 }

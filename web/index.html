@@ -2075,8 +2075,12 @@ body.touch-hud-active .ingame-chat {
               <div id="lost-vfx-gallery" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;"></div>
               <div style="color:var(--amber);font-weight:700;margin:4px 0 3px;">UNUSED / RARE <code>wav.zfs</code> AUDIO JUKEBOX (CLICK TO PLAY)</div>
               <div id="lost-wav-jukebox" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;"></div>
-              <div style="color:var(--amber);font-weight:700;margin:4px 0 3px;">UNUSED <code>Data/VO</code> VOICE VAULT (73 UNREFERENCED CLIPS)</div>
-              <div id="lost-vo-jukebox" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;"></div>
+              <div style="color:var(--amber);font-weight:700;margin:4px 0 3px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                <span>UNUSED <code>Data/VO</code> VOICE VAULT (ALL 73 UNREFERENCED CLIPS)</span>
+                <input id="lost-vo-filter" type="text" placeholder="Filter 73 clips..." style="width:130px;padding:2px 6px;font:11px var(--mono);background:#08101c;color:#e8f4ff;border:1px solid rgba(138,212,255,0.45);border-radius:3px;">
+              </div>
+              <div id="lost-vo-cats" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;flex-shrink:0;"></div>
+              <div id="lost-vo-jukebox" style="display:flex;gap:4px;flex-wrap:wrap;align-content:flex-start;min-height:138px;max-height:165px;flex-shrink:0;overflow-y:auto;padding:5px;background:rgba(4,10,20,0.65);border:1px solid rgba(138,212,255,0.25);border-radius:3px;margin-bottom:6px;"></div>
               <div>&bull; <b>10 Unplaced Orphan <code>.sbx</code> Models</b> (lined up in 3D on <code>m07a.mrm</code>): <code>a_49swl1</code>, <code>a_49tnst</code>, <code>a_bmdno1</code>, <code>a_frzro1</code>, <code>a_mlstrt</code>, <code>a_swsts1</code>, <code>mfcannon</code>, <code>ped_arm1</code>, <code>ref-road</code>, <code>sd16txc00</code>.</div>
             </div>
           </div>
@@ -2185,6 +2189,7 @@ body.touch-hud-active .ingame-chat {
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:6px;"><input id="opt-rear-view-mirror" type="checkbox"> Rear-View Mirror [N] &mdash; Optional (Off by Default for 1999 Parity)</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-auto-respawn" type="checkbox"> Auto-Respawn in Melee (Skip Fire Prompt &mdash; Off by Default for 1999 Parity)</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-subtitles" type="checkbox" checked> Subtitles (optional <code>subtitle.txt</code> VO captions)</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-lens-flares" type="checkbox" checked> Lens Flares (1999 retail 7-ghost sun flare)</label>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
                 <div style="color:var(--amber);font:700 10.5px var(--mono);margin-bottom:2px;">GRAPHICS ENHANCEMENTS (100% ORIGINAL ASSETS)</div>
                 <div class="dd-form-row">

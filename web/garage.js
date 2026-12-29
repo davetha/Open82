@@ -1869,15 +1869,18 @@ export class TetrisGarage {
       `;
     } else {
       const t = this.computeTotals();
+      const armorPts = Math.round(t.armor / 100);
+      const retailDesc = (car.description || "").trim();
       infoEl.innerHTML = `
-        <div class="tg-info-title">${car.name}</div>
+        <div class="tg-info-title">Current Vehicle</div>
         <div class="tg-info-kv">
+          <span>Chassis: <b>${car.name}</b></span>
           <span>Class: <b>${car.class}</b></span>
+          <span>Weight: <b>${t.weight.toLocaleString()} lbs.</b></span>
+          <span>Armor: <b>${armorPts} pts.</b></span>
           <span>Power: <b>${t.hp} HP</b></span>
-          <span>Armor: <b>${t.armor}</b></span>
-          <span>Weight: <b>${t.weight} lb</b></span>
         </div>
-        <div class="tg-info-desc">Drag or click any Weapon, Special, or Shield on the left onto matching green chassis grid cells. Click a mounted item to remove it. Double-click a part to auto-fit.</div>
+        <div class="tg-info-desc">${retailDesc || "Drag or click any Weapon, Special, or Shield on the left onto matching green chassis grid cells. Click a mounted item to remove it."}</div>
       `;
     }
   }
@@ -1887,15 +1890,17 @@ export class TetrisGarage {
     if (!cashEl) return;
     const check = precomputedCheck || this.validateRoomRules();
     const t = check.totals;
+    const budget = this.roomRules.max_value > 0 ? this.roomRules.max_value : 0;
     const costLabel =
-      this.roomRules.max_value > 0
-        ? `$${t.cost.toLocaleString()} / $${this.roomRules.max_value.toLocaleString()}`
+      budget > 0
+        ? `$${t.cost.toLocaleString()} / $${budget.toLocaleString()}`
         : `$${t.cost.toLocaleString()}`;
     const costColor =
-      this.roomRules.max_value > 0 ? (check.costOver ? "#ff6b6b" : "#6ce890") : "";
+      budget > 0 ? (check.costOver ? "#ff6b6b" : "#6ce890") : "";
+    const remaining = budget > 0 ? budget - t.cost : null;
     const weightLabel = this.roomRules.max_weight_class
-      ? `${t.weight.toLocaleString()} lb (${check.vehClass.label} / Max ${weightClassLabel(this.roomRules.max_weight_class)})`
-      : `${t.weight.toLocaleString()} lb`;
+      ? `${t.weight.toLocaleString()} lbs. (${check.vehClass.label} / Max ${weightClassLabel(this.roomRules.max_weight_class)})`
+      : `${t.weight.toLocaleString()} lbs.`;
     const weightColor = this.roomRules.max_weight_class
       ? check.weightOver
         ? "#ff6b6b"
@@ -1905,9 +1910,17 @@ export class TetrisGarage {
       this.roomRules.restrict_flags.length > 0
         ? `<div><span>ROOM LIMITS:</span> <strong style="color:${check.badPartIds.size ? "#ff6b6b" : "#6ce890"}">${this.roomRules.restrict_flags.map(formatRestrictFlag).join(", ")}</strong></div>`
         : "";
+    const cashRows =
+      budget > 0
+        ? `
+      <div><span>PREVIOUS BALANCE:</span> <strong>$${budget.toLocaleString()}</strong></div>
+      <div><span>COST OF CHANGES:</span> <strong style="color:${costColor}">$${t.cost.toLocaleString()}</strong></div>
+      <div><span>NEW BALANCE:</span> <strong style="color:${remaining < 0 ? "#ff6b6b" : "#6ce890"}">${remaining < 0 ? "-" : ""}$${Math.abs(remaining).toLocaleString()}</strong></div>`
+        : `
+      <div><span>COST OF CHANGES:</span> <strong>${costLabel}</strong></div>
+      <div><span>TOTAL WEIGHT:</span> <strong${weightColor ? ` style="color:${weightColor}"` : ""}>${weightLabel}</strong></div>`;
     cashEl.innerHTML = `
-      <div><span>TOTAL COST:</span> <strong${costColor ? ` style="color:${costColor}"` : ""}>${costLabel}</strong></div>
-      <div><span>TOTAL WEIGHT:</span> <strong${weightColor ? ` style="color:${weightColor}"` : ""}>${weightLabel}</strong></div>
+      ${cashRows}
       <div><span>INTERNAL BAY:</span> <strong style="color:${t.intUsed > 10 ? "#ff6b6b" : "#6ce890"}">${t.intUsed} / 10</strong></div>
       <div><span>PAINT:</span> <strong>${this.state.paint || "Stock"}</strong></div>
       ${restrictRow}

@@ -994,8 +994,25 @@ pub(crate) fn retail_draw(state: &mut u32) -> u16 {
     *state as u16
 }
 
+/// One candidate for a BDY paint stamp, in chassis coordinates. The
+/// renderer resolves the triangle and UV. No stamp if the segment misses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintDentHit {
+    pub local_point: Vec3,
+    /// Outward contact axis, or reverse flight direction for a bullet.
+    pub local_normal: Vec3,
+    /// Mode 4 always uses the full stamp, independent of HP loss.
+    pub intensity: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VehicleState {
+    /// Inspect once after each simulation step, before the next step clears it.
+    #[serde(skip)]
+    pub paint_dents: Vec<PaintDentHit>,
+    /// Changes on chassis replacement, including a same-model respawn.
+    #[serde(skip)]
+    pub paint_generation: u32,
     pub id: u32,
     pub team: i32,
     pub driver_name: String,
@@ -1092,6 +1109,9 @@ pub struct VehicleState {
     pub(crate) bot_nav_triangle: Option<usize>,
     #[serde(skip)]
     pub(crate) bot_tactic: Option<crate::ai::AttackTactic>,
+    /// Zero-based aggression row selected in the retail AI editor.
+    #[serde(default)]
+    pub bot_aggression: Option<i32>,
     #[serde(skip)]
     pub bot_lock_progress: f32,
     // Per mount, in the same order as SimSession::vehicle_weapons.
@@ -1239,6 +1259,7 @@ impl VehicleState {
         self.occupied = true;
         self.is_player = player;
         self.mission_driver = mission_driver;
+        self.bot_aggression = None;
         self.bot_path.clear();
         self.bot_portals.clear();
         self.bot_search = None;
@@ -1379,6 +1400,8 @@ impl VehicleState {
         Self {
             id,
             team,
+            paint_dents: Vec::new(),
+            paint_generation: 0,
             driver_name: driver_name.into(),
             mission_driver: None,
             mission_car: None,
@@ -1435,6 +1458,7 @@ impl VehicleState {
             bot_seeker: None,
             bot_nav_triangle: None,
             bot_tactic: None,
+            bot_aggression: None,
             bot_lock_progress: 0.0,
             bot_weapon_bursts: Vec::new(),
             overturned: (rotation * Vec3::Y).y <= 0.,
@@ -1843,6 +1867,20 @@ impl VehicleState {
         self.apply_damage(amount * self.damage_scale, seed)
     }
 
+    pub(crate) fn dent(&mut self, point: Vec3, normal: Vec3) {
+        if !self.is_active() || self.spec.is_bunker() || !point.is_finite() {
+            return;
+        }
+        let inverse = self.rotation.conjugate();
+        if let Some(local_normal) = (inverse * normal).try_normalize() {
+            self.paint_dents.push(PaintDentHit {
+                local_point: inverse * (point - self.position),
+                local_normal,
+                intensity: 1.,
+            });
+        }
+    }
+
     pub fn apply_damage(&mut self, amount: f32, _seed: u32) -> bool {
         if self.destroyed
             || self.regen.is_some()
@@ -1995,6 +2033,8 @@ impl VehicleState {
         specials: &mut [crate::weapons::WeaponSlot],
         now: f64,
     ) {
+        self.paint_generation = self.paint_generation.wrapping_add(1);
+        self.paint_dents.clear();
         self.weapon_selection = Default::default();
         self.special_banks = Default::default();
         for slot in weapons.iter_mut().chain(specials.iter_mut()) {
@@ -3295,6 +3335,7 @@ fn integrate_vehicle(
     let start_corner = if v.destroyed { 0 } else { 4 };
     let mut corner_hit = false;
     let mut corner_depth = 0.0;
+    let mut corner_point = None;
 
     for (ci, &clocal) in corners.iter().enumerate() {
         if ci < start_corner {
@@ -3313,6 +3354,7 @@ fn integrate_vehicle(
             // the wheel is deeper (0x10062c74..0x10062ccf).
             if pen > corner_depth {
                 corner_depth = pen;
+                corner_point = Some(cworld);
                 deepest = deepest.max(pen);
                 contact_normal = cg.normal;
             }
@@ -3381,6 +3423,10 @@ fn integrate_vehicle(
                 dmg += (prev_speed - 10.0) * prev_speed * 5.0;
             }
             if dmg > 0.0 {
+                // 0x100632fd excludes wheel-only bottom-outs.
+                if let Some(point) = corner_point {
+                    v.dent(point, -contact_normal);
+                }
                 v.apply_actor_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 });
                 v.roll_suspension_damage(dmg, bottomed_out_wheels > 0);
             }
@@ -3694,6 +3740,9 @@ fn integrate_vehicle(
                 ev.wall_impact_speed = impact;
             }
             let damage = impact_damage(effective);
+            if damage > 0. {
+                v.dent(contact_pt + hit.push_out, -hit.normal);
+            }
             // 0x101d0395 / 0x101d1b14. The opposite actor gets the
             // original contact normal and the bumper multiplier, once.
             if let Some(id) = prop
@@ -4204,6 +4253,9 @@ pub(crate) fn resolve_vehicle_contact(
             contact.audible = effective > 5.;
             let base_dmg = impact_damage(effective);
             if base_dmg > 0. {
+                // Retail tests the unsplit damage on pass zero for both cars.
+                a.dent(p_contact, n);
+                b.dent(p_contact, -n);
                 // 0x101d020c/1b stores each split before applying
                 // either bumper. Both independent cones can pass.
                 contact.damage_a = base_dmg * (inv_a / inv_sum);

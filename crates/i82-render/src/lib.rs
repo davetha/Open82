@@ -5,7 +5,13 @@ pub mod sky;
 pub mod terrain;
 pub mod texture;
 
-pub use model::{composite_vegas_facade_lightmap, vegas_facade_lightmap};
+pub use model::{
+    composite_vegas_facade_lightmap, extract_bdy_uv_triangles, raycast_bdy_paint_uv,
+    vegas_facade_lightmap,
+};
+pub use texture::{
+    build_opaque_paint_image_from_rgba, decode_raw_rgba_for_paint, stamp_paint_damage_rgba,
+};
 
 use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
@@ -153,6 +159,31 @@ pub struct VehiclePoliceLight {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct BillboardLightFlare {
     pub base_scale: f32,
+}
+
+/// One vehicle-local triangle + paint UV from the `BDY` LOD1 mesh for retail `paintdmg.tga`
+/// dent stamping (`0x1006b6b0` -> `0x100eba20`, R2).
+#[derive(Debug, Clone, Copy)]
+pub struct BdyUvTriangle {
+    pub p0: Vec3,
+    pub p1: Vec3,
+    pub p2: Vec3,
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub uv2: [f32; 2],
+}
+
+/// Marker placed on every painted body submesh child so `i82-client` can swap it to a per-vehicle
+/// dentable paint material when `paintdmg.tga` impacts occur (R2).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehiclePaintMesh;
+
+/// Attached to each vehicle root spawned by `spawn_vehicle_with_opts` carrying the original paint
+/// texture name and `BDY` triangle/UV lookup table for dynamic `paintdmg.tga` dent stamping (R2).
+#[derive(Component, Debug, Clone)]
+pub struct VehiclePaintSurface {
+    pub paint_name: String,
+    pub bdy_triangles: std::sync::Arc<Vec<BdyUvTriangle>>,
 }
 
 #[derive(Component, Debug, Clone, Copy)]
@@ -377,11 +408,7 @@ impl AnimatedWater {
     const SPAN: f32 = 4096.0;
 
     fn repeats(&self) -> f32 {
-        if self.enhanced {
-            96.0
-        } else {
-            64.0
-        }
+        if self.enhanced { 96.0 } else { 64.0 }
     }
 }
 

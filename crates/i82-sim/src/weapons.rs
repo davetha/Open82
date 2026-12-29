@@ -3269,6 +3269,12 @@ pub(crate) fn apply_projectile_hit(
             deflect(veh, index, events);
             return;
         }
+        // The four gun callbacks query paint after a direct body contact.
+        // The simulation sweep has no mesh UV. Keep the shot axis for the
+        // renderer to intersect against the unmodified car model.
+        if !radial && matches!(proj.class, WeaponClass::Slug | WeaponClass::Cannon) {
+            veh.dent(hit_pos, -proj.velocity);
+        }
         if !radial && !proj.from_handgun && proj.class != WeaponClass::Flame {
             apply_status_at(
                 proj.class,

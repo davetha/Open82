@@ -16,14 +16,14 @@ use i82_vfs::VfsProvider;
 
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
-    AmbientPropAnimNode, BillboardLightFlare, CockpitGaugeKind, CockpitLampKind, GateAnimNode,
-    HandgunSide, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
+    AmbientPropAnimNode, BdyUvTriangle, BillboardLightFlare, CockpitGaugeKind, CockpitLampKind,
+    GateAnimNode, HandgunSide, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
     SwitchAnimNode, VehicleBrakeLight, VehicleCockpitArrow, VehicleCockpitGauge,
     VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
     VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar,
-    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
-    VehicleWheelRimMesh,
+    VehiclePaintMesh, VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig,
+    VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1270,6 +1270,7 @@ pub fn spawn_sbx_model_opts(
         };
 
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
+    let mut mat_is_paint: Vec<bool> = Vec::with_capacity(model.materials.len());
     let mut mat_uv = Vec::with_capacity(model.materials.len());
     for (mat_idx, mat) in model.materials.iter().enumerate() {
         let is_vehicle_paint = paint_override.is_some()
@@ -1278,6 +1279,7 @@ pub fn spawn_sbx_model_opts(
                     .texture_name
                     .as_deref()
                     .is_some_and(|n| n.to_ascii_lowercase().ends_with(".tga")));
+        mat_is_paint.push(is_vehicle_paint);
         let is_windshield = mat
             .texture_name
             .as_deref()
@@ -1773,6 +1775,9 @@ pub fn spawn_sbx_model_opts(
                 node_tf,
                 ChildOf(submesh_parent),
             ));
+            if mat_is_paint.get(mat_idx as usize).copied().unwrap_or(false) {
+                submesh.insert(VehiclePaintMesh);
+            }
             if let Some((ref side_mat, ref edge_mat)) = blown_wheel_mats {
                 let is_side = model
                     .materials
@@ -2818,6 +2823,17 @@ pub fn spawn_vehicle_with_opts(
         images,
     )?;
     commands.entity(body_ent).insert(VehicleExteriorBody);
+    if lod != ModelLod::Hulk
+        && let Some(paint_name) = paint
+    {
+        let bdy_tris = extract_bdy_uv_triangles(&body_model);
+        if !bdy_tris.is_empty() {
+            commands.entity(car_root).insert(VehiclePaintSurface {
+                paint_name: paint_name.to_string(),
+                bdy_triangles: std::sync::Arc::new(bdy_tris),
+            });
+        }
+    }
 
     if lod == ModelLod::Hulk {
         return Ok(car_root);
@@ -3725,6 +3741,138 @@ pub fn spawn_vehicle_chunks(
         chunks.push((chunk_root, world_tf.translation));
     }
     Ok(chunks)
+}
+
+/// Extracts vehicle-local painted `BDY` LOD1 triangles and texture UVs for retail `paintdmg.tga`
+/// dent stamping (`0x1006b6b0` -> `0x100eba20`, R2).
+pub fn extract_bdy_uv_triangles(model: &SbxModel) -> Vec<BdyUvTriangle> {
+    let mut tris = Vec::new();
+    for (node_idx, node) in model.nodes.iter().enumerate() {
+        if !should_render_node(model, node_idx, ModelLod::Lod1) {
+            continue;
+        }
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
+        let node_world = model.world_transform(node_idx);
+        for face in &mesh.faces {
+            let mat_idx = face.material_index as usize;
+            let is_paint = mat_idx == 0
+                || model
+                    .materials
+                    .get(mat_idx)
+                    .and_then(|m| m.texture_name.as_deref())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".tga"));
+            if !is_paint {
+                continue;
+            }
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                mesh.vertices.get(face.vertex_indices[0] as usize),
+                mesh.vertices.get(face.vertex_indices[1] as usize),
+                mesh.vertices.get(face.vertex_indices[2] as usize),
+            ) else {
+                continue;
+            };
+            let uv0 = mesh
+                .uvs
+                .get(face.uv_indices[0] as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]);
+            let uv1 = mesh
+                .uvs
+                .get(face.uv_indices[1] as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]);
+            let uv2 = mesh
+                .uvs
+                .get(face.uv_indices[2] as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]);
+            tris.push(BdyUvTriangle {
+                p0: node_world.transform_point3(Vec3::from_array(v0)),
+                p1: node_world.transform_point3(Vec3::from_array(v1)),
+                p2: node_world.transform_point3(Vec3::from_array(v2)),
+                uv0,
+                uv1,
+                uv2,
+            });
+        }
+    }
+    tris
+}
+
+fn intersect_segment_triangle_uv(
+    orig: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    tri: &BdyUvTriangle,
+) -> Option<(f32, [f32; 2])> {
+    let e1 = tri.p1 - tri.p0;
+    let e2 = tri.p2 - tri.p0;
+    // Retail DLL 0x100ec005..0x100ec085: accept front-facing hits (face_normal dot dir < 0)
+    // with 0 <= t <= 1 along the segment and barycentric bounds -0.01..=1.01 (0x100ec43c..0x100ec4b8).
+    let face_n = e1.cross(e2);
+    if face_n.dot(dir) >= 0.0 {
+        return None;
+    }
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = orig - tri.p0;
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-0.01..=1.01).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < -0.01 || u + v > 1.01 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if !(0.0..=max_t).contains(&t) {
+        return None;
+    }
+    let w = 1.0 - u - v;
+    let tex_u = w * tri.uv0[0] + u * tri.uv1[0] + v * tri.uv2[0];
+    let tex_v = w * tri.uv0[1] + u * tri.uv1[1] + v * tri.uv2[1];
+    Some((t, [tex_u, tex_v]))
+}
+
+/// Casts retail segment `P + local_normal` toward `P - local_normal` against the vehicle's `BDY`
+/// painted triangles to obtain the barycentric paint texture UV (`0x1006b6b0` -> `0x100eba20`).
+/// Matches retail DLL `0x100ec005..0x100ec4b8`: a miss returns `None` (no dent stamped).
+pub fn raycast_bdy_paint_uv(
+    tris: &[BdyUvTriangle],
+    local_point: Vec3,
+    local_normal: Vec3,
+) -> Option<[f32; 2]> {
+    if tris.is_empty() {
+        return None;
+    }
+    let n = local_normal.normalize_or_zero();
+    if n.length_squared() < 1e-6 {
+        return None;
+    }
+    let start = local_point + n;
+    let end = local_point - n;
+    let seg = end - start;
+    let len = seg.length();
+    if len < 1e-5 {
+        return None;
+    }
+    let dir = seg / len;
+    let mut best: Option<(f32, [f32; 2])> = None;
+    for tri in tris {
+        if let Some((t, uv)) = intersect_segment_triangle_uv(start, dir, len, tri)
+            && best.is_none_or(|(bt, _)| t < bt)
+        {
+            best = Some((t, uv));
+        }
+    }
+    best.map(|(_, uv)| uv)
 }
 
 #[cfg(test)]
@@ -4642,6 +4790,38 @@ mod tests {
             enhanced_tris,
             classic_tris * 9,
             "Organic n=3 subdivision must 9x-tessellate Taurus pedestrian rig ({classic_tris} -> {enhanced_tris})"
+        );
+    }
+
+    #[test]
+    fn wave142_bdy_uv_raycast_hits_retail_lightning_body_panel() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let bytes = resolve_sbx_bytes("colightn.sbx", &vfs).expect("colightn.sbx");
+        let model = SbxModel::parse(&bytes).expect("parse colightn.sbx");
+        let tris = extract_bdy_uv_triangles(&model);
+        assert!(
+            tris.len() > 20,
+            "expected painted BDY triangles on colightn.sbx, got {}",
+            tris.len()
+        );
+        // Pick a real front-facing triangle from colightn.sbx and probe along its outward normal.
+        let tri = tris
+            .iter()
+            .find(|t| (t.p1 - t.p0).cross(t.p2 - t.p0).length() > 0.05)
+            .expect("non-degenerate BDY triangle");
+        let center = (tri.p0 + tri.p1 + tri.p2) * (1.0 / 3.0);
+        let normal = (tri.p1 - tri.p0).cross(tri.p2 - tri.p0).normalize();
+        let uv = raycast_bdy_paint_uv(&tris, center, normal)
+            .expect("exterior impact along triangle normal must resolve BDY UV");
+        assert!(uv[0].is_finite() && uv[1].is_finite());
+        // A ray completely outside the chassis must return None (retail 0x100ec005 miss skips mark).
+        assert!(
+            raycast_bdy_paint_uv(&tris, Vec3::new(50.0, 50.0, 50.0), Vec3::X).is_none(),
+            "miss outside chassis must return None"
         );
     }
 }

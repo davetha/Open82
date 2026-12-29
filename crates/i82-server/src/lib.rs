@@ -87,6 +87,8 @@ pub struct VehicleVariantEntry {
 pub struct VehicleCatalogEntry {
     pub vdf: String,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
     pub class: String,
     pub grid_key: String,
     pub chassis: String,
@@ -436,7 +438,10 @@ fn scan_retail_custom_paints(game_dir: &Path) -> BTreeMap<String, Vec<String>> {
                 continue;
             };
             if stem.len() > 3 && stem[3..].bytes().all(|b| b.is_ascii_digit()) {
-                by_prefix.entry(stem[..3].to_string()).or_default().push(low);
+                by_prefix
+                    .entry(stem[..3].to_string())
+                    .or_default()
+                    .push(low);
             }
         }
         break;
@@ -580,6 +585,7 @@ fn scan_vehicles(vfs: &LocalDirProvider, game_dir: &Path) -> Vec<VehicleCatalogE
         out.push(VehicleCatalogEntry {
             vdf: vdf_file,
             name: cdf.chassis.name,
+            description: cdf.chassis.description,
             class,
             grid_key,
             chassis: cdf_file,

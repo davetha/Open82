@@ -1,0 +1,196 @@
+use super::*;
+use crate::tests::load_test_session_mode;
+
+#[test]
+fn wave142_roster() {
+    let mut out = Vec::new();
+    for (level, n, first, file) in [
+        ("m02", 6, "The A Group", "vaoan999.vdf"),
+        ("m05", 4, "Blue Llama", "vasny999.vdf"),
+        ("m06", 4, "Radiator Mother", "vaoer996.vdf"),
+        ("m09", 4, "Blue Llama", "vasny999.vdf"),
+        ("m12", 6, "Radiator Mother", "vaoer996.vdf"),
+        ("m14", 5, "Griffin Farquar", "vas0x999.vdf"),
+        ("m15", 5, "Blue Llama", "vasny999.vdf"),
+        ("m10", 4, "Stubbs", "vasau999.vdf"),
+    ] {
+        let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+            return;
+        };
+        let bots: Vec<_> = sim
+            .vehicles
+            .iter()
+            .filter(|c| c.bot_aggression.is_some())
+            .collect();
+        assert_eq!(bots.len(), n, "{level}");
+        assert_eq!(bots[0].driver_name, first);
+        assert_eq!(bots[0].spec.vdf_file, file);
+        if level == "m02" {
+            assert_eq!(bots[2].spec.vdf_file, "vamna999.vdf");
+            assert_eq!(bots[3].spec.cdf_file, "cxgolfct.cdf");
+            assert_eq!(
+                bots.iter()
+                    .map(|v| v.bot_aggression.unwrap())
+                    .collect::<Vec<_>>(),
+                [1, 0, 0, 2, 2, 3]
+            );
+        }
+        out.push(
+            bots.iter()
+                .map(|v| (&v.spec.vdf_file, v.bot_aggression.unwrap()))
+                .map(|(f, p)| format!("{f}/{p}"))
+                .collect::<Vec<_>>(),
+        );
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!(
+            sim.vehicles.iter().any(|c| c.bot_tactic.is_some()),
+            "{level}"
+        );
+    }
+    println!("MISSION w142 roster {out:?}");
+}
+
+#[test]
+fn wave142_ticker() {
+    let Some(mut sim) = load_test_session_mode("m02", GameMode::KillFest, false) else {
+        return;
+    };
+    sim.strip_solo_bots();
+    sim.mode_runtime.scores[0].score = -1;
+    sim.mode_runtime.scores[0].deaths = 2;
+    sim.mode_runtime.set_match_time(30. - 2. * FIXED_DT);
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(sim.score_ticker.is_none());
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    let line = sim.score_ticker.clone().unwrap();
+    assert_eq!(line, "Current scores:  You  -1 kill  2 died");
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(sim.score_ticker.is_none());
+    let mode = &mut sim.mode_runtime;
+    mode.team_count = 2;
+    mode.scores[0].team = 1;
+    for (name, score) in [("Bob", 2), ("Ann", 3)] {
+        let mut r = mode.scores[0].clone();
+        r.vehicle_id = mode.scores.len() as u32 + 1;
+        r.player_name = name.into();
+        r.score = score;
+        mode.scores.push(r);
+    }
+    let team = messages::score_ticker(sim.simtext.as_ref().unwrap(), mode, 0.);
+    assert_eq!(team, "Current scores:  Blue team:  4 kills  (Ann 3, Bob 2)");
+    mode.mode = GameMode::Scored;
+    mode.scores[0].cash = 10;
+    mode.scores[1].cash = -2;
+    mode.scores[2].cash = 3;
+    let scored = messages::score_ticker(sim.simtext.as_ref().unwrap(), mode, 10.5);
+    assert_eq!(
+        scored,
+        "Current scores:  Blue team:  $11.50  (You $10.50, Ann $3.00)"
+    );
+    println!("MISSION w142 ticker {line} / {team} / {scored}");
+}
+
+#[test]
+fn wave142_salvage() {
+    let Some(mut sim) = load_test_session_mode("t17", GameMode::Scored, true) else {
+        return;
+    };
+    assert_eq!(sim.salvage_hud(), None);
+    let id = sim
+        .vehicles
+        .iter()
+        .find(|v| v.mission_driver.as_deref() == Some("ALEXUFO"))
+        .unwrap()
+        .id;
+    sim.record_kill(id, Some(1));
+    sim.step_score_hud(0., FIXED_DT);
+    let reward = sim.salvage_hud().unwrap();
+    assert_eq!(reward.label, "SALVAGE");
+    assert_eq!(reward.amount, "$10062.50");
+    for _ in 0..20 {
+        sim.step_score_hud(0., 0.1);
+    }
+    let total = sim.salvage_hud().unwrap();
+    assert_eq!(total.label, "TOTAL");
+    assert_eq!(total.amount, "$11000.00");
+    assert_eq!(total.argb, 0xc6c6c6c6);
+    for _ in 0..25 {
+        sim.step_score_hud(0., 0.1);
+    }
+    assert_eq!(sim.salvage_hud(), None);
+    sim.mode_runtime.scores[0].cash = -10_000;
+    sim.step_score_hud(0., 1.);
+    let penalty = sim.salvage_hud().unwrap();
+    assert_eq!(penalty.label, "BAD FORM");
+    assert_eq!(penalty.amount, "$5500.00");
+    sim.set_game_mode(GameMode::KillFest);
+    assert!(sim.salvage_hud().is_none());
+    println!("MISSION w142 cash {reward:?} {total:?} {penalty:?}");
+}
+
+#[test]
+fn wave142_paint() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let car = &mut sim.vehicles[0];
+    car.position = Vec3::new(50., 3., 21.);
+    car.rotation = Quat::from_xyzw(0., 1., 0., 0.);
+    let point = car.position + Vec3::X;
+    let mut shot = Projectile::handgun(5, 2, point + Vec3::X, -Vec3::X);
+    let mut hit = |shot: &Projectile| {
+        weapons::apply_projectile_hit(
+            shot,
+            point,
+            Some(0),
+            &mut sim.vehicles,
+            &mut sim.events,
+            &mut Vec::new(),
+        )
+    };
+    hit(&shot);
+    shot.cosmetic = true;
+    hit(&shot);
+    shot.cosmetic = false;
+    shot.class = WeaponClass::Laser;
+    hit(&shot);
+    let dents = sim.vehicles[0].paint_dents.clone();
+    assert_eq!(dents.len(), 1);
+    assert_eq!(dents[0].local_point, -Vec3::X);
+    assert_eq!(dents[0].local_normal, -Vec3::X);
+    sim.respawn_player_vehicle();
+    assert!(sim.vehicles[0].paint_dents.is_empty());
+    assert_eq!(sim.vehicles[0].paint_generation, 1);
+    println!("DAMAGE w142 gun {dents:?}");
+}
+
+#[test]
+fn wave142_contact() {
+    let car = |id, z| {
+        VehicleState::spawn(
+            id,
+            0,
+            "test",
+            true,
+            false,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::Z * z,
+            Quat::IDENTITY,
+        )
+    };
+    let mut results = Vec::new();
+    for (pass, speed, expected) in [(0, 10., 0), (0, 25., 1), (1, 25., 0)] {
+        let mut a = car(1, 0.);
+        let mut b = car(2, 5.);
+        a.velocity.z = speed;
+        vehicle::resolve_vehicle_pair_with_iter(&mut a, &mut b, pass).unwrap();
+        assert_eq!(a.paint_dents.len(), expected);
+        assert_eq!(b.paint_dents.len(), expected);
+        if expected > 0 {
+            assert_eq!(a.paint_dents[0].local_normal, Vec3::Z);
+            assert_eq!(b.paint_dents[0].local_normal, -Vec3::Z);
+        }
+        results.push((a.paint_dents, b.paint_dents));
+    }
+    println!("DAMAGE w142 contact {results:?}");
+}
