@@ -2756,13 +2756,17 @@ async function launchLostFeaturesMod() {
   const restoreAudio = Boolean(document.getElementById("lost-opt-audio")?.checked ?? true);
   const includeMuseum = Boolean(document.getElementById("lost-opt-museum")?.checked ?? true);
   const profanityVo = Boolean(document.getElementById("lost-opt-profanity")?.checked ?? false);
+  const bailOutDive = Boolean(document.getElementById("lost-opt-bailout-dive")?.checked ?? true);
 
   shell.lostFeaturesActive = true;
   ensureLostArsenalOverlayWdfs();
   shell.profanityVo = profanityVo;
+  shell.bailOutDive = bailOutDive;
   try { localStorage.setItem("i82_profanity_vo", profanityVo ? "1" : "0"); } catch {}
+  try { localStorage.setItem("i82_bail_out_dive", bailOutDive ? "1" : "0"); } catch {}
   shell.wasm?.set_lost_features_mode?.(restoreAudio);
   shell.wasm?.set_profanity_vo?.(profanityVo);
+  shell.wasm?.set_bail_out_dive?.(bailOutDive);
   if (vdf.toLowerCase() === "lostbike.vdf") {
     ensureLostBikeOverlayVdf();
   }
@@ -2872,6 +2876,7 @@ async function launchLostFeaturesMod() {
   }
   if (dom.modeSelect) dom.modeSelect.value = mode;
   shell.wasm?.set_lost_features_mode?.(restoreAudio);
+  shell.wasm?.set_bail_out_dive?.(bailOutDive);
   shell.wasm?.set_game_mode?.(mode);
   shell.wasm?.set_team_count?.(0);
   shell.wasm?.set_solo_ai_config?.(bots, shell.difficultyLevel ?? 1);
@@ -2912,7 +2917,9 @@ async function toggleMultiplayer(opts = null) {
   if (shell.mpWs) leaveMultiplayer();
   const mpTargetArena = opts?.arena || currentArenaId();
   if (!(await ensureClientStarted({ arena: mpTargetArena }))) return;
+  shell.lostFeaturesActive = false;
   shell.wasm?.set_lost_features_mode?.(false);
+  shell.wasm?.set_bail_out_dive?.(false);
   const room = (opts?.room || shell.mpSelectedRoomId || "official-circle-trout").trim();
   const name = (opts?.name || dom.ddMpName?.value || shell.mpName).trim() || shell.mpName;
   const password = opts?.password || "";
@@ -3618,7 +3625,10 @@ async function startClient() {
     shell.wasm.set_rear_view_mirror?.(shell.rearViewMirror);
     shell.wasm.set_auto_respawn?.(Boolean(shell.autoRespawn));
     shell.wasm.set_lens_flares?.(shell.lensFlares !== false);
+    shell.wasm.set_car_shine?.(shell.carShine !== false);
+    shell.wasm.set_water_reflections?.(shell.waterReflections !== false);
     shell.wasm.set_profanity_vo?.(Boolean(shell.profanityVo));
+    shell.wasm.set_bail_out_dive?.(Boolean(shell.lostFeaturesActive && shell.bailOutDive));
   } catch (err) {
     showFatal(
       "The WebAssembly client did not start.",
@@ -4570,7 +4580,9 @@ function wireUi() {
         const skill = Math.max(0, Math.min(2, Number(dom.ddQuickSkill?.value ?? 1)));
         const wasStarted = Boolean(shell.wasm);
         if (!(await ensureClientStarted({ arena: a }))) return;
+        shell.lostFeaturesActive = false;
         shell.wasm?.set_lost_features_mode?.(false);
+        shell.wasm?.set_bail_out_dive?.(false);
         if (m && dom.modeSelect) {
           dom.modeSelect.value = m;
           shell.wasm?.set_game_mode(m);
@@ -4941,6 +4953,28 @@ function wireUi() {
     });
   }
 
+  const carShineToggle = document.getElementById("opt-car-shine");
+  shell.carShine = readGfxFlag("i82_car_shine", true);
+  if (carShineToggle) {
+    carShineToggle.checked = shell.carShine;
+    carShineToggle.addEventListener("change", () => {
+      shell.carShine = carShineToggle.checked;
+      localStorage.setItem("i82_car_shine", shell.carShine ? "1" : "0");
+      shell.wasm?.set_car_shine?.(shell.carShine);
+    });
+  }
+
+  const waterReflToggle = document.getElementById("opt-water-reflections");
+  shell.waterReflections = readGfxFlag("i82_water_reflections", true);
+  if (waterReflToggle) {
+    waterReflToggle.checked = shell.waterReflections;
+    waterReflToggle.addEventListener("change", () => {
+      shell.waterReflections = waterReflToggle.checked;
+      localStorage.setItem("i82_water_reflections", shell.waterReflections ? "1" : "0");
+      shell.wasm?.set_water_reflections?.(shell.waterReflections);
+    });
+  }
+
   shell.gfxOpts = {
     upscale: readGfxFlag("i82_gfx_upscale", false),
     aniso: readGfxFlag("i82_gfx_aniso", false),
@@ -5125,6 +5159,19 @@ function wireUi() {
       shell.profanityVo = profanityChk.checked;
       try { localStorage.setItem("i82_profanity_vo", shell.profanityVo ? "1" : "0"); } catch {}
       shell.wasm?.set_profanity_vo?.(shell.profanityVo);
+    });
+  }
+
+  const bailOutChk = document.getElementById("lost-opt-bailout-dive");
+  shell.bailOutDive = readGfxFlag("i82_bail_out_dive", true);
+  if (bailOutChk) {
+    bailOutChk.checked = shell.bailOutDive;
+    bailOutChk.addEventListener("change", () => {
+      shell.bailOutDive = bailOutChk.checked;
+      try { localStorage.setItem("i82_bail_out_dive", shell.bailOutDive ? "1" : "0"); } catch {}
+      if (shell.lostFeaturesActive) {
+        shell.wasm?.set_bail_out_dive?.(shell.bailOutDive);
+      }
     });
   }
 
@@ -5633,6 +5680,7 @@ async function launchTripMission(arenaId, opts = {}) {
   const wasStarted = Boolean(shell.wasm);
   if (!(await ensureClientStarted({ arena: arenaId || currentArenaId() }))) return;
   shell.wasm?.set_lost_features_mode?.(false);
+  shell.wasm?.set_bail_out_dive?.(false);
   const wasNonKillfest = dom.modeSelect && dom.modeSelect.value !== "killfest";
   if (dom.modeSelect) dom.modeSelect.value = "killfest";
   if (wasNonKillfest) shell.wasm?.set_game_mode?.("killfest");

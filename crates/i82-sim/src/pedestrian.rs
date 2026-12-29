@@ -51,7 +51,7 @@ pub(crate) struct GateTip {
     local: Vec3,
 }
 
-/// PEDO +0x34c states that override the host's ordinary gait/roll selection.
+/// Animation states that override the host's ordinary gait/roll selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PedAnimState {
@@ -60,16 +60,20 @@ pub enum PedAnimState {
     Falling = 9,
     Landing = 10,
     Collapse = 11,
+    /// Optional cut clip, outside the retail PEDO +0x34c dispatch table.
+    BailOutDive = 128,
 }
 
 impl PedAnimState {
-    /// Handle clip from rows 16..18 at 0x1026eec8 and its duration in seconds.
+    /// SBX Handle clip and duration in seconds. Retail states use rows 16..18 at 0x1026eec8.
     pub fn clip(self) -> Option<(usize, f32)> {
         match self {
             Self::Locomotion => None,
             Self::Falling => Some((1, 0.8)),
             Self::Landing => Some((3, 0.733_333)),
             Self::Collapse => Some((2, 0.466_667)),
+            // Clip 17 has a stationary Handle. Clip 18 travels 3.81 m sideways.
+            Self::BailOutDive => Some((18, 1.533_333)),
         }
     }
 }
@@ -240,7 +244,7 @@ impl PedestrianState {
         self.anim_time += dt;
         match self.anim_state {
             PedAnimState::Falling => self.anim_time %= duration,
-            PedAnimState::Landing if self.anim_time >= duration => {
+            PedAnimState::Landing | PedAnimState::BailOutDive if self.anim_time >= duration => {
                 self.set_anim(PedAnimState::Locomotion);
             }
             PedAnimState::Collapse => self.anim_time = self.anim_time.min(duration),

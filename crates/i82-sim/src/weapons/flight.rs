@@ -32,6 +32,7 @@ enum Motion {
     Acid {
         jet: Vec3,
     },
+    HeavySlug,
 }
 
 impl WeaponClass {
@@ -100,6 +101,30 @@ impl FlightState {
             motion,
             ..Self::default()
         }
+    }
+
+    pub(super) fn heavy_slug() -> Self {
+        Self {
+            motion: Motion::HeavySlug,
+            ..Self::default()
+        }
+    }
+
+    // The heavy MG overrides +0xa0 (0x1019fec0). Light MG and .45 share
+    // 0x101bdb50. This models the sound gate only, never a second damage hit.
+    pub(super) fn ricochet(self, velocity: Vec3, normal: Vec3, draw: u32) -> bool {
+        let Some(dir) = velocity.try_normalize() else {
+            return false;
+        };
+        let dot = dir.dot(normal);
+        if matches!(self.motion, Motion::HeavySlug) {
+            return (-0.95..=0.).contains(&dot);
+        }
+        if draw.is_multiple_of(4) || !(-0.17..=0.).contains(&dot) {
+            return false;
+        }
+        let reflected_y = dir.y - 2. * dot * normal.y;
+        f64::from(reflected_y).abs() <= 0.98
     }
 
     pub(crate) fn acid(jet: Vec3) -> Self {

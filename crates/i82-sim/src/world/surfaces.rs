@@ -105,17 +105,17 @@ impl EntityAudio {
 }
 
 impl SimWorld {
-    pub(crate) fn bullet_impact(&self, prop: Option<u32>, position: Vec3) -> crate::SimEvent {
-        let sound = prop
-            .and_then(|id| self.prop_audio.get(&id))
-            .and_then(|name| self.entity_audio.weapon.get(name));
-        match sound {
-            Some(wav) if wav != "ricochet.wav" => crate::SimEvent::GateSound {
+    pub(crate) fn bullet_impact(&self, prop: u32, position: Vec3) -> Option<crate::SimEvent> {
+        let name = self.prop_audio.get(&prop)?;
+        let wav = self.entity_audio.weapon.get(name)?;
+        Some(if wav == "ricochet.wav" {
+            crate::SimEvent::BulletRicochet { position }
+        } else {
+            crate::SimEvent::GateSound {
                 sound: wav.clone(),
                 position,
-            },
-            _ => crate::SimEvent::BulletRicochet { position },
-        }
+            }
+        })
     }
 
     pub(crate) fn pedestrian_impact(&self, position: Vec3) -> crate::SimEvent {
@@ -159,9 +159,11 @@ fn wave119_surface_tables() {
     }
     let (t, prop) = w.weapon_contact(p, p + Vec3::Z * 20., 99).unwrap();
     assert_eq!((t, prop), (0.2, Some(2)));
-    assert!(matches!(w.bullet_impact(prop,p),SimEvent::GateSound{sound,..} if sound=="wmgr1.wav"));
+    assert!(
+        matches!(w.bullet_impact(prop.unwrap(),p).unwrap(),SimEvent::GateSound{sound,..} if sound=="wmgr1.wav")
+    );
     assert!(matches!(
-        w.bullet_impact(Some(1), p),
+        w.bullet_impact(1, p).unwrap(),
         SimEvent::BulletRicochet { .. }
     ));
     assert!(matches!(w.pedestrian_impact(p),SimEvent::GateSound{sound,..} if sound=="test.wav"));

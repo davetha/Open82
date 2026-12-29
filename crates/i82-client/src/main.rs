@@ -38,7 +38,7 @@ mod native {
     };
     #[cfg(feature = "raytracing")]
     use i82_client::{i82_solari_lighting, sync_raytracing_meshes_system};
-    use i82_render::{ArenaSkyEnvironmentMap, I82RenderConfig};
+    use i82_render::{ArenaSkyEnvironmentMap, I82RenderConfig, RetailReflectionEnvironmentMap};
     use i82_sim::modes::GameMode;
     use i82_sim::{CameraMode, FIXED_DT, PlayerCommand};
     use i82_ui::{DrivingHudPlugin, HudState};
@@ -655,7 +655,12 @@ mod native {
             };
             let sky_ibl = world
                 .get_resource::<ArenaSkyEnvironmentMap>()
-                .map(|r| r.env_map.clone());
+                .map(|r| r.env_map.clone())
+                .or_else(|| {
+                    world
+                        .get_resource::<RetailReflectionEnvironmentMap>()
+                        .map(|r| r.surface_env_map.clone())
+                });
             let mut cam = world.spawn((
                 Camera3d::default(),
                 IsDefaultUiCamera,

@@ -360,6 +360,15 @@ pub(crate) fn arena_environment(
         .read_bytes(sky_name)
         .ok()
         .and_then(|bytes| decode_texture_by_ext(sky_name, &bytes).ok());
+    let refl_name = msa.world.reflection_map.trim();
+    let refl_tex = (!refl_name.is_empty())
+        .then(|| {
+            vfs.read_bytes(refl_name)
+                .ok()
+                .and_then(|bytes| decode_texture_by_ext(refl_name, &bytes).ok())
+        })
+        .flatten();
+    let refl_is_polar = !refl_name.to_ascii_lowercase().ends_with(".tga");
     let horizon = panorama(msa, vfs);
     let light = &msa.world.lighting;
     let sun = Vec3::from_array(light.dir).normalize_or(Vec3::Y);
@@ -390,6 +399,10 @@ pub(crate) fn arena_environment(
                 let (band, alpha) = sample_image(image, u, v);
                 rgb = rgb.lerp(band, alpha);
             }
+        }
+        if let Some(refl) = &refl_tex {
+            let refl_rgb = sample_retail_reflection_map(refl, refl_is_polar, dir);
+            rgb = rgb.lerp(refl_rgb, 0.25);
         }
         rgb
     };
@@ -435,6 +448,88 @@ pub(crate) fn arena_environment(
         ..default()
     };
     (env, fog_color)
+}
+
+fn sample_retail_reflection_map(image: &DecodedImage, polar_dome: bool, dir: Vec3) -> Vec3 {
+    if polar_dome {
+        // Retail .bmp reflection maps (lvenv.bmp, envtest2.bmp, a49agenv.bmp, a49ugenv.bmp,
+        // rainenv.bmp, swrenv.bmp, minenv.bmp) are azimuthal polar domes: zenith +Y at center
+        // (0.5, 0.5), horizon around radius ~0.38, lower hemisphere toward the outer rim.
+        let theta = dir.z.atan2(dir.x);
+        let r = ((1.0 - dir.y.clamp(-1.0, 1.0)) * 0.245).clamp(0.0, 0.49);
+        let u = (0.5 + r * theta.cos()).clamp(0.0, 1.0);
+        let v = (0.5 + r * theta.sin()).clamp(0.0, 1.0);
+        sample_image(image, u, v).0
+    } else {
+        // Retail envtest1.tga is a horizontal latitude-longitude chrome highlight band.
+        let u = (dir.z.atan2(dir.x) / TAU).rem_euclid(1.0);
+        let v = (0.5 - 0.5 * dir.y.clamp(-1.0, 1.0)).clamp(0.0, 1.0);
+        sample_image(image, u, v).0
+    }
+}
+
+/// Builds a specular-only `EnvironmentMapLight` from a retail 1999 `Reflection_Map` or
+/// `Underground_Reflection_Map` texture (R3). Diffuse cubemap stays near-zero so Classic 1999
+/// terrain/prop diffuse shading is unaffected while car paint shine masks and `MAT_FLAG_ENV_MAP`
+/// chrome reflect the arena's authentic 1999 reflection map.
+pub fn build_retail_reflection_env_map(
+    tex_name: &str,
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+    intensity: f32,
+) -> Option<EnvironmentMapLight> {
+    let clean = tex_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let bytes = vfs.read_bytes(clean).ok()?;
+    let decoded = decode_texture_by_ext(clean, &bytes).ok()?;
+    if decoded.width == 0 || decoded.height == 0 {
+        return None;
+    }
+    let polar_dome = !clean.to_ascii_lowercase().ends_with(".tga");
+    let mean = average_opaque(&decoded.rgba8).unwrap_or(Vec3::splat(0.25));
+    // Near-black diffuse cubemap preserves retail diffuse brightness on matte terrain & buildings.
+    let diffuse_map = images.add(cube_level(4, |_| Vec3::splat(0.012)));
+    let spec_size: u32 = 32;
+    let spec_mips: u32 = spec_size.trailing_zeros();
+    let sample_dir = |d: Vec3| sample_retail_reflection_map(&decoded, polar_dome, d);
+    let mut specular = cube_level(spec_size, sample_dir);
+    specular.data_order = TextureDataOrder::MipMajor;
+    for level in 1..=spec_mips {
+        let smooth = (level as f32 / spec_mips as f32).powi(2);
+        let mip = cube_level(spec_size >> level, |d| sample_dir(d).lerp(mean, smooth));
+        specular.data.as_mut().unwrap().extend(mip.data.unwrap());
+        specular.texture_descriptor.mip_level_count += 1;
+    }
+    Some(EnvironmentMapLight {
+        diffuse_map,
+        specular_map: images.add(specular),
+        intensity,
+        ..default()
+    })
+}
+
+pub(crate) fn retail_reflection_environments(
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+    images: &mut Assets<Image>,
+) -> Option<crate::RetailReflectionEnvironmentMap> {
+    let light = &msa.world.lighting;
+    let surface_intensity = 1550.0 * (light.ambient + light.diffuse).clamp(0.35, 1.0);
+    let surface_env_map =
+        build_retail_reflection_env_map(&msa.world.reflection_map, vfs, images, surface_intensity)?;
+    let ug_name = msa.world.underground_reflection_map.trim();
+    let underground_env_map =
+        if !ug_name.is_empty() && !ug_name.eq_ignore_ascii_case(msa.world.reflection_map.trim()) {
+            build_retail_reflection_env_map(ug_name, vfs, images, 1450.0)
+        } else {
+            None
+        };
+    Some(crate::RetailReflectionEnvironmentMap {
+        surface_env_map,
+        underground_env_map,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -801,6 +896,28 @@ mod tests {
                 unpack_two_strip_horizon(decoded.width, decoded.height, decoded.rgba8);
             assert_eq!((w, h), (512, 128), "{name} should unpack to 512x128");
             assert_eq!(rgba.len(), 512 * 128 * 4);
+        }
+    }
+
+    #[test]
+    fn wave144_retail_reflection_maps_build_cubemaps_for_surface_and_underground() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut images = Assets::default();
+        for (arena, expect_ug) in [("m05.msa", true), ("m01.msa", true), ("m10.msa", false)] {
+            let msa = parse_msa(&decode_i82_text(&vfs.read_bytes(arena).unwrap())).unwrap();
+            let refl = retail_reflection_environments(&msa, &vfs, &mut images)
+                .unwrap_or_else(|| panic!("{arena} should build retail Reflection_Map cubemap"));
+            assert!(images.contains(&refl.surface_env_map.specular_map));
+            assert!(images.contains(&refl.surface_env_map.diffuse_map));
+            assert_eq!(
+                refl.underground_env_map.is_some(),
+                expect_ug,
+                "{arena} underground reflection map presence mismatch"
+            );
         }
     }
 }

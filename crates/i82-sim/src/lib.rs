@@ -433,6 +433,9 @@ pub struct SimSession {
     pub cheat_freeze_ai: bool,
     /// Retail Profanity 0 is the default.
     pub profanity_vo: bool,
+    /// Lost Features only. Play the cut dive on voluntary exits above the
+    /// boarding speed. Does not change the retail exit gate or momentum.
+    pub bail_out_dive: bool,
     pending_cheats: cheats::PendingCheats,
     next_id: u64,
 }
@@ -1133,6 +1136,7 @@ impl SimSession {
             cheat_god_mode: false,
             cheat_syrup: false,
             profanity_vo: false,
+            bail_out_dive: false,
             pending_cheats: Default::default(),
             cheat_freeze_ai: false,
             next_id: 1,
@@ -2881,12 +2885,17 @@ impl SimSession {
         if !self.vehicles[idx].is_active() || !self.vehicles[idx].occupied {
             return false;
         }
-        let Some(ped) = self
+        let Some(mut ped) = self
             .pedestrian
             .dismount(&self.vehicles[idx], &self.world, forced)
         else {
             return false;
         };
+        // Stock 0x100999f5 / 0x10099c70 zero PEDO velocity on either side.
+        // Use the boarding limit (0x1009ddaf) only as a cosmetic cutoff.
+        if self.bail_out_dive && !forced && self.vehicles[idx].velocity.length_squared() > 25. {
+            ped.anim_state = PedAnimState::BailOutDive;
+        }
         // Forced placement is also used by the host to stage a pedestrian
         // directly. Only the ordinary exit transfers the half-second lock.
         self.interaction_delay = if forced { 0. } else { 0.5 };

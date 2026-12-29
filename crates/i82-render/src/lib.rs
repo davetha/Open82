@@ -64,6 +64,12 @@ pub struct I82RenderConfig {
     /// Optional Native-Desktop progressive unbiased hardware path tracer (`PathtracingPlugin`,
     /// implies `hardware_raytracing`).
     pub pathtracer: bool,
+    /// Retail 1999 `Car Shine` option (`strings.ldl` / R3): enables per-arena `Reflection_Map`
+    /// and `Underground_Reflection_Map` specular shine on vehicle paint & chrome (default `true`).
+    pub car_shine: bool,
+    /// Retail 1999 `Water Reflections` option (`strings.ldl` / R1): enables reflective sky/env
+    /// specular sheen on arena water surfaces (default `true`).
+    pub water_reflections: bool,
 }
 
 impl Default for I82RenderConfig {
@@ -83,7 +89,26 @@ impl Default for I82RenderConfig {
             ultra_post_fx: false,
             hardware_raytracing: false,
             pathtracer: false,
+            car_shine: true,
+            water_reflections: true,
         }
+    }
+}
+
+/// Applies retail `Water Reflections` (`R1`/`U6`) specular/roughness response to a water material.
+pub fn apply_water_reflection_material(
+    mat: &mut StandardMaterial,
+    enhanced: bool,
+    reflections: bool,
+) {
+    if reflections {
+        mat.perceptual_roughness = if enhanced { 0.09 } else { 0.05 };
+        mat.metallic = if enhanced { 0.14 } else { 0.80 };
+        mat.reflectance = if enhanced { 0.72 } else { 0.94 };
+    } else {
+        mat.perceptual_roughness = 0.88;
+        mat.metallic = 0.0;
+        mat.reflectance = 0.12;
     }
 }
 
@@ -92,6 +117,17 @@ impl Default for I82RenderConfig {
 #[derive(Clone, Resource)]
 pub struct ArenaSkyEnvironmentMap {
     pub env_map: EnvironmentMapLight,
+}
+
+/// Retail 1999 `.msa` `Reflection_Map` & `Underground_Reflection_Map` specular
+/// environment maps (`lvenv.bmp`, `a49agenv.bmp`, `a49ugenv.bmp`, `envtest1.tga`,
+/// `envtest2.bmp`, `rainenv.bmp`, `swrenv.bmp`, `minenv.bmp`) attached in Classic
+/// 1999 mode so 32-bit vehicle paint shine masks and `MAT_FLAG_ENV_MAP` chrome
+/// reflect the real arena reflection texture without altering diffuse lighting (R3).
+#[derive(Clone, Resource)]
+pub struct RetailReflectionEnvironmentMap {
+    pub surface_env_map: EnvironmentMapLight,
+    pub underground_env_map: Option<EnvironmentMapLight>,
 }
 
 #[derive(Debug, Clone, Default, Resource, Serialize)]
@@ -429,5 +465,24 @@ pub fn effective_fog_range(
             base_max * cfg.fog_scale,
             base_clip * cfg.clip_scale,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave144_water_reflection_material_toggles_mirror_and_matte_modes() {
+        let mut mat = StandardMaterial::default();
+        apply_water_reflection_material(&mut mat, false, true);
+        assert!(mat.perceptual_roughness < 0.10);
+        assert!(mat.metallic > 0.70);
+        assert!(mat.reflectance > 0.85);
+
+        apply_water_reflection_material(&mut mat, false, false);
+        assert!(mat.perceptual_roughness > 0.80);
+        assert_eq!(mat.metallic, 0.0);
+        assert!(mat.reflectance < 0.20);
     }
 }

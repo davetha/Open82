@@ -16,7 +16,8 @@ use crate::model::{
 };
 use crate::rt_bake::{ArenaRtBaker, StaticProp};
 use crate::sky::{
-    arena_environment, build_distance_fog, ground_albedo, spawn_sky_with_fog, texture_average,
+    arena_environment, build_distance_fog, ground_albedo, retail_reflection_environments,
+    spawn_sky_with_fog, texture_average,
 };
 use crate::terrain::spawn_terrain_with_baker;
 use crate::texture::{TextureCache, TextureRole};
@@ -258,10 +259,14 @@ pub fn spawn_arena(
     let mut sbx_cache = HashMap::new();
     let mut fog = build_distance_fog(&msa, cfg);
     let mut surface_fog = None;
+    if let Some(retail_refl) = retail_reflection_environments(&msa, vfs, images) {
+        commands.insert_resource(retail_refl);
+    } else {
+        commands.remove_resource::<crate::RetailReflectionEnvironmentMap>();
+    }
     let baker = if cfg.raytraced_bake || cfg.enhanced_lighting {
         let ground = ground_albedo(&msa, Some(&mrm), vfs);
-        let (env_map, tint) =
-            arena_environment(&msa, vfs, images, ground, cfg.hardware_raytracing);
+        let (env_map, tint) = arena_environment(&msa, vfs, images, ground, cfg.hardware_raytracing);
         commands.insert_resource(crate::ArenaSkyEnvironmentMap { env_map });
         if let Some(color) = tint {
             fog.color = color;
@@ -751,22 +756,31 @@ pub fn spawn_arena(
         let water_tex = textures
             .load(water_tex_name, water_role, vfs, images)
             .map(|(h, _)| h);
-        let water_normal =
-            textures.load_normal_map(water_tex_name, water_role, 1.15, vfs, images);
+        let water_normal = textures.load_normal_map(water_tex_name, water_role, 1.15, vfs, images);
         let alpha = f32::from(msa.water.alpha) / 255.0;
-        let water_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.28, 0.46, 0.56, alpha),
+        let [fr, fg, fb, _] = msa.world.fog.color_rgba;
+        let sky_tint = Vec3::new(
+            f32::from(fr) / 255.0,
+            f32::from(fg) / 255.0,
+            f32::from(fb) / 255.0,
+        );
+        let base_water = Vec3::new(0.28, 0.46, 0.56).lerp(sky_tint, 0.24);
+        let mut water_std = StandardMaterial {
+            base_color: Color::srgba(base_water.x, base_water.y, base_water.z, alpha),
             base_color_texture: water_tex,
             normal_map_texture: water_normal,
             uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(motion.repeats())),
-            perceptual_roughness: if cfg.enhanced_lighting { 0.16 } else { 0.08 },
-            metallic: if cfg.enhanced_lighting { 0.0 } else { 0.72 },
-            reflectance: if cfg.enhanced_lighting { 0.48 } else { 0.9 },
             alpha_mode: AlphaMode::Blend,
             double_sided: true,
             cull_mode: None,
             ..default()
-        });
+        };
+        crate::apply_water_reflection_material(
+            &mut water_std,
+            cfg.enhanced_lighting,
+            cfg.water_reflections,
+        );
+        let water_mat = materials.add(water_std);
         let span = AnimatedWater::SPAN;
         let mut water_mesh = Mesh::from(Plane3d::default().mesh().size(span, span));
         let vcount = water_mesh.count_vertices();

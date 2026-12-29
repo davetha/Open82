@@ -942,7 +942,7 @@ fn drop_trigger(
 }
 
 // 0x1020ec40 is the CRT generator, independent of the effect register.
-fn crt_draw(state: &mut u32) -> u32 {
+pub(crate) fn crt_draw(state: &mut u32) -> u32 {
     *state = state.wrapping_mul(214013).wrapping_add(2531011);
     (*state >> 16) & 0x7fff
 }

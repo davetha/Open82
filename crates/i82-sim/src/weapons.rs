@@ -1898,6 +1898,10 @@ impl Emitters {
                 };
                 let flight = if slot.class == WeaponClass::AcidThrower {
                     FlightState::acid(aim_dir * max_speed)
+                } else if slot.id.eq_ignore_ascii_case("Heavy_Machine_Gun")
+                    || slot.id.eq_ignore_ascii_case("Turreted_Heavy_Machine_Gun")
+                {
+                    FlightState::heavy_slug()
                 } else {
                     FlightState::launch(
                         slot.class,
@@ -2016,16 +2020,7 @@ pub(crate) fn stall_ray_normal(
     to: Vec3,
 ) -> Option<Vec3> {
     let hit = trace_weapon(world, vehicles, owner, from, to)?;
-    if let Some(i) = hit.vehicle {
-        let car = &vehicles[i];
-        let local = car.rotation.inverse() * (hit.point - car.hull_center());
-        let half = (car.spec.bbox_max - car.spec.bbox_min) * 0.5;
-        return Some(car.rotation * crate::world::box_normal(local, half));
-    }
-    Some(
-        hit.normal
-            .unwrap_or_else(|| world.sample_ground(hit.point).normal),
-    )
+    Some(hit.contact_normal(world, vehicles))
 }
 
 struct RayHit {
@@ -2033,6 +2028,19 @@ struct RayHit {
     normal: Option<Vec3>,
     vehicle: Option<usize>,
     prop: Option<u32>,
+}
+
+impl RayHit {
+    fn contact_normal(&self, world: &SimWorld, vehicles: &[VehicleState]) -> Vec3 {
+        if let Some(i) = self.vehicle {
+            let car = &vehicles[i];
+            let local = car.rotation.inverse() * (self.point - car.hull_center());
+            let half = (car.spec.bbox_max - car.spec.bbox_min) * 0.5;
+            return car.rotation * crate::world::box_normal(local, half);
+        }
+        self.normal
+            .unwrap_or_else(|| world.sample_ground(self.point).normal)
+    }
 }
 
 fn trace_weapon(
@@ -2548,6 +2556,7 @@ pub(crate) fn step_with_decoys(
         let mut start = proj.position;
         let mut end = proj.position;
         let mut prop = None;
+        let mut slug_normal = None;
         let shell_hit = if burst {
             Some((proj.position, None))
         } else if round {
@@ -2562,6 +2571,9 @@ pub(crate) fn step_with_decoys(
             }
             let hit = trace_weapon(world, vehicles, proj.owner_vehicle_id, start, end).map(|h| {
                 prop = h.prop.zip(h.normal);
+                if proj.class == WeaponClass::Slug {
+                    slug_normal = Some(h.contact_normal(world, vehicles));
+                }
                 (h.point, h.vehicle)
             });
             // 0x101ae8dd..0x101ae962 substitutes the new point for a
@@ -2717,8 +2729,23 @@ pub(crate) fn step_with_decoys(
         };
         if impact.is_some() || (!round && proj.remaining_life <= 0.) {
             if let Some((hit_pos, hit_target_idx)) = impact {
-                if proj.class == WeaponClass::Slug && hit_target_idx.is_none() {
-                    events.push(world.bullet_impact(prop.map(|(id, _)| id), hit_pos));
+                if let Some(normal) = slug_normal {
+                    // 0x101be350 is independent of the projectile's own sound.
+                    // A surface already requesting ricochet.wav needs only one cue.
+                    let material = prop.and_then(|(id, _)| world.bullet_impact(id, hit_pos));
+                    let already_playing = matches!(material, Some(SimEvent::BulletRicochet { .. }));
+                    events.extend(material);
+                    // Isolate the audio draw from gameplay RNG and shot ordering.
+                    let mut seed = proj.id as u32;
+                    if !already_playing
+                        && proj.flight.ricochet(
+                            proj.velocity,
+                            normal,
+                            crate::ai::crt_draw(&mut seed),
+                        )
+                    {
+                        events.push(SimEvent::BulletRicochet { position: hit_pos });
+                    }
                 }
                 if proj.class == WeaponClass::OrbitalUplink {
                     events.push(SimEvent::LarsImpact { position: hit_pos });

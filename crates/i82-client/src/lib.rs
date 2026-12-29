@@ -60,13 +60,14 @@ use i82_render::texture::TextureCache;
 use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BillboardLightFlare,
     BreakablePropVisual, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual,
-    HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual, SbxAnimatedNode,
-    SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
-    VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
-    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig,
-    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, build_opaque_paint_image_from_rgba,
-    decode_raw_rgba_for_paint, raycast_bdy_paint_uv, stamp_paint_damage_rgba,
+    HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual,
+    RetailReflectionEnvironmentMap, SbxAnimatedNode, SbxUvAnim, SkyFollowCamera, SwitchAnimNode,
+    TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
+    VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePaintMesh,
+    VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    build_opaque_paint_image_from_rgba, decode_raw_rgba_for_paint, raycast_bdy_paint_uv,
+    stamp_paint_damage_rgba,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
@@ -7482,6 +7483,7 @@ pub fn sync_vehicle_lights_system(
 #[allow(clippy::type_complexity)]
 pub fn animate_world_props_and_uvs_system(
     time: Res<Time>,
+    render_cfg: Res<I82RenderConfig>,
     mut prop_q: Query<
         (&SbxAnimatedNode, &AmbientPropAnimNode, &mut Transform),
         Without<AnimatedWater>,
@@ -7498,6 +7500,7 @@ pub fn animate_world_props_and_uvs_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let t = time.elapsed_secs();
+    let cfg_changed = render_cfg.is_changed();
     for (anim, ambient, mut tf) in &mut prop_q {
         if let Some(clip) = anim
             .clips
@@ -7517,6 +7520,13 @@ pub fn animate_world_props_and_uvs_system(
         }
     }
     for (water, mut tf, material) in &mut water_q {
+        if cfg_changed && let Some(mut mat) = materials.get_mut(&material.0) {
+            i82_render::apply_water_reflection_material(
+                &mut mat,
+                water.enhanced,
+                render_cfg.water_reflections,
+            );
+        }
         if !water.enhanced {
             continue;
         }
@@ -10436,9 +10446,12 @@ fn sync_enhanced_camera_fx_system(
     mut commands: Commands,
     render_cfg: Res<I82RenderConfig>,
     sky_ibl: Option<Res<ArenaSkyEnvironmentMap>>,
+    retail_refl: Option<Res<RetailReflectionEnvironmentMap>>,
+    underground: Option<Res<i82_render::sky::UndergroundLightingConfig>>,
     cam_q: Query<
         (
             Entity,
+            &GlobalTransform,
             Option<&Bloom>,
             Option<&Fxaa>,
             Option<&EnvironmentMapLight>,
@@ -10448,8 +10461,9 @@ fn sync_enhanced_camera_fx_system(
 ) {
     let want_enhanced =
         render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx;
-    let ibl_changed = sky_ibl.as_ref().is_some_and(|r| r.is_changed());
-    for (cam_ent, existing_bloom, existing_fxaa, existing_ibl) in &cam_q {
+    let ibl_changed = sky_ibl.as_ref().is_some_and(|r| r.is_changed())
+        || retail_refl.as_ref().is_some_and(|r| r.is_changed());
+    for (cam_ent, cam_gtf, existing_bloom, existing_fxaa, existing_ibl) in &cam_q {
         if want_enhanced {
             if existing_bloom.is_none() {
                 commands.entity(cam_ent).insert(Bloom {
@@ -10497,7 +10511,30 @@ fn sync_enhanced_camera_fx_system(
                     .entity(cam_ent)
                     .remove::<ContrastAdaptiveSharpening>();
             }
-            if existing_ibl.is_some() {
+            // R3/U6: attach retail arena Reflection_Map / Underground_Reflection_Map specular cubemap
+            // in Classic 1999 mode when Car Shine is enabled so vehicle paint shine masks and chrome
+            // reflect the arena.
+            if render_cfg.car_shine
+                && let Some(refl) = retail_refl.as_deref()
+            {
+                let is_ug = underground
+                    .as_deref()
+                    .is_some_and(|u| u.enabled && u.altitude_blend(cam_gtf.translation().y) > 0.5);
+                let desired = if is_ug {
+                    refl.underground_env_map
+                        .as_ref()
+                        .unwrap_or(&refl.surface_env_map)
+                } else {
+                    &refl.surface_env_map
+                };
+                let needs_update = existing_ibl
+                    .is_none_or(|cur| cur.specular_map != desired.specular_map)
+                    || ibl_changed
+                    || render_cfg.is_changed();
+                if needs_update {
+                    commands.entity(cam_ent).insert(desired.clone());
+                }
+            } else if existing_ibl.is_some() {
                 commands.entity(cam_ent).remove::<EnvironmentMapLight>();
             }
         }
@@ -10778,10 +10815,13 @@ mod wasm_entry {
         SetKeybindings(String),
         SetLostFeatures(bool),
         SetProfanityVo(bool),
+        SetBailOutDive(bool),
         ApplyCheat(String),
         EndMissionIncomplete,
         SetRearViewMirror(bool),
         SetLensFlares(bool),
+        SetCarShine(bool),
+        SetWaterReflections(bool),
         SetGraphicsOptions {
             upscale_2x: bool,
             anisotropic: bool,
@@ -10952,6 +10992,7 @@ mod wasm_entry {
         pending_mp: super::PendingMpWelcomeBuffer,
         pending_auto_respawn: Option<bool>,
         pending_profanity_vo: Option<bool>,
+        pending_bail_out_dive: Option<bool>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11568,6 +11609,12 @@ mod wasm_entry {
             sim.session.profanity_vo = profanity;
         }
         if sim_ready
+            && let Some(dive) = loader.pending_bail_out_dive.take()
+            && let Some(sim) = active_sim.as_deref_mut()
+        {
+            sim.session.bail_out_dive = dive;
+        }
+        if sim_ready
             && !loader.pending_mp.is_empty()
             && let Some(sim) = active_sim.as_deref_mut()
         {
@@ -11744,6 +11791,13 @@ mod wasm_entry {
                             loader.pending_profanity_vo = Some(enabled);
                         }
                     }
+                    WasmBridgeCmd::SetBailOutDive(enabled) => {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            sim.session.bail_out_dive = enabled;
+                        } else {
+                            loader.pending_bail_out_dive = Some(enabled);
+                        }
+                    }
                     WasmBridgeCmd::ApplyCheat(code) => {
                         if let Some(sim) = active_sim.as_deref_mut() {
                             let _ = sim.session.apply_cheat_code(&code);
@@ -11762,6 +11816,12 @@ mod wasm_entry {
                         if let Some(lf) = lens_flare.as_deref_mut() {
                             lf.enabled = enabled;
                         }
+                    }
+                    WasmBridgeCmd::SetCarShine(enabled) => {
+                        render_cfg.car_shine = enabled;
+                    }
+                    WasmBridgeCmd::SetWaterReflections(enabled) => {
+                        render_cfg.water_reflections = enabled;
                     }
                     WasmBridgeCmd::SetGraphicsOptions {
                         upscale_2x,
@@ -12952,6 +13012,11 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::SetProfanityVo(enabled));
     }
 
+    #[wasm_bindgen]
+    pub fn set_bail_out_dive(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetBailOutDive(enabled));
+    }
+
     fn drain_immediate_mission_results(session: &mut SimSession) {
         let mut remaining = Vec::with_capacity(session.events.len());
         for ev in session.events.drain(..) {
@@ -12990,6 +13055,16 @@ mod wasm_entry {
     #[wasm_bindgen]
     pub fn set_lens_flares(enabled: bool) {
         push_bridge_cmd(WasmBridgeCmd::SetLensFlares(enabled));
+    }
+
+    #[wasm_bindgen]
+    pub fn set_car_shine(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetCarShine(enabled));
+    }
+
+    #[wasm_bindgen]
+    pub fn set_water_reflections(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetWaterReflections(enabled));
     }
 
     #[wasm_bindgen]
@@ -13593,6 +13668,7 @@ mod wasm_entry {
             pending_mp: super::PendingMpWelcomeBuffer::default(),
             pending_auto_respawn: None,
             pending_profanity_vo: None,
+            pending_bail_out_dive: None,
         })
         .init_resource::<No2FlameState>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
