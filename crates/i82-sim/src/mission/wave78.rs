@@ -503,6 +503,17 @@ fn segment_clearance(a: glam::DVec2, b: glam::DVec2, tip: glam::DVec2) -> f64 {
     (a + d * t).distance(tip)
 }
 
+// Keep the original high-speed clearance matrix, including its
+// fractional crossing phases, independent of the Taurus clip data.
+fn stress_stride(
+    p: &mut PedestrianState,
+    input: crate::pedestrian::PedestrianInput,
+    world: &crate::SimWorld,
+    dt: f32,
+) {
+    p.step_with_roll(input, world, dt, 0.36, [8.6; 2]);
+}
+
 fn passage(gate: Vec3, gaps: &[f32], gait: Gait, phase: Option<usize>) {
     use crate::pedestrian::PedestrianInput;
     let (mut sim, gate, right, forward, uphill) = super::wave73::dual_gate_at(gate);
@@ -662,10 +673,12 @@ fn passage(gate: Vec3, gaps: &[f32], gait: Gait, phase: Option<usize>) {
                                     }
                                     let (ideal, stored) = tips;
                                     let before = p.position;
-                                    p.step(
+                                    let jog_speed = p.jog_speed;
+                                    stress_stride(
+                                        &mut p,
                                         PedestrianInput {
                                             move_forward: match gait {
-                                                Gait::Jog => speed / p.jog_speed,
+                                                Gait::Jog => speed / jog_speed,
                                                 Gait::Sprint => 1.,
                                                 Gait::Roll { .. }
                                                 | Gait::Closing
@@ -1342,8 +1355,8 @@ fn wave78_t17_blast_transfer() {
                 }
             }
             if tick == 27 && driver && !aboard {
-                // A surviving copy exposes actual damage without clamping
-                // the last hit to zero HP or relying on nominal events.
+                // A surviving copy exposes the full armor debit independently
+                // of component rolls and nominal events.
                 let mut survivor = sim.clone();
                 survivor.vehicles[victim].armor = 6000.;
                 survivor.step(FIXED_DT, &PlayerCommand::default());
@@ -1451,7 +1464,15 @@ fn wave78_t17_blast_transfer() {
             assert_eq!(v.destroyed, dead);
             assert_eq!(
                 (v.armor, v.internal),
-                if dead { (0., 0.) } else { (4000., 100.) }
+                if i == 0 {
+                    (0., -2400.)
+                } else if i == other {
+                    (0., 100. - (201.29538 - 100.))
+                } else if fatal {
+                    (0., 100. - (2600. - (4000. - 1310.3235 - 1788.8889)))
+                } else {
+                    (4000., 100.)
+                }
             );
             let row = sim
                 .mode_runtime
@@ -1652,7 +1673,7 @@ fn opposing_tips(turns: &[[f64; 2]], angular_speed: Option<f64>) {
                                         // Reference keeps both original bindings, two
                                         // triangles and ordinary sampled history.
                                         place(&mut reference, until);
-                                        continuous.step(input, &reference, dt);
+                                        stress_stride(&mut continuous, input, &reference, dt);
                                         let leaf = changing + 1;
                                         world.wall_sweeps.clear();
                                         world.mesh_colliders[3].set_active(false);
@@ -1715,7 +1736,7 @@ fn opposing_tips(turns: &[[f64; 2]], angular_speed: Option<f64>) {
                                                     .gate_tips
                                                     .retain(|t| t.collider != changing + 1);
                                             }
-                                            clean.step(input, world, dt);
+                                            stress_stride(&mut clean, input, world, dt);
                                             if reordered {
                                                 world.mesh_colliders[changing + 1]
                                                     .wall_tris
@@ -1724,7 +1745,7 @@ fn opposing_tips(turns: &[[f64; 2]], angular_speed: Option<f64>) {
                                             clean
                                         })
                                     };
-                                    p.step(input, world, dt);
+                                    stress_stride(&mut p, input, world, dt);
                                     if let Some(clean) = control {
                                         compared += 1;
                                         assert_eq!(
@@ -1922,7 +1943,8 @@ fn pivot_stride(ticks: f32, angle: f64, gap: f64) {
         stride_points: Some(vec![start]),
         ..Default::default()
     };
-    p.step(
+    stress_stride(
+        &mut p,
         PedestrianInput {
             roll_right: true,
             ..Default::default()
@@ -2135,7 +2157,8 @@ fn wave98_rotating_wall_handoffs() {
                         [a.as_dvec3(), (a + (b - a)).as_dvec3()]
                     });
                     let first = p.stride_points.as_ref().unwrap().len() - 1;
-                    p.step(
+                    stress_stride(
+                        &mut p,
                         PedestrianInput {
                             roll_right: true,
                             ..Default::default()
@@ -2541,7 +2564,8 @@ fn wave99_split_opening() {
                 );
             }
             let a = p.position.as_dvec3();
-            p.step(
+            stress_stride(
+                &mut p,
                 PedestrianInput {
                     roll_right: true,
                     ..Default::default()
@@ -2812,7 +2836,8 @@ fn crush_release(offsets: std::ops::RangeInclusive<i32>, rear_offset: Option<f32
                     world.set_wall_sweep(idx, &[(0, old[i][0]), (2, old[i][1])], 0.00012);
                 }
                 let a = p.position.as_dvec3();
-                p.step(
+                stress_stride(
+                    &mut p,
                     PedestrianInput {
                         roll_right: true,
                         ..Default::default()
@@ -4902,6 +4927,7 @@ fn wave107_countermeasures() {
         let velocity = Vec3::new(8., -2., 14.);
         sim.vehicles[0].rotation = Quat::from_rotation_x(0.85);
         sim.vehicles[0].velocity = velocity;
+        sim.sim_time = 1.5;
         sim.vehicle_specials[0][0].class = if flare {
             WeaponClass::SpecialFlare
         } else {
@@ -5858,13 +5884,12 @@ fn wave110_drivetrain() {
         );
     }
     sim.vehicle_specials[0] = vec![
-        weapon108("NO2_Special_1", 5, 0.15, 0., "Special1"),
-        weapon108("NO2_Special_2", 5, 0.15, 0., "Special2"),
-        weapon108("SuCCLeR_Special_1", 5, 0.2, 0., "Special3"),
-        weapon108("SuCCLeR_Special_2", 5, 0.2, 0., "Special4"),
+        weapon108("NO2_Special_1", 10, 0.15, 0., "Special1"),
+        weapon108("SuCCLeR_Special_1", 10, 0.2, 0., "Special3"),
     ];
-    for index in [0, 0, 1] {
-        sim.activate_special(0, index, false);
+    for time in [1.5, 1.5, 4.] {
+        sim.sim_time = time;
+        sim.activate_special(0, 0, false);
     }
     assert_eq!(sim.vehicles[0].no2_timer, 10.);
     assert_eq!(sim.vehicle_specials[0][0].recharge_fraction(), 0.);
@@ -5889,27 +5914,20 @@ fn wave110_drivetrain() {
         println!("MISSION w110 boost {timer} {:08x}", drive.to_bits());
     }
     sim.vehicles[0].rotation = Quat::from_xyzw(0., 0., 1., 0.);
-    sim.activate_special(0, 2, false);
+    sim.activate_special(0, 1, false);
     assert_eq!(sim.vehicles[0].velocity, Vec3::new(0., -14., 0.25));
     assert!(!sim.vehicles[0].grounded);
     sim.vehicles[0].velocity.z = -1.;
-    sim.activate_special(0, 3, false);
+    sim.sim_time += 2.5;
+    sim.activate_special(0, 1, false);
     assert_eq!(sim.vehicles[0].velocity, Vec3::new(0., -28., -1.25));
-    assert!(
-        sim.vehicle_specials[0]
-            .iter()
-            .all(|s| s.ammo == 4 && s.cooldown == 2.5)
-    );
-    let slot = &mut sim.vehicle_specials[0][2];
-    for _ in 0..199 {
-        slot.step_cooldown(FIXED_DT);
-    }
-    assert!(slot.cooldown > 0.);
-    sim.activate_special(0, 2, false);
-    assert_eq!(sim.vehicle_specials[0][2].ammo, 4);
-    sim.vehicle_specials[0][2].step_cooldown(FIXED_DT);
-    sim.activate_special(0, 2, false);
-    assert_eq!(sim.vehicle_specials[0][2].ammo, 3);
+    assert!(sim.vehicle_specials[0].iter().all(|s| s.ammo == 8));
+    sim.sim_time += 199. * FIXED_DT;
+    sim.activate_special(0, 1, false);
+    assert_eq!(sim.vehicle_specials[0][1].ammo, 8);
+    sim.sim_time = 9.;
+    sim.activate_special(0, 1, false);
+    assert_eq!(sim.vehicle_specials[0][1].ammo, 7);
     assert_eq!(sim.vehicles[0].velocity, Vec3::new(0., -42., -1.5));
     println!(
         "MISSION w110 jets {:?} {}",
@@ -6079,6 +6097,7 @@ fn wave110_ai() {
     sim.vehicle_specials[0] = ["Flare", "Chaff", "NO2", "Fire_X"]
         .map(|id| weapon108(id, 5, 0.15, 0., "Special1"))
         .into();
+    sim.sim_time = 1.5;
     for index in [2, 3] {
         sim.activate_special(0, index, false);
         sim.activate_special(0, index, false);
@@ -9202,6 +9221,7 @@ fn wave126_special_overlap() {
     car.spec.shields.surge_shield = false;
     apply_weapon_status_effect(KarpoonHavik, false, car, &mut sim.events);
     assert!(!car.engine_running && car.threats.fire_timer > 0. && car.threats.acid_timer > 0.);
+    sim.sim_time = 1.5;
     for i in [0, 1, 2, 4, 5, 6, 7, 0, 4] {
         sim.activate_special(0, i, false);
     }
@@ -9218,16 +9238,20 @@ fn wave126_special_overlap() {
             && car.threats.paint_blind_timer > 0.
             && car.threats.radar_cloak_timer > 0.
     );
-    // Stagger two instances by an exactly representable interval.
+    // Duplicate Fire-X inputs share a lockout. Inject the second
+    // replicated effect separately to exercise overlap ordering.
     let tick = |car: &mut VehicleState, world: &crate::SimWorld| {
         step_vehicle(car, Default::default(), world, 0.125);
     };
     tick(car, &sim.world);
     sim.activate_special(0, 3, false);
+    assert_eq!(sim.vehicle_specials[0][3].ammo, 2);
+    sim.vehicles[0].deploy_fire_x();
     assert!(
         sim.vehicle_specials[0]
             .iter()
-            .all(|s| s.ammo == 1 && s.cooldown == 2.5)
+            .enumerate()
+            .all(|(i, s)| i == 3 || (s.ammo == 1 && s.cooldown == 2.5))
     );
     let car = &mut sim.vehicles[0];
     for _ in 0..3 {
@@ -9256,18 +9280,22 @@ fn wave126_empty_special() {
     let mut sim = parked_session();
     sim.vehicle_specials[0] = vec![weapon108("Flare", 1, 0.1, 0., "Internal")];
     sim.vehicle_specials[0][0].ammo = 0;
+    sim.sim_time = 1.5;
     sim.activate_special(0, 0, true);
     let slot = &mut sim.vehicle_specials[0][0];
     assert_eq!((slot.ammo, slot.cooldown), (0, 2.5));
     slot.ammo = 1;
-    slot.step_cooldown(2.);
+    sim.sim_time += 2.;
     sim.activate_special(0, 0, true);
     assert!(sim.decoys.is_empty() && sim.events.is_empty());
-    sim.vehicle_specials[0][0].step_cooldown(0.5);
+    sim.sim_time += 0.5;
     sim.activate_special(0, 0, true);
     assert_eq!(sim.decoys.len(), 1);
     let slot = &mut sim.vehicle_specials[0][0];
-    slot.step_cooldown(2.5);
+    sim.sim_time += 2.5;
+    sim.vehicles[0]
+        .special_banks
+        .update(std::slice::from_mut(slot), f64::from(sim.sim_time), 0.);
     slot.ammo = 1;
     sim.vehicles[0].destroy();
     sim.activate_special(0, 0, true);
@@ -9368,7 +9396,12 @@ fn wave127_wreck_status() {
     car.attach_magma(car.position);
     car.attach_havik();
     car.deploy_fire_x();
-    assert!(car.apply_damage(1_000_000., 1));
+    // Exactly lethal damage retains engine health for the release test.
+    // Extreme overkill now consumes enough bands to exhaust every part.
+    let mut overkill = car.clone();
+    assert!(overkill.apply_damage(1_000_000., 1));
+    assert_eq!(overkill.internal_damage.engine, 1.);
+    assert!(car.apply_damage(car.armor + car.internal, 1));
     assert_eq!((car.no2_timer, car.threats.fire_x_timer), (0., 0.));
     for i in 1..=65 {
         tick(&mut car);
@@ -10345,6 +10378,7 @@ fn wave133_special_inventory() {
     for incoming in [RadarMissile, IrMissile] {
         let mut sim = wave107_session();
         sim.bots_enabled = true;
+        sim.sim_time = 1.5;
         sim.vehicles[0].position.z += 100.;
         let mut bot = wave103_roster().remove(1);
         bot.threats.radar_lock = incoming == RadarMissile;
@@ -10507,4 +10541,168 @@ fn wave133_solid_face_and_flame() {
         Some(tip + Vec3::X)
     );
     println!("DAMAGE w133 solid {n:?} {p:?} flame {tip:?}");
+}
+
+#[test]
+fn wave134_banks() {
+    use crate::WeaponClass::*;
+    let Some(retail) = crate::tests::load_test_session_mode("t03", crate::GameMode::Scored, false)
+    else {
+        return;
+    };
+    // valon998.vdf order, plus one cut item and a passive armor entry.
+    let mut text =
+        String::from("Vehicle_Object\nVehicle_Data {\nChassis = cfwagonn.cdf\nSpecials {\n");
+    for (i, name) in [
+        "Acid-X_Special_1",
+        "NO2_Special_1",
+        "NO2_Special_1",
+        "NO2_Special_1",
+        "Chaff_Special_1",
+        "Flare_Special_1",
+        "Armor",
+    ]
+    .iter()
+    .enumerate()
+    {
+        text.push_str(&format!("Special{i} {{\nName = {name}\n}}\n"));
+    }
+    text.push_str("}\n}");
+    let vdf = i82_formats::ascii::parse_vdf(&text).unwrap();
+    let (_, slots, _) = retail.catalog.build_loadout(&vdf, false);
+    let banks: Vec<_> = slots.iter().map(|s| (s.class, s.max_ammo)).collect();
+    assert_eq!(
+        banks,
+        [
+            (SpecialChaff, 5),
+            (SpecialFlare, 5),
+            (SpecialNo2, 15),
+            (SpecialAcidX, 5)
+        ]
+    );
+    let mut sim = wave107_session();
+    sim.vehicle_specials[0] = slots;
+    let mut cmd = PlayerCommand {
+        use_special_slot: Some(2),
+        ..Default::default()
+    };
+    for _ in 0..119 {
+        sim.step(FIXED_DT, &cmd);
+    }
+    assert_eq!(sim.vehicle_specials[0][2].ammo, 15);
+    cmd.vehicle.use_special = true;
+    sim.step(FIXED_DT, &cmd);
+    assert_eq!(sim.selected_special, 0);
+    assert_eq!(
+        sim.vehicle_specials[0]
+            .iter()
+            .map(|s| s.ammo)
+            .collect::<Vec<_>>(),
+        [4, 5, 14, 5]
+    );
+    for _ in 0..199 {
+        sim.step(FIXED_DT, &cmd);
+    }
+    assert_eq!(sim.vehicle_specials[0][2].ammo, 14);
+    sim.step(FIXED_DT, &cmd);
+    assert_eq!(sim.vehicle_specials[0][2].ammo, 13);
+    // Empty Flare retains key 8. A manual cycle skips it for NO2.
+    sim.vehicle_specials[0][1].ammo = 0;
+    cmd.vehicle.use_special = false;
+    cmd.use_special_slot = Some(1);
+    cmd.cycle_special = true;
+    sim.step(FIXED_DT, &cmd);
+    assert_eq!(sim.selected_special, 2);
+    assert_eq!(sim.vehicle_specials[0][1].cooldown, 2.5);
+    let slots = &mut sim.vehicle_specials[0];
+    for slot in &mut *slots {
+        slot.ammo = 0;
+    }
+    let selection = &mut sim.vehicles[0].special_banks;
+    assert_eq!(selection.select(slots, 2, true, 0.), 3);
+    slots[0].ammo = 1;
+    assert_eq!(selection.select(slots, 3, false, 0.8), 3);
+    assert_eq!(selection.select(slots, 3, false, FIXED_DT), 0);
+    println!(
+        "MISSION w134 banks {banks:?} {} {:?}",
+        sim.selected_special,
+        slots
+            .iter()
+            .map(|s| s.cooldown.to_bits())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn wave134_roll_and_impact() {
+    use crate::pedestrian::PedestrianInput;
+    let mut world = parked_session().world;
+    world.water_level = 10.;
+    let mut rows = Vec::new();
+    for (left, expected) in [(true, 2.48465), (false, -3.02867)] {
+        let mut ped = PedestrianState {
+            position: Vec3::new(100., 0., 100.),
+            ..Default::default()
+        };
+        let input = PedestrianInput {
+            roll_left: left,
+            roll_right: true,
+            ..Default::default()
+        };
+        ped.step(input, &world, FIXED_DT);
+        assert!((ped.velocity.x - expected).abs() < 0.0001);
+        let mut hit = ped.clone();
+        let mut car = wave103_roster().remove(1);
+        hit.position = car.position + Vec3::new(0., car.spec.cg_local.y - 0.85, 3.);
+        car.velocity.z = 12.5;
+        assert_eq!(hit.car_impact(&mut car), Some((0., false)));
+        car.velocity.z = 15.;
+        car.angular_velocity = Vec3::ZERO;
+        hit.velocity.z = 0.;
+        assert_eq!(hit.car_impact(&mut car), Some((480., false)));
+        let mut ticks = 1;
+        while ped.roll_timer > 0. {
+            ped.step(input, &world, FIXED_DT);
+            ticks += 1;
+            assert!(ticks < 130);
+        }
+        assert_eq!(ticks, 124);
+        assert!(!ped.swimming && ped.grounded && ped.health == 100.);
+        rows.push((ticks, ped.position.x.to_bits()));
+        ped.step(input, &world, FIXED_DT);
+        assert!(ped.roll_timer > 0.);
+    }
+    println!("MISSION w134 rolls {rows:?}");
+}
+
+#[test]
+fn wave134_damage_routes() {
+    use crate::weapons::{Projectile, apply_projectile_hit};
+    let mut results = Vec::new();
+    for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+        let mut car = wave103_roster().remove(1);
+        car.armor = 6.;
+        car.spec.max_internal = 10000.;
+        car.internal = 10000.;
+        let at = car.position + dir;
+        let shot = Projectile::handgun(1, 1, at, -dir);
+        assert_eq!(shot.remaining_life * shot.velocity.length(), 150.);
+        apply_projectile_hit(
+            &shot,
+            at,
+            Some(0),
+            std::slice::from_mut(&mut car),
+            &mut vec![],
+            &mut vec![],
+        );
+        assert_eq!(
+            (car.armor, car.internal, car.wheel_blown),
+            (0., 9996., [false; 4])
+        );
+        assert!(car.apply_damage(10246., 0));
+        assert_eq!(car.internal, -250.);
+        results.push(car.handgun_roll().to_bits());
+    }
+    assert!(results.iter().all(|r| *r == results[0]));
+    println!("DAMAGE w134 six directions {results:?}");
 }

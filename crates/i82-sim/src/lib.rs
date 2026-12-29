@@ -95,6 +95,7 @@ pub struct PlayerCommand {
     pub cycle_special: bool,
     pub toggle_group_weapons: bool,
     pub fire_hardpoint: Option<usize>,
+    /// Zero-based fitted bank for 7, 8, 9, 0 or minus.
     pub use_special_slot: Option<usize>,
     pub fire_in_car_handgun: bool,
     pub in_car_handgun_yaw: f32,
@@ -385,6 +386,7 @@ pub struct SimSession {
     pub events: Vec<SimEvent>,
     pub feed: Vec<String>,
     pub sim_time: f32,
+    special_time_residual: f64,
     pub local_peer_id: Option<u32>,
     pub mp_ai_bots: u8,
     pub mp_ai_difficulty: u8,
@@ -1038,6 +1040,7 @@ impl SimSession {
                 effective_mode.label()
             )],
             sim_time: 0.0,
+            special_time_residual: 0.,
             local_peer_id: None,
             mp_ai_bots: 0,
             mp_ai_difficulty: 1,
@@ -1299,6 +1302,7 @@ impl SimSession {
             self.vehicles[pidx].reset_at(pos, rot);
             self.vehicle_weapons[pidx] = wpns;
             self.vehicle_specials[pidx] = specs;
+            self.vehicles[pidx].special_banks = Default::default();
             self.selected_weapon = 0;
             self.selected_special = 0;
             if let Some(row) = self
@@ -1371,6 +1375,7 @@ impl SimSession {
             self.vehicles[pidx].reset_at(pos, rot);
             self.vehicle_weapons[pidx] = wpns;
             self.vehicle_specials[pidx] = specs;
+            self.vehicles[pidx].special_banks = Default::default();
             self.selected_weapon = 0;
             self.selected_special = 0;
             if let Some(row) = self
@@ -2023,6 +2028,7 @@ impl SimSession {
             self.vehicles[idx].contact_damage_bonus = contact;
             self.vehicle_weapons[idx] = wpns;
             self.vehicle_specials[idx] = specs;
+            self.vehicles[idx].special_banks = Default::default();
             return true;
         }
         false
@@ -2862,7 +2868,9 @@ impl SimSession {
         // previous PEDO clip has no bearing on the first window shot.
         self.pedestrian.handgun_cooldown = 0.;
         self.selected_weapon = 0;
-        self.selected_special = 0;
+        self.selected_special = self
+            .player_vehicle_index()
+            .map_or(0, |i| self.vehicles[i].special_banks.selected);
         if let ControlMode::InVehicle(id) = self.player_control
             && self.target_lock.targeted_vehicle_id == Some(id)
         {
@@ -2912,7 +2920,8 @@ impl SimSession {
         };
         let car = &mut self.vehicles[vi];
         let class = slot.class;
-        if !car.is_active() || !slot.try_special() {
+        let now = f64::from(self.sim_time) + self.special_time_residual;
+        if !car.is_active() || !car.special_banks.try_use(slot, now) {
             return;
         }
         let sound = slot.firing_sound.clone();
@@ -3005,7 +3014,11 @@ impl SimSession {
                 }
             }
         }
+        // Keep the existing public f32 mission clock. Accumulate its
+        // rounding error so the special clock sees tick × dt in f64.
+        let now = f64::from(self.sim_time) + self.special_time_residual + f64::from(dt);
         self.sim_time += dt;
+        self.special_time_residual = now - f64::from(self.sim_time);
         self.emitters.begin_tick(dt);
         // 0x101a4a0d scans the actor list, independently of target lock.
         // Capture current centers before any vehicle integrates this step.
@@ -3168,10 +3181,8 @@ impl SimSession {
                 weapons::step_turret_slew(w, shooter, tgt_ref, dt);
             }
         }
-        for slist in &mut self.vehicle_specials {
-            for s in slist {
-                s.cooldown = (s.cooldown - dt).max(0.0);
-            }
+        for (car, slots) in self.vehicles.iter().zip(&mut self.vehicle_specials) {
+            car.special_banks.update(slots, now, dt);
         }
 
         if cmd.toggle_exit_enter || cmd.pedestrian.interact_vehicle {
@@ -3247,13 +3258,12 @@ impl SimSession {
             if wlen > 0 {
                 self.selected_weapon %= wlen;
             }
-            let slen = self.vehicle_specials[pidx].len();
-            if cmd.cycle_special && slen > 0 {
-                self.selected_special = (self.selected_special + 1) % slen;
-            }
-            if slen > 0 {
-                self.selected_special %= slen;
-            }
+            self.selected_special = self.vehicles[pidx].special_banks.select(
+                &self.vehicle_specials[pidx],
+                self.selected_special,
+                cmd.cycle_special,
+                dt,
+            );
         }
 
         self.update_target_lock(dt);
@@ -3328,11 +3338,14 @@ impl SimSession {
                 }
             }
 
-            let want_spec_idx = cmd
-                .use_special_slot
-                .or_else(|| cmd.vehicle.use_special.then_some(self.selected_special));
-            if let Some(sidx) = want_spec_idx {
-                self.activate_special(pidx, sidx, true);
+            // 0x10060504..0x1006062d dispatches both independently.
+            // Key ordinals count fitted banks, including depleted ones.
+            // Direct use leaves the selected bank unchanged.
+            if cmd.vehicle.use_special {
+                self.activate_special(pidx, self.selected_special, true);
+            }
+            if let Some(key @ 0..5) = cmd.use_special_slot {
+                self.activate_special(pidx, key, true);
             }
 
             // Retail manual W-5 + R5: .45 Handgun carries pv.id so MP damage works while from_handgun keeps headshot ejection
@@ -6454,6 +6467,7 @@ mod tests {
             .expect("NO2 wdf");
         let no2_slot = WeaponSlot::from_wdf(no2_wdf, "Special");
         sim.vehicle_specials[0] = vec![no2_slot];
+        sim.sim_time = 1.5;
         let cmd = PlayerCommand {
             use_special_slot: Some(0),
             ..Default::default()
@@ -6665,6 +6679,7 @@ mod tests {
             .find(|w| WeaponClass::classify(&w.id, &w.name) == WeaponClass::SpecialSuccler)
             .expect("SuCCLeR wdf");
         sim.vehicle_specials[0] = vec![WeaponSlot::from_wdf(suc_wdf, "Special")];
+        sim.sim_time = 1.5;
         sim.vehicles[0].rotation = Quat::from_rotation_z(std::f32::consts::PI);
         sim.vehicles[0].overturned = true;
         sim.vehicles[0].velocity = Vec3::ZERO;

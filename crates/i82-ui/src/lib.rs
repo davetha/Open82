@@ -16,7 +16,7 @@ const MAP_OVERLAY_PX: f32 = 256.0;
 const MAP_FRAME_PX: f32 = 16.0;
 const MAP_MARGIN_COMPRESSION_PX: f32 = 13.0;
 const MAX_WEAPON_ROWS: usize = 8;
-const MAX_SPECIAL_ROWS: usize = 4;
+const MAX_SPECIAL_ROWS: usize = 5;
 const MAX_SHIELD_SLOTS: usize = 6;
 
 #[derive(Resource, Default, Clone)]
@@ -3672,7 +3672,7 @@ mod tests {
     #[test]
     fn hud_slot_caps_match_keybindings() {
         assert_eq!(MAX_WEAPON_ROWS, 8);
-        assert_eq!(MAX_SPECIAL_ROWS, 4);
+        assert_eq!(MAX_SPECIAL_ROWS, 5);
     }
 
     #[test]

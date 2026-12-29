@@ -195,6 +195,18 @@ impl WeaponClass {
         }
     }
 
+    // 0x1027a060 / 0x1027a0a8 map both VDF suffixes to the same five indices.
+    fn stock_bank(self) -> Option<usize> {
+        match self {
+            Self::SpecialSuccler => Some(0),
+            Self::SpecialChaff => Some(1),
+            Self::SpecialFlare => Some(2),
+            Self::SpecialExtinguisher => Some(3),
+            Self::SpecialNo2 => Some(4),
+            _ => None,
+        }
+    }
+
     pub fn is_special(self) -> bool {
         matches!(
             self,
@@ -274,6 +286,101 @@ pub struct WeaponSlot {
     #[serde(default)]
     pub recharge_accum: f32,
     pub firing_sound: String,
+}
+
+// Keep the public HUD/loadout vector compact. Physical indices are stable
+// across holes, key selection, and transfers between drivers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SpecialBanks {
+    last_use: [f32; 5],
+    pub(crate) selected: usize,
+    empty_time: f32,
+}
+
+impl Default for SpecialBanks {
+    fn default() -> Self {
+        Self {
+            last_use: [-1.; 5],
+            selected: 0,
+            empty_time: 0.,
+        }
+    }
+}
+
+impl SpecialBanks {
+    pub(crate) fn update(&self, slots: &mut [WeaponSlot], now: f64, dt: f32) {
+        for slot in slots {
+            slot.cooldown = if let Some(bank) = slot.class.stock_bank() {
+                let elapsed = now - f64::from(self.last_use[bank]);
+                (f64::from(WeaponSlot::SPECIAL_LOCKOUT) - elapsed).max(0.) as f32
+            } else {
+                // Lost Features items keep their original countdown and immediate first use.
+                (slot.cooldown - dt).max(0.)
+            };
+        }
+    }
+
+    // 0x101cb7d0 remembers the first depleted alternative, but only
+    // manual selection may use it when every other bank is depleted.
+    fn cycle(&mut self, slots: &[WeaponSlot], manual: bool) {
+        let mut empty = None;
+        for offset in 1..slots.len() {
+            let i = (self.selected + offset) % slots.len();
+            if slots[i].ammo > 0 {
+                self.selected = i;
+                return;
+            }
+            if manual && empty.is_none() {
+                empty = Some(i);
+            }
+        }
+        if let Some(i) = empty {
+            self.selected = i;
+        }
+    }
+
+    pub(crate) fn select(
+        &mut self,
+        slots: &[WeaponSlot],
+        selected: usize,
+        manual: bool,
+        dt: f32,
+    ) -> usize {
+        self.selected = selected % slots.len().max(1);
+        if manual {
+            self.cycle(slots, true);
+        }
+        // 0x101cb3d2..0x101cb456 advances only the USER inventory.
+        if slots.get(self.selected).is_some_and(|s| s.ammo == 0) {
+            self.empty_time += dt;
+            if self.empty_time > 0.8 {
+                self.cycle(slots, false);
+                self.empty_time = 0.;
+            }
+        } else {
+            self.empty_time = 0.;
+        }
+        self.selected
+    }
+
+    pub(crate) fn try_use(&mut self, slot: &mut WeaponSlot, now: f64) -> bool {
+        if let Some(bank) = slot.class.stock_bank() {
+            // 0x101c4ff6 compares in double precision, then +0x4c
+            // receives the rounded float BEFORE even a failed debit.
+            if now - f64::from(self.last_use[bank]) < f64::from(WeaponSlot::SPECIAL_LOCKOUT) {
+                return false;
+            }
+            self.last_use[bank] = now as f32;
+        } else if !slot.class.is_special() || slot.cooldown > 0. {
+            return false;
+        }
+        slot.cooldown = WeaponSlot::SPECIAL_LOCKOUT;
+        let Some(charge) = slot.ammo.checked_sub(1) else {
+            return false;
+        };
+        slot.ammo = charge;
+        true
+    }
 }
 
 impl WeaponSlot {
@@ -452,20 +559,6 @@ impl WeaponSlot {
         self.ammo = charge as u32;
         self.recharge_accum = charge - self.ammo as f32;
         charge > 0.
-    }
-
-    pub(crate) fn try_special(&mut self) -> bool {
-        if !self.class.is_special() || self.cooldown > 0. {
-            return false;
-        }
-        // 0x101c5072 stamps the slot before the underflow branch at
-        // 0x101c5094. An empty attempt consumes time but cannot fire.
-        self.cooldown = Self::SPECIAL_LOCKOUT;
-        let Some(charge) = self.ammo.checked_sub(1) else {
-            return false;
-        };
-        self.ammo = charge;
-        true
     }
 
     pub(crate) fn step_cooldown(&mut self, dt: f32) {
@@ -867,6 +960,30 @@ impl WeaponCatalog {
             }
         }
 
+        // 0x1005d308..0x1005d3a1 counts each NAME, then fills one
+        // tank per bank using the fixed WDF table at 0x1027a0f0.
+        let mut copies = [0u32; 5];
+        specials.retain_mut(|slot| {
+            let Some(bank) = slot.class.stock_bank() else {
+                return true;
+            };
+            copies[bank] += 1;
+            if copies[bank] != 1 {
+                return false;
+            }
+            let file = ["gspsccl1", "gspchaf1", "gspflar1", "gspfire2", "gspno2_2"][bank];
+            if let Some(wdf) = self.get(file) {
+                *slot = WeaponSlot::from_wdf(wdf, &slot.mount);
+            }
+            slot.max_ammo > 0
+        });
+        specials.sort_by_key(|slot| slot.class.stock_bank().unwrap_or(5));
+        for slot in &mut specials {
+            if let Some(bank) = slot.class.stock_bank() {
+                slot.max_ammo = slot.max_ammo.saturating_mul(copies[bank]);
+                slot.ammo = slot.max_ammo;
+            }
+        }
         (weapons, specials, contact_bonus)
     }
 }
@@ -2792,13 +2909,19 @@ pub(crate) fn death_blast(
 /// 0x1006db00 / 0x1006dbd0 pair current and maximum armor, then
 /// current and maximum internal HP. The roll follows ordinary damage.
 pub fn handgun_headshot_chance(veh: &VehicleState) -> f32 {
-    if veh.armor > 0.0 {
-        let ratio = veh.armor / veh.spec.max_armor.max(1.0);
-        ((1.0 - ratio) * 0.035 - 0.005).max(0.)
+    handgun_threshold(veh).max(0.)
+}
+
+// 0x1019f797..0x1019f7cf carries the intermediate ratio on the
+// x87 stack and rounds the threshold once, before an inclusive test.
+fn handgun_threshold(veh: &VehicleState) -> f32 {
+    let (hp, max, slope, offset) = if veh.armor > 0. {
+        (veh.armor, veh.spec.max_armor, 0.035_f32, -0.005_f32)
     } else {
-        let ratio = veh.internal / veh.spec.max_internal.max(1.0);
-        (1.0 - ratio) * 0.15 + 0.10
-    }
+        (veh.internal, veh.spec.max_internal, 0.15_f32, 0.10_f32)
+    };
+    let ratio = f64::from(hp) / f64::from(max.max(1.));
+    ((1. - ratio) * f64::from(slope) + f64::from(offset)) as f32
 }
 
 pub fn apply_weapon_status_effect(
@@ -2826,8 +2949,7 @@ fn apply_status_at(
         && veh.headshot_hit.is_none()
     {
         let roll = veh.handgun_roll();
-        let chance = handgun_headshot_chance(veh);
-        if chance > 0. && roll <= chance {
+        if roll <= handgun_threshold(veh) {
             // PEDO +0x88 kills the driver, never a live dismount.
             veh.headshot_hit = Some(events.len());
         }

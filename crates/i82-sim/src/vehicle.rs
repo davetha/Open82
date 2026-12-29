@@ -1063,6 +1063,8 @@ pub struct VehicleState {
     pub engine_running: bool,
     pub headlights_on: bool,
     pub no2_timer: f32,
+    #[serde(default)]
+    pub(crate) special_banks: crate::weapons::SpecialBanks,
     pub skidding: bool,
     #[serde(skip)]
     pub tire_audio: TireAudio,
@@ -1372,6 +1374,7 @@ impl VehicleState {
             engine_running: occupied,
             headlights_on: false,
             no2_timer: 0.0,
+            special_banks: Default::default(),
             skidding: false,
             tire_audio: TireAudio::default(),
             surface_index: 1,
@@ -1425,10 +1428,9 @@ impl VehicleState {
         if wheel_hit && damage > 3000. {
             let percent = ((damage - 3000.) * 0.015).round_ties_even() as u32;
             if u32::from(retail_draw(&mut self.damage_rng) & 0x7fff) % 100 < percent {
-                // Named subtraction at 0x1006da70 -> 0x1006d920 stops at
-                // zero health. A wrecked spring cannot redirect this hit.
-                let suspension = &mut self.internal_damage.suspension;
-                *suspension = (*suspension + 0.25).min(1.);
+                // 0x1006da9b uses the same four-probe loop as a random
+                // component hit, starting at SUSPENSI (index 2).
+                self.internal_damage.degrade_bucket(2);
             }
         }
     }
@@ -1716,20 +1718,23 @@ impl VehicleState {
     }
 
     pub fn apply_damage(&mut self, amount: f32, _seed: u32) -> bool {
-        if self.destroyed || self.regen.is_some() || self.mission_invincible || amount <= 0.0 {
+        if self.destroyed
+            || self.regen.is_some()
+            || self.mission_invincible
+            || !amount.is_finite()
+            || amount <= 0.0
+        {
             return false;
         }
         let prev_internal = self.internal;
-        if self.armor > 0.0 {
-            let absorbed = self.armor.min(amount);
-            self.armor -= absorbed;
-            let overflow = amount - absorbed;
-            if overflow > 0.0 {
-                self.internal = (self.internal - overflow).max(0.0);
-            }
-        } else {
-            self.internal = (self.internal - amount).max(0.0);
+        // 0x10079358 and 0x1006db70 subtract the scalar overflow
+        // without clamping. Overkill crosses signed bands before death.
+        if amount <= self.armor {
+            self.armor -= amount;
+            return false;
         }
+        self.internal -= amount - self.armor;
+        self.armor = 0.;
         // Exact i82sim.dll 0x100793a2: 40 buckets of 2.5% internal HP, 25% roll per bucket crossed
         if self.internal < prev_internal {
             let max_i = self.spec.max_internal.max(1.0);
@@ -4010,7 +4015,36 @@ mod tests {
         assert_eq!(car.internal_damage.suspension, 0.5);
         car.internal_damage.suspension = 1.;
         car.roll_suspension_damage(10000., true);
-        assert_eq!(car.internal_damage.brakes, 0.);
+        assert_eq!(car.internal_damage.brakes, 0.25);
+    }
+
+    #[test]
+    fn wave134_starter() {
+        let mut car = VehicleState::spawn(
+            1,
+            1,
+            "Starter",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        let mut successes = [0; 5];
+        for (tier, count) in successes.iter_mut().enumerate() {
+            car.internal_damage.engine = tier as f32 * 0.25;
+            // Select one seed for each possible rand()%4 result.
+            for seed in [0, 1, 3, 4] {
+                car.engine_running = false;
+                car.ignition_delay = 0.;
+                car.starter_rng = seed;
+                car.start_engine();
+                *count += u8::from(car.engine_running);
+                assert_eq!(car.ignition_delay, if car.engine_running { 1. } else { 3. });
+            }
+        }
+        assert_eq!(successes, [4, 3, 2, 1, 0]);
+        println!("DAMAGE w134 starter {successes:?}");
     }
 
     #[test]

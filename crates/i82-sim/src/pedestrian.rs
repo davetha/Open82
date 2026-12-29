@@ -158,7 +158,10 @@ const GATE_HOLD_SECS: f32 = 1.1;
 pub(crate) const HALF_HEIGHT: f32 = 0.85;
 const STEP_HEIGHT: f32 = 0.35;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
-pub const ROLL_DURATION: f32 = 0.36;
+// 0x100994c6/0x100994fa → Taurus Handle clips 4/5. 0x10092562
+// uses the penultimate key and key zero, not the clip end pose.
+pub const ROLL_DURATION: f32 = 1.533_333;
+const ROLL_SPEEDS: [f32; 2] = [3.754_583 / 1.511_111, 4.576_651 / 1.511_111];
 // 0x10092434 indexes clip 23 on Taurus (0x1026eec8 + 0x28).
 // PEDO advances the clip clock as a stored float at 0x10097889.
 pub const HANDGUN_INTERVAL: f32 = 0.45;
@@ -831,6 +834,17 @@ impl PedestrianState {
     }
 
     pub fn step(&mut self, input: PedestrianInput, world: &SimWorld, dt: f32) {
+        self.step_with_roll(input, world, dt, ROLL_DURATION, ROLL_SPEEDS);
+    }
+
+    pub(crate) fn step_with_roll(
+        &mut self,
+        input: PedestrianInput,
+        world: &SimWorld,
+        dt: f32,
+        duration: f32,
+        speeds: [f32; 2],
+    ) {
         if dt <= 0.0 || !dt.is_finite() {
             return;
         }
@@ -845,13 +859,16 @@ impl PedestrianState {
         let fwd = Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos());
         // With +Z forward and +Y up, screen right is -X at yaw zero.
         let right = fwd.cross(Vec3::Y);
-        if self.grounded && !was_rolling && input.roll_left != input.roll_right {
-            self.roll_timer = ROLL_DURATION;
+        // 0x1009847c tests left first. States 4/5 can only leave
+        // through the completion flag (0x1009892d / 0x1009910c).
+        if self.grounded && !was_rolling && (input.roll_left || input.roll_right) {
+            self.roll_timer = duration;
             self.roll_dir = if input.roll_left { -1.0 } else { 1.0 };
         }
 
         if self.roll_timer > 0.0 {
-            self.velocity = (right * (self.roll_dir * 8.6)).with_y(self.velocity.y);
+            self.velocity = (right * (self.roll_dir * speeds[usize::from(self.roll_dir > 0.)]))
+                .with_y(self.velocity.y);
         } else {
             let direction = (fwd * input.move_forward + right * input.strafe).clamp_length_max(1.0);
             let speed = if input.walk || input.move_forward < 0.0 {
@@ -1870,7 +1887,7 @@ mod tests {
             FIXED_DT,
         );
         assert!(ped.grounded && ped.velocity.x > 0.0);
-        for _ in 0..32 {
+        for _ in 0..(ROLL_DURATION / FIXED_DT).ceil() as usize {
             ped.step(Default::default(), &world, FIXED_DT);
         }
         assert_eq!(ped.velocity, Vec3::ZERO);

@@ -4780,7 +4780,7 @@ mod tests {
             assert_eq!(
                 gun.shooter.armor + gun.shooter.internal,
                 // Medium against a non-USER team, including overkill.
-                (25000. - i as f32 * 12500. * 1.75).max(0.)
+                25000. - i as f32 * 12500. * 1.75
             );
             assert_eq!(
                 sim.world.bunker_colliders.contains_key(&gun.owner_id()),
