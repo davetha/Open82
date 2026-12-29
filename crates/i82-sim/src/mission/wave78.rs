@@ -5594,11 +5594,13 @@ fn wave109_seekers() {
         );
         let mut last = Vec3::Z;
         for tick in 1..=160 {
+            // Remove the object for two ticks. A wreck alone still
+            // passes the in-flight +4 validity check (Wave 127).
             if tick == 100 {
-                sim.vehicles[1].destroyed = true;
+                sim.vehicles[1].mission_hidden = true;
             }
             if tick == 102 {
-                sim.vehicles[1].destroyed = false;
+                sim.vehicles[1].mission_hidden = false;
             }
             step108(&mut sim);
             let p = &sim.projectiles[0];
@@ -8799,7 +8801,7 @@ fn wave124_tactic_rows() {
         );
     }
     let mut bot = cars[1].clone();
-    bot.prev_wheel_on_prop = [true; 4];
+    bot.bot_nav_triangle = Some(0);
     assert_eq!(
         attack_tactic(&bot, &cars[0], 0, 1., &mut 1).unwrap().kind,
         Mesh
@@ -8888,7 +8890,7 @@ fn wave125_driving() {
         (0, 1, Mesh),
     ] {
         bot.bot_tactic = None;
-        bot.prev_wheel_on_prop = [kind == Mesh; 4];
+        bot.bot_nav_triangle = (kind == Mesh).then_some(0);
         let mut tactic = attack_tactic(&bot, &enemy, profile, 1., &mut seed).unwrap();
         assert_eq!(tactic.kind, kind);
         bot.bot_tactic = Some(tactic);
@@ -9139,7 +9141,7 @@ fn wave126_mesh_visibility() {
     let mut enemy = cars.remove(0);
     let mut bot = cars.remove(0);
     enemy.position = bot.position + Vec3::Z * 60.;
-    bot.prev_wheel_on_prop = [true; 4];
+    bot.bot_nav_triangle = Some(0);
     bot.bot_path = vec![bot.position + Vec3::X * 20., enemy.position];
     bot.velocity = Vec3::Z * 20.;
     bot.steer_axis = 0.4;
@@ -9152,7 +9154,7 @@ fn wave126_mesh_visibility() {
         } else if stage == 3 {
             world.box_colliders.pop();
         }
-        tactic.check_mesh(bot.position, enemy.position, &world);
+        tactic.check_mesh(&bot, &enemy, &world, &[]);
         bot.bot_tactic = Some(tactic);
         let input = plan_drive(
             &bot,
@@ -9166,7 +9168,12 @@ fn wave126_mesh_visibility() {
         match stage {
             0 | 3 => assert_eq!((input.steer, input.throttle), (0.2, 0.9999)),
             1 => assert_eq!((input.steer, input.throttle), (bot.steer_axis, 0.9999)),
-            _ => assert!(input.steer < 0. && input.brake > 0.),
+            // At 60 m the written turn is -0.3, below the 0.6
+            // threshold. The mesh follower requests 50 m/s.
+            _ => assert_eq!(
+                (input.steer.to_bits(), input.throttle),
+                (0xbe99_9999, 0.9999)
+            ),
         }
         tactic.remember_pedal(input);
         println!(
@@ -9340,4 +9347,366 @@ fn wave126_result_walk() {
             sim.events.clear();
         }
     }
+}
+
+#[test]
+fn wave127_wreck_status() {
+    let world = parked_session().world;
+    let mut car = wave103_roster().remove(0);
+    car.script_controlled = true;
+    car.paint_hit();
+    car.threats.oil_slick_timer = 4.5;
+    car.threats.fire_timer = 3.;
+    car.threats.fire_owner = Some(77);
+    car.no2_timer = 5.;
+    car.attach_magma(car.position);
+    car.attach_havik();
+    car.deploy_fire_x();
+    let tick = |car: &mut VehicleState| {
+        crate::step_vehicle(car, Default::default(), &world, 0.125);
+    };
+    tick(&mut car);
+    car.attach_magma(car.position);
+    car.attach_havik();
+    car.deploy_fire_x();
+    assert!(car.apply_damage(1_000_000., 1));
+    assert_eq!((car.no2_timer, car.threats.fire_x_timer), (0., 0.));
+    for i in 1..=65 {
+        tick(&mut car);
+        assert!(!car.engine_running);
+        if i == 5 {
+            let t = car.threats;
+            assert_eq!((t.fire_timer, t.fire_owner), (2.25, Some(77)));
+            assert_eq!((t.oil_slick_timer, t.paint_control_timer), (3.75, 7.25));
+            assert!(t.paint_blind_timer > 9.);
+            println!(
+                "DAMAGE w127 wreck {} {} {} {}",
+                t.fire_timer, t.oil_slick_timer, t.paint_control_timer, t.paint_blind_timer
+            );
+        }
+        if i >= 63 {
+            assert_eq!((car.havik_count(), car.beacons().count()), (65 - i, 65 - i));
+            println!(
+                "DAMAGE w127 release {i} {} {}",
+                car.havik_count(),
+                car.beacons().count()
+            );
+        }
+    }
+    assert_eq!(car.threats.fire_owner, None);
+    car.reset_at(car.position, Quat::IDENTITY);
+    car.destroy();
+    assert_eq!(car.threats.fire_timer, 0.);
+}
+
+#[test]
+fn wave127_wreck_seekers() {
+    use crate::{WeaponClass::*, weapons::guide_missile};
+    for class in [IrMissile, RadarMissile] {
+        let mut car = wave103_roster().remove(1);
+        let mut p = super::wave67::shot(car.position - Vec3::Z * 30., Vec3::Z, class, 100.);
+        p.target_vehicle_id = Some(car.id);
+        let guide = |p: &mut crate::weapons::Projectile, car: &mut VehicleState| {
+            guide_missile(p, FIXED_DT, std::slice::from_mut(car), &[], &mut vec![])
+        };
+        car.destroy();
+        assert!(!guide(&mut p, &mut car));
+        assert_eq!(p.target_vehicle_id, Some(car.id));
+        let mut field = car.clone();
+        field.reset_at(car.position, Quat::IDENTITY);
+        field.attach_magma(field.position);
+        field.destroy();
+        p.target_vehicle_id = None;
+        p.position = field.position - Vec3::Z * 300.;
+        assert!(!guide(&mut p, &mut field));
+        assert_eq!(p.target_vehicle_id, Some(field.id));
+        p.position = field.position - Vec3::Z * 7.;
+        assert!(guide(&mut p, &mut field));
+        field.tick_magma(8.125);
+        assert!(!guide(&mut p, &mut field));
+        assert_eq!(p.target_vehicle_id, None);
+        println!(
+            "MISSION w127 wreck {class:?} {} {:?}",
+            field.beacons().count(),
+            p.target_vehicle_id
+        );
+    }
+}
+
+#[test]
+fn wave127_interrupts() {
+    use crate::{
+        VehicleInput,
+        ai::{Handler, Tactic, attack_order, attack_tactic},
+    };
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    let mut world = parked_session().world;
+    let origin = bot.position;
+    bot.velocity = Vec3::Z * 10.;
+    enemy.position = origin + Vec3::Z * 181.;
+    world
+        .box_colliders
+        .push(super::wave66::wall(origin + Vec3::Z * 6., 3., 0.1));
+    for (profile, seed, kind) in [
+        (0, 13, Tactic::Ram),
+        (0, 1, Tactic::Brave),
+        (1, 1, Tactic::MinMax),
+        (2, 1, Tactic::Gunner),
+        (0, 10, Tactic::Flee),
+    ] {
+        let mut rng = seed;
+        let mut tactic = attack_tactic(&bot, &enemy, profile, 0., &mut rng).unwrap();
+        assert_eq!(tactic.kind, kind);
+        let mut input = VehicleInput::default();
+        tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+        let avoid = matches!(tactic.handler, Handler::Avoid { .. });
+        assert_eq!(avoid, matches!(kind, Tactic::Gunner | Tactic::Flee));
+        assert!(input.brake > 0.);
+        println!(
+            "MISSION w127 priority {kind:?} {avoid} {:08x}",
+            input.steer.to_bits()
+        );
+    }
+
+    // Reverse suspends avoidance. Crossing the root deadline underneath
+    // both handlers must not draw until the last one pops.
+    let mut rng = 1;
+    let mut tactic = attack_tactic(&bot, &enemy, 2, 0., &mut rng).unwrap();
+    let saved = rng;
+    let mut input = VehicleInput {
+        throttle: 1.,
+        ..Default::default()
+    };
+    let start = tactic.until - 0.5;
+    tactic.interrupt(&bot, &enemy, &world, &[], start, &mut input);
+    bot.velocity = Vec3::ZERO;
+    world
+        .box_colliders
+        .push(super::wave66::wall(origin + Vec3::Z * 4., 2., 0.1));
+    tactic.pop_interrupts(&bot, &enemy, &world, &[], start);
+    tactic.interrupt(&bot, &enemy, &world, &[], start, &mut input);
+    assert!(tactic.reversing() && input.brake > 0.);
+    world.box_colliders.clear();
+    let end = start + 1.2;
+    tactic.pop_interrupts(&bot, &enemy, &world, &[], end);
+    assert!(tactic.reversing());
+    bot.bot_tactic = Some(tactic);
+    let held = attack_tactic(&bot, &enemy, 2, end, &mut rng).unwrap();
+    assert!(held.reversing() && matches!(held.handler, Handler::Avoid { .. }));
+    assert_eq!(rng, saved);
+    tactic.pop_interrupts(&bot, &enemy, &world, &[], end.next_up());
+    assert!(!tactic.reversing() && tactic.handler == Handler::Base);
+    bot.bot_tactic = Some(tactic);
+    let next = attack_tactic(&bot, &enemy, 2, end.next_up(), &mut rng).unwrap();
+    assert_ne!(rng, saved);
+    println!("MISSION w127 pop {:?} {rng}", next.kind);
+    let mut forced = attack_order(&bot, &enemy, None, true, 0., &mut rng).unwrap();
+    forced.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+    bot.bot_tactic = Some(forced);
+    let held = attack_order(&bot, &enemy, None, true, 100., &mut rng).unwrap();
+    assert!(matches!(held.handler, Handler::Search { .. }));
+}
+
+#[test]
+fn wave127_range() {
+    use crate::{
+        VehicleInput,
+        ai::{Handler, attack_order},
+    };
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    let world = parked_session().world;
+    bot.position = Vec3::ZERO;
+    bot.velocity = Vec3::Z * 10.;
+    for (mesh, radius) in [(false, 180_f32), (true, 90.)] {
+        bot.bot_nav_triangle = mesh.then_some(0);
+        let mut tactic = attack_order(&bot, &enemy, None, true, 0., &mut 1).unwrap();
+        let mut input = VehicleInput::default();
+        enemy.position = Vec3::Z * radius + Vec3::Y * 30.;
+        tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+        assert_eq!(tactic.handler, Handler::Base);
+        enemy.position.y = 30_f32.next_up();
+        tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+        assert_eq!(tactic.handler == Handler::Base, mesh);
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 0.);
+        assert_eq!(tactic.handler, Handler::Base);
+        enemy.position.z = radius.next_up();
+        bot.bot_path = vec![enemy.position];
+        tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+        assert_eq!(tactic.handler, Handler::Search { following: true });
+        let follow = input.throttle;
+        bot.bot_path.clear();
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 1.);
+        assert_eq!(tactic.handler, Handler::Search { following: false });
+        enemy.position.z = radius;
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 2.);
+        assert_eq!(tactic.handler, Handler::Base);
+        println!("MISSION w127 range {mesh} {radius} {follow}");
+    }
+}
+
+#[test]
+fn wave127_mesh() {
+    use crate::{
+        VehicleInput,
+        ai::{Tactic, attack_tactic, mesh_speed, nav_triangle},
+    };
+    let mut world = parked_session().world;
+    let mut data = b"version:2\0".to_vec();
+    data.extend(3u32.to_le_bytes());
+    for point in [Vec3::ZERO, Vec3::X * 300., Vec3::Z * 300.] {
+        for value in point.to_array() {
+            data.extend(value.to_le_bytes());
+        }
+    }
+    data.extend(1u32.to_le_bytes());
+    let mut tri = [0u32; 25];
+    tri[0] = 3;
+    tri[10] = 1;
+    tri[11] = 2;
+    for v in tri {
+        data.extend(v.to_le_bytes());
+    }
+    world.nav_mesh = Some(i82_formats::aim::AimNavMesh::parse(&data).unwrap());
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    bot.bot_nav_triangle = nav_triangle(&world, bot.position, None);
+    assert_eq!(bot.bot_nav_triangle, Some(0));
+    assert_eq!(
+        nav_triangle(&world, bot.position + Vec3::Z * 101., Some(0)),
+        None
+    );
+    let mut rng = 1;
+    let mut tactic = attack_tactic(&bot, &enemy, 0, 0., &mut rng).unwrap();
+    assert_eq!(tactic.kind, Tactic::Mesh);
+    bot.bot_tactic = Some(tactic);
+    let saved = rng;
+    assert_eq!(
+        attack_tactic(&bot, &enemy, 0, 100., &mut rng).unwrap().kind,
+        Tactic::Mesh
+    );
+    assert_eq!(rng, saved);
+    for (distance, threshold) in [(90_f32.next_down(), 0.6_f32), (90., 0.4)] {
+        enemy.position = bot.position + Vec3::Y * distance;
+        assert_eq!(mesh_speed(&bot, &enemy, -threshold, 50.), 50.);
+        assert!(mesh_speed(&bot, &enemy, threshold.next_up(), 50.) < 50.);
+    }
+    // Outside the AIM triangle, the parent writes neutral steering
+    // and 15% cruise even with clear line of sight.
+    enemy.position = bot.position + Vec3::Z * 101.;
+    bot.velocity = Vec3::Z * 8.;
+    tactic.check_mesh(&bot, &enemy, &world, &[]);
+    bot.bot_tactic = Some(tactic);
+    let search = crate::ai::plan_drive(
+        &bot,
+        (Some(enemy.position), true),
+        Some(&enemy),
+        &[],
+        &world,
+        crate::AiSkill::Medium,
+        Some(FIXED_DT),
+    );
+    assert!(search.brake > 0. && search.steer == 0.);
+    enemy.position = bot.position + Vec3::Z * 12.;
+    tactic.check_mesh(&bot, &enemy, &world, &[]);
+    world
+        .box_colliders
+        .push(super::wave66::wall(bot.position + Vec3::Z * 4., 2., 0.1));
+    let mut input = VehicleInput {
+        throttle: 0.2,
+        ..Default::default()
+    };
+    bot.velocity = Vec3::Z * 0.8;
+    assert!(!crate::ai::blocked_at_rest(&bot, input, &world, &[]));
+    bot.velocity.z = 0.8_f32.next_down();
+    tactic.interrupt(&bot, &enemy, &world, &[], 1., &mut input);
+    assert!(tactic.reversing());
+    tactic.pop_interrupts(&bot, &enemy, &world, &[], 2.1);
+    assert!(tactic.reversing());
+    tactic.pop_interrupts(&bot, &enemy, &world, &[], 2.1_f32.next_up());
+    assert!(!tactic.reversing());
+    println!("MISSION w127 mesh {saved} {:08x}", input.brake.to_bits());
+}
+
+#[test]
+fn wave127_avoidance() {
+    use crate::{
+        VehicleInput,
+        ai::{Handler, attack_order},
+    };
+    let mut world = parked_session().world;
+    let mut cars = wave103_roster();
+    let mut enemy = cars.remove(0);
+    let mut bot = cars.remove(0);
+    bot.position.y = 0.;
+    bot.velocity = Vec3::Z * 10.;
+    let nose = bot.position + Vec3::Z * 6.;
+    enemy.position = bot.position + Vec3::Z * 20.;
+    let mut tactic = attack_order(&bot, &enemy, None, true, 0., &mut 1).unwrap();
+    let mut input = VehicleInput::default();
+    // A ray grazing the road must not engage the avoid handler.
+    tactic.interrupt(&bot, &enemy, &world, &[], 0., &mut input);
+    assert_eq!(tactic.handler, Handler::Base);
+    for (i, side) in [1., -1.].into_iter().enumerate() {
+        world.box_colliders.clear();
+        world
+            .box_colliders
+            .push(super::wave66::wall(nose + bot.right() * side, 0.4, 0.1));
+        tactic.pop_interrupts(&bot, &enemy, &world, &[], 1.);
+        tactic.interrupt(&bot, &enemy, &world, &[], 1., &mut input);
+        assert!(matches!(tactic.handler, Handler::Avoid { .. }));
+        assert!(input.steer * side < 0.);
+        println!("MISSION w127 avoid {i} {:08x}", input.steer.to_bits());
+    }
+    world.box_colliders.clear();
+    let mut blocker = cars.remove(0);
+    blocker.position = nose + bot.right() * 1.1 - blocker.spec.bbox_center;
+    tactic.pop_interrupts(&bot, &enemy, &world, std::slice::from_ref(&blocker), 2.);
+    assert!(matches!(tactic.handler, Handler::Avoid { .. }));
+    // A target hit on the second ray overrides the first ray's obstacle.
+    enemy.position = nose - bot.right() * 1.1 - enemy.spec.bbox_center;
+    tactic.pop_interrupts(&bot, &enemy, &world, &[blocker, enemy.clone()], 3.);
+    assert_eq!(tactic.handler, Handler::Base);
+}
+
+#[test]
+fn wave127_peer_wreck() {
+    let mut sim = parked_session();
+    let pose = |sim: &mut crate::SimSession, dead| {
+        sim.upsert_remote_vehicle(
+            77,
+            "Peer".into(),
+            1,
+            String::new(),
+            Vec3::Y,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            dead,
+        );
+        sim.set_remote_vehicle_visuals(77, 0., 4, 0, 0);
+    };
+    pose(&mut sim, false);
+    let peer = sim.vehicles.last_mut().unwrap();
+    assert_eq!(peer.no2_timer, 5.);
+    peer.deploy_fire_x();
+    peer.attach_havik();
+    peer.attach_havik();
+    peer.attach_magma(peer.position);
+    pose(&mut sim, true);
+    let peer = sim.vehicles.last().unwrap();
+    assert!(peer.destroyed && !peer.engine_running);
+    assert_eq!((peer.no2_timer, peer.threats.fire_x_timer), (0., 0.));
+    assert_eq!((peer.havik_count(), peer.beacons().count()), (2, 1));
+    pose(&mut sim, false);
+    let peer = sim.vehicles.last().unwrap();
+    assert!(!peer.destroyed && peer.engine_running);
+    assert_eq!((peer.havik_count(), peer.beacons().count()), (0, 0));
+    println!(
+        "DAMAGE w127 peer {} {}",
+        peer.engine_running, peer.no2_timer
+    );
 }

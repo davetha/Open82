@@ -1547,6 +1547,7 @@ function hideDynaDyne() {
   if (!shell.wasm) return;
   stopCreditsScreen();
   if (dom.ddOverlay) dom.ddOverlay.hidden = true;
+  if (shell.gfxOptsDirty) shell.pushGfxOpts?.();
   dom.canvas?.focus();
   syncTouchControlsVisibility();
 }
@@ -4660,7 +4661,7 @@ function wireUi() {
       }
     }
   };
-  const pushGfxOpts = () => {
+  const saveGfxOpts = () => {
     const g = shell.gfxOpts;
     localStorage.setItem("i82_gfx_upscale", g.upscale ? "1" : "0");
     localStorage.setItem("i82_gfx_aniso", g.aniso ? "1" : "0");
@@ -4668,6 +4669,12 @@ function wireUi() {
     localStorage.setItem("i82_gfx_rtbake", g.rtBake ? "1" : "0");
     localStorage.setItem("i82_gfx_subdiv", g.subdiv ? "1" : "0");
     localStorage.setItem("i82_gfx_extfog", g.extFog ? "1" : "0");
+    shell.gfxOptsDirty = true;
+  };
+  const pushGfxOpts = () => {
+    saveGfxOpts();
+    shell.gfxOptsDirty = false;
+    const g = shell.gfxOpts;
     shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog, g.rtBake, g.subdiv, false);
     shell.wasm?.set_particle_detail?.(shell.particleDetail ?? 1.0);
     shell.wasm?.set_difficulty_level?.(shell.difficultyLevel ?? 1);
@@ -4681,7 +4688,7 @@ function wireUi() {
       shell.gfxOpts = { upscale: true, aniso: true, lighting: true, rtBake: true, subdiv: true, extFog: true };
     }
     syncGfxUiFromState();
-    pushGfxOpts();
+    saveGfxOpts();
   });
   for (const [el, field] of [
     [gfxUpscale, "upscale"],
@@ -4694,7 +4701,7 @@ function wireUi() {
     el?.addEventListener("change", () => {
       shell.gfxOpts[field] = Boolean(el.checked);
       syncGfxUiFromState();
-      pushGfxOpts();
+      saveGfxOpts();
     });
   }
 

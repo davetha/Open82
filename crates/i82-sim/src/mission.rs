@@ -2849,6 +2849,167 @@ mod tests {
         assert_eq!(rt.threads[0].pc, pc + 1, "did not reach PC {pc}");
     }
 
+    // Stage spatial inputs only. The retail threads own every change to
+    // objectives, globals, control, timers and verdicts.
+    #[test]
+    fn wave127_trip_progression() {
+        use crate::PlayerCommand;
+
+        fn stage(car: &mut VehicleState, position: Vec3, forward: Vec3, speed: f32) {
+            car.position = position;
+            car.rotation = Quat::from_rotation_arc(Vec3::Z, forward);
+            car.yaw = crate::vehicle::heading_angle(forward.x, forward.z);
+            car.velocity = forward * speed;
+            car.angular_velocity = Vec3::ZERO;
+        }
+
+        for (level, limit, expected_kills, expected) in [
+            ("t03", 1050, 0, &[&[1, 2][..], &[2, 3], &[]][..]),
+            ("t04", 900, 2, &[&[1][..], &[1, 2]]),
+            ("t06", 1600, 2, &[&[1][..], &[3], &[4]]),
+            ("t07", 800, 3, &[&[1][..], &[], &[2]]),
+            ("t12", 1500, 0, &[&[1][..], &[1, 2], &[]]),
+            ("t16", 600, 0, &[&[1][..], &[2]]),
+            ("t23", 400, 0, &[&[1][..], &[4]]),
+            ("t24", 2150, 1, &[&[1][..], &[2], &[]]),
+        ] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            let mut phases = Vec::new();
+            let mut previous = BTreeSet::new();
+            let mut kills = Vec::new();
+            let mut results = Vec::new();
+            let mut announced = None;
+            for t in 0..limit {
+                let rt = sim.mission_runtime.as_ref().unwrap();
+                let mut cmd = PlayerCommand::default();
+                if t < 120 || matches!((level, t), ("t07" | "t12" | "t16", 200..) | ("t24", 850..))
+                {
+                    cmd.vehicle.throttle = 0.3;
+                }
+                let approach = match (level, t) {
+                    ("t03", 150) => Some((rt.placements[&2], 50., Vec3::Z)),
+                    ("t12", 420) => Some((rt.path_anchor(17).unwrap(), 74., Vec3::X)),
+                    ("t12", 810) => Some((rt.path_anchor(21).unwrap(), 72., Vec3::X)),
+                    ("t16", 150) => Some((
+                        sim.vehicles[actor(&sim, "DedSSSCar")].position,
+                        50.,
+                        Vec3::Z,
+                    )),
+                    ("t24", 1120) => Some((rt.path_anchor(3).unwrap(), 5., Vec3::X)),
+                    ("t24", 1650) => Some((rt.path_anchor(5).unwrap(), 60., Vec3::X)),
+                    _ => None,
+                };
+                if let Some((dest, radius, forward)) = approach {
+                    let start = dest - forward * (radius + 8.);
+                    let height = sim.world.sample_ground(start).height + 0.1;
+                    stage(&mut sim.vehicles[0], start.with_y(height), forward, 18.);
+                }
+                // The C wave starts hidden. Enter its activation radius
+                // before firing so the projectiles encounter live cars.
+                if level == "t07" && t == 190 {
+                    let pos = sim.vehicles[actor(&sim, "C1")].position;
+                    stage(&mut sim.vehicles[0], pos - Vec3::Z * 25., Vec3::Z, 0.);
+                }
+                let victim = match (level, t) {
+                    ("t04", 660) => Some("A1"),
+                    ("t04", 780) => Some("A2"),
+                    ("t06", 950) => Some("DickieLeader"),
+                    ("t06", 1080) => Some("Dickie2"),
+                    ("t07", 200) => Some("C1"),
+                    ("t07", 320) => Some("C2"),
+                    ("t07", 440) => Some("C3"),
+                    ("t24", 850) => Some("blockG1"),
+                    ("t24", 940) => Some("blockG2"),
+                    _ => None,
+                };
+                if let Some(name) = victim {
+                    let i = actor(&sim, name);
+                    let victim = &mut sim.vehicles[i];
+                    assert!(victim.is_active(), "{level} {name}");
+                    victim.armor = 0.;
+                    victim.internal = 1.;
+                    let pos = victim.position;
+                    if level == "t04" {
+                        assert_eq!(sim.player_control, ControlMode::OnFoot);
+                        sim.pedestrian.position = pos - Vec3::Z * 15.;
+                        sim.pedestrian.yaw = 0.;
+                        cmd.pedestrian.fire_handgun = true;
+                    } else {
+                        stage(&mut sim.vehicles[0], pos - Vec3::Z * 10., Vec3::Z, 0.);
+                        cmd.fire_hardpoint = Some(0);
+                    }
+                }
+                if level == "t23" {
+                    cmd.toggle_exit_enter = matches!(t, 150 | 210);
+                    if t == 150 {
+                        sim.vehicles[0].velocity = Vec3::ZERO;
+                    }
+                    if t == 210 {
+                        assert_eq!(sim.player_control, ControlMode::OnFoot);
+                        let sw = sim
+                            .world
+                            .switches
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case("Switch1"))
+                            .unwrap();
+                        sim.pedestrian.position = sw.position + sw.forward;
+                        sim.pedestrian.yaw = (-sw.forward.x).atan2(-sw.forward.z);
+                    }
+                }
+                for event in sim.step(FIXED_DT, &cmd) {
+                    match event {
+                        SimEvent::VehicleDestroyed {
+                            target_id,
+                            attacker_id: Some(1),
+                            ..
+                        } => kills.push((t, target_id)),
+                        SimEvent::MissionResult { succeeded, .. } => results.push((t, succeeded)),
+                        _ => {}
+                    }
+                }
+                let rt = sim.mission_runtime.as_ref().unwrap();
+                assert!(!rt.is_failed(), "{level} tick {t}");
+                if previous != rt.active_objectives {
+                    phases.push((t, rt.active_objectives.iter().copied().collect::<Vec<_>>()));
+                    previous.clone_from(&rt.active_objectives);
+                }
+                if rt.is_succeeded() && announced.is_none() {
+                    assert!(!rt.result_locked());
+                    announced = Some(t);
+                }
+            }
+            let rt = sim.mission_runtime.as_ref().unwrap();
+            println!(
+                "Trip {level} phases {phases:?} kills {kills:?} announced {announced:?} results {results:?}"
+            );
+            assert_eq!(
+                phases.iter().map(|(_, p)| p.as_slice()).collect::<Vec<_>>(),
+                expected,
+                "{level}"
+            );
+            assert_eq!(kills.len(), expected_kills, "{level}");
+            match level {
+                "t04" => assert_eq!((rt.globals[25], rt.globals[28]), (3, 2)),
+                "t06" => assert_eq!((rt.globals[23], rt.globals[26]), (6, 2)),
+                "t07" => assert_eq!(rt.globals[47], 4),
+                "t16" => assert_eq!(rt.globals[52], 4),
+                "t23" => {
+                    assert!(sim.world.is_open("Switch1") && rt.completed_objectives.contains(&1))
+                }
+                _ => {
+                    assert_eq!(results.len(), 1);
+                    assert!(
+                        results[0].1 && results[0].0 > announced.unwrap() && rt.result_locked()
+                    );
+                    continue;
+                }
+            }
+            assert!(results.is_empty() && announced.is_none());
+        }
+    }
+
     // Keep every retail thread and the live clock. Stage the approach
     // outside each trigger, then cross it under normal physics and input.
     #[test]

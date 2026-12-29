@@ -1912,7 +1912,7 @@ impl SimSession {
             v.braking = (flags & 1) != 0;
             v.headlights_on = (flags & 2) != 0;
             // N1 (DLL 0x101cd6ee): rising edge of remote N2O sets full 5.0s boost timer
-            v.no2_timer = if (flags & 4) != 0 {
+            v.no2_timer = if !v.destroyed && (flags & 4) != 0 {
                 if v.no2_timer <= 0.0 { 5.0 } else { v.no2_timer }
             } else {
                 0.0
@@ -2652,9 +2652,14 @@ impl SimSession {
             v.yaw = yaw;
             v.pitch = pitch;
             v.roll = roll;
-            v.destroyed = destroyed;
+            if destroyed {
+                v.mark_wreck();
+            } else {
+                v.destroyed = false;
+            }
             // M4: reset remote shadow HP & status flags when the peer respawns
             if respawned {
+                v.engine_running = true;
                 v.on_regen_pad = false;
                 v.armor = v.spec.max_armor;
                 v.internal = v.spec.max_internal;
@@ -2692,7 +2697,9 @@ impl SimSession {
         }
         let mut v = VehicleState::spawn(vehicle_id, team, name, true, false, spec, pos, rot);
         v.velocity = vel;
-        v.destroyed = destroyed;
+        if destroyed {
+            v.mark_wreck();
+        }
         self.mode_runtime.ensure_score_row(&v);
         self.vehicles.push(v);
         self.vehicle_weapons.push(Vec::new());
@@ -3470,6 +3477,22 @@ impl SimSession {
                                     .as_deref()
                                     .and_then(|name| rt.actor_aggression(name))
                             });
+                        veh.bot_nav_triangle =
+                            ai::nav_triangle(&self.world, veh.position, veh.bot_nav_triangle);
+                        // A preceding route may still have a generic reverse
+                        // timer. Attack handlers own direction from here on.
+                        veh.bot_reverse_timer = 0.;
+                        veh.bot_stuck_timer = 0.;
+                        if let Some(mut tactic) = veh.bot_tactic {
+                            tactic.pop_interrupts(
+                                veh,
+                                enemy,
+                                &self.world,
+                                &vehicles_snapshot,
+                                self.sim_time,
+                            );
+                            veh.bot_tactic = Some(tactic);
+                        }
                         ai::attack_order(
                             veh,
                             enemy,
@@ -3547,12 +3570,16 @@ impl SimSession {
                         {
                             goal.0 = Some(waypoint);
                         }
-                        ai::refresh_bot_nav_path(veh, goal.0, &self.world, dt);
+                        let path_goal = match (veh.bot_tactic, bot_targets[vi]) {
+                            (Some(tactic), Some(enemy)) => Some(tactic.path_goal(veh, enemy)),
+                            _ => goal.0,
+                        };
+                        ai::refresh_bot_nav_path(veh, path_goal, &self.world, dt);
                         let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
                             && veh.spec.locomotion == ChassisLocomotion::Wheeled;
-                        if let (Some(tactic), Some(enemy)) = (&mut veh.bot_tactic, bot_targets[vi])
-                        {
-                            tactic.check_mesh(veh.position, enemy.position, &self.world);
+                        if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
+                            tactic.check_mesh(veh, enemy, &self.world, &vehicles_snapshot);
+                            veh.bot_tactic = Some(tactic);
                         }
                         bot_inputs[vi] = ai::plan_drive(
                             veh,
@@ -3564,8 +3591,15 @@ impl SimSession {
                             tactical.then_some(dt),
                         );
                         if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
+                            tactic.interrupt(
+                                veh,
+                                enemy,
+                                &self.world,
+                                &vehicles_snapshot,
+                                self.sim_time,
+                                &mut bot_inputs[vi],
+                            );
                             tactic.remember_pedal(bot_inputs[vi]);
-                            tactic.advance(veh, enemy);
                             veh.bot_tactic = Some(tactic);
                             if !tactic.track {
                                 bot_targets[vi] = None;
@@ -3717,6 +3751,7 @@ impl SimSession {
             }
             if self.remote_vehicle_ids.contains(&veh.id) {
                 veh.tick_magma(dt);
+                veh.tick_havik(dt);
                 veh.position += veh.velocity * dt;
                 let g = self.world.sample_ground(veh.position);
                 if veh.position.y < g.height {
@@ -3854,7 +3889,7 @@ impl SimSession {
                     veh.bot_stuck_timer = 0.;
                     veh.bot_path.clear();
                     veh.bot_path_timer = 0.;
-                } else {
+                } else if veh.bot_tactic.is_none() {
                     ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
                 }
             }
@@ -5076,7 +5111,7 @@ impl SimSession {
                 MissionAction::DestroyActor { name } => {
                     for v in &mut self.vehicles {
                         if v.matches_actor(&name) {
-                            v.destroyed = true;
+                            v.mark_wreck();
                             v.armor = 0.0;
                             v.internal = 0.0;
                             self.events.push(SimEvent::Explosion {

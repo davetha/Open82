@@ -1844,9 +1844,13 @@ pub(crate) fn guide_missile(
         .speed()
         .unwrap_or_else(|| shot.velocity.length().max(1.0));
     let mut dir = shot.velocity.normalize_or(Vec3::Z);
+    // A launched seeker tests object validity (+4), not acquisition
+    // eligibility. IR passes true at 0x101b05b4 and radar passes false
+    // at 0x101c3ac4, both bypassing the ignition/wreck branches.
+    let present = |v: &VehicleState| !v.mission_hidden && v.regen.is_none();
     let target = vehicles
         .iter()
-        .find(|v| Some(v.id) == shot.target_vehicle_id && v.is_active());
+        .find(|v| Some(v.id) == shot.target_vehicle_id && present(v));
     // The common AFX list (0x1038ff38) is walked head to tail by
     // 0x10180290. Each callback reads the previous callback's +0x1b4.
     let flare = shot.class == WeaponClass::IrMissile;
@@ -1867,7 +1871,7 @@ pub(crate) fn guide_missile(
     let mut magnets = Vec::new();
     for v in vehicles
         .iter()
-        .filter(|v| v.is_active() && v.threats.magma_beacon_timer > 0.)
+        .filter(|v| present(v) && v.threats.magma_beacon_timer > 0.)
     {
         for (order, id, p) in v.registered_beacons() {
             magnets.push((order, Field::Magnet(v.id, id), p));

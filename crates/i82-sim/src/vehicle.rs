@@ -999,6 +999,8 @@ pub struct VehicleState {
     #[serde(skip)]
     pub(crate) bot_seeker: Option<crate::WeaponClass>,
     #[serde(skip)]
+    pub(crate) bot_nav_triangle: Option<usize>,
+    #[serde(skip)]
     pub(crate) bot_tactic: Option<crate::ai::AttackTactic>,
     #[serde(skip)]
     pub bot_lock_progress: f32,
@@ -1045,6 +1047,9 @@ pub struct VehicleState {
     pub(crate) chip_ages: Vec<f32>,
     #[serde(default)]
     magma_fields: Vec<MagmaField>,
+    // Earlier HaVIK darts still contribute to +0x37c until each expires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_havik: Vec<f32>,
     #[serde(default)]
     next_field: u64,
     #[serde(default = "damage_seed", rename = "handgun_rng")]
@@ -1126,6 +1131,7 @@ impl VehicleState {
         self.bot_overturned_timer = 0.;
         self.bot_lock_target = None;
         self.bot_seeker = None;
+        self.bot_nav_triangle = None;
         self.bot_tactic = None;
         self.bot_lock_progress = 0.;
         self.bot_weapon_bursts.clear();
@@ -1304,6 +1310,7 @@ impl VehicleState {
             bot_path_timer: 0.0,
             bot_lock_target: None,
             bot_seeker: None,
+            bot_nav_triangle: None,
             bot_tactic: None,
             bot_lock_progress: 0.0,
             bot_weapon_bursts: Vec::new(),
@@ -1327,6 +1334,7 @@ impl VehicleState {
             threats: ThreatFlags::default(),
             chip_ages: Vec::new(),
             magma_fields: Vec::new(),
+            prior_havik: Vec::new(),
             next_field: 0,
             damage_rng: damage_seed(),
             headshot_hit: None,
@@ -1505,10 +1513,26 @@ impl VehicleState {
     pub(crate) fn attach_havik(&mut self) {
         // 0x100bf6ab calls the ordinary ignition toggle only if running.
         // Its starter delay gate at 0x1007d7e7 still applies.
-        self.threats.stall_timer = 8.;
+        let previous = std::mem::replace(&mut self.threats.stall_timer, 8.);
+        if previous > 0. {
+            self.prior_havik.push(previous);
+        } else {
+            self.prior_havik.clear();
+        }
         if self.ignition_delay == 0. {
             self.engine_running = false;
         }
+    }
+
+    pub(crate) fn havik_count(&self) -> usize {
+        self.prior_havik.len() + usize::from(self.threats.stall_timer > 0.)
+    }
+
+    pub(crate) fn tick_havik(&mut self, dt: f32) -> bool {
+        let attached = self.havik_count() != 0;
+        self.prior_havik.retain_mut(|timer| !tick_strict(timer, dt));
+        tick_strict(&mut self.threats.stall_timer, dt);
+        attached && self.havik_count() == 0
     }
 
     pub(crate) fn attach_magma(&mut self, position: Vec3) {
@@ -1587,6 +1611,7 @@ impl VehicleState {
         self.prior_fire_x.clear();
         self.threats = ThreatFlags::default();
         self.chip_ages.clear();
+        self.prior_havik.clear();
         self.magma_fields.clear();
         self.fire_driver = None;
     }
@@ -1646,11 +1671,22 @@ impl VehicleState {
 
     // Hot Potato calls the destruction slot directly (0x10088b84).
     pub(crate) fn destroy(&mut self) {
-        self.destroyed = true;
+        self.mark_wreck();
         self.respawn_timer = 4.5;
+    }
+
+    // Script and network wrecks share the teardown but keep their own
+    // respawn clocks. Neither the status list nor attached darts use the
+    // wreck bit as their object-lifetime test.
+    pub(crate) fn mark_wreck(&mut self) {
+        self.destroyed = true;
         self.engine_running = false;
         self.tire_audio = TireAudio::default();
-        self.threats.fire_timer = 12.0;
+        // 0x1006838e -> 0x1007d9a0 resets engine +0x40 and +0x3c.
+        self.no2_timer = 0.;
+        // 0x10186f1b..38 retires FIRX before it can remove type 4.
+        self.threats.fire_x_timer = 0.;
+        self.prior_fire_x.clear();
     }
 
     // 0x10034f0b passes zero forward speed. 0x10060b3d starts a metre
@@ -1683,6 +1719,7 @@ impl VehicleState {
         self.bot_path_timer = 0.;
         self.bot_lock_target = None;
         self.bot_seeker = None;
+        self.bot_nav_triangle = None;
         self.bot_tactic = None;
         self.bot_lock_progress = 0.;
         self.bot_weapon_bursts.clear();
@@ -2271,8 +2308,7 @@ fn integrate_vehicle(
 
     // 0x1005f550 restarts only a script-controlled car when the
     // last HaVIK detaches. Use the same starter roll as manual ignition.
-    let restart =
-        tick_strict(&mut v.threats.stall_timer, dt) && v.script_controlled && !v.engine_running;
+    let restart = v.tick_havik(dt) && v.script_controlled && !v.engine_running;
     // 0x1005fd6b -> 0x1007d7e0. Use the retail CRT step with a
     // vehicle-local stream so unrelated actors cannot change a restart.
     if !v.occupied && v.ignition_delay == 0. {
@@ -2457,9 +2493,9 @@ fn integrate_vehicle(
         } else if pedal.abs() > 0.4 {
             v.reverse_direction = pedal < 0.;
         }
-    } else if v.bot_tactic.is_some() {
+    } else if let Some(tactic) = v.bot_tactic {
         // Attack entries select forward. Recovery explicitly reverses.
-        v.reverse_direction = v.bot_reverse_timer > 0.;
+        v.reverse_direction = tactic.reversing();
     }
     let request_reverse = if v.is_player {
         pedal < -0.4 || (pedal <= 0.4 && v.gear < 0)
