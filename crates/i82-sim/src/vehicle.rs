@@ -1237,9 +1237,11 @@ impl VehicleState {
     }
 
     pub(crate) fn seeker_powered(&self) -> bool {
-        self.is_active()
-            && self.occupied
-            && self.engine_running
+        self.is_active() && self.occupied && self.engine_powered()
+    }
+
+    pub(crate) fn engine_powered(&self) -> bool {
+        self.engine_running
             && self.internal_damage.engine_multiplier() > 0.
             && self.threats.stall_timer <= 0.
     }
@@ -1869,6 +1871,20 @@ impl VehicleState {
     pub fn condition_fraction(&self) -> f32 {
         let total = (self.spec.max_armor + self.spec.max_internal).max(1.0);
         ((self.armor + self.internal) / total).clamp(0.0, 1.0)
+    }
+
+    /// Type 5 smoke from a living CAR (0x1006190d, 0x10198300).
+    /// Use the combined pools before rounding to a HUD percentage. Zero
+    /// is a valid black puff, distinct from an emitter that did not tick.
+    pub fn damage_smoke_gray(&self, particle_detail: f32) -> Option<u8> {
+        if self.destroyed || self.mission_hidden || self.spec.is_bunker() {
+            return None;
+        }
+        let current = f64::from(self.armor) + f64::from(self.internal);
+        let maximum = f64::from(self.spec.max_armor) + f64::from(self.spec.max_internal);
+        let percent = current * 100. / maximum;
+        (particle_detail > 0.01 && percent > 0. && percent < 50.)
+            .then(|| (percent / 50. * 255.) as u8)
     }
 
     // 0x1007925b checks the final argument. Keep raw impact damage,

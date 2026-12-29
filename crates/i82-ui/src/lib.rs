@@ -573,25 +573,27 @@ pub fn world_label_font_size(distance_m: f32) -> f32 {
     (17.0 - t * 6.5).clamp(10.5, 17.0)
 }
 
-/// Retail `simtext.txt` #64–#67 Capture the Trout base label & team color (`0x10075f30`).
+/// Retail `simtext.txt` #64–#67 Capture the Trout base label & `0x1026d798` ARGB palette (`0x10075f30`).
 pub fn ctt_base_label(team: i32) -> Option<(&'static str, Color)> {
     match team {
-        1 => Some(("Blue Base", Color::srgb(0.32, 0.72, 1.0))),
-        2 => Some(("Red Base", Color::srgb(1.0, 0.36, 0.32))),
-        3 => Some(("Gold Base", Color::srgb(1.0, 0.86, 0.24))),
-        4 => Some(("Grey Base", Color::srgb(0.82, 0.84, 0.88))),
+        1 => Some(("Blue Base", world_label_team_color(1))),
+        2 => Some(("Red Base", world_label_team_color(2))),
+        3 => Some(("Gold Base", world_label_team_color(3))),
+        4 => Some(("Grey Base", world_label_team_color(4))),
         _ => None,
     }
 }
 
-/// Team tint color for floating vehicle/pedestrian name labels (`0x100c08d0`).
-pub fn world_label_team_color(team: i32) -> Color {
-    match team {
-        1 => Color::srgb(0.36, 0.78, 1.0),
-        2 => Color::srgb(1.0, 0.40, 0.34),
-        3 => Color::srgb(1.0, 0.86, 0.26),
-        4 => Color::srgb(0.84, 0.86, 0.90),
-        _ => Color::srgb(0.42, 1.0, 0.52),
+/// Retail DLL `0x1026d798` stable ARGB palette for floating world name labels (`0x100c08d0`):
+/// 0 = green `0xFF00BF00`, 1 = blue `0xFF2F2FFF`, 2 = red `0xFFEF0000`,
+/// 3 = gold `0xFFEFD700`, 4 = grey `0xFFAFAFAF`.
+pub fn world_label_team_color(palette_index: i32) -> Color {
+    match palette_index {
+        1 => Color::srgb_u8(0x2F, 0x2F, 0xFF),
+        2 => Color::srgb_u8(0xEF, 0x00, 0x00),
+        3 => Color::srgb_u8(0xEF, 0xD7, 0x00),
+        4 => Color::srgb_u8(0xAF, 0xAF, 0xAF),
+        _ => Color::srgb_u8(0x00, 0xBF, 0x00),
     }
 }
 

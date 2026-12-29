@@ -1,6 +1,7 @@
 mod ai;
 mod cheats;
 mod difficulty;
+mod labels;
 mod messages;
 pub mod mission;
 pub mod modes;
@@ -23,6 +24,7 @@ use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::ai::compute_bot_goal;
+pub use crate::labels::WorldLabel;
 pub use crate::mission::resolve_profanity_vo_clip;
 use crate::mission::{ActorOrder, MissionAction, MissionRuntime, MissionWorldView};
 pub use crate::modes::SalvageHud;
@@ -4639,7 +4641,7 @@ impl SimSession {
             }
             _ => return None,
         };
-        WeaponSlot::in_tracking_range(shooter, position).then_some(position)
+        WeaponSlot::in_tracking_range(shooter.position, position).then_some(position)
     }
 
     fn valid_driver_target(&self, vi: usize, target: &VehicleState) -> bool {
@@ -4705,8 +4707,8 @@ impl SimSession {
         if let Some(i) = self.player_vehicle_index() {
             return WeaponSlot::valid_target(&self.vehicles[i], car);
         }
-        let delta = car.position - self.pedestrian.position;
-        car.seeker_powered() && delta.x * delta.x + delta.z * delta.z < 300. * 300.
+        car.seeker_powered()
+            && WeaponSlot::in_tracking_range(self.pedestrian.position, car.position)
     }
 
     /// F3 explicitly requests an immediate search if the old pointer is invalid.

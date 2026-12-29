@@ -1504,6 +1504,7 @@ export class TetrisGarage {
       return true;
     });
     this.ruleWarning = "";
+    this.entryCost = this.computeTotals().cost;
     this.renderCustomizer();
     this.onStateChange?.(this.currentVehicle(), this.state);
   }
@@ -1511,21 +1512,23 @@ export class TetrisGarage {
   computeTotals() {
     const car = this.currentVehicle();
     if (!car) return { cost: 0, weight: 0, armor: 0, hp: 0, intUsed: 0 };
-    let cost =
-      (car.cost || 0) +
-      (this.catalog.engine_tiers?.[this.state.engine]?.cost || 0) +
-      (this.catalog.transmission_tiers?.[this.state.transmission]?.cost || 0) +
-      (this.catalog.suspension_tiers?.[this.state.suspension]?.cost || 0) +
-      (this.catalog.brakes_tiers?.[this.state.brakes]?.cost || 0);
+    // Retail I82ShellDll 0x100293a0: truncate base chassis cost, then add each mounted WDF
+    // price and four component tier costs, truncating after each step.
+    let cost = Math.trunc(car.cost || 0);
+    cost = Math.trunc(cost + (this.catalog.engine_tiers?.[this.state.engine]?.cost || 0));
+    cost = Math.trunc(cost + (this.catalog.transmission_tiers?.[this.state.transmission]?.cost || 0));
+    cost = Math.trunc(cost + (this.catalog.suspension_tiers?.[this.state.suspension]?.cost || 0));
+    cost = Math.trunc(cost + (this.catalog.brakes_tiers?.[this.state.brakes]?.cost || 0));
     let weight = Math.round(car.weight_lb || 3200);
-    let armor = car.armor || 10000;
+    // Retail I82ShellDll 0x10029340: armor total = CDF.armor + sum(mounted WDF.armor_points).
+    let armor = Math.trunc(car.armor || 10000);
 
     for (const pl of this.state.placements) {
       const wp = this.weaponByKey.get(pl.partId.toLowerCase());
       if (!wp) continue;
-      cost += wp.cost || 0;
+      cost = Math.trunc(cost + (wp.cost || 0));
       weight += wp.weight || 0;
-      armor += wp.armor_points || 0;
+      armor += Math.trunc(wp.armor_points || 0);
     }
 
     const hpTiers = car.engine_power_tiers || [car.engine_power || 260];
@@ -1917,7 +1920,8 @@ export class TetrisGarage {
       `;
     } else {
       const t = this.computeTotals();
-      const armorPts = Math.round(t.armor / 100);
+      // Retail I82ShellDll 0x100135eb / 0x10014553 (U4): signed integer division by 100 ("175 pts.").
+      const armorPts = Math.trunc(t.armor / 100);
       const retailDesc = (car.description || "").trim();
       infoEl.innerHTML = `
         <div class="tg-info-title">Current Vehicle</div>
@@ -1958,14 +1962,18 @@ export class TetrisGarage {
       this.roomRules.restrict_flags.length > 0
         ? `<div><span>ROOM LIMITS:</span> <strong style="color:${check.badPartIds.size ? "#ff6b6b" : "#6ce890"}">${this.roomRules.restrict_flags.map(formatRestrictFlag).join(", ")}</strong></div>`
         : "";
+    const formatSignedCash = (v) => (v < 0 ? `$-${Math.abs(v).toLocaleString()}` : `$${v.toLocaleString()}`);
+    const entryCost = typeof this.entryCost === "number" ? this.entryCost : t.cost;
+    const costDelta = t.cost - entryCost;
     const cashRows =
       budget > 0
         ? `
-      <div><span>PREVIOUS BALANCE:</span> <strong>$${budget.toLocaleString()}</strong></div>
-      <div><span>COST OF CHANGES:</span> <strong style="color:${costColor}">$${t.cost.toLocaleString()}</strong></div>
-      <div><span>NEW BALANCE:</span> <strong style="color:${remaining < 0 ? "#ff6b6b" : "#6ce890"}">${remaining < 0 ? "-" : ""}$${Math.abs(remaining).toLocaleString()}</strong></div>`
+      <div><span>PREVIOUS BALANCE:</span> <strong>${formatSignedCash(budget)}</strong></div>
+      <div><span>COST OF CHANGES:</span> <strong style="color:${costColor}">${formatSignedCash(costDelta)}</strong></div>
+      <div><span>NEW BALANCE:</span> <strong style="color:${remaining < 0 ? "#ff6b6b" : "#6ce890"}">${formatSignedCash(remaining)}</strong></div>`
         : `
-      <div><span>COST OF CHANGES:</span> <strong>${costLabel}</strong></div>
+      <div><span>VEHICLE VALUE:</span> <strong>${costLabel}</strong></div>
+      <div><span>COST OF CHANGES:</span> <strong style="color:${costDelta < 0 ? "#6ce890" : ""}">${formatSignedCash(costDelta)}</strong></div>
       <div><span>TOTAL WEIGHT:</span> <strong${weightColor ? ` style="color:${weightColor}"` : ""}>${weightLabel}</strong></div>`;
     cashEl.innerHTML = `
       ${cashRows}
@@ -2015,7 +2023,7 @@ export class TetrisGarage {
           <span>Class: <b>${cur.class}</b></span>
           <span>Power: <b>${Math.round(cur.engine_power)} HP</b></span>
           <span>Weight: <b>${Math.round(cur.weight_lb)} lb</b></span>
-          <span>Armor: <b>${cur.armor}</b></span>
+          <span>Armor: <b>${Math.trunc((cur.armor || 0) / 100)} pts.</b></span>
           <span>Internal: <b>${cur.internal}</b></span>
           <span>Turret: <b>${roof?.turreted ? `${roof.width}×${roof.height}` : "No"}</b></span>
         </div>

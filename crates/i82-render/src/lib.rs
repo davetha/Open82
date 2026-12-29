@@ -4,6 +4,7 @@ pub mod scene;
 pub mod sky;
 pub mod terrain;
 pub mod texture;
+pub mod water;
 
 pub use model::{
     composite_vegas_facade_lightmap, extract_bdy_uv_triangles, raycast_bdy_paint_uv,
@@ -11,6 +12,12 @@ pub use model::{
 };
 pub use texture::{
     build_opaque_paint_image_from_rgba, decode_raw_rgba_for_paint, stamp_paint_damage_rgba,
+};
+pub use water::{
+    PlanarWaterMaterial, PlanarWaterPlugin, PlanarWaterUniform, WaterReflectionCamera,
+    WaterReflectionTarget, compute_reflected_camera_transform, create_water_reflection_target,
+    main_camera_render_layers, reflection_camera_render_layers, spawn_water_reflection_camera,
+    water_surface_render_layers,
 };
 
 use bevy::light::EnvironmentMapLight;
@@ -441,9 +448,9 @@ impl AnimatedWater {
         (y, Vec2::new(drift.rem_euclid(1.0), 0.0))
     }
 
-    const SPAN: f32 = 4096.0;
+    pub const SPAN: f32 = 4096.0;
 
-    fn repeats(&self) -> f32 {
+    pub fn repeats(&self) -> f32 {
         if self.enhanced { 96.0 } else { 64.0 }
     }
 }

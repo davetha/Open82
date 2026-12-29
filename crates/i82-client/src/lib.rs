@@ -12,6 +12,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::audio::{AudioSink, AudioSource};
 #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
 use bevy::camera::CameraMainTextureUsages;
+use bevy::camera::CameraProjection;
 use bevy::camera::{CameraOutputMode, Hdr, Viewport};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -60,14 +61,17 @@ use i82_render::texture::TextureCache;
 use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BillboardLightFlare,
     BreakablePropVisual, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual,
-    HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual,
-    RetailReflectionEnvironmentMap, SbxAnimatedNode, SbxUvAnim, SkyFollowCamera, SwitchAnimNode,
-    TrafficLightLens, TrafficLightVisual, VehicleBrakeLight, VehicleCockpitVpit,
-    VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar, VehiclePaintMesh,
-    VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
-    build_opaque_paint_image_from_rgba, decode_raw_rgba_for_paint, raycast_bdy_paint_uv,
-    stamp_paint_damage_rgba,
+    HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
+    PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
+    SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
+    VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
+    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig,
+    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel, WaterReflectionCamera, WaterReflectionTarget,
+    build_opaque_paint_image_from_rgba, compute_reflected_camera_transform,
+    create_water_reflection_target, decode_raw_rgba_for_paint, main_camera_render_layers,
+    raycast_bdy_paint_uv, spawn_water_reflection_camera, stamp_paint_damage_rgba,
+    water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
@@ -76,7 +80,7 @@ use i82_sim::weapons::{HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
 use i82_ui::{
     DrivingHudPlugin, HudArtwork, HudState, LensFlareOverlayState, RearViewMirrorCamera,
-    RetailHudOverlays, WorldNameLabel, WorldNameLabels, ctt_base_label, retail_weapon_icon_slot,
+    RetailHudOverlays, WorldNameLabel, WorldNameLabels, retail_weapon_icon_slot,
     world_label_font_size, world_label_team_color,
 };
 use i82_vfs::{LayeredVfs, MemoryOverlayProvider, VfsProvider};
@@ -1300,6 +1304,9 @@ pub struct VfxAssets {
     /// materials for smooth 20% fade-in / 80% fade-out flying-chunk fire columns and burning hulks.
     pub oil_fire_fade_mats: [Handle<StandardMaterial>; 8],
     pub hulk_smoke_fade_mats: [Handle<StandardMaterial>; 8],
+    /// Retail DLL `0x10061980` (R8): 8 grayscale `pfx_smk2.tga` tints (`RGB = trunc(510 * cond)`)
+    /// for living damaged vehicles (`0 < cond < 0.5`, emitted every `0.2 s` at headlight midpoint).
+    pub living_damage_smoke_mats: [Handle<StandardMaterial>; 8],
     pub skid_mat: Handle<StandardMaterial>,
     pub brass_mat: Handle<StandardMaterial>,
     pub oil_mat: Handle<StandardMaterial>,
@@ -1478,6 +1485,20 @@ impl VfxAssets {
                 ..default()
             })
         });
+        let living_damage_smoke_mats = std::array::from_fn(|bucket| {
+            // Retail 0x10061980: cond in (0, 0.5) -> RGB = trunc(510 * cond) in [0, 255].
+            let cond = ((bucket as f32 + 0.5) / 8.0) * 0.5;
+            let gray = ((510.0 * cond).trunc().clamp(16.0, 255.0)) / 255.0;
+            materials.add(StandardMaterial {
+                base_color: Color::srgba(gray, gray, gray, 0.62),
+                base_color_texture: smoke_tex.clone(),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
 
         Self {
             billboard_mesh: meshes.add(Rectangle::new(1.0, 1.0)),
@@ -1569,6 +1590,7 @@ impl VfxAssets {
             grdfir_mats,
             oil_fire_fade_mats,
             hulk_smoke_fade_mats,
+            living_damage_smoke_mats,
             skid_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.12, 0.12, 0.12, 0.65),
                 base_color_texture: skid_tex,
@@ -2353,6 +2375,15 @@ pub struct AnimatedXplna;
 pub struct RetailFireColumnVfx {
     pub is_smoke: bool,
     pub spawned_smoke: bool,
+    pub seed: u32,
+}
+
+/// Retail DLL `0x10068594..0x10068636` / `0x101915ea` (R8): 16 radial explosion parents
+/// (speed 8 m/s, 0.5 s lifetime, decel `-v0 / T`, spawning `pfx_oilfire.tga` every 0.1 s).
+#[derive(Component, Clone, Copy)]
+pub struct RadialExplosionParentVfx {
+    pub initial_velocity: Vec3,
+    pub emit_accum: f32,
     pub seed: u32,
 }
 
@@ -4462,6 +4493,32 @@ pub fn step_simulation_system(
                         Transform::from_translation(*position + Vec3::Y * 2.2),
                         ChildOf(sim_res.arena_root),
                     ));
+                    // Retail DLL 0x10068594..0x10068636 (R8): 16 radial fire-burst parents spaced
+                    // every 22.5 deg in XZ (speed 8 m/s, 0.5 s lifetime, decel -v0/T) emitting
+                    // pfx_oilfire.tga fire columns every 0.1 s.
+                    for k in 0..16u32 {
+                        let angle = (k as f32) * (std::f32::consts::TAU / 16.0);
+                        let v0 = Vec3::new(angle.cos() * 8.0, 0.0, angle.sin() * 8.0);
+                        commands.spawn((
+                            ParticleVfx {
+                                velocity: v0,
+                                age: 0.0,
+                                max_age: 0.5,
+                                start_scale: 1.2,
+                                end_scale: 2.4,
+                                gravity: 0.0,
+                            },
+                            RadialExplosionParentVfx {
+                                initial_velocity: v0,
+                                emit_accum: 0.1,
+                                seed: k.wrapping_mul(1664525).wrapping_add(1013904223),
+                            },
+                            Mesh3d(vfx_assets.billboard_mesh.clone()),
+                            MeshMaterial3d(vfx_assets.oil_fire_fade_mats[0].clone()),
+                            Transform::from_translation(*position + Vec3::Y * 1.1),
+                            ChildOf(sim_res.arena_root),
+                        ));
+                    }
                     if audio_bank.as_deref().is_some_and(|b| b.lost_features_audio) {
                         let scorch_y = sim_res.session.world.sample_ground(*position).height + 0.07;
                         commands.spawn((
@@ -7539,7 +7596,14 @@ pub fn sync_race_checkpoints_system(
 #[allow(clippy::type_complexity)]
 pub fn sync_vehicle_lights_system(
     active_sim: Option<Res<ActiveSim>>,
-    cam_q: Query<&GlobalTransform, (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+    cam_q: Query<
+        &GlobalTransform,
+        (
+            With<Camera3d>,
+            Without<RearViewMirrorCamera>,
+            Without<WaterReflectionCamera>,
+        ),
+    >,
     veh_q: Query<(Entity, &SimVehicleVisual, &GlobalTransform)>,
     mut brake_light_q: Query<
         (&ChildOf, &mut Visibility),
@@ -8731,7 +8795,14 @@ pub fn step_flying_debris_system(
 pub fn sync_world_name_labels_system(
     active_sim: Option<Res<ActiveSim>>,
     mut world_labels: Option<ResMut<WorldNameLabels>>,
-    cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+    cam_q: Query<
+        (&Camera, &GlobalTransform),
+        (
+            With<Camera3d>,
+            Without<RearViewMirrorCamera>,
+            Without<WaterReflectionCamera>,
+        ),
+    >,
 ) {
     let Some(wl) = world_labels.as_deref_mut() else {
         return;
@@ -8748,19 +8819,23 @@ pub fn sync_world_name_labels_system(
     let cam_pos = cam_gtf.translation();
     let mut entries: Vec<(f32, WorldNameLabel)> = Vec::new();
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
+    let hide_local = matches!(
+        sim_res.cam_mode,
+        CameraMode::Chase | CameraMode::Interior | CameraMode::Hood
+    );
     for v in &sim.vehicles {
-        if v.destroyed || !v.occupied || Some(v.id) == local_veh_id {
+        if hide_local && Some(v.id) == local_veh_id {
             continue;
         }
-        let name = v.driver_name.trim();
-        if name.is_empty() {
+        let Some(label) = sim.world_label_for_vehicle(v.id) else {
             continue;
-        }
+        };
         let world_pt = v.position + Vec3::Y * (v.spec.half_height * 2.0 + 1.55);
-        let dist = (world_pt - cam_pos).length();
-        if dist > 260.0 {
+        let xz_dist = Vec2::new(world_pt.x - cam_pos.x, world_pt.z - cam_pos.z).length();
+        if xz_dist >= 300.0 {
             continue;
         }
+        let dist = (world_pt - cam_pos).length();
         if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
             && ndc.z > 0.0
             && ndc.x.abs() <= 0.96
@@ -8769,22 +8844,47 @@ pub fn sync_world_name_labels_system(
             entries.push((
                 dist,
                 WorldNameLabel {
-                    text: name.to_string(),
+                    text: label.text.to_string(),
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
-                    color: world_label_team_color(v.team),
+                    color: world_label_team_color(label.palette_index),
                     font_size: world_label_font_size(dist),
                 },
             ));
         }
     }
     for rp in &sim.remote_pedestrians {
-        let name = rp.name.trim();
-        if name.is_empty() {
+        let Some(label) = sim.world_label_for_pedestrian(rp.peer_id) else {
+            continue;
+        };
+        let world_pt = rp.position + Vec3::Y * 2.45;
+        let xz_dist = Vec2::new(world_pt.x - cam_pos.x, world_pt.z - cam_pos.z).length();
+        if xz_dist >= 300.0 {
             continue;
         }
-        let world_pt = rp.position + Vec3::Y * 2.45;
         let dist = (world_pt - cam_pos).length();
-        if dist > 220.0 {
+        if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
+            && ndc.z > 0.0
+            && ndc.x.abs() <= 0.96
+            && ndc.y.abs() <= 0.92
+        {
+            entries.push((
+                dist,
+                WorldNameLabel {
+                    text: label.text.to_string(),
+                    screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
+                    color: world_label_team_color(label.palette_index),
+                    font_size: world_label_font_size(dist),
+                },
+            ));
+        }
+    }
+    for base in &sim.world.trout_zones {
+        let Some(label) = sim.world_label_for_base(base.team) else {
+            continue;
+        };
+        let world_pt = base.position + Vec3::Y * 6.5;
+        let dist = (world_pt - cam_pos).length();
+        if dist > 380.0 {
             continue;
         }
         if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
@@ -8795,39 +8895,12 @@ pub fn sync_world_name_labels_system(
             entries.push((
                 dist,
                 WorldNameLabel {
-                    text: name.to_string(),
+                    text: label.text.to_string(),
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
-                    color: world_label_team_color(rp.team),
-                    font_size: world_label_font_size(dist),
+                    color: world_label_team_color(label.palette_index),
+                    font_size: world_label_font_size(dist * 0.75),
                 },
             ));
-        }
-    }
-    if matches!(sim.mode_runtime.mode, GameMode::CaptureTheTrout) {
-        for base in &sim.world.trout_zones {
-            let Some((label_text, color)) = ctt_base_label(base.team) else {
-                continue;
-            };
-            let world_pt = base.position + Vec3::Y * 6.5;
-            let dist = (world_pt - cam_pos).length();
-            if dist > 380.0 {
-                continue;
-            }
-            if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
-                && ndc.z > 0.0
-                && ndc.x.abs() <= 0.96
-                && ndc.y.abs() <= 0.92
-            {
-                entries.push((
-                    dist,
-                    WorldNameLabel {
-                        text: label_text.to_string(),
-                        screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
-                        color,
-                        font_size: world_label_font_size(dist * 0.75),
-                    },
-                ));
-            }
         }
     }
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -8841,7 +8914,14 @@ pub fn sync_world_name_labels_system(
 pub fn sync_lens_flare_overlay_system(
     active_sim: Option<Res<ActiveSim>>,
     mut flare: Option<ResMut<LensFlareOverlayState>>,
-    cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+    cam_q: Query<
+        (&Camera, &GlobalTransform),
+        (
+            With<Camera3d>,
+            Without<RearViewMirrorCamera>,
+            Without<WaterReflectionCamera>,
+        ),
+    >,
     sun_q: Query<(&DirectionalLight, &GlobalTransform)>,
 ) {
     let Some(flare) = flare.as_deref_mut() else {
@@ -9200,7 +9280,14 @@ pub fn step_vfx_and_extras_system(
         Option<ResMut<HudState>>,
         Local<std::collections::HashMap<u32, (f32, f32)>>,
     ),
-    cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
+    cam_q: Query<
+        (&Camera, &GlobalTransform),
+        (
+            With<Camera3d>,
+            Without<RearViewMirrorCamera>,
+            Without<WaterReflectionCamera>,
+        ),
+    >,
     mut part_q: Query<
         (
             Entity,
@@ -9210,6 +9297,7 @@ pub fn step_vfx_and_extras_system(
             Option<&RainStreak>,
             Option<&SpinningParticle>,
             Option<&mut RetailFireColumnVfx>,
+            Option<&mut RadialExplosionParentVfx>,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
         ),
         Without<ScorchDecalVfx>,
@@ -9264,11 +9352,17 @@ pub fn step_vfx_and_extras_system(
         .map(|(_, gtf)| gtf.to_scale_rotation_translation().1)
         .unwrap_or(Quat::IDENTITY);
     let arena_root_opt = active_sim.as_ref().map(|s| s.arena_root);
-    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_fire_col, mut maybe_mat) in &mut part_q {
+    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_fire_col, maybe_radial, mut maybe_mat) in
+        &mut part_q
+    {
         p.age += dt;
         if p.age >= p.max_age {
             commands.entity(e).despawn();
             continue;
+        }
+        if let Some(ref radial) = maybe_radial {
+            let max_age = p.max_age.max(0.01);
+            p.velocity -= (radial.initial_velocity / max_age) * dt;
         }
         p.velocity.y -= p.gravity * dt;
         tf.translation += p.velocity * dt;
@@ -9281,7 +9375,42 @@ pub fn step_vfx_and_extras_system(
         };
         let t = (p.age / p.max_age).clamp(0.0, 0.999);
         tf.scale = Vec3::splat(p.start_scale + (p.end_scale - p.start_scale) * t);
-        if let (Some(mut fc), Some(mat), Some(vfx_a)) =
+        if let (Some(mut radial), Some(mat), Some(vfx_a)) =
+            (maybe_radial, maybe_mat.as_mut(), vfx.as_deref())
+        {
+            mat.0 = vfx_a.oil_fire_fade_mats[retail_fire_column_fade_bucket(t)].clone();
+            radial.emit_accum += dt;
+            if radial.emit_accum >= 0.1
+                && let Some(root) = arena_root_opt
+            {
+                radial.emit_accum -= 0.1;
+                radial.seed = radial
+                    .seed
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                let jitter_ms = (radial.seed % 1000) as f32;
+                let max_age = 2.0 + (jitter_ms - 500.0) * 0.001;
+                commands.spawn((
+                    ParticleVfx {
+                        velocity: Vec3::new(0.0, 2.0, 0.0),
+                        age: 0.0,
+                        max_age,
+                        start_scale: 1.2,
+                        end_scale: 2.4,
+                        gravity: 0.0,
+                    },
+                    RetailFireColumnVfx {
+                        is_smoke: false,
+                        spawned_smoke: false,
+                        seed: radial.seed,
+                    },
+                    Mesh3d(vfx_a.billboard_mesh.clone()),
+                    MeshMaterial3d(vfx_a.oil_fire_fade_mats[0].clone()),
+                    Transform::from_translation(tf.translation).with_rotation(cam_rot),
+                    ChildOf(root),
+                ));
+            }
+        } else if let (Some(mut fc), Some(mat), Some(vfx_a)) =
             (maybe_fire_col, maybe_mat.as_mut(), vfx.as_deref())
         {
             let bucket = retail_fire_column_fade_bucket(t);
@@ -9622,7 +9751,6 @@ pub fn step_vfx_and_extras_system(
             }
             // NO2 twin-tailpipe animated 16-frame GrdFir01..16.bmp flame ribbons are driven
             // directly by `sync_no2_flames_system` (DLL 0x10184290 / 0x10059aa0).
-            let cond = v.condition_fraction();
             let wind = sim.particle_wind();
             if v.destroyed {
                 // Retail DLL 0x10185ea0 (R8): wrecked hulk emits pfx_oilfire.tga fire bursts
@@ -9670,10 +9798,7 @@ pub fn step_vfx_and_extras_system(
             } else {
                 hulk_burn_state.remove(&v.id);
             }
-            if !v.destroyed
-                && (v.threats.fire_timer > 0.0 || cond < 0.18)
-                && tick_phase.is_multiple_of(4)
-            {
+            if !v.destroyed && v.threats.fire_timer > 0.0 && tick_phase.is_multiple_of(4) {
                 let hood = v.position + v.forward() * 0.9 + Vec3::Y * 1.1;
                 commands.spawn((
                     ParticleVfx {
@@ -9693,37 +9818,26 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(hood).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
-            } else if cond < 0.35 && !v.destroyed && tick_phase.is_multiple_of(5) {
-                // Stage 2 heavy dark smoke before hood fire
-                let hood = v.position + v.forward() * 1.1 + Vec3::Y * 1.05;
+            } else if !v.destroyed
+                && let Some(gray_u8) = v.damage_smoke_gray(sim.world.particle_detail)
+                && tick_phase.is_multiple_of(6)
+            {
+                // Retail DLL 0x10057219 / 0x10061980..0x10061a66 (R8): living damaged cars with
+                // 0 < condition < 0.5 emit pfx_smk2.tga at ~0.2 s intervals from front headlight
+                // midpoint with grayscale tint RGB = trunc(510 * condition).
+                let bucket = ((usize::from(gray_u8) * 8) / 256).min(7);
+                let hood = v.position + v.forward() * (v.spec.half_length * 0.85) + Vec3::Y * 0.82;
                 commands.spawn((
                     ParticleVfx {
-                        velocity: Vec3::new(0.0, 3.0, 0.0) + wind,
+                        velocity: Vec3::new(0.0, 2.2, 0.0) + wind,
                         age: 0.0,
-                        max_age: 0.90,
-                        start_scale: 0.68,
-                        end_scale: 2.2,
-                        gravity: -0.9,
+                        max_age: 1.45,
+                        start_scale: 0.55,
+                        end_scale: 2.3,
+                        gravity: -0.1,
                     },
                     Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(vfx_a.smoke_mat.clone()),
-                    Transform::from_translation(hood).with_rotation(cam_rot),
-                    ChildOf(sim_res.arena_root),
-                ));
-            } else if cond < 0.60 && !v.destroyed && tick_phase.is_multiple_of(8) {
-                // Stage 1 light engine smoke
-                let hood = v.position + v.forward() * 1.1 + Vec3::Y * 1.0;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: Vec3::new(0.0, 2.3, 0.0) + wind,
-                        age: 0.0,
-                        max_age: 0.75,
-                        start_scale: 0.45,
-                        end_scale: 1.55,
-                        gravity: -0.7,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(vfx_a.tire_smoke_mat.clone()),
+                    MeshMaterial3d(vfx_a.living_damage_smoke_mats[bucket].clone()),
                     Transform::from_translation(hood).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
@@ -10130,6 +10244,7 @@ pub fn sync_sky_to_camera(
         (
             With<Camera3d>,
             Without<RearViewMirrorCamera>,
+            Without<WaterReflectionCamera>,
             Without<SkyFollowCamera>,
             Without<VehicleSteeringWheel>,
             Without<FirstPersonPedArm>,
@@ -10588,6 +10703,171 @@ impl Plugin for RearViewMirrorPlugin {
     }
 }
 
+/// Retail DLL `0x1016a9c0..0x1016ab07` (R1): half-resolution mirrored planar reflection camera
+/// reflected across `y = AnimatedWater::base_y` and sampled by `PlanarWaterMaterial`.
+struct PlanarWaterReflectionPlugin;
+
+impl Plugin for PlanarWaterReflectionPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(PlanarWaterPlugin)
+            .add_systems(PostStartup, spawn_planar_water_reflection_system)
+            .add_systems(
+                Update,
+                sync_planar_water_reflection_system.after(sync_sky_to_camera),
+            );
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn spawn_planar_water_reflection_system(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    main_cams: Query<Entity, Or<(With<FlyCamera>, With<RearViewMirrorCamera>)>>,
+) {
+    let target_img = create_water_reflection_target(&mut images);
+    spawn_water_reflection_camera(&mut commands, target_img.clone());
+    commands.insert_resource(WaterReflectionTarget { image: target_img });
+    for ent in &main_cams {
+        commands.entity(ent).insert(main_camera_render_layers());
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_planar_water_reflection_system(
+    mut commands: Commands,
+    (time, render_cfg, target): (
+        Res<Time>,
+        Res<I82RenderConfig>,
+        Option<Res<WaterReflectionTarget>>,
+    ),
+    mut std_mats: ResMut<Assets<StandardMaterial>>,
+    mut water_mats: ResMut<Assets<PlanarWaterMaterial>>,
+    main_cam_q: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &Projection,
+            Option<&DistanceFog>,
+            Option<&bevy::camera::visibility::RenderLayers>,
+        ),
+        (
+            With<FlyCamera>,
+            Without<WaterReflectionCamera>,
+            Without<RearViewMirrorCamera>,
+        ),
+    >,
+    mut refl_cam_q: Query<
+        (
+            &mut Camera,
+            &mut Transform,
+            &mut Projection,
+            Option<&mut DistanceFog>,
+        ),
+        (With<WaterReflectionCamera>, Without<FlyCamera>),
+    >,
+    unupgraded_water_q: Query<
+        (Entity, &AnimatedWater, &MeshMaterial3d<StandardMaterial>),
+        Without<MeshMaterial3d<PlanarWaterMaterial>>,
+    >,
+    mut planar_water_q: Query<(&AnimatedWater, &MeshMaterial3d<PlanarWaterMaterial>)>,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    let Ok((main_ent, main_gtf, main_proj, main_fog, main_layers)) = main_cam_q.single() else {
+        return;
+    };
+    if main_layers.is_none() {
+        commands
+            .entity(main_ent)
+            .insert(main_camera_render_layers());
+    }
+
+    // Upgrade newly spawned StandardMaterial water planes to PlanarWaterMaterial on layer 1
+    // so WaterReflectionCamera (layer 0) never reflects the water plane back into itself.
+    for (ent, water, std_handle) in &unupgraded_water_q {
+        if let Some(std_mat) = std_mats.get(&std_handle.0) {
+            let base_rgba = std_mat.base_color.to_linear();
+            let repeats = water.repeats();
+            let planar_handle = water_mats.add(PlanarWaterMaterial {
+                params: PlanarWaterUniform {
+                    refl_view_proj: Mat4::IDENTITY,
+                    uv_scale_offset: Vec4::new(repeats, repeats, 0.0, 0.0),
+                    tint_alpha: Vec4::new(
+                        base_rgba.red,
+                        base_rgba.green,
+                        base_rgba.blue,
+                        base_rgba.alpha,
+                    ),
+                    fog_color_start: Vec4::new(0.45, 0.55, 0.65, 180.0),
+                    fog_end_refl_strength: Vec4::new(500.0, 0.0, 0.0, 0.0),
+                },
+                water_texture: std_mat.base_color_texture.clone(),
+                reflection_texture: Some(target.image.clone()),
+            });
+            commands
+                .entity(ent)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert((MeshMaterial3d(planar_handle), water_surface_render_layers()));
+        }
+    }
+
+    let Ok((mut refl_cam, mut refl_tf, mut refl_proj, refl_fog)) = refl_cam_q.single_mut() else {
+        return;
+    };
+    let Some((first_water, _)) = planar_water_q.iter().next() else {
+        refl_cam.is_active = false;
+        return;
+    };
+
+    let cam_y = main_gtf.translation().y;
+    let want_refl = render_cfg.water_reflections
+        && !render_cfg.hardware_raytracing
+        && cam_y > first_water.base_y + 0.12
+        && cam_y < first_water.base_y + 110.0;
+    refl_cam.is_active = want_refl;
+
+    let mut refl_vp = Mat4::IDENTITY;
+    if want_refl {
+        let next_tf = compute_reflected_camera_transform(main_gtf, first_water.base_y);
+        *refl_tf = next_tf;
+        if let Projection::Perspective(ref mp) = *main_proj {
+            let mut rp = mp.clone();
+            rp.aspect_ratio = 256.0 / 144.0;
+            refl_vp = rp.get_clip_from_view() * next_tf.to_matrix().inverse();
+            *refl_proj = Projection::Perspective(rp);
+        }
+        if let (Some(mf), Some(mut rf)) = (main_fog, refl_fog) {
+            rf.clone_from(mf);
+        }
+    }
+
+    let (fog_rgb, fog_start, fog_end) = match main_fog {
+        Some(f) => {
+            let lin = f.color.to_linear();
+            let (s, e) = match f.falloff {
+                FogFalloff::Linear { start, end } => (start, end),
+                _ => (180.0, 600.0),
+            };
+            (Vec3::new(lin.red, lin.green, lin.blue), s, e)
+        }
+        None => (Vec3::new(0.45, 0.55, 0.65), 180.0, 600.0),
+    };
+    let t = time.elapsed_secs();
+    let refl_strength = if want_refl { 1.0 } else { 0.0 };
+    for (water, mat_handle) in &mut planar_water_q {
+        if let Some(mut mat) = water_mats.get_mut(&mat_handle.0) {
+            let (_, uv_off) = water.sample(t);
+            let rep = water.repeats();
+            mat.params.refl_view_proj = refl_vp;
+            mat.params.uv_scale_offset = Vec4::new(rep, rep, uv_off.x, uv_off.y);
+            mat.params.fog_color_start = Vec4::new(fog_rgb.x, fog_rgb.y, fog_rgb.z, fog_start);
+            mat.params.fog_end_refl_strength = Vec4::new(fog_end, refl_strength, t, 0.0);
+        }
+    }
+    let _ = &mut std_mats;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn toggle_rear_view_mirror(
     keys: Res<ButtonInput<KeyCode>>,
@@ -10936,7 +11216,11 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         }),
         ..default()
     }))
-    .add_plugins((DrivingHudPlugin, RearViewMirrorPlugin));
+    .add_plugins((
+        DrivingHudPlugin,
+        RearViewMirrorPlugin,
+        PlanarWaterReflectionPlugin,
+    ));
     #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
     if hw_rt {
         app.add_plugins(SolariPlugins);
@@ -13927,7 +14211,11 @@ mod wasm_entry {
                 })
                 .disable::<bevy::audio::AudioPlugin>(),
         )
-        .add_plugins((DrivingHudPlugin, RearViewMirrorPlugin))
+        .add_plugins((
+            DrivingHudPlugin,
+            RearViewMirrorPlugin,
+            PlanarWaterReflectionPlugin,
+        ))
         .insert_resource(vfs)
         .insert_resource(I82RenderConfig {
             spawn_static_vehicles: false,
