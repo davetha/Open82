@@ -461,6 +461,7 @@ function tickWebAudio() {
       syncLoopVoice("fireLoop", st.fireLoopWav || "", muted ? 0 : (st.fireLoopVol || 0), 1.0);
       syncLoopVoice("stallLoop", st.stallLoopWav || "", muted ? 0 : (st.stallLoopVol || 0), 1.0);
       syncLoopVoice("weaponLoop", muted ? "" : st.weaponLoopWav, muted ? 0 : (st.weaponLoopVol ?? 0.42), 1.0);
+      syncMissionMusicState(st.musicTrack || 0, Boolean(st.musicPaused));
     } catch {}
   }
   const evRaw = shell.wasm.drain_audio_events_json?.();
@@ -2168,10 +2169,10 @@ function trackNumberForArena(arenaId) {
   return fallback[arenaId] ?? 2;
 }
 
-async function startArenaMusic(arenaId) {
+async function startArenaMusicTrack(trackNum) {
   if (!shell.local && !shell.hosted) return;
-  const trackNum = trackNumberForArena(arenaId);
-  const trackFile = `track${String(trackNum).padStart(2, "0")}.ogg`;
+  const clamped = Math.max(2, Math.min(11, Number(trackNum) || 2));
+  const trackFile = `track${String(clamped).padStart(2, "0")}.ogg`;
   if (!shell.musicAudio) {
     shell.musicAudio = new Audio();
     shell.musicAudio.loop = true;
@@ -2196,10 +2197,37 @@ async function startArenaMusic(arenaId) {
       shell.musicTrack = trackFile;
     }
   }
-  if (!shell.musicMuted && shell.musicAudio.src) {
+  if (!shell.musicMuted && !shell.missionMusicPaused && shell.musicAudio.src) {
     shell.musicAudio.play().catch(() => {});
   }
   updateMusicButton();
+}
+
+async function startArenaMusic(arenaId) {
+  return startArenaMusicTrack(trackNumberForArena(arenaId));
+}
+
+function syncMissionMusicState(trackNum, paused) {
+  const wantPaused = Boolean(paused);
+  if (trackNum >= 2 && trackNum <= 11) {
+    const desiredFile = `track${String(trackNum).padStart(2, "0")}.ogg`;
+    if (shell.musicTrack !== desiredFile && shell.missionMusicTrack !== trackNum) {
+      shell.missionMusicTrack = trackNum;
+      startArenaMusicTrack(trackNum);
+    }
+  } else {
+    shell.missionMusicTrack = 0;
+  }
+  if (shell.missionMusicPaused !== wantPaused) {
+    shell.missionMusicPaused = wantPaused;
+    if (shell.musicAudio) {
+      if (wantPaused) {
+        shell.musicAudio.pause();
+      } else if (!shell.musicMuted && shell.musicAudio.src) {
+        shell.musicAudio.play().catch(() => {});
+      }
+    }
+  }
 }
 
 function updateMusicButton() {
@@ -2476,7 +2504,7 @@ function populateLostVaultInspector() {
       btn.title = `Play unreferenced original Data/VO/${wav}`;
       btn.textContent = `▶ ${label}`;
       btn.addEventListener("click", () => {
-        playWebAudioOneShot(wav, 0.95);
+        playVoClip(wav, 0.95);
         const st = document.getElementById("lost-status");
         if (st) st.textContent = `Playing unreferenced 1999 voice clip: Data/VO/${wav}`;
       });

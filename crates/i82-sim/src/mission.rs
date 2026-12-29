@@ -245,6 +245,8 @@ pub struct MissionPresentation {
 pub struct MissionRuntime {
     script: SlcScript,
     objectives: ObxObjectives,
+    failure_text: Vec<String>,
+    notifications: Vec<String>,
     globals: Vec<i32>,
     threads: Vec<VmThread>,
     active_objectives: BTreeSet<usize>,
@@ -322,6 +324,8 @@ impl MissionRuntime {
         Self {
             script,
             objectives,
+            failure_text: Vec::new(),
+            notifications: Vec::new(),
             globals,
             threads,
             active_objectives: BTreeSet::new(),
@@ -364,6 +368,44 @@ impl MissionRuntime {
             mission_succeeded: false,
             mission_failed: false,
         }
+    }
+
+    // The formats crate exposes a compact display list. The VM needs the
+    // two separate one-based tables, including empty objective rows
+    // (0x1014cb61, 0x1014d050 and 0x1014d0b0).
+    pub(crate) fn load_objective_rows(&mut self, text: &str) {
+        let cleaned = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for section in cleaned.split('}') {
+            let Some((header, body)) = section.split_once('{') else {
+                continue;
+            };
+            let notify = header.trim().eq_ignore_ascii_case("Notify_Data");
+            if !notify && !header.trim().eq_ignore_ascii_case("Objective_Data") {
+                continue;
+            }
+            for row in body.split("Objective:").skip(1) {
+                let mut fields = row.split('"').skip(1).step_by(2);
+                let Some(label) = fields.next() else { continue };
+                if notify {
+                    self.notifications.push(normalize(label));
+                } else {
+                    self.objectives.objectives.push(normalize(label));
+                    self.failure_text
+                        .push(normalize(fields.next().unwrap_or_default()));
+                }
+            }
+        }
+    }
+
+    pub fn notification_text(&self) -> Option<&str> {
+        self.notifications
+            .get(self.presentation.notification?.checked_sub(1)?)
+            .map(String::as_str)
     }
 
     pub(crate) fn bind_arena(
@@ -1039,6 +1081,10 @@ impl MissionRuntime {
         self.pending_camera
     }
 
+    pub fn is_scripted_camera_active(&self) -> bool {
+        self.camera_depth > 0 || self.pending_camera.is_some()
+    }
+
     /// Late completion of an interrupted camera must not release its successor.
     pub fn complete_camera_transition(&mut self, generation: u64) -> bool {
         if self.pending_camera != Some(generation) {
@@ -1710,7 +1756,7 @@ impl MissionRuntime {
                 let index = arg_val(0);
                 self.presentation.notification = usize::try_from(index)
                     .ok()
-                    .filter(|&i| self.objectives.get_one_based(i).is_some());
+                    .filter(|&i| (1..=self.notifications.len()).contains(&i));
             }
             "musicPlay" => {
                 // The track number also indexes the WAV validity flag at
@@ -2262,13 +2308,23 @@ impl MissionRuntime {
                 actions.push(MissionAction::MissionSuccess);
             }
             "fail" | "failAll" | "failAllObj" => {
+                // failAllObj(delay, row) copies row's second string, even
+                // for rows with a nonempty description (0x1000c0b0..0x1000c131).
+                let quip = if name == "failAllObj" && !self.failure_text.is_empty() {
+                    usize::try_from(arg_val(1))
+                        .ok()
+                        .and_then(|row| row.checked_sub(1))
+                        .and_then(|row| self.failure_text.get(row))
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                } else {
+                    self.objectives.failure_quip.clone()
+                };
                 self.active_objectives.clear();
                 self.objective_owners.clear();
                 self.beacons.clear();
                 self.mission_failed = true;
-                actions.push(MissionAction::MissionFailed {
-                    quip: self.objectives.failure_quip.clone(),
-                });
+                actions.push(MissionAction::MissionFailed { quip });
             }
             "cb" | "cbPrior" => {
                 if let Some(clip) = self.script.string_at(arg_val(0))
@@ -2702,6 +2758,201 @@ mod tests {
         let rt = sim.mission_runtime.as_mut().unwrap();
         rt.script.instructions[pc + 1] = saved;
         assert_eq!(rt.threads[0].pc, pc + 1, "did not reach PC {pc}");
+    }
+
+    #[test]
+    fn wave124_trip_chapters() {
+        for (level, cars, track, fov, entry, locals, win, death, lose, quip) in [
+            (
+                "t04",
+                10,
+                6,
+                Some(60.),
+                4624,
+                1,
+                4693,
+                2653,
+                2731,
+                "Ouch. That'll leave a mark.",
+            ),
+            (
+                "t07",
+                12,
+                7,
+                Some(60.),
+                5302,
+                0,
+                5340,
+                2731,
+                2809,
+                "The mines make a fitting grave.",
+            ),
+            (
+                "t12",
+                24,
+                3,
+                None,
+                5371,
+                1,
+                5436,
+                2731,
+                2809,
+                "Death becomes you.",
+            ),
+            (
+                "t16",
+                22,
+                8,
+                Some(45.),
+                4215,
+                4,
+                5410,
+                2731,
+                2809,
+                "...I wonder what they'll do with your bodies...",
+            ),
+            (
+                "t24",
+                8,
+                7,
+                None,
+                4605,
+                0,
+                4625,
+                2641,
+                2719,
+                "You want fries with that?",
+            ),
+        ] {
+            let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                return;
+            };
+            let cmd = crate::PlayerCommand {
+                vehicle: crate::VehicleInput {
+                    throttle: 0.3,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for _ in 0..120 {
+                sim.step(FIXED_DT, &cmd);
+            }
+            let rt = sim.mission_runtime.as_ref().unwrap();
+            assert_eq!(sim.vehicles.len(), cars);
+            assert_eq!(rt.presentation.camera_fov_degrees, fov);
+            assert_eq!(rt.presentation.music_track, Some(track));
+            assert_eq!(rt.presentation.music_paused, level == "t24");
+            assert_eq!(rt.active_objectives.contains(&1), level != "t24");
+            match level {
+                "t04" => {
+                    assert_eq!(rt.hidden_actors.len(), 5);
+                    assert_eq!(rt.active_beacon(), Some(rt.pedestrians[&1].position));
+                }
+                "t07" => {
+                    assert!(
+                        rt.objectives
+                            .get_one_based(4)
+                            .unwrap()
+                            .contains("headlights")
+                    );
+                    for name in ["C1", "C2", "C3"] {
+                        assert_eq!(rt.actor_aggression(name), Some(2));
+                    }
+                }
+                "t16" => assert_eq!(
+                    rt.objectives.get_one_based(4),
+                    Some("Kill all Base guards.")
+                ),
+                "t24" => {
+                    let nav = rt.path_anchor(3).unwrap();
+                    retail_thread(&mut sim, 4399, 4399, 0);
+                    sim.mission_runtime.as_mut().unwrap().globals[35] = 2;
+                    tick(&mut sim, 1);
+                    assert_eq!(sim.active_mission_beacon(), Some(nav));
+                    sim.vehicles[0].position = nav;
+                    through(&mut sim, 4419);
+                    assert_eq!(sim.active_mission_beacon(), None);
+                }
+                _ => {}
+            }
+            // Exercise both original terminal blocks starting at isCBEmpty.
+            for (success, entry, pc, locals) in
+                [(true, entry, win, locals), (false, death, lose, 1)]
+            {
+                let mut branch = sim.clone();
+                retail_thread(&mut branch, entry, pc - if success { 4 } else { 5 }, locals);
+                branch.mission_runtime.as_mut().unwrap().cb_remaining_secs = 0.;
+                let events = branch.step(FIXED_DT, &crate::PlayerCommand::default());
+                let results = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        SimEvent::MissionResult { succeeded, quip } => {
+                            Some((*succeeded, quip.as_deref()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(results, [(success, (!success).then_some(quip))], "{level}");
+                let rt = branch.mission_runtime.as_ref().unwrap();
+                assert_eq!(rt.threads[0].pc, pc + 1);
+                assert!(rt.active_beacon().is_none() && rt.active_objectives.is_empty());
+                assert!(
+                    !branch
+                        .step(FIXED_DT, &Default::default())
+                        .iter()
+                        .any(|e| matches!(e, SimEvent::MissionResult { .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave124_t16_square_patrol_and_t03_notify() {
+        let Some(mut sim) = load_test_session_mode("t16", GameMode::KillFest, true) else {
+            return;
+        };
+        let bronco = actor(&sim, "Bronco4");
+        retail_thread(&mut sim, 6173, 6173, 0);
+        through(&mut sim, 6187);
+        assert_eq!(
+            sim.mission_runtime
+                .as_ref()
+                .unwrap()
+                .actor_aggression("Bronco4"),
+            Some(2)
+        );
+        for first in [6291, 6395, 6443, 6502, 6554, 6601] {
+            for i in 0..4 {
+                let pc = first + 8 * i;
+                let nav = sim
+                    .mission_runtime
+                    .as_ref()
+                    .unwrap()
+                    .path_anchor(49 + i as i32)
+                    .unwrap();
+                for (dx, dz, expected) in [(49., -49., true), (50., 0., false), (0., -50., false)] {
+                    sim.vehicles[bronco].position = nav + Vec3::new(dx, 300., dz);
+                    retail_thread(&mut sim, 6173, pc - 4, 5);
+                    through(&mut sim, pc);
+                    assert_eq!(
+                        sim.mission_runtime.as_ref().unwrap().threads[0].cond,
+                        expected,
+                        "PC {pc}"
+                    );
+                }
+            }
+        }
+        let mut sim = load_test_session_mode("t03", GameMode::KillFest, true).unwrap();
+        retail_thread(&mut sim, 4589, 4597, 1);
+        sim.mission_runtime
+            .as_mut()
+            .unwrap()
+            .presentation
+            .notification = Some(7);
+        through(&mut sim, 4599);
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        assert!(rt.objectives.get_one_based(1).is_some());
+        assert_eq!(rt.presentation.notification, None);
     }
 
     #[test]

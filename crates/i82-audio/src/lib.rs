@@ -14,6 +14,7 @@ pub struct I82AudioBank {
     pub sources: HashMap<String, Handle<AudioSource>>,
     pub missing: HashSet<String>,
     pub muted: bool,
+    pub music_paused: bool,
     /// When false (default), unshipped DLL WAV cues (`engndmg`/`trnsdmg`/`suspdmg`/`brakdmg`,
     /// `regencar`/`regenped`, `ppushcar`, `pmetwalk`/`picewalk`) stay silent matching retail 1999.
     /// Enabled only by the optional "Lost Features" showcase mod.
@@ -49,6 +50,7 @@ impl I82AudioBank {
             sources: HashMap::new(),
             missing: HashSet::new(),
             muted: false,
+            music_paused: false,
             lost_features_audio: false,
             music_volume: 0.30,
             sfx_volume: 0.65,
@@ -1192,10 +1194,19 @@ pub fn ensure_level_music<F: bevy::ecs::query::QueryFilter>(
         let track_idx = track_number.unwrap_or(2).clamp(2, 11);
         let track_name = format!("track{track_idx:02}.ogg");
         if bank.active_music_track.as_deref() == Some(track_name.as_str()) {
-            let vol = if bank.muted { 0.0 } else { bank.music_volume };
+            let vol = if bank.muted || bank.music_paused {
+                0.0
+            } else {
+                bank.music_volume
+            };
             for (_, sink) in music_sinks.iter_mut() {
                 if let Some(mut sink) = sink {
                     sink.set_volume(Volume::Linear(vol));
+                    if bank.music_paused {
+                        sink.pause();
+                    } else {
+                        sink.play();
+                    }
                 }
             }
             return;
@@ -1216,7 +1227,12 @@ pub fn ensure_level_music<F: bevy::ecs::query::QueryFilter>(
         for cand in &candidates {
             if let Some(handle) = bank.load_or_get(cand, vfs, audio_assets) {
                 let mut settings = PlaybackSettings::LOOP;
-                settings.volume = Volume::Linear(if bank.muted { 0.0 } else { bank.music_volume });
+                settings.paused = bank.music_paused;
+                settings.volume = Volume::Linear(if bank.muted || bank.music_paused {
+                    0.0
+                } else {
+                    bank.music_volume
+                });
                 commands.spawn((MusicAudioMarker, AudioPlayer::new(handle), settings));
                 bank.active_music_track = Some(track_name);
                 break;
@@ -2534,5 +2550,33 @@ mod tests {
             .expect("suspension cue in lost features mode");
         assert_eq!(s_wav, "vcrashlt.wav");
         assert!((s_vol - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wave124_ensure_level_music_honors_music_paused_on_spawn() {
+        let mut world = World::new();
+        let mut bank = I82AudioBank::new();
+        bank.music_paused = true;
+        world.insert_resource(bank);
+        world.insert_resource(Assets::<AudioSource>::default());
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        vfs.insert("track04.ogg", vec![0u8; 16]);
+
+        type MusicState<'w, 's> = bevy::ecs::system::SystemState<(
+            Commands<'w, 's>,
+            ResMut<'w, I82AudioBank>,
+            ResMut<'w, Assets<AudioSource>>,
+            Query<'w, 's, (Entity, Option<&'static mut AudioSink>), With<MusicAudioMarker>>,
+        )>;
+        let mut st: MusicState = bevy::ecs::system::SystemState::new(&mut world);
+        let (mut cmds, mut b, mut assets, mut mq) = st.get_mut(&mut world).expect("music state");
+        ensure_level_music(&mut cmds, &mut b, &vfs, &mut assets, Some(4), &mut mq);
+        st.apply(&mut world);
+
+        let mut q = world.query_filtered::<&PlaybackSettings, With<MusicAudioMarker>>();
+        let settings: Vec<_> = q.iter(&world).collect();
+        assert_eq!(settings.len(), 1);
+        assert!(settings[0].paused);
+        assert_eq!(settings[0].volume.to_linear(), 0.0);
     }
 }

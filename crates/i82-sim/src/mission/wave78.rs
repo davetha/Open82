@@ -8296,7 +8296,7 @@ fn wave123_trip_controls() {
     let mut sim = script123();
     let rt = sim.mission_runtime.as_mut().unwrap();
     rt.script.strings = vec!["".into(), "voice.WAV".into(), "invalid".into()];
-    rt.objectives.objectives.push("first".into());
+    rt.notifications.push("first".into());
     builtin123(&mut sim, "camSetFOV", &[Int(4500)]);
     builtin123(&mut sim, "setAgg", &[Int(1), Int(3)]);
     builtin123(&mut sim, "setAnimation", &[Int(1), Int(2), Int(7)]);
@@ -8559,4 +8559,272 @@ fn wave123_regen_slots() {
     assert_eq!(points[0], [100., 10., 62.]);
     assert_eq!(points[4], [100., 10., 110.]);
     println!("MISSION w123 tube {points:?}");
+}
+
+#[test]
+fn wave124_countermeasure_references() {
+    use crate::{WeaponClass, weapons::guide_missile};
+    for flare in [false, true] {
+        let mut sim = wave107_session();
+        let origin = Vec3::new(100., 100., 100.);
+        let mut shot = Projectile::handgun(1, 2, origin, Vec3::Z);
+        shot.class = if flare {
+            WeaponClass::IrMissile
+        } else {
+            WeaponClass::RadarMissile
+        };
+        shot.velocity = Vec3::Z;
+        shot.remaining_life = 5.;
+        let guide = |sim: &mut crate::SimSession, p: &mut Projectile| {
+            guide_missile(p, 0., &mut sim.vehicles, &sim.decoys, &mut sim.events)
+        };
+        sim.spawn_remote_decoy(1, !flare, origin + Vec3::Z, Vec3::ZERO);
+        sim.spawn_remote_decoy(1, flare, origin + Vec3::Z * 151., Vec3::ZERO);
+        sim.vehicles[0].position = origin + Vec3::Z * 195.;
+        shot.target_vehicle_id = Some(1);
+        assert!(!guide(&mut sim, &mut shot));
+        assert_eq!(shot.target_vehicle_id, Some(1));
+        sim.decoys[1].position = origin + Vec3::Z * 150.;
+        sim.vehicles[0].position.z += 0.01;
+        assert!(!guide(&mut sim, &mut shot));
+        assert_eq!(shot.target_vehicle_id, Some(1));
+        sim.vehicles[0].position.z -= 0.01;
+        assert!(!guide(&mut sim, &mut shot));
+        let id = sim.decoys[1].id;
+        assert_eq!(
+            (shot.target_vehicle_id, shot.flight.decoy),
+            (None, Some(id))
+        );
+        sim.decoys.remove(0);
+        sim.decoys[0].position = origin + Vec3::X * 160.;
+        assert!(!guide(&mut sim, &mut shot));
+        assert_eq!(shot.flight.decoy, Some(id));
+        sim.decoys[0].position = origin + Vec3::Z * 8.;
+        assert!(!guide(&mut sim, &mut shot));
+        sim.decoys[0].position.z -= 0.01;
+        assert!(guide(&mut sim, &mut shot));
+        sim.decoys.clear();
+        assert!(!guide(&mut sim, &mut shot));
+        assert_eq!((shot.target_vehicle_id, shot.flight.decoy), (None, None));
+        // Untargeted missiles bypass the proximity branch for one scan.
+        sim.spawn_remote_decoy(1, flare, origin - Vec3::Z * 2., Vec3::ZERO);
+        assert!(!guide(&mut sim, &mut shot));
+        assert_eq!(shot.flight.decoy, None);
+        sim.decoys[0].position = origin - Vec3::Z * 4.;
+        assert!(!guide(&mut sim, &mut shot));
+        assert_eq!(shot.flight.decoy, Some(sim.decoys[0].id));
+        assert!(guide(&mut sim, &mut shot));
+        // The second eligible callback can replace a nearer reference.
+        sim.decoys[0].position = origin + Vec3::Z * 10.;
+        sim.spawn_remote_decoy(1, flare, origin + Vec3::X * 15. + Vec3::Z * 20., Vec3::ZERO);
+        let last = sim.decoys[1].id;
+        shot.flight.decoy = None;
+        let mut other = shot.clone();
+        other.id = 2;
+        other.target_vehicle_id = Some(1);
+        sim.vehicles[0].position = origin + Vec3::Z * 10.;
+        sim.projectiles = vec![shot, other];
+        sim.step(FIXED_DT, &Default::default());
+        assert_eq!(sim.projectiles.len(), 2);
+        for p in &sim.projectiles {
+            assert_eq!((p.flight.decoy, p.target_vehicle_id), (Some(last), None));
+            assert!(p.velocity.x > 0.);
+            println!(
+                "DAMAGE w124 redirect {flare} {} {last} {:08x?}",
+                p.id,
+                p.velocity.to_array().map(f32::to_bits)
+            );
+        }
+        sim.decoys.clear();
+        sim.step(FIXED_DT, &Default::default());
+        assert_eq!(sim.projectiles.len(), 2);
+        assert!(
+            sim.projectiles
+                .iter()
+                .all(|p| p.flight.decoy.is_none() && p.target_vehicle_id.is_none())
+        );
+    }
+}
+
+#[test]
+fn wave124_tracking_actors() {
+    use crate::{
+        TrackingTarget::{Driver, TroutBase},
+        modes::{GameMode, TroutState},
+    };
+    let mut sim = wave107_session();
+    sim.vehicles = wave103_roster();
+    let pos = sim.vehicles[0].position;
+    let far = pos + Vec3::Z * 300.;
+    let near = far - Vec3::Z + Vec3::Y * 400.;
+    sim.vehicles[1].position = far;
+    sim.vehicle_weapons
+        .push(vec![weapon108("IR_Missile", 4, 1., 7500., "Front")]);
+    assert_eq!(sim.tracking_target_position(1, Driver(1)), None);
+    assert_eq!(sim.tracking_target_position(1, Driver(2)), None);
+    sim.vehicles[0].engine_running = false;
+    assert_eq!(sim.tracking_target_position(2, Driver(1)), Some(pos));
+    let slot = &sim.vehicle_weapons[1][0];
+    sim.vehicles[1].rotation = Quat::from_rotation_y(std::f32::consts::PI);
+    assert!(sim.bot_can_lock(1, slot, &sim.vehicles[0]));
+    sim.vehicles[0].destroyed = true;
+    assert_eq!(sim.tracking_target_position(2, Driver(1)), None);
+    sim.vehicles[0].destroyed = false;
+    sim.vehicle_weapons[1].clear();
+    assert_eq!(sim.tracking_target_position(2, Driver(1)), None);
+    sim.vehicles[0].engine_running = true;
+    sim.mode_runtime.mode = GameMode::HotPotato;
+    sim.vehicles[1].occupied = false;
+    sim.remote_pedestrians
+        .push(crate::pedestrian::RemotePedestrian {
+            peer_id: 2,
+            name: "Red".into(),
+            team: 2,
+            position: near,
+            velocity: Vec3::ZERO,
+            yaw: 0.,
+            grounded: true,
+            anim: 0,
+        });
+    assert_eq!(sim.tracking_target_position(1, Driver(2)), None);
+    sim.local_peer_id = Some(101);
+    assert_eq!(sim.tracking_target_position(1, Driver(2)), Some(near));
+    sim.remote_pedestrians[0].position = far;
+    assert_eq!(sim.tracking_target_position(1, Driver(2)), None);
+    sim.remote_pedestrians[0].position = near;
+    sim.mode_runtime.trouts.push(TroutState {
+        team: 2,
+        home_pos: near,
+        position: far,
+        carrier_vehicle_id: Some(3),
+        at_home: false,
+        dropped_timer: 0.,
+    });
+    assert_eq!(sim.tracking_target_position(1, TroutBase(2)), None);
+    sim.mode_runtime.mode = GameMode::CaptureTheTrout;
+    assert_eq!(sim.tracking_target_position(1, Driver(2)), None);
+    let base = sim.tracking_target_position(1, TroutBase(2));
+    assert_eq!(base, Some(near));
+    sim.mode_runtime.trouts[0].home_pos = far;
+    assert_eq!(sim.tracking_target_position(1, TroutBase(2)), None);
+    println!(
+        "MISSION w124 base {:08x?}",
+        base.unwrap().to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn wave124_skid_and_wheel_torque() {
+    use crate::vehicle::{saturate_longitudinal, skid_yaw, step_vehicle};
+    assert_eq!(skid_yaw(8.1, -1., 0., 1., 1.), None);
+    assert_eq!(skid_yaw(13.4, -1., 0., 1., 1.), Some(std::f32::consts::PI));
+    assert_eq!(skid_yaw(13.4, 0., 0.004, 1., 0.), Some(0.));
+    assert_eq!(skid_yaw(13.4, 0., 0.006, 1., 0.), Some(0.006));
+    assert_eq!(skid_yaw(13.4, 0., 1., 1., 0.), None);
+    assert_eq!(skid_yaw(13.4, 0., 1., 0.1, 0.5), None);
+    assert_eq!(skid_yaw(13.4, 0., 1., 1., -0.01), Some(0.));
+    assert_eq!(skid_yaw(13.4, 0., 1., 1., 0.951), Some(0.));
+    let yaw = skid_yaw(10.75, 1., 0., 1., 0.95).unwrap();
+    assert!((yaw - 0.95 * (1. - std::f32::consts::PI) * 0.5).abs() < 1e-6);
+    let mut latch = false;
+    assert_eq!(
+        saturate_longitudinal(1., 100., 50., 0.8, &mut latch, true),
+        (0., true)
+    );
+    assert_eq!(
+        saturate_longitudinal(-100., 100., 50., 1., &mut latch, true),
+        (-50., true)
+    );
+    let mut sim = wave107_session();
+    let mut car = sim.vehicles.remove(0);
+    car.position.y = 0.;
+    car.velocity = Vec3::X * 18.;
+    let mut scripted = car.clone();
+    scripted.script_controlled = true;
+    let mut rolling = scripted.clone();
+    rolling.velocity = Vec3::Z * 8.;
+    rolling.angular_velocity = Vec3::Z;
+    step_vehicle(&mut rolling, Default::default(), &sim.world, FIXED_DT);
+    assert!(rolling.velocity.x < -0.001, "slip {:?}", rolling.velocity);
+    step_vehicle(&mut car, Default::default(), &sim.world, FIXED_DT);
+    step_vehicle(&mut scripted, Default::default(), &sim.world, FIXED_DT);
+    assert!(car.angular_velocity.z.abs() > scripted.angular_velocity.z.abs());
+    assert_eq!(car.wheel_skidding, [true; 4]);
+    let (mut wet, _) = super::wave68::crest(0., 0., 0);
+    wet.mesh_colliders.clear();
+    wet.water_level = 2.;
+    car.position = Vec3::new(160., 0., 160.);
+    step_vehicle(&mut car, Default::default(), &wet, FIXED_DT);
+    assert!(car.in_water && !car.skidding);
+    println!(
+        "MISSION w124 skid {:08x} {:08x} {:08x?}",
+        yaw.to_bits(),
+        rolling.velocity.x.to_bits(),
+        scripted.angular_velocity.to_array().map(f32::to_bits)
+    );
+}
+
+#[test]
+fn wave124_tactic_rows() {
+    use crate::ai::{Tactic::*, attack_tactic};
+    let cars = wave103_roster();
+    for (profile, seed, expected, track) in [
+        (0, 13, Ram, true),
+        (0, 10, Flee, false),
+        (1, 1, MinMax, true),
+        (2, 1, Gunner, true),
+        (3, 1, Flee, false),
+        (4, 2, Gunner, true),
+        (4, 4, Flee, true),
+        (0, 1, Brave, true),
+    ] {
+        let mut bot = cars[1].clone();
+        let mut rng = seed;
+        let tactic = attack_tactic(&bot, &cars[0], profile, 1., &mut rng).unwrap();
+        assert_eq!((tactic.kind, tactic.track), (expected, track));
+        bot.bot_tactic = Some(tactic);
+        let saved = rng;
+        attack_tactic(&bot, &cars[0], profile, 1.5, &mut rng).unwrap();
+        assert_eq!(saved, rng);
+        let next = attack_tactic(&bot, &cars[0], profile, 30., &mut rng).unwrap();
+        assert_ne!(saved, rng);
+        println!(
+            "MISSION w124 row {profile} {seed} {expected:?} {track} {:?} {rng}",
+            next.kind
+        );
+    }
+    let mut bot = cars[1].clone();
+    bot.prev_wheel_on_prop = [true; 4];
+    assert_eq!(
+        attack_tactic(&bot, &cars[0], 0, 1., &mut 1).unwrap().kind,
+        Mesh
+    );
+    assert!(attack_tactic(&bot, &cars[0], 5, 1., &mut 1).is_none());
+}
+
+#[test]
+fn wave124_objective_rows() {
+    use StackCell::Int;
+    let mut sim = script123();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    rt.load_objective_rows(
+        r#"Objective_Data {
+        Objective: "one" "failed one"
+        Objective: "" "failed two"
+        Objective: "three"
+    }
+    Notify_Data { Objective: "alert" }"#,
+    );
+    builtin123(&mut sim, "reveal", &[Int(3)]);
+    builtin123(&mut sim, "setNotify", &[Int(1)]);
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    assert_eq!(rt.notification_text(), Some("alert"));
+    assert_eq!(rt.active_objective_text().as_deref(), Some("three"));
+    builtin123(&mut sim, "setNotify", &[Int(3)]);
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    assert_eq!(rt.notification_text(), None);
+    println!(
+        "MISSION w124 rows {:?} {:?}",
+        rt.active_objectives, rt.failure_text
+    );
 }

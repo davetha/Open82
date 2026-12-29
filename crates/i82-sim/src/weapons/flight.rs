@@ -10,6 +10,8 @@ pub struct FlightState {
     motion: Motion,
     #[serde(default)]
     pub(super) beacon: Option<u64>,
+    #[serde(default)]
+    pub(crate) decoy: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

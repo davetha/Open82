@@ -997,6 +997,8 @@ pub struct VehicleState {
     #[serde(skip)]
     pub(crate) bot_seeker: Option<crate::WeaponClass>,
     #[serde(skip)]
+    pub(crate) bot_tactic: Option<crate::ai::AttackTactic>,
+    #[serde(skip)]
     pub bot_lock_progress: f32,
     // Per mount, in the same order as SimSession::vehicle_weapons.
     #[serde(default, rename = "bot_drop_bursts")]
@@ -1116,6 +1118,7 @@ impl VehicleState {
         self.bot_overturned_timer = 0.;
         self.bot_lock_target = None;
         self.bot_seeker = None;
+        self.bot_tactic = None;
         self.bot_lock_progress = 0.;
         self.bot_weapon_bursts.clear();
     }
@@ -1293,6 +1296,7 @@ impl VehicleState {
             bot_path_timer: 0.0,
             bot_lock_target: None,
             bot_seeker: None,
+            bot_tactic: None,
             bot_lock_progress: 0.0,
             bot_weapon_bursts: Vec::new(),
             overturned: (rotation * Vec3::Y).y <= 0.,
@@ -1637,6 +1641,7 @@ impl VehicleState {
         self.bot_path_timer = 0.;
         self.bot_lock_target = None;
         self.bot_seeker = None;
+        self.bot_tactic = None;
         self.bot_lock_progress = 0.;
         self.bot_weapon_bursts.clear();
     }
@@ -2085,6 +2090,37 @@ fn step_special_chassis(
     };
 }
 
+// 0x1006426f..0x10064362. Blend the goal from current spin, but
+// interpolate from the pre-step sample. Round at the x87 stores.
+pub(crate) fn skid_yaw(
+    speed: f32,
+    steer: f32,
+    previous: f32,
+    current: f32,
+    dt: f32,
+) -> Option<f32> {
+    if speed <= 8.1 {
+        return None;
+    }
+    let weight = if speed >= 13.4 {
+        1.
+    } else {
+        (speed - 8.1) / (13.4 - 8.1)
+    };
+    // Positive steering turns toward local -X in the sim.
+    let target = -std::f32::consts::PI * steer;
+    let goal =
+        (f64::from(current) + (f64::from(target) - f64::from(current)) * f64::from(weight)) as f32;
+    let delta = f64::from(goal) - f64::from(previous);
+    let candidate = if !(0. ..=0.95).contains(&dt) || delta.abs() < 0.005 {
+        goal
+    } else {
+        (f64::from(previous) + f64::from(delta as f32) * f64::from(dt)) as f32
+    };
+    let error = |yaw: f32| (f64::from(yaw) - f64::from(goal)).abs();
+    (error(candidate) < error(current)).then_some(candidate)
+}
+
 fn grade_grip(normal_y: f32) -> f32 {
     (1.0 + SLOPE_CUTOFF_30DEG * (normal_y - 1.0)).max(0.0)
 }
@@ -2518,7 +2554,10 @@ fn integrate_vehicle(
     let droops = v.spec.rest_droops();
     // 0x1005644a and 0x100cb016 use literal 19.6 even with Gravity_Scale.
     let static_load = 0.25 * v.spec.mass_kg * GRAVITY;
-    let ai_anti_roll = !v.is_player;
+    // 0x10064674 / 0x10064853 test controller +0x138, including
+    // scripted USER cars. Retain the parked-shell stabilization used
+    // by the position solver for unoccupied rows of cars.
+    let parked = !v.occupied && !v.is_player;
 
     let cg_world = v.position + v.rotation * v.spec.cg_local;
     let mut rot_mat = Mat3::from_quat(v.rotation);
@@ -2548,7 +2587,8 @@ fn integrate_vehicle(
 
     #[derive(Clone, Copy)]
     struct GroundedWheel {
-        r_local: Vec3,
+        velocity_arm: Vec3,
+        torque_arm: Vec3,
         f_grip_lat: f32,
         f_skid_lat: f32,
         normal_y: f32,
@@ -2639,10 +2679,16 @@ fn integrate_vehicle(
                     mount_local.y - r_wheel + travel,
                     mount_local.z,
                 );
-                let mut r_local = contact_local - v.spec.cg_local;
-                if ai_anti_roll {
-                    r_local.y = 0.0;
+                let contact_arm = contact_local - v.spec.cg_local;
+                let mut torque_arm = contact_arm;
+                if v.script_controlled || parked {
+                    torque_arm.y = 0.;
                 }
+                // 0x100cc8b2..0x100cc964 retains the height for slip,
+                // even during scripted USER control. Keep the projected
+                // velocity arm for NPC routes until the contact solver
+                // can reproduce the T09 convoy and T11 CHIP intercept.
+                let velocity_arm = if v.is_player { contact_arm } else { torque_arm };
 
                 // Exact DLL 0x100616ce / 0x100cc4ff (O1): oil slick swaps ONLY rear wheels (WHLB/WHRB)
                 // to surface `OL` (terr_sq.def: Friction=0.3, Rolling_Resistance=0.0) for 4.5 s,
@@ -2687,10 +2733,11 @@ fn integrate_vehicle(
                 // 0x100cca0c: the spring acts along local Y even at a ramp transition.
                 let f_p1_body = wheel_local_rot * Vec3::new(0.0, f_spring, f_drive_wheel);
                 force_pass1 += v.rotation * f_p1_body;
-                torque_pass1_body += r_local.cross(f_p1_body);
+                torque_pass1_body += torque_arm.cross(f_p1_body);
 
                 *gw_slot = Some(GroundedWheel {
-                    r_local,
+                    velocity_arm,
+                    torque_arm,
                     f_grip_lat,
                     f_skid_lat,
                     normal_y: contact.normal.y,
@@ -2885,7 +2932,7 @@ fn integrate_vehicle(
         let Some(gw) = gw_opt else {
             continue;
         };
-        let v_pt_body = vel_body_p2 + omega_body_p2.cross(gw.r_local);
+        let v_pt_body = vel_body_p2 + omega_body_p2.cross(gw.velocity_arm);
         let v_pt_wheel = gw.wheel_local_rot.inverse() * v_pt_body;
         let v_loc_x = v_pt_wheel.x;
         let v_loc_z = v_pt_wheel.z;
@@ -2920,7 +2967,7 @@ fn integrate_vehicle(
         // Guard against reversing small slip in one explicit solver step.
         // 0x100cce32 uses grip for the gain even during a skid.
         // The current latch limits the result, then the combined force.
-        let lever = gw.r_local.cross(gw.wheel_local_rot * Vec3::X);
+        let lever = gw.torque_arm.cross(gw.wheel_local_rot * Vec3::X);
         let inv_contact_mass = inv_mass + lever.dot(lever * inv_i_body);
         let damping = (gw.f_grip_lat * corner_k).min(0.25 / (dt * inv_contact_mass));
         let mut f_lat = (-damping * v_loc_x).clamp(-f_active_lat, f_active_lat);
@@ -2961,9 +3008,8 @@ fn integrate_vehicle(
         );
         let f_p2_body = gw.wheel_local_rot * f_p2_wheel;
         force_pass2 += q_p1 * f_p2_body;
-        // 0x10064853 flattens the active AI arm only. The player's
-        // full moment is applied even with all four wheels loaded.
-        torque_pass2_body += gw.r_local.cross(f_p2_body);
+        // Both torque passes use the same controller gate.
+        torque_pass2_body += gw.torque_arm.cross(f_p2_body);
     }
     // 0x10064490 uses the 3D speed and velocity in pass two, including
     // vertical motion and ticks without any wheel contact.
@@ -2977,27 +3023,16 @@ fn integrate_vehicle(
     v.velocity += (force_pass2 * inv_mass) * dt;
     v.angular_velocity = limit_spin(v.angular_velocity + alpha2_world * dt);
 
-    // Retail DLL 0x10064190: player yaw stabiliser when all 4 wheel skid latches (+0x19a) are set
-    // and speed > 8.1 m/s; linear in already-squared steer input with no reverse sign flip.
-    if v.is_player && v.wheel_skidding.iter().all(|&s| s) && spd_mag > 8.1 {
-        let t = ((spd_mag - 8.1) / (13.4 - 8.1)).clamp(0.0, 1.0);
-        let omega_body = rot_mat.transpose() * v.angular_velocity;
-        let w_target = -std::f32::consts::PI * steer_curved;
-        let w_goal = omega_body.y + (w_target - omega_body.y) * t;
-        // 0x1006430a: snap the final small error rather than integrating
-        // an imperceptible correction indefinitely.
-        let error = w_goal - prev_omega_body.y;
-        let w_new = if dt > 0.95 || error.abs() < 0.005 {
-            w_goal
-        } else {
-            prev_omega_body.y + error * dt
-        };
-        if (w_new - w_goal).abs() < (omega_body.y - w_goal).abs() {
-            v.angular_velocity = rot_mat * Vec3::new(omega_body.x, w_new, omega_body.z);
+    // 0x10101236 refreshes +0x3c in pass two before 0x10062ed5.
+    let new_speed = v.velocity.length();
+    if v.is_player && v.wheel_skidding.iter().all(|&s| s) {
+        let mut omega = rot_mat.transpose() * v.angular_velocity;
+        if let Some(yaw) = skid_yaw(new_speed, steer_curved, prev_omega_body.y, omega.y, dt) {
+            omega.y = yaw;
+            v.angular_velocity = rot_mat * omega;
         }
     }
 
-    let new_speed = v.velocity.length();
     if corner_hit && new_speed > 2.0 && new_speed > prev_speed {
         v.velocity = v.velocity.normalize() * (prev_speed * 0.8);
     }
@@ -5044,7 +5079,7 @@ mod tests {
         }
         println!("peak height step {max_step} plane error {max_error} speed drop {max_drop}");
         assert!(max_step < 0.11 && max_error < 0.0001 && max_drop < 0.9);
-        assert!((speed - 11.760683).abs() < 0.0001);
+        assert!((speed - 11.760111).abs() < 0.0001);
     }
 
     #[test]

@@ -478,22 +478,26 @@ impl WeaponSlot {
     // 0x100b61a0 and 0x100b6140 validate the tracked actor independently
     // of the selected weapon. The range test ignores height.
     pub(crate) fn valid_target(shooter: &VehicleState, target: &VehicleState) -> bool {
-        let offset = target.position - shooter.position;
         shooter.id != target.id
             && target.seeker_powered()
-            && offset.x * offset.x + offset.z * offset.z < 300.0 * 300.0
+            && Self::in_tracking_range(shooter, target.position)
+    }
+
+    pub(crate) fn in_tracking_range(shooter: &VehicleState, position: Vec3) -> bool {
+        let offset = position - shooter.position;
+        offset.x * offset.x + offset.z * offset.z < 300.0 * 300.0
     }
 
     pub(crate) fn can_lock(&self, shooter: &VehicleState, target: &VehicleState) -> bool {
+        Self::valid_target(shooter, target) && self.seeker_aligned(shooter, target)
+    }
+
+    pub(crate) fn seeker_aligned(&self, shooter: &VehicleState, target: &VehicleState) -> bool {
         let Some((class, rear)) = self.seeker() else {
             return false;
         };
         // 0x100b64e8 -> 0x101cc320 tests the selected slot's ammo.
-        if self.ammo == 0
-            || !shooter.seeker_powered()
-            || !Self::valid_target(shooter, target)
-            || target.threats.radar_cloak_timer > 0.0
-        {
+        if self.ammo == 0 || !shooter.seeker_powered() || target.threats.radar_cloak_timer > 0.0 {
             return false;
         }
         let offset = target.position - shooter.position;
@@ -1835,34 +1839,47 @@ pub(crate) fn guide_missile(
     if target_point.is_none() {
         shot.target_vehicle_id = None;
     }
-    // Flare IRMS 0x101ac4f1 and chaff RDMS 0x101a2901 both register
-    // 150 m fields (0x1019224a / 0x101a215f). The -0.3 dot test uses
-    // the target-to-decoy offset divided by missile-to-decoy distance.
-    let decoy = decoys
-        .iter()
-        .filter(|d| d.is_flare == (shot.class == WeaponClass::IrMissile))
-        .filter_map(|d| {
-            let offset = d.position - shot.position;
-            let d2 = offset.length_squared();
-            if d2 > 150.0 * 150.0 {
-                return None;
-            }
-            let dot = if let Some(point) = target_point {
-                dir.dot(d.position - point) / d2.sqrt().max(0.001)
-            } else {
-                // With no previous target the DLL skips the square root.
-                dir.dot(offset) / d2.max(0.001)
-            };
-            (d2 < 64.0 || dot >= -0.3).then_some((d2, d.position))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    let mut beacon = None;
-    let aim = if let Some((d2, position)) = decoy {
-        shot.target_vehicle_id = None;
-        if d2 < 64.0 {
-            return true;
+    // +0x1b4 is a retained object reference (0x101aeba0), independent
+    // of the field radius. Invalid references are released at 0x101ad37e.
+    let flare = shot.class == WeaponClass::IrMissile;
+    let mut redirect = shot
+        .flight
+        .decoy
+        .and_then(|id| decoys.iter().find(|d| d.id == id && d.is_flare == flare));
+    // Process matching callbacks in deployment order. Each subsequent
+    // callback reads the target installed by the preceding one.
+    for d in decoys.iter().filter(|d| d.is_flare == flare) {
+        let offset = d.position - shot.position;
+        let d2 = offset.length_squared();
+        if d2 > 150. * 150. {
+            continue;
         }
-        Some(position)
+        let scaled = if let Some(point) = redirect.map(|r| r.position).or(target_point) {
+            // 0x101ac644..66d / 0x101a2a54..7d: same field only tests proximity.
+            if d2 < 64. {
+                return true;
+            }
+            if redirect.is_some_and(|r| r.id == d.id) {
+                continue;
+            }
+            (d.position - point) * d2.sqrt().recip()
+        } else {
+            // 0x101ac676 / 0x101a2a86 skip BOTH proximity and sqrt.
+            // A coincident null-target scan produces an unordered dot.
+            if d2 == 0. {
+                continue;
+            }
+            offset * d2.recip()
+        };
+        if dir.dot(scaled) >= -0.3 {
+            redirect = Some(d);
+        }
+    }
+    shot.flight.decoy = redirect.map(|d| d.id);
+    let mut beacon = None;
+    let aim = if let Some(d) = redirect {
+        shot.target_vehicle_id = None;
+        Some(d.position)
     } else {
         // 0x101b641e..0x101b65e2 distinguishes the AFXM object from
         // its host. Only an existing field lock can trigger proximity,

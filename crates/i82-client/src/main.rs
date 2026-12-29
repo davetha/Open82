@@ -597,6 +597,11 @@ mod native {
 
                 let snap = active_sim.session.hud_snapshot();
                 let beacon_dist = mission_beacon_dist_m(&active_sim.session);
+                let mission_notification = active_sim
+                    .session
+                    .mission_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.notification_text().map(ToOwned::to_owned));
                 world.insert_resource(HudState {
                     snapshot: snap,
                     cam_mode: active_sim.cam_mode,
@@ -612,6 +617,7 @@ mod native {
                     target_internal_frac: 1.0,
                     target_armor_frac: 1.0,
                     mission_beacon_dist_m: beacon_dist,
+                    mission_notification,
                     is_scripted_mission: active_sim.session.mission_runtime.is_some()
                         && active_sim.session.mode_runtime.mode != GameMode::Race,
                 });

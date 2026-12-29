@@ -83,6 +83,14 @@ pub struct PlayerCommand {
     pub toggle_exit_enter: bool,
 }
 
+/// Actor references accepted by the extended target validator. Driver
+/// IDs are simulation IDs. A trout base is distinct from its movable flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingTarget {
+    Driver(u32),
+    TroutBase(i32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RadarBlipKind {
     Enemy,
@@ -154,6 +162,7 @@ pub struct HudSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct CountermeasureDecoy {
+    id: u64,
     pub position: Vec3,
     pub velocity: Vec3,
     pub is_flare: bool,
@@ -179,6 +188,7 @@ impl CountermeasureDecoy {
             position,
             velocity,
             is_flare,
+            id: 0,
             ttl,
             acceleration,
             chaff_age: 0.,
@@ -319,6 +329,7 @@ pub struct SimSession {
     pub vehicle_weapons: Vec<Vec<WeaponSlot>>,
     pub vehicle_specials: Vec<Vec<WeaponSlot>>,
     pub decoys: Vec<CountermeasureDecoy>,
+    next_decoy_id: u64,
     effects_rng: u32,
     spawn_rng: u32,
     ai_gun_rng: u32,
@@ -958,6 +969,7 @@ impl SimSession {
             vehicle_weapons,
             vehicle_specials,
             decoys: Vec::new(),
+            next_decoy_id: 1,
             effects_rng: vehicle::RETAIL_SEED,
             spawn_rng: 1,
             ai_gun_rng: 1,
@@ -1815,6 +1827,8 @@ impl SimSession {
         if !is_flare {
             decoy.step(0., &self.world, self.wind);
         }
+        decoy.id = self.next_decoy_id;
+        self.next_decoy_id += 1;
         self.decoys.push(decoy);
         self.events.push(SimEvent::CountermeasureDeployed {
             vehicle_id,
@@ -3439,6 +3453,32 @@ impl SimSession {
                     }
                     _ => ai::combat_target(veh, &vehicles_snapshot, &self.mode_runtime),
                 };
+                // setAgg changes the tactic row, not gun accuracy or damage.
+                // Apply only to direct attack orders with a known profile.
+                veh.bot_tactic = match (order, bot_targets[vi], &self.mission_runtime) {
+                    (Some((ActorOrder::Attack(_), _)), Some(enemy), Some(rt))
+                        if veh.spec.locomotion == ChassisLocomotion::Wheeled =>
+                    {
+                        rt.actor_aggression(
+                            veh.mission_driver.as_deref().unwrap_or(&veh.driver_name),
+                        )
+                        .or_else(|| {
+                            veh.mission_car
+                                .as_deref()
+                                .and_then(|name| rt.actor_aggression(name))
+                        })
+                        .and_then(|profile| {
+                            ai::attack_tactic(
+                                veh,
+                                enemy,
+                                profile,
+                                self.sim_time,
+                                &mut self.ai_gun_rng,
+                            )
+                        })
+                    }
+                    _ => None,
+                };
                 if matches!(order, Some((ActorOrder::Sit, _))) {
                     bot_inputs[vi] = VehicleInput {
                         brake: 1.0,
@@ -3466,7 +3506,17 @@ impl SimSession {
                         }
                         Some((ActorOrder::Guard(pos), _)) => (Some(*pos), false),
                         Some((ActorOrder::Attack(_), _)) => {
-                            (bot_targets[vi].map(|v| v.position), true)
+                            let mut goal = bot_targets[vi].map(|v| v.position);
+                            if let Some(tactic) = veh.bot_tactic {
+                                if tactic.kind == ai::Tactic::Flee {
+                                    // Approximate the escape waypoint in the existing path planner.
+                                    goal = goal.map(|p| veh.position + (veh.position - p));
+                                }
+                                if !tactic.track {
+                                    bot_targets[vi] = None;
+                                }
+                            }
+                            (goal, true)
                         }
                         Some((
                             ActorOrder::Follow(name),
@@ -3506,7 +3556,7 @@ impl SimSession {
                             goal.0 = Some(waypoint);
                         }
                         ai::refresh_bot_nav_path(veh, goal.0, &self.world, dt);
-                        let tactical = self.mission_runtime.is_none()
+                        let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
                             && veh.spec.locomotion == ChassisLocomotion::Wheeled;
                         bot_inputs[vi] = ai::plan_drive(
                             veh,
@@ -3541,13 +3591,12 @@ impl SimSession {
                     && self.vehicles[vi].is_active()
                     && !self.remote_vehicle_ids.contains(&vid)
                 {
-                    let shooter = &vehicles_snapshot[vi];
                     let nearest_enemy = bot_targets[vi];
 
                     let seeker = nearest_enemy.and_then(|enemy| {
                         self.vehicle_weapons[vi]
                             .iter()
-                            .find(|slot| slot.can_lock(shooter, enemy))
+                            .find(|slot| self.bot_can_lock(vi, slot, enemy))
                             .map(|slot| slot.class)
                     });
                     let bot = &mut self.vehicles[vi];
@@ -4298,6 +4347,80 @@ impl SimSession {
         #[cfg(test)]
         mission::wave75::trace_events(self);
         self.events.clone()
+    }
+
+    /// Resolve the extended 0x100b6310 query used by the HUD and seekers.
+    /// Ordinary target cycling and maintenance call 0x100b61a0 directly.
+    pub fn tracking_target_position(
+        &self,
+        shooter_id: u32,
+        target: TrackingTarget,
+    ) -> Option<Vec3> {
+        let vi = self
+            .vehicles
+            .iter()
+            .position(|v| v.id == shooter_id && v.occupied && v.is_active())?;
+        let shooter = &self.vehicles[vi];
+        let online = self.local_peer_id.is_some();
+        let position = match target {
+            TrackingTarget::TroutBase(team)
+                if online && self.mode_runtime.mode == GameMode::CaptureTheTrout =>
+            {
+                self.mode_runtime
+                    .trouts
+                    .iter()
+                    .find(|t| t.team == team)?
+                    .home_pos
+            }
+            TrackingTarget::Driver(id) if id != shooter_id => {
+                if let Some(car) = self.vehicles.iter().find(|v| v.id == id && v.occupied) {
+                    return self.valid_driver_target(vi, car).then_some(car.position);
+                }
+                if !online || self.mode_runtime.mode != GameMode::HotPotato {
+                    return None;
+                }
+                if self.player_control == ControlMode::OnFoot && self.vehicles.first()?.id == id {
+                    (self.pedestrian.health > 0.).then_some(self.pedestrian.position)?
+                } else {
+                    self.remote_pedestrians
+                        .iter()
+                        .find(|p| p.peer_id == id)?
+                        .position
+                }
+            }
+            _ => return None,
+        };
+        WeaponSlot::in_tracking_range(shooter, position).then_some(position)
+    }
+
+    fn valid_driver_target(&self, vi: usize, target: &VehicleState) -> bool {
+        let shooter = &self.vehicles[vi];
+        if shooter.id == target.id || !target.occupied || !target.is_active() {
+            return false;
+        }
+        // 0x100b6212..0x100b62a3 compares against USER, not the target.
+        // +0x38 is the parallel mount table (0x101cbdd8). The index
+        // is the boolean result of comparing the selected word to 26.
+        let local_team = self
+            .player_vehicle_index()
+            .map(|i| self.vehicles[i].team)
+            .or(self.pedestrian.driver_team);
+        let selected = if shooter.is_player {
+            self.selected_weapon
+        } else {
+            0
+        };
+        let has_mount = self
+            .vehicle_weapons
+            .get(vi)
+            .and_then(|slots| slots.get(usize::from(selected == 26)))
+            .is_some_and(|slot| !slot.mount.is_empty());
+        (local_team.is_some_and(|team| shooter.team != team) && has_mount)
+            || WeaponSlot::valid_target(shooter, target)
+    }
+
+    fn bot_can_lock(&self, vi: usize, slot: &WeaponSlot, enemy: &VehicleState) -> bool {
+        self.valid_driver_target(vi, enemy) && slot.seeker_aligned(&self.vehicles[vi], enemy)
     }
 
     /// Retail DLL 0x100c6750 (F3 Target View): auto-acquire nearest living enemy if no valid target is selected.
@@ -5092,12 +5215,10 @@ fn load_mission_runtime(
     let slc_bytes = vfs.read_bytes(&slc_name).ok()?;
     let script = i82_formats::slc::SlcScript::parse(&slc_bytes).ok()?;
     let obx_name = format!("{stem}.obx");
-    let objectives = vfs
-        .read_bytes(&obx_name)
-        .ok()
-        .map(|b| i82_formats::slc::ObxObjectives::parse(&decode_i82_text(&b)))
-        .unwrap_or_default();
-    let mut runtime = MissionRuntime::new(script, objectives);
+    let mut runtime = MissionRuntime::new(script, Default::default());
+    if let Ok(bytes) = vfs.read_bytes(&obx_name) {
+        runtime.load_objective_rows(&decode_i82_text(&bytes));
+    }
     runtime.bind_arena(&stem, msa, vfs, catalog);
     Some(runtime)
 }

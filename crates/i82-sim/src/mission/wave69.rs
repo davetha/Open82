@@ -112,8 +112,8 @@ fn wave69_t11_survivor_killed() {
             assert_eq!(rt.globals[26], 7);
             assert_eq!(rt.completed_objectives, BTreeSet::from([1]));
             assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
-            let quip = rt.objectives.failure_quip.as_deref().unwrap();
-            assert!(!quip.is_empty());
+            // T11 PC 4948 selects OBX row 2.
+            let quip = "You see, the point was to capture the guy.";
             assert!(events.iter().any(
                 |e| matches!(e, SimEvent::MissionResult { succeeded: false, quip: Some(q) } if q == quip)
             ));

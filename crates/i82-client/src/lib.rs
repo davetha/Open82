@@ -2929,6 +2929,11 @@ pub fn setup_initial_scene(
         active_sim.keybindings = launch.0.initial_keybindings.clone();
         let hud_snap = active_sim.session.hud_snapshot();
         let beacon_dist = mission_beacon_dist_m(&active_sim.session);
+        let mission_notification = active_sim
+            .session
+            .mission_runtime
+            .as_ref()
+            .and_then(|rt| rt.notification_text().map(ToOwned::to_owned));
         commands.insert_resource(HudState {
             snapshot: hud_snap,
             cam_mode: active_sim.cam_mode,
@@ -2944,6 +2949,7 @@ pub fn setup_initial_scene(
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: beacon_dist,
+            mission_notification,
             is_scripted_mission: active_sim.session.mission_runtime.is_some()
                 && active_sim.session.mode_runtime.mode != GameMode::Race,
         });
@@ -4987,8 +4993,17 @@ pub fn step_simulation_system(
             .as_deref()
             .map_or(1.0, |b| b.volume_scale(ambient_wav));
         let ambient_vol_mixed = (ambient_vol * amb_mix).clamp(0.0, 1.0);
+        let (music_track_opt, mission_music_paused) = resolve_mission_music_state(
+            sim_res.session.world.music_track,
+            sim_res
+                .session
+                .mission_runtime
+                .as_ref()
+                .map(|rt| &rt.presentation),
+        );
+        let music_track_val = music_track_opt.unwrap_or(0);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"muted\":{muted}}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"muted\":{muted}}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
@@ -5159,12 +5174,21 @@ pub fn step_simulation_system(
             sticky_vol,
             &mut sticky_sinks,
         );
+        let (effective_music_track, mission_music_paused) = resolve_mission_music_state(
+            sim_res.session.world.music_track,
+            sim_res
+                .session
+                .mission_runtime
+                .as_ref()
+                .map(|rt| &rt.presentation),
+        );
+        bank.music_paused = mission_music_paused;
         ensure_level_music(
             &mut commands,
             bank,
             vfs.provider.as_ref(),
             assets,
-            sim_res.session.world.music_track,
+            effective_music_track,
             &mut music_sinks,
         );
         play_sim_events_audio(
@@ -5380,6 +5404,11 @@ pub fn step_simulation_system(
         sim_res.session.local_peer_id,
     );
     let beacon_dist = mission_beacon_dist_m(&sim_res.session);
+    let mission_notification = sim_res
+        .session
+        .mission_runtime
+        .as_ref()
+        .and_then(|rt| rt.notification_text().map(ToOwned::to_owned));
     let is_scripted_mission = sim_res.session.mission_runtime.is_some()
         && sim_res.session.mode_runtime.mode != GameMode::Race;
     if let Some(mut hud) = hud_state {
@@ -5393,6 +5422,7 @@ pub fn step_simulation_system(
         hud.show_wireframe_map = sim_res.show_wireframe_map;
         hud.mp_status = sim_res.mp_status.clone();
         hud.mission_beacon_dist_m = beacon_dist;
+        hud.mission_notification = mission_notification;
         hud.is_scripted_mission = is_scripted_mission;
     } else {
         commands.insert_resource(HudState {
@@ -5410,6 +5440,7 @@ pub fn step_simulation_system(
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: beacon_dist,
+            mission_notification,
             is_scripted_mission,
         });
     }
@@ -8832,6 +8863,34 @@ pub fn sync_remote_pedestrians_system(
     }
 }
 
+pub fn resolve_camera_fov_rad(in_interior: bool, mission_fov_degrees: Option<f32>) -> f32 {
+    if let Some(deg) = mission_fov_degrees
+        && deg.is_finite()
+    {
+        return deg.clamp(20.0, 120.0).to_radians();
+    }
+    if in_interior {
+        75.0_f32.to_radians()
+    } else {
+        65.0_f32.to_radians()
+    }
+}
+
+pub fn resolve_mission_music_state(
+    world_music_track: Option<u32>,
+    presentation: Option<&i82_sim::mission::MissionPresentation>,
+) -> (Option<u32>, bool) {
+    let Some(pres) = presentation else {
+        return (world_music_track, false);
+    };
+    let track = pres
+        .music_track
+        .and_then(|t| u32::try_from(t).ok())
+        .filter(|&t| (2..=11).contains(&t))
+        .or(world_music_track);
+    (track, pres.music_paused)
+}
+
 pub fn camera_controller_system(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -8847,12 +8906,20 @@ pub fn camera_controller_system(
     let in_interior = active_sim.as_ref().is_some_and(|s| {
         s.cam_mode == CameraMode::Interior && s.session.player_control != ControlMode::OnFoot
     });
-    if let Projection::Perspective(ref mut persp) = *proj {
-        let (target_near, target_fov) = if in_interior {
-            (0.05_f32, 75.0_f32.to_radians())
+    let mission_fov_degrees = active_sim.as_ref().and_then(|s| {
+        if s.cam_mode == CameraMode::FreeCam {
+            None
         } else {
-            (0.2_f32, 65.0_f32.to_radians())
-        };
+            s.session
+                .mission_runtime
+                .as_ref()
+                .filter(|rt| rt.is_scripted_camera_active())
+                .and_then(|rt| rt.presentation.camera_fov_degrees)
+        }
+    });
+    if let Projection::Perspective(ref mut persp) = *proj {
+        let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
+        let target_fov = resolve_camera_fov_rad(in_interior, mission_fov_degrees);
         if (persp.near - target_near).abs() > 1e-4 {
             persp.near = target_near;
         }
@@ -9336,6 +9403,11 @@ pub fn process_pending_reload(
             }
             let snap = new_sim.session.hud_snapshot();
             let beacon_dist = mission_beacon_dist_m(&new_sim.session);
+            let mission_notification = new_sim
+                .session
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.notification_text().map(ToOwned::to_owned));
             commands.insert_resource(art);
             commands.insert_resource(HudState {
                 snapshot: snap,
@@ -9352,6 +9424,7 @@ pub fn process_pending_reload(
                 target_internal_frac: 1.0,
                 target_armor_frac: 1.0,
                 mission_beacon_dist_m: beacon_dist,
+                mission_notification,
                 is_scripted_mission: new_sim.session.mission_runtime.is_some()
                     && new_sim.session.mode_runtime.mode != GameMode::Race,
             });
@@ -15708,6 +15781,35 @@ Vehicle_Data {
         assert_eq!(
             cockpit_arrow_direction(origin, right, fwd, Vec3::new(0.3, 0.0, 0.3)),
             0
+        );
+    }
+
+    #[test]
+    fn wave124_mission_presentation_fov_and_music_resolution() {
+        assert!((resolve_camera_fov_rad(false, None) - 65.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(true, None) - 75.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(false, Some(45.0)) - 45.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(false, Some(5.0)) - 20.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(false, Some(180.0)) - 120.0_f32.to_radians()).abs() < 1e-5);
+        assert!(
+            (resolve_camera_fov_rad(false, Some(f32::NAN)) - 65.0_f32.to_radians()).abs() < 1e-5
+        );
+
+        let mut pres = i82_sim::mission::MissionPresentation::default();
+        assert_eq!(
+            resolve_mission_music_state(Some(5), Some(&pres)),
+            (Some(5), false)
+        );
+        pres.music_track = Some(9);
+        pres.music_paused = true;
+        assert_eq!(
+            resolve_mission_music_state(Some(5), Some(&pres)),
+            (Some(9), true)
+        );
+        pres.music_track = Some(99);
+        assert_eq!(
+            resolve_mission_music_state(Some(5), Some(&pres)),
+            (Some(5), true)
         );
     }
 }

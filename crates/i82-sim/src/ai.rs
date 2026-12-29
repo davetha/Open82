@@ -640,9 +640,134 @@ fn drop_trigger(
 }
 
 // 0x1020ec40 is the CRT generator, independent of the effect register.
-fn gun_draw(state: &mut u32) -> u32 {
+fn crt_draw(state: &mut u32) -> u32 {
     *state = state.wrapping_mul(214013).wrapping_add(2531011);
-    ((*state >> 16) & 0x7fff) % 1000
+    (*state >> 16) & 0x7fff
+}
+
+fn gun_draw(state: &mut u32) -> u32 {
+    crt_draw(state) % 1000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tactic {
+    MinMax,
+    Ram,
+    Brave,
+    Gunner,
+    Flee,
+    Mesh,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttackTactic {
+    target: u32,
+    profile: usize,
+    until: f32,
+    pub(crate) kind: Tactic,
+    pub(crate) track: bool,
+}
+
+// 0x100250c0 sums each row. 0x10025486 draws modulo that sum and
+// 0x100252f0 advances past equal weights. The two trailing zero entries
+// of TERRAIN_ATTACK are omitted.
+fn choose_tactic(profile: usize, mesh: bool, previous: Option<Tactic>, rng: &mut u32) -> Tactic {
+    use Tactic::*;
+    const TERRAIN: [[u32; 5]; 5] = [
+        [9, 4, 9, 1, 1],
+        [8, 2, 5, 2, 1],
+        [7, 1, 3, 3, 1],
+        [6, 0, 2, 4, 2],
+        [5, 0, 1, 5, 2],
+    ];
+    let (kinds, weights) = match previous {
+        None | Some(Mesh) if mesh => (
+            [Mesh, Ram, Brave, Gunner, Flee],
+            [59 - 10 * profile as u32, 0, 0, 1, 0],
+        ),
+        None | Some(Mesh) => ([MinMax, Ram, Brave, Gunner, Flee], TERRAIN[profile]),
+        Some(kind) => {
+            // Time-up rows 0x1024723c, 0x102495cc, 0x1024a794,
+            // 0x1024b95c and 0x1025007c share the first four weights.
+            let [ram, brave, gunner, flee] = [
+                [1, 2, 3, 1],
+                [2, 2, 2, 2],
+                [1, 1, 2, 3],
+                [0, 1, 1, 4],
+                [0, 0, 1, 5],
+            ][profile];
+            let min_max = match kind {
+                Ram => [3, 2, 2, 3, 3],
+                Brave | Flee => [2, 3, 4, 3, 3],
+                Gunner => [4, 4, 4, 4, 5],
+                MinMax => [1, 1, 1, 1, 2],
+                Mesh => unreachable!(),
+            }[profile];
+            // The sixth entry is tested separately below.
+            (
+                [Ram, Brave, Gunner, Flee, MinMax],
+                [ram, brave, gunner, flee, min_max],
+            )
+        }
+    };
+    let mut mesh_weight = if matches!(previous, None | Some(Mesh)) {
+        0
+    } else {
+        [25, 20, 15, 10, 10][profile]
+    };
+    loop {
+        let mut roll = crt_draw(rng) % (weights.iter().sum::<u32>() + mesh_weight);
+        let mut chosen = Mesh;
+        for (kind, weight) in kinds.into_iter().zip(&weights) {
+            if roll < *weight {
+                chosen = kind;
+                break;
+            }
+            roll -= *weight;
+        }
+        // 0x100254da discards a rejected entry and draws again.
+        // The mesh-only test is 0x1001ff80.
+        if chosen != Mesh || mesh {
+            return chosen;
+        }
+        mesh_weight = 0;
+    }
+}
+
+pub(crate) fn attack_tactic(
+    bot: &VehicleState,
+    enemy: &VehicleState,
+    profile: i32,
+    now: f32,
+    rng: &mut u32,
+) -> Option<AttackTactic> {
+    let profile = usize::try_from(profile).ok().filter(|&p| p < 5)?;
+    let current = bot
+        .bot_tactic
+        .filter(|t| t.target == enemy.id && t.profile == profile);
+    if current.is_some_and(|t| now <= t.until) {
+        return current;
+    }
+    let mesh = bot.prev_wheel_on_prop.iter().any(|&b| b);
+    let kind = choose_tactic(profile, mesh, current.map(|t| t.kind), rng);
+    // 0x10022626..0x100226bc clears +0x15c unless profile > rand()%4.
+    // The other vehicle tactics install the target unconditionally.
+    let track = kind != Tactic::Flee || profile as u32 > crt_draw(rng) % 4;
+    let duration = match kind {
+        Tactic::MinMax => 16.,
+        Tactic::Ram => 7.,
+        Tactic::Brave => 8. + (crt_draw(rng) % 16) as f32,
+        Tactic::Gunner => 12. + (crt_draw(rng) % 12) as f32,
+        Tactic::Flee => 0.5,
+        Tactic::Mesh => 14. + (crt_draw(rng) % 4) as f32,
+    };
+    Some(AttackTactic {
+        target: enemy.id,
+        profile,
+        until: now + duration,
+        kind,
+        track,
+    })
 }
 
 // 0x101c8df0 computes the time of closest approach along the actual
@@ -853,7 +978,7 @@ impl SimSession {
             // 0x101c29a0..2a46 checks complete lock, with no second
             // AI difficulty range gate. Keep the launch clearance check.
             let slot_locked =
-                locked && bot.bot_seeker == Some(slot.class) && slot.can_lock(bot, enemy);
+                locked && bot.bot_seeker == Some(slot.class) && self.bot_can_lock(vi, slot, enemy);
             if slot.class.requires_lock() && !slot_locked {
                 continue;
             }

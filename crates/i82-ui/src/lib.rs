@@ -452,6 +452,7 @@ pub struct HudState {
     pub target_internal_frac: f32,
     pub target_armor_frac: f32,
     pub mission_beacon_dist_m: Option<f32>,
+    pub mission_notification: Option<String>,
     pub is_scripted_mission: bool,
 }
 
@@ -3086,6 +3087,7 @@ fn update_driving_hud_panels_and_bars(
                 **text = snap
                     .nearby_car_prompt
                     .as_deref()
+                    .or(state.mission_notification.as_deref())
                     .map(sanitize_hud_ascii)
                     .unwrap_or_default();
             }
@@ -3963,6 +3965,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: false,
         });
 
@@ -4085,6 +4088,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: false,
         });
         app.update();
@@ -4246,6 +4250,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: false,
         });
 
@@ -4321,18 +4326,22 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: Some(214.6),
+            mission_notification: Some("Proceed to Checkpoint 1 — stay alert".to_string()),
             is_scripted_mission: true,
         });
         app.update();
         let world = app.world_mut();
         let mut mode_sub = None;
         let mut feed_top = None;
+        let mut prompt_banner = None;
         let mut q = world.query::<(&HudTextRole, &Text)>();
         for (role, txt) in q.iter(world) {
             if *role == HudTextRole::ModeSub {
                 mode_sub = Some(txt.0.clone());
             } else if *role == HudTextRole::FeedTop {
                 feed_top = Some(txt.0.clone());
+            } else if *role == HudTextRole::PromptBanner {
+                prompt_banner = Some(txt.0.clone());
             }
         }
         assert_eq!(
@@ -4343,6 +4352,11 @@ mod tests {
             feed_top.as_deref(),
             Some(""),
             "Wave 61B: FeedTop must not duplicate active mission_objective"
+        );
+        assert_eq!(
+            prompt_banner.as_deref(),
+            Some("Proceed to Checkpoint 1 - stay alert"),
+            "Wave 124B: PromptBanner must display sanitized mission_notification when no car prompt is active"
         );
     }
 
@@ -4373,6 +4387,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: true,
         });
         app.update();
@@ -4526,6 +4541,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: true,
         });
         app.update();
@@ -4631,6 +4647,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: false,
         });
         app.update();
@@ -4764,6 +4781,7 @@ mod tests {
             target_internal_frac: 1.0,
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
+            mission_notification: None,
             is_scripted_mission: false,
         });
         app.update();
