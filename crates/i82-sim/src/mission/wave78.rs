@@ -4551,3 +4551,393 @@ fn wave106_ram() {
         println!("DAMAGE blades {mount} {}", result.2);
     }
 }
+
+fn wave107_session() -> crate::SimSession {
+    let mut sim = parked_session();
+    sim.mission_runtime = None;
+    sim.vehicles[0] = wave103_roster().remove(0);
+    sim.player_control = ControlMode::InVehicle(1);
+    sim.vehicle_weapons[0] = vec![WeaponSlot::from_wdf(&Default::default(), "Top1")];
+    sim.vehicle_specials[0] = vec![WeaponSlot::from_wdf(&Default::default(), "Special1")];
+    sim
+}
+
+#[test]
+fn wave107_controller() {
+    use crate::vehicle::{RETAIL_SEED, VehicleInput};
+    let mut cars = wave103_roster();
+    let mut rng = RETAIL_SEED;
+    for car in &mut cars[..3] {
+        car.init_controller(&mut rng);
+        car.threats.paint_control_timer = 8.;
+    }
+    assert_eq!(rng, 0xbb7a_7eb3);
+    let bank = VehicleInput {
+        throttle: 0.75,
+        brake: 0.25,
+        fire: true,
+        use_special: true,
+        handbrake: true,
+        ..Default::default()
+    };
+    for (index, offset) in [(0, 0.), (1, -6941. / 40000.), (2, 1961. / 40000.)] {
+        let mut input = bank;
+        cars[index].steer_painted(&mut input, FIXED_DT, &mut rng);
+        assert_eq!(input.steer, offset);
+        assert_eq!(input.steer_is_analog, index != 0);
+        assert_eq!((input.throttle, input.brake), (0.75, 0.25));
+        assert!(input.handbrake && input.fire && input.use_special);
+        println!(
+            "DAMAGE w107 steer {index} {:08x} {rng:08x}",
+            input.steer.to_bits()
+        );
+    }
+    let hold_rng = rng;
+    for (i, sign) in [(1, -1.), (2, 1.)] {
+        let mut input = VehicleInput {
+            steer: sign,
+            ..bank
+        };
+        cars[i].steer_painted(&mut input, 0.4, &mut rng);
+        assert_eq!(input.steer, sign);
+        cars[i].threats.paint_control_timer = 0.;
+        cars[i].steer_painted(&mut input, 1., &mut rng);
+        assert_eq!(rng, hold_rng);
+    }
+    cars[1].threats.paint_control_timer = 8.;
+    for tick in 1..=34 {
+        let mut input = bank;
+        cars[1].steer_painted(&mut input, FIXED_DT, &mut rng);
+        assert_eq!(
+            input.steer,
+            if tick < 34 {
+                -23118. / 40000.
+            } else {
+                -4599. / 40000.
+            }
+        );
+        if [1, 33, 34].contains(&tick) {
+            println!(
+                "DAMAGE w107 hold {tick} {:08x} {rng:08x}",
+                input.steer.to_bits()
+            );
+        }
+    }
+
+    // Run identical host bot plans with and without paint.
+    let mut axes = [0.; 2];
+    for (i, painted) in [false, true].into_iter().enumerate() {
+        let mut sim = wave107_session();
+        sim.set_local_peer_id(Some(42));
+        sim.set_mp_ai_config(1, 1, true, &i82_vfs::MemoryOverlayProvider::new());
+        sim.vehicles[1].position = sim.vehicles[0].position - Vec3::Z * 40.;
+        if painted {
+            for car in &mut sim.vehicles {
+                car.threats.paint_control_timer = 8.;
+            }
+        }
+        let cmd = PlayerCommand {
+            vehicle: VehicleInput {
+                steer: 0.75,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        sim.step(FIXED_DT, &cmd);
+        assert_eq!(sim.vehicles[0].contact_sample.input.steer, 0.75);
+        axes[i] = sim.vehicles[1].contact_sample.input.steer;
+    }
+    assert_eq!(axes[1], (axes[0] - 32435. / 40000.).clamp(-1., 1.));
+    assert_ne!(axes[0], axes[1]);
+    println!("MISSION w107 bot {:08x?}", axes.map(f32::to_bits));
+}
+
+#[test]
+fn wave107_regeneration() {
+    use crate::world::{RegenPad, SpawnPoint};
+    let spawn = Vec3::new(150., 0., 170.);
+    for pedestrian in [false, true] {
+        let mut sim = wave107_session();
+        sim.set_local_peer_id(Some(42));
+        if pedestrian {
+            deck(&mut sim.world, spawn + Vec3::Y, Quat::from_rotation_x(0.1));
+        }
+        sim.world.spawn_points = vec![SpawnPoint {
+            position: spawn,
+            rotation: Quat::IDENTITY,
+            team: 0,
+        }];
+        let car = &mut sim.vehicles[0];
+        car.armor = 50.;
+        car.internal = 100.;
+        car.internal_damage = crate::vehicle::InternalDamage {
+            engine: 0.25,
+            transmission: 0.5,
+            suspension: 0.75,
+            brakes: 1.,
+        };
+        car.wheel_blown = [true; 4];
+        car.threats.fire_timer = 4.;
+        car.threats.paint_control_timer = 8.;
+        car.threats.paint_blind_timer = 10.;
+        car.threats.magma_beacon_timer = 7.;
+        car.threats.stall_timer = 7.;
+        car.chip_ages.push(0.);
+        sim.vehicle_weapons[0][0].ammo = 0;
+        sim.vehicle_specials[0][0].ammo = 0;
+        sim.pedestrian.max_health = 137.;
+        sim.pedestrian.health = 21.;
+        if pedestrian {
+            sim.player_control = ControlMode::OnFoot;
+            car.occupied = false;
+            car.is_player = false;
+        }
+        let position = sim.player_position() + Vec3::Y;
+        sim.world.regen_pads.push(RegenPad {
+            position,
+            radius: 2.,
+        });
+        let cmd = PlayerCommand::default();
+        let events = sim.step(FIXED_DT, &cmd);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::GateSound { sound, .. } if sound == "regen.wav"))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RegenPed { .. })),
+            pedestrian
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RegenCar { .. }))
+        );
+        let before = sim.vehicles[0].armor;
+        for tick in 1..=123 {
+            let events = sim.step(FIXED_DT, &cmd);
+            let car = &sim.vehicles[0];
+            let cue = events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RegenCar { .. }));
+            assert_eq!(cue, !pedestrian && tick == 33);
+            if tick < 123 {
+                assert!(!car.is_active());
+                assert_eq!(car.mission_hidden, pedestrian || tick >= 65);
+                assert_eq!(
+                    (car.armor, car.internal, sim.pedestrian.health),
+                    (before, 100., 21.)
+                );
+                assert!(car.wheel_blown[0] && car.threats.fire_timer > 0.);
+                assert_eq!(sim.vehicle_weapons[0][0].ammo, 0);
+            }
+            if [1, 33, 41, 65, 82, 122, 123].contains(&tick) {
+                println!(
+                    "MISSION w107 pad {pedestrian} {tick} {cue} {} {:08x} {:08x}",
+                    car.regen.as_ref().map_or(0, |r| r.sends),
+                    car.armor.to_bits(),
+                    sim.pedestrian.health.to_bits()
+                );
+            }
+        }
+        let car = &sim.vehicles[0];
+        assert!(car.is_active() && car.occupied && car.is_player);
+        let support = sim.world.sample_ground(spawn);
+        assert!(car.up().distance(support.normal) < 1e-5);
+        // Probing at full droop shifts X/Z uphill on the banked deck.
+        // Check the minimum clearance independently against the deck plane.
+        let mut min_gap = f32::INFINITY;
+        for hub in car.spec.wheel_offsets {
+            let base = car.position + car.rotation * hub - car.up() * hub.y;
+            let probe = base - car.up() * (0.34 * car.spec.springs * hub.y);
+            let slope = (probe - spawn).with_y(0.).dot(support.normal) / support.normal.y;
+            min_gap = min_gap.min(base.y - (support.height - slope));
+        }
+        assert!(min_gap.abs() < 1e-5, "{min_gap} at {:?}", car.position);
+        assert_eq!(car.position.with_y(0.), spawn);
+        assert_eq!(
+            (car.velocity, car.angular_velocity),
+            (Vec3::ZERO, Vec3::ZERO)
+        );
+        println!(
+            "MISSION w107 land {pedestrian} {:08x} {:08x}",
+            car.position.y.to_bits(),
+            car.up().z.to_bits()
+        );
+        assert_eq!(
+            (car.armor, car.internal),
+            (car.spec.max_armor, car.spec.max_internal)
+        );
+        let d = &car.internal_damage;
+        assert_eq!([d.engine, d.transmission, d.brakes, d.suspension], [0.; 4]);
+        assert_eq!(car.wheel_blown, [false; 4]);
+        let t = &car.threats;
+        assert_eq!(
+            [
+                t.fire_timer,
+                t.paint_control_timer,
+                t.paint_blind_timer,
+                t.magma_beacon_timer,
+                t.stall_timer
+            ],
+            [0.; 5]
+        );
+        assert!(car.chip_ages.is_empty());
+        assert_eq!(sim.pedestrian.health, 137.);
+        for slot in [&sim.vehicle_weapons[0][0], &sim.vehicle_specials[0][0]] {
+            assert_eq!(slot.ammo, slot.max_ammo);
+        }
+    }
+}
+
+#[test]
+fn wave107_water() {
+    use crate::{pedestrian::PedestrianInput, vehicle::step_vehicle};
+    let (mut world, mut car) = super::wave68::crest(0., 0., 0);
+    world.mesh_colliders.clear();
+    let bed = Vec3::new(160., 0., 160.);
+    world.water_level = 0.005;
+    assert!(world.wheel_in_water(bed));
+    assert!(!world.wheel_in_water(bed.with_y(0.005)));
+    world.water_level = 0.;
+    assert!(!world.wheel_in_water(bed.with_y(-1.)));
+    car.reset_at(bed, Quat::IDENTITY);
+    car.velocity = Vec3::Z * 12.;
+    let mut shallow = car.clone();
+    let mut dry = car.clone();
+    for tick in 1..=32 {
+        for (v, level) in [(&mut dry, 0.), (&mut shallow, 0.5), (&mut car, 40.)] {
+            world.water_level = level;
+            step_vehicle(v, Default::default(), &world, FIXED_DT);
+            assert_eq!(v.in_water, level > 0.);
+            assert!(v.engine_running && v.threats.stall_timer == 0.);
+            assert_eq!(
+                (v.armor, v.internal),
+                (v.spec.max_armor, v.spec.max_internal)
+            );
+        }
+        assert_eq!(
+            (shallow.position, shallow.velocity),
+            (car.position, car.velocity)
+        );
+        if [1, 32].contains(&tick) {
+            println!(
+                "DAMAGE w107 drag {tick} {:08x} {:08x}",
+                dry.velocity.z.to_bits(),
+                car.velocity.z.to_bits()
+            );
+        }
+    }
+    assert!(car.velocity.z < dry.velocity.z);
+    car.engine_running = false;
+    car.threats.fire_timer = 1.;
+    step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+    assert_eq!(car.threats.fire_timer, 1. - FIXED_DT);
+    world.water_level = 0.;
+    step_vehicle(&mut car, Default::default(), &world, FIXED_DT);
+    assert!(!car.in_water && !car.engine_running);
+    let mut ped = PedestrianState {
+        position: bed + Vec3::Y * 3.,
+        grounded: false,
+        ..Default::default()
+    };
+    let mut reference = ped.clone();
+    for tick in 1..=160 {
+        let input = PedestrianInput {
+            move_forward: 1.,
+            sprint: true,
+            jump: tick == 82,
+            ..Default::default()
+        };
+        world.water_level = 0.;
+        reference.step(input, &world, FIXED_DT);
+        world.water_level = 40.;
+        ped.step(input, &world, FIXED_DT);
+        assert_eq!(
+            (ped.position, ped.velocity),
+            (reference.position, reference.velocity)
+        );
+        assert!(!ped.swimming && ped.health == ped.max_health);
+        if [1, 80, 82, 160].contains(&tick) {
+            println!(
+                "MISSION w107 bed {tick} {} {:08x?}",
+                ped.grounded,
+                ped.position.to_array().map(f32::to_bits)
+            );
+        }
+    }
+}
+
+#[test]
+fn wave107_countermeasures() {
+    use crate::WeaponClass;
+    for flare in [false, true] {
+        let mut sim = wave107_session();
+        let pos = sim.vehicles[0].position;
+        let velocity = Vec3::new(8., -2., 14.);
+        sim.vehicles[0].rotation = Quat::from_rotation_x(0.85);
+        sim.vehicles[0].velocity = velocity;
+        sim.vehicle_specials[0][0].class = if flare {
+            WeaponClass::SpecialFlare
+        } else {
+            WeaponClass::SpecialChaff
+        };
+        let launch = if flare {
+            velocity + Vec3::Y * 15.
+        } else {
+            Vec3::Y * 38.
+        };
+        let events = sim.step(
+            FIXED_DT,
+            &PlayerCommand {
+                use_special_slot: Some(0),
+                ..Default::default()
+            },
+        );
+        assert!(events.iter().any(|e| matches!(e,
+            SimEvent::CountermeasureDeployed { position, velocity, is_flare, .. }
+                if (*position, *velocity, *is_flare) == (pos, launch, flare)
+        )));
+        let d = &mut sim.decoys[0];
+        let ttl = if flare { 5. - 274. * 0.002 } else { 10. };
+        let mut a = if flare {
+            launch * (-1. / ttl)
+        } else {
+            Vec3::NEG_Y * 121.3
+        };
+        if flare {
+            a.y *= 1.5;
+        }
+        let dt = FIXED_DT;
+        assert_eq!(
+            d.position,
+            pos + launch * dt
+                + if flare {
+                    a * (0.5 * dt * dt)
+                } else {
+                    Vec3::ZERO
+                }
+        );
+        assert_eq!(d.velocity, launch + a * dt);
+        assert_eq!(d.ttl, ttl - dt);
+        let mut tick = 1;
+        loop {
+            if [1, 2, 80, 320, 800].contains(&tick) {
+                println!(
+                    "DAMAGE w107 decoy {flare} {tick} {:08x?} {:08x} {:08x}",
+                    d.position.to_array().map(f32::to_bits),
+                    d.velocity.y.to_bits(),
+                    d.ttl.to_bits()
+                );
+            }
+            if !d.step(dt, &sim.world, Vec3::ZERO) {
+                break;
+            }
+            tick += 1;
+        }
+        assert_eq!(tick, if flare { 356 } else { 800 });
+        println!("DAMAGE w107 expired {flare} {tick}");
+    }
+}

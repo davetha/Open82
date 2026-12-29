@@ -158,6 +158,126 @@ pub struct CountermeasureDecoy {
     pub velocity: Vec3,
     pub is_flare: bool,
     pub ttl: f32,
+    acceleration: Vec3,
+    chaff_age: f32,
+}
+
+impl CountermeasureDecoy {
+    // The packet already carries the deployed velocity (including the flare kick).
+    fn launch(position: Vec3, velocity: Vec3, is_flare: bool, rng: &mut u32) -> Self {
+        let (ttl, acceleration) = if is_flare {
+            // 0x10191ffb..0x10192159. Acceleration is fixed at launch.
+            let roll = (vehicle::retail_draw(rng) & 0x7fff) % 1000;
+            let ttl = (5. + (f64::from(roll) - 500.) * f64::from(0.002_f32)) as f32;
+            let mut a = velocity * (-1. / ttl);
+            a.y *= 1.5;
+            (ttl, a)
+        } else {
+            (10., Vec3::NEG_Y * 9.8)
+        };
+        Self {
+            position,
+            velocity,
+            is_flare,
+            ttl,
+            acceleration,
+            chaff_age: 0.,
+        }
+    }
+
+    fn step(&mut self, dt: f32, world: &SimWorld, wind: Vec3) -> bool {
+        if self.is_flare {
+            // 0x101949a7..0x101949cc and flags 0x041a3227. No floor bit.
+            self.ttl -= dt;
+            if self.ttl < 0. {
+                return false;
+            }
+            self.position += self.velocity * dt;
+            self.velocity += self.acceleration * dt;
+            self.position += self.acceleration * (0.5 * dt * dt);
+            self.position += wind * dt;
+        } else {
+            // 0x101a2288..0x101a22c1 uses elapsed time, not a countdown.
+            self.chaff_age += dt;
+            self.ttl = 10. - self.chaff_age;
+            if self.chaff_age > 10. {
+                return false;
+            }
+            self.position += self.velocity * dt;
+            // Below (not on) the ground schedules removal on the next pass.
+            if world.sample_ground(self.position).height > self.position.y {
+                self.chaff_age = 10.1;
+                self.ttl = 10. - self.chaff_age;
+            }
+            self.velocity += self.acceleration * dt;
+            self.acceleration.y = (f64::from(-7.3_f32) - 3. * f64::from(self.velocity.y)) as f32;
+        }
+        true
+    }
+}
+
+// 0x10030432..0x100304b6 and 0x100308c0..0x10030a01.
+// The outgoing car's effect clock is independent of spawn reservation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct RegenRequest {
+    age: f32,
+    since_send_ms: f64,
+    sends: u8,
+    spawn: Option<usize>,
+    from_ped: bool,
+}
+
+impl RegenRequest {
+    fn advance(
+        &mut self,
+        dt: f32,
+        world: &SimWorld,
+        team: Option<i32>,
+        living: &[(u32, Vec3)],
+        rng: &mut u32,
+    ) -> Option<usize> {
+        self.age += dt;
+        // Retail uses a double precision wall clock. Accumulate simulation
+        // milliseconds so 40 fixed steps land exactly on the 500 ms boundary.
+        self.since_send_ms += f64::from(dt * 1000.);
+        if self.spawn.is_some_and(|i| i >= world.spawn_points.len()) {
+            self.spawn = None;
+            self.sends = 0;
+        }
+        if self.spawn.is_some() && self.since_send_ms <= 500. {
+            return None;
+        }
+        let free = |i: usize| {
+            let p = &world.spawn_points[i];
+            living
+                .iter()
+                .all(|(_, pos)| pos.distance_squared(p.position) >= 16.)
+        };
+        if self.sends == 2 && self.spawn.is_some_and(|i| !free(i)) {
+            // Recheck before sending the third reservation (0x10030918).
+            self.spawn = None;
+            self.sends = 0;
+        }
+        if self.spawn.is_none() {
+            let n = world.spawn_points.len();
+            if n == 0 {
+                return None;
+            }
+            // 0x10048079 selects a cursor, 0x10031314 advances it before testing.
+            *rng = rng.wrapping_mul(214013).wrapping_add(2531011);
+            let start = ((*rng >> 16) & 0x7fff) as usize + 1;
+            self.spawn = (0..n)
+                .map(|i| (start + i) % n)
+                .find(|&i| team.is_none_or(|t| world.spawn_points[i].team == t) && free(i));
+            self.spawn?;
+        }
+        if self.sends == 3 {
+            return self.spawn;
+        }
+        self.sends += 1;
+        self.since_send_ms = 0.;
+        None
+    }
 }
 
 // Reserved by the MP server. Slots keep their wire ID across host changes.
@@ -197,6 +317,10 @@ pub struct SimSession {
     pub vehicle_weapons: Vec<Vec<WeaponSlot>>,
     pub vehicle_specials: Vec<Vec<WeaponSlot>>,
     pub decoys: Vec<CountermeasureDecoy>,
+    effects_rng: u32,
+    spawn_rng: u32,
+    wind_angle: f32,
+    wind: Vec3,
     pub remote_vehicle_ids: Vec<u32>,
     remote_generations: std::collections::HashMap<u32, u64>,
     pub remote_pedestrians: Vec<RemotePedestrian>,
@@ -742,6 +866,10 @@ impl SimSession {
             vehicle_weapons,
             vehicle_specials,
             decoys: Vec::new(),
+            effects_rng: vehicle::RETAIL_SEED,
+            spawn_rng: 1,
+            wind_angle: 0.,
+            wind: Vec3::ZERO,
             remote_vehicle_ids: Vec::new(),
             remote_generations: Default::default(),
             remote_pedestrians: Vec::new(),
@@ -1125,6 +1253,12 @@ impl SimSession {
         if self.local_peer_id.is_some() {
             self.remove_mp_slots_from(0);
         }
+        for car in &mut self.vehicles {
+            if car.regen.take().is_some() {
+                car.mission_hidden = false;
+            }
+            car.on_regen_pad = false;
+        }
         self.local_peer_id = next;
         self.mp_ai_bots = 0;
         self.mp_ai_difficulty = 1;
@@ -1430,12 +1564,18 @@ impl SimSession {
         position: Vec3,
         velocity: Vec3,
     ) {
-        self.decoys.push(CountermeasureDecoy {
-            position,
-            velocity,
-            is_flare,
-            ttl: if is_flare { 3.0 } else { 10.0 },
-        });
+        self.deploy_decoy(vehicle_id, is_flare, position, velocity);
+    }
+
+    fn deploy_decoy(&mut self, vehicle_id: u32, is_flare: bool, position: Vec3, velocity: Vec3) {
+        let mut decoy =
+            CountermeasureDecoy::launch(position, velocity, is_flare, &mut self.effects_rng);
+        // 0x101cb9e9 passes zero lag. Chaff calls +0x38 even at zero
+        // (0x101c5869), so -9.8 is replaced before the first live tick.
+        if !is_flare {
+            decoy.step(0., &self.world, self.wind);
+        }
+        self.decoys.push(decoy);
         self.events.push(SimEvent::CountermeasureDeployed {
             vehicle_id,
             is_flare,
@@ -2072,7 +2212,7 @@ impl SimSession {
         let Some(v) = self
             .vehicles
             .iter_mut()
-            .find(|v| v.id == target_id && !v.destroyed)
+            .find(|v| v.id == target_id && v.is_active())
         else {
             return;
         };
@@ -2204,10 +2344,8 @@ impl SimSession {
                     slot.recharge_accum = 0.;
                 }
             }
-            // Peer packets carry pose and wreck state, but no armor. Refresh
-            // the target HUD's shadow from the received pose only, never from
-            // extrapolated movement or by sending damage back to the owner.
-            v.enter_regen_pad(&self.world);
+            // 0x100a0685 excludes remote actors. A pose on a pad is
+            // not evidence of a successful replacement on the owner.
             v.speed_mps = Vec3::new(vel.x, 0.0, vel.z).length();
             if team_changed {
                 if let Some(row) = self
@@ -2229,7 +2367,6 @@ impl SimSession {
         let mut v = VehicleState::spawn(vehicle_id, team, name, true, false, spec, pos, rot);
         v.velocity = vel;
         v.destroyed = destroyed;
-        v.enter_regen_pad(&self.world);
         self.mode_runtime.ensure_score_row(&v);
         self.vehicles.push(v);
         self.vehicle_weapons.push(Vec::new());
@@ -2333,7 +2470,7 @@ impl SimSession {
         let Some(idx) = self.player_vehicle_index() else {
             return false;
         };
-        if self.vehicles[idx].destroyed || !self.vehicles[idx].occupied {
+        if !self.vehicles[idx].is_active() || !self.vehicles[idx].occupied {
             return false;
         }
         let Some(ped) = self
@@ -2421,9 +2558,32 @@ impl SimSession {
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
         self.sim_time += dt;
         self.events.clear();
+        for veh in &mut self.vehicles {
+            veh.init_controller(&mut self.effects_rng);
+        }
+        // 0x100c97cf skips wind on the first weather update. Particles
+        // with bit 0x20 receive this displacement separately from velocity.
+        if self.world.weather != i82_formats::ascii::WeatherKind::None && self.sim_time > dt {
+            let roll = (vehicle::retail_draw(&mut self.effects_rng) & 0x7fff) % 1000;
+            self.wind_angle += dt * ((f32::from(roll) - 500.) * 0.002 * 0.5);
+            let (sin, cos) = f64::from(self.wind_angle).sin_cos();
+            self.wind = Vec3::new((1.5 * sin) as f32, 0., (1.5 * cos) as f32);
+        } else {
+            self.wind = Vec3::ZERO;
+        }
         if let Some(rt) = &mut self.mission_runtime {
             rt.clear_hit_sources();
         }
+
+        let idle = PlayerCommand::default();
+        let cmd = if self
+            .player_vehicle_index()
+            .is_some_and(|i| self.vehicles[i].regen.is_some())
+        {
+            &idle
+        } else {
+            cmd
+        };
 
         if cmd.toggle_group_weapons {
             self.weapons_grouped = !self.weapons_grouped;
@@ -2450,7 +2610,7 @@ impl SimSession {
         // Keep stable vehicle indices, but exclude hidden drivers from
         // AI enemy searches and generic arena goal selection.
         for v in &mut vehicles_snapshot {
-            if v.mission_hidden {
+            if v.mission_hidden || v.regen.is_some() {
                 v.occupied = false;
             }
         }
@@ -2714,43 +2874,20 @@ impl SimSession {
                         self.vehicles[pidx].threats.fire_x_timer = 0.5;
                         self.push_feed("Fire-X Extinguisher deployed".to_string());
                     }
-                    WeaponClass::SpecialFlare => {
-                        let pv = &self.vehicles[pidx];
-                        let dpos = pv.position - pv.forward() * (pv.spec.half_length + 0.5)
-                            + Vec3::Y * 0.9;
-                        let dvel = -pv.forward() * 12.0 + Vec3::Y * 7.5 + pv.velocity * 0.35;
-                        self.decoys.push(CountermeasureDecoy {
-                            position: dpos,
-                            velocity: dvel,
-                            is_flare: true,
-                            ttl: 3.0,
+                    WeaponClass::SpecialFlare | WeaponClass::SpecialChaff => {
+                        let flare = class == WeaponClass::SpecialFlare;
+                        // Both use the owner's translation, with no body offset.
+                        let velocity = if flare {
+                            self.vehicles[pidx].velocity + Vec3::Y * 15.
+                        } else {
+                            Vec3::Y * 38.
+                        };
+                        self.deploy_decoy(vid, flare, pos, velocity);
+                        self.push_feed(if flare {
+                            "Sure-Hot IR Flare deployed!".into()
+                        } else {
+                            "Threat-be-gone Radar Chaff deployed!".into()
                         });
-                        self.events.push(SimEvent::CountermeasureDeployed {
-                            vehicle_id: vid,
-                            is_flare: true,
-                            position: dpos,
-                            velocity: dvel,
-                        });
-                        self.push_feed("Sure-Hot IR Flare deployed!".to_string());
-                    }
-                    WeaponClass::SpecialChaff => {
-                        let pv = &self.vehicles[pidx];
-                        let dpos = pv.position + pv.up() * 1.4;
-                        // 0x101a20e8 writes the velocity directly in world space.
-                        let dvel = Vec3::Y * 38.0;
-                        self.decoys.push(CountermeasureDecoy {
-                            position: dpos,
-                            velocity: dvel,
-                            is_flare: false,
-                            ttl: 10.0,
-                        });
-                        self.events.push(SimEvent::CountermeasureDeployed {
-                            vehicle_id: vid,
-                            is_flare: false,
-                            position: dpos,
-                            velocity: dvel,
-                        });
-                        self.push_feed("Threat-be-gone Radar Chaff deployed!".to_string());
                     }
                     _ => {}
                 }
@@ -2798,20 +2935,30 @@ impl SimSession {
             }
         } else {
             self.pedestrian.step(cmd.pedestrian, &self.world, dt);
-            // R12: regen pads also heal on-foot pedestrians
+            // 0x1009c2e0 removes PEDO immediately and requests a new
+            // vehicle. The driver regains max HP at reboarding, not here.
             let ppos = self.pedestrian.position;
-            if self.pedestrian.health > 0.0
-                && self.pedestrian.health < 100.0
-                && self.world.touches_regen_pad(ppos + Vec3::Y, 0.5)
+            if self.local_peer_id.is_some()
+                && self.pedestrian.health > 0.
+                && self.world.pedestrian_pad(ppos, self.pedestrian.yaw)
+                && let Some(car) = self.vehicles.first_mut()
             {
-                self.pedestrian.health = 100.0;
+                car.team = self.pedestrian.driver_team.unwrap_or(car.team);
+                car.seat_driver(true, None);
+                car.position = ppos;
+                car.velocity = Vec3::ZERO;
+                car.regen = Some(RegenRequest {
+                    from_ped: true,
+                    ..Default::default()
+                });
+                self.player_control = ControlMode::InVehicle(car.id);
+                self.reset_boarding_controls();
                 self.events.push(SimEvent::RegenPed { position: ppos });
                 self.events.push(SimEvent::GateSound {
                     sound: "regen.wav".into(),
                     position: ppos,
                 });
-            }
-            if cmd.pedestrian.fire_handgun && self.pedestrian.handgun_cooldown <= 0.0 {
+            } else if cmd.pedestrian.fire_handgun && self.pedestrian.handgun_cooldown <= 0.0 {
                 self.pedestrian.handgun_cooldown = pedestrian::HANDGUN_INTERVAL;
                 let dir = Vec3::new(self.pedestrian.yaw.sin(), 0.0, self.pedestrian.yaw.cos());
                 let origin = self.pedestrian.position + Vec3::Y * 1.45 + dir * 0.6;
@@ -2956,6 +3103,7 @@ impl SimSession {
                             &vehicles_snapshot,
                             &self.mode_runtime,
                             &self.world,
+                            self.local_peer_id.is_some(),
                         ),
                     };
                     if let Some(target) = goal.0
@@ -2979,6 +3127,9 @@ impl SimSession {
                         ai::pace_route(veh, &mut bot_inputs[vi], limit);
                     }
                 }
+                // 0x1005f71c selects the local input bank before the
+                // non-USER virtual controller update at 0x1005f8f1.
+                veh.steer_painted(&mut bot_inputs[vi], dt, &mut self.effects_rng);
             }
         }
 
@@ -3082,13 +3233,27 @@ impl SimSession {
         if let Some(rt) = &mut self.mission_runtime {
             rt.set_artillery_damage_scale(scale);
         }
-        let living_positions: Vec<(u32, Vec3)> = self
+        // A local host can have several pending drivers. Reserve their
+        // destinations even while the outgoing cars have no collision.
+        let mut living_positions: Vec<(u32, Vec3)> = self
             .vehicles
             .iter()
-            .filter(|v| v.is_active())
-            .map(|v| (v.id, v.position))
+            .filter_map(|v| {
+                if v.is_active() {
+                    return Some((v.id, v.position));
+                }
+                let i = v.regen.as_ref()?.spawn?;
+                Some((v.id, self.world.spawn_points.get(i)?.position))
+            })
             .collect();
         let ctt_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
+        let regen_team = |team| {
+            if ctt_mode {
+                (team != 0).then_some(team)
+            } else {
+                Some(0)
+            }
+        };
         let mut burned_out_positions: Vec<Vec3> = Vec::new();
 
         // 0x100796cb refreshes duration only. An intervening mission
@@ -3112,7 +3277,7 @@ impl SimSession {
         }
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             veh.damage_scale = scale(veh.team);
-            if veh.mission_hidden {
+            if veh.mission_hidden && veh.regen.is_none() {
                 veh.reset_wakes();
                 continue;
             }
@@ -3125,6 +3290,45 @@ impl SimSession {
                 if veh.spec.locomotion == ChassisLocomotion::Wheeled {
                     let signed_speed = veh.velocity.dot(veh.rotation * Vec3::Z);
                     veh.wheel_spin += signed_speed / veh.spec.wheel_radius.max(0.01) * dt;
+                }
+                continue;
+            }
+            if let Some(request) = &mut veh.regen {
+                // The actor sound is separate from the structure's entry cue.
+                if !request.from_ped && request.age < 0.4 && request.age + dt >= 0.4 {
+                    self.events.push(SimEvent::RegenCar {
+                        position: veh.position,
+                    });
+                }
+                // +0x754 stage 3 drops the old car from the scene at .8 s.
+                veh.mission_hidden = request.from_ped || request.age + dt >= 0.8;
+                living_positions.retain(|&(id, _)| id != veh.id);
+                if let Some(index) = request.advance(
+                    dt,
+                    &self.world,
+                    regen_team(veh.team),
+                    &living_positions,
+                    &mut self.spawn_rng,
+                ) {
+                    veh.regenerate(&self.world, &self.world.spawn_points[index]);
+                    for slot in self.vehicle_weapons[vi]
+                        .iter_mut()
+                        .chain(&mut self.vehicle_specials[vi])
+                    {
+                        slot.ammo = slot.max_ammo;
+                        slot.cooldown = 0.;
+                        slot.recharge_accum = 0.;
+                        slot.turret_yaw = 0.;
+                        slot.turret_pitch = 0.;
+                    }
+                    living_positions.push((veh.id, veh.position));
+                    if Some(veh.id) == p_vid {
+                        self.pedestrian.health = self.pedestrian.max_health;
+                        self.events
+                            .push(SimEvent::FeedMessage("Vehicle regenerated!".into()));
+                    }
+                } else if let Some(i) = request.spawn {
+                    living_positions.push((veh.id, self.world.spawn_points[i].position));
                 }
                 continue;
             }
@@ -3187,28 +3391,29 @@ impl SimSession {
                 }
                 ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
             }
-            if ev.regen_started {
-                for slot in self.vehicle_weapons[vi]
-                    .iter_mut()
-                    .chain(&mut self.vehicle_specials[vi])
-                {
-                    slot.ammo = slot.max_ammo;
-                    slot.recharge_accum = 0.0;
+            if ev.regen_started && self.local_peer_id.is_some() {
+                // +0x198, wreck, pending and ownership gates at 0x100a0629.
+                // The first reservation goes out immediately (last = now - 1).
+                let mut request = RegenRequest::default();
+                living_positions.retain(|&(id, _)| id != veh.id);
+                request.advance(
+                    0.,
+                    &self.world,
+                    regen_team(veh.team),
+                    &living_positions,
+                    &mut self.spawn_rng,
+                );
+                if let Some(i) = request.spawn {
+                    living_positions.push((veh.id, self.world.spawn_points[i].position));
                 }
-                if Some(veh.id) == p_vid {
-                    // Structure sound (0x100a060b) is shipped. The separate
-                    // actor cue is optional in the stock audio bank.
-                    self.events.push(SimEvent::GateSound {
-                        sound: "regen.wav".into(),
-                        position: veh.position,
-                    });
-                    self.events.push(SimEvent::RegenCar {
-                        position: veh.position,
-                    });
-                    self.events.push(SimEvent::FeedMessage(
-                        "Regen Pad: Repairing... Armor and ammo restored.".into(),
-                    ));
-                }
+                veh.regen = Some(request);
+                veh.tire_audio = Default::default();
+                veh.wheel_wakes.fill(None);
+                self.events.push(SimEvent::GateSound {
+                    sound: "regen.wav".into(),
+                    position: veh.position,
+                });
+                continue;
             }
             if ev.chip_ejection && !veh.destroyed {
                 if !veh.is_player && self.mission_runtime.is_none() {
@@ -3299,43 +3504,8 @@ impl SimSession {
         #[cfg(test)]
         mission::wave75::trace_pairs(self);
 
-        self.decoys.retain_mut(|d| {
-            let initial = d.ttl == 10.0;
-            d.ttl -= dt;
-            if d.ttl <= 0.0 {
-                return false;
-            }
-            let from = d.position;
-            if d.is_flare {
-                d.velocity.y -= 9.5 * dt;
-                d.position += d.velocity * dt;
-                let floor = self
-                    .world
-                    .sample_ground_below(d.position, from.y.max(d.position.y))
-                    .height
-                    + 0.3;
-                if d.position.y < floor {
-                    d.position.y = floor;
-                    d.velocity *= 0.35;
-                }
-                true
-            } else {
-                // 0x101a22d4..0x101a254d integrates position first, then
-                // velocity. Only the first tick uses the initial -9.8.
-                d.position += d.velocity * dt;
-                let accel = if initial {
-                    -9.8
-                } else {
-                    -7.3 - 3.0 * d.velocity.y
-                };
-                d.velocity.y += accel * dt;
-                d.position.y
-                    > self
-                        .world
-                        .sample_ground_below(d.position, from.y.max(d.position.y))
-                        .height
-            }
-        });
+        self.decoys
+            .retain_mut(|d| d.step(dt, &self.world, self.wind));
 
         // These visual explosions have already dealt direct damage, or
         // belong to a cosmetic replay. Never feed them back into local splash.
@@ -6091,6 +6261,7 @@ mod tests {
         let Some(mut sim) = load_test_session("m10") else {
             return;
         };
+        sim.set_local_peer_id(Some(42));
         sim.bots_enabled = false;
         let ppos = sim.vehicles[0].position;
         let fwd = sim.vehicles[0].forward();
@@ -6133,18 +6304,25 @@ mod tests {
             "pedestrian must not hijack a remote MP peer's shadow car"
         );
 
-        // R12: regen pad heals an injured on-foot pedestrian
+        // The pedestrian is removed first. Boarding restores HP later.
         sim.world.regen_pads.push(world::RegenPad {
             position: sim.pedestrian.position,
             radius: 6.0,
         });
         sim.pedestrian.health = 50.0;
-        sim.step(0.5, &PlayerCommand::default());
+        let events = sim.step(FIXED_DT, &PlayerCommand::default());
         assert!(
-            sim.pedestrian.health > 60.0,
-            "regen pad should heal injured pedestrian, got {}",
-            sim.pedestrian.health
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RegenPed { .. }))
         );
+        assert_eq!(sim.pedestrian.health, 50.);
+        assert!(sim.vehicles[0].regen.is_some());
+        for _ in 0..123 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        assert_eq!(sim.pedestrian.health, sim.pedestrian.max_health);
+        assert!(sim.vehicles[0].is_active());
     }
 
     #[test]
@@ -6997,6 +7175,7 @@ mod tests {
                 &bots_only,
                 &m01_sim.mode_runtime,
                 &m01_sim.world,
+                false,
             );
             assert!(
                 goal.is_some() && allow_fire,
@@ -7035,6 +7214,7 @@ mod tests {
                 &ctt_sim.vehicles,
                 &ctt_sim.mode_runtime,
                 &ctt_sim.world,
+                false,
             );
             assert_ne!(
                 goal,
@@ -8022,12 +8202,12 @@ mod tests {
         sim.decoys.clear();
         sim.projectiles.clear();
         let decoy_pos = sim.vehicles[0].position + Vec3::new(0.0, 20.0, 60.0);
-        sim.decoys.push(CountermeasureDecoy {
-            position: decoy_pos,
-            velocity: Vec3::ZERO,
-            is_flare: true,
-            ttl: 3.0,
-        });
+        sim.decoys.push(CountermeasureDecoy::launch(
+            decoy_pos,
+            Vec3::ZERO,
+            true,
+            &mut sim.effects_rng,
+        ));
         sim.projectiles.push(Projectile {
             id: 9001,
             owner_vehicle_id: 99,
@@ -8858,7 +9038,152 @@ mod tests {
     }
 
     #[test]
-    fn wave51_all_arenas_regen_pads_driveable_and_repair() {
+    fn wave107_host_reserves_separate_spawns_for_simultaneous_contacts() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let mut sim = SimSession::from_arena_with_mode(
+            "empty",
+            &MsaLevel::default(),
+            flat_terrain(),
+            &vfs,
+            None,
+            GameMode::KillFest,
+            false,
+        );
+        sim.set_local_peer_id(Some(42));
+        sim.set_mp_ai_config(1, 1, true, &vfs);
+        for (i, car) in sim.vehicles.iter_mut().enumerate() {
+            let position = Vec3::new(100. + i as f32 * 30., 0., 100.);
+            car.reset_at(position, Quat::IDENTITY);
+            sim.world.regen_pads.push(world::RegenPad {
+                position,
+                radius: 2.,
+            });
+            sim.world.spawn_points.push(world::SpawnPoint {
+                position: position + Vec3::Z * 50.,
+                rotation: Quat::IDENTITY,
+                team: 0,
+            });
+        }
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let reserved = |index: usize| sim.vehicles[index].regen.as_ref().unwrap().spawn.unwrap();
+        assert_ne!(reserved(0), reserved(1));
+        for _ in 0..123 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        assert!(sim.vehicles.iter().all(VehicleState::is_active));
+        assert_eq!(
+            sim.vehicles[0].position.distance(sim.vehicles[1].position),
+            30.
+        );
+    }
+
+    #[test]
+    fn wave107_reservation_rechecks_team_and_occupancy_before_third_send() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let mut world = SimWorld::from_arena("empty", &MsaLevel::default(), flat_terrain(), &vfs);
+        let point = |x, team| world::SpawnPoint {
+            position: Vec3::X * x,
+            rotation: Quat::IDENTITY,
+            team,
+        };
+        world.spawn_points = vec![point(0., 1), point(20., 0), point(40., 1)];
+        let mut rng = 1;
+        let mut r = RegenRequest::default();
+        let mut send = |r: &mut RegenRequest, dt, occupied: &[(u32, Vec3)]| {
+            r.advance(dt, &world, Some(1), occupied, &mut rng)
+        };
+        assert_eq!(
+            send(&mut r, 0., &[(1, Vec3::ZERO), (2, Vec3::X * 40.)]),
+            None
+        );
+        assert_eq!((r.spawn, r.sends), (None, 0));
+        // Exactly four metres in 3D is free. Exactly half a second is too early.
+        let cars = [(1, Vec3::Y * 4.), (2, Vec3::X * 40.)];
+        send(&mut r, 0., &cars);
+        assert_eq!((r.spawn, r.sends), (Some(0), 1));
+        send(&mut r, 0.5, &cars);
+        assert_eq!(r.sends, 1);
+        send(&mut r, FIXED_DT, &cars);
+        assert_eq!(r.sends, 2);
+        let moved = [(1, Vec3::Y * 3.99)];
+        send(&mut r, 0.501, &moved);
+        assert_eq!((r.spawn, r.sends), (Some(2), 1));
+        send(&mut r, 0.501, &moved);
+        send(&mut r, 0.501, &moved);
+        assert_eq!(send(&mut r, 0.501, &moved), Some(2));
+    }
+
+    #[test]
+    fn wave107_decoy_strict_deadlines_ground_and_wind() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let mut sim =
+            SimSession::from_arena("empty", &MsaLevel::default(), flat_terrain(), &vfs, None);
+        let p = Vec3::new(80., 0., 80.);
+        let mut rng = vehicle::RETAIL_SEED;
+        let mut chaff = CountermeasureDecoy::launch(p, Vec3::ZERO, false, &mut rng);
+        let mut flare = CountermeasureDecoy::launch(p - Vec3::Y, Vec3::ZERO, true, &mut rng);
+        assert_eq!(flare.ttl, 4.672);
+        assert!(chaff.step(10., &sim.world, Vec3::X));
+        assert_eq!((chaff.position, chaff.ttl), (p, 0.));
+        assert!(!chaff.step(FIXED_DT, &sim.world, Vec3::ZERO));
+        assert!(flare.step(flare.ttl, &sim.world, Vec3::X));
+        assert_eq!(flare.position, p - Vec3::Y + Vec3::X * 4.672);
+        assert!(!flare.step(FIXED_DT, &sim.world, Vec3::ZERO));
+        let mut chaff = CountermeasureDecoy::launch(p, Vec3::NEG_Y, false, &mut rng);
+        assert!(chaff.step(FIXED_DT, &sim.world, Vec3::ZERO));
+        assert!(chaff.ttl < 0.);
+        assert!(!chaff.step(0., &sim.world, Vec3::ZERO));
+        sim.world.weather = i82_formats::ascii::WeatherKind::Windy;
+        sim.spawn_remote_decoy(2, true, p, Vec3::ZERO);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert_eq!(sim.decoys[0].position, p);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!((sim.wind.length() - 1.5).abs() < 1e-6);
+        assert_eq!(sim.decoys[0].position, p + sim.wind * FIXED_DT);
+    }
+
+    #[test]
+    fn wave107_pad_tangent_offline_dead_and_full_health() {
+        let vfs = i82_vfs::MemoryOverlayProvider::new();
+        let mut sim =
+            SimSession::from_arena("empty", &MsaLevel::default(), flat_terrain(), &vfs, None);
+        let p = Vec3::new(100., 0., 100.);
+        sim.world.regen_pads.push(world::RegenPad {
+            position: p + Vec3::Y * 1.025,
+            radius: 1.5,
+        });
+        assert!(sim.world.pedestrian_pad(p + 2. * Vec3::X, 0.));
+        assert!(!sim.world.pedestrian_pad(p + 2.001 * Vec3::X, 0.));
+        sim.vehicles[0].reset_at(p, Quat::IDENTITY);
+        sim.vehicles[0].armor = 7.;
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!(sim.vehicles[0].regen.is_none());
+        assert_eq!(sim.vehicles[0].armor, 7.);
+        sim.set_local_peer_id(Some(11));
+        sim.vehicles[0].position += Vec3::X * 30.;
+        sim.player_control = ControlMode::OnFoot;
+        sim.pedestrian.position = p;
+        sim.pedestrian.health = 0.;
+        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RegenPed { .. }))
+        );
+        sim.player_control = ControlMode::OnFoot;
+        sim.pedestrian.position = p;
+        sim.pedestrian.health = sim.pedestrian.max_health;
+        let events = sim.step(FIXED_DT, &PlayerCommand::default());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::RegenPed { .. }))
+        );
+        assert!(!sim.force_exit_to_pedestrian());
+    }
+
+    #[test]
+    fn wave51_all_arenas_regen_pads_driveable_and_replace() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
             return;
@@ -8917,7 +9242,7 @@ mod tests {
                         < 0.1
                 );
                 for mph in [15, 35, 60] {
-                    sim.set_local_peer_id((mph == 35).then_some(42));
+                    sim.set_local_peer_id(Some(42));
                     let v = &mut sim.vehicles[0];
                     v.reset_at(start, rot);
                     v.velocity = forward * (mph as f32 * 0.44704);
@@ -8944,56 +9269,58 @@ mod tests {
                         },
                         ..Default::default()
                     };
-                    let mut activations = 0;
-                    // Also capture the collision diagnostics that the session
-                    // consumes internally. Keep the full arena geometry live.
+                    // Drive through with a collision-only probe. The MP driver
+                    // disappears from collision on the first intersection.
                     let mut probe = v.clone();
+                    probe.reset_at(start, rot);
+                    probe.velocity = v.velocity;
+                    probe.speed_mps = v.speed_mps;
                     let label = format!("{level} ramp {i} at {mph} mph");
+                    let mut contacts = 0;
                     for _ in 0..480 {
                         let ev = step_vehicle(&mut probe, cmd.vehicle, &sim.world, FIXED_DT);
                         assert_eq!(ev.wall_impact_speed, 0.0, "{label}");
-                        let events = sim.step(FIXED_DT, &cmd);
-                        let car = &sim.vehicles[0];
-                        assert!(
-                            car.velocity.dot(forward) > 0.0,
-                            "{label} stalled at {:?}",
-                            car.position
-                        );
-                        let triggered = events
-                            .iter()
-                            .any(|e| matches!(e, SimEvent::RegenCar { .. }));
-                        if triggered {
-                            activations += 1;
-                            assert!(sim.world.is_on_regen_pad(car.position), "{label}");
-                            assert_eq!(car.wheel_blown, [false; 4], "{label}");
-                            let hud = sim.hud_snapshot();
-                            assert_eq!(
-                                (hud.armor_frac, hud.internal_frac, hud.condition_frac),
-                                (1.0, 1.0, 1.0)
-                            );
-                            assert_eq!(hud.internal_damage.brakes, 0.0);
-                            assert_eq!(hud.threats.fire_timer, 0.0);
-                            assert!(
-                                hud.weapons
-                                    .iter()
-                                    .chain(&hud.specials)
-                                    .all(|w| w.ammo == w.max_ammo)
-                            );
-                            assert!(
-                                hud.feed
-                                    .iter()
-                                    .any(|m| m.starts_with("Regen Pad: Repairing..."))
-                            );
-                            assert!(events.iter().any(|e| matches!(e, SimEvent::GateSound { sound, .. } if sound == "regen.wav")));
-                        }
-                        if (car.position - base).dot(forward) > 18.0 {
+                        assert!(probe.velocity.dot(forward) > 0.0, "{label}");
+                        contacts += usize::from(ev.regen_started);
+                        if (probe.position - base).dot(forward) > 18.0 {
                             break;
                         }
                     }
-                    assert_eq!(activations, 1, "{label}");
+                    assert_eq!(contacts, 1, "{label}");
+                    assert!((probe.position - base).dot(forward) > 18.0, "{label}");
+                    for _ in 0..480 {
+                        let events = sim.step(FIXED_DT, &cmd);
+                        if events.iter().any(|e| matches!(e, SimEvent::GateSound { sound, .. } if sound == "regen.wav")) {
+                            break;
+                        }
+                    }
+                    let car = &sim.vehicles[0];
+                    assert!(car.regen.is_some() && car.wheel_blown[2], "{label}");
+                    assert_eq!(car.internal_damage.brakes, 0.5);
+                    assert!(car.threats.fire_timer > 0.);
+                    let mut sounds = 0;
+                    for _ in 0..123 {
+                        let events = sim.step(FIXED_DT, &cmd);
+                        sounds += events
+                            .iter()
+                            .filter(|e| matches!(e, SimEvent::RegenCar { .. }))
+                            .count();
+                    }
+                    assert_eq!(sounds, 1, "{label}");
+                    assert!(sim.vehicles[0].is_active(), "{label}");
+                    assert_eq!(sim.vehicles[0].wheel_blown, [false; 4], "{label}");
+                    let hud = sim.hud_snapshot();
+                    assert_eq!(
+                        (hud.armor_frac, hud.internal_frac, hud.condition_frac),
+                        (1., 1., 1.)
+                    );
+                    assert_eq!(hud.internal_damage.brakes, 0.);
+                    assert_eq!(hud.threats.fire_timer, 0.);
                     assert!(
-                        (sim.vehicles[0].position - base).dot(forward) > 18.0,
-                        "{label}"
+                        hud.weapons
+                            .iter()
+                            .chain(&hud.specials)
+                            .all(|w| w.ammo == w.max_ammo)
                     );
                     trials += 1;
                 }
@@ -9011,8 +9338,8 @@ mod tests {
         let marker = sim.world.regen_pads[0].position;
         let deck = marker.with_y(sim.world.sample_ground(marker).height);
         let below = deck - Vec3::Y * 6.82;
-        assert!(!sim.world.touches_regen_pad(below + Vec3::Y, 0.5));
-        assert!(sim.world.touches_regen_pad(deck + Vec3::Y, 0.5));
+        assert!(!sim.world.pedestrian_pad(below, 0.));
+        assert!(sim.world.pedestrian_pad(deck, 0.));
         let packet = |sim: &mut SimSession, pos| {
             sim.upsert_remote_vehicle(
                 77,
@@ -9030,9 +9357,7 @@ mod tests {
         packet(&mut sim, below);
         assert_eq!(sim.vehicles[1].armor, 1.0);
         packet(&mut sim, deck);
-        assert_eq!(sim.vehicles[1].armor, sim.vehicles[1].spec.max_armor);
-        sim.vehicles[1].armor = 1.0;
-        packet(&mut sim, deck);
+        assert!(sim.vehicles[1].regen.is_none());
         assert_eq!(sim.vehicles[1].armor, 1.0);
         assert!(
             !sim.events
@@ -9042,7 +9367,7 @@ mod tests {
     }
 
     #[test]
-    fn wave51_regen_handbrake_holds_and_service_requires_reentry() {
+    fn wave51_regen_handbrake_holds_and_contact_requires_reentry() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
         };
@@ -9065,11 +9390,13 @@ mod tests {
             ..Default::default()
         };
         assert!(step_vehicle(car, park, &sim.world, FIXED_DT).regen_started);
-        assert_eq!(car.internal_damage.engine, 0.0);
-        assert_eq!(car.internal_damage.transmission, 0.0);
-        assert_eq!(car.internal_damage.suspension, 0.0);
-        assert_eq!(car.wheel_blown, [false; 4]);
-        assert_eq!(car.threats.oil_slick_timer, 0.0);
+        assert_eq!(car.internal_damage.engine, 0.75);
+        assert_eq!(car.internal_damage.transmission, 0.5);
+        assert_eq!(car.internal_damage.suspension, 1.);
+        assert_eq!(car.wheel_blown, [true; 4]);
+        assert!(car.threats.oil_slick_timer > 0.);
+        car.reset_at(start, rot);
+        assert!(car.enter_regen_pad(&sim.world));
         car.armor -= 100.0;
         drive_ticks(car, &sim.world, park, 240);
         assert!(
@@ -9082,7 +9409,7 @@ mod tests {
         assert!(!car.enter_regen_pad(&sim.world));
         car.position = start;
         assert!(car.enter_regen_pad(&sim.world));
-        assert_eq!(car.armor, car.spec.max_armor);
+        assert!(car.armor < car.spec.max_armor);
         car.destroyed = true;
         car.armor = 0.0;
         assert!(!car.enter_regen_pad(&sim.world));
@@ -9185,7 +9512,7 @@ mod tests {
             r_m10_regen.regen_ticks
         );
 
-        // 2. Stopping on m10 regen pad repairs damaged vehicle armor
+        // 2. Contact alone never repairs armor on a parked car.
         {
             let mut v = m10.vehicles[0].clone();
             let pad = m10.world.regen_pads[0].position;
@@ -9199,8 +9526,9 @@ mod tests {
             v.engine_running = true;
             v.armor = v.spec.max_armor * 0.25;
             let before = v.armor;
+            let mut contacts = 0;
             for _ in 0..80 {
-                crate::vehicle::step_vehicle(
+                let ev = step_vehicle(
                     &mut v,
                     VehicleInput {
                         handbrake: true,
@@ -9209,13 +9537,10 @@ mod tests {
                     &m10.world,
                     FIXED_DT,
                 );
+                contacts += usize::from(ev.regen_started);
             }
-            assert!(
-                v.armor > before + v.spec.max_armor * 0.08,
-                "damaged car parked on aagyrpt2 regen pad must repair armor ({:.1} -> {:.1})",
-                before,
-                v.armor
-            );
+            assert_eq!(contacts, 1);
+            assert_eq!(v.armor, before);
         }
 
         // 3. m05 regen pad (aagyrpt2 + aagyrpt1): drives all the way up and launches cleanly
@@ -10051,7 +10376,7 @@ mod tests {
         sim.world.water_level = start.y + 0.3;
         wet.threats.fire_timer = 1.0;
         drive_ticks(&mut wet, &sim.world, idle, 1);
-        assert!(wet.in_water && wet.threats.fire_timer == 0.0);
+        assert!(wet.in_water && wet.threats.fire_timer == 1.0 - FIXED_DT);
         assert!(wet.velocity.z < car.velocity.z);
 
         // A free arc has no tire forces or artificial pitch damping.
@@ -10488,12 +10813,12 @@ Springs = 0
             from_handgun: false,
         };
         for is_flare in [true, false] {
-            let mut d = CountermeasureDecoy {
+            let mut d = CountermeasureDecoy::launch(
+                start + Vec3::new(80.0, 0.0, 100.0),
+                Vec3::ZERO,
                 is_flare,
-                ttl: 3.0,
-                position: start + Vec3::new(80.0, 0.0, 100.0),
-                velocity: Vec3::ZERO,
-            };
+                &mut sim.effects_rng,
+            );
             let mut p = missile.clone();
             if !is_flare {
                 p.class = WeaponClass::RadarMissile;
@@ -10550,7 +10875,7 @@ Springs = 0
         sim.spawn_remote_decoy(99, false, start, Vec3::Y * 38.0);
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert!((sim.decoys[0].ttl - (10.0 - FIXED_DT)).abs() < 1e-5);
-        assert!((sim.decoys[0].velocity.y - (38.0 - 9.8 * FIXED_DT)).abs() < 1e-5);
+        assert!((sim.decoys[0].velocity.y - (38.0 - (7.3 + 3. * 38.) * FIXED_DT)).abs() < 1e-5);
         let speed = sim.decoys[0].velocity.y;
         sim.step(FIXED_DT, &PlayerCommand::default());
         assert!((sim.decoys[0].velocity.y - (speed - FIXED_DT * (7.3 + 3.0 * speed))).abs() < 1e-5);
@@ -10684,7 +11009,7 @@ Springs = 0
         sim.vehicles[1].armor = 0.34 * sim.vehicles[1].spec.max_armor;
         assert!(sim.vehicles[1].condition_fraction() > 0.35);
         let goal = |s: &SimSession| {
-            compute_bot_goal(&s.vehicles[1], &s.vehicles, &s.mode_runtime, &s.world)
+            compute_bot_goal(&s.vehicles[1], &s.vehicles, &s.mode_runtime, &s.world, true)
         };
         assert_eq!(goal(&sim), (Some(near), false));
         sim.set_game_mode(GameMode::HotPotato);
@@ -10703,11 +11028,12 @@ Springs = 0
         sim.vehicle_weapons[1][0].ammo = 0;
         sim.step(FIXED_DT, &PlayerCommand::default());
         let car = &sim.vehicles[1];
-        assert_eq!(car.armor, car.spec.max_armor);
-        let slot = &sim.vehicle_weapons[1][0];
-        assert_eq!(slot.ammo, slot.max_ammo);
+        // This session is offline. Its AI must ignore inactive pads.
+        assert!(car.on_regen_pad && car.regen.is_none());
+        assert_eq!(car.armor, 0.34 * car.spec.max_armor);
+        assert_eq!(sim.vehicle_weapons[1][0].ammo, 0);
         assert_eq!(
-            goal(&sim).0,
+            compute_bot_goal(car, &sim.vehicles, &sim.mode_runtime, &sim.world, false).0,
             Some(sim.mode_runtime.race.as_ref().unwrap().checkpoints[0])
         );
     }
@@ -11530,8 +11856,8 @@ Springs = 0
             burning.threats.fire_timer = 1.0;
             burning.threats.fire_rate_mult = 0.4;
             drive_ticks(&mut burning, &world, idle, 1);
-            assert_eq!(burning.threats.fire_timer, 0.0);
-            assert_eq!(burning.threats.fire_rate_mult, 0.0);
+            assert_eq!(burning.threats.fire_timer, 1.0 - FIXED_DT);
+            assert_eq!(burning.threats.fire_rate_mult, 0.4);
             world.water_level = 0.0;
             drive_ticks(&mut dry, &world, idle, 40);
             assert!(v.in_water && !dry.in_water);

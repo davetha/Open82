@@ -1308,7 +1308,7 @@ fn advance_projectile(
             return Some((pos, None));
         }
         for (vi, veh) in vehicles.iter().enumerate() {
-            if veh.id == proj.owner_vehicle_id || veh.mission_hidden {
+            if veh.id == proj.owner_vehicle_id || veh.mission_hidden || veh.regen.is_some() {
                 continue;
             }
             let center = veh.position + Vec3::Y * 0.9;

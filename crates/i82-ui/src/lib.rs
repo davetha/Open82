@@ -366,8 +366,10 @@ impl HudArtwork {
             mph_caption,
             rpm_caption,
             x100_caption,
-            paint_splat: load_ui_image("paintdmg.tga", vfs, images, false)
-                .or_else(|| load_ui_image("splat1.tga", vfs, images, false)),
+            // Retail DLL 0x1018cc1e..0x1018cc72: Paint Sprayer blits `splat1.tga` onto the
+            // local windshield (`paintdmg.tga` is chassis damage decals, kept only as fallback).
+            paint_splat: load_ui_image("splat1.tga", vfs, images, false)
+                .or_else(|| load_ui_image("paintdmg.tga", vfs, images, false)),
             trout_icon: load_ui_image("trout.tga", vfs, images, false),
             bitmap_font_image: load_ui_image("font.tga", vfs, images, false),
             bitmap_font_metrics: vfs
@@ -3276,9 +3278,9 @@ fn update_driving_hud_images_and_radar(
                 }
             }
             HudImageRole::PaintSplatter => {
-                if snap.threats.paint_blind_timer > 0.01 {
+                let alpha = paint_splatter_alpha(snap.threats.paint_blind_timer);
+                if alpha > 0.0 {
                     node.display = Display::Flex;
-                    let alpha = (snap.threats.paint_blind_timer / 5.0).clamp(0.35, 0.92);
                     if let Some(h) = &art.paint_splat {
                         img_node.image = h.clone();
                         img_node.color = Color::srgba(1.0, 1.0, 1.0, alpha);
@@ -3524,6 +3526,20 @@ fn blip_color(kind: RadarBlipKind) -> BackgroundColor {
         RadarBlipKind::HotPotato => BackgroundColor(Color::srgb(1.0, 0.85, 0.12)),
         RadarBlipKind::RaceCheckpoint => BackgroundColor(Color::srgb(1.0, 0.96, 0.25)),
         RadarBlipKind::MissionBeacon => BackgroundColor(Color::srgb(0.35, 1.0, 0.58)),
+    }
+}
+
+/// Retail DLL 0x100bdfb1..0x100be0c3 + 0x1017ecf0 -> 0x1017ce60:
+/// Windshield `splat1.tga` starts at 512 units (`10.0 s` at `51.2 units/s`), stays at full
+/// opacity while remaining units >= 256 (`5.0..=10.0 s`), then fades linearly from 256 down to 0
+/// (`0.0..5.0 s`) before hiding at 0.
+pub(crate) fn paint_splatter_alpha(paint_blind_timer: f32) -> f32 {
+    if !paint_blind_timer.is_finite() || paint_blind_timer <= 0.0 {
+        0.0
+    } else if paint_blind_timer >= 5.0 {
+        1.0
+    } else {
+        (paint_blind_timer / 5.0).clamp(0.0, 1.0)
     }
 }
 
@@ -4633,5 +4649,63 @@ mod tests {
         ];
         let race = format_scoreboard(&snap, "SOLO");
         assert!(race.find("Faster").unwrap() < race.find("Slower").unwrap(), "{race}");
+    }
+
+    #[test]
+    fn wave107_paint_splatter_follows_dll_512_to_256_to_0_fade_curve() {
+        assert_eq!(paint_splatter_alpha(10.0), 1.0);
+        assert_eq!(paint_splatter_alpha(7.5), 1.0);
+        assert_eq!(paint_splatter_alpha(5.0), 1.0);
+        assert!((paint_splatter_alpha(2.5) - 0.5).abs() < 1e-6);
+        let one_unit_sec = 1.0 / 51.2;
+        assert!((paint_splatter_alpha(one_unit_sec) - (1.0 / 256.0)).abs() < 1e-6);
+        assert_eq!(paint_splatter_alpha(0.0), 0.0);
+        assert_eq!(paint_splatter_alpha(-1.0), 0.0);
+        assert_eq!(paint_splatter_alpha(f32::NAN), 0.0);
+
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.init_resource::<Assets<Image>>();
+        app.add_plugins(DrivingHudPlugin);
+
+        let mut snap = test_hud_snapshot();
+        snap.threats.paint_blind_timer = 10.0;
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: String::new(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            is_scripted_mission: false,
+        });
+        app.update();
+        let read_paint = |world: &mut World| {
+            let mut q = world.query::<(&HudImageRole, &Node, &ImageNode)>();
+            q.iter(world)
+                .find(|(r, _, _)| **r == HudImageRole::PaintSplatter)
+                .map(|(_, n, img)| (n.display, img.color.alpha()))
+                .expect("PaintSplatter node")
+        };
+        assert_eq!(read_paint(app.world_mut()).0, Display::Flex);
+        assert!((read_paint(app.world_mut()).1 - 0.65).abs() < 1e-4);
+
+        app.world_mut().resource_mut::<HudState>().snapshot.threats.paint_blind_timer = one_unit_sec;
+        app.update();
+        let (disp_last, alpha_last) = read_paint(app.world_mut());
+        assert_eq!(disp_last, Display::Flex);
+        assert!(alpha_last > 0.0 && alpha_last < 0.01);
+
+        app.world_mut().resource_mut::<HudState>().snapshot.threats.paint_blind_timer = 0.0;
+        app.update();
+        assert_eq!(read_paint(app.world_mut()).0, Display::None);
     }
 }

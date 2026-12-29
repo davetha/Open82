@@ -27,6 +27,7 @@ pub(super) fn compute_bot_goal(
     cars: &[VehicleState],
     mode: &ModeRuntime,
     world: &SimWorld,
+    multiplayer: bool,
 ) -> (Option<Vec3>, bool) {
     // An imminent handoff takes priority even when combined health is low
     // enough to trigger the generic mode planner's emergency repair goal.
@@ -48,7 +49,8 @@ pub(super) fn compute_bot_goal(
             });
         return (recipient.map(|v| v.position), false);
     }
-    if bot.armor < 0.35 * bot.spec.max_armor
+    if multiplayer
+        && bot.armor < 0.35 * bot.spec.max_armor
         && !mode
             .trouts
             .iter()
@@ -61,7 +63,7 @@ pub(super) fn compute_bot_goal(
     {
         return (Some(pad.position), false);
     }
-    modes::compute_bot_goal(bot, cars, mode, world)
+    modes::bot_goal(bot, cars, mode, world, multiplayer)
 }
 
 // The retail Tube is one way. A direct path to the elevated H_REGEN

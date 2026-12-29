@@ -1284,13 +1284,24 @@ pub fn compute_bot_goal(
     mode: &ModeRuntime,
     world: &SimWorld,
 ) -> (Option<Vec3>, bool) {
+    bot_goal(bot, all_vehicles, mode, world, true)
+}
+
+pub(super) fn bot_goal(
+    bot: &VehicleState,
+    all_vehicles: &[VehicleState],
+    mode: &ModeRuntime,
+    world: &SimWorld,
+    multiplayer: bool,
+) -> (Option<Vec3>, bool) {
     let nearest_enemy = find_nearest_enemy(bot, all_vehicles);
 
     let mut goal: Option<Vec3> = None;
     let mut allow_fire_at_goal = false;
 
     // Low-health bots seek nearest Regen Pad (matches nearestRegen in i82sim.dll 0x100078c4)
-    if bot.condition_fraction() < 0.35
+    if multiplayer
+        && bot.condition_fraction() < 0.35
         && !world.regen_pads.is_empty()
         && !mode
             .trouts

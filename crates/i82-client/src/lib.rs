@@ -4808,14 +4808,9 @@ pub fn step_simulation_system(
                 }
             }
             for &(wav, vol, min_int) in &extra_one_shots {
-                if bank.allow_one_shot(wav, now_secs, min_int) {
-                    wasm_entry::queue_audio_event_json(format!(
-                        "{{\"wav\":\"{wav}\",\"vol\":{:.3}}}",
-                        (vol * 0.65).clamp(0.0, 1.0)
-                    ));
-                }
+                queue_wasm_one_shot(bank, wav, vol * 0.65, now_secs, min_int);
             }
-            if horn_pressed && bank.allow_one_shot("vhorn4xx.wav", now_secs, 0.35) {
+            if horn_pressed {
                 let is_cop = sim_res.session.player_vehicle_index().is_some_and(|pi| {
                     let v = &sim_res.session.vehicles[pi];
                     let l = v.spec.vdf_file.to_ascii_lowercase();
@@ -4823,16 +4818,8 @@ pub fn step_simulation_system(
                         || v.spec.name.to_ascii_lowercase().contains("cruiser")
                         || v.spec.name.to_ascii_lowercase().contains("police")
                 });
-                let wav = if is_cop {
-                    if sim_res.siren_active {
-                        "sirenon.wav"
-                    } else {
-                        "sirenoff.wav"
-                    }
-                } else {
-                    "vhorn4xx.wav"
-                };
-                wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":0.54}}"));
+                let wav = resolve_horn_or_siren_wav(is_cop, sim_res.siren_active);
+                queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.35);
             }
             if cmd.vehicle.toggle_engine {
                 let (eng_on, start_wav) = sim_res
@@ -4855,16 +4842,10 @@ pub fn step_simulation_system(
                 } else {
                     "gearwalk.wav".to_string()
                 };
-                if bank.allow_one_shot(&wav, now_secs, 0.30) {
-                    wasm_entry::queue_audio_event_json(format!(
-                        "{{\"wav\":\"{wav}\",\"vol\":0.56}}"
-                    ));
-                }
+                queue_wasm_one_shot(bank, &wav, 0.56, now_secs, 0.30);
             }
-            if cycled_wpn && bank.allow_one_shot("wpselect.wav", now_secs, 0.12) {
-                wasm_entry::queue_audio_event_json(
-                    "{\"wav\":\"wpselect.wav\",\"vol\":0.40}".to_string(),
-                );
+            if cycled_wpn {
+                queue_wasm_one_shot(bank, "wpselect.wav", 0.40, now_secs, 0.12);
             }
             if prev_mode != sim_res.session.player_control {
                 let wav = if sim_res.session.player_control == ControlMode::OnFoot {
@@ -4872,32 +4853,19 @@ pub fn step_simulation_system(
                 } else {
                     "pintocar.wav"
                 };
-                wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":0.52}}"));
+                queue_wasm_one_shot(bank, wav, 0.52, now_secs, 0.15);
             }
             if !prev_locked && sim_res.session.target_lock.locked {
-                if bank.allow_one_shot("clockon3.wav", now_secs, 0.30) {
-                    let vol = (0.56 * bank.volume_scale("clockon3.wav")).clamp(0.0, 1.0);
-                    wasm_entry::queue_audio_event_json(format!(
-                        "{{\"wav\":\"clockon3.wav\",\"vol\":{vol:.3}}}"
-                    ));
-                }
+                queue_wasm_one_shot(bank, "clockon3.wav", 0.56, now_secs, 0.30);
             } else if sim_res.session.target_lock.lock_progress > 0.08
                 && !sim_res.session.target_lock.locked
-                && bank.allow_one_shot("clockon2.wav", now_secs, 0.42)
             {
-                wasm_entry::queue_audio_event_json(
-                    "{\"wav\":\"clockon2.wav\",\"vol\":0.40}".to_string(),
-                );
+                queue_wasm_one_shot(bank, "clockon2.wav", 0.40, now_secs, 0.42);
             }
             if let Some(pidx) = sim_res.session.player_vehicle_index() {
                 let pv = &sim_res.session.vehicles[pidx];
-                if sim_res.session.world.is_on_regen_pad(pv.position)
-                    && !pv.destroyed
-                    && bank.allow_one_shot("regen.wav", now_secs, 0.85)
-                {
-                    wasm_entry::queue_audio_event_json(
-                        "{\"wav\":\"regen.wav\",\"vol\":0.50}".to_string(),
-                    );
+                if sim_res.session.world.is_on_regen_pad(pv.position) && !pv.destroyed {
+                    queue_wasm_one_shot(bank, "regen.wav", 0.50, now_secs, 0.85);
                 }
             }
             if sim_res.session.player_control == ControlMode::OnFoot
@@ -4923,11 +4891,7 @@ pub fn step_simulation_system(
                         .map(|s| s.name.as_str());
                     if let Some(step_wav) = ped_footstep_wav_opt(sname, bank.lost_features_audio) {
                         let stride_dt = if pspd > 5.5 { 0.28 } else { 0.42 };
-                        if bank.allow_one_shot(step_wav, now_secs, stride_dt) {
-                            wasm_entry::queue_audio_event_json(format!(
-                                "{{\"wav\":\"{step_wav}\",\"vol\":0.38}}"
-                            ));
-                        }
+                        queue_wasm_one_shot(bank, step_wav, 0.38, now_secs, stride_dt);
                     }
                 }
             }
@@ -5014,11 +4978,7 @@ pub fn step_simulation_system(
                     || v.spec.name.to_ascii_lowercase().contains("cruiser")
                     || v.spec.name.to_ascii_lowercase().contains("police")
             });
-            let wav = if is_cop {
-                "sirenon.wav"
-            } else {
-                "vhorn4xx.wav"
-            };
+            let wav = resolve_horn_or_siren_wav(is_cop, sim_res.siren_active);
             play_one_shot(
                 &mut commands,
                 bank,
@@ -5118,10 +5078,7 @@ pub fn step_simulation_system(
         }
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let pv = &sim_res.session.vehicles[pidx];
-            if sim_res.session.world.is_on_regen_pad(pv.position)
-                && pv.speed_mps < 9.0
-                && !pv.destroyed
-            {
+            if sim_res.session.world.is_on_regen_pad(pv.position) && !pv.destroyed {
                 play_one_shot(
                     &mut commands,
                     bank,
@@ -11425,6 +11382,33 @@ mod wasm_entry {
     }
 }
 
+/// Retail horn / police siren toggle cue shared across native and WASM audio paths.
+fn resolve_horn_or_siren_wav(is_cop: bool, siren_active: bool) -> &'static str {
+    if is_cop {
+        if siren_active {
+            "sirenon.wav"
+        } else {
+            "sirenoff.wav"
+        }
+    } else {
+        "vhorn4xx.wav"
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn queue_wasm_one_shot(
+    bank: &mut I82AudioBank,
+    wav: &str,
+    base_vol: f32,
+    now_secs: f32,
+    min_interval: f32,
+) {
+    if bank.allow_one_shot(wav, now_secs, min_interval) {
+        let vol = (base_vol * bank.volume_scale(wav)).clamp(0.0, 1.0);
+        wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":{vol:.3}}}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14244,5 +14228,13 @@ Vehicle_Data {
         let first_row = &past["scores"][0];
         assert!(first_row["net_kills"].is_i64(), "net_kills must be present");
         assert!(first_row["net_saves"].is_i64(), "net_saves must be present");
+    }
+
+    #[test]
+    fn wave107_horn_and_police_siren_toggle_wav_matches_retail() {
+        assert_eq!(resolve_horn_or_siren_wav(false, false), "vhorn4xx.wav");
+        assert_eq!(resolve_horn_or_siren_wav(false, true), "vhorn4xx.wav");
+        assert_eq!(resolve_horn_or_siren_wav(true, true), "sirenon.wav");
+        assert_eq!(resolve_horn_or_siren_wav(true, false), "sirenoff.wav");
     }
 }

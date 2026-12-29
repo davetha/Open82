@@ -130,6 +130,8 @@ pub struct VehiclePhysicsSpec {
     pub wheel_offsets: [Vec3; 4],
     pub wheel_radius: f32,
     pub bbox_min: Vec3,
+    #[serde(default)]
+    pub bbox_bottom_offset: f32,
     pub bbox_max: Vec3,
     pub bbox_center: Vec3,
     pub half_width: f32,
@@ -607,6 +609,12 @@ impl VehiclePhysicsSpec {
             wheel_offsets,
             wheel_radius,
             bbox_min,
+            bbox_bottom_offset: cdf
+                .chassis
+                .bbox_offsets
+                .as_ref()
+                .and_then(|o| o.bottom)
+                .unwrap_or_default(),
             bbox_max,
             bbox_center: (bbox_min + bbox_max) * 0.5,
             half_width: he.x,
@@ -695,6 +703,7 @@ impl VehiclePhysicsSpec {
             ],
             wheel_radius: 0.43,
             bbox_min: Vec3::new(-1.12, 0.25, -2.65),
+            bbox_bottom_offset: 0.,
             bbox_max: Vec3::new(1.12, 1.56, 2.65),
             bbox_center: Vec3::new(0.0, 0.905, 0.0),
             half_width: he.x,
@@ -840,6 +849,24 @@ pub struct TireAudio {
     pub road_noise: Option<u8>,
 }
 
+// The controller keeps its sign and sample clock across paint hits.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct PaintSteering {
+    sign: f32,
+    remaining: f32,
+    offset: f32,
+}
+
+// Both 0x1013b640 and 0x1013b6b0 advance the same register by 16 bits.
+// Only the second entry point masks the sign bit.
+pub(crate) fn retail_draw(state: &mut u32) -> u16 {
+    for _ in 0..16 {
+        let s = *state;
+        *state = (s << 1) | (((s >> 30) ^ (s >> 29)) & 1);
+    }
+    *state as u16
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VehicleState {
     pub id: u32,
@@ -894,6 +921,10 @@ pub struct VehicleState {
     pub wheel_blown: [bool; 4],
     #[serde(default)]
     pub on_regen_pad: bool,
+    #[serde(default)]
+    pub(crate) regen: Option<crate::RegenRequest>,
+    #[serde(default)]
+    paint_steering: PaintSteering,
     pub grounded: bool,
     pub in_water: bool,
     /// Per-wheel wake points on the water plane, valid for one physics tick.
@@ -952,8 +983,10 @@ pub struct VehicleState {
     pub(crate) headshot_hit: Option<usize>,
 }
 
+pub(crate) const RETAIL_SEED: u32 = 0xacdc_3494; // 0x10274e50
+
 fn handgun_seed() -> u32 {
-    0xacdc_3494 // 0x10274e50
+    RETAIL_SEED
 }
 
 fn default_carjack() -> bool {
@@ -968,7 +1001,7 @@ impl VehicleState {
     /// A hidden mission actor can still be queried by the VM, but cannot
     /// drive, acquire targets or take part in combat.
     pub fn is_active(&self) -> bool {
-        !self.destroyed && !self.mission_hidden
+        !self.destroyed && !self.mission_hidden && self.regen.is_none()
     }
 
     // A replacement driver inherits the chassis, not the previous driver's
@@ -1147,6 +1180,8 @@ impl VehicleState {
             wheel_skidding: [false; 4],
             wheel_blown: [false; 4],
             on_regen_pad: false,
+            regen: None,
+            paint_steering: PaintSteering::default(),
             grounded,
             in_water: false,
             wheel_wakes: [None; 4],
@@ -1208,11 +1243,34 @@ impl VehicleState {
     // 0x1013b6b0 advances 16 bits per draw. Keep a local stream as
     // with the starter, so unrelated actors cannot change a hit.
     pub(crate) fn handgun_roll(&mut self) -> f32 {
-        for _ in 0..16 {
-            let s = self.handgun_rng;
-            self.handgun_rng = (s << 1) | (((s >> 30) ^ (s >> 29)) & 1);
+        (retail_draw(&mut self.handgun_rng) & 0x7fff) as f32 / 32767.
+    }
+
+    pub(crate) fn init_controller(&mut self, rng: &mut u32) {
+        // 0x10026113..0x10026145 uses a *signed* draw once at construction.
+        if self.paint_steering.sign == 0. {
+            self.paint_steering.sign = if retail_draw(rng) as i16 > 0 { 1. } else { -1. };
         }
-        (self.handgun_rng & 0x7fff) as f32 / 32767.
+    }
+
+    pub(crate) fn steer_painted(&mut self, input: &mut VehicleInput, dt: f32, rng: &mut u32) {
+        if self.is_player
+            || !self.occupied
+            || !self.is_active()
+            || self.threats.paint_control_timer <= 0.
+        {
+            return;
+        }
+        // 0x10026d3d..0x10026e09 uses the target axis (+4), bypassing
+        // both normal smoothing and keyboard ramping. No overshoot carry.
+        let sample = &mut self.paint_steering;
+        sample.remaining -= dt;
+        if sample.remaining < 0. {
+            sample.remaining = 0.4;
+            sample.offset = f32::from(retail_draw(rng) & 0x7fff) * sample.sign / 40_000.;
+        }
+        input.steer = (input.steer + sample.offset).clamp(-1., 1.);
+        input.steer_is_analog = true;
     }
 
     // 0x101a3393 compares elapsed + dt before the shared attachment
@@ -1344,7 +1402,7 @@ impl VehicleState {
     }
 
     pub fn apply_damage(&mut self, amount: f32, seed: u32) -> bool {
-        if self.destroyed || self.mission_invincible || amount <= 0.0 {
+        if self.destroyed || self.regen.is_some() || self.mission_invincible || amount <= 0.0 {
             return false;
         }
         let prev_internal = self.internal;
@@ -1384,6 +1442,38 @@ impl VehicleState {
         false
     }
 
+    // 0x10034f0b passes zero forward speed. 0x10060b3d starts a metre
+    // above support and aligns the spawn heading with the ground normal.
+    pub(crate) fn regenerate(&mut self, world: &SimWorld, spawn: &crate::world::SpawnPoint) {
+        let ground = world.sample_ground(spawn.position);
+        let mut forward = spawn.rotation * Vec3::Z;
+        if ground.normal.y > 1e-5 {
+            forward.y = -ground.normal.dot(forward.with_y(0.)) / ground.normal.y;
+        }
+        let forward = forward.normalize_or(Vec3::Z);
+        let right = ground.normal.cross(forward).normalize_or(Vec3::X);
+        let rot = Quat::from_mat3(&Mat3::from_cols(right, forward.cross(right), forward));
+        let mut pos = spawn.position.with_y(ground.height + 1.);
+        // 0x10060ddb..0x10060f25 subtracts the smallest of four
+        // (uncompressed tire base +0x21c) - (support height +0x174).
+        let up = rot * Vec3::Y;
+        let droops = self.spec.rest_droops();
+        let mut clearance = f32::INFINITY;
+        for (i, r) in self.spec.wheel_radii().into_iter().enumerate() {
+            let hub = pos + rot * self.spec.wheel_offsets[i];
+            let base = hub - up * r;
+            let support = world.wheel_contact(base + up * (0.2 * r), hub - up * (r + droops[i]));
+            clearance = clearance.min(base.y - support.height);
+        }
+        pos.y -= clearance;
+        self.reset_at(pos, rot);
+        self.shield_flash_timers.fill(0.);
+        self.bot_path.clear();
+        self.bot_path_timer = 0.;
+        self.bot_lock_target = None;
+        self.bot_lock_progress = 0.;
+    }
+
     pub fn reset_at(&mut self, pos: Vec3, rot: Quat) {
         let (yaw, pitch, roll) = vehicle_angles(rot);
         self.position = pos;
@@ -1410,6 +1500,10 @@ impl VehicleState {
         self.wheel_skidding = [false; 4];
         self.wheel_blown = [false; 4];
         self.on_regen_pad = false;
+        if self.regen.take().is_some() {
+            self.mission_hidden = false;
+        }
+        self.paint_steering = PaintSteering::default();
         self.air_peak_y = pos.y;
         self.bot_stuck_timer = 0.0;
         self.bot_reverse_timer = 0.0;
@@ -1448,25 +1542,24 @@ impl VehicleState {
         self.fire_driver = None;
     }
 
-    // 0x100a0620 -> 0x100a05a0 -> car vtable +0xfc (0x10067640):
-    // one activation, no speed test. Model the retail regeneration sequence
-    // as a full service on entry, preserving the driver's pose and momentum.
+    // Only report contact here. The multiplayer manager replaces the
+    // actor, independently of the old car's fade (0x100610a0).
     pub(crate) fn enter_regen_pad(&mut self, world: &SimWorld) -> bool {
-        let inside = !self.destroyed && world.is_on_regen_pad(self.position);
+        let inside = self.is_active() && !world.regen_pads.is_empty() && {
+            // 0x10058adf..0x10058d68 and 0x101d7b9f. The parsed box
+            // already includes the CDF offsets, but not the fixed trim.
+            let min = self
+                .spec
+                .bbox_min
+                .with_y(0.5 + self.spec.bbox_bottom_offset)
+                + Vec3::new(0.06, 0., 0.16);
+            let max = self.spec.bbox_max - Vec3::new(0.06, 0., 0.08);
+            let (local, radius) = crate::world::pad_sphere(min, max);
+            world.touches_regen_pad(self.position + self.rotation * local, radius)
+        };
         let entered = inside && !self.on_regen_pad;
         self.on_regen_pad = inside;
-        if !entered {
-            return false;
-        }
-        self.armor = self.spec.max_armor;
-        self.internal = self.spec.max_internal;
-        self.internal_damage = InternalDamage::default();
-        self.wheel_blown = [false; 4];
-        self.clear_burn();
-        self.threats.fire_x_timer = 0.0;
-        self.threats.oil_slick_timer = 0.0;
-        self.threats.stall_timer = 0.0;
-        true
+        entered
     }
 
     pub fn flip_upright(&mut self) {
@@ -2419,10 +2512,6 @@ fn integrate_vehicle(
     {
         v.surface_index = surface;
     }
-    if v.in_water {
-        v.clear_burn();
-    }
-
     let bmin = v.spec.bbox_min + Vec3::new(0.06, 0.0, 0.16);
     let bmax = v.spec.bbox_max - Vec3::new(0.06, 0.0, 0.08);
     let corners = [
@@ -3044,7 +3133,7 @@ pub(crate) fn resolve_vehicle_contact(
     support_order: std::cmp::Ordering,
     support_forward: Option<Vec3>,
 ) -> Option<(f32, f32, f32, bool)> {
-    if a.mission_hidden || b.mission_hidden {
+    if a.mission_hidden || b.mission_hidden || a.regen.is_some() || b.regen.is_some() {
         return None;
     }
     let offset_a = a.rotation * a.spec.bbox_center;
@@ -3859,7 +3948,7 @@ mod tests {
             assert!(old.road_noise.is_some() && old.skid.is_some());
             sim.world.water_level = 1.4;
             sim.step(FIXED_DT, &switch);
-            assert!(sim.pedestrian.swimming && sim.player_vehicle_index().is_none());
+            assert!(!sim.pedestrian.swimming && sim.player_vehicle_index().is_none());
             assert_eq!(sim.player_tire_audio(), silence);
             sim.world.water_level = 0.;
             let mut target = sim.vehicles[first].clone();

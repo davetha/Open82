@@ -375,6 +375,7 @@ pub struct SimWorld {
     pub(crate) wall_sweeps: BTreeMap<usize, WallSweep>,
     pub switches: Vec<SwitchInstance>,
     pub regen_pads: Vec<RegenPad>,
+    ped_pad_sphere: (Vec3, f32),
     pub trout_zones: Vec<TroutZone>,
     pub spawn_points: Vec<SpawnPoint>,
     pub race_checkpoints: Vec<Vec3>,
@@ -629,6 +630,40 @@ fn extract_mesh_tris_and_coll_boxes(
     )
 }
 
+// PEDO 0x10092dd0..0x10092e0b trims the model by .1 on X/Z,
+// and fixes Y to .65..1.4 before the same sphere builder as CAR.
+fn pedestrian_pad_sphere(vfs: &dyn VfsProvider, has_pads: bool) -> (Vec3, f32) {
+    let model = has_pads
+        .then(|| resolve_sbx_bytes("taurus.six", vfs))
+        .flatten()
+        .and_then(|bytes| SbxModel::parse(&bytes).ok());
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    if let Some(model) = model {
+        for (i, node) in model.nodes.iter().enumerate() {
+            if let Some(mesh) = &node.mesh {
+                let m = model.world_transform(i);
+                for &vertex in &mesh.vertices {
+                    let p = m.transform_point3(Vec3::from_array(vertex));
+                    min = min.min(p);
+                    max = max.max(p);
+                }
+            }
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return (Vec3::Y * 1.025, 0.5);
+    }
+    let trim = Vec3::new(0.1, 0., 0.1);
+    pad_sphere(min.with_y(0.65) + trim, max.with_y(1.4) - trim)
+}
+
+// 0x101d73e3..0x101d751e, local box midpoint and half diagonal.
+pub(crate) fn pad_sphere(min: Vec3, max: Vec3) -> (Vec3, f32) {
+    let half = (max - min) * 0.5;
+    (min + half, half.length())
+}
+
 impl SimWorld {
     pub fn from_arena(
         level_name: impl Into<String>,
@@ -736,11 +771,10 @@ impl SimWorld {
             // 0x1009f3f7..0x1009f4cd: Regen_Object registers a sphere at
             // frm-H_REGEN. The separate animated aagyrpt1 is a Structure_Object.
             // Trigger_Radius alone is also used by other classes (e.g. gates).
-            let regen_node = model.find_node("H_REGEN");
-            if stf_def.class == ObjectClass::Regen || regen_node.is_some() {
-                let local = regen_node
-                    .map(|i| model.world_transform(i).w_axis.truncate())
-                    .unwrap_or(Vec3::ZERO);
+            if stf_def.class == ObjectClass::Regen
+                && let Some(node) = model.find_node("H_REGEN")
+            {
+                let local = model.world_transform(node).w_axis.truncate();
                 regen_pads.push(RegenPad {
                     position: pos + rot * local,
                     radius: stf_def
@@ -1118,6 +1152,7 @@ impl SimWorld {
             gate_revision: 0,
             wall_sweeps: BTreeMap::new(),
             switches,
+            ped_pad_sphere: pedestrian_pad_sphere(vfs, !regen_pads.is_empty()),
             regen_pads,
             trout_zones,
             spawn_points,
@@ -1137,7 +1172,7 @@ impl SimWorld {
     // 0x100e4f30 sets tile flag 0x800 if any vertex is under water.
     // 0x100cb4c1 then checks the uncompressed tire base against the plane.
     pub(crate) fn wheel_in_water(&self, base: Vec3) -> bool {
-        if self.water_level <= 0.01 || base.y >= self.water_level {
+        if base.y >= self.water_level {
             return false;
         }
         let bounds = self.terrain.bounds;
@@ -2250,12 +2285,17 @@ impl SimWorld {
     }
 
     pub fn is_on_regen_pad(&self, pos: Vec3) -> bool {
-        // The vehicle position is near the tires. At local z=9.535 the Tube
-        // deck is at 6.82, but H_REGEN is at 10.028. Approximate the chassis
-        // with a sphere resting on the deck, not a point at ground level.
+        // Position-only query for the client. Simulation uses the actual
+        // transformed actor sphere, including chassis-specific offsets.
         self.touches_regen_pad(pos + Vec3::Y * 1.25, 1.25)
     }
 
+    pub(crate) fn pedestrian_pad(&self, position: Vec3, yaw: f32) -> bool {
+        let (local, radius) = self.ped_pad_sphere;
+        self.touches_regen_pad(position + Quat::from_rotation_y(yaw) * local, radius)
+    }
+
+    // 0x101ea98e -> 0x101d24e0 accepts equality in all three dimensions.
     pub(crate) fn touches_regen_pad(&self, center: Vec3, radius: f32) -> bool {
         self.regen_pads
             .iter()

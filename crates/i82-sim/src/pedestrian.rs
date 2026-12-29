@@ -57,6 +57,7 @@ pub struct PedestrianState {
     pub velocity: Vec3,
     pub yaw: f32,
     pub grounded: bool,
+    /// Kept for old snapshots. PEDO uses ordinary ground support under water.
     pub swimming: bool,
     pub health: f32,
     pub max_health: f32,
@@ -155,11 +156,6 @@ const STEP_HEIGHT: f32 = 0.35;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub const ROLL_DURATION: f32 = 0.36;
 pub const HANDGUN_INTERVAL: f32 = 0.35;
-
-fn swim_height(world: &SimWorld, floor: f32) -> Option<f32> {
-    let level = world.water_level - 1.10;
-    (world.water_level > 0.01 && floor < level).then_some(level)
-}
 
 impl PedestrianState {
     pub fn spawn_beside_vehicle(veh_pos: Vec3, veh_yaw: f32, world: &SimWorld) -> Self {
@@ -276,12 +272,8 @@ impl PedestrianState {
                 continue;
             }
             let ground = world.sample_ground_below(pos, pos.y.max(center.y) + STEP_HEIGHT);
-            let swim = swim_height(world, ground.height);
-            pos.y = swim.unwrap_or(ground.height);
-            if center.y - pos.y >= 2.6
-                || pos.y > center.y + 1.5
-                || (swim.is_none() && ground.normal.y < MIN_UP)
-            {
+            pos.y = ground.height;
+            if center.y - pos.y >= 2.6 || pos.y > center.y + 1.5 || ground.normal.y < MIN_UP {
                 continue;
             }
             // Check the path as well as the destination. An otherwise
@@ -292,8 +284,6 @@ impl PedestrianState {
             return Some(Self {
                 position: pos,
                 yaw: forward.x.atan2(forward.z),
-                swimming: swim.is_some(),
-                grounded: swim.is_none(),
                 ..Self::default()
             });
         }
@@ -539,7 +529,7 @@ impl PedestrianState {
                     let Some(ground) = probe(sample.with_y(y)) else {
                         continue 'edge;
                     };
-                    let next_y = swim_height(world, ground.height).unwrap_or(ground.height);
+                    let next_y = ground.height;
                     let rise = next_y - y;
                     if rise.abs() > STEP_HEIGHT || (rise > 0.001 && ground.normal.y < MIN_UP) {
                         continue 'edge;
@@ -666,7 +656,7 @@ impl PedestrianState {
                         .filter(|hit| direction.dot(hit.normal) < 0.)
                 });
             let floor = world.sample_ground(ahead).height;
-            let rise = swim_height(world, floor).unwrap_or(floor) - self.position.y;
+            let rise = floor - self.position.y;
             if blocked_waypoint
                 || hit.is_some()
                 || rise.abs() > STEP_HEIGHT
@@ -738,6 +728,9 @@ impl PedestrianState {
         if self.handgun_cooldown < 1e-6 {
             self.handgun_cooldown = 0.0;
         }
+        // 0x10096d1c probes the ground and 0x10097261 uses its friction.
+        // There is no separate support plane or locomotion state for water.
+        self.swimming = false;
         let was_rolling = self.roll_timer > 0.0;
         self.roll_timer = (self.roll_timer - dt).max(0.0);
         self.yaw += input.turn_yaw * dt;
@@ -761,16 +754,10 @@ impl PedestrianState {
             } else {
                 self.jog_speed
             };
-            let target = direction * speed * if self.swimming { 0.58 } else { 1.0 };
+            let target = direction * speed;
             // A short ground response (~0.09 s to jog) and weaker air control
             // preserve momentum from jumps and blast impulses.
-            let acceleration = if self.swimming {
-                14.0
-            } else if self.grounded {
-                52.0
-            } else {
-                7.0
-            };
+            let acceleration = if self.grounded { 52.0 } else { 7.0 };
             let horizontal = if was_rolling {
                 Vec3::ZERO
             } else {
@@ -779,10 +766,9 @@ impl PedestrianState {
             self.velocity = (horizontal
                 + (target - horizontal).clamp_length_max(acceleration * dt))
             .with_y(self.velocity.y);
-            if (self.grounded || self.swimming) && input.jump {
+            if self.grounded && input.jump {
                 self.velocity.y = (2.0 * GRAVITY * self.jump_height).sqrt();
                 self.grounded = false;
-                self.swimming = false;
             }
         }
 
@@ -1398,7 +1384,7 @@ impl PedestrianState {
     fn advance(&mut self, world: &SimWorld, dt: f32, interval: [f32; 2]) {
         let start = self.position;
         let mut pos = start + self.velocity * dt;
-        if !self.grounded && !self.swimming {
+        if !self.grounded {
             pos.y -= 0.5 * GRAVITY * dt * dt;
             self.velocity.y -= GRAVITY * dt;
         }
@@ -1445,7 +1431,7 @@ impl PedestrianState {
             self.velocity = Vec3::Y * self.velocity.y;
         }
 
-        let supported = self.grounded || self.swimming;
+        let supported = self.grounded;
         let max_rise = if supported { STEP_HEIGHT } else { 0.02 };
         // Probe the body volume for a raised support before accepting it.
         // The car solver can exempt ramp skirts up to 1.5 m high.
@@ -1468,23 +1454,12 @@ impl PedestrianState {
             self.velocity.y = 0.0;
         }
         let snap = if supported { 0.12 } else { 0.0 };
-        if let Some(level) = swim_height(world, ground.height)
-            && self.velocity.y <= 0.0
-            && pos.y <= level + snap
-        {
-            pos.y = level;
-            self.velocity.y = 0.0;
-            self.swimming = true;
-            self.grounded = false;
-            self.roll_timer = 0.0;
-        } else if self.velocity.y <= 0.0 && pos.y <= ground.height + snap {
+        if self.velocity.y <= 0.0 && pos.y <= ground.height + snap {
             pos.y = ground.height;
             self.velocity.y = 0.0;
             self.grounded = true;
-            self.swimming = false;
         } else {
             self.grounded = false;
-            self.swimming = false;
         }
         self.position = pos;
     }
@@ -1885,18 +1860,18 @@ mod tests {
     }
 
     #[test]
-    fn water_catches_a_fall_but_does_not_recapture_an_upward_jump() {
+    fn wave107_underwater_fall_and_jump_use_the_bed() {
         let mut world = flat_world();
         world.water_level = 3.0;
         let mut ped = standing();
         ped.position.y = 3.0;
         ped.grounded = false;
-        for _ in 0..60 {
+        for _ in 0..80 {
             ped.step(Default::default(), &world, FIXED_DT);
         }
-        assert!(ped.swimming && !ped.grounded);
+        assert!(!ped.swimming && ped.grounded);
         let surface = ped.position.y;
-        assert!((surface - 1.9).abs() < 1e-5);
+        assert_eq!(surface, world.sample_ground(ped.position).height);
         ped.step(
             PedestrianInput {
                 jump: true,
