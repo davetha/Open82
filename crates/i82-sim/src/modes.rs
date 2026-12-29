@@ -193,6 +193,7 @@ pub struct ModeRuntime {
     /// does not specify when the host latched its result.
     #[serde(default)]
     pub match_exit_deadline: Option<f64>,
+    /// Open82 standings while playing, then the localized match result.
     pub status_banner: String,
 }
 
@@ -1133,7 +1134,15 @@ impl ModeRuntime {
         vehicles: &mut [VehicleState],
         events: &mut Vec<SimEvent>,
     ) {
+        // Standalone mode callers have one unlocalized feed. Only the
+        // session path below needs to route hints to a separate HUD view.
+        let first = events.len();
         self.step_with_pedestrians(dt, world, vehicles, &[], None, events);
+        for event in &mut events[first..] {
+            if let SimEvent::HelperMessage(text) = event {
+                *event = SimEvent::FeedMessage(std::mem::take(text));
+            }
+        }
     }
 
     /// Returns the ID of a pedestrian killed by fuse expiry, if any.
@@ -1283,7 +1292,7 @@ impl ModeRuntime {
                 }
                 trout.retire(former.map(Actor::mount), self.objective_elapsed);
                 if let Some(former) = former {
-                    events.push(SimEvent::FeedMessage(format!(
+                    events.push(SimEvent::HelperMessage(format!(
                         "{} dropped {}'s trout!",
                         former.car.driver_name,
                         Self::team_name(trout.team)
@@ -1304,7 +1313,7 @@ impl ModeRuntime {
                 trout.position = trout.home_pos;
                 trout.at_home = true;
                 trout.dropped_timer = 0.;
-                events.push(SimEvent::FeedMessage(format!(
+                events.push(SimEvent::HelperMessage(format!(
                     "{}'s trout returned home!",
                     Self::team_name(trout.team)
                 )));
@@ -1539,7 +1548,7 @@ impl ModeRuntime {
                         *elapsed += row.last_lap_secs;
                         row.score = race_score(row.laps, *elapsed);
                         row.lap_start_time = self.match_time;
-                        events.push(SimEvent::FeedMessage(format!(
+                        events.push(SimEvent::HelperMessage(format!(
                             "{} completed Lap {}/{} ({:.1}s)!",
                             v.driver_name, row.laps, goal, row.last_lap_secs
                         )));

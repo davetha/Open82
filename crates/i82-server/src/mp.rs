@@ -144,6 +144,8 @@ pub struct CreateRoomRequest {
     #[serde(default)]
     pub restrict_flags: Vec<String>,
     #[serde(default)]
+    pub auto_respawn: bool,
+    #[serde(default)]
     pub host: String,
 }
 
@@ -412,6 +414,8 @@ pub enum ServerPacket {
         max_weight_class: String,
         #[serde(default)]
         restrict_flags: Vec<String>,
+        #[serde(default)]
+        auto_respawn: bool,
         peers: Vec<PeerPose>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bots: Vec<BotPose>,
@@ -591,6 +595,8 @@ pub struct RoomSummary {
     pub max_weight_class: String,
     #[serde(default)]
     pub restrict_flags: Vec<String>,
+    #[serde(default)]
+    pub auto_respawn: bool,
     pub persistent: bool,
     pub has_password: bool,
     pub mods: usize,
@@ -641,6 +647,7 @@ struct RoomState {
     // Recompute from these on each map switch, including overlapping host/map flags.
     host_flags: Vec<String>,
     restrict_flags: Vec<String>,
+    auto_respawn: bool,
     persistent: bool,
     arena: String,
     mode: String,
@@ -882,10 +889,11 @@ fn validate_custom_vdf_for_room_with_classes(
         return Err("Custom vehicle VDF exceeds 8192 bytes".to_string());
     }
     // G3: reject malformed custom VDFs loudly instead of silently passing them
-    let def = i82_formats::ascii::parse_vdf(raw.trim())
-        .map_err(|e| format!("Invalid custom vehicle VDF: {e}"))?;
+    let def = i82_formats::ascii::parse_vdf(raw.trim()).map_err(|e| {
+        format!("You were booted for having an invalid vehicle! Invalid custom vehicle VDF: {e}")
+    })?;
     if def.chassis.trim().is_empty() {
-        return Err("Invalid custom vehicle VDF: missing Chassis".to_string());
+        return Err("You were booted for having an invalid vehicle! Invalid custom vehicle VDF: missing Chassis".to_string());
     }
 
     if room.max_value > 0
@@ -893,7 +901,7 @@ fn validate_custom_vdf_for_room_with_classes(
         && cost > room.max_value as f32 + 0.01
     {
         return Err(format!(
-            "Vehicle value (${cost:.0}) exceeds room limit (${})",
+            "You have an illegal vehicle! Vehicle value (${cost:.0}) exceeds room limit (${})",
             room.max_value
         ));
     }
@@ -904,7 +912,7 @@ fn validate_custom_vdf_for_room_with_classes(
         let veh_cls = classify_vdf_weight_class(&def, chassis_classes);
         if weight_class_rank(&veh_cls) > weight_class_rank(&max_cls) {
             return Err(format!(
-                "Vehicle weight class ({veh_cls}) exceeds room limit ({max_cls})"
+                "You have an illegal vehicle! Vehicle weight class ({veh_cls}) exceeds room limit ({max_cls})"
             ));
         }
     }
@@ -923,7 +931,7 @@ fn validate_custom_vdf_for_room_with_classes(
             .count();
     if shield_count > 1 {
         return Err(format!(
-            "Vehicle exceeds retail limit of 1 shield ({shield_count} mounted)"
+            "You have an illegal vehicle! Vehicle exceeds retail limit of 1 shield ({shield_count} mounted)"
         ));
     }
     let special_count = def
@@ -938,7 +946,7 @@ fn validate_custom_vdf_for_room_with_classes(
             .count();
     if special_count > 2 {
         return Err(format!(
-            "Vehicle exceeds retail limit of 2 specials ({special_count} mounted)"
+            "You have an illegal vehicle! Vehicle exceeds retail limit of 2 specials ({special_count} mounted)"
         ));
     }
 
@@ -1328,6 +1336,7 @@ impl MpHub {
                             .copied()
                             .unwrap_or_default(),
                     ),
+                    auto_respawn: false,
                     persistent: true,
                     arena: arena.to_string(),
                     mode: mode.to_string(),
@@ -1415,6 +1424,7 @@ impl MpHub {
                 max_value: r.max_value,
                 max_weight_class: r.max_weight_class.clone(),
                 restrict_flags: r.restrict_flags.clone(),
+                auto_respawn: r.auto_respawn,
                 persistent: r.persistent,
                 has_password: !r.password.is_empty(),
                 mods: r.mods.len(),
@@ -1502,6 +1512,7 @@ impl MpHub {
             max_value,
             max_weight_class: max_weight_class.clone(),
             restrict_flags: restrict_flags.clone(),
+            auto_respawn: req.auto_respawn,
             persistent: false,
             has_password: !password.is_empty(),
             mods: 0,
@@ -1524,6 +1535,7 @@ impl MpHub {
                 max_weight_class,
                 host_flags,
                 restrict_flags,
+                auto_respawn: req.auto_respawn,
                 persistent: false,
                 arena,
                 mode,
@@ -1805,6 +1817,7 @@ impl MpHub {
                                         max_weight_class: String::new(),
                                         host_flags: Vec::new(),
                                         restrict_flags: merged_flags(&[], self.map_rules.get(&map_filename(&arena)).copied().unwrap_or_default()),
+                                        auto_respawn: false,
                                         persistent: false,
                                         arena: arena.clone(),
                                         mode: mode.clone(),
@@ -1931,6 +1944,7 @@ impl MpHub {
                                         max_value: r.max_value,
                                         max_weight_class: r.max_weight_class.clone(),
                                         restrict_flags: r.restrict_flags.clone(),
+                                        auto_respawn: r.auto_respawn,
                                         peers: existing,
                                         bots: r.bot_poses.clone(),
                                         broken_props,
@@ -2744,6 +2758,7 @@ mod tests {
                 max_value: 0,
                 max_weight_class: String::new(),
                 restrict_flags: Vec::new(),
+                auto_respawn: false,
                 host: "Dave".to_string(),
             })
             .await
@@ -2819,6 +2834,7 @@ mod tests {
             max_value: 0,
             max_weight_class: String::new(),
             restrict_flags: vec![],
+            auto_respawn: false,
             peers: vec![],
             broken_props: vec![],
             active_hazards: vec![],
@@ -3031,6 +3047,7 @@ mod tests {
                 "no_droppers".to_string(),
                 "no_specials".to_string(),
             ],
+            auto_respawn: false,
             peers: vec![],
             broken_props: vec![],
             active_hazards: vec![],
@@ -3075,6 +3092,7 @@ mod tests {
             max_value: 6_000,
             max_weight_class: "light".to_string(),
             restrict_flags: vec!["no_missiles".to_string(), "no_lasers".to_string()],
+            auto_respawn: false,
             persistent: false,
             has_password: false,
             mods: 0,
@@ -3149,10 +3167,12 @@ mod tests {
                     "no_droppers".to_string(),
                     "no_missiles".to_string(),
                 ],
+                auto_respawn: true,
                 host: "Skeeter".to_string(),
             })
             .await
             .expect("create restricted room");
+        assert!(created.auto_respawn);
         assert_eq!(created.max_value, 18_000);
         assert_eq!(created.max_weight_class, "heavy");
         assert_eq!(created.restrict_flags, vec!["no_missiles", "no_droppers"]);
@@ -3269,6 +3289,7 @@ mod tests {
                 "no_specials".to_string(),
                 "no_lasers".to_string(),
             ],
+            auto_respawn: false,
             persistent: false,
             arena: "m10".to_string(),
             mode: "killfest".to_string(),
@@ -3566,6 +3587,7 @@ Vehicle_Data {
             max_weight_class: String::new(),
             host_flags: Vec::new(),
             restrict_flags: flags.into_iter().map(str::to_string).collect(),
+            auto_respawn: false,
             persistent: false,
             arena: "m10".to_string(),
             mode: "ctt".to_string(),
@@ -3679,6 +3701,7 @@ Vehicle_Data {
                 max_value: 0,
                 max_weight_class: String::new(),
                 restrict_flags: Vec::new(),
+                auto_respawn: false,
                 host: "Taurus".to_string(),
             })
             .await
@@ -3715,6 +3738,7 @@ Vehicle_Data {
             max_value: 0,
             max_weight_class: String::new(),
             restrict_flags: vec![],
+            auto_respawn: false,
             peers: vec![],
             broken_props: vec![],
             active_hazards: vec![snap.clone()],
@@ -3754,6 +3778,7 @@ Vehicle_Data {
             max_weight_class: max_weight_class.to_string(),
             host_flags: Vec::new(),
             restrict_flags: flags.into_iter().map(str::to_string).collect(),
+            auto_respawn: false,
             persistent: false,
             arena: "m10".to_string(),
             mode: "killfest".to_string(),
@@ -5480,6 +5505,7 @@ Vehicle_Data {
             max_value: 0,
             max_weight_class: String::new(),
             restrict_flags: Vec::new(),
+            auto_respawn: false,
             host: "Host".to_string(),
         };
         let room = hub.create_room(req).await.unwrap();
@@ -5608,6 +5634,7 @@ Vehicle_Data {
             max_value: 0,
             max_weight_class: String::new(),
             restrict_flags: Vec::new(),
+            auto_respawn: false,
             host: "Observer".to_string(),
         };
         let room = hub.create_room(req).await.unwrap();
@@ -5683,6 +5710,7 @@ Vehicle_Data {
                 max_value: 0,
                 max_weight_class: String::new(),
                 restrict_flags: Vec::new(),
+                auto_respawn: false,
                 host: "Alice".to_string(),
             })
             .await

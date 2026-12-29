@@ -595,6 +595,7 @@ function cacheDom() {
     ["host-potato-timer", "hostPotatoTimer"],
     ["host-max-value", "hostMaxValue"],
     ["host-max-weight", "hostMaxWeight"],
+    ["host-auto-respawn", "hostAutoRespawn"],
     ["host-no-weapons", "hostNoWeapons"],
     ["host-no-armor", "hostNoArmor"],
     ["host-no-shields", "hostNoShields"],
@@ -1596,6 +1597,7 @@ function formatRoomRulesLine(room) {
     const clean = String(flag || "").trim().replace(/_/g, " ");
     if (clean) parts.push(clean.replace(/\b\w/g, (c) => c.toUpperCase()));
   }
+  if (room.auto_respawn) parts.push("Auto-Respawn");
   return parts.join(" · ");
 }
 
@@ -3027,6 +3029,8 @@ async function toggleMultiplayer(opts = null) {
               }
             } else if (ev.type === "mission_result") {
               handleMissionResult(ev);
+            } else if (ev.type === "gamepad_rumble") {
+              triggerGamepadRumble(ev.strong, ev.weak, ev.ms);
             } else if (ev.type === "match_over" || ev.type === "match_ended") {
               if (!shell.matchOverShown) handleMatchOverPayload(ev, true);
             } else if (
@@ -3228,6 +3232,9 @@ async function toggleMultiplayer(opts = null) {
       }
       if (typeof msg.team_count === "number") {
         shell.wasm?.set_team_count?.(msg.team_count);
+      }
+      if (typeof msg.auto_respawn === "boolean") {
+        shell.wasm?.set_auto_respawn?.(msg.auto_respawn);
       }
       const rules = {
         max_value: Number(msg.max_value) || 0,
@@ -3555,6 +3562,7 @@ function leaveMultiplayer() {
   shell.mpPendingClearCustomVdf = false;
   shell.mpSentVdfHash = "";
   if (shell.mpPeerId != null) shell.wasm?.set_mp_peer_id?.(0);
+  shell.wasm?.set_auto_respawn?.(Boolean(shell.autoRespawn));
   shell.mpBotNames.clear();
   shell.mpAiBots = 0;
   shell.mpAiDifficulty = 1;
@@ -3590,6 +3598,8 @@ function startSoloEventPoll() {
             appendLobbyChat("System", msg);
           } else if (ev.type === "mission_result") {
             handleMissionResult(ev);
+          } else if (ev.type === "gamepad_rumble") {
+            triggerGamepadRumble(ev.strong, ev.weak, ev.ms);
           } else if (ev.type === "mode_sync" && ev.match_over && !shell.matchOverShown) {
             handleMatchOverPayload(ev);
           } else if ((ev.type === "match_over" || ev.type === "match_ended") && !shell.matchOverShown) {
@@ -3627,6 +3637,7 @@ async function startClient() {
     shell.wasm.set_lens_flares?.(shell.lensFlares !== false);
     shell.wasm.set_car_shine?.(shell.carShine !== false);
     shell.wasm.set_water_reflections?.(shell.waterReflections !== false);
+    shell.wasm.set_hud_helpers?.(Boolean(shell.hudHelpers));
     shell.wasm.set_profanity_vo?.(Boolean(shell.profanityVo));
     shell.wasm.set_bail_out_dive?.(Boolean(shell.lostFeaturesActive && shell.bailOutDive));
   } catch (err) {
@@ -4144,6 +4155,29 @@ function readTriggerValue(btn) {
   if (!btn) return 0;
   const val = typeof btn.value === "number" ? btn.value : btn.pressed ? 1 : 0;
   return val > GAMEPAD_TRIGGER_DEADZONE ? Math.min(1, val) : 0;
+}
+
+let lastGamepadRumbleMs = 0;
+
+function triggerGamepadRumble(strong, weak, durationMs) {
+  if (shell.gamepadRumble === false) return;
+  const now = performance.now();
+  if (now - lastGamepadRumbleMs < 85) return;
+  const gp = findConnectedGamepad();
+  const actuator = gp?.vibrationActuator;
+  if (!actuator || typeof actuator.playEffect !== "function") return;
+  lastGamepadRumbleMs = now;
+  const s = Math.max(0, Math.min(1, Number(strong) || 0));
+  const w = Math.max(0, Math.min(1, Number(weak) || 0));
+  const ms = Math.max(30, Math.min(500, Math.round(Number(durationMs) || 80)));
+  try {
+    actuator.playEffect("dual-rumble", {
+      startDelay: 0,
+      duration: ms,
+      weakMagnitude: w,
+      strongMagnitude: s,
+    }).catch?.(() => {});
+  } catch {}
 }
 
 function clearGamepadInput() {
@@ -4749,6 +4783,7 @@ function wireUi() {
           max_value: maxValue,
           max_weight_class: maxWeightClass,
           restrict_flags: restrictFlags,
+          auto_respawn: Boolean(dom.hostAutoRespawn?.checked),
           host: callsign,
         }),
       });
@@ -4972,6 +5007,27 @@ function wireUi() {
       shell.waterReflections = waterReflToggle.checked;
       localStorage.setItem("i82_water_reflections", shell.waterReflections ? "1" : "0");
       shell.wasm?.set_water_reflections?.(shell.waterReflections);
+    });
+  }
+
+  const hudHelpersToggle = document.getElementById("opt-hud-helpers");
+  shell.hudHelpers = readGfxFlag("i82_hud_helpers", false);
+  if (hudHelpersToggle) {
+    hudHelpersToggle.checked = shell.hudHelpers;
+    hudHelpersToggle.addEventListener("change", () => {
+      shell.hudHelpers = hudHelpersToggle.checked;
+      localStorage.setItem("i82_hud_helpers", shell.hudHelpers ? "1" : "0");
+      shell.wasm?.set_hud_helpers?.(shell.hudHelpers);
+    });
+  }
+
+  const gamepadRumbleToggle = document.getElementById("opt-gamepad-rumble");
+  shell.gamepadRumble = readGfxFlag("i82_gamepad_rumble", true);
+  if (gamepadRumbleToggle) {
+    gamepadRumbleToggle.checked = shell.gamepadRumble;
+    gamepadRumbleToggle.addEventListener("change", () => {
+      shell.gamepadRumble = gamepadRumbleToggle.checked;
+      localStorage.setItem("i82_gamepad_rumble", shell.gamepadRumble ? "1" : "0");
     });
   }
 

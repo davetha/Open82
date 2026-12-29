@@ -417,7 +417,11 @@ pub struct SimSession {
     pub active_laser_beams: Vec<ActiveLaserBeam>,
     emitters: weapons::Emitters,
     pub events: Vec<SimEvent>,
+    /// Full history, including the optional Open82 control and mode hints.
     pub feed: Vec<String>,
+    // Keep a separate six-line history so helper toasts cannot displace kills
+    // or captions when the host switches HUD presentation mid-match.
+    classic_feed: Vec<String>,
     pub sim_time: f32,
     special_time_residual: f64,
     pub local_peer_id: Option<u32>,
@@ -1119,6 +1123,7 @@ impl SimSession {
             active_laser_beams: Vec::new(),
             emitters: weapons::Emitters::default(),
             events: Vec::new(),
+            classic_feed: Vec::new(),
             feed: vec![format!(
                 "Entered {} - \"{}\" [{}]",
                 level_name,
@@ -1241,7 +1246,7 @@ impl SimSession {
         if self.mission_runtime.is_none() {
             self.balance_mp_bots();
         }
-        self.push_feed(format!("Mode switched to {}", effective.label()));
+        self.push_helper(format!("Mode switched to {}", effective.label()));
     }
 
     fn apply_persisted_match_options(&mut self) {
@@ -1308,7 +1313,7 @@ impl SimSession {
             {
                 row.vehicle_name = name.clone();
             }
-            self.push_feed(format!("Switched vehicle to {name}"));
+            self.push_helper(format!("Switched vehicle to {name}"));
         }
     }
 
@@ -1388,7 +1393,7 @@ impl SimSession {
             {
                 row.vehicle_name = name.clone();
             }
-            self.push_feed(format!("Equipped custom {name}"));
+            self.push_helper(format!("Equipped custom {name}"));
             return true;
         }
         false
@@ -1398,7 +1403,7 @@ impl SimSession {
         if let Some(pidx) = self.player_vehicle_index() {
             let on = !self.vehicles[pidx].headlights_on;
             self.vehicles[pidx].headlights_on = on;
-            self.push_feed(if on {
+            self.push_helper(if on {
                 "Headlights ON".to_string()
             } else {
                 "Headlights OFF".to_string()
@@ -2284,7 +2289,7 @@ impl SimSession {
                         max_health: self.pedestrian.max_health,
                         ..Default::default()
                     };
-                    self.push_feed("Respawned on foot!".to_string());
+                    self.push_helper("Respawned on foot!".to_string());
                     return;
                 }
                 rt.board_respawn(first, self.events.len());
@@ -2308,7 +2313,7 @@ impl SimSession {
         );
         self.target_lock = TargetLockState::default();
         self.finish_player_respawn();
-        self.push_feed("Vehicle respawned!".to_string());
+        self.push_helper("Vehicle respawned!".to_string());
     }
 
     fn finish_player_respawn(&mut self) {
@@ -2838,7 +2843,7 @@ impl SimSession {
             .remove_objective_holder(vehicle_id, removed_info.as_ref().map(|(_, pos)| *pos))
             && let Some((name, _)) = removed_info
         {
-            self.push_feed(format!("{name} disconnected and dropped the trout!"));
+            self.push_helper(format!("{name} disconnected and dropped the trout!"));
         }
     }
 
@@ -2917,7 +2922,7 @@ impl SimSession {
             );
         }
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
-        self.push_feed("Exited vehicle - On foot (.45 Handgun)".to_string());
+        self.push_helper("Exited vehicle - On foot (.45 Handgun)".to_string());
         true
     }
 
@@ -2987,11 +2992,22 @@ impl SimSession {
             .map(|(i, _, sign)| (i, sign))
     }
 
-    pub fn push_feed(&mut self, msg: String) {
-        self.feed.push(msg);
-        if self.feed.len() > 6 {
-            self.feed.remove(0);
+    fn append_line(feed: &mut Vec<String>, msg: String) {
+        if feed.len() == 6 {
+            feed.remove(0);
         }
+        feed.push(msg);
+    }
+
+    /// A caption, localized notification or other line for both HUD styles.
+    pub fn push_feed(&mut self, msg: String) {
+        Self::append_line(&mut self.classic_feed, msg.clone());
+        Self::append_line(&mut self.feed, msg);
+    }
+
+    /// An Open82 hint, visible only in the HUD with helpers enabled.
+    pub fn push_helper(&mut self, msg: String) {
+        Self::append_line(&mut self.feed, msg);
     }
 
     fn activate_special(&mut self, vi: usize, index: usize, announce: bool) {
@@ -3056,7 +3072,7 @@ impl SimSession {
             _ => return,
         };
         if announce {
-            self.push_feed(message.into());
+            self.push_helper(message.into());
         }
         self.events.push(SimEvent::WeaponFired {
             vehicle_id,
@@ -3309,7 +3325,7 @@ impl SimSession {
                 for (sound, position) in sw_sounds {
                     self.events.push(SimEvent::GateSound { sound, position });
                 }
-                self.push_feed("Switch activated!".to_string());
+                self.push_helper("Switch activated!".to_string());
             } else {
                 match self.player_control {
                     ControlMode::InVehicle(vid) => {
@@ -3318,7 +3334,7 @@ impl SimSession {
                             if self.vehicles[idx].velocity.length_squared() < 100. {
                                 self.exit_to_pedestrian(false);
                             } else {
-                                self.push_feed("Slow down before exiting vehicle!".to_string());
+                                self.push_helper("Slow down before exiting vehicle!".to_string());
                             }
                         }
                     }
@@ -3330,7 +3346,7 @@ impl SimSession {
                                 position: car.position,
                             });
                             let name = car.spec.name.clone();
-                            self.push_feed(format!("Pushed {name}"));
+                            self.push_helper(format!("Pushed {name}"));
                         } else if let Some(vi) = self.entry_target()
                             && self.mission_runtime.as_mut().is_none_or(|rt| {
                                 rt.unseat_driver(&mut self.vehicles[vi], &self.world, false)
@@ -3354,7 +3370,7 @@ impl SimSession {
                             self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
                             self.interaction_delay = 0.5;
                             self.reset_boarding_controls();
-                            self.push_feed(format!("Entered {}", self.vehicles[vi].spec.name));
+                            self.push_helper(format!("Entered {}", self.vehicles[vi].spec.name));
                         }
                     }
                 }
@@ -3378,7 +3394,7 @@ impl SimSession {
             self.selected_weapon = selection.selected;
             self.weapons_grouped = selection.linked;
             if cmd.toggle_group_weapons {
-                self.push_feed(if self.weapons_grouped {
+                self.push_helper(if self.weapons_grouped {
                     "Weapons GROUPED".to_string()
                 } else {
                     "Weapons UNGROUPED".to_string()
@@ -3950,7 +3966,7 @@ impl SimSession {
                         } else {
                             "Vehicle regenerated!"
                         };
-                        self.events.push(SimEvent::FeedMessage(message.into()));
+                        self.events.push(SimEvent::HelperMessage(message.into()));
                     }
                 } else if let Some(i) = request.spawn {
                     living_positions.push((veh.id, self.world.spawn_points[i].position));
@@ -4273,7 +4289,7 @@ impl SimSession {
                     });
                     if damage > 0. {
                         foot_hits.push((self.events.len(), damage, Some(v.id)));
-                        self.events.push(SimEvent::FeedMessage(format!(
+                        self.events.push(SimEvent::HelperMessage(format!(
                             "Run over by {}!",
                             v.driver_name
                         )));
@@ -4484,7 +4500,7 @@ impl SimSession {
                 continue;
             }
             let (id, attacker) = (car.id, *attacker_id);
-            self.events.push(SimEvent::FeedMessage(format!(
+            self.events.push(SimEvent::HelperMessage(format!(
                 ".45 headshot killed {}!",
                 car.driver_name
             )));
@@ -4545,17 +4561,22 @@ impl SimSession {
                 } if *attacker_id != Some(*target_id)
                     && (index >= before_mode || self.simtext.is_none()) =>
                 {
-                    new_msgs.push(message.clone())
+                    new_msgs.push((message.clone(), false))
                 }
-                SimEvent::FeedMessage(m) => new_msgs.push(m.clone()),
+                SimEvent::FeedMessage(m) => new_msgs.push((m.clone(), false)),
+                SimEvent::HelperMessage(m) => new_msgs.push((m.clone(), true)),
                 SimEvent::DriverEjected { vehicle_id } if Some(*vehicle_id) == p_vid => {
                     eject_player = true;
                 }
                 _ => {}
             }
         }
-        for m in new_msgs {
-            self.push_feed(m);
+        for (message, helper) in new_msgs {
+            if helper {
+                self.push_helper(message);
+            } else {
+                self.push_feed(message);
+            }
         }
         if eject_player
             && self
@@ -4795,7 +4816,7 @@ impl SimSession {
                 ..Default::default()
             };
         } else if friendly_only == Some(true) {
-            self.push_feed("No other friendly vehicles to target.".to_string());
+            self.push_helper("No other friendly vehicles to target.".to_string());
         }
     }
 
@@ -4867,7 +4888,24 @@ impl SimSession {
         }
     }
 
+    /// Compatibility view including Open82 controls and standings.
     pub fn hud_snapshot(&self) -> HudSnapshot {
+        self.hud_snapshot_with_helpers(true)
+    }
+
+    /// Classic HUDs can omit Open82 hints without matching English prefixes
+    /// or mutating the mode state used by announcers and the scoreboard.
+    pub fn hud_snapshot_with_helpers(&self, show_helpers: bool) -> HudSnapshot {
+        let feed = if show_helpers {
+            &self.feed
+        } else {
+            &self.classic_feed
+        };
+        let mode_banner = if show_helpers || self.mode_runtime.match_over {
+            self.mode_runtime.status_banner.clone()
+        } else {
+            String::new()
+        };
         let p_pos = self.player_position();
         let p_yaw = self.player_yaw();
         let cos_y = p_yaw.cos();
@@ -5066,7 +5104,7 @@ impl SimSession {
             })
             .unwrap_or((None, None));
 
-        let nearby_car_prompt = if self.player_control == ControlMode::OnFoot {
+        let nearby_car_prompt = if show_helpers && self.player_control == ControlMode::OnFoot {
             self.push_target()
                 .map(|(i, _)| format!("[X] Push {}", self.vehicles[i].spec.name))
                 .or_else(|| {
@@ -5125,9 +5163,9 @@ impl SimSession {
                 player_radar_uv,
                 player_yaw: p_yaw,
                 radar_blips,
-                feed: self.feed.clone(),
+                feed: feed.clone(),
                 game_mode: self.mode_runtime.mode,
-                mode_banner: self.mode_runtime.status_banner.clone(),
+                mode_banner,
                 mission_objective: self.active_mission_objective(),
                 carrying_trout,
                 has_hot_potato,
@@ -5170,9 +5208,9 @@ impl SimSession {
                 player_radar_uv,
                 player_yaw: p_yaw,
                 radar_blips,
-                feed: self.feed.clone(),
+                feed: feed.clone(),
                 game_mode: self.mode_runtime.mode,
-                mode_banner: self.mode_runtime.status_banner.clone(),
+                mode_banner,
                 mission_objective: self.active_mission_objective(),
                 carrying_trout: false,
                 has_hot_potato: false,
@@ -5344,7 +5382,7 @@ impl SimSession {
                         completed: false,
                     });
                     self.events
-                        .push(SimEvent::FeedMessage(format!("OBJECTIVE: {text}")));
+                        .push(SimEvent::HelperMessage(format!("OBJECTIVE: {text}")));
                 }
                 MissionAction::ObjectiveCompleted { index, text } => {
                     self.events.push(SimEvent::MissionObjective {

@@ -162,7 +162,7 @@ impl SimSession {
             _ => return format!("Unknown cheat code: {code}"),
         };
         let message = format!("CHEAT [{code}] {status}");
-        self.push_feed(message.clone());
+        self.push_helper(message.clone());
         message
     }
 }

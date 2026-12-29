@@ -705,6 +705,71 @@ pub fn rasterize_retail_font_line(
     Some((image, out_w as f32, out_h as f32))
 }
 
+/// Optional HUD presentation settings (H3/H8/H9/H11).
+/// `show_helper_banners` defaults `false` for authentic 1999 Classic parity:
+/// suppresses non-retail standing arena/mode banners, extra tach gear digit, and
+/// "LOCKED"/"LOCKING %" helper captions while preserving retail kill-feed, score ticker,
+/// SALVAGE cash, 4-corner lock box, mission objectives, and respawn prompts.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct HudDisplayOptions {
+    pub show_helper_banners: bool,
+}
+
+/// Retail DLL 0x10152758..0x101527a3 (H11): tracks camera-switch HUD fade `1 - exp(-16*t)`.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct HudCameraFadeState {
+    last_cam: Option<CameraMode>,
+    elapsed: f32,
+}
+
+impl Default for HudCameraFadeState {
+    fn default() -> Self {
+        Self {
+            last_cam: None,
+            elapsed: 1.0,
+        }
+    }
+}
+
+impl HudCameraFadeState {
+    pub fn alpha(&self) -> f32 {
+        (1.0 - (-16.0 * self.elapsed.max(0.0)).exp()).clamp(0.0, 1.0)
+    }
+
+    pub fn advance(&mut self, cam: CameraMode, dt: f32) -> f32 {
+        if self.last_cam.is_some_and(|prev| prev != cam) {
+            self.elapsed = 0.0;
+        }
+        self.last_cam = Some(cam);
+        self.elapsed = (self.elapsed + dt.max(0.0)).min(2.0);
+        self.alpha()
+    }
+}
+
+/// Retail DLL 0x10152a9c..0x10152c36 (H9): tach/speedo gauge color ramp from green -> amber -> red.
+pub fn retail_gauge_arc_color(frac: f32, fade_alpha: f32) -> Color {
+    let f = frac.clamp(0.0, 1.0);
+    let (r, g, b) = if f < 0.55 {
+        let t = f / 0.55;
+        (0.24 + 0.72 * t, 0.94, 0.28 * (1.0 - t))
+    } else {
+        let t = (f - 0.55) / 0.45;
+        (1.0, 0.94 - 0.70 * t, 0.08 * (1.0 - t))
+    };
+    Color::srgba(r, g, b, (0.90 * fade_alpha).clamp(0.0, 1.0))
+}
+
+fn is_non_retail_helper_feed(line: &str) -> bool {
+    (line.starts_with("Entered ") && line.ends_with(']'))
+        || line.starts_with("Mode switched to ")
+        || line.starts_with("Switched vehicle to ")
+        || line == "Respawned on foot!"
+        || line == "Vehicle respawned!"
+        || line.starts_with("Exited vehicle")
+        || line == "Switch activated!"
+        || line == "Slow down before exiting vehicle!"
+}
+
 #[derive(Resource, Clone)]
 pub struct HudState {
     pub snapshot: HudSnapshot,
@@ -730,6 +795,8 @@ pub struct DrivingHudPlugin;
 impl Plugin for DrivingHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudArtwork>()
+            .init_resource::<HudDisplayOptions>()
+            .init_resource::<HudCameraFadeState>()
             .init_resource::<WorldNameLabels>()
             .init_resource::<LensFlareOverlayState>()
             .init_resource::<RetailHudOverlays>()
@@ -3035,8 +3102,10 @@ fn retail_team_label(team: i32) -> &'static str {
 }
 
 fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
+    // Retail simtext.txt #8, #68-#79, #87-#88, #95 (H10): clean retail mode/arena header without
+    // invented title banners or dashed ASCII divider rules.
     let mut out = format!(
-        "INTERSTATE '82 SCOREBOARD - {} ({}) [{}]\n\n",
+        "{} - {} [{}]\n\n",
         snap.game_mode.label(),
         snap.level_name,
         mp_status
@@ -3044,10 +3113,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
     match snap.game_mode {
         GameMode::CaptureTheTrout => {
             out.push_str(
-                "Player            Vehicle                  Score  Catches  Saves  Kills  Ping\n",
-            );
-            out.push_str(
-                "----------------------------------------------------------------------------\n",
+                "Player            Vehicle                  Score  Catches  Saves  Kills  Ping\n\n",
             );
             let mut active_teams: Vec<i32> = snap
                 .scores
@@ -3116,10 +3182,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
         }
         GameMode::HotPotato => {
             out.push_str(
-                "Player            Vehicle                  Score  Wins  Losses  Carries  Ping\n",
-            );
-            out.push_str(
-                "-----------------------------------------------------------------------------\n",
+                "Player            Vehicle                  Score  Wins  Losses  Carries  Ping\n\n",
             );
             // Retail DLL 0x10043e83: Hot Potato ranks by signed (wins - losses).
             let mut rows: Vec<_> = snap.scores.iter().collect();
@@ -3145,10 +3208,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
         GameMode::Scored => {
             // Retail simtext.txt #32: money formats as `$%.2f` (e.g. `$100.00`).
             out.push_str(
-                "Player            Vehicle                      Cash  Kills  Deaths  Ping\n",
-            );
-            out.push_str(
-                "------------------------------------------------------------------------\n",
+                "Player            Vehicle                      Cash  Kills  Deaths  Ping\n\n",
             );
             let mut rows: Vec<_> = snap.scores.iter().collect();
             rows.sort_by(|a, b| b.cash.cmp(&a.cash).then_with(|| b.score.cmp(&a.score)));
@@ -3166,8 +3226,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             }
         }
         GameMode::Race => {
-            out.push_str("Player            Vehicle                   Laps  Last Lap  Ping\n");
-            out.push_str("----------------------------------------------------------------\n");
+            out.push_str("Player            Vehicle                   Laps  Last Lap  Ping\n\n");
             // Retail DLL 0x10043e61: Mode 5 ranks by signed packed score when present.
             let has_packed = snap.scores.iter().any(|r| r.score != 0);
             let mut rows: Vec<_> = snap.scores.iter().collect();
@@ -3195,10 +3254,7 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             // H3 (retail simtext.txt #87) + DLL 0x10043e59: Kill Fest displays signed net kills
             // (r.score, which subtracts suicides and friendly kills) and Time in game.
             out.push_str(
-                "Player            Vehicle                  Kills  Deaths    Time  Ping\n",
-            );
-            out.push_str(
-                "----------------------------------------------------------------------\n",
+                "Player            Vehicle                  Kills  Deaths    Time  Ping\n\n",
             );
             let mut active_teams: Vec<i32> = snap
                 .scores
@@ -3286,9 +3342,13 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_driving_hud_panels_and_bars(
-    time: Res<Time>,
-    state: Option<Res<HudState>>,
-    art: Res<HudArtwork>,
+    (time, state, art, hud_opts, mut reload_peaks): (
+        Res<Time>,
+        Option<Res<HudState>>,
+        Res<HudArtwork>,
+        Res<HudDisplayOptions>,
+        Local<[f32; 8]>,
+    ),
     mut root_q: Query<&mut Visibility, With<I82HudRoot>>,
     mut text_q: Query<
         (&HudTextRole, &mut Text, &mut Node, &mut TextColor),
@@ -3459,6 +3519,7 @@ fn update_driving_hud_panels_and_bars(
         None
     } else {
         extract_timer_badge(&snap.mode_banner)
+            .or_else(|| snap.potato_timer.map(|t| format!("{t:.1}s")))
     };
     let show_crank_status = snap.ignition_delay > 0.0
         && !snap.destroyed
@@ -3635,12 +3696,18 @@ fn update_driving_hud_panels_and_bars(
                         // opening briefing before Objective 1 is revealed), suppress duplicate
                         // `OBJECTIVE: ...`, `Mode switched to ...`, and `Entered ... [Kill Fest]`
                         // feed banners so ModeSub cleanly owns the mission objective/title slot.
-                        !(scripted
+                        if scripted
                             && (line.starts_with("OBJECTIVE: ")
                                 || line.starts_with("Mode switched to ")
                                 || (snap.mission_objective.is_none()
                                     && line.starts_with("Switched vehicle to "))
-                                || (line.starts_with("Entered ") && line.ends_with(']'))))
+                                || (line.starts_with("Entered ") && line.ends_with(']')))
+                        {
+                            return false;
+                        }
+                        // H3: Classic 1999 parity suppresses invented Open82 entry/mode/vehicle toasts
+                        // unless the player opts into HUD Helper Text.
+                        hud_opts.show_helper_banners || !is_non_retail_helper_feed(line)
                     })
                     .cloned()
                     .unwrap_or_default();
@@ -3662,18 +3729,34 @@ fn update_driving_hud_panels_and_bars(
                     } else {
                         format!("MISSION: {desc}")
                     }
-                } else {
+                } else if hud_opts.show_helper_banners
+                    || snap.mode_banner.contains("won!")
+                    || snap.mode_banner.contains("tie!!")
+                    || snap.mode_banner.starts_with("VICTORY")
+                    || snap.mode_banner.starts_with("DEFEAT")
+                {
                     snap.mode_banner.clone()
+                } else {
+                    String::new()
                 };
                 if let Some(t) = snap.potato_timer
                     && snap.has_hot_potato
                 {
-                    line.push_str(&format!(" | HOT POTATO ({t:.1}s)! RAM SOMEONE!"));
+                    if !line.is_empty() {
+                        line.push_str(" | ");
+                    }
+                    line.push_str(&format!("HOT POTATO ({t:.1}s)! RAM SOMEONE!"));
                 } else if snap.carrying_trout {
-                    line.push_str(" | CARRYING TROUT - RETURN TO BASE!");
+                    if !line.is_empty() {
+                        line.push_str(" | ");
+                    }
+                    line.push_str("CARRYING TROUT - RETURN TO BASE!");
                 }
                 if state.muted {
-                    line.push_str(" | [MUTED]");
+                    if !line.is_empty() {
+                        line.push_str(" | ");
+                    }
+                    line.push_str("[MUTED]");
                 }
                 **text = sanitize_hud_ascii(&line);
             }
@@ -3715,11 +3798,14 @@ fn update_driving_hud_panels_and_bars(
                 };
             }
             HudTextRole::GearGlyph => {
-                text_node.display = if snap.control_mode == ControlMode::OnFoot {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                // H8: retail 1999 tach shows only caption, arc, and two digits (0x10152410..0x10152e63).
+                // Extra gear glyph is hidden in Classic 1999 mode unless HUD Helper Text is enabled.
+                text_node.display =
+                    if hud_opts.show_helper_banners && snap.control_mode != ControlMode::OnFoot {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    };
                 **text = format_gear_glyph(snap.gear).to_string();
             }
             HudTextRole::SpeedCaption => {
@@ -3790,9 +3876,9 @@ fn update_driving_hud_panels_and_bars(
                     } else {
                         "WRECKED - PRESS FIRE TO RESPAWN".to_string()
                     }
-                } else if snap.lock_state.locked {
+                } else if hud_opts.show_helper_banners && snap.lock_state.locked {
                     "LOCKED".to_string()
-                } else if snap.lock_state.lock_progress > 0.05 {
+                } else if hud_opts.show_helper_banners && snap.lock_state.lock_progress > 0.05 {
                     format!("LOCKING {:>3.0}%", snap.lock_state.lock_progress * 100.0)
                 } else {
                     String::new()
@@ -3853,9 +3939,21 @@ fn update_driving_hud_panels_and_bars(
                     .get(idx)
                     .map(|w| {
                         if w.cooldown <= 0.02 {
+                            if let Some(peak) = reload_peaks.get_mut(idx) {
+                                *peak = 0.0;
+                            }
                             0.0
                         } else {
-                            (1.0 - w.cooldown / 0.8).clamp(0.05, 1.0)
+                            let peak = reload_peaks
+                                .get_mut(idx)
+                                .map(|p| {
+                                    if w.cooldown > *p {
+                                        *p = w.cooldown;
+                                    }
+                                    (*p).max(0.15)
+                                })
+                                .unwrap_or(0.8);
+                            (1.0 - w.cooldown / peak).clamp(0.05, 1.0)
                         }
                     })
                     .unwrap_or(0.0);
@@ -3890,6 +3988,7 @@ fn update_driving_hud_images_and_radar(
     time: Res<Time>,
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
+    mut cam_fade: ResMut<HudCameraFadeState>,
     mut img_q: Query<
         (
             &HudImageRole,
@@ -3918,6 +4017,9 @@ fn update_driving_hud_images_and_radar(
     };
     let snap = &state.snapshot;
     let t_now = time.elapsed_secs();
+    let fade_alpha = cam_fade.advance(state.cam_mode, time.delta_secs());
+    let tach_frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
+    let speed_frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
 
     let speed_int = (snap.speed_mph.round().clamp(0.0, 999.0)) as usize;
     let speed_digits = [
@@ -4028,13 +4130,22 @@ fn update_driving_hud_images_and_radar(
                     Color::srgba(1.0, 0.22, 0.16, 0.88)
                 };
             }
-            HudImageRole::TachDialBackdrop
-            | HudImageRole::TachDial
-            | HudImageRole::SpeedDialBackdrop
-            | HudImageRole::SpeedDial => {
+            HudImageRole::TachDialBackdrop | HudImageRole::SpeedDialBackdrop => {
+                // H9 (og_08.jpg / og_45.jpg): retail gauge arcs hide unlit segments instead of
+                // drawing a permanent dark silhouette underneath the lit arc.
+                node.display = Display::None;
+            }
+            HudImageRole::TachDial => {
                 if let Some(h) = &art.gauge_dial {
                     img_node.image = h.clone();
                 }
+                img_node.color = retail_gauge_arc_color(tach_frac, fade_alpha);
+            }
+            HudImageRole::SpeedDial => {
+                if let Some(h) = &art.gauge_dial {
+                    img_node.image = h.clone();
+                }
+                img_node.color = retail_gauge_arc_color(speed_frac, fade_alpha);
             }
             HudImageRole::RpmCaptionSprite => {
                 if let Some(h) = &art.rpm_caption
@@ -5848,5 +5959,97 @@ mod tests {
         let (g6_pos, _, _) = retail_lens_flare_ghost_rect(6, [0.7, 0.3], 720.0).expect("ghost 6");
         assert!(g0_pos[0] > 0.7 && g6_pos[0] < 0.3);
         assert!(g3_sz > g0_sz);
+    }
+
+    #[test]
+    fn wave145_classic_hud_hides_helper_banners_and_fades_on_camera_switch() {
+        let mut fade = HudCameraFadeState::default();
+        assert!(fade.advance(CameraMode::Chase, 0.016) > 0.99);
+        let switched = fade.advance(CameraMode::Interior, 0.016);
+        assert!(
+            switched < 0.35,
+            "H11 camera switch fade should start near 0 and follow 1-exp(-16t), got {switched}"
+        );
+        let settled = fade.advance(CameraMode::Interior, 0.5);
+        assert!(settled > 0.99);
+
+        let low = retail_gauge_arc_color(0.1, 1.0).to_srgba();
+        let high = retail_gauge_arc_color(0.95, 1.0).to_srgba();
+        assert!(low.green > low.red && high.red > high.green);
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+        let mut snap = test_hud_snapshot();
+        snap.mode_banner = "Kill Fest | Leader: Night Writer (0 kills)".to_string();
+        snap.feed
+            .push("Entered m05.msa - \"Vegas, Baby\" [Kill Fest]".to_string());
+        snap.lock_state.locked = true;
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: "OFFLINE".to_string(),
+            target_screen_norm: None,
+            target_offscreen_dir: None,
+            target_internal_frac: 1.0,
+            target_armor_frac: 1.0,
+            mission_beacon_dist_m: None,
+            mission_notification: None,
+            is_scripted_mission: false,
+        });
+        app.update();
+
+        let read_hud = |app: &mut App| -> (String, String, String, Display) {
+            let mut feed = String::new();
+            let mut mode = String::new();
+            let mut reticle = String::new();
+            let mut gear_disp = Display::Flex;
+            let mut q = app.world_mut().query::<(&HudTextRole, &Text, &Node)>();
+            for (r, t, n) in q.iter(app.world()) {
+                match *r {
+                    HudTextRole::FeedTop => feed = t.0.clone(),
+                    HudTextRole::ModeSub => mode = t.0.clone(),
+                    HudTextRole::ReticleStatus => reticle = t.0.clone(),
+                    HudTextRole::GearGlyph => gear_disp = n.display,
+                    _ => {}
+                }
+            }
+            (feed, mode, reticle, gear_disp)
+        };
+
+        // Classic 1999 default: invented standing banners, LOCKED text, and extra gear digit hidden.
+        let (feed, mode, reticle, gear_disp) = read_hud(&mut app);
+        assert_eq!(feed, "");
+        assert_eq!(mode, "");
+        assert_eq!(reticle, "");
+        assert_eq!(gear_disp, Display::None);
+
+        // Retail kill-feed events still appear in Classic 1999 mode!
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .feed
+            .push("You roasted Night Writer in a burning wreck".to_string());
+        app.update();
+        assert_eq!(
+            read_hud(&mut app).0,
+            "You roasted Night Writer in a burning wreck"
+        );
+
+        // Opt-in HUD Helper Overlays restore ModeSub, LOCKED, and GearGlyph.
+        app.world_mut()
+            .resource_mut::<HudDisplayOptions>()
+            .show_helper_banners = true;
+        app.update();
+        let (_, mode_on, reticle_on, gear_on) = read_hud(&mut app);
+        assert!(mode_on.contains("Leader: Night Writer"));
+        assert_eq!(reticle_on, "LOCKED");
+        assert_eq!(gear_on, Display::Flex);
     }
 }

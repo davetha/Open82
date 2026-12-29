@@ -1296,6 +1296,10 @@ pub struct VfxAssets {
     /// Retail 16-frame animated NO2 exhaust flame sequence (`GrdFir01.bmp..GrdFir16.bmp`,
     /// DLL `0x10184290`, 25 fps / 0.04 s per frame, additive blend).
     pub grdfir_mats: [Handle<StandardMaterial>; 16],
+    /// Retail DLL `0x10185ea0` (R8): 8 alpha-bucket `pfx_oilfire.tga` & `pfx_smk2.tga` RGB(32,32,32)
+    /// materials for smooth 20% fade-in / 80% fade-out flying-chunk fire columns and burning hulks.
+    pub oil_fire_fade_mats: [Handle<StandardMaterial>; 8],
+    pub hulk_smoke_fade_mats: [Handle<StandardMaterial>; 8],
     pub skid_mat: Handle<StandardMaterial>,
     pub brass_mat: Handle<StandardMaterial>,
     pub oil_mat: Handle<StandardMaterial>,
@@ -1448,6 +1452,32 @@ impl VfxAssets {
         let acid_boil_tex =
             load(&mut tex, images, "pfx_boil.tga").or_else(|| acid_spray_tex.clone());
         let bul_tex = load(&mut tex, images, "mstreak3.bmp");
+        let oil_fire_fade_mats = std::array::from_fn(|bucket| {
+            let alpha = ((bucket + 1) as f32 / 8.0).clamp(0.08, 1.0);
+            materials.add(StandardMaterial {
+                base_color: Color::srgba(1.0, 0.85, 0.62, alpha),
+                base_color_texture: oilfire_tex.clone(),
+                emissive: LinearRgba::new(3.6 * alpha, 1.2 * alpha, 0.2 * alpha, 1.0),
+                alpha_mode: AlphaMode::Add,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
+        let hulk_smoke_fade_mats = std::array::from_fn(|bucket| {
+            let alpha = ((bucket + 1) as f32 / 8.0).clamp(0.08, 0.92);
+            let rgb = 32.0 / 255.0;
+            materials.add(StandardMaterial {
+                base_color: Color::srgba(rgb, rgb, rgb, alpha),
+                base_color_texture: smoke_tex.clone(),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
 
         Self {
             billboard_mesh: meshes.add(Rectangle::new(1.0, 1.0)),
@@ -1537,6 +1567,8 @@ impl VfxAssets {
                 ..default()
             }),
             grdfir_mats,
+            oil_fire_fade_mats,
+            hulk_smoke_fade_mats,
             skid_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.12, 0.12, 0.12, 0.65),
                 base_color_texture: skid_tex,
@@ -2313,6 +2345,26 @@ pub struct ExplosionFlash {
 #[derive(Component)]
 pub struct AnimatedXplna;
 
+/// Retail DLL `0x10185ea0` (R8) fire-column & child-smoke puff envelope:
+/// ramps alpha 0..1 over the first 20% of life and fades 1..0 over the remaining 80%,
+/// spawning one `pfx_smk2.tga` black smoke puff (`RGB 32`, 5..7s, 2->6m, vy=2, ay=-0.1)
+/// when a fire puff crosses half-life.
+#[derive(Component, Clone, Copy)]
+pub struct RetailFireColumnVfx {
+    pub is_smoke: bool,
+    pub spawned_smoke: bool,
+    pub seed: u32,
+}
+
+fn retail_fire_column_fade_bucket(t: f32) -> usize {
+    let alpha = if t < 0.2 {
+        (t / 0.2).clamp(0.0, 1.0)
+    } else {
+        ((1.0 - t) / 0.8).clamp(0.0, 1.0)
+    };
+    ((alpha * 7.99) as usize).min(7)
+}
+
 #[derive(Component)]
 pub struct FlyingDebris {
     pub velocity: Vec3,
@@ -2321,6 +2373,8 @@ pub struct FlyingDebris {
     pub max_age: f32,
     pub floor_y: f32,
     pub emit_fire_smoke: bool,
+    pub travel_accum: f32,
+    pub puff_seed: u32,
 }
 
 #[derive(Component)]
@@ -3048,7 +3102,7 @@ pub fn setup_initial_scene(
     }
     if let Some(mut active_sim) = maybe_sim {
         active_sim.keybindings = launch.0.initial_keybindings.clone();
-        let hud_snap = active_sim.session.hud_snapshot();
+        let hud_snap = active_sim.session.hud_snapshot_with_helpers(false);
         let beacon_dist = mission_beacon_dist_m(&active_sim.session);
         let mission_notification = active_sim
             .session
@@ -3585,7 +3639,10 @@ pub fn step_simulation_system(
             ),
         >,
     ),
-    hud_state: Option<ResMut<HudState>>,
+    (hud_state, hud_opts): (
+        Option<ResMut<HudState>>,
+        Option<Res<i82_ui::HudDisplayOptions>>,
+    ),
 ) {
     let Some(mut sim_res) = active_sim else {
         return;
@@ -4018,6 +4075,74 @@ pub fn step_simulation_system(
                 ControlMode::OnFoot => None,
             };
             let sim_now = sim_res.session.sim_time;
+            let mut rumble_strong: f32 = 0.0;
+            let mut rumble_weak: f32 = 0.0;
+            let mut rumble_ms: u32 = 0;
+            let player_pos = sim_res
+                .session
+                .player_vehicle_index()
+                .map(|i| sim_res.session.vehicles[i].position)
+                .unwrap_or(sim_res.session.pedestrian.position);
+            for ev in &evs {
+                match ev {
+                    SimEvent::WeaponFired {
+                        vehicle_id, class, ..
+                    } if Some(*vehicle_id) == p_vid => {
+                        let (s, w, ms) = match class {
+                            WeaponClass::Cannon | WeaponClass::Mortar => (0.55, 0.35, 110),
+                            WeaponClass::Rocket
+                            | WeaponClass::IrMissile
+                            | WeaponClass::RadarMissile => (0.38, 0.45, 95),
+                            WeaponClass::Laser | WeaponClass::Flame => (0.12, 0.25, 55),
+                            _ => (0.15, 0.30, 50),
+                        };
+                        rumble_strong = rumble_strong.max(s);
+                        rumble_weak = rumble_weak.max(w);
+                        rumble_ms = rumble_ms.max(ms);
+                    }
+                    SimEvent::VehicleCollision {
+                        a_id,
+                        b_id,
+                        impact_speed,
+                        ..
+                    } if Some(*a_id) == p_vid || Some(*b_id) == p_vid => {
+                        let mag = ((*impact_speed - 3.0) / 28.0).clamp(0.15, 1.0);
+                        rumble_strong = rumble_strong.max(mag);
+                        rumble_weak = rumble_weak.max(mag * 0.65);
+                        rumble_ms = rumble_ms.max(180);
+                    }
+                    SimEvent::VehicleHit {
+                        target_id, damage, ..
+                    } if Some(*target_id) == p_vid => {
+                        let mag = (*damage / 600.0).clamp(0.22, 0.95);
+                        rumble_strong = rumble_strong.max(mag);
+                        rumble_weak = rumble_weak.max(mag * 0.8);
+                        rumble_ms = rumble_ms.max(140);
+                    }
+                    SimEvent::Explosion { position, radius } => {
+                        let dist = position.distance(player_pos);
+                        let reach = radius.max(18.0) * 1.4;
+                        if dist < reach {
+                            let mag = (1.0 - dist / reach).clamp(0.18, 1.0);
+                            rumble_strong = rumble_strong.max(mag);
+                            rumble_weak = rumble_weak.max(mag * 0.7);
+                            rumble_ms = rumble_ms.max(220);
+                        }
+                    }
+                    SimEvent::VehicleDestroyed { target_id, .. } if Some(*target_id) == p_vid => {
+                        rumble_strong = 1.0;
+                        rumble_weak = 0.85;
+                        rumble_ms = rumble_ms.max(360);
+                    }
+                    _ => {}
+                }
+            }
+            if rumble_ms > 0 {
+                wasm_entry::queue_outbound_mp_json(format!(
+                    "{{\"type\":\"gamepad_rumble\",\"strong\":{:.2},\"weak\":{:.2},\"ms\":{}}}",
+                    rumble_strong, rumble_weak, rumble_ms
+                ));
+            }
             for ev in &evs {
                 match ev {
                     SimEvent::WeaponFired {
@@ -5252,8 +5377,13 @@ pub fn step_simulation_system(
                 if let Some((wav, vol, min_int, ev_pos)) =
                     event_audio_cue_with_pos_opts(ev, lost_audio)
                 {
-                    let (dist_scale, pan) =
-                        i82_audio::event_stereo_mix(ev_pos, listener_pos, listener_right);
+                    let (dist_scale, pan) = i82_audio::event_stereo_mix_for(
+                        ev,
+                        &wav,
+                        ev_pos,
+                        listener_pos,
+                        listener_right,
+                    );
                     if dist_scale > 0.0 && bank.allow_one_shot(&wav, now_secs, min_int) {
                         let vol_mix = bank.volume_scale(&wav);
                         wasm_entry::queue_audio_event_json(format!(
@@ -5315,10 +5445,12 @@ pub fn step_simulation_system(
                 queue_wasm_one_shot(bank, "wpselect.wav", 0.40, now_secs, 0.12);
             }
             if prev_mode != sim_res.session.player_control {
+                // Retail DLL 0x10056d48/0x10069c1d (CAR +75c = pintocar.wav on exit) &
+                // 0x10091b97/0x1009a012 (PEDO +754 = poutocar.wav on boarding).
                 let wav = if sim_res.session.player_control == ControlMode::OnFoot {
-                    "poutocar.wav"
-                } else {
                     "pintocar.wav"
+                } else {
+                    "poutocar.wav"
                 };
                 queue_wasm_one_shot(bank, wav, 0.52, now_secs, 0.15);
             }
@@ -5497,10 +5629,12 @@ pub fn step_simulation_system(
             );
         }
         if prev_mode != sim_res.session.player_control {
+            // Retail DLL 0x10056d48/0x10069c1d (CAR +75c = pintocar.wav on exit) &
+            // 0x10091b97/0x1009a012 (PEDO +754 = poutocar.wav on boarding).
             let wav = if sim_res.session.player_control == ControlMode::OnFoot {
-                "poutocar.wav"
-            } else {
                 "pintocar.wav"
+            } else {
+                "poutocar.wav"
             };
             play_one_shot(
                 &mut commands,
@@ -5589,7 +5723,8 @@ pub fn step_simulation_system(
     }
 
     let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
-    let mut snap = sim_res.session.hud_snapshot();
+    let show_helpers = hud_opts.as_deref().is_some_and(|o| o.show_helper_banners);
+    let mut snap = sim_res.session.hud_snapshot_with_helpers(show_helpers);
     // Wave 138B: timed police siren transitions share +0xf0 with the starter; don't show START on a running car.
     if !sim_res.cranking_active && snap.engine_running {
         snap.ignition_delay = 0.0;
@@ -6413,6 +6548,8 @@ pub fn sync_sim_visuals_system(
                         max_age: 10.0,
                         floor_y,
                         emit_fire_smoke: true,
+                        travel_accum: 1.5,
+                        puff_seed: (v.id.wrapping_mul(31) ^ (ci as u32).wrapping_mul(997)),
                     });
                 }
             }
@@ -8090,6 +8227,9 @@ pub fn sync_bunker_visuals_system(
                             max_age: 3.4 + h,
                             floor_y,
                             emit_fire_smoke: true,
+                            travel_accum: 1.5,
+                            puff_seed: (bv.prop_id.wrapping_mul(17)
+                                ^ (idx as u32).wrapping_mul(97)),
                         });
                     }
                 }
@@ -8330,6 +8470,8 @@ pub fn sync_breakable_props_system(
                     max_age: 2.6 + h * 0.8,
                     floor_y,
                     emit_fire_smoke: false,
+                    travel_accum: 0.0,
+                    puff_seed: 0,
                 });
             }
             continue;
@@ -8376,6 +8518,8 @@ pub fn sync_breakable_props_system(
                 max_age: 3.4,
                 floor_y,
                 emit_fire_smoke: false,
+                travel_accum: 0.0,
+                puff_seed: 0,
             });
     }
 }
@@ -8484,47 +8628,26 @@ pub fn step_flying_debris_system(
 ) {
     let dt = time.delta_secs().min(0.05);
     let arena_root = active_sim.as_ref().map(|s| s.arena_root);
-    let t_tick = (time.elapsed_secs() * 18.0) as u32;
     for (entity, mut debris, mut tf) in &mut q {
         debris.age += dt;
         if debris.age >= debris.max_age {
             commands.entity(entity).despawn();
             continue;
         }
-        if debris.emit_fire_smoke
-            && let (Some(vfx_a), Some(root)) = (vfx.as_deref(), arena_root)
-            && t_tick.is_multiple_of(2)
-        {
-            // R8: taller, denser retail fire & thick black smoke columns trailing flying wreck chunks.
-            let use_fire = debris.age < 4.5 && t_tick.is_multiple_of(4);
-            commands.spawn((
-                ParticleVfx {
-                    velocity: Vec3::new(0.0, if use_fire { 4.2 } else { 5.0 }, 0.0),
-                    age: 0.0,
-                    max_age: if use_fire { 1.65 } else { 2.4 },
-                    start_scale: if use_fire { 1.15 } else { 1.0 },
-                    end_scale: if use_fire { 3.6 } else { 5.2 },
-                    gravity: -1.4,
-                },
-                Mesh3d(vfx_a.billboard_mesh.clone()),
-                MeshMaterial3d(if use_fire {
-                    vfx_a.oil_fire_mat.clone()
-                } else {
-                    vfx_a.smoke_mat.clone()
-                }),
-                Transform::from_translation(tf.translation),
-                ChildOf(root),
-            ));
-        }
+        let prev_pos = tf.translation;
+        let step_y = debris.velocity.y * dt - 0.5 * 19.6 * dt * dt;
         debris.velocity.y -= 19.6 * dt;
-        tf.translation += debris.velocity * dt;
+        tf.translation.x += debris.velocity.x * dt;
+        tf.translation.y += step_y;
+        tf.translation.z += debris.velocity.z * dt;
         let ang_step = debris.angular_velocity * dt;
         if ang_step.length_squared() > 1e-6 {
             tf.rotation = (Quat::from_scaled_axis(ang_step) * tf.rotation).normalize();
         }
         if tf.translation.y < debris.floor_y + 0.12 {
             tf.translation.y = debris.floor_y + 0.12;
-            // Retail 0x1006cf2f..0x1006d038: multiply vertical speed by -0.5 and halt below rebound speed 5.0.
+            // Retail 0x1006cf2f..0x1006d038: multiply vertical speed by -0.5; halt movement and
+            // switch chunk emitter to residual smoke-only (0x1006d02e -> 0x1006d340) below 5.0 m/s.
             let rebound_y = -debris.velocity.y * 0.5;
             if rebound_y >= 5.0 {
                 debris.velocity.y = rebound_y;
@@ -8534,6 +8657,69 @@ pub fn step_flying_debris_system(
             } else {
                 debris.velocity = Vec3::ZERO;
                 debris.angular_velocity = Vec3::ZERO;
+                if debris.emit_fire_smoke
+                    && let (Some(vfx_a), Some(root)) = (vfx.as_deref(), arena_root)
+                {
+                    let s = debris.puff_seed.wrapping_mul(22_695_477).wrapping_add(1);
+                    let smoke_age = 5.0 + ((s % 1000) as f32) * 0.002;
+                    commands.spawn((
+                        ParticleVfx {
+                            velocity: Vec3::new(0.0, 2.0, 0.0),
+                            age: 0.0,
+                            max_age: smoke_age,
+                            start_scale: 2.0,
+                            end_scale: 6.0,
+                            gravity: 0.1,
+                        },
+                        RetailFireColumnVfx {
+                            is_smoke: true,
+                            spawned_smoke: true,
+                            seed: s,
+                        },
+                        Mesh3d(vfx_a.billboard_mesh.clone()),
+                        MeshMaterial3d(vfx_a.hulk_smoke_fade_mats[0].clone()),
+                        Transform::from_translation(tf.translation),
+                        ChildOf(root),
+                    ));
+                }
+                debris.emit_fire_smoke = false;
+            }
+        }
+        if debris.emit_fire_smoke
+            && let (Some(vfx_a), Some(root)) = (vfx.as_deref(), arena_root)
+        {
+            // Retail DLL 0x1006c934 / 0x10185ea0 (R8): emit one pfx_oilfire.tga puff per 1.5 m
+            // of accumulated chunk travel (2.0 +- 0.5 s life, 1.2 -> 2.4 m, vy = 2, ay = 0).
+            debris.travel_accum += (tf.translation - prev_pos).length();
+            let mut emitted = 0u32;
+            while debris.travel_accum >= 1.5 && emitted < 3 {
+                debris.travel_accum -= 1.5;
+                emitted += 1;
+                debris.puff_seed = debris
+                    .puff_seed
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                let jitter_ms = (debris.puff_seed % 1000) as f32;
+                let max_age = 2.0 + (jitter_ms - 500.0) * 0.001;
+                commands.spawn((
+                    ParticleVfx {
+                        velocity: Vec3::new(0.0, 2.0, 0.0),
+                        age: 0.0,
+                        max_age,
+                        start_scale: 1.2,
+                        end_scale: 2.4,
+                        gravity: 0.0,
+                    },
+                    RetailFireColumnVfx {
+                        is_smoke: false,
+                        spawned_smoke: false,
+                        seed: debris.puff_seed,
+                    },
+                    Mesh3d(vfx_a.billboard_mesh.clone()),
+                    MeshMaterial3d(vfx_a.oil_fire_fade_mats[0].clone()),
+                    Transform::from_translation(tf.translation),
+                    ChildOf(root),
+                ));
             }
         }
     }
@@ -9007,10 +9193,13 @@ pub fn sync_vehicle_paint_damage_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
-    time: Res<Time>,
-    active_sim: Option<ResMut<ActiveSim>>,
-    vfx: Option<Res<VfxAssets>>,
-    mut hud_state: Option<ResMut<HudState>>,
+    (time, active_sim, vfx, mut hud_state, mut hulk_burn_state): (
+        Res<Time>,
+        Option<ResMut<ActiveSim>>,
+        Option<Res<VfxAssets>>,
+        Option<ResMut<HudState>>,
+        Local<std::collections::HashMap<u32, (f32, f32)>>,
+    ),
     cam_q: Query<(&Camera, &GlobalTransform), (With<Camera3d>, Without<RearViewMirrorCamera>)>,
     mut part_q: Query<
         (
@@ -9020,6 +9209,7 @@ pub fn step_vfx_and_extras_system(
             Option<&AnimatedXplna>,
             Option<&RainStreak>,
             Option<&SpinningParticle>,
+            Option<&mut RetailFireColumnVfx>,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
         ),
         Without<ScorchDecalVfx>,
@@ -9073,7 +9263,8 @@ pub fn step_vfx_and_extras_system(
         .ok()
         .map(|(_, gtf)| gtf.to_scale_rotation_translation().1)
         .unwrap_or(Quat::IDENTITY);
-    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_mat) in &mut part_q {
+    let arena_root_opt = active_sim.as_ref().map(|s| s.arena_root);
+    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_fire_col, mut maybe_mat) in &mut part_q {
         p.age += dt;
         if p.age >= p.max_age {
             commands.entity(e).despawn();
@@ -9090,8 +9281,47 @@ pub fn step_vfx_and_extras_system(
         };
         let t = (p.age / p.max_age).clamp(0.0, 0.999);
         tf.scale = Vec3::splat(p.start_scale + (p.end_scale - p.start_scale) * t);
-        if is_xplna.is_some()
-            && let (Some(mut mat), Some(vfx_a)) = (maybe_mat, vfx.as_deref())
+        if let (Some(mut fc), Some(mat), Some(vfx_a)) =
+            (maybe_fire_col, maybe_mat.as_mut(), vfx.as_deref())
+        {
+            let bucket = retail_fire_column_fade_bucket(t);
+            mat.0 = if fc.is_smoke {
+                vfx_a.hulk_smoke_fade_mats[bucket].clone()
+            } else {
+                vfx_a.oil_fire_fade_mats[bucket].clone()
+            };
+            // Retail DLL 0x10185ea0 (R8): when a fire puff crosses half-life, spawn one
+            // pfx_smk2.tga black smoke puff (RGB 32, 5..7 s, 2->6 m, vy=2, ay=-0.1).
+            if !fc.is_smoke
+                && !fc.spawned_smoke
+                && t >= 0.5
+                && let Some(root) = arena_root_opt
+            {
+                fc.spawned_smoke = true;
+                let s = fc.seed.wrapping_mul(22_695_477).wrapping_add(1);
+                let smoke_age = 5.0 + ((s % 1000) as f32) * 0.002;
+                commands.spawn((
+                    ParticleVfx {
+                        velocity: Vec3::new(0.0, 2.0, 0.0),
+                        age: 0.0,
+                        max_age: smoke_age,
+                        start_scale: 2.0,
+                        end_scale: 6.0,
+                        gravity: 0.1,
+                    },
+                    RetailFireColumnVfx {
+                        is_smoke: true,
+                        spawned_smoke: true,
+                        seed: s,
+                    },
+                    Mesh3d(vfx_a.billboard_mesh.clone()),
+                    MeshMaterial3d(vfx_a.hulk_smoke_fade_mats[0].clone()),
+                    Transform::from_translation(tf.translation).with_rotation(cam_rot),
+                    ChildOf(root),
+                ));
+            }
+        } else if is_xplna.is_some()
+            && let (Some(mat), Some(vfx_a)) = (maybe_mat.as_mut(), vfx.as_deref())
         {
             let frame = ((t * 8.0) as usize).min(7);
             mat.0 = vfx_a.xplna_mats[frame].clone();
@@ -9394,7 +9624,54 @@ pub fn step_vfx_and_extras_system(
             // directly by `sync_no2_flames_system` (DLL 0x10184290 / 0x10059aa0).
             let cond = v.condition_fraction();
             let wind = sim.particle_wind();
-            if (v.threats.fire_timer > 0.0 || v.destroyed || cond < 0.18)
+            if v.destroyed {
+                // Retail DLL 0x10185ea0 (R8): wrecked hulk emits pfx_oilfire.tga fire bursts
+                // every 0.3 s for up to 20 s (1..4 puffs per burst depending on detail), each
+                // spawning its own rising black pfx_smk2.tga smoke column at half-life.
+                let entry = hulk_burn_state.entry(v.id).or_insert((0.0, 0.3));
+                entry.0 += dt;
+                entry.1 += dt;
+                if entry.0 <= 20.0 && entry.1 >= 0.3 {
+                    entry.1 -= 0.3;
+                    let burst_count = ((sim.world.particle_detail.clamp(0.25, 1.0) * 4.0).round()
+                        as usize)
+                        .clamp(1, 4);
+                    for k in 0..burst_count {
+                        let seed =
+                            v.id.wrapping_mul(7919)
+                                .wrapping_add(tick_phase.wrapping_mul(131))
+                                .wrapping_add(k as u32 * 977);
+                        let rx = (((seed & 0xff) as f32) / 255.0 - 0.5) * 1.9;
+                        let rz = ((((seed >> 8) & 0xff) as f32) / 255.0 - 0.5) * 2.8;
+                        let jitter_ms = ((seed >> 16) % 1000) as f32;
+                        let max_age = 2.0 + (jitter_ms - 500.0) * 0.001;
+                        let pos = v.position + v.right() * rx + v.forward() * rz + Vec3::Y * 0.85;
+                        commands.spawn((
+                            ParticleVfx {
+                                velocity: Vec3::new(0.0, 2.0, 0.0) + wind * 0.25,
+                                age: 0.0,
+                                max_age,
+                                start_scale: 1.2,
+                                end_scale: 2.4,
+                                gravity: 0.0,
+                            },
+                            RetailFireColumnVfx {
+                                is_smoke: false,
+                                spawned_smoke: false,
+                                seed,
+                            },
+                            Mesh3d(vfx_a.billboard_mesh.clone()),
+                            MeshMaterial3d(vfx_a.oil_fire_fade_mats[0].clone()),
+                            Transform::from_translation(pos).with_rotation(cam_rot),
+                            ChildOf(sim_res.arena_root),
+                        ));
+                    }
+                }
+            } else {
+                hulk_burn_state.remove(&v.id);
+            }
+            if !v.destroyed
+                && (v.threats.fire_timer > 0.0 || cond < 0.18)
                 && tick_phase.is_multiple_of(4)
             {
                 let hood = v.position + v.forward() * 0.9 + Vec3::Y * 1.1;
@@ -10234,7 +10511,7 @@ pub fn process_pending_reload(
                 // The web camera exists before any arena has been loaded.
                 commands.entity(camera).insert(fog);
             }
-            let snap = new_sim.session.hud_snapshot();
+            let snap = new_sim.session.hud_snapshot_with_helpers(false);
             let beacon_dist = mission_beacon_dist_m(&new_sim.session);
             let mission_notification = new_sim
                 .session
@@ -10822,6 +11099,7 @@ mod wasm_entry {
         SetLensFlares(bool),
         SetCarShine(bool),
         SetWaterReflections(bool),
+        SetHudHelpers(bool),
         SetGraphicsOptions {
             upscale_2x: bool,
             anisotropic: bool,
@@ -11567,6 +11845,7 @@ mod wasm_entry {
         mut render_cfg: ResMut<I82RenderConfig>,
         mut mirror: ResMut<RearViewMirrorEnabled>,
         mut lens_flare: Option<ResMut<LensFlareOverlayState>>,
+        mut hud_opts: Option<ResMut<i82_ui::HudDisplayOptions>>,
         mut sun_q: Query<&mut DirectionalLight>,
         mut audio_bank: Option<ResMut<I82AudioBank>>,
         mut active_sim: Option<ResMut<ActiveSim>>,
@@ -11822,6 +12101,11 @@ mod wasm_entry {
                     }
                     WasmBridgeCmd::SetWaterReflections(enabled) => {
                         render_cfg.water_reflections = enabled;
+                    }
+                    WasmBridgeCmd::SetHudHelpers(enabled) => {
+                        if let Some(opts) = hud_opts.as_deref_mut() {
+                            opts.show_helper_banners = enabled;
+                        }
                     }
                     WasmBridgeCmd::SetGraphicsOptions {
                         upscale_2x,
@@ -13065,6 +13349,11 @@ mod wasm_entry {
     #[wasm_bindgen]
     pub fn set_water_reflections(enabled: bool) {
         push_bridge_cmd(WasmBridgeCmd::SetWaterReflections(enabled));
+    }
+
+    #[wasm_bindgen]
+    pub fn set_hud_helpers(enabled: bool) {
+        push_bridge_cmd(WasmBridgeCmd::SetHudHelpers(enabled));
     }
 
     #[wasm_bindgen]

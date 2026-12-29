@@ -512,7 +512,8 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 }
 .dd-check-pill:hover { border-color: var(--amber); color: #fff5cc; }
 .dd-check-pill:has(input[type="checkbox"]:checked) { border-color: var(--amber); color: #fff5cc; }
-.dd-check-pill input[type="checkbox"] {
+.dd-check-pill input[type="checkbox"],
+.dd-chk-row input[type="checkbox"] {
   -webkit-appearance: none;
   appearance: none;
   flex: none;
@@ -527,25 +528,31 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   background-size: 100% 100%;
   background-repeat: no-repeat;
   image-rendering: pixelated;
-  cursor: inherit;
+  cursor: pointer;
 }
-.dd-check-pill:hover input[type="checkbox"] {
+.dd-check-pill:hover input[type="checkbox"],
+.dd-chk-row:hover input[type="checkbox"] {
   background-image: var(--dd-check-unchecked-hover, var(--dd-check-unchecked-bg, none));
 }
-.dd-check-pill:active input[type="checkbox"] {
+.dd-check-pill:active input[type="checkbox"],
+.dd-chk-row:active input[type="checkbox"] {
   background-image: var(--dd-check-unchecked-active, var(--dd-check-unchecked-bg, none));
 }
-.dd-check-pill input[type="checkbox"]:checked {
+.dd-check-pill input[type="checkbox"]:checked,
+.dd-chk-row input[type="checkbox"]:checked {
   border-color: var(--amber);
   background-color: #1c3a1f;
   background-image: var(--dd-check-checked-bg, linear-gradient(135deg, #5be87f 0%, #1d7f36 100%));
 }
-.dd-check-pill:hover input[type="checkbox"]:checked {
+.dd-check-pill:hover input[type="checkbox"]:checked,
+.dd-chk-row:hover input[type="checkbox"]:checked {
   background-image: var(--dd-check-checked-hover, var(--dd-check-checked-bg, linear-gradient(135deg, #5be87f 0%, #1d7f36 100%)));
 }
-.dd-check-pill:active input[type="checkbox"]:checked {
+.dd-check-pill:active input[type="checkbox"]:checked,
+.dd-chk-row:active input[type="checkbox"]:checked {
   background-image: var(--dd-check-checked-active, var(--dd-check-checked-bg, linear-gradient(135deg, #5be87f 0%, #1d7f36 100%)));
 }
+.dd-chk-row { cursor: pointer; }
 .dd-ai-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .dd-ai-badge {
   display: inline-block;
@@ -1866,6 +1873,7 @@ body.touch-hud-active .ingame-chat {
                   <input id="host-potato-timer" type="number" min="15" max="300" value="60">
                 </div>
               </div>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;"><input id="host-auto-respawn" type="checkbox"> Room-Wide Auto-Respawn (Host rule synced to all players)</label>
               <div style="font:11px/1.45 var(--mono);color:#9ce6b0;padding:6px 8px;background:#070d14;border:1px solid #264159;">
                 AI bots take player slots. Remove bots in the lobby to make room for friends. The game closes when the last human leaves.
               </div>
@@ -2210,6 +2218,8 @@ body.touch-hud-active .ingame-chat {
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-lens-flares" type="checkbox" checked> Lens Flares (1999 retail 7-ghost sun flare)</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-car-shine" type="checkbox" checked> Car Shine (1999 retail arena <code>Reflection_Map</code> chrome &amp; paint)</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-water-reflections" type="checkbox" checked> Water Reflections (1999 retail reflective water surface)</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-hud-helpers" type="checkbox"> HUD Helper Overlays (Arena/Leader Banner, Gear Digit &amp; Lock % &mdash; Off for 1999 Parity)</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input id="opt-gamepad-rumble" type="checkbox" checked> Gamepad Force-Feedback Rumble (Collisions, Weapons &amp; Explosions)</label>
               <div class="dd-restrict-box" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
                 <div style="color:var(--amber);font:700 10.5px var(--mono);margin-bottom:2px;">GRAPHICS ENHANCEMENTS (100% ORIGINAL ASSETS)</div>
                 <div class="dd-form-row">

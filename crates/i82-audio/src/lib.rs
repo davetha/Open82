@@ -748,7 +748,7 @@ pub fn event_audio_cue_with_pos_opts(
         SimEvent::LarsImpact { position } => {
             Some(("wlarfirc.wav".to_string(), 0.95, 0.40, Some(*position)))
         }
-        SimEvent::BulletRicochet { position } => Some((
+        SimEvent::BulletRicochet { position, .. } => Some((
             bullet_ricochet_wav().to_string(),
             0.42,
             0.22,
@@ -771,7 +771,7 @@ pub fn event_audio_cue_with_pos_opts(
         SimEvent::MineBounce { position } => {
             Some(("wgrdbnc.wav".to_string(), 0.65, 0.25, Some(*position)))
         }
-        SimEvent::DriverEjected { .. } => Some(("poutocar.wav".to_string(), 0.80, 0.35, None)),
+        SimEvent::DriverEjected { .. } => Some(("pintocar.wav".to_string(), 0.80, 0.35, None)),
         SimEvent::CountermeasureDeployed { position, .. } => {
             // Retail `gspchaf1/2.wdf` and `gspflar1/2.wdf` both specify `Firing_Sound: mortar.wav`
             // (DLL has no hardcoded override for the 5 specials; `wsmodrop.wav` belongs to cut `gdsmoke.wdf`).
@@ -780,7 +780,8 @@ pub fn event_audio_cue_with_pos_opts(
         SimEvent::MissionVo { clip } => Some((clip.clone(), 0.88, 0.25, None)),
         SimEvent::MissionObjective { .. }
         | SimEvent::MissionResult { .. }
-        | SimEvent::FeedMessage(_) => None,
+        | SimEvent::FeedMessage(_)
+        | SimEvent::HelperMessage(_) => None,
     }
 }
 
@@ -1282,30 +1283,150 @@ pub fn play_one_shot(
     }
 }
 
-/// Keep the browser and native mixers on the same distance and direction
-/// curve. Non-positional cues (UI and radio) bypass both effects.
+/// The two distance fields on a Miles 3D sample, in world metres. These
+/// belong to the handle, so two instances of the same WAV can differ.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleDistances {
+    pub min_dist: f32,
+    pub max_dist: f32,
+}
+
+impl SampleDistances {
+    // 0x101f54b0 constructor, then the overrides via 0x101f0720 → vtable +10.
+    const STANDARD: Self = Self::new(15., 100.);
+    const BLAST: Self = Self::new(100., 300.);
+    const HEAVY: Self = Self::new(40., 150.);
+    const LOCAL: Self = Self::new(5., 50.);
+    const INTERACTION: Self = Self::new(3., 10.);
+
+    const fn new(min_dist: f32, max_dist: f32) -> Self {
+        Self { min_dist, max_dist }
+    }
+
+    /// Retail registrations for standalone samples and loops. Callers with
+    /// a simulation event should use `for_event` to resolve shared WAVs.
+    pub fn for_wav(wav: &str) -> Self {
+        let lower;
+        let name = if wav.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = wav.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            wav
+        };
+        match name {
+            "xplosion.wav" | "cardeath.wav" | "regencar.wav" | "wlarfira.wav" | "wlarfirc.wav" => {
+                Self::BLAST
+            }
+            "wcanfire.wav" | "wrockfire.wav" | "wmisfire.wav" | "wkarfire.wav" | "wmortarx.wav" => {
+                Self::HEAVY
+            }
+            "h45chxxx.wav" | "regenped.wav" | "brakdmg.wav" | "suspdmg.wav" | "engndmg.wav"
+            | "trnsdmg.wav" | "chiphiss.wav" | "cough.wav" | "wgrdbnc.wav" | "wpaidrop.wav"
+            | "wminedrp.wav" | "wsmodrop.wav" => Self::LOCAL,
+            // SfcAudio.def, Skid and RoadNoise (0x1006538c, 0x10065493).
+            "tconskid.wav" | "tdirslid.wav" | "tsanslid.wav" | "tsnoslid.wav" | "ticeslid.wav"
+            | "tmudslid.wav" | "tmetskid.wav" | "twatslid.wav" | "tconroll.wav"
+            | "tdirroll.wav" | "tsanroll.wav" | "tsnoroll.wav" | "ticeroll.wav"
+            | "tmudroll.wav" | "tmetroll.wav" | "twatroll.wav" => Self::LOCAL,
+            "pintocar.wav" | "poutocar.wav" | "ppushcar.wav" | "wpnclick.wav" => Self::INTERACTION,
+            "siren.wav" => Self::new(0., 64.),
+            _ => Self::STANDARD,
+        }
+    }
+
+    pub fn for_event(event: &SimEvent, wav: &str) -> Self {
+        use WeaponClass::*;
+        match event {
+            // The weapon builder owns the handle even when a WDF substitutes
+            // another recording. Countermeasures use the generic special path.
+            SimEvent::WeaponFired { class, .. } => match class {
+                Cannon | Rocket | IrMissile | RadarMissile | KarpoonChip | KarpoonHavik
+                | KarpoonMagma | Mortar => Self::HEAVY,
+                OrbitalUplink => Self::BLAST,
+                DropperMine | DropperPopUpMine | DropperSmoke | DropperPaint => Self::LOCAL,
+                _ => Self::for_wav(wav),
+            },
+            // 0x1019f3b8 overrides only the .45 projectile. MG and material
+            // ricochets use the constructor pair, despite the identical WAV.
+            SimEvent::BulletRicochet {
+                from_handgun: true, ..
+            } => Self::new(50., 50.),
+            // Keep the original handle's range for Lost Features substitutions.
+            SimEvent::TransmissionGrind { .. }
+            | SimEvent::RegenPed { .. }
+            | SimEvent::BrakeDamageCue { .. }
+            | SimEvent::SuspensionClunk { .. } => Self::LOCAL,
+            SimEvent::RegenCar { .. } => Self::BLAST,
+            SimEvent::VehiclePushed { .. } => Self::INTERACTION,
+            // 0x101f0290 creates a fresh handle for transient world sounds.
+            SimEvent::PropBroken { .. } | SimEvent::GateSound { .. } => Self::STANDARD,
+            _ => Self::for_wav(wav),
+        }
+    }
+
+    /// DirectSound3D's default inverse-distance rolloff, with the retail
+    /// buffer's MUTE3DATMAXDISTANCE flag (MSSDS3DS.M3D 0x2800254e).
+    pub fn gain(self, distance: f32) -> f32 {
+        if !distance.is_finite() || distance > self.max_dist {
+            return 0.;
+        }
+        // Miles permits a zero minimum (siren). Use the bundled software
+        // provider's 0.0001 floor (MSSFAST.M3D 0x2b0015fb..0x2b00160d).
+        let near = self.min_dist.max(0.0001);
+        near / distance.max(near)
+    }
+
+    fn stereo_mix(
+        self,
+        source: Option<Vec3>,
+        listener_pos: Vec3,
+        listener_right: Vec3,
+    ) -> (f32, f32) {
+        let Some(source) = source else {
+            return (1.0, 0.0);
+        };
+        let delta = source - listener_pos;
+        let distance = delta.length();
+        let gain = self.gain(distance);
+        let pan = if gain > 0. && distance > 2.5 {
+            let direction = delta.with_y(0.0).normalize_or_zero();
+            (direction.dot(listener_right) * (distance / 12.0).min(1.0)).clamp(-0.92, 0.92)
+        } else {
+            0.0
+        };
+        (gain, pan)
+    }
+}
+
+/// Keep native and browser events on the same curve. UI and radio cues
+/// without a position bypass both distance and panning.
+pub fn event_stereo_mix_for(
+    event: &SimEvent,
+    wav: &str,
+    source: Option<Vec3>,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+) -> (f32, f32) {
+    SampleDistances::for_event(event, wav).stereo_mix(source, listener_pos, listener_right)
+}
+
+/// Mix an unclassified 3D sample at the constructor distances.
 pub fn event_stereo_mix(
     source: Option<Vec3>,
     listener_pos: Vec3,
     listener_right: Vec3,
 ) -> (f32, f32) {
-    let Some(source) = source else {
-        return (1.0, 0.0);
-    };
-    let delta = source - listener_pos;
-    let distance = delta.length();
-    let pan = if distance > 2.5 {
-        let direction = delta.with_y(0.0).normalize_or_zero();
-        (direction.dot(listener_right) * (distance / 12.0).min(1.0)).clamp(-0.92, 0.92)
-    } else {
-        0.0
-    };
-    (event_distance_gain(distance), pan)
+    SampleDistances::STANDARD.stereo_mix(source, listener_pos, listener_right)
+}
+
+/// Gain for a 3D sample without a distance override.
+pub fn event_distance_gain(distance: f32) -> f32 {
+    SampleDistances::STANDARD.gain(distance)
 }
 
 // Bevy's spatial sink applies its own inverse-square attenuation. Stream the
-// cached mono WAV with Web Audio's equal-power gains instead, so the existing
-// 140 m falloff is applied exactly once. No per-shot PCM buffer is needed.
+// cached mono WAV with Web Audio's equal-power gains instead, so Miles
+// distance gain is applied exactly once. No per-shot PCM buffer is needed.
 #[cfg(not(target_arch = "wasm32"))]
 mod stereo {
     use super::*;
@@ -1383,12 +1504,6 @@ mod stereo {
 #[cfg(not(target_arch = "wasm32"))]
 pub use stereo::register_stereo_audio;
 
-/// Both mixers discard quiet, distant cues before they consume a WAV's cooldown.
-pub fn event_distance_gain(distance: f32) -> f32 {
-    let gain = (1.0 - distance / 140.0).clamp(0.0, 1.0);
-    if gain >= 0.04 { gain } else { 0.0 }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn play_sim_events_audio(
     commands: &mut Commands,
@@ -1424,7 +1539,8 @@ pub fn play_sim_events_audio(
             if let Some((wav, vol_scale, min_int, source)) =
                 event_audio_cue_with_pos_opts(ev, lost_audio)
             {
-                let (gain, pan) = event_stereo_mix(source, listener_pos, listener_right);
+                let (gain, pan) =
+                    event_stereo_mix_for(ev, &wav, source, listener_pos, listener_right);
                 if gain == 0.0 || !bank.allow_one_shot(&wav, now_secs, min_int) {
                     continue;
                 }
@@ -1542,13 +1658,123 @@ mod tests {
     }
 
     #[test]
-    fn combat_audio_falls_off_linearly_and_culls_quiet_sources() {
+    fn combat_audio_falls_off_inversely_and_culls_beyond_maximum() {
         assert_eq!(event_distance_gain(0.0), 1.0);
-        assert_eq!(event_distance_gain(70.0), 0.5);
-        assert!(event_distance_gain(134.0) > 0.04);
-        assert_eq!(event_distance_gain(135.0), 0.0);
+        assert_eq!(event_distance_gain(15.0), 1.0);
+        assert_eq!(event_distance_gain(30.0), 0.5);
+        assert_eq!(event_distance_gain(60.0), 0.25);
+        assert_eq!(event_distance_gain(100.0), 0.15);
+        assert_eq!(event_distance_gain(100.01), 0.0);
         assert_eq!(event_distance_gain(140.0), 0.0);
         assert_eq!(event_distance_gain(200.0), 0.0);
+    }
+
+    #[test]
+    fn wave145_miles_sample_registrations() {
+        for (min, max, names) in [
+            (
+                100.,
+                300.,
+                "xplosion.wav CarDeath.wav regencar.wav wlarfira.wav wlarfirc.wav",
+            ),
+            (
+                40.,
+                150.,
+                "wcanfire.wav wrockfire.wav wmisfire.wav wkarfire.wav wmortarx.wav",
+            ),
+            (
+                15.,
+                100.,
+                "wmacfire.wav whacfire.wav ricochet.wav wmgr1.wav rockhit.wav engxohig.wav vfirblaz.wav generic.wav",
+            ),
+            (
+                5.,
+                50.,
+                "h45chxxx.wav regenped.wav brakdmg.wav suspdmg.wav engndmg.wav trnsdmg.wav chiphiss.wav cough.wav wgrdbnc.wav wpaidrop.wav wminedrp.wav wsmodrop.wav",
+            ),
+            (
+                3.,
+                10.,
+                "pintocar.wav poutocar.wav ppushcar.wav wpnclick.wav",
+            ),
+            (0., 64., "siren.wav"),
+        ] {
+            for wav in names.split_whitespace() {
+                let range = SampleDistances::for_wav(wav);
+                assert_eq!((range.min_dist, range.max_dist), (min, max), "{wav}");
+                assert_eq!(range.gain(min), 1.);
+                assert_eq!(range.gain(max), min.max(0.0001) / max);
+                assert_eq!(range.gain(max + 0.001), 0.);
+            }
+        }
+        for surface in [
+            "Concrete",
+            "Dirt",
+            "Sand",
+            "Snow",
+            "Ice",
+            "Mud",
+            "MetalGrating",
+            "Water",
+        ] {
+            for wav in [
+                surface_skid_wav(Some(surface)),
+                surface_roll_wav(Some(surface)),
+            ] {
+                assert_eq!(SampleDistances::for_wav(wav), SampleDistances::LOCAL);
+            }
+        }
+    }
+
+    #[test]
+    fn wave145_handles_share_wavs_without_sharing_distances() {
+        let position = Vec3::Y * 50.;
+        let mix = |ev: SimEvent, listener| {
+            let (wav, _, _, source) = event_audio_cue_with_pos_opts(&ev, true).unwrap();
+            event_stereo_mix_for(&ev, &wav, source, listener, Vec3::X)
+        };
+        let ricochet = |from_handgun| SimEvent::BulletRicochet {
+            position,
+            from_handgun,
+        };
+        assert_eq!(mix(ricochet(true), Vec3::ZERO), (1., 0.));
+        assert_eq!(mix(ricochet(true), Vec3::NEG_Y), (0., 0.));
+        assert_eq!(mix(ricochet(false), Vec3::ZERO), (0.3, 0.));
+        assert_eq!(mix(SimEvent::RegenCar { position }, Vec3::ZERO), (1., 0.));
+        assert_eq!(mix(SimEvent::RegenPed { position }, Vec3::ZERO), (0.1, 0.));
+        assert_eq!(
+            mix(
+                SimEvent::GateSound {
+                    sound: "regen.wav".into(),
+                    position
+                },
+                Vec3::ZERO
+            ),
+            (0.3, 0.)
+        );
+        assert_eq!(
+            mix(
+                SimEvent::WeaponFired {
+                    vehicle_id: 2,
+                    class: WeaponClass::IrMissile,
+                    sound: "missile.wav".into(),
+                    position,
+                    projectile_id: None,
+                },
+                Vec3::ZERO
+            ),
+            (0.8, 0.)
+        );
+        let vo = SimEvent::MissionVo {
+            clip: "radio.wav".into(),
+        };
+        assert_eq!(mix(vo, Vec3::splat(999.)), (1., 0.));
+        assert_eq!(
+            event_audio_cue(&SimEvent::DriverEjected { vehicle_id: 2 })
+                .unwrap()
+                .0,
+            "pintocar.wav"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1571,8 +1797,8 @@ mod tests {
             &i82_vfs::MemoryOverlayProvider::new(),
             &mut Assets::default(),
             &[
-                explosion(listener + Vec3::X * 150.0),
-                explosion(listener + Vec3::Y * 70.0),
+                explosion(listener + Vec3::X * 301.0),
+                explosion(listener + Vec3::Y * 200.0),
                 SimEvent::WeaponEmptyClick { vehicle_id: 1 },
             ],
             listener,

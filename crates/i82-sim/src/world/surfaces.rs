@@ -109,7 +109,10 @@ impl SimWorld {
         let name = self.prop_audio.get(&prop)?;
         let wav = self.entity_audio.weapon.get(name)?;
         Some(if wav == "ricochet.wav" {
-            crate::SimEvent::BulletRicochet { position }
+            crate::SimEvent::BulletRicochet {
+                position,
+                from_handgun: false,
+            }
         } else {
             crate::SimEvent::GateSound {
                 sound: wav.clone(),

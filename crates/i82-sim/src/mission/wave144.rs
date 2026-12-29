@@ -117,7 +117,7 @@ fn wave144_ricochet() {
         let count = events
             .iter()
             .filter(
-                |e| matches!(e,SimEvent::BulletRicochet{position} if position.y.abs() < 0.00001),
+                |e| matches!(e,SimEvent::BulletRicochet{position, from_handgun: false} if position.y.abs() < 0.00001),
             )
             .count();
         assert_eq!(count, expected, "{} {id} {slope}", gun.id);

@@ -5454,3 +5454,6 @@ mod wave143;
 
 #[cfg(test)]
 mod wave144;
+
+#[cfg(test)]
+mod wave145;

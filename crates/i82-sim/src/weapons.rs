@@ -1379,6 +1379,9 @@ pub enum SimEvent {
     },
     BulletRicochet {
         position: Vec3,
+        /// Only the handgun's own ricochet handle overrides Miles distances.
+        #[serde(default)]
+        from_handgun: bool,
     },
     PedestrianRammed {
         position: Vec3,
@@ -1428,6 +1431,8 @@ pub enum SimEvent {
     SuspensionClunk {
         vehicle_id: u32,
     },
+    /// Optional Open82 HUD hints, kept separate from localized game text.
+    HelperMessage(String),
 }
 
 /// Retail DLL 0x10089780 / 0x101c8417: slew turret yaw/pitch at `.wdf` `Yaw_Rate`/`Pitch_Rate` (rad/s),
@@ -2744,7 +2749,10 @@ pub(crate) fn step_with_decoys(
                             crate::ai::crt_draw(&mut seed),
                         )
                     {
-                        events.push(SimEvent::BulletRicochet { position: hit_pos });
+                        events.push(SimEvent::BulletRicochet {
+                            position: hit_pos,
+                            from_handgun: proj.from_handgun,
+                        });
                     }
                 }
                 if proj.class == WeaponClass::OrbitalUplink {
@@ -3194,7 +3202,7 @@ fn apply_status_at(
                     );
                 }
                 veh.threats.acid_timer = 7.0;
-                events.push(SimEvent::FeedMessage(format!(
+                events.push(SimEvent::HelperMessage(format!(
                     "{} coated in corrosive acid!",
                     veh.driver_name
                 )));
@@ -3210,7 +3218,7 @@ fn apply_status_at(
                 class: WeaponClass::KarpoonMagma,
                 position,
             });
-            events.push(SimEvent::FeedMessage(format!(
+            events.push(SimEvent::HelperMessage(format!(
                 "MaGMA missile beacon attached to {}!",
                 veh.driver_name
             )));
