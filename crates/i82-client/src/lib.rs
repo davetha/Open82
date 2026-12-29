@@ -71,7 +71,9 @@ use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_D
 use i82_sim::vehicle::VehicleState;
 use i82_sim::weapons::{HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
-use i82_ui::{DrivingHudPlugin, HudArtwork, HudState, RearViewMirrorCamera};
+use i82_ui::{
+    DrivingHudPlugin, HudArtwork, HudState, RearViewMirrorCamera, retail_weapon_icon_slot,
+};
 use i82_vfs::{LayeredVfs, MemoryOverlayProvider, VfsProvider};
 
 pub const SHIPPED_ARENAS: &[&str] = &[
@@ -6596,23 +6598,11 @@ impl CockpitPanelSpriteCache {
         if let Ok(b1) = vfs.read_bytes("wpnicon1.bmp")
             && let Ok(d1) = decode_bmp(&b1)
         {
-            let slots1: &[(u8, usize, usize)] = &[
-                (0, 0, 16),
-                (1, 0, 32),
-                (2, 0, 80),
-                (3, 64, 0),
-                (4, 64, 16),
-                (5, 64, 32),
-                (6, 64, 80),
-                (7, 64, 96),
-                (8, 64, 112),
-                (10, 0, 64),
-                (11, 0, 48),
-                (16, 0, 96),
-            ];
-            for &(key, x0, y0) in slots1 {
+            for slot in 0..16u8 {
+                let x0 = ((slot / 8) as usize) * 64;
+                let y0 = ((slot % 8) as usize) * 16;
                 self.weapon_icons.insert(
-                    key,
+                    slot,
                     (
                         crop_bmp(
                             &d1.rgba8,
@@ -6629,16 +6619,12 @@ impl CockpitPanelSpriteCache {
         if let Ok(b2) = vfs.read_bytes("wpnicon2.bmp")
             && let Ok(d2) = decode_bmp(&b2)
         {
-            let slots2: &[(u8, usize, usize)] = &[
-                (9, 0, 0),
-                (12, 0, 16),
-                (13, 0, 32),
-                (14, 0, 48),
-                (15, 0, 64),
-            ];
-            for &(key, x0, y0) in slots2 {
+            for slot in 16..=26u8 {
+                let local = slot - 16;
+                let x0 = ((local / 8) as usize) * 64;
+                let y0 = ((local % 8) as usize) * 16;
                 self.weapon_icons.insert(
-                    key,
+                    slot,
                     (
                         crop_bmp(
                             &d2.rgba8,
@@ -6672,28 +6658,6 @@ impl CockpitPanelSpriteCache {
                 );
             }
         }
-    }
-}
-
-fn cockpit_weapon_icon_key(class: WeaponClass) -> u8 {
-    match class {
-        WeaponClass::Slug => 0,
-        WeaponClass::Cannon => 1,
-        WeaponClass::Rocket => 2,
-        WeaponClass::IrMissile => 3,
-        WeaponClass::RadarMissile => 4,
-        WeaponClass::Flame => 5,
-        WeaponClass::DropperOil => 6,
-        WeaponClass::DropperFire => 7,
-        WeaponClass::DropperMine => 8,
-        WeaponClass::DropperPaint => 9,
-        WeaponClass::Mortar => 10,
-        WeaponClass::Laser => 11,
-        WeaponClass::OrbitalUplink => 12,
-        WeaponClass::KarpoonChip => 13,
-        WeaponClass::KarpoonHavik => 14,
-        WeaponClass::KarpoonMagma => 15,
-        _ => 16,
     }
 }
 
@@ -6900,7 +6864,7 @@ pub fn sync_cockpit_lamps_system(
                 | ((snap.weapons_grouped as u64) << 16);
             let mut w_rows: Vec<(u8, bool, f32)> = Vec::new();
             for (idx, w) in snap.weapons.iter().take(6).enumerate() {
-                let k = cockpit_weapon_icon_key(w.class);
+                let k = retail_weapon_icon_slot(w);
                 let sel = snap.weapons_grouped || idx == snap.selected_weapon;
                 let af = w.ammo_fraction();
                 sig = sig

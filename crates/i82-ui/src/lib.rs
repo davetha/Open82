@@ -161,25 +161,77 @@ pub fn hud_display_ammo(_class: WeaponClass, ammo: u32, _max_ammo: u32) -> u32 {
     ammo
 }
 
-fn weapon_icon_key(class: WeaponClass) -> u8 {
-    match class {
-        WeaponClass::Slug => 0,
-        WeaponClass::Cannon => 1,
-        WeaponClass::Rocket => 2,
-        WeaponClass::IrMissile => 3,
-        WeaponClass::RadarMissile => 4,
-        WeaponClass::Flame => 5,
-        WeaponClass::DropperOil => 6,
-        WeaponClass::DropperFire => 7,
-        WeaponClass::DropperMine => 8,
-        WeaponClass::DropperPaint => 9,
-        WeaponClass::Mortar => 10,
-        WeaponClass::Laser => 11,
-        WeaponClass::OrbitalUplink => 12,
-        WeaponClass::KarpoonChip => 13,
-        WeaponClass::KarpoonHavik => 14,
-        WeaponClass::KarpoonMagma => 15,
-        WeaponClass::ContactBumper | WeaponClass::ContactCutters => 16,
+/// Exact 27-slot weapon HUD icon index matching retail `i82sim.unpacked.dll`
+/// (`0x1027a2e0` cockpit-name table -> `0x10275718` sheet cell table):
+/// - `0..=15`  -> `wpnicon1.bmp` (`col = slot / 8`, `row = slot % 8`, 64×16 px)
+/// - `16..=26` -> `wpnicon2.bmp` (`col = (slot - 16) / 8`, `row = (slot - 16) % 8`, 64×16 px)
+pub fn retail_weapon_icon_slot(slot: &i82_sim::weapons::WeaponSlot) -> u8 {
+    let id = slot.id.to_ascii_lowercase();
+    let name = slot.display_name.to_ascii_lowercase();
+    let tur = slot.turreted || id.starts_with("turreted_") || name.starts_with("turreted");
+    match slot.class {
+        WeaponClass::Slug => {
+            let is_heavy = id.contains("heavy") || name.contains("heavy");
+            match (is_heavy, tur) {
+                (false, false) => 0, // gmlight1  -> wpnicon1 (0, 0)
+                (false, true) => 1,  // gmlightt  -> wpnicon1 (0, 16)
+                (true, false) => 2,  // gmheavy1  -> wpnicon1 (0, 32)
+                (true, true) => 3,   // gmheavyt  -> wpnicon1 (0, 48)
+            }
+        }
+        WeaponClass::Cannon => {
+            if tur {
+                5
+            } else {
+                4
+            }
+        } // gccannon / gccannot -> wpnicon1 (0, 64/80)
+        WeaponClass::Rocket => {
+            if tur {
+                7
+            } else {
+                6
+            }
+        } // grlfirit / grlfirtt -> wpnicon1 (0, 96/112)
+        WeaponClass::IrMissile => {
+            if tur {
+                9
+            } else {
+                8
+            }
+        } // grlirmis / grlirmit -> wpnicon1 (64, 0/16)
+        WeaponClass::RadarMissile => {
+            if tur {
+                11
+            } else {
+                10
+            }
+        } // grradmis / grradmit -> wpnicon1 (64, 32/48)
+        WeaponClass::Laser => {
+            if tur {
+                13
+            } else {
+                12
+            }
+        } // gculaser / gclasert -> wpnicon1 (64, 64/80)
+        WeaponClass::ContactCutters => 14, // gcarbide  -> wpnicon1 (64, 96)
+        WeaponClass::ContactBumper => 15,  // gbumper1  -> wpnicon1 (64, 112)
+        WeaponClass::Flame | WeaponClass::AcidThrower => {
+            if tur {
+                17
+            } else {
+                16
+            }
+        } // gflthro1 / gflthrot -> wpnicon2 (0, 0/16)
+        WeaponClass::Mortar => 18,         // gmortar1  -> wpnicon2 (0, 32)
+        WeaponClass::KarpoonMagma => 19,   // gmakarpo  -> wpnicon2 (0, 48)
+        WeaponClass::KarpoonChip => 20,    // gchipkpo  -> wpnicon2 (0, 64)
+        WeaponClass::KarpoonHavik => 21,   // ghakarpo  -> wpnicon2 (0, 80)
+        WeaponClass::DropperFire => 22,    // gdfirdrp  -> wpnicon2 (0, 96)
+        WeaponClass::DropperMine | WeaponClass::DropperPopUpMine => 23, // gdmindrp  -> wpnicon2 (0, 112)
+        WeaponClass::DropperOil => 24, // gdoildrp  -> wpnicon2 (64, 0)
+        WeaponClass::DropperPaint | WeaponClass::DropperSmoke => 25, // gdpspray  -> wpnicon2 (64, 16)
+        WeaponClass::OrbitalUplink => 26, // guplink1  -> wpnicon2 (64, 32)
         _ => 0,
     }
 }
@@ -269,24 +321,12 @@ impl HudArtwork {
         {
             let sw = d1.width as usize;
             let sh = d1.height as usize;
-            // Audit-verified wpnicon1.bmp 2x8 layout (64x16 cells)
-            let slots1: &[(u8, usize, usize)] = &[
-                (0, 0, 16),   // Light/Heavy MG (row 1 left)
-                (1, 0, 32),   // Cannon (row 2 left)
-                (2, 0, 80),   // Fire-Rite Rocket (row 5 left)
-                (3, 64, 0),   // AIM-nein IR Missile (row 0 right)
-                (4, 64, 16),  // Dr. Radar Missile (row 1 right)
-                (5, 64, 32),  // Flame Thrower (row 2 right)
-                (6, 64, 80),  // Oil Dropper (row 5 right)
-                (7, 64, 96),  // Fire Dropper (row 6 right)
-                (8, 64, 112), // Mine Dropper (row 7 right)
-                (10, 0, 64),  // 82mm Mortar (row 4 left)
-                (11, 0, 48),  // Cutting Laser (row 3 left)
-                (16, 0, 96),  // Bumper / Cutters (row 6 left)
-            ];
-            for &(key, x0, y0) in slots1 {
+            // Exact DLL 0x10275718 layout: 16 cells (2 cols x 8 rows, 64x16 px)
+            for slot in 0..16u8 {
+                let x0 = ((slot / 8) as usize) * 64;
+                let y0 = ((slot % 8) as usize) * 16;
                 if let Some(h) = slice_bmp_icon(&d1.rgba8, (sw, sh), [x0, y0, 64, 16], images) {
-                    weapon_icons.insert(key, h);
+                    weapon_icons.insert(slot, h);
                 }
             }
         }
@@ -298,17 +338,13 @@ impl HudArtwork {
         {
             let sw = d2.width as usize;
             let sh = d2.height as usize;
-            // Audit-verified wpnicon2.bmp 2x8 layout (Paint, LARS, Karpoons)
-            let slots2: &[(u8, usize, usize)] = &[
-                (9, 0, 0),   // Paint Sprayer
-                (12, 0, 16), // L.A.R.S. Up-link
-                (13, 0, 32), // CHIP Karpoon
-                (14, 0, 48), // HaVIK Karpoon
-                (15, 0, 64), // Magma Karpoon
-            ];
-            for &(key, x0, y0) in slots2 {
+            // Exact DLL 0x10275718 layout: slots 16..=26 (8 left col + 3 right col, 64x16 px)
+            for slot in 16..=26u8 {
+                let local = slot - 16;
+                let x0 = ((local / 8) as usize) * 64;
+                let y0 = ((local % 8) as usize) * 16;
                 if let Some(h) = slice_bmp_icon(&d2.rgba8, (sw, sh), [x0, y0, 64, 16], images) {
-                    weapon_icons.insert(key, h);
+                    weapon_icons.insert(slot, h);
                 }
             }
             // Audit-verified 0x10152e70 retail gauge caption rects in 128x128 wpnicon2.bmp
@@ -3391,7 +3427,7 @@ fn update_driving_hud_images_and_radar(
             }
             HudImageRole::WeaponIcon(idx) => {
                 if let Some(slot) = snap.weapons.get(idx)
-                    && let Some(h) = art.weapon_icons.get(&weapon_icon_key(slot.class))
+                    && let Some(h) = art.weapon_icons.get(&retail_weapon_icon_slot(slot))
                 {
                     img_node.image = h.clone();
                     node.display = Display::Flex;
@@ -4589,7 +4625,14 @@ mod tests {
 
     #[test]
     fn wave104_scoreboard_ranks_signed_killfest_hot_potato_and_packed_race_scores() {
-        let mk_row = |id: u32, name: &str, team: i32, score: i32, kills: u32, wins: u32, losses: u32, laps: u32| {
+        let mk_row = |id: u32,
+                      name: &str,
+                      team: i32,
+                      score: i32,
+                      kills: u32,
+                      wins: u32,
+                      losses: u32,
+                      laps: u32| {
             i82_sim::modes::ScoreRow {
                 vehicle_id: id,
                 player_name: name.to_string(),
@@ -4625,7 +4668,10 @@ mod tests {
         let idx_clean = kf.find("CleanAce").expect("CleanAce row");
         let idx_self = kf.find("SelfKill").expect("SelfKill row");
         assert!(idx_clean < idx_self, "signed +1 must sort above -2:\n{kf}");
-        assert!(kf.contains("   -2"), "signed net kills -2 must display:\n{kf}");
+        assert!(
+            kf.contains("   -2"),
+            "signed net kills -2 must display:\n{kf}"
+        );
         assert!(kf.contains("[X] Exit/Switch"));
 
         // Hot Potato: wins - losses (+1 vs -1) ranks Winner above Loser and displays net score.
@@ -4635,8 +4681,14 @@ mod tests {
             mk_row(2, "Survivor", 0, 0, 0, 2, 1, 0),
         ];
         let hp = format_scoreboard(&snap, "SOLO");
-        assert!(hp.find("Survivor").unwrap() < hp.find("Burnt").unwrap(), "{hp}");
-        assert!(hp.contains("   -1"), "Hot Potato net -1 must display:\n{hp}");
+        assert!(
+            hp.find("Survivor").unwrap() < hp.find("Burnt").unwrap(),
+            "{hp}"
+        );
+        assert!(
+            hp.contains("   -1"),
+            "Hot Potato net -1 must display:\n{hp}"
+        );
 
         // Race: higher packed Mode-5 score ranks faster finisher first despite equal laps.
         snap.game_mode = GameMode::Race;
@@ -4645,7 +4697,10 @@ mod tests {
             mk_row(2, "Faster", 0, 12_582_800, 0, 0, 0, 2),
         ];
         let race = format_scoreboard(&snap, "SOLO");
-        assert!(race.find("Faster").unwrap() < race.find("Slower").unwrap(), "{race}");
+        assert!(
+            race.find("Faster").unwrap() < race.find("Slower").unwrap(),
+            "{race}"
+        );
     }
 
     #[test]
@@ -4695,14 +4750,87 @@ mod tests {
         assert_eq!(read_paint(app.world_mut()).0, Display::Flex);
         assert!((read_paint(app.world_mut()).1 - 0.65).abs() < 1e-4);
 
-        app.world_mut().resource_mut::<HudState>().snapshot.threats.paint_blind_timer = one_unit_sec;
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .threats
+            .paint_blind_timer = one_unit_sec;
         app.update();
         let (disp_last, alpha_last) = read_paint(app.world_mut());
         assert_eq!(disp_last, Display::Flex);
         assert!(alpha_last > 0.0 && alpha_last < 0.01);
 
-        app.world_mut().resource_mut::<HudState>().snapshot.threats.paint_blind_timer = 0.0;
+        app.world_mut()
+            .resource_mut::<HudState>()
+            .snapshot
+            .threats
+            .paint_blind_timer = 0.0;
         app.update();
         assert_eq!(read_paint(app.world_mut()).0, Display::None);
+    }
+
+    #[test]
+    fn wave119_weapon_hud_icon_slots_match_retail_dll_table() {
+        use i82_formats::ascii::{decode_i82_text, parse_wdf};
+        use i82_sim::weapons::WeaponSlot;
+        use i82_vfs::{LocalDirProvider, VfsProvider};
+        use std::path::Path;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).expect("open game dir");
+        // Exact retail i82sim.unpacked.dll 0x1027a2e0 -> 0x10275718 sheet slot mapping
+        let expected: &[(&str, u8)] = &[
+            ("gmlight1.wdf", 0),
+            ("gmlightt.wdf", 1),
+            ("gmheavy1.wdf", 2),
+            ("gmheavyt.wdf", 3),
+            ("gccannon.wdf", 4),
+            ("gccannot.wdf", 5),
+            ("grlfirit.wdf", 6),
+            ("grlfirtt.wdf", 7),
+            ("grlirmis.wdf", 8),
+            ("grradmis.wdf", 10),
+            ("glaser.wdf", 12),
+            ("glasert.wdf", 13),
+            ("gcarbide.wdf", 14),
+            ("gbumper.wdf", 15),
+            ("gflthro.wdf", 16),
+            ("gflthrot.wdf", 17),
+            ("gmortar.wdf", 18),
+            ("gmakarpo.wdf", 19),
+            ("gchipkpo.wdf", 20),
+            ("ghakarpo.wdf", 21),
+            ("gdfire.wdf", 22),
+            ("gdmine.wdf", 23),
+            ("gdoil.wdf", 24),
+            ("gdpspray.wdf", 25),
+            ("guplink.wdf", 26),
+        ];
+        let mut images = Assets::<Image>::default();
+        let art = HudArtwork::load_for_level("m10", &vfs, &mut images);
+        assert_eq!(
+            art.weapon_icons.len(),
+            27,
+            "expected all 27 retail weapon icons"
+        );
+        for &(file, want_slot) in expected {
+            let bytes = vfs.read_bytes(file).expect(file);
+            let wdf = parse_wdf(&decode_i82_text(&bytes)).expect(file);
+            let slot = WeaponSlot::from_wdf(&wdf, "Front1");
+            assert_eq!(
+                retail_weapon_icon_slot(&slot),
+                want_slot,
+                "wrong DLL 0x10275718 HUD icon slot for {file} ({} / turreted={})",
+                slot.id,
+                slot.turreted
+            );
+            assert!(
+                art.weapon_icons.contains_key(&want_slot),
+                "missing loaded icon handle for slot {want_slot} ({file})"
+            );
+        }
     }
 }
