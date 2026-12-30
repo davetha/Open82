@@ -2237,6 +2237,7 @@ body.touch-hud-active .ingame-chat {
                   <select id="opt-gfx-preset">
                     <option value="classic">Classic 1999 (1:1 Default)</option>
                     <option value="enhanced">Enhanced v4 (RT Bake GI/AO + Smooth Terrain + Rounded Peds/Cars + Sky IBL + FXAA/CAS + Bloom)</option>
+                    <option value="photoreal">Enhanced v5 (Photoreal: v4 + PBR Materials, Parallax Relief, Wet Weather, Haze &amp; Dynamic Lights)</option>
                     <option value="custom">Custom</option>
                   </select>
                 </div>
@@ -2246,6 +2247,13 @@ body.touch-hud-active .ingame-chat {
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-rtbake" type="checkbox"> Map-Load Ray-Traced Shadows/RTAO, 1-Bounce GI, Smooth Terrain &amp; Arena Sky IBL</label>
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-subdiv" type="checkbox"> Crease-Aware Mesh Subdivision (Rounded Peds, Wheels &amp; Curved Car Fenders)</label>
                 <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-extfog" type="checkbox" checked> Extended Draw Distance (Horizon-Matched Fog)</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-pbr" type="checkbox"> v5: Material Intelligence (Roughness, Metal &amp; Cavity AO from Each Original Texture)</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-parallax" type="checkbox"> v5: Parallax Relief on Ground, Roads &amp; Walls</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-flake" type="checkbox"> v5: Metallic Paint Flake Under Clearcoat</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-wet" type="checkbox"> v5: Wet Surfaces in Rain &amp; Snow Arenas</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-haze" type="checkbox"> v5: Aerial Perspective Haze &amp; Sun Glow</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-lights" type="checkbox"> v5: Dynamic Combat Lights, HDR Lamps &amp; Neon</label>
+                <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;"><input id="opt-gfx-grade" type="checkbox"> v5: Cinematic Grade, Vignette &amp; Lens Fringe</label>
                 <div class="dd-form-row" style="margin-top:2px;margin-bottom:0;">
                   <label for="opt-particle-detail">Particle Detail</label>
                   <select id="opt-particle-detail">

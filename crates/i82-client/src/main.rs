@@ -32,11 +32,13 @@ mod native {
         chase_camera_pose, compute_camera_transform, mission_beacon_dist_m, run_interactive_app,
         spawn_playable_arena, spawn_vehicle_showcase, step_flying_debris_system,
         step_vfx_and_extras_system, sync_breakable_props_system, sync_cockpit_lamps_system,
-        sync_decoy_visuals_system, sync_mission_actors_system, sync_no2_flames_system,
-        sync_race_checkpoints_system, sync_sim_visuals_system, sync_sky_to_camera,
+        sync_decoy_visuals_system, sync_dynamic_lights_system, sync_mission_actors_system,
+        sync_no2_flames_system, sync_race_checkpoints_system, sync_sim_visuals_system,
+        sync_sky_to_camera,
     };
     #[cfg(feature = "raytracing")]
     use i82_client::{i82_solari_lighting, sync_raytracing_meshes_system};
+    use i82_render::realism::{RealismOptions, cinematic_components};
     use i82_render::{ArenaSkyEnvironmentMap, I82RenderConfig, RetailReflectionEnvironmentMap};
     use i82_sim::modes::GameMode;
     use i82_sim::{CameraMode, FIXED_DT, PlayerCommand};
@@ -137,6 +139,13 @@ mod native {
         /// Reflections, Contact Shadows, and Motion Blur).
         #[arg(long)]
         ultra_graphics: bool,
+        /// Enhanced v5 (Photoreal): Enhanced v4 plus every realism layer, from the original art
+        #[arg(long, default_value_t = false)]
+        photoreal_graphics: bool,
+        /// Pick Enhanced v5 layers: all or a list of pbr,parallax,flake,wet,haze,lights,grade
+        /// (overrides the --photoreal-graphics set; Enhanced v4 switches stay separate)
+        #[arg(long, value_name = "LAYERS", value_parser = RealismOptions::parse_list)]
+        realism: Option<RealismOptions>,
 
         /// Native Desktop Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI + hardware shadows,
         /// requires `--features raytracing` and a Vulkan/DX12/Metal ray-query GPU).
@@ -424,6 +433,7 @@ mod native {
                     step_flying_debris_system.after(sync_breakable_props_system),
                     step_vfx_and_extras_system.after(sync_sim_visuals_system),
                     sync_sky_to_camera,
+                    sync_dynamic_lights_system.after(sync_sim_visuals_system),
                 ),
             );
 
@@ -711,6 +721,9 @@ mod native {
                     cam.insert(env_map);
                 }
             }
+            if render_cfg.realism.cinematic_grade {
+                cam.insert(cinematic_components());
+            }
             #[cfg(feature = "raytracing")]
             if render_cfg.hardware_raytracing {
                 cam.insert((
@@ -943,7 +956,8 @@ mod native {
             .and_then(|dir| KeyBindings::load_from_file(&dir.join("bindings_open82.json")))
             .unwrap_or_default();
 
-        let enhanced = cli.enhanced_graphics || cli.ultra_graphics || hw_rt;
+        let photoreal = cli.photoreal_graphics;
+        let enhanced = cli.enhanced_graphics || cli.ultra_graphics || hw_rt || photoreal;
         let launch = ClientLaunchConfig {
             level: cli.level,
             vehicle_showcase: cli.vehicle,
@@ -965,6 +979,11 @@ mod native {
                 ultra_post_fx: cli.ultra_graphics && !hw_rt,
                 hardware_raytracing: hw_rt,
                 pathtracer: hw_pt,
+                realism: cli.realism.unwrap_or(if photoreal {
+                    RealismOptions::photoreal()
+                } else {
+                    RealismOptions::default()
+                }),
                 ..default()
             },
             window_size: cli.size,

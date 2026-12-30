@@ -5121,6 +5121,10 @@ function wireUi() {
   }
 
   // Wave 48B / Wave 116B: Optional Enhanced Graphics v4 (Classic 1999 1:1 default vs Enhanced v4)
+  // Enhanced v5 layers in the bit order of Rust's RealismOptions. Append only.
+  const GFX_V5 = ["pbr", "parallax", "flake", "wet", "haze", "lights", "grade"];
+  const gfxV5Flags = (value) => Object.fromEntries(GFX_V5.map((k) => [k, value]));
+  const gfxV5Toggles = GFX_V5.map((k) => [document.getElementById(`opt-gfx-${k}`), k]);
   const gfxPreset = document.getElementById("opt-gfx-preset");
   const gfxUpscale = document.getElementById("opt-gfx-upscale");
   const gfxAniso = document.getElementById("opt-gfx-aniso");
@@ -5241,6 +5245,7 @@ function wireUi() {
     subdiv: readGfxFlag("i82_gfx_subdiv", false),
     // Retail R7: Classic 1999 (1:1 Default) uses authentic 1999 fog/clip distance (extFog=false).
     extFog: readGfxFlag("i82_gfx_extfog", false),
+    ...Object.fromEntries(GFX_V5.map((k) => [k, readGfxFlag(`i82_gfx_${k}`, false)])),
   };
   const syncGfxUiFromState = () => {
     const g = shell.gfxOpts;
@@ -5250,11 +5255,16 @@ function wireUi() {
     if (gfxRtBake) gfxRtBake.checked = g.rtBake;
     if (gfxSubdiv) gfxSubdiv.checked = g.subdiv;
     if (gfxExtFog) gfxExtFog.checked = g.extFog;
+    for (const [el, k] of gfxV5Toggles) if (el) el.checked = g[k];
     if (gfxPreset) {
-      if (!g.upscale && !g.aniso && !g.lighting && !g.rtBake && !g.subdiv && !g.extFog) {
+      const v5Count = GFX_V5.filter((k) => g[k]).length;
+      const v4All = g.upscale && g.aniso && g.lighting && g.rtBake && g.subdiv && g.extFog;
+      if (!g.upscale && !g.aniso && !g.lighting && !g.rtBake && !g.subdiv && !g.extFog && v5Count === 0) {
         gfxPreset.value = "classic";
-      } else if (g.upscale && g.aniso && g.lighting && g.rtBake && g.subdiv && g.extFog) {
+      } else if (v4All && v5Count === 0) {
         gfxPreset.value = "enhanced";
+      } else if (v4All && v5Count === GFX_V5.length) {
+        gfxPreset.value = "photoreal";
       } else {
         gfxPreset.value = "custom";
       }
@@ -5268,13 +5278,15 @@ function wireUi() {
     localStorage.setItem("i82_gfx_rtbake", g.rtBake ? "1" : "0");
     localStorage.setItem("i82_gfx_subdiv", g.subdiv ? "1" : "0");
     localStorage.setItem("i82_gfx_extfog", g.extFog ? "1" : "0");
+    for (const k of GFX_V5) localStorage.setItem(`i82_gfx_${k}`, g[k] ? "1" : "0");
     shell.gfxOptsDirty = true;
   };
   const pushGfxOpts = () => {
     saveGfxOpts();
     shell.gfxOptsDirty = false;
     const g = shell.gfxOpts;
-    shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog, g.rtBake, g.subdiv, false);
+    const realism = GFX_V5.reduce((bits, k, i) => bits | (g[k] ? 1 << i : 0), 0);
+    shell.wasm?.set_graphics_options?.(g.upscale, g.aniso, g.lighting, g.extFog, g.rtBake, g.subdiv, false, realism);
     shell.wasm?.set_particle_detail?.(shell.particleDetail ?? 1.0);
     shell.wasm?.set_difficulty_level?.(shell.difficultyLevel ?? 1);
     shell.wasm?.set_auto_respawn?.(Boolean(shell.autoRespawn));
@@ -5283,9 +5295,10 @@ function wireUi() {
   syncGfxUiFromState();
   gfxPreset?.addEventListener("change", () => {
     if (gfxPreset.value === "classic") {
-      shell.gfxOpts = { upscale: false, aniso: false, lighting: false, rtBake: false, subdiv: false, extFog: false };
-    } else if (gfxPreset.value === "enhanced") {
-      shell.gfxOpts = { upscale: true, aniso: true, lighting: true, rtBake: true, subdiv: true, extFog: true };
+      shell.gfxOpts = { upscale: false, aniso: false, lighting: false, rtBake: false, subdiv: false, extFog: false, ...gfxV5Flags(false) };
+    } else if (gfxPreset.value === "enhanced" || gfxPreset.value === "photoreal") {
+      const v5 = gfxV5Flags(gfxPreset.value === "photoreal");
+      shell.gfxOpts = { upscale: true, aniso: true, lighting: true, rtBake: true, subdiv: true, extFog: true, ...v5 };
     }
     syncGfxUiFromState();
     saveGfxOpts();
@@ -5297,6 +5310,7 @@ function wireUi() {
     [gfxRtBake, "rtBake"],
     [gfxSubdiv, "subdiv"],
     [gfxExtFog, "extFog"],
+    ...gfxV5Toggles,
   ]) {
     el?.addEventListener("change", () => {
       shell.gfxOpts[field] = Boolean(el.checked);

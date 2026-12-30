@@ -1,5 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use crate::realism::AerialHaze;
 use crate::rt_bake::linear_rgb;
 use crate::texture::unpack_two_strip_horizon;
 use bevy::asset::RenderAssetUsages;
@@ -570,8 +571,39 @@ pub fn spawn_sky_and_lighting(
     spawn_sky_with_fog(
         commands, parent, msa, vfs, textures, meshes, materials, images, cfg, None,
     )
+    .map(|_| ())
 }
 
+/// Draw order for the haze layers. The horizon ring, haze shell and particles are all
+/// camera-centered transparents, so without a bias the shell would paint over explosions.
+const HORIZON_SORT_BIAS: f32 = -20_000.0;
+const HAZE_SORT_BIAS: f32 = -10_000.0;
+
+pub(crate) fn spawn_haze_shell(
+    commands: &mut Commands,
+    parent: Entity,
+    haze: &AerialHaze,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    commands.spawn((
+        Mesh3d(meshes.add(haze.shell_mesh(3000.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            unlit: true,
+            fog_enabled: false,
+            cull_mode: None,
+            alpha_mode: AlphaMode::Premultiplied,
+            depth_bias: HAZE_SORT_BIAS,
+            ..default()
+        })),
+        Transform::from_translation(Vec3::new(2048.0, 0.0, 2048.0)),
+        SkyFollowCamera { y_offset: 0.0 },
+        bevy::light::NotShadowCaster,
+        ChildOf(parent),
+    ));
+}
+
+/// Returns the illuminance of the arena's key light.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_sky_with_fog(
     commands: &mut Commands,
@@ -584,7 +616,7 @@ pub(crate) fn spawn_sky_with_fog(
     images: &mut Assets<Image>,
     cfg: &I82RenderConfig,
     surface_fog: Option<Color>,
-) -> RenderResult<()> {
+) -> RenderResult<f32> {
     let light = &msa.world.lighting;
 
     let sun_dir = Vec3::from_array(light.dir).normalize_or(Vec3::new(0.41, 0.82, 0.41));
@@ -618,6 +650,8 @@ pub(crate) fn spawn_sky_with_fog(
         // tunnel and lightning transitions also require a single mutable sun.
         let directional_fill = !cfg!(target_arch = "wasm32")
             && !lighting.enabled
+            // Fog scatters every directional light, so a fill light would add a second sun glow.
+            && !(cfg.realism.aerial_haze && AerialHaze::is_daylit(lighting.surface_fog_color))
             && msa.world.weather != WeatherKind::Thunderstorm;
         let ambient = lighting.surface_ambient_color.to_srgba();
         let tint = if directional_fill { 0.18 } else { 0.32 };
@@ -663,6 +697,7 @@ pub(crate) fn spawn_sky_with_fog(
         brightness: lighting.surface_ambient_brightness,
         ..default()
     });
+    let sun_illuminance = lighting.surface_sun_illuminance;
     commands.insert_resource(lighting);
 
     let center = Vec3::new(2048.0, 0.0, 2048.0);
@@ -730,6 +765,11 @@ pub(crate) fn spawn_sky_with_fog(
             } else {
                 AlphaMode::Opaque
             },
+            depth_bias: if cfg.realism.aerial_haze {
+                HORIZON_SORT_BIAS
+            } else {
+                0.0
+            },
             ..default()
         });
         let mut background = commands.spawn((
@@ -744,7 +784,7 @@ pub(crate) fn spawn_sky_with_fog(
         }
     }
 
-    Ok(())
+    Ok(sun_illuminance)
 }
 
 pub fn build_distance_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> DistanceFog {

@@ -1,4 +1,5 @@
 pub mod model;
+pub mod realism;
 pub mod rt_bake;
 pub mod scene;
 pub mod sky;
@@ -10,14 +11,15 @@ pub use model::{
     composite_vegas_facade_lightmap, extract_bdy_uv_triangles, raycast_bdy_paint_uv,
     vegas_facade_lightmap,
 };
+pub use realism::{RealismOptions, weather_wetness};
 pub use texture::{
     build_opaque_paint_image_from_rgba, decode_raw_rgba_for_paint, stamp_paint_damage_rgba,
 };
 pub use water::{
-    compute_reflected_camera_transform, create_water_reflection_target, main_camera_render_layers,
-    reflection_camera_render_layers, spawn_water_reflection_camera, water_surface_render_layers,
     PlanarWaterMaterial, PlanarWaterPlugin, PlanarWaterUniform, WaterReflectionCamera,
-    WaterReflectionTarget,
+    WaterReflectionTarget, compute_reflected_camera_transform, create_water_reflection_target,
+    main_camera_render_layers, reflection_camera_render_layers, spawn_water_reflection_camera,
+    water_surface_render_layers,
 };
 
 use bevy::light::EnvironmentMapLight;
@@ -77,6 +79,8 @@ pub struct I82RenderConfig {
     /// Retail 1999 `Water Reflections` option (`strings.ldl` / R1): enables reflective sky/env
     /// specular sheen on arena water surfaces (default `true`).
     pub water_reflections: bool,
+    /// Optional Enhanced Graphics v5 (Photoreal) layers (default all `false` = Classic 1999).
+    pub realism: RealismOptions,
 }
 
 impl Default for I82RenderConfig {
@@ -99,6 +103,7 @@ impl Default for I82RenderConfig {
             pathtracer: false,
             car_shine: true,
             water_reflections: true,
+            realism: RealismOptions::default(),
         }
     }
 }
@@ -108,7 +113,7 @@ impl Default for I82RenderConfig {
 pub fn tonemapping_for_config(
     cfg: &I82RenderConfig,
 ) -> bevy::core_pipeline::tonemapping::Tonemapping {
-    if cfg.enhanced_lighting || cfg.hardware_raytracing {
+    if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.any() {
         bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted
     } else {
         bevy::core_pipeline::tonemapping::Tonemapping::None
@@ -470,11 +475,7 @@ impl AnimatedWater {
     pub const SPAN: f32 = 4096.0;
 
     pub fn repeats(&self) -> f32 {
-        if self.enhanced {
-            96.0
-        } else {
-            64.0
-        }
+        if self.enhanced { 96.0 } else { 64.0 }
     }
 }
 

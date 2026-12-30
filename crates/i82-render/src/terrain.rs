@@ -8,6 +8,7 @@ use i82_formats::ascii::{MsaLevel, RoadDef, RoadSegment};
 use i82_formats::mrm::{GRID_TILES, HEIGHT_SCALE, MrmTerrain, MrmTile, TILE_SIZE};
 use i82_vfs::VfsProvider;
 
+use crate::realism::{SurfaceClass, flip_tangent_handedness};
 use crate::rt_bake::ArenaRtBaker;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult};
@@ -911,12 +912,15 @@ pub(crate) fn spawn_terrain_with_baker(
 ) -> RenderResult<TerrainSpawnStats> {
     let mut stats = TerrainSpawnStats::default();
 
-    let mut terrain_mats: Vec<Handle<StandardMaterial>> = Vec::with_capacity(mrm.textures.len());
+    // Terrain material plus whether its meshes need the parallax tangent convention.
+    let mut terrain_mats: Vec<(Handle<StandardMaterial>, bool)> =
+        Vec::with_capacity(mrm.textures.len());
+    let textured_relief = cfg.enhanced_lighting || cfg.realism.pbr_materials;
     for tex in &mrm.textures {
         let base_tex = textures
             .load(&tex.name, TextureRole::Terrain, vfs, images)
             .map(|(h, _)| h);
-        let finish = if cfg.enhanced_lighting {
+        let finish = if textured_relief {
             GroundFinish::from_texture(&tex.name, false)
         } else {
             GroundFinish {
@@ -927,7 +931,7 @@ pub(crate) fn spawn_terrain_with_baker(
         };
         let normal_tex =
             textures.load_normal_map(&tex.name, TextureRole::Terrain, finish.relief, vfs, images);
-        let mat = materials.add(StandardMaterial {
+        let mut mat = StandardMaterial {
             base_color: if base_tex.is_some() {
                 Color::WHITE
             } else {
@@ -939,8 +943,17 @@ pub(crate) fn spawn_terrain_with_baker(
             reflectance: finish.reflectance,
             metallic: 0.0,
             ..default()
-        });
-        terrain_mats.push(mat);
+        };
+        let flip = textures
+            .load_surface_maps(
+                &tex.name,
+                TextureRole::Terrain,
+                SurfaceClass::from_ground(&tex.name, false),
+                vfs,
+                images,
+            )
+            .is_some_and(|maps| maps.apply(&mut mat));
+        terrain_mats.push((materials.add(mat), flip));
     }
     let fallback_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.62, 0.54, 0.42),
@@ -962,14 +975,18 @@ pub(crate) fn spawn_terrain_with_baker(
     while tz < GRID_TILES {
         let mut tx = 0;
         while tx < GRID_TILES {
-            let mut spawn_bucket = |tex_idx: i32, mesh: Mesh, tris: usize| {
+            let mut spawn_bucket = |tex_idx: i32, mut mesh: Mesh, tris: usize| {
                 stats.triangle_count += tris;
-                let mesh_handle = meshes.add(mesh);
-                let mat_handle = if tex_idx >= 0 && (tex_idx as usize) < terrain_mats.len() {
+                let (mat_handle, flip) = if tex_idx >= 0 && (tex_idx as usize) < terrain_mats.len()
+                {
                     terrain_mats[tex_idx as usize].clone()
                 } else {
-                    fallback_mat.clone()
+                    (fallback_mat.clone(), false)
                 };
+                if flip {
+                    flip_tangent_handedness(&mut mesh);
+                }
+                let mesh_handle = meshes.add(mesh);
                 commands.spawn((
                     Mesh3d(mesh_handle),
                     MeshMaterial3d(mat_handle),
@@ -992,7 +1009,7 @@ pub(crate) fn spawn_terrain_with_baker(
                 for (tex_idx, acc) in buckets {
                     let tris = acc.triangle_count();
                     if tris > 0 {
-                        let mesh = if cfg.enhanced_lighting {
+                        let mesh = if textured_relief {
                             acc.into_mesh::<true>()
                         } else {
                             acc.into_mesh::<false>()
@@ -1007,10 +1024,10 @@ pub(crate) fn spawn_terrain_with_baker(
     }
 
     for road in &msa.roads {
-        let Some(road_mesh) = build_road_mesh(road, mrm) else {
+        let Some(mut road_mesh) = build_road_mesh(road, mrm) else {
             continue;
         };
-        let finish = if cfg.enhanced_lighting {
+        let finish = if textured_relief {
             GroundFinish::from_texture(&road.filename, true)
         } else {
             GroundFinish {
@@ -1029,7 +1046,7 @@ pub(crate) fn spawn_terrain_with_baker(
             .map(|(h, _)| h);
         let road_normal =
             textures.load_normal_map(&road.filename, role, finish.relief, vfs, images);
-        let mat = materials.add(StandardMaterial {
+        let mut mat = StandardMaterial {
             base_color: if road_tex.is_some() {
                 Color::WHITE
             } else {
@@ -1041,7 +1058,20 @@ pub(crate) fn spawn_terrain_with_baker(
             reflectance: finish.reflectance,
             metallic: 0.0,
             ..default()
-        });
+        };
+        if textures
+            .load_surface_maps(
+                &road.filename,
+                role,
+                SurfaceClass::from_ground(&road.filename, true),
+                vfs,
+                images,
+            )
+            .is_some_and(|maps| maps.apply(&mut mat))
+        {
+            flip_tangent_handedness(&mut road_mesh);
+        }
+        let mat = materials.add(mat);
         let mut road_ent = commands.spawn((
             Mesh3d(meshes.add(road_mesh)),
             MeshMaterial3d(mat),

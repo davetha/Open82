@@ -21,11 +21,13 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::post_process::motion_blur::MotionBlur;
 use bevy::prelude::*;
 #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
 use bevy::render::render_resource::TextureUsages;
+use bevy::render::view::ColorGrading;
 #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
 use bevy::solari::{
     pathtracer::{Pathtracer, PathtracingPlugin},
@@ -52,6 +54,10 @@ use i82_render::model::{
     spawn_sbx_damage_shards, spawn_sbx_model, spawn_vehicle, spawn_vehicle_chunks,
     spawn_vehicle_pov_handgun, spawn_vehicle_with_lod, spawn_vehicle_with_opts,
     update_cockpit_gauge_mesh,
+};
+use i82_render::realism::{
+    AerialHaze, DYNAMIC_LIGHT_SLOTS, DynamicLightSource, cinematic_components, fire_flicker,
+    linear_fog_range, select_dynamic_lights,
 };
 use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
@@ -2839,7 +2845,7 @@ pub fn spawn_playable_arena(
     let sim =
         SimSession::from_arena_with_mode(&msa_name, &msa, mrm, vfs, None, game_mode, bots_enabled);
 
-    let mut textures = TextureCache::from_config(render_cfg);
+    let mut textures = TextureCache::for_arena(render_cfg, msa.world.weather);
     for (vi, veh) in sim.vehicles.iter().enumerate() {
         let wlist: Vec<(String, String)> = sim
             .vehicle_weapons
@@ -6653,7 +6659,7 @@ pub fn sync_sim_visuals_system(
     if !missing_vids.is_empty() || !respawn_mesh.is_empty() {
         let mut textures = render_cfg
             .as_deref()
-            .map(TextureCache::from_config)
+            .map(|cfg| TextureCache::for_arena(cfg, sim.world.weather))
             .unwrap_or_default();
         for (entity, vi, just_exploded) in respawn_mesh {
             commands.entity(entity).despawn();
@@ -8066,6 +8072,223 @@ fn animate_mortar_rigs_system(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Enhanced Graphics v5 `dynamic_lights`: a short light pulse that feeds the shared pool.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TransientLight {
+    age: f32,
+    max_age: f32,
+    peak: DynamicLightSource,
+}
+
+impl TransientLight {
+    fn explosion(pos: Vec3, radius: f32) -> Self {
+        let size = radius.clamp(1.5, 12.0);
+        Self {
+            age: 0.0,
+            max_age: 0.55 + size * 0.03,
+            peak: DynamicLightSource {
+                position: pos + Vec3::Y * 1.4,
+                color: Vec3::new(1.0, 0.46, 0.14),
+                intensity: 2_600_000.0 * size,
+                range: 18.0 + size * 3.5,
+            },
+        }
+    }
+
+    fn muzzle(pos: Vec3, rot: Quat, kind: u8) -> Self {
+        let intensity = match kind {
+            2 => 3_600_000.0,
+            1 => 2_400_000.0,
+            _ => 900_000.0,
+        };
+        Self {
+            age: 0.0,
+            max_age: 0.085,
+            peak: DynamicLightSource {
+                // Clear the barrel so the car's own hood is not lit from inside.
+                position: pos + rot * Vec3::Z * 0.8,
+                color: Vec3::new(1.0, 0.72, 0.36),
+                intensity,
+                range: 16.0,
+            },
+        }
+    }
+
+    /// Fast rise and quadratic decay, or `None` once finished.
+    fn sample(&self) -> Option<DynamicLightSource> {
+        let t = self.age / self.max_age;
+        (t < 1.0).then(|| DynamicLightSource {
+            intensity: self.peak.intensity * (1.0 - t).powi(2),
+            // The fireball cools from yellow-white to deep orange.
+            color: self.peak.color.lerp(Vec3::new(1.0, 0.28, 0.06), t),
+            ..self.peak
+        })
+    }
+}
+
+/// Pool entity for [`sync_dynamic_lights_system`].
+#[derive(Component)]
+pub struct PooledDynamicLight;
+
+/// Steady light sources the simulation already tracks.
+fn sim_light_sources(
+    sim: &SimSession,
+    hulk_age: &HashMap<u32, f32>,
+    now: f32,
+    out: &mut Vec<DynamicLightSource>,
+) {
+    let fire = Vec3::new(1.0, 0.42, 0.10);
+    for p in sim.projectiles.iter().filter(|p| p.remaining_life > 0.0) {
+        let (color, intensity, range) = match p.class {
+            WeaponClass::Rocket
+            | WeaponClass::IrMissile
+            | WeaponClass::RadarMissile
+            | WeaponClass::Mortar => (Vec3::new(1.0, 0.62, 0.28), 700_000.0, 18.0),
+            WeaponClass::Flame => (fire, 500_000.0, 12.0),
+            WeaponClass::KarpoonMagma => (fire, 350_000.0, 12.0),
+            WeaponClass::SpecialFlare => (Vec3::new(1.0, 0.80, 0.55), 1_400_000.0, 26.0),
+            _ => continue,
+        };
+        out.push(DynamicLightSource {
+            position: p.position,
+            color,
+            intensity,
+            range,
+        });
+    }
+    for h in sim
+        .hazards
+        .iter()
+        .filter(|h| h.kind == HazardKind::FirePatch)
+    {
+        out.push(DynamicLightSource {
+            position: h.position + Vec3::Y * 0.9,
+            color: fire,
+            intensity: 650_000.0 * fire_flicker(h.id as u32, now),
+            range: 10.0 + h.radius,
+        });
+    }
+    for v in &sim.vehicles {
+        if v.destroyed {
+            // Hulks burn for 20 s in retail (0x10185ea0). Fade over the last 4 s.
+            let age = hulk_age.get(&v.id).copied().unwrap_or(20.0);
+            out.push(DynamicLightSource {
+                position: v.position + Vec3::Y * 1.9,
+                color: fire,
+                intensity: 1_500_000.0
+                    * ((20.0 - age) / 4.0).clamp(0.0, 1.0)
+                    * fire_flicker(v.id, now),
+                range: 22.0,
+            });
+            continue;
+        }
+        if v.no2_timer > 0.0 {
+            out.push(DynamicLightSource {
+                position: v.position - v.forward() * 2.9 + Vec3::Y * 0.6,
+                color: Vec3::new(0.45, 0.62, 1.0),
+                intensity: 900_000.0 * fire_flicker(v.id, now * 2.0),
+                range: 12.0,
+            });
+        }
+        if v.threats.fire_timer > 0.0 {
+            out.push(DynamicLightSource {
+                position: v.position + v.forward() * 0.9 + Vec3::Y * 1.7,
+                color: fire,
+                intensity: 500_000.0 * fire_flicker(v.id, now),
+                range: 12.0,
+            });
+        }
+        if v.braking {
+            out.push(DynamicLightSource {
+                position: v.position - v.forward() * 2.8 + Vec3::Y * 0.7,
+                color: Vec3::new(1.0, 0.05, 0.02),
+                intensity: 70_000.0,
+                range: 7.0,
+            });
+        }
+    }
+}
+
+type MainViewFilter = (
+    With<Camera3d>,
+    Without<RearViewMirrorCamera>,
+    Without<WaterReflectionCamera>,
+    Without<PooledDynamicLight>,
+);
+
+/// Enhanced Graphics v5: assign the most visible fires, blasts, flashes and motors to a small
+/// fixed pool of unshadowed point lights (WebGL2 has a hard clustered-light budget).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_dynamic_lights_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    render_cfg: Res<I82RenderConfig>,
+    active_sim: Option<Res<ActiveSim>>,
+    cam_q: Query<&GlobalTransform, MainViewFilter>,
+    mut transient_q: Query<(Entity, &mut TransientLight)>,
+    mut pool_q: Query<
+        (Entity, &mut PointLight, &mut Transform, &mut Visibility),
+        With<PooledDynamicLight>,
+    >,
+    mut hulk_age: Local<HashMap<u32, f32>>,
+) {
+    let mut sources: Vec<DynamicLightSource> = Vec::new();
+    for (entity, mut light) in &mut transient_q {
+        // Sample before aging so even a one-frame muzzle flash is seen at full strength.
+        match light.sample() {
+            Some(source) => sources.push(source),
+            None => commands.entity(entity).despawn(),
+        }
+        light.age += time.delta_secs();
+    }
+    // Solari only samples emissive meshes and the sun, so pooled lights would do nothing there.
+    if !render_cfg.realism.dynamic_lights || render_cfg.hardware_raytracing {
+        for (entity, ..) in &pool_q {
+            commands.entity(entity).despawn();
+        }
+        return;
+    }
+    let Some(cam) = cam_q.iter().next().map(GlobalTransform::translation) else {
+        return;
+    };
+    if let Some(sim_res) = active_sim.as_deref() {
+        let sim = &sim_res.session;
+        hulk_age.retain(|id, _| sim.vehicles.iter().any(|v| v.id == *id && v.destroyed));
+        for v in sim.vehicles.iter().filter(|v| v.destroyed) {
+            *hulk_age.entry(v.id).or_insert(0.0) += time.delta_secs();
+        }
+        sim_light_sources(sim, &hulk_age, time.elapsed_secs(), &mut sources);
+    }
+    select_dynamic_lights(&mut sources, cam, DYNAMIC_LIGHT_SLOTS);
+
+    let mut slots = 0;
+    let mut next = sources.into_iter();
+    for (_, mut light, mut tf, mut vis) in &mut pool_q {
+        slots += 1;
+        if let Some(s) = next.next() {
+            light.color = Color::linear_rgb(s.color.x, s.color.y, s.color.z);
+            light.intensity = s.intensity;
+            light.range = s.range;
+            tf.translation = s.position;
+            *vis = Visibility::Visible;
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+    for _ in slots..DYNAMIC_LIGHT_SLOTS {
+        commands.spawn((
+            PooledDynamicLight,
+            PointLight {
+                intensity: 0.0,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::default(),
+            Visibility::Hidden,
+        ));
+    }
+}
+
 pub fn spawn_sbx_vfx_system(
     mut commands: Commands,
     active_sim: Option<ResMut<ActiveSim>>,
@@ -8073,6 +8296,7 @@ pub fn spawn_sbx_vfx_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    render_cfg: Option<Res<I82RenderConfig>>,
 ) {
     let Some(mut sim_res) = active_sim else {
         return;
@@ -8088,8 +8312,13 @@ pub fn spawn_sbx_vfx_system(
     let flashes = std::mem::take(&mut sim_res.pending_muzzle_flashes);
     let extra_props = std::mem::take(&mut sim_res.pending_sbx_props);
     let mut textures = TextureCache::new();
+    let lit = render_cfg.is_some_and(|c| c.realism.dynamic_lights);
+    textures.realism.dynamic_lights = lit;
 
     for (pos, radius) in explosions {
+        if lit {
+            commands.spawn((TransientLight::explosion(pos, radius), ChildOf(root)));
+        }
         for (model_name, max_age, scale_mul) in [
             ("exbd_fbl.sbx", 0.42_f32, 0.55_f32),
             ("exbd_cld.sbx", 0.72_f32, 0.75_f32),
@@ -8122,6 +8351,9 @@ pub fn spawn_sbx_vfx_system(
     }
 
     for (pos, rot, kind) in flashes {
+        if lit {
+            commands.spawn((TransientLight::muzzle(pos, rot, kind), ChildOf(root)));
+        }
         let model_name = match kind {
             2 => "mfcannon.sbx",
             1 => "mfrocket.sbx",
@@ -8302,7 +8534,7 @@ pub fn sync_bunker_visuals_system(
             let cache = textures.get_or_insert_with(|| {
                 render_cfg
                     .as_deref()
-                    .map(TextureCache::from_config)
+                    .map(|cfg| TextureCache::for_arena(cfg, sim_res.session.world.weather))
                     .unwrap_or_default()
             });
             let hulk_tf = Transform::from_translation(bv.initial_transform.translation)
@@ -10329,6 +10561,7 @@ pub fn camera_controller_system(
 pub fn sync_sky_to_camera(
     _time: Res<Time>,
     ug_cfg: Option<Res<UndergroundLightingConfig>>,
+    haze: Option<Res<AerialHaze>>,
     mut active_sim: Option<ResMut<ActiveSim>>,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
     mut sun_q: Query<&mut DirectionalLight>,
@@ -10449,6 +10682,9 @@ pub fn sync_sky_to_camera(
                 let end = cfg.surface_fog_range.1
                     + (cfg.underground_fog_range.1 - cfg.surface_fog_range.1) * t;
                 fog.falloff = FogFalloff::Linear { start, end };
+                if let Some(haze) = haze.as_deref() {
+                    haze.apply_to_fog(&mut fog, t);
+                }
             }
         } else if lightning_boost > 0.0 {
             if let Some(amb) = ambient.as_deref_mut() {
@@ -10476,6 +10712,7 @@ pub fn handle_viewer_hotkeys(
     mut pending: ResMut<PendingSceneReload>,
     summary: Option<Res<LoadedArenaSummary>>,
     vfs: Res<ActiveVfs>,
+    haze: Option<Res<AerialHaze>>,
     mut fog_q: Query<&mut DistanceFog, With<FlyCamera>>,
 ) {
     if keys.just_pressed(KeyCode::KeyF) {
@@ -10486,6 +10723,9 @@ pub fn handle_viewer_hotkeys(
             && let Ok(mut fog) = fog_q.single_mut()
         {
             fog.falloff = build_distance_fog(&msa, &render_cfg).falloff;
+            if let Some(haze) = haze.as_deref() {
+                haze.apply_to_fog(&mut fog, 0.0);
+            }
         }
     }
 
@@ -10975,10 +11215,7 @@ fn sync_planar_water_reflection_system(
     let (fog_rgb, fog_start, fog_end) = match main_fog {
         Some(f) => {
             let lin = f.color.to_linear();
-            let (s, e) = match f.falloff {
-                FogFalloff::Linear { start, end } => (start, end),
-                _ => (180.0, 600.0),
-            };
+            let (s, e) = linear_fog_range(&f.falloff).unwrap_or((180.0, 600.0));
             (Vec3::new(lin.red, lin.green, lin.blue), s, e)
         }
         None => (Vec3::new(0.45, 0.55, 0.65), 180.0, 600.0),
@@ -11155,6 +11392,7 @@ fn sync_enhanced_camera_fx_system(
             Option<&Bloom>,
             Option<&Fxaa>,
             Option<&EnvironmentMapLight>,
+            Has<Vignette>,
         ),
         With<FlyCamera>,
     >,
@@ -11163,7 +11401,15 @@ fn sync_enhanced_camera_fx_system(
         render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx;
     let ibl_changed = sky_ibl.as_ref().is_some_and(|r| r.is_changed())
         || retail_refl.as_ref().is_some_and(|r| r.is_changed());
-    for (cam_ent, cam_gtf, existing_bloom, existing_fxaa, existing_ibl) in &cam_q {
+    for (cam_ent, cam_gtf, existing_bloom, existing_fxaa, existing_ibl, graded) in &cam_q {
+        if render_cfg.realism.cinematic_grade && !graded {
+            commands.entity(cam_ent).insert(cinematic_components());
+        } else if !render_cfg.realism.cinematic_grade && graded {
+            commands
+                .entity(cam_ent)
+                .remove::<(Vignette, ChromaticAberration)>()
+                .insert(ColorGrading::default());
+        }
         if want_enhanced {
             if existing_bloom.is_none() {
                 commands.entity(cam_ent).insert(Bloom {
@@ -11399,7 +11645,10 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                     sync_regen_glow_system.after(sync_sim_visuals_system),
                     sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
                 ),
-                spawn_sbx_vfx_system.after(step_simulation_system),
+                (
+                    spawn_sbx_vfx_system.after(step_simulation_system),
+                    sync_dynamic_lights_system.after(spawn_sbx_vfx_system),
+                ),
                 sync_vehicle_lights_system.after(sync_sim_visuals_system),
                 (
                     animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
@@ -11509,6 +11758,7 @@ mod wasm_entry {
     use wasm_bindgen::prelude::*;
 
     use super::ModeScoreSyncTuple;
+    use i82_render::RealismOptions;
 
     enum WasmBridgeCmd {
         SetMode(GameMode),
@@ -11535,6 +11785,7 @@ mod wasm_entry {
             raytraced_bake: bool,
             mesh_subdivision: bool,
             ultra_post_fx: bool,
+            realism: RealismOptions,
         },
         SetParticleDetail(f32),
         SetAutoRespawn(bool),
@@ -12543,12 +12794,15 @@ mod wasm_entry {
                         raytraced_bake,
                         mesh_subdivision,
                         ultra_post_fx,
+                        realism,
                     } => {
                         let needs_reload = render_cfg.texture_upscale_2x != upscale_2x
                             || render_cfg.anisotropic_filtering != anisotropic
                             || render_cfg.enhanced_lighting != lighting
                             || render_cfg.raytraced_bake != raytraced_bake
-                            || render_cfg.mesh_subdivision != mesh_subdivision;
+                            || render_cfg.mesh_subdivision != mesh_subdivision
+                            || render_cfg.realism.needs_reload(realism);
+                        render_cfg.realism = realism;
                         render_cfg.texture_upscale_2x = upscale_2x;
                         render_cfg.anisotropic_filtering = anisotropic;
                         render_cfg.enhanced_lighting = lighting;
@@ -13799,7 +14053,9 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::SetHudHelpers(enabled));
     }
 
+    /// `realism` is the Enhanced v5 layer mask in `RealismOptions` bit order. Omitted means off.
     #[wasm_bindgen]
+    #[allow(clippy::too_many_arguments)]
     pub fn set_graphics_options(
         upscale_2x: bool,
         anisotropic: bool,
@@ -13808,6 +14064,7 @@ mod wasm_entry {
         raytraced_bake: Option<bool>,
         mesh_subdivision: Option<bool>,
         ultra_post_fx: Option<bool>,
+        realism: Option<u32>,
     ) {
         push_bridge_cmd(WasmBridgeCmd::SetGraphicsOptions {
             upscale_2x,
@@ -13817,6 +14074,7 @@ mod wasm_entry {
             raytraced_bake: raytraced_bake.unwrap_or(lighting),
             mesh_subdivision: mesh_subdivision.unwrap_or(lighting),
             ultra_post_fx: ultra_post_fx.unwrap_or(false),
+            realism: RealismOptions::from_bits(realism.unwrap_or(0)),
         });
     }
 
@@ -14466,7 +14724,10 @@ mod wasm_entry {
                     sync_regen_glow_system.after(sync_sim_visuals_system),
                     sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
                 ),
-                spawn_sbx_vfx_system.after(step_simulation_system),
+                (
+                    spawn_sbx_vfx_system.after(step_simulation_system),
+                    sync_dynamic_lights_system.after(spawn_sbx_vfx_system),
+                ),
                 sync_vehicle_lights_system.after(sync_sim_visuals_system),
                 (
                     animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
@@ -17957,5 +18218,62 @@ Vehicle_Data {
             resolve_mission_actor_animation_clip(Some(&pres), 7, 3),
             None
         );
+    }
+
+    #[test]
+    fn dynamic_light_pool_follows_blasts_and_disappears_when_disabled() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(I82RenderConfig::default())
+            .add_systems(Update, sync_dynamic_lights_system);
+        app.world_mut()
+            .spawn((Camera3d::default(), GlobalTransform::default()));
+        app.world_mut()
+            .spawn(TransientLight::explosion(Vec3::new(4.0, 0.0, 0.0), 6.0));
+        app.world_mut()
+            .spawn(TransientLight::muzzle(Vec3::ZERO, Quat::IDENTITY, 2));
+        let lit = |app: &mut App| {
+            app.world_mut()
+                .query_filtered::<(&PointLight, &Visibility), With<PooledDynamicLight>>()
+                .iter(app.world())
+                .map(|(l, v)| (l.intensity, *v == Visibility::Visible))
+                .collect::<Vec<_>>()
+        };
+        let step = |app: &mut App, secs: f32| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(secs));
+            app.update();
+        };
+        step(&mut app, 0.01);
+        assert!(lit(&mut app).is_empty(), "Classic must not add lights");
+
+        app.world_mut()
+            .resource_mut::<I82RenderConfig>()
+            .realism
+            .dynamic_lights = true;
+        step(&mut app, 0.0);
+        step(&mut app, 0.0);
+        let pool = lit(&mut app);
+        assert_eq!(pool.len(), DYNAMIC_LIGHT_SLOTS);
+        assert_eq!(pool.iter().filter(|(_, visible)| *visible).count(), 2);
+        assert!(pool.iter().any(|(i, visible)| *visible && *i > 1e6));
+
+        // Both pulses end, their entities are removed, and the pool goes dark but stays allocated.
+        for _ in 0..4 {
+            step(&mut app, 0.5);
+        }
+        let pool = lit(&mut app);
+        assert_eq!(pool.len(), DYNAMIC_LIGHT_SLOTS);
+        assert!(pool.iter().all(|(_, visible)| !visible));
+        let mut q = app.world_mut().query::<&TransientLight>();
+        assert_eq!(q.iter(app.world()).count(), 0);
+
+        app.world_mut()
+            .resource_mut::<I82RenderConfig>()
+            .realism
+            .dynamic_lights = false;
+        step(&mut app, 0.0);
+        assert!(lit(&mut app).is_empty());
     }
 }

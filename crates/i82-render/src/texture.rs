@@ -5,10 +5,15 @@ use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use i82_formats::ascii::WeatherKind;
 use i82_formats::image_fmt::{decode_bmp, decode_texture_by_ext, decode_tga};
 use i82_vfs::VfsProvider;
 
 use crate::I82RenderConfig;
+use crate::realism::{
+    RealismOptions, SurfaceClass, SurfaceMaps, SurfaceTiling, add_paint_flakes, append_orm_mips,
+    halve_rgba, synthesize_surface,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextureRole {
@@ -35,6 +40,11 @@ pub struct TextureCache {
     pub enhanced_lighting: bool,
     pub mesh_subdivision: bool,
     pub hardware_raytracing: bool,
+    /// Enhanced Graphics v5 layers.
+    pub realism: RealismOptions,
+    /// Arena surface water in `[0, 1]`. Stays 0 unless `realism.wet_surfaces` is on.
+    pub wetness: f32,
+    pub(crate) surface_maps: HashMap<(String, TextureRole), SurfaceMaps>,
     /// Additional level-zero texels allocated by upscaling in this cache.
     pub extra_texels: usize,
 }
@@ -51,8 +61,18 @@ impl TextureCache {
             enhanced_lighting: cfg.enhanced_lighting,
             mesh_subdivision: cfg.mesh_subdivision,
             hardware_raytracing: cfg.hardware_raytracing,
+            realism: cfg.realism,
             ..Self::default()
         }
+    }
+
+    /// Like [`Self::from_config`], plus the arena's authored weather for wet surfaces.
+    pub fn for_arena(cfg: &I82RenderConfig, weather: WeatherKind) -> Self {
+        let mut cache = Self::from_config(cfg);
+        if cfg.realism.wet_surfaces {
+            cache.wetness = crate::weather_wetness(weather);
+        }
+        cache
     }
 
     pub fn load(
@@ -203,7 +223,8 @@ impl TextureCache {
         vfs: &dyn VfsProvider,
         images: &mut Assets<Image>,
     ) -> Option<Handle<Image>> {
-        if !self.enhanced_lighting {
+        let flakes = self.realism.paint_flake && role == TextureRole::VehiclePaint;
+        if !(self.enhanced_lighting || self.realism.pbr_materials || flakes) {
             return None;
         }
         let key = name.trim().replace('\\', "/").to_ascii_lowercase();
@@ -220,7 +241,16 @@ impl TextureCache {
         let (w, h) = (source.width(), source.height());
         let rgba = source.data.as_deref()?.get(..w as usize * h as usize * 4)?;
         let edges = TextureEdges::for_texture(&key, role, true);
-        let normal_rgba = surface_normals(w, h, rgba, strength, edges, role == TextureRole::Water);
+        let mut normal_rgba =
+            surface_normals(w, h, rgba, strength, edges, role == TextureRole::Water);
+        // Only real car paint (32-bit TGAs) carries flake, not chrome trim textures.
+        if flakes && key.ends_with(".tga") {
+            let shine = self
+                .paint_shine_masks
+                .get(&key)
+                .map(|(w, h, mask)| (*w as usize, *h as usize, mask.as_slice()));
+            add_paint_flakes(w as usize, h as usize, &mut normal_rgba, rgba, shine);
+        }
         let image = build_mipmapped_rgba8_image(
             w,
             h,
@@ -258,40 +288,129 @@ impl TextureCache {
         } else {
             None
         };
-        if !self.enhanced_lighting && shine_mask.is_none() {
+        let enhanced = self.enhanced_lighting || self.realism.pbr_materials;
+        if !enhanced && shine_mask.is_none() {
             return None;
         }
         let source = images.get(&diffuse)?;
         let (w, h) = (source.width(), source.height());
         let rgba = source.data.as_deref()?.get(..w as usize * h as usize * 4)?;
         let mr_rgba = if let Some((sw, sh, mask)) = shine_mask {
-            synthesize_vehicle_shine_metallic_roughness_map(
-                w,
-                h,
-                rgba,
-                *sw,
-                *sh,
-                mask,
-                self.enhanced_lighting,
-            )
+            synthesize_vehicle_shine_metallic_roughness_map(w, h, rgba, *sw, *sh, mask, enhanced)
         } else {
             synthesize_metallic_roughness_map(w, h, rgba, is_vehicle_paint)
         };
         let edges = TextureEdges::for_texture(&key, role, true);
-        let image = build_mipmapped_rgba8_image(
-            w,
-            h,
-            mr_rgba,
-            TextureFormat::Rgba8Unorm,
-            edges.sampler(self.anisotropic_filtering),
-        );
+        let sampler = edges.sampler(self.anisotropic_filtering);
+        let image = if self.realism.pbr_materials {
+            let normals = self.normal_texels(&(key.clone(), role), w, h, images);
+            orm_image(w, h, mr_rgba, normals, sampler)
+        } else {
+            build_mipmapped_rgba8_image(w, h, mr_rgba, TextureFormat::Rgba8Unorm, sampler)
+        };
         let handle = images.add(image);
         self.roughness_handles.insert((key, role), handle.clone());
         Some(handle)
     }
 
+    /// Level-zero texels of an already synthesized normal map, if it matches this size.
+    fn normal_texels<'a>(
+        &self,
+        key: &(String, TextureRole),
+        w: u32,
+        h: u32,
+        images: &'a Assets<Image>,
+    ) -> Option<&'a [u8]> {
+        let image = images.get(self.normal_handles.get(key)?)?;
+        (image.width() == w && image.height() == h)
+            .then(|| image.data.as_deref()?.get(..w as usize * h as usize * 4))
+            .flatten()
+    }
+
+    /// Enhanced Graphics v5: roughness/metallic/AO and parallax depth synthesized from the same
+    /// original texels as the diffuse. Returns `None` when no layer needs them.
+    pub fn load_surface_maps(
+        &mut self,
+        name: &str,
+        role: TextureRole,
+        class: SurfaceClass,
+        vfs: &dyn VfsProvider,
+        images: &mut Assets<Image>,
+    ) -> Option<SurfaceMaps> {
+        if !self.realism.wants_surface_maps(self.wetness) {
+            return None;
+        }
+        let key = (name.trim().replace('\\', "/").to_ascii_lowercase(), role);
+        if let Some(cached) = self.surface_maps.get(&key) {
+            return Some(cached.clone());
+        }
+        let (diffuse, has_alpha) = self.load(&key.0, role, vfs, images)?;
+        let source = images.get(&diffuse)?;
+        let (w, h) = (source.width(), source.height());
+        let rgba = source.data.as_deref()?.get(..w as usize * h as usize * 4)?;
+        let edges = TextureEdges::for_texture(&key.0, role, true);
+        let tiling = SurfaceTiling {
+            repeat_u: edges.repeat_u,
+            repeat_v: edges.repeat_v,
+            pin_all_edges: role == TextureRole::Terrain,
+        };
+        let normals = self.normal_texels(&key, w, h, images);
+        // Browser memory: these maps are low frequency, so cap them at 256 texels.
+        let reduced = (cfg!(target_arch = "wasm32") && w.max(h) > 256).then(|| {
+            let cap = |texels: &[u8]| {
+                let mut out = (w as usize, h as usize, texels.to_vec());
+                while out.0.max(out.1) > 256 {
+                    out = halve_rgba(out.0, out.1, &out.2);
+                }
+                out
+            };
+            let (nw, nh, base) = cap(rgba);
+            (nw as u32, nh as u32, base, normals.map(|n| cap(n).2))
+        });
+        let (w, h, rgba, normals) = match &reduced {
+            Some((w, h, rgba, normals)) => (*w, *h, rgba.as_slice(), normals.as_deref()),
+            None => (w, h, rgba, normals),
+        };
+        let texels = synthesize_surface(w, h, rgba, class, tiling, self.wetness)?;
+        let sampler = edges.sampler(self.anisotropic_filtering);
+        let orm = (self.realism.pbr_materials || self.wetness > 0.0)
+            .then(|| orm_image(w, h, texels.orm, normals, sampler.clone()));
+        let profile = class.profile();
+        // Solari's deferred path has no parallax, and cutouts would shear their silhouettes.
+        let depth = (self.realism.parallax_relief
+            && profile.depth_uv > 0.0
+            && !has_alpha
+            && !self.hardware_raytracing)
+            .then(|| {
+                let mut image = Image::new(
+                    Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    texels.depth,
+                    TextureFormat::R8Unorm,
+                    RenderAssetUsages::RENDER_WORLD,
+                );
+                image.sampler = sampler;
+                image
+            });
+        let maps = SurfaceMaps {
+            orm: orm.map(|image| images.add(image)),
+            depth: depth.map(|image| images.add(image)),
+            profile,
+            wetness: self.wetness,
+        };
+        self.surface_maps.insert(key, maps.clone());
+        Some(maps)
+    }
+
     pub(crate) fn world_filtering(&self) -> bool {
-        self.anisotropic_filtering || self.texture_upscale_2x || self.enhanced_lighting
+        self.anisotropic_filtering
+            || self.texture_upscale_2x
+            || self.enhanced_lighting
+            || self.realism.wants_surface_maps(self.wetness)
     }
 
     fn record_missing(&mut self, key: &str) {
@@ -542,6 +661,23 @@ fn build_mipmapped_rgba8_image(
         start = end;
         (w, h) = (nw, nh);
     }
+    image.texture_descriptor.mip_level_count = levels;
+    image
+}
+
+/// Linear occlusion/roughness/metallic image. `build_mipmapped_rgba8_image` treats every linear
+/// texture as a normal map, which is wrong for these channels.
+fn orm_image(
+    width: u32,
+    height: u32,
+    mut orm: Vec<u8>,
+    normals: Option<&[u8]>,
+    sampler: ImageSampler,
+) -> Image {
+    let base = orm.clone();
+    let levels = append_orm_mips(width as usize, height as usize, &mut orm, normals);
+    let mut image = rgba8_image(width, height, base, TextureFormat::Rgba8Unorm, sampler);
+    image.data = Some(orm);
     image.texture_descriptor.mip_level_count = levels;
     image
 }

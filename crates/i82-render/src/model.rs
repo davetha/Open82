@@ -14,6 +14,7 @@ use i82_formats::sbx::{
 };
 use i82_vfs::VfsProvider;
 
+use crate::realism::{SurfaceClass, SurfaceMaps, flip_tangent_handedness, hdr_lamp};
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AmbientPropAnimNode, BdyUvTriangle, BillboardLightFlare, CockpitGaugeKind, CockpitLampKind,
@@ -1216,6 +1217,44 @@ fn prop_roughness(mat: &SbxMaterial) -> f32 {
     0.82 - gloss * 0.36
 }
 
+/// Enhanced Graphics v5 finish shared by SBX materials: flake paint coat, rain film and HDR neon.
+fn finish_v5_material(
+    std_mat: &mut StandardMaterial,
+    textures: &TextureCache,
+    is_vehicle_paint: bool,
+    is_self_lit: bool,
+    mat: &SbxMaterial,
+) {
+    let v5 = textures.realism;
+    if is_self_lit {
+        // Only authored neon, lamps and arrows (additive bit) glow. Plain unlit art does not.
+        if v5.dynamic_lights && (mat.flags & MAT_FLAG_ADDITIVE) != 0 {
+            std_mat.base_color = hdr_lamp(std_mat.base_color, 2.4);
+        }
+        return;
+    }
+    if is_vehicle_paint && v5.paint_flake {
+        std_mat.clearcoat = 1.0;
+        std_mat.clearcoat_perceptual_roughness = 0.055;
+    }
+    if is_vehicle_paint && textures.wetness > 0.0 {
+        std_mat.clearcoat = std_mat.clearcoat.max(0.9 * textures.wetness);
+        std_mat.clearcoat_perceptual_roughness = std_mat.clearcoat_perceptual_roughness.min(0.045);
+    }
+    if v5.dynamic_lights && std_mat.emissive_texture.is_some() {
+        std_mat.emissive *= 2.0;
+    }
+}
+
+/// Unlit lamp flare color, pushed into HDR when v5 dynamic lights are on.
+fn flare_color(color: Color, textures: &TextureCache) -> Color {
+    if textures.realism.dynamic_lights {
+        hdr_lamp(color, 2.6)
+    } else {
+        color
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sbx_model_opts(
     commands: &mut Commands,
@@ -1272,6 +1311,7 @@ pub fn spawn_sbx_model_opts(
 
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
     let mut mat_is_paint: Vec<bool> = Vec::with_capacity(model.materials.len());
+    let mut mat_has_depth: Vec<bool> = Vec::with_capacity(model.materials.len());
     let mut mat_uv = Vec::with_capacity(model.materials.len());
     for (mat_idx, mat) in model.materials.iter().enumerate() {
         let is_vehicle_paint = paint_override.is_some()
@@ -1296,6 +1336,7 @@ pub fn spawn_sbx_model_opts(
 
         let mut vegas_emissive: Option<Handle<Image>> = None;
         let mut mr_tex: Option<Handle<Image>> = None;
+        let mut surface: Option<SurfaceMaps> = None;
         let (tex_handle, has_alpha, normal_tex) = if is_vehicle_paint {
             let paint_name = paint_override.unwrap();
             let (h, a) = textures
@@ -1325,6 +1366,13 @@ pub fn spawn_sbx_model_opts(
                 let base_h = images.add(base_img);
                 vegas_emissive = Some(images.add(em_img));
                 let nm = textures.load_normal_map(tex_name, TextureRole::Prop, 1.5, vfs, images);
+                surface = textures.load_surface_maps(
+                    tex_name,
+                    TextureRole::Prop,
+                    SurfaceClass::Facade,
+                    vfs,
+                    images,
+                );
                 (Some(base_h), false, nm)
             } else {
                 let role = if is_env_gloss {
@@ -1342,7 +1390,16 @@ pub fn spawn_sbx_model_opts(
                 } else {
                     None
                 };
-                if !is_self_lit && !is_glass_mat && !is_wheel_lod {
+                if !is_self_lit && !is_glass_mat && !is_wheel_lod && !is_gloss_surface {
+                    surface = textures.load_surface_maps(
+                        tex_name,
+                        role,
+                        SurfaceClass::from_prop(tex_name),
+                        vfs,
+                        images,
+                    );
+                }
+                if !is_self_lit && !is_glass_mat && !is_wheel_lod && surface.is_none() {
                     mr_tex = textures.load_metallic_roughness_map(
                         tex_name,
                         role,
@@ -1379,9 +1436,9 @@ pub fn spawn_sbx_model_opts(
         };
 
         let double_sided = is_glass_mat || (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
-        let enhanced = textures.enhanced_lighting;
+        let enhanced = textures.enhanced_lighting || textures.realism.pbr_materials;
         let has_mr = mr_tex.is_some();
-        let std_mat = StandardMaterial {
+        let mut std_mat = StandardMaterial {
             base_color,
             base_color_texture: tex_handle,
             normal_map_texture: normal_tex,
@@ -1441,6 +1498,20 @@ pub fn spawn_sbx_model_opts(
             },
             ..default()
         };
+        let has_depth = surface.is_some_and(|mut maps| {
+            // Vehicle bodies and parts keep their authored silhouettes. Relief is for scenery.
+            if paint_override.is_some() {
+                maps.depth = None;
+            }
+            let has_depth = maps.apply(&mut std_mat);
+            if maps.orm.is_some() {
+                // The authored SBX specular still scales the synthesized gloss.
+                std_mat.perceptual_roughness = prop_roughness(mat) / 0.82;
+            }
+            has_depth
+        });
+        finish_v5_material(&mut std_mat, textures, is_vehicle_paint, is_self_lit, mat);
+        mat_has_depth.push(has_depth);
         mat_handles.push(materials.add(std_mat));
         mat_uv.push(uv_offsets(mat));
     }
@@ -1769,7 +1840,14 @@ pub fn spawn_sbx_model_opts(
                     .cloned()
                     .unwrap_or_else(|| fallback_mat.clone())
             };
-            let bevy_mesh = prepare_mesh_for_rt(bevy_mesh, textures.hardware_raytracing);
+            let mut bevy_mesh = prepare_mesh_for_rt(bevy_mesh, textures.hardware_raytracing);
+            if mat_has_depth
+                .get(mat_idx as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                flip_tangent_handedness(&mut bevy_mesh);
+            }
             let mut submesh = commands.spawn((
                 Mesh3d(meshes.add(bevy_mesh)),
                 MeshMaterial3d(mat_handle.clone()),
@@ -2382,7 +2460,8 @@ fn spawn_sbx_animated_rig_inner(
             } else {
                 (None, false)
             };
-            let enhanced = textures.enhanced_lighting && !is_self_lit;
+            let enhanced =
+                (textures.enhanced_lighting || textures.realism.pbr_materials) && !is_self_lit;
             let normal_map_texture = if enhanced && tex_handle.is_some() {
                 let strength = if is_env_gloss { 0.85 } else { 1.85 };
                 mat.texture_name
@@ -2410,7 +2489,7 @@ fn spawn_sbx_animated_rig_inner(
                     AlphaMode::Opaque
                 };
             let double_sided = (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
-            StandardMaterial {
+            let mut std_mat = StandardMaterial {
                 base_color,
                 base_color_texture: tex_handle,
                 normal_map_texture,
@@ -2435,7 +2514,26 @@ fn spawn_sbx_animated_rig_inner(
                     Some(bevy::render::render_resource::Face::Back)
                 },
                 ..default()
+            };
+            if !is_self_lit
+                && !is_env_gloss
+                && let Some(name) = &mat.texture_name
+                && let Some(mut maps) = textures.load_surface_maps(
+                    name,
+                    role,
+                    SurfaceClass::from_prop(name),
+                    vfs,
+                    images,
+                )
+                && maps.orm.is_some()
+            {
+                // Moving joints keep plain UVs, so animated props skip parallax.
+                maps.depth = None;
+                maps.apply(&mut std_mat);
+                std_mat.perceptual_roughness = prop_roughness(mat) / 0.82;
             }
+            finish_v5_material(&mut std_mat, textures, false, is_self_lit, mat);
+            std_mat
         } else {
             let wants_alpha_test = (mat.flags & MAT_FLAG_ALPHA_TEST) != 0;
             let (tex_handle, has_alpha, ped_normal) = if let Some(tex_name) = &mat.texture_name {
@@ -3184,7 +3282,7 @@ pub fn spawn_vehicle_with_opts(
         let head_quad = meshes.add(Rectangle::new(0.54, 0.54));
 
         let brake_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.85, 0.75, 0.95),
+            base_color: flare_color(Color::srgba(1.0, 0.85, 0.75, 0.95), textures),
             base_color_texture: brake_tex,
             emissive: LinearRgba::rgb(3.2, 0.45, 0.15),
             alpha_mode: AlphaMode::Add,
@@ -3194,7 +3292,7 @@ pub fn spawn_vehicle_with_opts(
             ..default()
         });
         let tail_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.95, 0.35, 0.30, 0.55),
+            base_color: flare_color(Color::srgba(0.95, 0.35, 0.30, 0.55), textures),
             base_color_texture: tail_tex,
             emissive: LinearRgba::rgb(0.85, 0.08, 0.05),
             alpha_mode: AlphaMode::Add,
@@ -3204,7 +3302,7 @@ pub fn spawn_vehicle_with_opts(
             ..default()
         });
         let head_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.98, 0.90, 0.95),
+            base_color: flare_color(Color::srgba(1.0, 0.98, 0.90, 0.95), textures),
             base_color_texture: head_tex.clone(),
             emissive: LinearRgba::rgb(3.5, 3.3, 2.8),
             alpha_mode: AlphaMode::Add,
@@ -3214,7 +3312,7 @@ pub fn spawn_vehicle_with_opts(
             ..default()
         });
         let cop_red_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.22, 0.18, 0.96),
+            base_color: flare_color(Color::srgba(1.0, 0.22, 0.18, 0.96), textures),
             base_color_texture: red_flare_tex,
             emissive: LinearRgba::rgb(8.0, 0.6, 0.4),
             alpha_mode: AlphaMode::Add,
@@ -3224,7 +3322,7 @@ pub fn spawn_vehicle_with_opts(
             ..default()
         });
         let cop_blue_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.18, 0.45, 1.0, 0.96),
+            base_color: flare_color(Color::srgba(0.18, 0.45, 1.0, 0.96), textures),
             base_color_texture: white_flare_tex,
             emissive: LinearRgba::rgb(0.5, 2.2, 8.5),
             alpha_mode: AlphaMode::Add,
@@ -3621,7 +3719,7 @@ pub fn spawn_cut_motorcycle(
     let flare_quad = meshes.add(Rectangle::new(0.45, 0.45));
     if let Some((head_tex, _)) = textures.load("lfhhead.tga", TextureRole::Prop, vfs, images) {
         let head_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.96, 0.82, 0.95),
+            base_color: flare_color(Color::srgba(1.0, 0.96, 0.82, 0.95), textures),
             base_color_texture: Some(head_tex),
             emissive: LinearRgba::new(3.2, 3.0, 2.2, 1.0),
             alpha_mode: AlphaMode::Add,
@@ -3642,7 +3740,7 @@ pub fn spawn_cut_motorcycle(
     }
     if let Some((brake_tex, _)) = textures.load("lfhbrake.tga", TextureRole::Prop, vfs, images) {
         let brake_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.16, 0.08, 0.95),
+            base_color: flare_color(Color::srgba(1.0, 0.16, 0.08, 0.95), textures),
             base_color_texture: Some(brake_tex),
             emissive: LinearRgba::new(4.2, 0.45, 0.12, 1.0),
             alpha_mode: AlphaMode::Add,

@@ -14,10 +14,11 @@ use crate::model::{
     spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
     spawn_sbx_switch_prop, spawn_vehicle,
 };
+use crate::realism::AerialHaze;
 use crate::rt_bake::{ArenaRtBaker, StaticProp};
 use crate::sky::{
     arena_environment, build_distance_fog, ground_albedo, retail_reflection_environments,
-    spawn_sky_with_fog, texture_average,
+    spawn_haze_shell, spawn_sky_with_fog, texture_average,
 };
 use crate::terrain::spawn_terrain_with_baker;
 use crate::texture::{TextureCache, TextureRole};
@@ -253,7 +254,7 @@ pub fn spawn_arena(
         .spawn((ArenaRoot, Transform::default(), Visibility::default()))
         .id();
 
-    let mut textures = TextureCache::from_config(cfg);
+    let mut textures = TextureCache::for_arena(cfg, msa.world.weather);
 
     let mut stf_cache = HashMap::new();
     let mut sbx_cache = HashMap::new();
@@ -296,7 +297,7 @@ pub fn spawn_arena(
     )?;
     drop(baker);
 
-    spawn_sky_with_fog(
+    let sun_illuminance = spawn_sky_with_fog(
         commands,
         root,
         &msa,
@@ -308,6 +309,14 @@ pub fn spawn_arena(
         cfg,
         surface_fog,
     )?;
+    if cfg.realism.aerial_haze {
+        let haze = AerialHaze::new(&msa, fog.color, sun_illuminance);
+        haze.apply_to_fog(&mut fog, 0.0);
+        spawn_haze_shell(commands, root, &haze, meshes, materials);
+        commands.insert_resource(haze);
+    } else {
+        commands.remove_resource::<AerialHaze>();
+    }
 
     // Retail A1 (PARITY_AUDIT_WAVE34.md): spawn `.msa` `Light_Object_Header` point lights
     // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap at
@@ -1411,6 +1420,87 @@ mod tests {
                 has_skye_actor,
                 "Wave 72B: named t04.msa prop Skye must carry MissionActorVisual for hide/show sync"
             );
+        }
+    }
+
+    fn spawn_test_arena(
+        level: &str,
+        vfs: &LocalDirProvider,
+        cfg: &I82RenderConfig,
+    ) -> (World, DistanceFog) {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        let fog = world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                    let mut commands = world.commands();
+                    spawn_arena(
+                        &mut commands,
+                        level,
+                        vfs,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                        cfg,
+                    )
+                    .expect("spawn arena")
+                    .2
+                })
+            })
+        });
+        world.flush();
+        (world, fog)
+    }
+
+    #[test]
+    fn photoreal_layers_stay_out_of_classic_and_reach_retail_arenas() {
+        use bevy::pbr::FogFalloff;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let photoreal = I82RenderConfig {
+            realism: crate::RealismOptions::photoreal(),
+            ..default()
+        };
+        for level in ["m10", "m05", "m01"] {
+            let (world, fog) = spawn_test_arena(level, &vfs, &I82RenderConfig::default());
+            assert!(!world.contains_resource::<AerialHaze>());
+            assert!(matches!(fog.falloff, FogFalloff::Linear { .. }));
+            for (_, m) in world.resource::<Assets<StandardMaterial>>().iter() {
+                assert!(m.depth_map.is_none() && m.occlusion_texture.is_none());
+                assert!(!m.flip_normal_map_y && m.clearcoat == 0.0 && m.depth_bias == 0.0);
+                assert!(
+                    m.base_color.to_linear().red <= 1.0,
+                    "Classic colors stay in SDR"
+                );
+            }
+
+            let (mut world, _) = spawn_test_arena(level, &vfs, &photoreal);
+            assert!(world.contains_resource::<AerialHaze>());
+            let mut relief = 0;
+            let mut q = world.query::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>();
+            for (mesh, mat) in q.iter(&world) {
+                let mat = world
+                    .resource::<Assets<StandardMaterial>>()
+                    .get(&mat.0)
+                    .unwrap();
+                if mat.depth_map.is_none() {
+                    assert!(!mat.flip_normal_map_y);
+                    continue;
+                }
+                relief += 1;
+                // Parallax needs tangents and never touches cutouts or unlit art.
+                let mesh = world.resource::<Assets<Mesh>>().get(&mesh.0).unwrap();
+                assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+                assert!(mat.flip_normal_map_y && !mat.unlit);
+                assert_eq!(mat.alpha_mode, AlphaMode::Opaque);
+                assert!((0.001..=0.02).contains(&mat.parallax_depth_scale));
+            }
+            assert!(relief > 50, "{level}: only {relief} relief meshes");
         }
     }
 }
