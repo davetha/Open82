@@ -2727,11 +2727,224 @@ pub fn client_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+const LOST_BIKE_VDF_TEXT: &str = "\
+Vehicle_Object\r\n\
+Vehicle_Data {\r\n\
+\tVariant_Name = Cut Bike Prototype\r\n\
+\tCost = 18175.00\r\n\
+\tChassis = cshiva.cdf\r\n\
+\tWeight = 1950\r\n\
+\tTopSpeed = 0\r\n\
+\tZeroToSixty = 0.00\r\n\
+\tTurn = 0\r\n\
+\tLateral = 0.00\r\n\
+\tStop = 0\r\n\
+\tArmor = 6500\r\n\
+\tEngine = 2\r\n\
+\tTransmission = 2\r\n\
+\tSuspension = 0\r\n\
+\tBrakes = 0\r\n\
+\tIndex = 0\r\n\
+\tStock_Index = 0\r\n\
+\tWeapons {\r\n\
+\t\tFront {\r\n\
+\t\t\tName = Light_Machine_Gun\r\n\
+\t\t\tX = 0\r\n\
+\t\t\tY = 0\r\n\
+\t\t}\r\n\
+\t\tBack1 {\r\n\
+\t\t\tName = Rocket_Launcher\r\n\
+\t\t\tX = 0\r\n\
+\t\t\tY = 0\r\n\
+\t\t}\r\n\
+\t}\r\n\
+\tSpecials {\r\n\
+\t\tFront {\r\n\
+\t\t\tName = NO2_Special_1\r\n\
+\t\t\tX = 0\r\n\
+\t\t\tY = 2\r\n\
+\t\t}\r\n\
+\t}\r\n\
+\tShields {\r\n\
+\t}\r\n\
+}\r\n";
+
+const LOST_GRLIRMIT_WDF_TEXT: &str = "\
+Weapon_Name Turreted_IR_Missile_Launcher\r\n\
+{\r\n\
+\tMax_Ammo: 10\r\n\
+\tBullet_Velocity: 100\r\n\
+\tMax_Range: 1000\r\n\
+\tFire_Rate: .5\r\n\
+\tDamages: 7500\r\n\
+\tFiring_Sound: wlmgun.wav\r\n\
+\tFire_Deviation: 0.1\r\n\
+\tYaw_Rate: 2.0\r\n\
+\tPitch_Rate: 2.0\r\n\
+\tMission_Available: 1\r\n\
+\tManuf: Lockwell Global\r\n\
+\tName: Turreted AIM-nein IR Missile\r\n\
+\tWeapon_Cockpit_Name: grlirmit\r\n\
+\tWeight: 2600\r\n\
+\tPrice: 4295\r\n\
+\tWidth: 3\r\n\
+\tHeight: 4\r\n\
+\tMask: 1073610752\r\n\
+\tIndex: 9\r\n\
+\tType: 0\r\n\
+\tFileName: grlirmit.bmp\r\n\
+\tImageWidth: 67\r\n\
+\tImageHeight: 89\r\n\
+\tGeometry_File\r\n\
+\t{\r\n\
+\t\tgmaim9.six\r\n\
+\t}\r\n\
+}\r\n";
+
+const LOST_GRRADMIT_WDF_TEXT: &str = "\
+Weapon_Name Turreted_Radar_Missile_Launcher\r\n\
+{\r\n\
+\tMax_Ammo: 8\r\n\
+\tBullet_Velocity: 100\r\n\
+\tMax_Range: 1200\r\n\
+\tFire_Rate: .5\r\n\
+\tDamages: 10000\r\n\
+\tFiring_Sound: wlmgun.wav\r\n\
+\tFire_Deviation: 0.1\r\n\
+\tYaw_Rate: 2.0\r\n\
+\tPitch_Rate: 2.0\r\n\
+\tMission_Available: 10\r\n\
+\tManuf: 4U Propulsion\r\n\
+\tName: Turreted Dr. Radar Missile\r\n\
+\tWeapon_Cockpit_Name: grradmit\r\n\
+\tWeight: 4800\r\n\
+\tPrice: 8495\r\n\
+\tWidth: 4\r\n\
+\tHeight: 4\r\n\
+\tMask: 536805376\r\n\
+\tIndex: 11\r\n\
+\tType: 0\r\n\
+\tFileName: grradmit.bmp\r\n\
+\tImageWidth: 89\r\n\
+\tImageHeight: 89\r\n\
+\tGeometry_File\r\n\
+\t{\r\n\
+\t\tgmdrrdr.six\r\n\
+\t}\r\n\
+}\r\n";
+
+const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
+    ("mfcannon", -4.0, 14.0, 6.8),
+    ("ped_arm1", 4.0, 14.0, 6.8),
+    ("sd16txc00", -8.0, 22.0, 5.4),
+    ("a_frzro1", 9.0, 30.0, 5.4),
+    ("a_bmdno1", -12.0, 44.0, 5.4),
+    ("a_swsts1", 12.0, 56.0, 5.4),
+    ("a_mlstrt", -14.0, 74.0, 5.4),
+    ("a_49tnst", 14.0, 88.0, 5.4),
+    ("ref-road", -10.0, 102.0, 5.4),
+    ("a_49swl1", 0.0, 120.0, 5.4),
+    ("sdcfrb00", -10.0, 142.0, 5.4),
+    ("sdcfrr00", 10.0, 142.0, 5.4),
+    ("a_strtn1", 0.0, 165.0, 5.4),
+    ("a_trlog1", -14.0, 178.0, 5.4),
+    ("a_pinet1", -18.0, 160.0, 5.4),
+    ("a_pcypt1", 18.0, 160.0, 5.4),
+    ("lvasgn05", -12.0, 196.0, 5.4),
+    ("a_wsign1", 12.0, 196.0, 5.4),
+    ("a_micry1", -8.0, 212.0, 5.4),
+    ("aabngsgn", 14.0, 224.0, 5.4),
+];
+
+/// Registers the synthetic Lost Features Vault static overlay files (`lostbike.vdf`,
+/// cut turreted missile `.wdf`s, and the 20 exhibition `lost_orph0..19.stf` museum props)
+/// so both Native Desktop and Web WASM have full 1:1 Lost Vault support.
+pub fn register_lost_features_static_overlays(overlay: &MemoryOverlayProvider) {
+    if !overlay.exists("lostbike.vdf") {
+        overlay.insert("lostbike.vdf", LOST_BIKE_VDF_TEXT.as_bytes().to_vec());
+    }
+    if !overlay.exists("grlirmit.wdf") {
+        overlay.insert("grlirmit.wdf", LOST_GRLIRMIT_WDF_TEXT.as_bytes().to_vec());
+    }
+    if !overlay.exists("grradmit.wdf") {
+        overlay.insert("grradmit.wdf", LOST_GRRADMIT_WDF_TEXT.as_bytes().to_vec());
+    }
+    for (idx, &(stem, _, _, _)) in LOST_MUSEUM_LAYOUT.iter().enumerate() {
+        let stf_name = format!("lost_orph{idx}.stf");
+        if !overlay.exists(&stf_name) {
+            let stf_text = format!(
+                "Structure_Object\r\nEntity_Data {{\r\n\tGeometry_Files {{\r\n\t\tMax_Radius = 40.0\r\n\t\t{stem}.six\r\n\t}}\r\n\tSurface_Audio_Type\tConcrete\r\n}}\r\nStructure_Data {{\r\n}}\r\n"
+            );
+            overlay.insert(&stf_name, stf_text.into_bytes());
+        }
+    }
+}
+
+/// Synthesizes `m07a.msa` (pointing at the unshipped 35th retail terrain `m07a.mrm` plus
+/// the 20 unplaced retail `.sbx` museum models lined up ahead of spawn) along with
+/// `m07a.map` and `m07a.tga` cloned from retail `m07` whenever `m07.msa` is available.
+pub fn synthesize_m07a_overlay_from_m07(
+    base: &dyn VfsProvider,
+    overlay: &MemoryOverlayProvider,
+) -> bool {
+    register_lost_features_static_overlays(overlay);
+    if overlay.exists("m07a.msa") {
+        return true;
+    }
+    let Ok(m07_bytes) = base.read_bytes("m07.msa") else {
+        return false;
+    };
+    let text = decode_i82_text(&m07_bytes);
+    let mut patched = String::with_capacity(text.len() + 4096);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("file:") && low.contains("m07.mrm") {
+            patched.push_str(
+                &line
+                    .replace("m07.mrm", "m07a.mrm")
+                    .replace("M07.MRM", "m07a.mrm"),
+            );
+            patched.push_str("\r\n");
+        } else if low.starts_with("terrain_file:") {
+            patched.push_str("Terrain_File: m07a.mrm\r\n");
+        } else if low.starts_with("mission_description:") {
+            patched.push_str(
+                "Mission_Description: \"Lost Terrain: Construction Site Alt (m07a.mrm) + Orphan Vault\"\r\n",
+            );
+        } else {
+            patched.push_str(line);
+            patched.push_str("\r\n");
+        }
+    }
+    let spawn_x = 1126.72f32;
+    let spawn_z = 959.77f32;
+    for (idx, &(stem, lane, ahead, py)) in LOST_MUSEUM_LAYOUT.iter().enumerate() {
+        let px = spawn_x + lane;
+        let pz = spawn_z + ahead;
+        patched.push_str(&format!(
+            "\r\nObject_Header {{\r\n\tTransform {{\r\n\t\t1.000000; 0.000000; 0.000000;\r\n\t\t0.000000; 1.000000; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t{px:.4}; {py:.4}; {pz:.4};\r\n\t}}\r\n\tFile: lost_orph{idx}.stf\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_{stem}\r\n\tTeam: 0\r\n}}\r\n"
+        ));
+    }
+    overlay.insert("m07a.msa", patched.into_bytes());
+    for ext in ["map", "tga"] {
+        let dst = format!("m07a.{ext}");
+        if !overlay.exists(&dst)
+            && let Ok(raw) = base.read_bytes(&format!("m07.{ext}"))
+        {
+            overlay.insert(&dst, raw);
+        }
+    }
+    true
+}
+
 pub fn build_layered_vfs(
     base: Arc<dyn VfsProvider>,
     extra_overlays: Vec<Arc<dyn VfsProvider>>,
 ) -> ActiveVfs {
     let user_overlay = Arc::new(MemoryOverlayProvider::new());
+    register_lost_features_static_overlays(&user_overlay);
+    let _ = synthesize_m07a_overlay_from_m07(base.as_ref(), &user_overlay);
     let mut layers: Vec<Arc<dyn VfsProvider>> = Vec::with_capacity(extra_overlays.len() + 2);
     layers.push(user_overlay.clone());
     layers.extend(extra_overlays);
@@ -13294,9 +13507,21 @@ mod wasm_entry {
             } else {
                 format!("{new_level}.msa")
             };
-            enqueue_level_radar(&mut loader, Some(&vfs.overlay), &new_level);
-            if !vfs.overlay.exists(&msa_name) {
-                enqueue_fetch(&mut loader, &msa_name);
+            if new_level.eq_ignore_ascii_case("m07a") {
+                super::register_lost_features_static_overlays(&vfs.overlay);
+                if let Some(ov) = WASM_OVERLAY.get() {
+                    super::register_lost_features_static_overlays(ov);
+                }
+                if !vfs.overlay.exists("m07a.msa") {
+                    enqueue_fetch(&mut loader, "m07.msa");
+                    enqueue_fetch(&mut loader, "m07.map");
+                    enqueue_fetch(&mut loader, "m07.tga");
+                }
+            } else {
+                enqueue_level_radar(&mut loader, Some(&vfs.overlay), &new_level);
+                if !vfs.overlay.exists(&msa_name) {
+                    enqueue_fetch(&mut loader, &msa_name);
+                }
             }
             if let Some(ref vdf_name) = pending.next_vehicle_vdf {
                 enqueue_fetch(&mut loader, vdf_name);
@@ -14629,6 +14854,16 @@ mod wasm_entry {
         match loader.stage {
             WasmLoadStage::FetchingMsa => {
                 super::prune_old_arena_bound_retries(&mut loader.pending_remote_vdfs);
+                if msa_name.eq_ignore_ascii_case("m07a.msa")
+                    && !vfs.overlay.exists("m07a.msa")
+                    && vfs.overlay.exists("m07.msa")
+                {
+                    let _ =
+                        super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), &vfs.overlay);
+                    if let Some(ov) = WASM_OVERLAY.get() {
+                        let _ = super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), ov);
+                    }
+                }
                 if let Ok(bytes) = vfs.overlay.read_bytes(&msa_name)
                     && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
                 {
@@ -15520,6 +15755,7 @@ mod wasm_entry {
         let base_url = origin_base_url();
 
         let overlay = Arc::new(MemoryOverlayProvider::new());
+        super::register_lost_features_static_overlays(&overlay);
         let _ = WASM_OVERLAY.set(overlay.clone());
         let _ = WASM_NEXT_LEVEL.set(Mutex::new(None));
         let _ = WASM_BRIDGE_QUEUE.set(Mutex::new(Vec::new()));
@@ -19198,5 +19434,33 @@ Vehicle_Data {
             .dynamic_lights = false;
         step(&mut app, 0.0);
         assert!(lit(&mut app).is_empty());
+    }
+
+    #[test]
+    fn wave182_lost_features_vault_synthesizes_m07a_and_20_orphan_stfs() {
+        let base = MemoryOverlayProvider::new();
+        base.insert(
+            "m07.msa",
+            b"Mission_Header {\r\n\tMission_Description: \"Construction Site\"\r\n\tTerrain_File {\r\n\t\tFile: m07.mrm\r\n\t}\r\n}\r\n"
+                .to_vec(),
+        );
+        base.insert("m07.map", b"map-data".to_vec());
+        base.insert("m07.tga", b"tga-data".to_vec());
+
+        let overlay = MemoryOverlayProvider::new();
+        assert!(synthesize_m07a_overlay_from_m07(&base, &overlay));
+        assert!(overlay.exists("lostbike.vdf"));
+        assert!(overlay.exists("grlirmit.wdf"));
+        assert!(overlay.exists("grradmit.wdf"));
+        assert!(overlay.exists("m07a.map"));
+        assert!(overlay.exists("m07a.tga"));
+        for idx in 0..LOST_MUSEUM_LAYOUT.len() {
+            assert!(overlay.exists(&format!("lost_orph{idx}.stf")));
+        }
+        let msa_bytes = overlay.read_bytes("m07a.msa").expect("m07a.msa exists");
+        let msa_txt = String::from_utf8(msa_bytes).expect("utf8 m07a.msa");
+        assert!(msa_txt.contains("m07a.mrm"));
+        assert!(msa_txt.contains("LostVault_mfcannon"));
+        assert!(msa_txt.contains("LostVault_aabngsgn"));
     }
 }
