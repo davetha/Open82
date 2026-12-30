@@ -20,7 +20,7 @@ use crate::shell::garage::{grid_for_vehicle, part_allowed_in_space, weapons_with
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, MatchResultSummary, ShellCatalogRes,
-    ShellScreen, ShellState, TextFieldId, next_campaign_mission, set_keybind,
+    ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -300,6 +300,13 @@ fn build_join_packet_json(
     } else {
         None
     };
+    let pw = if !shell.join_password.trim().is_empty() {
+        Some(shell.join_password.trim().to_string())
+    } else if !shell.host_password.trim().is_empty() {
+        Some(shell.host_password.trim().to_string())
+    } else {
+        None
+    };
     serde_json::json!({
         "type": "join",
         "room": room_id,
@@ -309,6 +316,7 @@ fn build_join_packet_json(
         "vehicle": car.vdf,
         "custom_vdf": custom_vdf,
         "paint": shell.garage.paint,
+        "password": pw,
         "client_version": "open82-0.3.0",
     })
     .to_string()
@@ -630,13 +638,116 @@ fn shell_button_system(
             ShellAction::MpLaunchMatch => {
                 net.send_ws_json(serde_json::json!({ "type": "launch_match" }).to_string());
             }
+            ShellAction::MpCycleChatChannel => {
+                let others: Vec<_> = net
+                    .peers
+                    .iter()
+                    .filter(|p| Some(p.peer_id) != net.local_peer_id)
+                    .collect();
+                if shell.mp_chat_channel == 2 && !others.is_empty() {
+                    if shell.mp_whisper_peer_idx + 1 < others.len() {
+                        shell.mp_whisper_peer_idx += 1;
+                    } else {
+                        shell.mp_chat_channel = 0;
+                        shell.mp_whisper_peer_idx = 0;
+                    }
+                } else {
+                    shell.mp_chat_channel = (shell.mp_chat_channel + 1) % 3;
+                    if shell.mp_chat_channel == 2 && others.is_empty() {
+                        shell.mp_chat_channel = 0;
+                    }
+                    shell.mp_whisper_peer_idx = 0;
+                }
+                shell.dirty = true;
+            }
             ShellAction::MpSendChat => {
                 if !shell.chat_input.trim().is_empty() {
                     let txt = std::mem::take(&mut shell.chat_input);
-                    net.send_ws_json(
-                        serde_json::json!({ "type": "chat", "text": txt }).to_string(),
-                    );
+                    let pkt = match shell.mp_chat_channel {
+                        1 => serde_json::json!({
+                            "type": "chat",
+                            "text": txt,
+                            "channel": "team",
+                        }),
+                        2 => {
+                            let others: Vec<_> = net
+                                .peers
+                                .iter()
+                                .filter(|p| Some(p.peer_id) != net.local_peer_id)
+                                .collect();
+                            let target = others
+                                .get(shell.mp_whisper_peer_idx % others.len().max(1))
+                                .map(|p| (p.peer_id, p.name.clone()));
+                            serde_json::json!({
+                                "type": "chat",
+                                "text": txt,
+                                "channel": "whisper",
+                                "target_peer_id": target.as_ref().map(|t| t.0),
+                                "target_name": target.as_ref().map(|t| t.1.as_str()),
+                            })
+                        }
+                        _ => serde_json::json!({
+                            "type": "chat",
+                            "text": txt,
+                            "channel": "all",
+                        }),
+                    };
+                    net.send_ws_json(pkt.to_string());
                     shell.dirty = true;
+                }
+            }
+            ShellAction::MpKickPeer(pid) => {
+                if net.is_host() {
+                    net.send_ws_json(
+                        serde_json::json!({ "type": "kick_peer", "target_peer_id": pid })
+                            .to_string(),
+                    );
+                    shell.status_message = Some(format!("Requested kick for peer #{pid}"));
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::MpHostCycleArena(d) => {
+                if net.is_host() {
+                    let arenas = shell.available_arenas(&catalog);
+                    let cur_idx = arenas
+                        .iter()
+                        .position(|(id, _)| id.eq_ignore_ascii_case(&net.current_arena))
+                        .unwrap_or(0);
+                    let next_idx = (cur_idx as i32 + d).rem_euclid(arenas.len().max(1) as i32) as usize;
+                    if let Some((next_arena, _)) = arenas.get(next_idx) {
+                        net.send_ws_json(
+                            serde_json::json!({
+                                "type": "set_match",
+                                "arena": next_arena,
+                                "mode": net.current_mode,
+                                "ai_bots": shell.host_ai_bots,
+                                "ai_difficulty": shell.host_ai_skill,
+                                "sync_launch": net.sync_launch,
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+            }
+            ShellAction::MpHostCycleMode(d) => {
+                if net.is_host() {
+                    let cur = ALL_GAME_MODES
+                        .iter()
+                        .position(|m| m.slug().eq_ignore_ascii_case(&net.current_mode))
+                        .unwrap_or(0);
+                    let next = (cur as i32 + d).rem_euclid(ALL_GAME_MODES.len() as i32) as usize;
+                    let next_mode = ALL_GAME_MODES[next].slug();
+                    net.send_ws_json(
+                        serde_json::json!({
+                            "type": "set_match",
+                            "arena": net.current_arena,
+                            "mode": next_mode,
+                            "ai_bots": shell.host_ai_bots,
+                            "ai_difficulty": shell.host_ai_skill,
+                            "sync_launch": net.sync_launch,
+                        })
+                        .to_string(),
+                    );
                 }
             }
             ShellAction::MpStartLocalServer => {
@@ -674,6 +785,25 @@ fn shell_button_system(
                 shell.host_ai_skill = (shell.host_ai_skill as i32 + d).rem_euclid(3) as u8;
                 shell.dirty = true;
             }
+            ShellAction::HostCycleWeightClass(d) => {
+                let len = WEIGHT_CLASS_LIMITS.len() as i32;
+                shell.host_max_weight_idx =
+                    (shell.host_max_weight_idx as i32 + d).rem_euclid(len) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::HostCycleMaxValue(d) => {
+                shell.host_max_value =
+                    (shell.host_max_value as i32 + d).clamp(0, 150_000) as u32;
+                shell.dirty = true;
+            }
+            ShellAction::HostToggleRestrict(flag) => {
+                if let Some(pos) = shell.host_restrict_flags.iter().position(|f| f == flag) {
+                    shell.host_restrict_flags.remove(pos);
+                } else {
+                    shell.host_restrict_flags.push(flag.to_string());
+                }
+                shell.dirty = true;
+            }
             ShellAction::HostToggleSyncLaunch => {
                 shell.host_sync_launch = !shell.host_sync_launch;
                 shell.dirty = true;
@@ -685,6 +815,10 @@ fn shell_button_system(
                     .map(|a| a.0.clone())
                     .unwrap_or_else(|| "m10".to_string());
                 let mode = ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()].slug();
+                let max_weight_class =
+                    WEIGHT_CLASS_LIMITS[shell.host_max_weight_idx % WEIGHT_CLASS_LIMITS.len()].0;
+                let pw = (!shell.host_password.trim().is_empty())
+                    .then(|| shell.host_password.trim().to_string());
                 let body = serde_json::json!({
                     "name": shell.host_room_name,
                     "description": shell.host_room_desc,
@@ -695,6 +829,10 @@ fn shell_button_system(
                     "ai_difficulty": shell.host_ai_skill,
                     "time_limit_min": shell.host_time_limit_min,
                     "condition_limit": shell.host_condition_limit,
+                    "max_weight_class": max_weight_class,
+                    "max_value": shell.host_max_value,
+                    "restrict_flags": shell.host_restrict_flags,
+                    "password": pw,
                     "sync_launch": shell.host_sync_launch,
                     "host": shell.player_name,
                 });
@@ -811,6 +949,44 @@ fn shell_button_system(
                 let car = shell.current_vehicle(&catalog);
                 shell.garage.load_vehicle(&car, &catalog.garage);
                 shell.status_message = Some(format!("Restored {} stock loadout.", car.name));
+                shell.dirty = true;
+            }
+            ShellAction::GarageSaveVdf => {
+                let car = shell.current_vehicle(&catalog);
+                let all = shell.available_vehicles(&catalog);
+                let vdf_text = shell.garage.build_vdf_text(&car, &all, &catalog.garage);
+                let stem = car.vdf.trim_end_matches(".vdf");
+                let filename = format!("{stem}_custom.vdf");
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save Custom Interstate '82 Vehicle (.vdf)")
+                        .set_file_name(&filename)
+                        .add_filter("Vehicle Definition", &["vdf"])
+                        .save_file()
+                    {
+                        match std::fs::write(&path, vdf_text.as_bytes()) {
+                            Ok(()) => {
+                                vfs.overlay.insert(&filename, vdf_text.into_bytes());
+                                shell.status_message =
+                                    Some(format!("Saved custom VDF to {}", path.display()));
+                            }
+                            Err(e) => {
+                                shell.status_message = Some(format!("Save VDF failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let payload = serde_json::json!({
+                        "action": "download_vdf",
+                        "filename": filename,
+                        "content": vdf_text,
+                    });
+                    crate::wasm_request_host_action(&payload.to_string());
+                    shell.status_message = Some(format!("Exported {filename} (.vdf)"));
+                }
                 shell.dirty = true;
             }
             ShellAction::GarageCycleUpgrade(kind, d) => {

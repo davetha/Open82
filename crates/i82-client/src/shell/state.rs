@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::I82RenderConfig;
 use i82_render::realism::RealismOptions;
-use i82_sim::CustomBotConfig;
+use i82_render::I82RenderConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
+use i82_sim::CustomBotConfig;
 
+use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
-use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -66,9 +66,28 @@ pub enum TextFieldId {
     ServerUrl,
     HostRoomName,
     HostRoomDesc,
+    HostPassword,
+    JoinPassword,
     ChatInput,
     CheatCode,
 }
+
+pub const WEIGHT_CLASS_LIMITS: &[(&str, &str)] = &[
+    ("", "Any Class"),
+    ("small", "Compact (Small)"),
+    ("medium", "Mid-Size (Medium)"),
+    ("large", "Full-Size (Large)"),
+    ("other", "Truck / Other"),
+];
+
+pub const RETAIL_RESTRICT_FLAGS: &[(&str, &str)] = &[
+    ("no_specials", "No Specials"),
+    ("no_droppers", "No Droppers"),
+    ("no_mortars", "No Mortars"),
+    ("no_shields", "No Shields"),
+    ("no_armor", "No Armor"),
+    ("no_bumpers", "No Bumpers"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsPreset {
@@ -344,6 +363,8 @@ pub struct ShellState {
     pub ia_use_custom_roster: bool,
     pub host_room_name: String,
     pub host_room_desc: String,
+    pub host_password: String,
+    pub join_password: String,
     pub host_arena_idx: usize,
     pub host_mode_idx: usize,
     pub host_max_players: usize,
@@ -351,7 +372,12 @@ pub struct ShellState {
     pub host_ai_skill: u8,
     pub host_time_limit_min: u32,
     pub host_condition_limit: u32,
+    pub host_max_weight_idx: usize,
+    pub host_max_value: u32,
+    pub host_restrict_flags: Vec<String>,
     pub host_sync_launch: bool,
+    pub mp_chat_channel: u8,
+    pub mp_whisper_peer_idx: usize,
     pub chat_input: String,
     pub cheat_input: String,
     pub focused_field: Option<TextFieldId>,
@@ -415,6 +441,8 @@ impl ShellState {
             ia_use_custom_roster: false,
             host_room_name: "Open82 Arena".to_string(),
             host_room_desc: "Cross-play Desktop & Web room".to_string(),
+            host_password: String::new(),
+            join_password: String::new(),
             host_arena_idx: 0,
             host_mode_idx: 1,
             host_max_players: 8,
@@ -422,7 +450,12 @@ impl ShellState {
             host_ai_skill: 1,
             host_time_limit_min: 10,
             host_condition_limit: 0,
+            host_max_weight_idx: 0,
+            host_max_value: 0,
+            host_restrict_flags: Vec::new(),
             host_sync_launch: false,
+            mp_chat_channel: 0,
+            mp_whisper_peer_idx: 0,
             chat_input: String::new(),
             cheat_input: String::new(),
             focused_field: None,
@@ -554,6 +587,8 @@ impl ShellState {
             TextFieldId::ServerUrl => Some(server_url),
             TextFieldId::HostRoomName => Some(&mut self.host_room_name),
             TextFieldId::HostRoomDesc => Some(&mut self.host_room_desc),
+            TextFieldId::HostPassword => Some(&mut self.host_password),
+            TextFieldId::JoinPassword => Some(&mut self.join_password),
             TextFieldId::ChatInput => Some(&mut self.chat_input),
             TextFieldId::CheatCode => Some(&mut self.cheat_input),
         }

@@ -497,6 +497,20 @@ function startHostBridgeLoop() {
         for (const act of JSON.parse(actionsRaw)) {
           if (act === "pick_folder") openLocalFolderPicker();
           else if (act === "pick_msa") msaInput?.click();
+          else if (typeof act === "string" && act.startsWith("{")) {
+            try {
+              const obj = JSON.parse(act);
+              if (obj.action === "download_vdf" && obj.content) {
+                const blob = new Blob([obj.content], { type: "text/plain" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = obj.filename || "custom.vdf";
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 2000);
+              }
+            } catch {}
+          }
         }
       }
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;

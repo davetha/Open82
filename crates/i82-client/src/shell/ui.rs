@@ -12,8 +12,8 @@ use crate::shell::garage::{
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
-    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, ShellCatalogRes, ShellScreen, ShellState,
-    TextFieldId, get_keybind,
+    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, RETAIL_RESTRICT_FLAGS, ShellCatalogRes,
+    ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind,
 };
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
@@ -144,13 +144,20 @@ pub enum ShellAction {
     MpToggleReady,
     MpCycleTeam,
     MpLaunchMatch,
+    MpCycleChatChannel,
     MpSendChat,
+    MpKickPeer(u32),
+    MpHostCycleArena(i32),
+    MpHostCycleMode(i32),
     MpStartLocalServer,
     HostCycleArena(i32),
     HostCycleMode(i32),
     HostCycleMaxPlayers(i32),
     HostCycleBots(i32),
     HostCycleSkill(i32),
+    HostCycleWeightClass(i32),
+    HostCycleMaxValue(i32),
+    HostToggleRestrict(&'static str),
     HostToggleSyncLaunch,
     HostCreateAndJoin,
     GarageSelectSpace(usize),
@@ -162,6 +169,7 @@ pub enum ShellAction {
     GarageAutoPlaceSelected,
     GarageClearSpace,
     GarageRestoreStock,
+    GarageSaveVdf,
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
     ChassisSetClassFilter(usize),
@@ -1565,6 +1573,14 @@ fn render_multiplayer_screen(
         TextFieldId::ServerUrl,
         shell.focused_field == Some(TextFieldId::ServerUrl),
     );
+    spawn_text_field(
+        commands,
+        top,
+        "PASS",
+        &shell.join_password,
+        TextFieldId::JoinPassword,
+        shell.focused_field == Some(TextFieldId::JoinPassword),
+    );
     #[cfg(not(target_arch = "wasm32"))]
     spawn_small_btn(
         commands,
@@ -1624,8 +1640,21 @@ fn render_multiplayer_screen(
             } else {
                 ""
             };
+            let prow = commands
+                .spawn((
+                    ChildOf(left),
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Row,
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(6.0),
+                        ..default()
+                    },
+                ))
+                .id();
             commands.spawn((
-                ChildOf(left),
+                ChildOf(prow),
                 Text::new(format!(
                     "{role}{} | {} | T{} | {} | {}ms",
                     peer.name,
@@ -1640,6 +1669,44 @@ fn render_multiplayer_screen(
                 },
                 TextColor(if peer.ready { C_MINT } else { C_PHOSPHOR }),
             ));
+            if net.is_host() && Some(peer.peer_id) != net.local_peer_id {
+                spawn_small_btn(
+                    commands,
+                    prow,
+                    "Kick",
+                    ShellAction::MpKickPeer(peer.peer_id),
+                    C_RED,
+                    chrome,
+                );
+            }
+        }
+        if net.is_host() {
+            let host_ctrl = commands
+                .spawn((
+                    ChildOf(left),
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(5.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            spawn_small_btn(
+                commands,
+                host_ctrl,
+                "Next Arena >",
+                ShellAction::MpHostCycleArena(1),
+                C_AMBER,
+                chrome,
+            );
+            spawn_small_btn(
+                commands,
+                host_ctrl,
+                "Next Mode >",
+                ShellAction::MpHostCycleMode(1),
+                C_AMBER,
+                chrome,
+            );
         }
         let btns = commands
             .spawn((
@@ -1734,6 +1801,30 @@ fn render_multiplayer_screen(
                 },
             ))
             .id();
+        let chan_lbl = match shell.mp_chat_channel {
+            1 => "TEAM".to_string(),
+            2 => {
+                let others: Vec<_> = net
+                    .peers
+                    .iter()
+                    .filter(|p| Some(p.peer_id) != net.local_peer_id)
+                    .collect();
+                if let Some(t) = others.get(shell.mp_whisper_peer_idx % others.len().max(1)) {
+                    format!("TO:{}", t.name)
+                } else {
+                    "WHISPER".to_string()
+                }
+            }
+            _ => "ALL".to_string(),
+        };
+        spawn_small_btn(
+            commands,
+            bar,
+            &chan_lbl,
+            ShellAction::MpCycleChatChannel,
+            C_AMBER,
+            chrome,
+        );
         spawn_text_field(
             commands,
             bar,
@@ -1852,9 +1943,20 @@ fn render_host_mp_screen(
             },
         ))
         .id();
+    let name_row = commands
+        .spawn((
+            ChildOf(form),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
     spawn_text_field(
         commands,
-        form,
+        name_row,
         "ROOM NAME",
         &shell.host_room_name,
         TextFieldId::HostRoomName,
@@ -1862,15 +1964,46 @@ fn render_host_mp_screen(
     );
     spawn_text_field(
         commands,
-        form,
+        name_row,
+        "PASSWORD (OPT)",
+        &shell.host_password,
+        TextFieldId::HostPassword,
+        shell.focused_field == Some(TextFieldId::HostPassword),
+    );
+    let desc_row = commands
+        .spawn((
+            ChildOf(form),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                ..default()
+            },
+        ))
+        .id();
+    spawn_text_field(
+        commands,
+        desc_row,
         "DESCRIPTION",
         &shell.host_room_desc,
         TextFieldId::HostRoomDesc,
         shell.focused_field == Some(TextFieldId::HostRoomDesc),
     );
+    let cols = commands
+        .spawn((
+            ChildOf(form),
+            Node {
+                width: Val::Percent(100.0),
+                display: Display::Grid,
+                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                row_gap: Val::Px(5.0),
+                column_gap: Val::Px(8.0),
+                ..default()
+            },
+        ))
+        .id();
     spawn_cycle_row(
         commands,
-        form,
+        cols,
         "ARENA",
         arena_lbl,
         ShellAction::HostCycleArena(-1),
@@ -1879,7 +2012,7 @@ fn render_host_mp_screen(
     );
     spawn_cycle_row(
         commands,
-        form,
+        cols,
         "MODE",
         mode_lbl,
         ShellAction::HostCycleMode(-1),
@@ -1888,7 +2021,7 @@ fn render_host_mp_screen(
     );
     spawn_cycle_row(
         commands,
-        form,
+        cols,
         "MAX PLAYERS",
         &format!("{}", shell.host_max_players),
         ShellAction::HostCycleMaxPlayers(-1),
@@ -1897,26 +2030,73 @@ fn render_host_mp_screen(
     );
     spawn_cycle_row(
         commands,
-        form,
-        "AI BOTS",
-        &format!("{}", shell.host_ai_bots),
+        cols,
+        "AI BOTS / SKILL",
+        &format!("{} ({skill_lbl})", shell.host_ai_bots),
         ShellAction::HostCycleBots(-1),
         ShellAction::HostCycleBots(1),
         chrome,
     );
+    let weight_lbl = WEIGHT_CLASS_LIMITS[shell.host_max_weight_idx % WEIGHT_CLASS_LIMITS.len()].1;
     spawn_cycle_row(
         commands,
-        form,
-        "AI SKILL",
-        skill_lbl,
-        ShellAction::HostCycleSkill(-1),
+        cols,
+        "MAX WEIGHT",
+        weight_lbl,
+        ShellAction::HostCycleWeightClass(-1),
+        ShellAction::HostCycleWeightClass(1),
+        chrome,
+    );
+    let budget_lbl = if shell.host_max_value == 0 {
+        "Unlimited".to_string()
+    } else {
+        format!("${}", shell.host_max_value)
+    };
+    spawn_cycle_row(
+        commands,
+        cols,
+        "MAX BUDGET",
+        &budget_lbl,
+        ShellAction::HostCycleMaxValue(-25_000),
+        ShellAction::HostCycleMaxValue(25_000),
+        chrome,
+    );
+    let flags_row = commands
+        .spawn((
+            ChildOf(form),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(5.0),
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+    for &(flag, lbl) in RETAIL_RESTRICT_FLAGS {
+        let on = shell.host_restrict_flags.iter().any(|f| f == flag);
+        spawn_small_btn(
+            commands,
+            flags_row,
+            &format!("{lbl}: {}", if on { "ON" } else { "OFF" }),
+            ShellAction::HostToggleRestrict(flag),
+            if on { C_RED } else { C_PHOSPHOR },
+            chrome,
+        );
+    }
+    spawn_small_btn(
+        commands,
+        flags_row,
+        &format!("AI Skill: {skill_lbl}"),
         ShellAction::HostCycleSkill(1),
+        C_AMBER,
         chrome,
     );
     spawn_push_btn(
         commands,
         form,
-        "Synchronize Launch",
+        "Synchronize Launch (Wait For All Players Ready)",
         if shell.host_sync_launch { "ON" } else { "OFF" },
         ShellAction::HostToggleSyncLaunch,
         chrome,
@@ -2354,6 +2534,14 @@ fn render_garage_screen(
         "Restore Stock",
         ShellAction::GarageRestoreStock,
         C_AMBER,
+        chrome,
+    );
+    spawn_small_btn(
+        commands,
+        act,
+        "Save .VDF",
+        ShellAction::GarageSaveVdf,
+        C_MINT,
         chrome,
     );
 }
