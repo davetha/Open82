@@ -19,8 +19,8 @@ use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{grid_for_vehicle, part_allowed_in_space};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
-    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, ShellCatalogRes, ShellScreen, ShellState,
-    TextFieldId, set_keybind,
+    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, MatchResultSummary, ShellCatalogRes,
+    ShellScreen, ShellState, TextFieldId, next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -147,6 +147,12 @@ fn shell_input_system(
             if let Some(sim) = active_sim.as_deref_mut() {
                 sim.keybindings = shell.keybindings.clone();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(dir) = &shell.game_dir {
+                let _ = shell
+                    .keybindings
+                    .save_to_file(&dir.join("bindings_open82.json"));
+            }
             shell.status_message = Some(format!("Bound {bind_id} to {:?}", ev.key_code));
             shell.rebinding_key = None;
             shell.dirty = true;
@@ -253,6 +259,8 @@ fn queue_arena_launch(
     shell.has_launched_game = true;
     shell.open = false;
     shell.loading_level = Some(clean.clone());
+    shell.match_result = None;
+    shell.prev_match_over = false;
     shell.focused_field = None;
     shell.dirty = true;
 
@@ -1060,6 +1068,12 @@ fn shell_button_system(
                 if let Some(sim) = active_sim.as_deref_mut() {
                     sim.keybindings = shell.keybindings.clone();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(dir) = &shell.game_dir {
+                    let _ = shell
+                        .keybindings
+                        .save_to_file(&dir.join("bindings_open82.json"));
+                }
                 shell.status_message = Some("Reset all 42 key bindings to 1999 defaults.".into());
                 shell.dirty = true;
             }
@@ -1160,6 +1174,44 @@ fn shell_button_system(
                     crate::wasm_request_host_action("pick_msa");
                     shell.status_message = Some("Opening custom .msa file picker...".to_string());
                     shell.dirty = true;
+                }
+            }
+            ShellAction::ResultNextMission => {
+                if let Some(next) = next_campaign_mission(&shell.active_level) {
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        next,
+                        GameMode::KillFest,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                } else {
+                    shell.screen = ShellScreen::Main;
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::ResultRematch => {
+                if net.ws_connected && net.is_host() {
+                    net.send_ws_json(serde_json::json!({ "type": "restart_match" }).to_string());
+                    shell.open = false;
+                    shell.dirty = true;
+                } else {
+                    let lvl = shell.active_level.clone();
+                    let mode = shell.active_mode;
+                    let car = shell.current_vehicle(&catalog);
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        &lvl,
+                        mode,
+                        Some(car.vdf),
+                        None,
+                        Some(shell.ia_bots),
+                        Some(shell.ia_skill),
+                    );
                 }
             }
             ShellAction::QuitApp => {
@@ -1287,6 +1339,47 @@ fn shell_net_and_art_poll_system(
                     .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, None);
             }
         }
+    }
+
+    if let Some((succeeded, quip)) = crate::take_mission_result()
+        && let Some(sh) = shell.as_deref_mut()
+    {
+        let next = next_campaign_mission(&sh.active_level);
+        sh.match_result = Some(MatchResultSummary::Mission {
+            level: sh.active_level.clone(),
+            succeeded,
+            quip,
+            next_level: next,
+        });
+        sh.screen = ShellScreen::MatchResult;
+        sh.open = true;
+        sh.dirty = true;
+    }
+
+    if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref()) {
+        let now_over = sim.session.mission_runtime.is_none() && sim.session.mode_runtime.match_over;
+        if now_over && !sh.prev_match_over {
+            let mut rows: Vec<(String, i32, u32, u32)> = sim
+                .session
+                .mode_runtime
+                .scores
+                .iter()
+                .map(|s| (s.player_name.clone(), s.score, s.kills, s.deaths))
+                .collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            sh.match_result = Some(MatchResultSummary::Arena {
+                level: sh.active_level.clone(),
+                mode_label: sim.session.mode_runtime.mode.label().to_string(),
+                banner: sim.session.mode_runtime.status_banner.clone(),
+                rows,
+                is_mp: net.ws_connected,
+                is_host: net.is_host(),
+            });
+            sh.screen = ShellScreen::MatchResult;
+            sh.open = true;
+            sh.dirty = true;
+        }
+        sh.prev_match_over = now_over;
     }
 
     let outbound_packets = crate::drain_outbound_mp_json();

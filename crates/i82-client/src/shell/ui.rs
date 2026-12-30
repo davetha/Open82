@@ -185,6 +185,8 @@ pub enum ShellAction {
     OptionsApplyCheat,
     PickLocalFolder,
     PickCustomMap,
+    ResultNextMission,
+    ResultRematch,
     QuitApp,
 }
 
@@ -371,10 +373,13 @@ pub fn rebuild_shell_ui_system(
     }
     if !shell.open {
         if let Some(lvl) = &shell.loading_level {
+            let load1 = art.ensure("logload1.bmp", vfs.provider.as_ref(), &mut images);
+            let load2 = art.ensure("logload2.bmp", vfs.provider.as_ref(), &mut images);
+            let redbar = art.ensure("redbar.tga", vfs.provider.as_ref(), &mut images);
             let box_ent = commands
                 .spawn((
                     ChildOf(content_entity),
-                    BackgroundColor(Color::srgba(0.02, 0.05, 0.09, 0.94)),
+                    BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.94)),
                     BorderColor::all(C_AMBER),
                     Node {
                         width: Val::Percent(100.0),
@@ -383,25 +388,82 @@ pub fn rebuild_shell_ui_system(
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(12.0),
+                        row_gap: Val::Px(14.0),
                         ..default()
                     },
                 ))
                 .id();
+            if let (Some(l1), Some(l2)) = (load1, load2) {
+                let splash_row = commands
+                    .spawn((
+                        ChildOf(box_ent),
+                        Node {
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                    ))
+                    .id();
+                for img in [l1, l2] {
+                    commands.spawn((
+                        ChildOf(splash_row),
+                        ImageNode::new(img),
+                        Node {
+                            width: Val::Px(256.0),
+                            height: Val::Px(256.0),
+                            ..default()
+                        },
+                    ));
+                }
+            }
             commands.spawn((
                 ChildOf(box_ent),
-                Text::new(format!("DYNADYNE 8200  -  LOADING ARENA {}", lvl.to_ascii_uppercase())),
+                Text::new(format!(
+                    "DYNADYNE 8200  -  LOADING ARENA {}",
+                    lvl.to_ascii_uppercase()
+                )),
                 TextFont {
-                    font_size: FontSize::Px(22.0),
+                    font_size: FontSize::Px(18.0),
                     ..default()
                 },
                 TextColor(C_AMBER),
             ));
+            let bar_frame = commands
+                .spawn((
+                    ChildOf(box_ent),
+                    BackgroundColor(Color::srgba(0.05, 0.08, 0.12, 0.95)),
+                    BorderColor::all(C_AMBER),
+                    Node {
+                        width: Val::Px(420.0),
+                        height: Val::Px(18.0),
+                        padding: UiRect::all(Val::Px(2.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        ..default()
+                    },
+                ))
+                .id();
+            if let Some(rb) = redbar {
+                commands.spawn((
+                    ChildOf(bar_frame),
+                    ImageNode {
+                        image: rb,
+                        color: Color::WHITE,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        width: Val::Percent(72.0),
+                        height: Val::Percent(100.0),
+                        ..default()
+                    },
+                ));
+            }
             commands.spawn((
                 ChildOf(box_ent),
                 Text::new("Streaming original 1999 terrain, vehicles, weapons, and HUD assets..."),
                 TextFont {
-                    font_size: FontSize::Px(13.0),
+                    font_size: FontSize::Px(12.0),
                     ..default()
                 },
                 TextColor(C_MINT),
@@ -426,6 +488,7 @@ pub fn rebuild_shell_ui_system(
         ShellScreen::Options => Some("sopwnbg1.rim"),
         ShellScreen::LostFeatures => Some("siaaibg2.rim"),
         ShellScreen::Credits => Some("socredit.rim"),
+        ShellScreen::MatchResult => Some("smplbybg.rim"),
     };
 
     let upper_bay = if let Some(rim_name) = sub_bg_name {
@@ -533,6 +596,9 @@ pub fn rebuild_shell_ui_system(
             &chrome,
         ),
         ShellScreen::Credits => render_credits_screen(&mut commands, upper_bay),
+        ShellScreen::MatchResult => {
+            render_match_result_screen(&mut commands, upper_bay, shell, &chrome);
+        }
     }
 
     if let Some(msg) = &shell.status_message {
@@ -839,6 +905,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         ShellScreen::LostFeatures => "LOST FEATURES VAULT",
         ShellScreen::Options => "OPTIONS  -  GRAPHICS / AUDIO / 42 KEYS",
         ShellScreen::Credits => "INTERSTATE '82  -  CREDITS",
+        ShellScreen::MatchResult => "DEBRIEFING  -  MISSION & MATCH RESULTS",
     };
     commands.spawn((
         ChildOf(header),
@@ -2171,6 +2238,56 @@ fn render_garage_screen(
         );
     }
 
+    if let Some(wp) = catalog.garage.weapons.get(shell.garage.selected_part_idx) {
+        let spec_box = commands
+            .spawn((
+                ChildOf(right),
+                BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.92)),
+                BorderColor::all(C_CRT_BORDER),
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(spec_box),
+            Text::new(format!(
+                "{} ({})  |  Mount: {}  |  {}x{}",
+                wp.name,
+                if wp.manuf.is_empty() {
+                    "DynaDyne"
+                } else {
+                    &wp.manuf
+                },
+                wp.mount_point,
+                wp.width,
+                wp.height
+            )),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+        commands.spawn((
+            ChildOf(spec_box),
+            Text::new(format!(
+                "DMG {} | AMMO {} | ARMOR +{} | WT {} lb | ${}",
+                wp.damage, wp.ammo, wp.armor_points, wp.weight, wp.cost
+            )),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextColor(C_MINT),
+        ));
+    }
+
     let act = commands
         .spawn((
             ChildOf(right),
@@ -2841,6 +2958,194 @@ fn render_credits_screen(commands: &mut Commands, parent: Entity) {
             ),
         ],
     ));
+}
+
+fn render_match_result_screen(
+    commands: &mut Commands,
+    parent: Entity,
+    shell: &ShellState,
+    chrome: &ShellChromeSprites,
+) {
+    let card = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(C_CRT_BG),
+            BorderColor::all(C_AMBER),
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                padding: UiRect::all(Val::Px(16.0)),
+                border: UiRect::all(Val::Px(1.5)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    match &shell.match_result {
+        Some(crate::shell::state::MatchResultSummary::Mission {
+            level,
+            succeeded,
+            quip,
+            next_level,
+        }) => {
+            commands.spawn((
+                ChildOf(card),
+                Text::new(if *succeeded {
+                    format!("MISSION ACCOMPLISHED  -  {}", level.to_ascii_uppercase())
+                } else {
+                    format!("MISSION FAILED  -  {}", level.to_ascii_uppercase())
+                }),
+                TextFont {
+                    font_size: FontSize::Px(20.0),
+                    ..default()
+                },
+                TextColor(if *succeeded { C_MINT } else { C_RED }),
+            ));
+            if let Some(q) = quip
+                && !q.trim().is_empty()
+            {
+                commands.spawn((
+                    ChildOf(card),
+                    Text::new(format!("\"{}\"", q.trim())),
+                    TextFont {
+                        font_size: FontSize::Px(13.5),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                ));
+            }
+            let btns = commands
+                .spawn((
+                    ChildOf(card),
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(10.0),
+                        margin: UiRect::top(Val::Auto),
+                        ..default()
+                    },
+                ))
+                .id();
+            if *succeeded && let Some(next) = next_level {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    &format!("Next Mission ({})", next.to_ascii_uppercase()),
+                    "CONTINUE",
+                    ShellAction::ResultNextMission,
+                    chrome,
+                );
+            }
+            spawn_push_btn(
+                commands,
+                btns,
+                "Retry Mission",
+                "RESTART",
+                ShellAction::RestartCurrent,
+                chrome,
+            );
+            spawn_push_btn(
+                commands,
+                btns,
+                "Main Menu",
+                "DYNADYNE",
+                ShellAction::ExitToMainMenu,
+                chrome,
+            );
+        }
+        Some(crate::shell::state::MatchResultSummary::Arena {
+            level,
+            mode_label,
+            banner,
+            rows,
+            is_mp,
+            is_host,
+        }) => {
+            commands.spawn((
+                ChildOf(card),
+                Text::new(format!(
+                    "MATCH COMPLETE  -  {} ({})",
+                    level.to_ascii_uppercase(),
+                    mode_label
+                )),
+                TextFont {
+                    font_size: FontSize::Px(18.0),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            ));
+            if !banner.trim().is_empty() {
+                commands.spawn((
+                    ChildOf(card),
+                    Text::new(banner.clone()),
+                    TextFont {
+                        font_size: FontSize::Px(13.0),
+                        ..default()
+                    },
+                    TextColor(C_MINT),
+                ));
+            }
+            for (rank, (name, score, kills, deaths)) in rows.iter().take(8).enumerate() {
+                commands.spawn((
+                    ChildOf(card),
+                    Text::new(format!(
+                        "#{}  {:<22}  SCORE {:>4}  |  K {} / D {}",
+                        rank + 1,
+                        name,
+                        score,
+                        kills,
+                        deaths
+                    )),
+                    TextFont {
+                        font_size: FontSize::Px(12.0),
+                        ..default()
+                    },
+                    TextColor(if rank == 0 { C_AMBER } else { C_PHOSPHOR }),
+                ));
+            }
+            let btns = commands
+                .spawn((
+                    ChildOf(card),
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(10.0),
+                        margin: UiRect::top(Val::Auto),
+                        ..default()
+                    },
+                ))
+                .id();
+            if !*is_mp || *is_host {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    "Rematch",
+                    "PLAY AGAIN",
+                    ShellAction::ResultRematch,
+                    chrome,
+                );
+            }
+            spawn_push_btn(
+                commands,
+                btns,
+                "Main Menu",
+                "DYNADYNE",
+                ShellAction::ExitToMainMenu,
+                chrome,
+            );
+        }
+        None => {
+            commands.spawn((
+                ChildOf(card),
+                Text::new("No active debriefing."),
+                TextFont {
+                    font_size: FontSize::Px(13.0),
+                    ..default()
+                },
+                TextColor(C_DIM),
+            ));
+        }
+    }
 }
 
 fn on_off(v: bool) -> &'static str {

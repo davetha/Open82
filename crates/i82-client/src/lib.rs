@@ -1,5 +1,20 @@
+type MissionResultCell = std::sync::Mutex<Option<(bool, Option<String>)>>;
 static SHARED_OUTBOUND_MP: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
     std::sync::OnceLock::new();
+static SHARED_MISSION_RESULT: std::sync::OnceLock<MissionResultCell> = std::sync::OnceLock::new();
+
+pub(crate) fn push_mission_result(succeeded: bool, quip: Option<String>) {
+    *SHARED_MISSION_RESULT
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap() = Some((succeeded, quip));
+}
+
+pub(crate) fn take_mission_result() -> Option<(bool, Option<String>)> {
+    SHARED_MISSION_RESULT
+        .get()
+        .and_then(|l| l.lock().unwrap().take())
+}
 
 pub(crate) fn queue_outbound_mp_json(json: String) {
     SHARED_OUTBOUND_MP
@@ -4582,6 +4597,9 @@ pub fn step_simulation_system(
                             None => String::new(),
                         };
                         queue_outbound_mp_json(format!("{{\"type\":\"killed\"{att_json}}}"));
+                    }
+                    SimEvent::MissionResult { succeeded, quip } => {
+                        push_mission_result(*succeeded, quip.clone());
                     }
                     SimEvent::PropBroken { prop_id, .. } => {
                         let vel = sim_res

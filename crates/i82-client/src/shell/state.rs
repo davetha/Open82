@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::realism::RealismOptions;
 use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
-use i82_sim::CustomBotConfig;
 
-use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -25,6 +25,39 @@ pub enum ShellScreen {
     LostFeatures,
     Options,
     Credits,
+    MatchResult,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchResultSummary {
+    Mission {
+        level: String,
+        succeeded: bool,
+        quip: Option<String>,
+        next_level: Option<&'static str>,
+    },
+    Arena {
+        level: String,
+        mode_label: String,
+        banner: String,
+        rows: Vec<(String, i32, u32, u32)>,
+        is_mp: bool,
+        is_host: bool,
+    },
+}
+
+pub fn next_campaign_mission(level: &str) -> Option<&'static str> {
+    let low = level.trim().trim_end_matches(".msa").to_ascii_lowercase();
+    if low == "a01" {
+        return Some("a02");
+    }
+    let trip = i82_sim::catalog::TRIP_MISSIONS;
+    for (i, &(code, _, _)) in trip.iter().enumerate() {
+        if code.eq_ignore_ascii_case(&low) {
+            return trip.get(i + 1).map(|t| t.0);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +364,8 @@ pub struct ShellState {
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
     pub loading_level: Option<String>,
+    pub match_result: Option<MatchResultSummary>,
+    pub prev_match_over: bool,
     pub game_dir: Option<PathBuf>,
     pub dirty: bool,
 }
@@ -400,6 +435,8 @@ impl ShellState {
             keybindings,
             status_message: None,
             loading_level: None,
+            match_result: None,
+            prev_match_over: false,
             game_dir,
             dirty: true,
         }
