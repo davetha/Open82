@@ -947,7 +947,7 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3, F4>(
                 settings.volume = Volume::Linear(if bank.muted || !engine_running || on_foot {
                     0.0
                 } else {
-                    0.28 * bank.sfx_volume
+                    RETAIL_ENGINE_BASE_VOL * bank.sfx_volume
                 });
                 commands.spawn((EngineAudioMarker, AudioPlayer::new(handle), settings));
                 bank.active_engine_wav = Some(desired_wav);
@@ -1652,6 +1652,19 @@ pub fn play_sim_events_audio_for(
                     });
                 } else {
                     commands.spawn((AudioPlayer::new(handle), settings));
+                }
+            }
+            if let Some((aev, min_vo)) = announcer_event_for_sim_event(ev)
+                && bank.allow_one_shot("__cb_radio_vo__", now_secs, min_vo)
+            {
+                let seed = (now_secs * 100.0) as u32;
+                let clip = mode_announcer_vo(aev, seed);
+                if let Some(handle) = bank.load_or_get(clip, vfs, audio_assets) {
+                    let volume = (0.78 * bank.sfx_volume).clamp(0.0, 1.0);
+                    commands.spawn((
+                        AudioPlayer::new(handle),
+                        PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),
+                    ));
                 }
             }
         }
