@@ -809,6 +809,7 @@ impl RoomMessage {
 
 fn normalize_weight_class(input: &str) -> String {
     match input.trim().to_ascii_lowercase().as_str() {
+        "bike" | "motorcycle" | "motorcycles" => "motorcycle".to_string(),
         "small" | "light" | "compact" => "light".to_string(),
         "medium" | "mid-size" => "medium".to_string(),
         "large" | "heavy" | "full-size" => "heavy".to_string(),
@@ -820,10 +821,11 @@ fn normalize_weight_class(input: &str) -> String {
 
 fn weight_class_rank(cls: &str) -> u8 {
     match cls {
-        "light" => 1,
-        "medium" => 2,
-        "heavy" => 3,
-        "bus" => 4,
+        "motorcycle" => 1,
+        "light" => 2,
+        "medium" => 3,
+        "heavy" => 4,
+        "bus" => 5,
         _ => u8::MAX,
     }
 }
@@ -844,6 +846,9 @@ fn classify_vdf_weight_class(
         if !norm.is_empty() && norm != "any" {
             return norm;
         }
+    }
+    if stem.contains("bike") || stem.contains("cce_bik") {
+        return "motorcycle".to_string();
     }
     if stem.contains("bus")
         || stem.contains("semi")
@@ -6065,7 +6070,10 @@ Vehicle_Data {
             .pop();
         match err {
             Some(ServerPacket::Error { message, .. }) => {
-                assert_eq!(message, "You do not have the same version of I82 as the host!");
+                assert_eq!(
+                    message,
+                    "You do not have the same version of I82 as the host!"
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -6132,5 +6140,18 @@ Vehicle_Data {
         .await;
 
         server.abort();
+    }
+
+    #[test]
+    fn wave179_weight_class_normalization_includes_motorcycle_and_retail_order() {
+        assert_eq!(normalize_weight_class("motorcycle"), "motorcycle");
+        assert_eq!(normalize_weight_class("bike"), "motorcycle");
+        assert_eq!(normalize_weight_class("small"), "light");
+        assert_eq!(normalize_weight_class("large"), "heavy");
+        assert_eq!(normalize_weight_class("other"), "bus");
+        assert!(weight_class_rank("motorcycle") < weight_class_rank("light"));
+        assert!(weight_class_rank("light") < weight_class_rank("medium"));
+        assert!(weight_class_rank("medium") < weight_class_rank("heavy"));
+        assert!(weight_class_rank("heavy") < weight_class_rank("bus"));
     }
 }

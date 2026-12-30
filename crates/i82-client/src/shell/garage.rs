@@ -1008,12 +1008,13 @@ pub fn room_rule_violations(
         ));
     }
     let mw = max_weight_class.trim().to_ascii_lowercase();
-    if !mw.is_empty() {
+    if !mw.is_empty() && mw != "any" {
         let rank = |k: &str| match k {
-            "bike" | "motorcycle" => 1u8,
-            "small" => 2,
-            "medium" => 3,
-            "large" => 4,
+            "bike" | "motorcycle" | "motorcycles" => 1u8,
+            "small" | "light" | "compact" => 2,
+            "medium" | "mid-size" => 3,
+            "large" | "heavy" | "full-size" => 4,
+            "other" | "bus" | "super_heavy" | "super-heavy" => 5,
             _ => 5,
         };
         if rank(&car.grid_key.to_ascii_lowercase()) > rank(&mw) {
@@ -1399,5 +1400,37 @@ mod tests {
         assert_eq!(parsed.weapons.len(), 2);
         assert_eq!(parsed.weapons[0].mount, "Front");
         assert_eq!(parsed.weapons[1].mount, "Top_Turret");
+
+        // Wave 179: verify room_rule_violations aligns with server-normalized weight classes
+        let totals = GarageTotals {
+            cost: 18_000,
+            weight: 4200,
+            armor: 8000,
+            hp: 320,
+            internal_used: 0,
+        };
+        assert!(
+            room_rule_violations(&car, &totals, &[], &catalog.weapons, 25_000, "heavy", &[])
+                .is_empty(),
+            "large car must pass server-normalized 'heavy' limit"
+        );
+        assert!(
+            !room_rule_violations(&car, &totals, &[], &catalog.weapons, 25_000, "light", &[])
+                .is_empty(),
+            "large car must fail server-normalized 'light' limit"
+        );
+        assert!(
+            !room_rule_violations(
+                &car,
+                &totals,
+                &[],
+                &catalog.weapons,
+                25_000,
+                "motorcycle",
+                &[]
+            )
+            .is_empty(),
+            "large car must fail 'motorcycle' limit"
+        );
     }
 }
