@@ -13,8 +13,8 @@ use crate::shell::garage::{
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
-    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, RETAIL_RESTRICT_FLAGS, ShellCatalogRes,
-    ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind,
+    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, RETAIL_RESTRICT_FLAGS,
+    ShellCatalogRes, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind,
 };
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
@@ -109,6 +109,17 @@ enum KeyColor {
     Green,
 }
 
+#[derive(Component, Clone, Copy)]
+pub struct ShellModalLayer;
+
+#[derive(Component, Clone, Copy)]
+pub struct ShellHoverBg {
+    pub normal: Color,
+    pub hover: Color,
+    pub border_normal: Color,
+    pub border_hover: Color,
+}
+
 #[derive(Component)]
 pub struct ShellUiRoot;
 
@@ -147,6 +158,10 @@ pub enum ShellAction {
     ToggleIaCustomRoster,
     CycleCustomBotLevel(usize, i32),
     FocusField(TextFieldId),
+    ToggleDropdown(DropdownId),
+    CloseDropdown,
+    DropdownPage(i32),
+    SelectDropdownOption(DropdownId, usize),
     MpRefreshRooms,
     MpJoinRoom {
         room_id: String,
@@ -271,13 +286,21 @@ pub fn shell_pointer_hit_test_system(
         &ComputedNode,
         &UiGlobalTransform,
         &ShellAction,
+        Option<&ShellModalLayer>,
         Option<&ShellSpriteButton>,
         Option<&mut ImageNode>,
+        Option<&ShellHoverBg>,
+        Option<&mut BackgroundColor>,
+        Option<&mut BorderColor>,
     )>,
 ) {
-    if !shell.as_deref().is_some_and(|s| s.open) {
+    let Some(shell) = shell.as_deref() else {
+        return;
+    };
+    if !shell.open {
         return;
     }
+    let modal_active = shell.open_dropdown.is_some();
     let Ok(win) = window_q.single() else {
         return;
     };
@@ -289,11 +312,25 @@ pub fn shell_pointer_hit_test_system(
     let clicked = mouse.just_pressed(MouseButton::Left) || touch_pos.is_some();
     let held = mouse.pressed(MouseButton::Left);
 
-    let mut fired = false;
+    let mut fired_action: Option<ShellAction> = None;
+    let mut fired_is_backdrop = false;
     let mut now_hovered_key: Option<String> = None;
-    for (computed, transform, action, sprite_btn, maybe_img) in &mut buttons {
-        let inside = phys_pos.is_some_and(|pt| computed.contains_point(*transform, pt));
-        if inside && now_hovered_key.is_none() {
+    for (
+        computed,
+        transform,
+        action,
+        modal,
+        sprite_btn,
+        maybe_img,
+        hover_bg,
+        maybe_bg,
+        maybe_border,
+    ) in &mut buttons
+    {
+        let eligible = !modal_active || modal.is_some();
+        let inside = eligible && phys_pos.is_some_and(|pt| computed.contains_point(*transform, pt));
+        let is_backdrop = matches!(action, ShellAction::CloseDropdown);
+        if inside && !is_backdrop && now_hovered_key.is_none() {
             now_hovered_key = Some(format!("{action:?}"));
         }
         if let (Some(sb), Some(mut img)) = (sprite_btn, maybe_img) {
@@ -308,10 +345,25 @@ pub fn shell_pointer_hit_test_system(
                 img.image = want.clone();
             }
         }
-        if clicked && inside && !fired {
-            pending.actions.push(action.clone());
-            fired = true;
+        if let Some(hb) = hover_bg {
+            if let Some(mut bg) = maybe_bg {
+                bg.0 = if inside { hb.hover } else { hb.normal };
+            }
+            if let Some(mut bd) = maybe_border {
+                *bd = BorderColor::all(if inside {
+                    hb.border_hover
+                } else {
+                    hb.border_normal
+                });
+            }
         }
+        if clicked && inside && (fired_action.is_none() || (fired_is_backdrop && !is_backdrop)) {
+            fired_action = Some(action.clone());
+            fired_is_backdrop = is_backdrop;
+        }
+    }
+    if let Some(act) = fired_action {
+        pending.actions.push(act);
     }
     if now_hovered_key.is_some() && now_hovered_key != pending.last_hovered_key {
         pending.hover_entered = true;
@@ -823,22 +875,10 @@ pub fn rebuild_shell_ui_system(
             );
         }
         _ => {
-            let sub_bg_name = match shell.screen {
-                ShellScreen::Trip | ShellScreen::Training => Some("stropbg1.rim"),
-                ShellScreen::InstantAction => Some("siaaibg2.rim"),
-                ShellScreen::Multiplayer | ShellScreen::HostMp | ShellScreen::MatchResult => {
-                    Some("smplbybg.rim")
-                }
-                ShellScreen::Chassis | ShellScreen::Repaint => Some("sgvcrp01.rim"),
-                ShellScreen::Options => Some("sopwnbg1.rim"),
-                ShellScreen::LostFeatures | ShellScreen::Open82Extras => Some("siaaibg2.rim"),
-                ShellScreen::Credits => Some("socredit.rim"),
-                ShellScreen::Main | ShellScreen::Garage => None,
-            };
-
-            let upper_bay = if let Some(rim_name) = sub_bg_name {
+            let bay_top = if shell.has_launched_game { 54.0 } else { 18.0 };
+            let upper_bay = if shell.screen == ShellScreen::Credits {
                 let rim = art
-                    .ensure(rim_name, vfs.provider.as_ref(), &mut images)
+                    .ensure("socredit.rim", vfs.provider.as_ref(), &mut images)
                     .unwrap_or_default();
                 commands
                     .spawn((
@@ -849,16 +889,18 @@ pub fn rebuild_shell_ui_system(
                             image_mode: NodeImageMode::Stretch,
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.03, 0.06, 0.10, 0.92)),
+                        BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.96)),
+                        BorderColor::all(Color::srgb(0.20, 0.34, 0.46)),
                         Node {
                             position_type: PositionType::Absolute,
-                            left: Val::Px(18.0),
-                            right: Val::Px(18.0),
-                            top: Val::Px(14.0),
+                            left: Val::Px(28.0),
+                            right: Val::Px(28.0),
+                            top: Val::Px(bay_top),
                             bottom: Val::Px(112.0),
+                            border: UiRect::all(Val::Px(2.0)),
                             padding: UiRect::all(Val::Px(14.0)),
                             flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(7.0),
+                            row_gap: Val::Px(8.0),
                             overflow: Overflow::clip(),
                             ..default()
                         },
@@ -868,14 +910,18 @@ pub fn rebuild_shell_ui_system(
                 commands
                     .spawn((
                         ChildOf(content_entity),
+                        BackgroundColor(Color::srgba(0.03, 0.055, 0.085, 0.95)),
+                        BorderColor::all(Color::srgb(0.22, 0.38, 0.52)),
                         Node {
                             position_type: PositionType::Absolute,
-                            left: Val::Px(18.0),
-                            right: Val::Px(18.0),
-                            top: Val::Px(14.0),
+                            left: Val::Px(28.0),
+                            right: Val::Px(28.0),
+                            top: Val::Px(bay_top),
                             bottom: Val::Px(112.0),
+                            border: UiRect::all(Val::Px(2.0)),
+                            padding: UiRect::all(Val::Px(14.0)),
                             flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(7.0),
+                            row_gap: Val::Px(10.0),
                             overflow: Overflow::clip(),
                             ..default()
                         },
@@ -894,6 +940,9 @@ pub fn rebuild_shell_ui_system(
                         upper_bay,
                         shell,
                         &catalog,
+                        &mut art,
+                        vfs.provider.as_ref(),
+                        &mut images,
                         &chrome,
                     );
                 }
@@ -1005,6 +1054,10 @@ pub fn rebuild_shell_ui_system(
     }
 
     render_bottom_hardware_keys(&mut commands, content_entity, shell, &chrome);
+
+    if let Some(dd) = shell.open_dropdown {
+        render_dropdown_overlay(&mut commands, content_entity, dd, shell, &catalog, false);
+    }
 }
 
 fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
@@ -1175,14 +1228,15 @@ fn render_pause_strip(
     let bar = commands
         .spawn((
             ChildOf(parent),
-            BackgroundColor(Color::srgba(0.04, 0.07, 0.11, 0.94)),
-            BorderColor::all(Color::srgb(0.32, 0.48, 0.62)),
+            BackgroundColor(Color::srgba(0.035, 0.065, 0.105, 0.96)),
+            BorderColor::all(C_AMBER),
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(14.0),
-                right: Val::Px(14.0),
-                top: Val::Px(6.0),
-                padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
+                left: Val::Px(28.0),
+                right: Val::Px(28.0),
+                top: Val::Px(10.0),
+                height: Val::Px(36.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.5)),
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
@@ -1509,11 +1563,15 @@ fn render_training_screen(commands: &mut Commands, parent: Entity, chrome: &Shel
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_instant_action_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
     catalog: &ShellCatalogRes,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
     chrome: &ShellChromeSprites,
 ) {
     let arenas = shell.available_arenas(catalog);
@@ -1523,10 +1581,13 @@ fn render_instant_action_screen(
         .map(|a| a.1.as_str())
         .unwrap_or("m10");
     let mode_lbl = ALL_GAME_MODES[shell.ia_mode_idx % ALL_GAME_MODES.len()].label();
-    let veh_lbl = vehicles
+    let car = vehicles
         .get(shell.ia_vehicle_idx % vehicles.len().max(1))
-        .map(|v| v.name.as_str())
-        .unwrap_or("Lightning");
+        .cloned()
+        .unwrap_or_else(|| shell.current_vehicle(catalog));
+    let totals = shell
+        .garage
+        .compute_totals(&car, &catalog.garage, shell.lost_features);
     let skill_lbl = match shell.ia_skill {
         0 => "Easy",
         2 => "Hard",
@@ -1540,7 +1601,8 @@ fn render_instant_action_screen(
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
                 flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(10.0),
+                column_gap: Val::Px(12.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
@@ -1549,93 +1611,129 @@ fn render_instant_action_screen(
     let left = commands
         .spawn((
             ChildOf(split),
+            BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
+            BorderColor::all(Color::srgba(0.24, 0.42, 0.56, 0.72)),
             Node {
-                width: Val::Percent(60.0),
+                width: Val::Percent(56.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(5.0),
+                row_gap: Val::Px(7.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
-    spawn_cycle_row(
+
+    commands.spawn((
+        ChildOf(left),
+        Text::new("MATCH CONFIGURATION  (CLICK ANY FIELD FOR DROPDOWN)"),
+        TextFont {
+            font_size: FontSize::Px(10.5),
+            ..default()
+        },
+        TextColor(C_DIM),
+    ));
+
+    spawn_dropdown_row(
         commands,
         left,
         "ARENA",
         arena_lbl,
-        ShellAction::CycleIaArena(-1),
-        ShellAction::CycleIaArena(1),
-        chrome,
+        DropdownId::IaArena,
+        shell.open_dropdown == Some(DropdownId::IaArena),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         left,
-        "MODE",
+        "GAME MODE",
         mode_lbl,
-        ShellAction::CycleIaMode(-1),
-        ShellAction::CycleIaMode(1),
-        chrome,
+        DropdownId::IaMode,
+        shell.open_dropdown == Some(DropdownId::IaMode),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         left,
         "VEHICLE",
-        veh_lbl,
-        ShellAction::CycleIaVehicle(-1),
-        ShellAction::CycleIaVehicle(1),
-        chrome,
+        &car.name,
+        DropdownId::IaVehicle,
+        shell.open_dropdown == Some(DropdownId::IaVehicle),
     );
-    spawn_cycle_row(
+
+    let bot_row = commands
+        .spawn((
+            ChildOf(left),
+            Node {
+                width: Val::Percent(100.0),
+                display: Display::Grid,
+                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                column_gap: Val::Px(7.0),
+                ..default()
+            },
+        ))
+        .id();
+    spawn_dropdown_row(
         commands,
-        left,
+        bot_row,
         "AI BOTS",
         &format!("{} Drivers", shell.ia_bots),
-        ShellAction::CycleIaBots(-1),
-        ShellAction::CycleIaBots(1),
-        chrome,
+        DropdownId::IaBots,
+        shell.open_dropdown == Some(DropdownId::IaBots),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
-        left,
+        bot_row,
         "AI SKILL",
         skill_lbl,
-        ShellAction::CycleIaSkill(-1),
-        ShellAction::CycleIaSkill(1),
-        chrome,
+        DropdownId::IaSkill,
+        shell.open_dropdown == Some(DropdownId::IaSkill),
     );
-    spawn_cycle_row(
+
+    let lim_row = commands
+        .spawn((
+            ChildOf(left),
+            Node {
+                width: Val::Percent(100.0),
+                display: Display::Grid,
+                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                column_gap: Val::Px(7.0),
+                ..default()
+            },
+        ))
+        .id();
+    spawn_dropdown_row(
         commands,
-        left,
+        lim_row,
         "TIME LIMIT",
         &if shell.ia_time_limit_min == 0 {
             "Unlimited".into()
         } else {
             format!("{} min", shell.ia_time_limit_min)
         },
-        ShellAction::CycleIaTime(-5),
-        ShellAction::CycleIaTime(5),
-        chrome,
+        DropdownId::IaTime,
+        shell.open_dropdown == Some(DropdownId::IaTime),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
-        left,
+        lim_row,
         "SCORE LIMIT",
         &if shell.ia_condition_limit == 0 {
             "Unlimited".into()
         } else {
             format!("{}", shell.ia_condition_limit)
         },
-        ShellAction::CycleIaCondition(-5),
-        ShellAction::CycleIaCondition(5),
-        chrome,
+        DropdownId::IaCondition,
+        shell.open_dropdown == Some(DropdownId::IaCondition),
     );
+
     spawn_push_btn(
         commands,
         left,
         "5-Level Custom AI Roster",
         if shell.ia_use_custom_roster {
-            "ON"
+            "CUSTOM ON"
         } else {
-            "AUTO"
+            "AUTO BOTS"
         },
         ShellAction::ToggleIaCustomRoster,
         chrome,
@@ -1652,28 +1750,165 @@ fn render_instant_action_screen(
                 chrome,
             );
         }
+    } else {
+        let info = commands
+            .spawn((
+                ChildOf(left),
+                BackgroundColor(Color::srgba(0.02, 0.045, 0.07, 0.85)),
+                BorderColor::all(Color::srgba(0.20, 0.36, 0.48, 0.55)),
+                Node {
+                    width: Val::Percent(100.0),
+                    margin: UiRect::top(Val::Auto),
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(3.0),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(info),
+            Text::new(format!("Ready: {arena_lbl}  |  {mode_lbl}")),
+            TextFont {
+                font_size: FontSize::Px(11.5),
+                ..default()
+            },
+            TextColor(C_RETAIL_GREEN),
+        ));
+        commands.spawn((
+            ChildOf(info),
+            Text::new("Press green LAUNCH! key below to drop directly into combat."),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_DIM),
+        ));
     }
 
     let right = commands
         .spawn((
             ChildOf(split),
-            BackgroundColor(C_CRT_BG),
-            BorderColor::all(C_CRT_BORDER),
             Node {
-                width: Val::Percent(40.0),
+                width: Val::Percent(44.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    // Live selected vehicle Polaroid + specs card
+    let veh_card = commands
+        .spawn((
+            ChildOf(right),
+            BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
+            BorderColor::all(Color::srgba(0.24, 0.42, 0.56, 0.72)),
+            Node {
+                width: Val::Percent(100.0),
                 padding: UiRect::all(Val::Px(8.0)),
                 border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .id();
+    if let Some(snap) = art
+        .ensure(&car.snap_file, vfs, images)
+        .or_else(|| art.ensure("litsnap.rim", vfs, images))
+    {
+        commands.spawn((
+            ChildOf(veh_card),
+            ImageNode {
+                image: snap,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                width: Val::Px(104.0),
+                height: Val::Px(84.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ));
+    }
+    let vmeta = commands
+        .spawn((
+            ChildOf(veh_card),
+            Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(5.0),
+                row_gap: Val::Px(3.0),
+                flex_grow: 1.0,
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
     commands.spawn((
-        ChildOf(right),
-        Text::new("RETAIL IGAMES.CFG PRESETS"),
+        ChildOf(vmeta),
+        Text::new(car.name.clone()),
         TextFont {
-            font_size: FontSize::Px(11.5),
+            font_size: FontSize::Px(12.5),
+            ..default()
+        },
+        TextColor(C_AMBER),
+    ));
+    commands.spawn((
+        ChildOf(vmeta),
+        Text::new(format!(
+            "{} | {} HP | {} pts Armor",
+            car.class,
+            totals.hp,
+            totals.armor / 100
+        )),
+        TextFont {
+            font_size: FontSize::Px(10.5),
+            ..default()
+        },
+        TextColor(C_RETAIL_GREEN),
+    ));
+    commands.spawn((
+        ChildOf(vmeta),
+        Text::new(format!(
+            "{} | ${} | {} parts",
+            shell.garage.variant_name,
+            totals.cost,
+            shell.garage.placements.len()
+        )),
+        TextFont {
+            font_size: FontSize::Px(10.5),
+            ..default()
+        },
+        TextColor(C_PHOSPHOR),
+    ));
+
+    let presets_box = commands
+        .spawn((
+            ChildOf(right),
+            BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
+            BorderColor::all(Color::srgba(0.24, 0.42, 0.56, 0.72)),
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                padding: UiRect::all(Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(5.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(presets_box),
+        Text::new("RETAIL IGAMES.CFG QUICK PRESETS"),
+        TextFont {
+            font_size: FontSize::Px(10.5),
             ..default()
         },
         TextColor(C_AMBER),
@@ -1681,9 +1916,9 @@ fn render_instant_action_screen(
     for (i, p) in catalog.garage.instant_presets.iter().take(7).enumerate() {
         spawn_push_btn(
             commands,
-            right,
+            presets_box,
             &p.name,
-            &p.arena,
+            &format!("{}  {}", p.arena.to_ascii_uppercase(), p.mode),
             ShellAction::LaunchInstantPreset(i),
             chrome,
         );
@@ -2042,23 +2277,169 @@ fn render_multiplayer_screen(
                 TextColor(C_DIM),
             ));
         } else {
-            for r in net.rooms.iter().take(8) {
-                let sync = if r.sync_launch { " [SYNC]" } else { "" };
-                spawn_push_btn(
-                    commands,
-                    list,
-                    &r.name,
-                    &format!(
-                        "{} {} {}/{}{}",
-                        r.arena, r.mode, r.players, r.max_players, sync
-                    ),
-                    ShellAction::MpJoinRoom {
-                        room_id: r.id.clone(),
-                        arena: r.arena.clone(),
-                        mode: r.mode.clone(),
+            let tbl_hdr = commands
+                .spawn((
+                    ChildOf(list),
+                    BackgroundColor(Color::srgba(0.06, 0.11, 0.16, 0.95)),
+                    BorderColor::all(Color::srgba(0.26, 0.44, 0.58, 0.72)),
+                    Node {
+                        width: Val::Percent(100.0),
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(8.0),
+                        ..default()
                     },
-                    chrome,
-                );
+                ))
+                .id();
+            for (lbl, pct) in [
+                ("ROOM NAME", 44.0),
+                ("ARENA", 14.0),
+                ("MODE", 18.0),
+                ("PLAYERS", 12.0),
+                ("ACTION", 12.0),
+            ] {
+                commands.spawn((
+                    ChildOf(tbl_hdr),
+                    Text::new(lbl),
+                    TextFont {
+                        font_size: FontSize::Px(10.0),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                    Node {
+                        width: Val::Percent(pct),
+                        ..default()
+                    },
+                ));
+            }
+            for r in net.rooms.iter().take(9) {
+                let sync = if r.sync_launch { " [SYNC]" } else { "" };
+                let lock = if r.has_password { "[LOCK] " } else { "" };
+                let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
+                let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+                let normal_bd = Color::srgba(0.22, 0.38, 0.52, 0.70);
+                let row = commands
+                    .spawn((
+                        ChildOf(list),
+                        ShellAction::MpJoinRoom {
+                            room_id: r.id.clone(),
+                            arena: r.arena.clone(),
+                            mode: r.mode.clone(),
+                        },
+                        ShellHoverBg {
+                            normal: normal_bg,
+                            hover: hover_bg,
+                            border_normal: normal_bd,
+                            border_hover: C_AMBER,
+                        },
+                        BackgroundColor(normal_bg),
+                        BorderColor::all(normal_bd),
+                        Node {
+                            width: Val::Percent(100.0),
+                            min_height: Val::Px(38.0),
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(8.0),
+                            ..default()
+                        },
+                    ))
+                    .id();
+                let name_col = commands
+                    .spawn((
+                        ChildOf(row),
+                        Node {
+                            width: Val::Percent(44.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(1.0),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                    ))
+                    .id();
+                commands.spawn((
+                    ChildOf(name_col),
+                    Text::new(format!("{lock}{}{sync}", r.name)),
+                    TextFont {
+                        font_size: FontSize::Px(12.0),
+                        ..default()
+                    },
+                    TextColor(C_PHOSPHOR),
+                ));
+                if !r.description.trim().is_empty() {
+                    commands.spawn((
+                        ChildOf(name_col),
+                        Text::new(r.description.trim().to_string()),
+                        TextFont {
+                            font_size: FontSize::Px(9.5),
+                            ..default()
+                        },
+                        TextColor(C_DIM),
+                    ));
+                }
+                commands.spawn((
+                    ChildOf(row),
+                    Text::new(r.arena.to_ascii_uppercase()),
+                    TextFont {
+                        font_size: FontSize::Px(11.5),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                    Node {
+                        width: Val::Percent(14.0),
+                        ..default()
+                    },
+                ));
+                commands.spawn((
+                    ChildOf(row),
+                    Text::new(r.mode.clone()),
+                    TextFont {
+                        font_size: FontSize::Px(11.0),
+                        ..default()
+                    },
+                    TextColor(C_PHOSPHOR),
+                    Node {
+                        width: Val::Percent(18.0),
+                        ..default()
+                    },
+                ));
+                commands.spawn((
+                    ChildOf(row),
+                    Text::new(format!("{}/{}", r.players, r.max_players)),
+                    TextFont {
+                        font_size: FontSize::Px(11.5),
+                        ..default()
+                    },
+                    TextColor(C_RETAIL_GREEN),
+                    Node {
+                        width: Val::Percent(12.0),
+                        ..default()
+                    },
+                ));
+                commands.spawn((
+                    ChildOf(row),
+                    BackgroundColor(Color::srgba(0.05, 0.22, 0.10, 0.92)),
+                    BorderColor::all(C_RETAIL_GREEN),
+                    Node {
+                        width: Val::Percent(12.0),
+                        padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    children![(
+                        Text::new("JOIN"),
+                        TextFont {
+                            font_size: FontSize::Px(10.5),
+                            ..default()
+                        },
+                        TextColor(C_RETAIL_GREEN),
+                    )],
+                ));
             }
         }
     }
@@ -2153,65 +2534,67 @@ fn render_host_mp_screen(
             },
         ))
         .id();
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         cols,
         "ARENA",
         arena_lbl,
-        ShellAction::HostCycleArena(-1),
-        ShellAction::HostCycleArena(1),
-        chrome,
+        DropdownId::HostArena,
+        shell.open_dropdown == Some(DropdownId::HostArena),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         cols,
         "MODE",
         mode_lbl,
-        ShellAction::HostCycleMode(-1),
-        ShellAction::HostCycleMode(1),
-        chrome,
+        DropdownId::HostMode,
+        shell.open_dropdown == Some(DropdownId::HostMode),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         cols,
         "MAX PLAYERS",
-        &format!("{}", shell.host_max_players),
-        ShellAction::HostCycleMaxPlayers(-1),
-        ShellAction::HostCycleMaxPlayers(1),
-        chrome,
+        &format!("{} Players", shell.host_max_players),
+        DropdownId::HostMaxPlayers,
+        shell.open_dropdown == Some(DropdownId::HostMaxPlayers),
     );
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         cols,
-        "AI BOTS / SKILL",
-        &format!("{} ({skill_lbl})", shell.host_ai_bots),
-        ShellAction::HostCycleBots(-1),
-        ShellAction::HostCycleBots(1),
-        chrome,
+        "AI BOTS",
+        &format!("{} Bots", shell.host_ai_bots),
+        DropdownId::HostBots,
+        shell.open_dropdown == Some(DropdownId::HostBots),
+    );
+    spawn_dropdown_row(
+        commands,
+        cols,
+        "AI SKILL",
+        skill_lbl,
+        DropdownId::HostSkill,
+        shell.open_dropdown == Some(DropdownId::HostSkill),
     );
     let weight_lbl = WEIGHT_CLASS_LIMITS[shell.host_max_weight_idx % WEIGHT_CLASS_LIMITS.len()].1;
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         cols,
         "MAX WEIGHT",
         weight_lbl,
-        ShellAction::HostCycleWeightClass(-1),
-        ShellAction::HostCycleWeightClass(1),
-        chrome,
+        DropdownId::HostWeight,
+        shell.open_dropdown == Some(DropdownId::HostWeight),
     );
     let budget_lbl = if shell.host_max_value == 0 {
         "Unlimited".to_string()
     } else {
         format!("${}", shell.host_max_value)
     };
-    spawn_cycle_row(
+    spawn_dropdown_row(
         commands,
         cols,
         "MAX BUDGET",
         &budget_lbl,
-        ShellAction::HostCycleMaxValue(-25_000),
-        ShellAction::HostCycleMaxValue(25_000),
-        chrome,
+        DropdownId::HostBudget,
+        shell.open_dropdown == Some(DropdownId::HostBudget),
     );
     let flags_row = commands
         .spawn((
@@ -4122,7 +4505,7 @@ fn render_mobile_shell(
         ShellScreen::Trip => render_trip_screen(commands, body, chrome),
         ShellScreen::Training => render_training_screen(commands, body, chrome),
         ShellScreen::InstantAction => {
-            render_instant_action_screen(commands, body, shell, catalog, chrome);
+            render_instant_action_screen(commands, body, shell, catalog, art, vfs, images, chrome);
         }
         ShellScreen::Multiplayer => render_multiplayer_screen(commands, body, shell, net, chrome),
         ShellScreen::HostMp => render_host_mp_screen(commands, body, shell, catalog, chrome),
@@ -4269,6 +4652,9 @@ fn render_mobile_shell(
                 TextColor(Color::WHITE),
             )],
         ));
+    }
+    if let Some(dd) = shell.open_dropdown {
+        render_dropdown_overlay(commands, parent, dd, shell, catalog, true);
     }
 }
 
@@ -4892,61 +5278,58 @@ fn spawn_push_btn_with_icon(
     sublabel: &str,
     icon: Option<Handle<Image>>,
     action: ShellAction,
-    chrome: &ShellChromeSprites,
+    _chrome: &ShellChromeSprites,
 ) {
+    let normal_bg = Color::srgba(0.055, 0.095, 0.14, 0.94);
+    let hover_bg = Color::srgba(0.10, 0.18, 0.25, 0.98);
+    let normal_bd = Color::srgba(0.24, 0.42, 0.56, 0.78);
     let btn = commands
         .spawn((
             ChildOf(parent),
             action,
-            ShellSpriteButton {
-                normal: chrome.push_normal.clone(),
-                hover: chrome.push_hover.clone(),
-                pressed: chrome.push_pressed.clone(),
+            ShellHoverBg {
+                normal: normal_bg,
+                hover: hover_bg,
+                border_normal: normal_bd,
+                border_hover: C_AMBER,
             },
-            ImageNode {
-                image: chrome.push_normal.clone(),
-                color: Color::WHITE,
-                image_mode: NodeImageMode::Stretch,
-                ..default()
-            },
+            BackgroundColor(normal_bg),
+            BorderColor::all(normal_bd),
             Node {
                 width: Val::Percent(100.0),
-                height: Val::Px(34.0),
-                ..default()
-            },
-        ))
-        .id();
-    let inner = commands
-        .spawn((
-            ChildOf(btn),
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                padding: UiRect {
-                    left: Val::Percent(22.0),
-                    right: Val::Px(14.0),
-                    top: Val::Px(2.0),
-                    bottom: Val::Px(2.0),
-                },
+                min_height: Val::Px(32.0),
+                border: UiRect::all(Val::Px(1.0)),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(6.0),
+                column_gap: Val::Px(8.0),
                 ..default()
             },
         ))
         .id();
     let left_group = commands
         .spawn((
-            ChildOf(inner),
+            ChildOf(btn),
             Node {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(6.0),
+                column_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
+    commands.spawn((
+        ChildOf(left_group),
+        BackgroundColor(C_AMBER),
+        Node {
+            width: Val::Px(4.0),
+            height: Val::Px(14.0),
+            flex_shrink: 0.0,
+            ..default()
+        },
+    ));
     if let Some(h) = icon {
         commands.spawn((
             ChildOf(left_group),
@@ -4954,6 +5337,7 @@ fn spawn_push_btn_with_icon(
             Node {
                 width: Val::Px(26.0),
                 height: Val::Px(20.0),
+                flex_shrink: 0.0,
                 ..default()
             },
         ));
@@ -4968,15 +5352,523 @@ fn spawn_push_btn_with_icon(
         TextColor(C_PHOSPHOR),
     ));
     if !sublabel.is_empty() {
+        let is_on = matches!(sublabel, "ON" | "ENABLED" | "CUSTOM ON");
         commands.spawn((
-            ChildOf(inner),
-            Text::new(sublabel.to_string()),
-            TextFont {
-                font_size: FontSize::Px(9.5),
+            ChildOf(btn),
+            BackgroundColor(if is_on {
+                Color::srgba(0.05, 0.24, 0.10, 0.90)
+            } else {
+                Color::srgba(0.02, 0.04, 0.07, 0.85)
+            }),
+            BorderColor::all(if is_on {
+                C_RETAIL_GREEN
+            } else {
+                Color::srgba(0.32, 0.48, 0.62, 0.55)
+            }),
+            Node {
+                padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_shrink: 0.0,
                 ..default()
             },
-            TextColor(C_AMBER),
+            children![(
+                Text::new(sublabel.to_string()),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(if is_on { C_RETAIL_GREEN } else { C_AMBER }),
+            )],
         ));
+    }
+}
+
+fn spawn_dropdown_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    value: &str,
+    id: DropdownId,
+    is_open: bool,
+) {
+    let normal_bg = if is_open {
+        Color::srgba(0.09, 0.18, 0.24, 0.98)
+    } else {
+        Color::srgba(0.045, 0.085, 0.125, 0.95)
+    };
+    let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+    let normal_bd = if is_open { C_AMBER } else { C_CRT_BORDER };
+    let row = commands
+        .spawn((
+            ChildOf(parent),
+            ShellAction::ToggleDropdown(id),
+            ShellHoverBg {
+                normal: normal_bg,
+                hover: hover_bg,
+                border_normal: normal_bd,
+                border_hover: C_AMBER,
+            },
+            BackgroundColor(normal_bg),
+            BorderColor::all(normal_bd),
+            Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(34.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(row),
+        Text::new(label.to_string()),
+        TextFont {
+            font_size: FontSize::Px(10.5),
+            ..default()
+        },
+        TextColor(C_AMBER),
+    ));
+    let right = commands
+        .spawn((
+            ChildOf(row),
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(right),
+        Text::new(value.to_string()),
+        TextFont {
+            font_size: FontSize::Px(12.0),
+            ..default()
+        },
+        TextColor(C_PHOSPHOR),
+    ));
+    commands.spawn((
+        ChildOf(right),
+        BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.90)),
+        BorderColor::all(if is_open { C_AMBER } else { C_CRT_BORDER }),
+        Node {
+            padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+            border: UiRect::all(Val::Px(1.0)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        children![(
+            Text::new(if is_open { "^" } else { "v" }),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_RETAIL_GREEN),
+        )],
+    ));
+}
+
+fn render_dropdown_overlay(
+    commands: &mut Commands,
+    parent: Entity,
+    dd: DropdownId,
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    mobile: bool,
+) {
+    let (title, options, selected_idx, two_cols): (String, Vec<String>, usize, bool) = match dd {
+        DropdownId::IaArena | DropdownId::HostArena => {
+            let arenas = shell.available_arenas(catalog);
+            let sel = if dd == DropdownId::IaArena {
+                shell.ia_arena_idx
+            } else {
+                shell.host_arena_idx
+            };
+            (
+                format!("SELECT ARENA ({})", arenas.len()),
+                arenas.into_iter().map(|(_, lbl)| lbl).collect(),
+                sel,
+                !mobile,
+            )
+        }
+        DropdownId::IaMode | DropdownId::HostMode => {
+            let sel = if dd == DropdownId::IaMode {
+                shell.ia_mode_idx
+            } else {
+                shell.host_mode_idx
+            };
+            (
+                "SELECT GAME MODE".to_string(),
+                ALL_GAME_MODES
+                    .iter()
+                    .map(|m| m.label().to_string())
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::IaVehicle => {
+            let vehicles = shell.available_vehicles(catalog);
+            (
+                format!("SELECT VEHICLE ({})", vehicles.len()),
+                vehicles
+                    .into_iter()
+                    .map(|v| format!("{}  [{}]", v.name, v.class))
+                    .collect(),
+                shell.ia_vehicle_idx,
+                !mobile,
+            )
+        }
+        DropdownId::IaBots | DropdownId::HostBots => {
+            let sel = if dd == DropdownId::IaBots {
+                shell.ia_bots
+            } else {
+                shell.host_ai_bots as usize
+            };
+            (
+                "SELECT AI BOT COUNT".to_string(),
+                (0..=8)
+                    .map(|n| {
+                        if n == 0 {
+                            "0 Bots (Solo)".to_string()
+                        } else {
+                            format!("{n} AI Drivers")
+                        }
+                    })
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::IaSkill | DropdownId::HostSkill => {
+            let sel = if dd == DropdownId::IaSkill {
+                shell.ia_skill as usize
+            } else {
+                shell.host_ai_skill as usize
+            };
+            (
+                "SELECT AI SKILL".to_string(),
+                vec!["Easy".into(), "Medium".into(), "Hard".into()],
+                sel,
+                false,
+            )
+        }
+        DropdownId::IaTime => {
+            const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
+            let sel = TIMES
+                .iter()
+                .position(|&t| t == shell.ia_time_limit_min)
+                .unwrap_or(0);
+            (
+                "SELECT TIME LIMIT".to_string(),
+                TIMES
+                    .iter()
+                    .map(|&t| {
+                        if t == 0 {
+                            "Unlimited".into()
+                        } else {
+                            format!("{t} Minutes")
+                        }
+                    })
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::IaCondition => {
+            const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
+            let sel = SCORES
+                .iter()
+                .position(|&s| s == shell.ia_condition_limit)
+                .unwrap_or(0);
+            (
+                "SELECT SCORE LIMIT".to_string(),
+                SCORES
+                    .iter()
+                    .map(|&s| {
+                        if s == 0 {
+                            "Unlimited".into()
+                        } else {
+                            format!("{s} Points / Laps")
+                        }
+                    })
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::HostMaxPlayers => {
+            const MAXP: [usize; 6] = [2, 4, 6, 8, 12, 16];
+            let sel = MAXP
+                .iter()
+                .position(|&p| p == shell.host_max_players)
+                .unwrap_or(3);
+            (
+                "SELECT MAX PLAYERS".to_string(),
+                MAXP.iter().map(|&p| format!("{p} Players")).collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::HostWeight => (
+            "SELECT MAX WEIGHT CLASS".to_string(),
+            WEIGHT_CLASS_LIMITS
+                .iter()
+                .map(|(_, lbl)| (*lbl).to_string())
+                .collect(),
+            shell.host_max_weight_idx,
+            false,
+        ),
+        DropdownId::HostBudget => {
+            const BUDGETS: [u32; 8] = [
+                0, 25_000, 50_000, 75_000, 100_000, 150_000, 200_000, 300_000,
+            ];
+            let sel = BUDGETS
+                .iter()
+                .position(|&b| b == shell.host_max_value)
+                .unwrap_or(0);
+            (
+                "SELECT MAX VEHICLE BUDGET".to_string(),
+                BUDGETS
+                    .iter()
+                    .map(|&b| {
+                        if b == 0 {
+                            "Unlimited".into()
+                        } else {
+                            format!("${b}")
+                        }
+                    })
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+    };
+
+    let backdrop = commands
+        .spawn((
+            ChildOf(parent),
+            ShellModalLayer,
+            ShellAction::CloseDropdown,
+            BackgroundColor(Color::srgba(0.0, 0.01, 0.02, 0.72)),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                padding: UiRect::all(Val::Px(if mobile { 12.0 } else { 42.0 })),
+                ..default()
+            },
+        ))
+        .id();
+
+    let card = commands
+        .spawn((
+            ChildOf(backdrop),
+            BackgroundColor(Color::srgba(0.035, 0.065, 0.10, 0.99)),
+            BorderColor::all(C_AMBER),
+            Node {
+                width: Val::Px(if mobile {
+                    350.0
+                } else if two_cols {
+                    680.0
+                } else {
+                    400.0
+                }),
+                max_width: Val::Percent(96.0),
+                padding: UiRect::all(Val::Px(12.0)),
+                border: UiRect::all(Val::Px(2.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    let hdr = commands
+        .spawn((
+            ChildOf(card),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(hdr),
+        Text::new(title),
+        TextFont {
+            font_size: FontSize::Px(13.0),
+            ..default()
+        },
+        TextColor(C_AMBER),
+    ));
+    commands.spawn((
+        ChildOf(hdr),
+        ShellModalLayer,
+        ShellAction::CloseDropdown,
+        BackgroundColor(Color::srgba(0.24, 0.06, 0.06, 0.92)),
+        BorderColor::all(C_RED),
+        Node {
+            padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        children![(
+            Text::new("CLOSE [ESC]"),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_RED),
+        )],
+    ));
+
+    let per_page = if mobile { 10usize } else { 16usize };
+    let total_pages = options.len().div_ceil(per_page).max(1);
+    let page = shell.dropdown_page.min(total_pages - 1);
+
+    let list_grid = commands
+        .spawn((
+            ChildOf(card),
+            Node {
+                width: Val::Percent(100.0),
+                display: Display::Grid,
+                grid_template_columns: if two_cols {
+                    vec![GridTrack::fr(1.0), GridTrack::fr(1.0)]
+                } else {
+                    vec![GridTrack::fr(1.0)]
+                },
+                row_gap: Val::Px(5.0),
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+
+    for (idx, opt_label) in options
+        .iter()
+        .enumerate()
+        .skip(page * per_page)
+        .take(per_page)
+    {
+        let is_sel = idx == selected_idx;
+        let normal_bg = if is_sel {
+            Color::srgba(0.06, 0.24, 0.12, 0.96)
+        } else {
+            Color::srgba(0.055, 0.095, 0.14, 0.95)
+        };
+        let hover_bg = Color::srgba(0.11, 0.22, 0.30, 0.98);
+        let normal_bd = if is_sel {
+            C_RETAIL_GREEN
+        } else {
+            Color::srgba(0.24, 0.40, 0.54, 0.72)
+        };
+        let item = commands
+            .spawn((
+                ChildOf(list_grid),
+                ShellModalLayer,
+                ShellAction::SelectDropdownOption(dd, idx),
+                ShellHoverBg {
+                    normal: normal_bg,
+                    hover: hover_bg,
+                    border_normal: normal_bd,
+                    border_hover: C_AMBER,
+                },
+                BackgroundColor(normal_bg),
+                BorderColor::all(normal_bd),
+                Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(if mobile { 38.0 } else { 30.0 }),
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(item),
+            Text::new(opt_label.clone()),
+            TextFont {
+                font_size: FontSize::Px(if mobile { 13.0 } else { 11.5 }),
+                ..default()
+            },
+            TextColor(if is_sel { C_RETAIL_GREEN } else { C_PHOSPHOR }),
+        ));
+        if is_sel {
+            commands.spawn((
+                ChildOf(item),
+                Text::new("ACTIVE"),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(C_RETAIL_GREEN),
+            ));
+        }
+    }
+
+    if total_pages > 1 {
+        let foot = commands
+            .spawn((
+                ChildOf(card),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .id();
+        for (lbl, delta) in [("< PREV PAGE", -1i32), ("NEXT PAGE >", 1i32)] {
+            if delta == 1 {
+                commands.spawn((
+                    ChildOf(foot),
+                    Text::new(format!("Page {} of {total_pages}", page + 1)),
+                    TextFont {
+                        font_size: FontSize::Px(11.0),
+                        ..default()
+                    },
+                    TextColor(C_DIM),
+                ));
+            }
+            commands.spawn((
+                ChildOf(foot),
+                ShellModalLayer,
+                ShellAction::DropdownPage(delta),
+                BackgroundColor(Color::srgba(0.06, 0.12, 0.18, 0.95)),
+                BorderColor::all(C_CRT_BORDER),
+                Node {
+                    padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                children![(
+                    Text::new(lbl),
+                    TextFont {
+                        font_size: FontSize::Px(11.0),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                )],
+            ));
+        }
     }
 }
 
@@ -4986,35 +5878,27 @@ fn spawn_small_btn(
     label: &str,
     action: ShellAction,
     text_color: Color,
-    chrome: &ShellChromeSprites,
+    _chrome: &ShellChromeSprites,
 ) {
+    let normal_bg = Color::srgba(0.06, 0.11, 0.16, 0.95);
+    let hover_bg = Color::srgba(0.12, 0.22, 0.30, 0.98);
+    let normal_bd = Color::srgba(0.28, 0.48, 0.62, 0.85);
     let btn = commands
         .spawn((
             ChildOf(parent),
             action,
-            ShellSpriteButton {
-                normal: chrome.small_normal.clone(),
-                hover: chrome.small_hover.clone(),
-                pressed: chrome.small_pressed.clone(),
+            ShellHoverBg {
+                normal: normal_bg,
+                hover: hover_bg,
+                border_normal: normal_bd,
+                border_hover: C_AMBER,
             },
-            ImageNode {
-                image: chrome.small_normal.clone(),
-                color: Color::WHITE,
-                image_mode: NodeImageMode::Stretch,
-                ..default()
-            },
+            BackgroundColor(normal_bg),
+            BorderColor::all(normal_bd),
             Node {
-                height: Val::Px(24.0),
-                ..default()
-            },
-        ))
-        .id();
-    let inner = commands
-        .spawn((
-            ChildOf(btn),
-            Node {
-                height: Val::Percent(100.0),
+                height: Val::Px(26.0),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(2.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 ..default()
@@ -5022,7 +5906,7 @@ fn spawn_small_btn(
         ))
         .id();
     commands.spawn((
-        ChildOf(inner),
+        ChildOf(btn),
         Text::new(label.to_string()),
         TextFont {
             font_size: FontSize::Px(11.0),
@@ -5132,10 +6016,13 @@ fn spawn_text_field(
         },
         TextColor(C_AMBER),
     ));
+    let is_secret = matches!(field, TextFieldId::HostPassword | TextFieldId::JoinPassword);
     let shown = if focused {
         format!("{value}_")
     } else if value.is_empty() {
         "(click to type)".to_string()
+    } else if is_secret {
+        "*".repeat(value.chars().count().min(16))
     } else {
         value.to_string()
     };

@@ -19,7 +19,7 @@ use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
-    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, LaunchSpec, MatchResultSummary,
+    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LaunchSpec, MatchResultSummary,
     ShellCatalogRes, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS,
     next_campaign_mission, set_keybind,
 };
@@ -566,6 +566,9 @@ fn shell_button_system(
                 | ShellAction::GarageClickBayCell(..)
                 | ShellAction::GarageAutoPlaceSelected
                 | ShellAction::GarageSelectPart(..)
+                | ShellAction::ToggleDropdown(..)
+                | ShellAction::SelectDropdownOption(..)
+                | ShellAction::CloseDropdown
         )
     );
     if !skip_default_click {
@@ -587,6 +590,8 @@ fn shell_button_system(
         match action {
             ShellAction::Nav(screen) => {
                 shell.screen = screen;
+                shell.open_dropdown = None;
+                shell.dropdown_page = 0;
                 shell.status_message = None;
                 if screen == ShellScreen::Multiplayer && !net.ws_connected {
                     net.fetch_rooms();
@@ -780,7 +785,121 @@ fn shell_button_system(
                 }
             }
             ShellAction::FocusField(field) => {
+                shell.open_dropdown = None;
                 shell.focused_field = Some(field);
+                shell.dirty = true;
+            }
+            ShellAction::ToggleDropdown(id) => {
+                shell.focused_field = None;
+                if shell.open_dropdown == Some(id) {
+                    shell.open_dropdown = None;
+                    shell.dropdown_page = 0;
+                } else {
+                    shell.open_dropdown = Some(id);
+                    shell.dropdown_page = 0;
+                }
+                play_shell_sfx(
+                    &mut commands,
+                    audio_bank.as_deref_mut(),
+                    audio_assets.as_deref_mut(),
+                    vfs.provider.as_ref(),
+                    now_secs,
+                    "listclick.wav",
+                    0.75,
+                );
+                shell.dirty = true;
+            }
+            ShellAction::CloseDropdown => {
+                shell.open_dropdown = None;
+                shell.dropdown_page = 0;
+                shell.dirty = true;
+            }
+            ShellAction::DropdownPage(d) => {
+                let count = match shell.open_dropdown {
+                    Some(DropdownId::IaArena | DropdownId::HostArena) => {
+                        shell.available_arenas(&catalog).len()
+                    }
+                    Some(DropdownId::IaVehicle) => shell.available_vehicles(&catalog).len(),
+                    _ => 1,
+                };
+                let pages = count.div_ceil(16).max(1) as i32;
+                shell.dropdown_page = (shell.dropdown_page as i32 + d).rem_euclid(pages) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::SelectDropdownOption(id, idx) => {
+                match id {
+                    DropdownId::IaArena => {
+                        let len = shell.available_arenas(&catalog).len().max(1);
+                        shell.ia_arena_idx = idx.min(len - 1);
+                    }
+                    DropdownId::IaMode => {
+                        shell.ia_mode_idx = idx.min(ALL_GAME_MODES.len() - 1);
+                    }
+                    DropdownId::IaVehicle => {
+                        let vehicles = shell.available_vehicles(&catalog);
+                        if !vehicles.is_empty() {
+                            shell.ia_vehicle_idx = idx.min(vehicles.len() - 1);
+                            if let Some(v) = vehicles.get(shell.ia_vehicle_idx) {
+                                shell.garage.load_vehicle(
+                                    v,
+                                    &catalog.garage,
+                                    shell.lost_features,
+                                );
+                            }
+                        }
+                    }
+                    DropdownId::IaBots => {
+                        shell.ia_bots = idx.min(8);
+                    }
+                    DropdownId::IaSkill => {
+                        shell.ia_skill = (idx as u8).min(2);
+                    }
+                    DropdownId::IaTime => {
+                        const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
+                        shell.ia_time_limit_min = TIMES[idx.min(TIMES.len() - 1)];
+                    }
+                    DropdownId::IaCondition => {
+                        const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
+                        shell.ia_condition_limit = SCORES[idx.min(SCORES.len() - 1)];
+                    }
+                    DropdownId::HostArena => {
+                        let len = shell.available_arenas(&catalog).len().max(1);
+                        shell.host_arena_idx = idx.min(len - 1);
+                    }
+                    DropdownId::HostMode => {
+                        shell.host_mode_idx = idx.min(ALL_GAME_MODES.len() - 1);
+                    }
+                    DropdownId::HostMaxPlayers => {
+                        const MAXP: [usize; 6] = [2, 4, 6, 8, 12, 16];
+                        shell.host_max_players = MAXP[idx.min(MAXP.len() - 1)];
+                    }
+                    DropdownId::HostBots => {
+                        shell.host_ai_bots = (idx as u8).min(8);
+                    }
+                    DropdownId::HostSkill => {
+                        shell.host_ai_skill = (idx as u8).min(2);
+                    }
+                    DropdownId::HostWeight => {
+                        shell.host_max_weight_idx = idx.min(WEIGHT_CLASS_LIMITS.len() - 1);
+                    }
+                    DropdownId::HostBudget => {
+                        const BUDGETS: [u32; 8] = [
+                            0, 25_000, 50_000, 75_000, 100_000, 150_000, 200_000, 300_000,
+                        ];
+                        shell.host_max_value = BUDGETS[idx.min(BUDGETS.len() - 1)];
+                    }
+                }
+                shell.open_dropdown = None;
+                shell.dropdown_page = 0;
+                play_shell_sfx(
+                    &mut commands,
+                    audio_bank.as_deref_mut(),
+                    audio_assets.as_deref_mut(),
+                    vfs.provider.as_ref(),
+                    now_secs,
+                    "listclick.wav",
+                    0.8,
+                );
                 shell.dirty = true;
             }
             ShellAction::MpRefreshRooms => {

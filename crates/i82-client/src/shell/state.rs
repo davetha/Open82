@@ -76,6 +76,24 @@ pub fn next_campaign_mission(level: &str) -> Option<&'static str> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropdownId {
+    IaArena,
+    IaMode,
+    IaVehicle,
+    IaBots,
+    IaSkill,
+    IaTime,
+    IaCondition,
+    HostArena,
+    HostMode,
+    HostMaxPlayers,
+    HostBots,
+    HostSkill,
+    HostWeight,
+    HostBudget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFieldId {
     PlayerName,
     ServerUrl,
@@ -397,6 +415,8 @@ pub struct ShellState {
     pub chat_input: String,
     pub cheat_input: String,
     pub focused_field: Option<TextFieldId>,
+    pub open_dropdown: Option<DropdownId>,
+    pub dropdown_page: usize,
     pub rebinding_key: Option<&'static str>,
     pub options_tab: u8,
     pub lost_features: bool,
@@ -482,6 +502,8 @@ impl ShellState {
             chat_input: String::new(),
             cheat_input: String::new(),
             focused_field: None,
+            open_dropdown: None,
+            dropdown_page: 0,
             rebinding_key: None,
             options_tab: 0,
             lost_features: false,
@@ -602,6 +624,12 @@ impl ShellState {
         }
         if self.rebinding_key.is_some() {
             self.rebinding_key = None;
+            self.dirty = true;
+            return;
+        }
+        if self.open_dropdown.is_some() {
+            self.open_dropdown = None;
+            self.dropdown_page = 0;
             self.dirty = true;
             return;
         }
