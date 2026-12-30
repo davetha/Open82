@@ -4081,24 +4081,26 @@ fn update_driving_hud_panels_and_bars(
                 } else {
                     String::new()
                 };
-                if let Some(t) = snap.potato_timer
-                    && snap.has_hot_potato
-                {
-                    if !line.is_empty() {
-                        line.push_str(" | ");
+                if hud_opts.show_helper_banners {
+                    if let Some(t) = snap.potato_timer
+                        && snap.has_hot_potato
+                    {
+                        if !line.is_empty() {
+                            line.push_str(" | ");
+                        }
+                        line.push_str(&format!("HOT POTATO ({t:.1}s)! RAM SOMEONE!"));
+                    } else if snap.carrying_trout {
+                        if !line.is_empty() {
+                            line.push_str(" | ");
+                        }
+                        line.push_str("CARRYING TROUT - RETURN TO BASE!");
                     }
-                    line.push_str(&format!("HOT POTATO ({t:.1}s)! RAM SOMEONE!"));
-                } else if snap.carrying_trout {
-                    if !line.is_empty() {
-                        line.push_str(" | ");
+                    if state.muted {
+                        if !line.is_empty() {
+                            line.push_str(" | ");
+                        }
+                        line.push_str("[MUTED]");
                     }
-                    line.push_str("CARRYING TROUT - RETURN TO BASE!");
-                }
-                if hud_opts.show_helper_banners && state.muted {
-                    if !line.is_empty() {
-                        line.push_str(" | ");
-                    }
-                    line.push_str("[MUTED]");
                 }
                 **text = sanitize_hud_ascii(&line);
             }
@@ -6594,13 +6596,23 @@ mod tests {
             "You roasted Night Writer in a burning wreck"
         );
 
-        // Opt-in HUD Helper Overlays restore ModeSub, LOCKED, and GearGlyph.
+        // Retail H3: Hot Potato & Trout carry shout strings stay hidden in Classic 1999 mode.
+        {
+            let mut hs = app.world_mut().resource_mut::<HudState>();
+            hs.snapshot.has_hot_potato = true;
+            hs.snapshot.potato_timer = Some(24.5);
+        }
+        app.update();
+        assert_eq!(read_hud(&mut app).1, "");
+
+        // Opt-in HUD Helper Overlays restore ModeSub, Hot Potato prompt, LOCKED, and GearGlyph.
         app.world_mut()
             .resource_mut::<HudDisplayOptions>()
             .show_helper_banners = true;
         app.update();
         let (_, mode_on, reticle_on, gear_on) = read_hud(&mut app);
         assert!(mode_on.contains("Leader: Night Writer"));
+        assert!(mode_on.contains("RAM SOMEONE!"));
         assert_eq!(reticle_on, "LOCKED");
         assert_eq!(gear_on, Display::Flex);
     }
