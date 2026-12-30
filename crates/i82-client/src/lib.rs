@@ -135,16 +135,18 @@ use bevy::solari::{
     pathtracer::{Pathtracer, PathtracingPlugin},
     prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
 };
-use i82_audio::{
-    EngineAudioMarker, I82AudioBank, MusicAudioMarker, RoadNoiseAudioMarker, SkidAudioMarker,
-    StickyAudioMarker, TireLoopMix, WeaponLoopAudioMarker, component_damage_wav_opt,
-    engine_wav_for_tier, ensure_level_music, hot_potato_alarm_wav, is_looping_weapon_wav,
-    mode_announcement_wav, ped_footstep_wav_opt, play_one_shot, radar_warning_wav,
-    resolve_tire_loop_mix, rollover_scrape_wav, select_sticky_loop, sync_engine_and_skid_audio,
-    sync_sticky_audio,
-};
 #[cfg(target_arch = "wasm32")]
-use i82_audio::{level_ambient_wav, mode_announcer_vo};
+use i82_audio::mode_announcer_vo;
+use i82_audio::{
+    EngineAudioMarker, I82AudioBank, MusicAudioMarker, NativeWorldLoopMarker, RoadNoiseAudioMarker,
+    SkidAudioMarker, StickyAudioMarker, TireLoopMix, WeaponLoopAudioMarker,
+    component_damage_wav_opt, engine_wav_for_tier, ensure_level_music, hot_potato_alarm_wav,
+    is_looping_weapon_wav, level_ambient_wav, mode_announcement_wav, ped_footstep_wav_opt,
+    play_one_shot, radar_warning_wav, resolve_tire_loop_mix, rollover_scrape_wav,
+    select_sticky_loop, sync_engine_and_skid_audio, sync_sticky_audio,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use i82_audio::{WorldLoopVoice, sync_native_world_loops};
 use i82_formats::ascii::{decode_i82_text, parse_cdf, parse_msa, parse_vdf};
 use i82_formats::image_fmt::{decode_bmp, decode_tga};
 use i82_formats::mrm::MrmTerrain;
@@ -3900,8 +3902,12 @@ pub fn step_simulation_system(
         mut sticky_sinks,
         mut weapon_loop_sinks,
         mut music_sinks,
+        mut world_loop_sinks,
     ): (
-        Query<(Entity, Option<&mut AudioSink>), With<EngineAudioMarker>>,
+        Query<
+            (Entity, Option<&mut AudioSink>),
+            (With<EngineAudioMarker>, Without<NativeWorldLoopMarker>),
+        >,
         Query<
             (Entity, Option<&mut AudioSink>),
             (
@@ -3911,6 +3917,7 @@ pub fn step_simulation_system(
                 Without<StickyAudioMarker>,
                 Without<WeaponLoopAudioMarker>,
                 Without<MusicAudioMarker>,
+                Without<NativeWorldLoopMarker>,
             ),
         >,
         Query<
@@ -3922,6 +3929,7 @@ pub fn step_simulation_system(
                 Without<StickyAudioMarker>,
                 Without<WeaponLoopAudioMarker>,
                 Without<MusicAudioMarker>,
+                Without<NativeWorldLoopMarker>,
             ),
         >,
         Query<
@@ -3933,6 +3941,7 @@ pub fn step_simulation_system(
                 Without<RoadNoiseAudioMarker>,
                 Without<WeaponLoopAudioMarker>,
                 Without<MusicAudioMarker>,
+                Without<NativeWorldLoopMarker>,
             ),
         >,
         Query<
@@ -3944,6 +3953,7 @@ pub fn step_simulation_system(
                 Without<RoadNoiseAudioMarker>,
                 Without<StickyAudioMarker>,
                 Without<MusicAudioMarker>,
+                Without<NativeWorldLoopMarker>,
             ),
         >,
         Query<
@@ -3955,6 +3965,18 @@ pub fn step_simulation_system(
                 Without<RoadNoiseAudioMarker>,
                 Without<StickyAudioMarker>,
                 Without<WeaponLoopAudioMarker>,
+                Without<NativeWorldLoopMarker>,
+            ),
+        >,
+        Query<
+            (Entity, &NativeWorldLoopMarker, Option<&mut AudioSink>),
+            (
+                Without<EngineAudioMarker>,
+                Without<SkidAudioMarker>,
+                Without<RoadNoiseAudioMarker>,
+                Without<StickyAudioMarker>,
+                Without<WeaponLoopAudioMarker>,
+                Without<MusicAudioMarker>,
             ),
         >,
     ),
@@ -5942,6 +5964,166 @@ pub fn step_simulation_system(
             sticky_vol,
             &mut sticky_sinks,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let weather_ambient = sim_res
+                .session
+                .world
+                .rain_effects()
+                .then(|| "envrain2.wav".to_string());
+            let msa_loop_ambient = weather_ambient.or_else(|| {
+                sim_res
+                    .session
+                    .world
+                    .env_sounds
+                    .iter()
+                    .find(|s| {
+                        s.min_interval <= 0.0
+                            && s.max_interval <= 0.0
+                            && !is_unshipped_retail_asset(&s.file)
+                    })
+                    .map(|s| s.file.to_ascii_lowercase())
+            });
+            let ambient_wav = msa_loop_ambient.unwrap_or_else(|| {
+                level_ambient_wav(&sim_res.session.world.level_name)
+                    .unwrap_or("")
+                    .to_string()
+            });
+            let mut native_loops: Vec<WorldLoopVoice> = Vec::new();
+            if !ambient_wav.is_empty() {
+                native_loops.push(WorldLoopVoice {
+                    key: "ambient".to_string(),
+                    wav: ambient_wav,
+                    pitch: 1.0,
+                    vol: 0.16,
+                });
+            }
+            if cur_player_siren.active {
+                native_loops.push(WorldLoopVoice {
+                    key: "siren_local".to_string(),
+                    wav: "siren.wav".to_string(),
+                    pitch: 1.0,
+                    vol: 0.42,
+                });
+            }
+            if !on_foot_val {
+                for (extra_i, extra_wav) in active_weapon_loop_wavs.iter().skip(1).enumerate() {
+                    native_loops.push(WorldLoopVoice {
+                        key: format!("local_wpn_{extra_i}"),
+                        wav: extra_wav.clone(),
+                        pitch: 1.0,
+                        vol: 0.42,
+                    });
+                }
+                if let Some(pidx) = sim_res.session.player_vehicle_index() {
+                    let pv = &sim_res.session.vehicles[pidx];
+                    if pv.is_active() && pv.threats.fire_timer > 0.0 {
+                        native_loops.push(WorldLoopVoice {
+                            key: "fire_local".to_string(),
+                            wav: "vfirblaz.wav".to_string(),
+                            pitch: 1.0,
+                            vol: 0.48,
+                        });
+                    }
+                    if pv.is_active()
+                        && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75)
+                    {
+                        native_loops.push(WorldLoopVoice {
+                            key: "stall_local".to_string(),
+                            wav: "eexonost.wav".to_string(),
+                            pitch: 1.0,
+                            vol: 0.44,
+                        });
+                    }
+                }
+            }
+            for v in &sim_res.session.vehicles {
+                if Some(v.id) == local_player_vid {
+                    continue;
+                }
+                if v.is_active() && v.engine_running {
+                    let (gain, _) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        5.0,
+                        110.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        let ewav = engine_wav_for_tier(
+                            v.spec.engine_tier,
+                            v.spec.engine_sound.as_deref(),
+                            v.spec.engine_perf_sound.as_deref(),
+                        );
+                        native_loops.push(WorldLoopVoice {
+                            key: format!("eng_{}", v.id),
+                            wav: ewav,
+                            pitch: i82_audio::retail_engine_pitch(v.rpm),
+                            vol: (i82_audio::RETAIL_ENGINE_BASE_VOL * 0.65 * gain).clamp(0.0, 1.0),
+                        });
+                    }
+                }
+                if v.siren_active() {
+                    let (gain, _) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        6.0,
+                        64.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        native_loops.push(WorldLoopVoice {
+                            key: format!("siren_{}", v.id),
+                            wav: "siren.wav".to_string(),
+                            pitch: 1.0,
+                            vol: (0.42 * gain).clamp(0.0, 1.0),
+                        });
+                    }
+                }
+                if v.is_active() && v.threats.fire_timer > 0.0 {
+                    let (gain, _) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        5.0,
+                        100.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        native_loops.push(WorldLoopVoice {
+                            key: format!("fire_{}", v.id),
+                            wav: "vfirblaz.wav".to_string(),
+                            pitch: 1.0,
+                            vol: (0.45 * gain).clamp(0.0, 1.0),
+                        });
+                    }
+                }
+            }
+            native_loops.sort_by(|a, b| b.vol.total_cmp(&a.vol));
+            sync_native_world_loops(
+                &mut commands,
+                bank,
+                vfs.provider.as_ref(),
+                assets,
+                &native_loops,
+                &mut world_loop_sinks,
+            );
+            for wav in &env_periodic_wavs {
+                play_one_shot(
+                    &mut commands,
+                    bank,
+                    vfs.provider.as_ref(),
+                    assets,
+                    wav,
+                    0.35,
+                    now_secs,
+                    1.0,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = &mut world_loop_sinks;
+        }
         let (effective_music_track, mission_music_paused) = resolve_mission_music_state(
             sim_res.session.world.music_track,
             sim_res

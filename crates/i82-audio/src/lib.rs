@@ -206,6 +206,23 @@ pub struct WeaponLoopAudioMarker;
 #[derive(Component)]
 pub struct MusicAudioMarker;
 
+/// Tag for native desktop looping world voices (map ambient, local/remote police sirens,
+/// nearby non-player engines, vehicle fire/stall loops, and secondary linked weapon loops).
+#[derive(Component, Clone, Debug)]
+pub struct NativeWorldLoopMarker {
+    pub key: String,
+    pub wav: String,
+}
+
+/// Desired state of one looping world voice on native desktop.
+#[derive(Clone, Debug)]
+pub struct WorldLoopVoice {
+    pub key: String,
+    pub wav: String,
+    pub pitch: f32,
+    pub vol: f32,
+}
+
 /// Decode Microsoft IMA ADPCM (`wFormatTag == 17`) WAVs (used by all 589 retail
 /// `Data/VO/*.wav` clips including Taurus poetry and Arena Announcer) into standard
 /// 16-bit PCM WAV bytes playable by both native rodio and browser Web Audio API.
@@ -1207,6 +1224,85 @@ pub fn sync_sticky_audio<F: bevy::ecs::query::QueryFilter>(
                     commands.entity(entity).despawn();
                 }
                 bank.active_sticky_wav = None;
+            }
+        }
+    }
+}
+
+/// Synchronizes native desktop looping world voices (map ambient, police sirens, nearby
+/// non-player vehicle engines, fire/stall loops, and secondary linked weapons) so native
+/// desktop matches WebAudio parity (P1-3).
+pub fn sync_native_world_loops<F: bevy::ecs::query::QueryFilter>(
+    commands: &mut Commands,
+    bank: &mut I82AudioBank,
+    vfs: &dyn VfsProvider,
+    audio_assets: &mut Assets<AudioSource>,
+    desired: &[WorldLoopVoice],
+    sinks: &mut Query<(Entity, &NativeWorldLoopMarker, Option<&mut AudioSink>), F>,
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (commands, bank, vfs, audio_assets, desired, sinks);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if bank.muted || desired.is_empty() {
+            for (entity, _, sink) in sinks.iter_mut() {
+                if let Some(mut sink) = sink {
+                    sink.set_volume(Volume::Linear(0.0));
+                }
+                commands.entity(entity).despawn();
+            }
+            return;
+        }
+
+        let mut desired_map: HashMap<&str, &WorldLoopVoice> = HashMap::new();
+        for v in desired.iter().take(8) {
+            if v.vol > 0.008 && !v.wav.trim().is_empty() {
+                desired_map.insert(v.key.as_str(), v);
+            }
+        }
+
+        let mut live_keys: HashSet<String> = HashSet::new();
+        for (entity, marker, sink) in sinks.iter_mut() {
+            if let Some(want) = desired_map.get(marker.key.as_str())
+                && marker.wav.eq_ignore_ascii_case(want.wav.trim())
+            {
+                live_keys.insert(marker.key.clone());
+                if let Some(mut sink) = sink {
+                    let vol =
+                        (want.vol * bank.sfx_volume * bank.volume_scale(&want.wav)).clamp(0.0, 1.0);
+                    sink.set_volume(Volume::Linear(vol));
+                    sink.set_speed(want.pitch.clamp(0.45, 2.5));
+                }
+            } else {
+                if let Some(mut sink) = sink {
+                    sink.set_volume(Volume::Linear(0.0));
+                }
+                commands.entity(entity).despawn();
+            }
+        }
+
+        for want in desired_map.values() {
+            if live_keys.contains(&want.key) {
+                continue;
+            }
+            let wav_key = want.wav.trim().to_ascii_lowercase();
+            if let Some(handle) = bank.load_or_get(&wav_key, vfs, audio_assets) {
+                let vol =
+                    (want.vol * bank.sfx_volume * bank.volume_scale(&wav_key)).clamp(0.0, 1.0);
+                let mut settings = PlaybackSettings::LOOP;
+                settings.volume = Volume::Linear(vol);
+                settings.speed = want.pitch.clamp(0.45, 2.5);
+                commands.spawn((
+                    NativeWorldLoopMarker {
+                        key: want.key.clone(),
+                        wav: wav_key,
+                    },
+                    AudioPlayer::new(handle),
+                    settings,
+                ));
             }
         }
     }
@@ -2982,5 +3078,108 @@ mod tests {
         };
         let (wav, _, _, _) = event_audio_cue_with_pos_opts(&high_speed_no_bumper, false).unwrap();
         assert_eq!(wav, "rockhit.wav");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wave177_native_world_loops_spawn_update_and_despawn_ambient_siren_and_nearby_engines() {
+        struct StubVfs;
+        impl VfsProvider for StubVfs {
+            fn read_bytes(&self, _name: &str) -> Result<Vec<u8>, i82_vfs::VfsError> {
+                Ok(vec![b'R', b'I', b'F', b'F', 0, 0, 0, 0])
+            }
+            fn exists(&self, _name: &str) -> bool {
+                true
+            }
+            fn list_files(&self) -> Vec<String> {
+                vec![
+                    "adeserta.wav".into(),
+                    "siren.wav".into(),
+                    "engxohig.wav".into(),
+                ]
+            }
+            fn list_by_ext(&self, _ext: &str) -> Vec<String> {
+                self.list_files()
+            }
+            fn entry_info(&self, _name: &str) -> Option<i82_vfs::VfsEntryInfo> {
+                None
+            }
+        }
+
+        let mut world = World::new();
+        world.insert_resource(I82AudioBank::new());
+        world.insert_resource(Assets::<AudioSource>::default());
+        let vfs = StubVfs;
+
+        let voices = vec![
+            WorldLoopVoice {
+                key: "ambient".into(),
+                wav: "adeserta.wav".into(),
+                pitch: 1.0,
+                vol: 0.14,
+            },
+            WorldLoopVoice {
+                key: "siren_2".into(),
+                wav: "siren.wav".into(),
+                pitch: 1.0,
+                vol: 0.35,
+            },
+            WorldLoopVoice {
+                key: "eng_2".into(),
+                wav: "engxohig.wav".into(),
+                pitch: 1.25,
+                vol: 0.28,
+            },
+        ];
+
+        let run_sync = |world: &mut World, list: &[WorldLoopVoice]| {
+            let mut state = bevy::ecs::system::SystemState::<(
+                Commands,
+                ResMut<I82AudioBank>,
+                ResMut<Assets<AudioSource>>,
+                Query<(Entity, &NativeWorldLoopMarker, Option<&mut AudioSink>)>,
+            )>::new(world);
+            {
+                let (mut commands, mut bank, mut assets, mut sinks) = state.get_mut(world).unwrap();
+                sync_native_world_loops(
+                    &mut commands,
+                    &mut bank,
+                    &vfs,
+                    &mut assets,
+                    list,
+                    &mut sinks,
+                );
+            }
+            state.apply(world);
+        };
+
+        run_sync(&mut world, &voices);
+        let spawned: Vec<String> = world
+            .query::<&NativeWorldLoopMarker>()
+            .iter(&world)
+            .map(|m| m.key.clone())
+            .collect();
+        assert_eq!(spawned.len(), 3);
+        assert!(spawned.iter().any(|k| k == "ambient"));
+        assert!(spawned.iter().any(|k| k == "siren_2"));
+        assert!(spawned.iter().any(|k| k == "eng_2"));
+
+        // Removing siren_2 despawns only that voice.
+        run_sync(&mut world, &[voices[0].clone(), voices[2].clone()]);
+        let after_drop: Vec<String> = world
+            .query::<&NativeWorldLoopMarker>()
+            .iter(&world)
+            .map(|m| m.key.clone())
+            .collect();
+        assert_eq!(after_drop.len(), 2);
+        assert!(!after_drop.iter().any(|k| k == "siren_2"));
+
+        // Muting clears all looping world voices cleanly.
+        world.resource_mut::<I82AudioBank>().muted = true;
+        run_sync(&mut world, &voices);
+        assert_eq!(
+            world.query::<&NativeWorldLoopMarker>().iter(&world).count(),
+            0
+        );
     }
 }

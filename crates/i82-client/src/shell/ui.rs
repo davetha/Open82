@@ -965,7 +965,15 @@ pub fn rebuild_shell_ui_system(
                     &chrome,
                 ),
                 ShellScreen::Repaint => {
-                    render_repaint_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
+                    render_repaint_screen(
+                        &mut commands,
+                        upper_bay,
+                        shell,
+                        &catalog,
+                        &mut art,
+                        vfs.provider.as_ref(),
+                        &mut images,
+                    );
                 }
                 ShellScreen::LostFeatures => {
                     render_lost_features_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
@@ -1499,7 +1507,7 @@ fn render_main_screen(
     }
 }
 
-fn render_trip_screen(commands: &mut Commands, parent: Entity, chrome: &ShellChromeSprites) {
+fn render_trip_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellChromeSprites) {
     let grid = commands
         .spawn((
             ChildOf(parent),
@@ -1508,25 +1516,95 @@ fn render_trip_screen(commands: &mut Commands, parent: Entity, chrome: &ShellChr
                 flex_grow: 1.0,
                 display: Display::Grid,
                 grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
-                row_gap: Val::Px(4.0),
+                row_gap: Val::Px(5.0),
                 column_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
-    for &(code, label, _desc) in TRIP_MISSIONS {
-        spawn_push_btn(
-            commands,
-            grid,
-            label,
-            code,
-            ShellAction::LaunchTrip(code),
-            chrome,
-        );
+    for &(code, label, desc) in TRIP_MISSIONS {
+        let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
+        let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+        let normal_bd = Color::srgba(0.22, 0.38, 0.52, 0.72);
+        let card = commands
+            .spawn((
+                ChildOf(grid),
+                ShellAction::LaunchTrip(code),
+                ShellHoverBg {
+                    normal: normal_bg,
+                    hover: hover_bg,
+                    border_normal: normal_bd,
+                    border_hover: C_AMBER,
+                },
+                BackgroundColor(normal_bg),
+                BorderColor::all(normal_bd),
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::axes(Val::Px(9.0), Val::Px(4.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        let meta = commands
+            .spawn((
+                ChildOf(card),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(1.0),
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(label),
+            TextFont {
+                font_size: FontSize::Px(11.5),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(desc),
+            TextFont {
+                font_size: FontSize::Px(9.0),
+                ..default()
+            },
+            TextColor(C_DIM),
+        ));
+        commands.spawn((
+            ChildOf(card),
+            BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.88)),
+            BorderColor::all(Color::srgba(0.32, 0.48, 0.62, 0.65)),
+            Node {
+                padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            children![(
+                Text::new(code.to_ascii_uppercase()),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            )],
+        ));
     }
 }
 
-fn render_training_screen(commands: &mut Commands, parent: Entity, chrome: &ShellChromeSprites) {
+fn render_training_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellChromeSprites) {
     let col = commands
         .spawn((
             ChildOf(parent),
@@ -1534,34 +1612,85 @@ fn render_training_screen(commands: &mut Commands, parent: Entity, chrome: &Shel
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(12.0),
+                row_gap: Val::Px(14.0),
                 ..default()
             },
         ))
         .id();
     for &(code, label, desc) in TRAINING_MISSIONS {
-        spawn_push_btn(
-            commands,
-            col,
-            label,
-            code,
-            ShellAction::LaunchTraining(code),
-            chrome,
-        );
+        let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
+        let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+        let normal_bd = Color::srgba(0.24, 0.42, 0.56, 0.78);
+        let card = commands
+            .spawn((
+                ChildOf(col),
+                ShellAction::LaunchTraining(code),
+                ShellHoverBg {
+                    normal: normal_bg,
+                    hover: hover_bg,
+                    border_normal: normal_bd,
+                    border_hover: C_AMBER,
+                },
+                BackgroundColor(normal_bg),
+                BorderColor::all(normal_bd),
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::all(Val::Px(14.0)),
+                    border: UiRect::all(Val::Px(1.5)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(14.0),
+                    ..default()
+                },
+            ))
+            .id();
+        let meta = commands
+            .spawn((
+                ChildOf(card),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(5.0),
+                    flex_grow: 1.0,
+                    ..default()
+                },
+            ))
+            .id();
         commands.spawn((
-            ChildOf(col),
-            BackgroundColor(C_CRT_BG),
+            ChildOf(meta),
+            Text::new(label),
+            TextFont {
+                font_size: FontSize::Px(14.0),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(desc),
+            TextFont {
+                font_size: FontSize::Px(11.5),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+        commands.spawn((
+            ChildOf(card),
+            BackgroundColor(Color::srgba(0.05, 0.22, 0.10, 0.92)),
+            BorderColor::all(C_RETAIL_GREEN),
             Node {
-                padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_shrink: 0.0,
                 ..default()
             },
             children![(
-                Text::new(desc),
+                Text::new(format!("PLAY {}", code.to_ascii_uppercase())),
                 TextFont {
                     font_size: FontSize::Px(11.5),
                     ..default()
                 },
-                TextColor(C_PHOSPHOR),
+                TextColor(C_RETAIL_GREEN),
             )],
         ));
     }
@@ -3514,10 +3643,25 @@ fn render_chassis_screen(
     images: &mut Assets<Image>,
     chrome: &ShellChromeSprites,
 ) {
+    let car = shell.current_vehicle(catalog);
+    let top_row = commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .id();
+
     let classes = ["All", "Small", "Medium", "Large", "Other", "Lost"];
     let tabs = commands
         .spawn((
-            ChildOf(parent),
+            ChildOf(top_row),
             Node {
                 flex_direction: FlexDirection::Row,
                 column_gap: Val::Px(5.0),
@@ -3542,6 +3686,18 @@ fn render_chassis_screen(
             chrome,
         );
     }
+    commands.spawn((
+        ChildOf(top_row),
+        Text::new(format!(
+            "Selected: {}  (${} | {} HP)",
+            car.name, car.cost, car.engine_power as u32
+        )),
+        TextFont {
+            font_size: FontSize::Px(11.5),
+            ..default()
+        },
+        TextColor(C_RETAIL_GREEN),
+    ));
 
     let vehicles = shell.available_vehicles(catalog);
     let wanted = classes
@@ -3552,7 +3708,7 @@ fn render_chassis_screen(
         .iter()
         .filter(|v| wanted == "All" || v.class.eq_ignore_ascii_case(wanted))
         .collect();
-    let per_page = 12usize;
+    let per_page = 10usize;
     let total_pages = matching.len().div_ceil(per_page).max(1);
     let page = shell.garage.chassis_page.min(total_pages - 1);
     let grid = commands
@@ -3563,28 +3719,118 @@ fn render_chassis_screen(
                 flex_grow: 1.0,
                 display: Display::Grid,
                 grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
-                row_gap: Val::Px(5.0),
+                row_gap: Val::Px(6.0),
                 column_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
     for v in matching.iter().skip(page * per_page).take(per_page) {
-        let icon = art.ensure(&v.snap_file, vfs, images);
-        let mark = if v.vdf.eq_ignore_ascii_case(&shell.garage.vehicle_vdf) {
-            "ACTIVE"
+        let is_active = v.vdf.eq_ignore_ascii_case(&shell.garage.vehicle_vdf);
+        let normal_bg = if is_active {
+            Color::srgba(0.05, 0.20, 0.10, 0.94)
         } else {
-            &v.class
+            Color::srgba(0.045, 0.085, 0.13, 0.94)
         };
-        spawn_push_btn_with_icon(
-            commands,
-            grid,
-            &v.name,
-            &format!("{mark} {}HP", v.engine_power as u32),
-            icon,
-            ShellAction::ChassisSelectVehicle(v.vdf.clone()),
-            chrome,
-        );
+        let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+        let normal_bd = if is_active {
+            C_RETAIL_GREEN
+        } else {
+            Color::srgba(0.22, 0.38, 0.52, 0.72)
+        };
+        let card = commands
+            .spawn((
+                ChildOf(grid),
+                ShellAction::ChassisSelectVehicle(v.vdf.clone()),
+                ShellHoverBg {
+                    normal: normal_bg,
+                    hover: hover_bg,
+                    border_normal: normal_bd,
+                    border_hover: C_AMBER,
+                },
+                BackgroundColor(normal_bg),
+                BorderColor::all(normal_bd),
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                    border: UiRect::all(Val::Px(if is_active { 1.5 } else { 1.0 })),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        if let Some(icon) = art
+            .ensure(&v.snap_file, vfs, images)
+            .or_else(|| art.ensure("litsnap.rim", vfs, images))
+        {
+            commands.spawn((
+                ChildOf(card),
+                ImageNode {
+                    image: icon,
+                    color: Color::WHITE,
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    width: Val::Px(56.0),
+                    height: Val::Px(46.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+        }
+        let info = commands
+            .spawn((
+                ChildOf(card),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(info),
+            Text::new(v.name.clone()),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(if is_active {
+                C_RETAIL_GREEN
+            } else {
+                C_PHOSPHOR
+            }),
+        ));
+        commands.spawn((
+            ChildOf(info),
+            Text::new(format!(
+                "{}  |  {} HP  |  ${}",
+                v.class, v.engine_power as u32, v.cost
+            )),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+        if is_active {
+            commands.spawn((
+                ChildOf(card),
+                Text::new("ACTIVE"),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(C_RETAIL_GREEN),
+            ));
+        }
     }
     if total_pages > 1 {
         let pager = commands
@@ -3616,58 +3862,177 @@ fn render_chassis_screen(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_repaint_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
     catalog: &ShellCatalogRes,
-    chrome: &ShellChromeSprites,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
 ) {
     let car = shell.current_vehicle(catalog);
+    let active_paint = shell
+        .garage
+        .paint
+        .as_deref()
+        .unwrap_or("Stock Factory Paint");
     commands.spawn((
         ChildOf(parent),
-        Text::new(format!(
-            "PAINT SHOP: {} (Stock + Retail Paint/ Skins)",
-            car.name
-        )),
-        TextFont {
-            font_size: FontSize::Px(12.5),
+        BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
+        BorderColor::all(C_CRT_BORDER),
+        Node {
+            width: Val::Percent(100.0),
+            padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+            border: UiRect::all(Val::Px(1.0)),
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
             ..default()
         },
-        TextColor(C_AMBER),
+        children![
+            (
+                Text::new(format!(
+                    "{}  -  {} Stock + {} Retail Paint/ Skins",
+                    car.name,
+                    car.paints.len(),
+                    car.custom_paints.len()
+                )),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            ),
+            (
+                Text::new(format!("Active: {active_paint}")),
+                TextFont {
+                    font_size: FontSize::Px(11.5),
+                    ..default()
+                },
+                TextColor(C_RETAIL_GREEN),
+            ),
+        ],
     ));
     let grid = commands
         .spawn((
             ChildOf(parent),
             Node {
                 width: Val::Percent(100.0),
-                flex_grow: 1.0,
                 display: Display::Grid,
                 grid_template_columns: vec![
                     GridTrack::fr(1.0),
                     GridTrack::fr(1.0),
                     GridTrack::fr(1.0),
                 ],
-                row_gap: Val::Px(5.0),
-                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(8.0),
+                column_gap: Val::Px(10.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
-    for paint in car.paints.iter().chain(car.custom_paints.iter()).take(21) {
-        let tag = if shell.garage.paint.as_deref() == Some(paint.as_str()) {
-            "ON"
+    let entries: Vec<(&str, &str)> = car
+        .paints
+        .iter()
+        .map(|p| (p.as_str(), "STOCK"))
+        .chain(car.custom_paints.iter().map(|p| (p.as_str(), "PAINT/")))
+        .take(12)
+        .collect();
+    for (paint, kind) in entries {
+        let is_active = shell.garage.paint.as_deref() == Some(paint);
+        let normal_bg = if is_active {
+            Color::srgba(0.05, 0.20, 0.10, 0.94)
         } else {
-            ""
+            Color::srgba(0.045, 0.085, 0.13, 0.94)
         };
-        spawn_push_btn(
-            commands,
-            grid,
-            paint,
-            tag,
-            ShellAction::RepaintSelect(paint.clone()),
-            chrome,
-        );
+        let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+        let normal_bd = if is_active {
+            C_RETAIL_GREEN
+        } else {
+            Color::srgba(0.22, 0.38, 0.52, 0.72)
+        };
+        let card = commands
+            .spawn((
+                ChildOf(grid),
+                ShellAction::RepaintSelect(paint.to_string()),
+                ShellHoverBg {
+                    normal: normal_bg,
+                    hover: hover_bg,
+                    border_normal: normal_bd,
+                    border_hover: C_AMBER,
+                },
+                BackgroundColor(normal_bg),
+                BorderColor::all(normal_bd),
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Px(110.0),
+                    padding: UiRect::all(Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(if is_active { 1.5 } else { 1.0 })),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(10.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        if let Some(tex) = art.ensure(paint, vfs, images) {
+            commands.spawn((
+                ChildOf(card),
+                ImageNode {
+                    image: tex,
+                    color: Color::WHITE,
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    width: Val::Px(92.0),
+                    height: Val::Px(92.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+        }
+        let meta = commands
+            .spawn((
+                ChildOf(card),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(4.0),
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(paint.to_string()),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(if is_active {
+                C_RETAIL_GREEN
+            } else {
+                C_PHOSPHOR
+            }),
+        ));
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(if is_active {
+                format!("{kind}  |  ACTIVE")
+            } else {
+                format!("{kind} LIVERY")
+            }),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextColor(if is_active { C_RETAIL_GREEN } else { C_AMBER }),
+        ));
     }
 }
 
@@ -4555,7 +4920,9 @@ fn render_mobile_shell(
         ShellScreen::Chassis => {
             render_chassis_screen(commands, body, shell, catalog, art, vfs, images, chrome);
         }
-        ShellScreen::Repaint => render_repaint_screen(commands, body, shell, catalog, chrome),
+        ShellScreen::Repaint => {
+            render_repaint_screen(commands, body, shell, catalog, art, vfs, images);
+        }
         ShellScreen::LostFeatures => {
             render_lost_features_screen(commands, body, shell, catalog, chrome);
         }
@@ -4900,9 +5267,11 @@ fn render_mobile_garage(
                 },
             ))
             .id();
-        if let Some(plate) =
-            art.ensure(&grid_plate_rim_for_state(&car, &spaces, sp, &shell.garage), vfs, images)
-        {
+        if let Some(plate) = art.ensure(
+            &grid_plate_rim_for_state(&car, &spaces, sp, &shell.garage),
+            vfs,
+            images,
+        ) {
             commands.spawn((
                 ChildOf(board),
                 ImageNode {
@@ -5112,7 +5481,9 @@ fn render_credits_screen(
     if lines.is_empty() {
         commands.spawn((
             ChildOf(panel),
-            Text::new("INTERSTATE '82 (1999) - Activision / Original Retail Assets Loaded Directly"),
+            Text::new(
+                "INTERSTATE '82 (1999) - Activision / Original Retail Assets Loaded Directly",
+            ),
             TextFont {
                 font_size: FontSize::Px(13.0),
                 ..default()

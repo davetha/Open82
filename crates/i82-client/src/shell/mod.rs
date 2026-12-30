@@ -1561,7 +1561,7 @@ fn shell_button_system(
                     .iter()
                     .filter(|v| wanted == "All" || v.class.eq_ignore_ascii_case(wanted))
                     .count();
-                let pages = count.div_ceil(12).max(1) as i32;
+                let pages = count.div_ceil(10).max(1) as i32;
                 shell.garage.chassis_page =
                     (shell.garage.chassis_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
