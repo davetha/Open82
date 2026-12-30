@@ -187,6 +187,7 @@ pub enum ShellAction {
     HostCycleMaxValue(i32),
     HostToggleRestrict(&'static str),
     HostToggleSyncLaunch,
+    HostToggleAutoRespawn,
     HostCreateAndJoin,
     GarageSelectSpace(usize),
     GarageSetPartFilter(u8),
@@ -880,6 +881,11 @@ pub fn rebuild_shell_ui_system(
         }
         _ => {
             let bay_top = if shell.has_launched_game { 54.0 } else { 18.0 };
+            let bay_bottom = if shell.loading_error.is_some() || shell.status_message.is_some() {
+                142.0
+            } else {
+                112.0
+            };
             let upper_bay = if shell.screen == ShellScreen::Credits {
                 let rim = art
                     .ensure("socredit.rim", vfs.provider.as_ref(), &mut images)
@@ -900,7 +906,7 @@ pub fn rebuild_shell_ui_system(
                             left: Val::Px(28.0),
                             right: Val::Px(28.0),
                             top: Val::Px(bay_top),
-                            bottom: Val::Px(112.0),
+                            bottom: Val::Px(bay_bottom),
                             border: UiRect::all(Val::Px(2.0)),
                             padding: UiRect::all(Val::Px(14.0)),
                             flex_direction: FlexDirection::Column,
@@ -921,7 +927,7 @@ pub fn rebuild_shell_ui_system(
                             left: Val::Px(28.0),
                             right: Val::Px(28.0),
                             top: Val::Px(bay_top),
-                            bottom: Val::Px(112.0),
+                            bottom: Val::Px(bay_bottom),
                             border: UiRect::all(Val::Px(2.0)),
                             padding: UiRect::all(Val::Px(14.0)),
                             flex_direction: FlexDirection::Column,
@@ -1026,10 +1032,10 @@ pub fn rebuild_shell_ui_system(
             BorderColor::all(C_RED),
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(24.0),
-                right: Val::Px(24.0),
-                bottom: Val::Px(114.0),
-                padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                left: Val::Px(28.0),
+                right: Val::Px(28.0),
+                bottom: Val::Px(112.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.5)),
                 ..default()
             },
@@ -1049,9 +1055,9 @@ pub fn rebuild_shell_ui_system(
             BorderColor::all(C_MINT),
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(24.0),
-                right: Val::Px(24.0),
-                bottom: Val::Px(114.0),
+                left: Val::Px(28.0),
+                right: Val::Px(28.0),
+                bottom: Val::Px(112.0),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.0)),
                 ..default()
@@ -2171,17 +2177,125 @@ fn render_multiplayer_screen(
             Text::new(format!(
                 "ROOM: {} | {} ({}){}",
                 net.current_room_name,
-                net.current_arena,
+                net.current_arena.to_ascii_uppercase(),
                 net.current_mode,
                 if net.sync_launch { " [SYNC]" } else { "" }
             )),
             TextFont {
-                font_size: FontSize::Px(12.0),
+                font_size: FontSize::Px(12.5),
                 ..default()
             },
-            TextColor(C_MINT),
+            TextColor(C_RETAIL_GREEN),
         ));
+        let skill_str = match net.room_ai_difficulty {
+            0 => "Easy",
+            2 => "Hard",
+            _ => "Med",
+        };
+        let budget_str = if net.room_max_value == 0 {
+            "Unlimited".to_string()
+        } else {
+            format!("${}", net.room_max_value)
+        };
+        let rules_str = if net.room_restrict_flags.is_empty() {
+            "Open".to_string()
+        } else {
+            net.room_restrict_flags.join(", ")
+        };
+        commands.spawn((
+            ChildOf(left),
+            BackgroundColor(Color::srgba(0.03, 0.06, 0.095, 0.90)),
+            BorderColor::all(Color::srgba(0.22, 0.38, 0.52, 0.65)),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                ..default()
+            },
+            children![
+                (
+                    Text::new(format!(
+                        "Bots: {} ({skill_str}) | Time: {}m | Budget: {budget_str} | Auto-Respawn: {}",
+                        net.room_ai_bots,
+                        net.room_time_limit_min,
+                        if net.room_auto_respawn { "ON" } else { "OFF" }
+                    )),
+                    TextFont {
+                        font_size: FontSize::Px(10.0),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                ),
+                (
+                    Text::new(format!("Restrictions: {rules_str}")),
+                    TextFont {
+                        font_size: FontSize::Px(9.8),
+                        ..default()
+                    },
+                    TextColor(C_DIM),
+                ),
+            ],
+        ));
+
+        // Always render local player at top of roster so solo host & guests see their own Ready/Team/Ping card.
+        let local_role = if net.is_host() { "[HOST] " } else { "" };
+        let local_row = commands
+            .spawn((
+                ChildOf(left),
+                BackgroundColor(if net.local_ready {
+                    Color::srgba(0.05, 0.22, 0.11, 0.92)
+                } else {
+                    Color::srgba(0.045, 0.09, 0.14, 0.92)
+                }),
+                BorderColor::all(if net.local_ready {
+                    C_RETAIL_GREEN
+                } else {
+                    C_AMBER
+                }),
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(local_row),
+            Text::new(format!(
+                "{local_role}{} (YOU) | {} | T{} | {}ms",
+                shell.player_name, shell.garage.vehicle_vdf, net.local_team, net.last_rtt_ms
+            )),
+            TextFont {
+                font_size: FontSize::Px(11.0),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+        commands.spawn((
+            ChildOf(local_row),
+            Text::new(if net.local_ready { "READY" } else { "WAIT" }),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(if net.local_ready {
+                C_RETAIL_GREEN
+            } else {
+                C_AMBER
+            }),
+        ));
+
         for peer in &net.peers {
+            if Some(peer.peer_id) == net.local_peer_id {
+                continue;
+            }
             let role = if Some(peer.peer_id) == net.host_peer_id {
                 "[HOST] "
             } else {
@@ -2190,8 +2304,16 @@ fn render_multiplayer_screen(
             let prow = commands
                 .spawn((
                     ChildOf(left),
+                    BackgroundColor(Color::srgba(0.04, 0.075, 0.115, 0.90)),
+                    BorderColor::all(if peer.ready {
+                        C_RETAIL_GREEN
+                    } else {
+                        Color::srgba(0.22, 0.38, 0.52, 0.65)
+                    }),
                     Node {
                         width: Val::Percent(100.0),
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                        border: UiRect::all(Val::Px(1.0)),
                         flex_direction: FlexDirection::Row,
                         justify_content: JustifyContent::SpaceBetween,
                         align_items: AlignItems::Center,
@@ -2214,9 +2336,13 @@ fn render_multiplayer_screen(
                     font_size: FontSize::Px(11.0),
                     ..default()
                 },
-                TextColor(if peer.ready { C_MINT } else { C_PHOSPHOR }),
+                TextColor(if peer.ready {
+                    C_RETAIL_GREEN
+                } else {
+                    C_PHOSPHOR
+                }),
             ));
-            if net.is_host() && Some(peer.peer_id) != net.local_peer_id {
+            if net.is_host() {
                 spawn_small_btn(
                     commands,
                     prow,
@@ -2786,6 +2912,14 @@ fn render_host_mp_screen(
         "Synchronize Launch (Wait For All Players Ready)",
         if shell.host_sync_launch { "ON" } else { "OFF" },
         ShellAction::HostToggleSyncLaunch,
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        form,
+        "Room-Wide Auto-Respawn (4.5s Automatic)",
+        if shell.host_auto_respawn { "ON" } else { "OFF" },
+        ShellAction::HostToggleAutoRespawn,
         chrome,
     );
 }

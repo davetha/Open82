@@ -1187,6 +1187,10 @@ fn shell_button_system(
                 shell.host_sync_launch = !shell.host_sync_launch;
                 shell.dirty = true;
             }
+            ShellAction::HostToggleAutoRespawn => {
+                shell.host_auto_respawn = !shell.host_auto_respawn;
+                shell.dirty = true;
+            }
             ShellAction::HostCreateAndJoin => {
                 let arenas = shell.available_arenas(&catalog);
                 let arena = arenas
@@ -1211,6 +1215,7 @@ fn shell_button_system(
                     "restrict_flags": shell.host_restrict_flags,
                     "password": shell.host_password.trim(),
                     "sync_launch": shell.host_sync_launch,
+                    "auto_respawn": shell.host_auto_respawn,
                     "host": shell.player_name,
                 });
                 net.create_room(body.to_string());

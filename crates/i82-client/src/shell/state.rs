@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::realism::RealismOptions;
 use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
-use i82_sim::CustomBotConfig;
 
-use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -409,6 +409,7 @@ pub struct ShellState {
     pub host_max_value: u32,
     pub host_restrict_flags: Vec<String>,
     pub host_sync_launch: bool,
+    pub host_auto_respawn: bool,
     pub mp_chat_channel: u8,
     pub mp_whisper_peer_idx: usize,
     pub ingame_chat_open: bool,
@@ -501,6 +502,7 @@ impl ShellState {
             host_max_value: 0,
             host_restrict_flags: Vec::new(),
             host_sync_launch: false,
+            host_auto_respawn: false,
             mp_chat_channel: 0,
             mp_whisper_peer_idx: 0,
             ingame_chat_open: false,
