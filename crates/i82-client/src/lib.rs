@@ -5719,7 +5719,7 @@ pub fn step_simulation_system(
                 if v.siren_active() {
                     let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
-                        0.0,
+                        6.0,
                         64.0,
                         listener_pos,
                         listener_right,

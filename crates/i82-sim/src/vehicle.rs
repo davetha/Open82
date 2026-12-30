@@ -3706,7 +3706,7 @@ fn integrate_vehicle(
 
     if up_world.y > 0.0 {
         if previous_position.y > v.position.y
-            && let Some(hit) = world.box_cap_hit(previous_position, v.position)
+            && let Some(hit) = world.roof_landing_hit(previous_position, v.position)
         {
             v.position += hit.push_out;
             v.velocity -= hit.normal * v.velocity.dot(hit.normal).min(0.0);
@@ -6335,6 +6335,56 @@ mod tests {
                 deck_y
             );
         }
+    }
+
+    #[test]
+    fn wave175_solid_building_roof_stops_falling_car_without_wheel_support() {
+        let mut world = audit_world();
+        let tri = crate::mission::wave66::triangle;
+        let ground_y = world.terrain.sample_height(110.0, 110.0).unwrap_or(0.0);
+        let roof_y = ground_y + 14.0;
+        let roof = vec![
+            tri(
+                Vec3::new(100.0, roof_y, 100.0),
+                Vec3::new(120.0, roof_y, 120.0),
+                Vec3::new(120.0, roof_y, 100.0),
+            ),
+            tri(
+                Vec3::new(100.0, roof_y, 100.0),
+                Vec3::new(100.0, roof_y, 120.0),
+                Vec3::new(120.0, roof_y, 120.0),
+            ),
+        ];
+        assert!(roof.iter().all(|t| t.faces_up));
+        world.mesh_colliders.push(
+            crate::world::make_mesh_collider(None, "solid_building".into(), false, roof, vec![])
+                .unwrap(),
+        );
+
+        let mut v = VehicleState::spawn(
+            3,
+            3,
+            "RoofDrop",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::new(110.0, roof_y + 1.5, 110.0),
+            Quat::IDENTITY,
+        );
+        v.velocity = Vec3::new(0.0, -8.0, 0.0);
+        for _ in 0..90 {
+            step_vehicle(&mut v, VehicleInput::default(), &world, 1.0 / 60.0);
+            assert!(
+                v.position.y >= roof_y - 0.15,
+                "car fell through non-driveable solid building roof (y={} roof={})",
+                v.position.y,
+                roof_y
+            );
+        }
+        assert!(
+            v.body_support_only,
+            "building roof must give body-only support"
+        );
     }
 }
 

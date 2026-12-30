@@ -342,8 +342,7 @@ impl PlatformWs {
                 };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                let (mut socket, _) = match tungstenite::client::client(url_owned.as_str(), stream)
-                {
+                let (mut socket, _) = match tungstenite::client_tls(url_owned.as_str(), stream) {
                     Ok(pair) => pair,
                     Err(err) => {
                         events
@@ -353,12 +352,21 @@ impl PlatformWs {
                         return;
                     }
                 };
-                let _ = socket
-                    .get_ref()
-                    .set_read_timeout(Some(Duration::from_millis(25)));
-                let _ = socket
-                    .get_ref()
-                    .set_write_timeout(Some(Duration::from_secs(5)));
+                match socket.get_ref() {
+                    tungstenite::stream::MaybeTlsStream::Plain(s) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(25)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    }
+                    tungstenite::stream::MaybeTlsStream::Rustls(tls) => {
+                        let _ = tls
+                            .get_ref()
+                            .set_read_timeout(Some(Duration::from_millis(25)));
+                        let _ = tls
+                            .get_ref()
+                            .set_write_timeout(Some(Duration::from_secs(5)));
+                    }
+                    _ => {}
+                }
                 events.lock().unwrap().push_back(NetEvent::WsOpened);
 
                 while !closed_bg.load(Ordering::Relaxed) {
@@ -422,13 +430,19 @@ impl PlatformWs {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_ws_host_port(url: &str) -> Result<String, String> {
-    let rest = url
+    let (rest, default_port) = if let Some(r) = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        (r, 443u16)
+    } else if let Some(r) = url
         .strip_prefix("ws://")
         .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| {
-            "Native WS currently supports ws:// LAN/local servers directly; use ws://host:port"
-                .to_string()
-        })?;
+    {
+        (r, 80u16)
+    } else {
+        return Err("Unsupported WebSocket URL scheme (expected ws:// or wss://)".to_string());
+    };
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
         return Err("Empty server host".to_string());
@@ -436,7 +450,7 @@ fn parse_ws_host_port(url: &str) -> Result<String, String> {
     if authority.contains(':') {
         Ok(authority.to_string())
     } else {
-        Ok(format!("{authority}:80"))
+        Ok(format!("{authority}:{default_port}"))
     }
 }
 

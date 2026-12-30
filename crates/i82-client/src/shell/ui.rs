@@ -2620,14 +2620,6 @@ fn render_host_mp_screen(
             chrome,
         );
     }
-    spawn_small_btn(
-        commands,
-        flags_row,
-        &format!("AI Skill: {skill_lbl}"),
-        ShellAction::HostCycleSkill(1),
-        C_AMBER,
-        chrome,
-    );
     spawn_push_btn(
         commands,
         form,

@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::realism::RealismOptions;
 use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
-use i82_sim::CustomBotConfig;
 
-use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -107,10 +107,10 @@ pub enum TextFieldId {
 
 pub const WEIGHT_CLASS_LIMITS: &[(&str, &str)] = &[
     ("", "Any Class"),
-    ("small", "Compact (Small)"),
-    ("medium", "Mid-Size (Medium)"),
-    ("large", "Full-Size (Large)"),
-    ("other", "Truck / Other"),
+    ("motorcycle", "Motorcycles"),
+    ("small", "Small / Compact"),
+    ("medium", "Medium / Mid-Size"),
+    ("large", "Large / Full-Size"),
 ];
 
 pub const RETAIL_RESTRICT_FLAGS: &[(&str, &str)] = &[
@@ -664,6 +664,104 @@ impl ShellState {
             TextFieldId::JoinPassword => Some(&mut self.join_password),
             TextFieldId::ChatInput => Some(&mut self.chat_input),
             TextFieldId::CheatCode => Some(&mut self.cheat_input),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ShellPersistedSettings {
+    pub player_name: String,
+    #[serde(default)]
+    pub server_base_url: Option<String>,
+    pub graphics_preset: u8,
+    pub realism_bits: u32,
+    pub fog_1999: bool,
+    pub car_shine: bool,
+    pub water_reflections: bool,
+    pub lens_flares: bool,
+    pub mirror_enabled: bool,
+    pub show_helper_banners: bool,
+    pub sfx_volume: f32,
+    pub music_volume: f32,
+    pub muted: bool,
+    pub lost_features: bool,
+    #[serde(default)]
+    pub vehicle_vdf: Option<String>,
+    #[serde(default)]
+    pub variant_idx: usize,
+    #[serde(default)]
+    pub paint: Option<String>,
+    #[serde(default)]
+    pub keybindings_json: Option<String>,
+}
+
+impl ShellPersistedSettings {
+    #[cfg(target_arch = "wasm32")]
+    const STORAGE_KEY: &'static str = "open82_settings_v1";
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_path(game_dir: Option<&PathBuf>) -> Option<PathBuf> {
+        if let Some(dir) = game_dir {
+            return Some(dir.join("open82_settings.json"));
+        }
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".config").join("open82").join("settings.json"))
+    }
+
+    pub fn load(game_dir: Option<&PathBuf>) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = game_dir;
+            let raw = web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .and_then(|s| s.get_item(Self::STORAGE_KEY).ok().flatten())?;
+            serde_json::from_str(&raw).ok()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = Self::native_path(game_dir)?;
+            let raw = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str(&raw).ok()
+        }
+    }
+
+    pub fn save(&self, game_dir: Option<&PathBuf>) {
+        let Ok(raw) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = game_dir;
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+            {
+                let _ = storage.set_item(Self::STORAGE_KEY, &raw);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(path) = Self::native_path(game_dir) {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, raw);
+            }
+        }
+    }
+
+    pub fn graphics_preset_enum(&self) -> GraphicsPreset {
+        match self.graphics_preset {
+            1 => GraphicsPreset::EnhancedV4,
+            2 => GraphicsPreset::PhotorealV5,
+            _ => GraphicsPreset::Classic1999,
+        }
+    }
+
+    pub fn preset_to_u8(p: GraphicsPreset) -> u8 {
+        match p {
+            GraphicsPreset::Classic1999 => 0,
+            GraphicsPreset::EnhancedV4 => 1,
+            GraphicsPreset::PhotorealV5 => 2,
         }
     }
 }

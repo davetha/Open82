@@ -1717,7 +1717,10 @@ impl SimWorld {
                 && mesh.max_z >= origin.z - radius
             {
                 for t in &mesh.floor_tris {
-                    if t.faces_up && mesh.is_support && recovery_center.is_none() {
+                    if t.faces_up
+                        && (mesh.is_support || t.max_y <= origin.y + 0.08)
+                        && recovery_center.is_none()
+                    {
                         continue;
                     }
                     if t.min_y < top
@@ -1984,6 +1987,64 @@ impl SimWorld {
             }
         }
         Some((hi, None, None))
+    }
+
+    /// Descending body-contact sweep against solid box caps AND up-facing roof triangles
+    /// of non-driveable solid buildings (`!mc.is_support && tri.faces_up`). Keeps cars
+    /// resting on solid roofs without granting wheel grip (retail 0x100e17f5).
+    pub(crate) fn roof_landing_hit(&self, from: Vec3, to: Vec3) -> Option<CollisionHit> {
+        let mut best = self.box_cap_hit(from, to);
+        if to.y >= from.y {
+            return best;
+        }
+        let lo = from.min(to);
+        let hi = from.max(to);
+        let mut earliest = best.map_or(1.0, |hit| {
+            let denom = (to - from).dot(hit.normal);
+            if denom.abs() > 1e-6 {
+                (1.0 + hit.push_out.dot(hit.normal) / denom).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        });
+        for mc in &self.mesh_colliders {
+            if !mc.active
+                || mc.is_support
+                || mc.floor_tris.is_empty()
+                || lo.x > mc.max_x
+                || hi.x < mc.min_x
+                || lo.z > mc.max_z
+                || hi.z < mc.min_z
+                || lo.y > mc.max_y + 0.05
+                || hi.y < mc.min_y - 0.05
+            {
+                continue;
+            }
+            for tri in &mc.floor_tris {
+                if !tri.faces_up {
+                    continue;
+                }
+                let before = (from - tri.a).dot(tri.normal);
+                let after = (to - tri.a).dot(tri.normal);
+                if before < -0.05 || after > 0.0 {
+                    continue;
+                }
+                let denom = before - after;
+                if denom <= 1e-6 {
+                    continue;
+                }
+                let t = (before / denom).clamp(0.0, 1.0);
+                let point = from.lerp(to, t);
+                if t < earliest && tri_height_at_xz(tri, point.x, point.z).is_some() {
+                    earliest = t;
+                    best = Some(CollisionHit {
+                        normal: tri.normal,
+                        push_out: tri.normal * (-after),
+                    });
+                }
+            }
+        }
+        best
     }
 
     // A roof approaching a polygon from below must meet its underside.

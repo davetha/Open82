@@ -20,8 +20,8 @@ use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LaunchSpec, MatchResultSummary,
-    ShellCatalogRes, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS,
-    next_campaign_mission, set_keybind,
+    ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId,
+    WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -64,6 +64,11 @@ fn setup_shell_system(
     mut art: ResMut<ShellArtCache>,
     mut catalog: ResMut<ShellCatalogRes>,
     mut net: ResMut<ShellNetClient>,
+    mut render_cfg: ResMut<I82RenderConfig>,
+    mut hud_opts: Option<ResMut<HudDisplayOptions>>,
+    mut mirror: Option<ResMut<RearViewMirrorEnabled>>,
+    mut lens_flare: Option<ResMut<LensFlareOverlayState>>,
+    mut audio_bank: Option<ResMut<I82AudioBank>>,
     existing_state: Option<Res<ShellState>>,
 ) {
     let (start_in_menu, initial_level, initial_mode, game_dir, keybindings) =
@@ -112,13 +117,118 @@ fn setup_shell_system(
             keybindings,
         )
     });
+
+    if let Some(saved) = ShellPersistedSettings::load(state.game_dir.as_ref()) {
+        if !saved.player_name.trim().is_empty() {
+            state.player_name = saved.player_name.clone();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(url) = saved.server_base_url.as_deref()
+            && !url.trim().is_empty()
+        {
+            net.server_base_url = url.trim().to_string();
+        }
+        saved.graphics_preset_enum().apply(&mut render_cfg);
+        render_cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
+        render_cfg.authentic_1999_fog = saved.fog_1999;
+        render_cfg.car_shine = saved.car_shine;
+        render_cfg.water_reflections = saved.water_reflections;
+        if let Some(ho) = hud_opts.as_deref_mut() {
+            ho.show_helper_banners = saved.show_helper_banners;
+        }
+        if let Some(m) = mirror.as_deref_mut() {
+            m.0 = saved.mirror_enabled;
+        }
+        if let Some(lf) = lens_flare.as_deref_mut() {
+            lf.enabled = saved.lens_flares;
+        }
+        if let Some(bank) = audio_bank.as_deref_mut() {
+            bank.sfx_volume = saved.sfx_volume.clamp(0.0, 1.0);
+            bank.music_volume = saved.music_volume.clamp(0.0, 1.0);
+            bank.muted = saved.muted;
+            bank.lost_features_audio = saved.lost_features;
+        }
+        state.lost_features = saved.lost_features;
+        if let Some(kb_json) = saved.keybindings_json.as_deref() {
+            state.keybindings.apply_json(kb_json);
+        }
+        if let Some(vdf) = saved.vehicle_vdf
+            && !vdf.is_empty()
+        {
+            state.garage.vehicle_vdf = vdf;
+            state.garage.variant_idx = saved.variant_idx;
+            state.garage.paint = saved.paint;
+        }
+    }
+
     if !catalog.garage.vehicles.is_empty() && state.garage.placements.is_empty() {
-        state.select_default_vehicle(&catalog);
+        restore_or_default_vehicle(&mut state, &catalog);
     }
 
     let start_open = state.open;
     commands.insert_resource(state);
     spawn_shell_root(&mut commands, start_open, bg_img);
+}
+
+fn restore_or_default_vehicle(state: &mut ShellState, catalog: &ShellCatalogRes) {
+    let vehicles = state.available_vehicles(catalog);
+    if let Some((i, car)) = vehicles
+        .iter()
+        .enumerate()
+        .find(|(_, v)| v.vdf.eq_ignore_ascii_case(&state.garage.vehicle_vdf))
+    {
+        state.ia_vehicle_idx = i;
+        let saved_var = state.garage.variant_idx;
+        let saved_paint = state.garage.paint.clone();
+        state
+            .garage
+            .load_vehicle(car, &catalog.garage, state.lost_features);
+        if saved_var < car.variants.len() {
+            state
+                .garage
+                .load_variant(car, saved_var, &catalog.garage, state.lost_features);
+        }
+        if saved_paint.is_some() {
+            state.garage.paint = saved_paint;
+        }
+    } else {
+        state.select_default_vehicle(catalog);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_shell_settings(
+    shell: &ShellState,
+    net: &ShellNetClient,
+    render_cfg: &I82RenderConfig,
+    hud_opts: Option<&HudDisplayOptions>,
+    mirror: Option<&RearViewMirrorEnabled>,
+    lens_flare: Option<&LensFlareOverlayState>,
+    audio_bank: Option<&I82AudioBank>,
+) {
+    let settings = ShellPersistedSettings {
+        player_name: shell.player_name.clone(),
+        server_base_url: Some(net.server_base_url.clone()),
+        graphics_preset: ShellPersistedSettings::preset_to_u8(GraphicsPreset::from_config(
+            render_cfg,
+        )),
+        realism_bits: render_cfg.realism.bits(),
+        fog_1999: render_cfg.authentic_1999_fog,
+        car_shine: render_cfg.car_shine,
+        water_reflections: render_cfg.water_reflections,
+        lens_flares: lens_flare.is_none_or(|l| l.enabled),
+        mirror_enabled: mirror.is_some_and(|m| m.0),
+        show_helper_banners: hud_opts.is_some_and(|h| h.show_helper_banners),
+        sfx_volume: audio_bank.map_or(0.65, |b| b.sfx_volume),
+        music_volume: audio_bank.map_or(0.30, |b| b.music_volume),
+        muted: audio_bank.is_some_and(|b| b.muted),
+        lost_features: shell.lost_features,
+        vehicle_vdf: Some(shell.garage.vehicle_vdf.clone()),
+        variant_idx: shell.garage.variant_idx,
+        paint: shell.garage.paint.clone(),
+        keybindings_json: Some(shell.keybindings.to_json()),
+    };
+    settings.save(shell.game_dir.as_ref());
 }
 
 fn cycle_mp_chat_channel(shell: &mut ShellState, net: &ShellNetClient) {
@@ -243,8 +353,8 @@ fn shell_input_system(
                             .trim()
                             .to_ascii_uppercase();
                         if let Some(sim) = active_sim.as_deref_mut() {
-                            let _ = sim.session.apply_cheat_code(&code);
-                            shell.status_message = Some(format!("Applied cheat [{code}]"));
+                            let res = sim.session.apply_cheat_code(&code);
+                            shell.status_message = Some(res);
                         } else {
                             shell.status_message =
                                 Some(format!("Launch a mission first to apply [{code}]"));
@@ -840,11 +950,9 @@ fn shell_button_system(
                         if !vehicles.is_empty() {
                             shell.ia_vehicle_idx = idx.min(vehicles.len() - 1);
                             if let Some(v) = vehicles.get(shell.ia_vehicle_idx) {
-                                shell.garage.load_vehicle(
-                                    v,
-                                    &catalog.garage,
-                                    shell.lost_features,
-                                );
+                                shell
+                                    .garage
+                                    .load_vehicle(v, &catalog.garage, shell.lost_features);
                             }
                         }
                     }
@@ -974,8 +1082,8 @@ fn shell_button_system(
                                 "type": "set_match",
                                 "arena": next_arena,
                                 "mode": net.current_mode,
-                                "ai_bots": shell.host_ai_bots,
-                                "ai_difficulty": shell.host_ai_skill,
+                                "ai_bots": net.room_ai_bots,
+                                "ai_difficulty": net.room_ai_difficulty,
                                 "sync_launch": net.sync_launch,
                             })
                             .to_string(),
@@ -996,8 +1104,8 @@ fn shell_button_system(
                             "type": "set_match",
                             "arena": net.current_arena,
                             "mode": next_mode,
-                            "ai_bots": shell.host_ai_bots,
-                            "ai_difficulty": shell.host_ai_skill,
+                            "ai_bots": net.room_ai_bots,
+                            "ai_difficulty": net.room_ai_difficulty,
                             "sync_launch": net.sync_launch,
                         })
                         .to_string(),
@@ -1685,8 +1793,8 @@ fn shell_button_system(
                     .to_ascii_uppercase();
                 if !code.is_empty() {
                     if let Some(sim) = active_sim.as_deref_mut() {
-                        let _ = sim.session.apply_cheat_code(&code);
-                        shell.status_message = Some(format!("Applied cheat [{code}]"));
+                        let res = sim.session.apply_cheat_code(&code);
+                        shell.status_message = Some(res);
                     } else {
                         shell.status_message =
                             Some(format!("Start a mission first to apply [{code}]"));
@@ -1817,6 +1925,15 @@ fn shell_button_system(
                 exit.write(AppExit::Success);
             }
         }
+        persist_shell_settings(
+            shell,
+            &net,
+            &render_cfg,
+            hud_opts.as_deref(),
+            mirror.as_deref(),
+            lens_flare.as_deref(),
+            audio_bank.as_deref(),
+        );
     }
 }
 
@@ -1876,7 +1993,7 @@ fn shell_net_and_art_poll_system(
                     if let Some(sh) = shell.as_deref_mut()
                         && sh.garage.placements.is_empty()
                     {
-                        sh.select_default_vehicle(&catalog);
+                        restore_or_default_vehicle(sh, &catalog);
                     }
                 }
                 NetEvent::ArenasLoaded(arenas) => {
