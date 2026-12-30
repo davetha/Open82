@@ -508,6 +508,7 @@ pub struct KeyBindings {
     pub look_right: KeyCode,
     pub look_back: KeyCode,
     pub show_scores: KeyCode,
+    pub chat: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -559,6 +560,7 @@ impl Default for KeyBindings {
             look_right: KeyCode::BracketRight,
             look_back: KeyCode::KeyV,
             show_scores: KeyCode::Delete,
+            chat: KeyCode::PageDown,
         }
     }
 }
@@ -787,12 +789,15 @@ impl KeyBindings {
         if let Some(k) = get("show_scores") {
             self.show_scores = k;
         }
+        if let Some(k) = get("chat") {
+            self.chat = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -835,6 +840,7 @@ impl KeyBindings {
             f(self.look_right),
             f(self.look_back),
             f(self.show_scores),
+            f(self.chat),
         )
     }
 

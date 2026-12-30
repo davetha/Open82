@@ -276,6 +276,7 @@ pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("look_right", "Look Right"),
     ("look_back", "Look Back"),
     ("show_scores", "Scoreboard"),
+    ("chat", "In-Game Chat"),
 ];
 
 pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
@@ -322,11 +323,12 @@ pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
         "look_right" => kb.look_right,
         "look_back" => kb.look_back,
         "show_scores" => kb.show_scores,
+        "chat" => kb.chat,
         _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
     }
 }
 
-pub fn set_keybind(kb: &mut KeyBindings, id: &str, code: KeyCode) {
+fn assign_keybind_raw(kb: &mut KeyBindings, id: &str, code: KeyCode) {
     match id {
         "accelerate" => kb.accelerate = code,
         "brake" => kb.brake = code,
@@ -370,7 +372,25 @@ pub fn set_keybind(kb: &mut KeyBindings, id: &str, code: KeyCode) {
         "look_right" => kb.look_right = code,
         "look_back" => kb.look_back = code,
         "show_scores" => kb.show_scores = code,
+        "chat" => kb.chat = code,
         _ => {}
+    }
+}
+
+/// Binds `id` to `code`, automatically swapping the previous key into any conflicting action
+/// so two controls never silently double-bind (P3-7). Returns the conflicting action's label.
+pub fn set_keybind(kb: &mut KeyBindings, id: &str, code: KeyCode) -> Option<&'static str> {
+    let old_code = get_keybind(kb, id);
+    let conflict = KEYBIND_LABELS
+        .iter()
+        .find(|&&(other_id, _)| other_id != id && get_keybind(kb, other_id) == code)
+        .copied();
+    assign_keybind_raw(kb, id, code);
+    if let Some((other_id, other_label)) = conflict {
+        assign_keybind_raw(kb, other_id, old_code);
+        Some(other_label)
+    } else {
+        None
     }
 }
 
@@ -847,5 +867,17 @@ mod tests {
         );
         GraphicsPreset::Classic1999.apply(&mut cfg);
         assert!(!cfg.ultra_post_fx);
+
+        // P3-7 & P3-8: rebinding to an occupied key swaps cleanly, and chat is rebindable
+        let mut kb = KeyBindings::default();
+        assert_eq!(kb.chat, KeyCode::PageDown);
+        let swapped = set_keybind(&mut kb, "chat", KeyCode::KeyH);
+        assert_eq!(swapped, Some("Horn"));
+        assert_eq!(kb.chat, KeyCode::KeyH);
+        assert_eq!(kb.horn, KeyCode::PageDown);
+        let roundtrip_json = kb.to_json();
+        let mut parsed = KeyBindings::default();
+        parsed.apply_json(&roundtrip_json);
+        assert_eq!(parsed.chat, KeyCode::KeyH);
     }
 }

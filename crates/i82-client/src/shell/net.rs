@@ -49,6 +49,7 @@ pub enum NetEvent {
     RoomCreated { room_id: String, name: String },
     RoomCreateError(String),
     CatalogLoaded(Box<GarageCatalog>),
+    CatalogError(String),
     ArenasLoaded(Vec<ArenaInfo>),
     WsOpened,
     WsMessage(String),
@@ -193,27 +194,41 @@ impl ShellNetClient {
         let events = self.events.clone();
         let req = ehttp::Request::get(self.http_url("/api/garage"));
         ehttp::fetch(req, move |res| {
-            if let Ok(resp) = res
-                && resp.ok
-                && let Ok(cat) = serde_json::from_slice::<GarageCatalog>(&resp.bytes)
-            {
-                events
-                    .lock()
-                    .unwrap()
-                    .push_back(NetEvent::CatalogLoaded(Box::new(cat)));
+            let mut q = events.lock().unwrap();
+            match res {
+                Ok(resp) if resp.ok => match serde_json::from_slice::<GarageCatalog>(&resp.bytes) {
+                    Ok(cat) => q.push_back(NetEvent::CatalogLoaded(Box::new(cat))),
+                    Err(e) => q.push_back(NetEvent::CatalogError(format!(
+                        "Garage catalog parse error: {e}"
+                    ))),
+                },
+                Ok(resp) => q.push_back(NetEvent::CatalogError(format!(
+                    "Garage catalog HTTP {}",
+                    resp.status
+                ))),
+                Err(e) => q.push_back(NetEvent::CatalogError(format!(
+                    "Garage catalog fetch failed: {e}"
+                ))),
             }
         });
         let events2 = self.events.clone();
         let req2 = ehttp::Request::get(self.http_url("/api/arenas"));
         ehttp::fetch(req2, move |res| {
-            if let Ok(resp) = res
-                && resp.ok
-                && let Ok(arenas) = serde_json::from_slice::<Vec<ArenaInfo>>(&resp.bytes)
-            {
-                events2
-                    .lock()
-                    .unwrap()
-                    .push_back(NetEvent::ArenasLoaded(arenas));
+            let mut q = events2.lock().unwrap();
+            match res {
+                Ok(resp) if resp.ok => match serde_json::from_slice::<Vec<ArenaInfo>>(&resp.bytes) {
+                    Ok(arenas) => q.push_back(NetEvent::ArenasLoaded(arenas)),
+                    Err(e) => q.push_back(NetEvent::CatalogError(format!(
+                        "Arenas list parse error: {e}"
+                    ))),
+                },
+                Ok(resp) => q.push_back(NetEvent::CatalogError(format!(
+                    "Arenas list HTTP {}",
+                    resp.status
+                ))),
+                Err(e) => q.push_back(NetEvent::CatalogError(format!(
+                    "Arenas list fetch failed: {e}"
+                ))),
             }
         });
     }

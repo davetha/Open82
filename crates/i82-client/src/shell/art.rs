@@ -12,8 +12,10 @@ type DecodedSpriteQueue = Arc<Mutex<VecDeque<(String, u32, u32, Vec<u8>)>>>;
 #[derive(Resource)]
 pub struct ShellArtCache {
     pub handles: HashMap<String, Handle<Image>>,
-    requested_http: HashSet<String>,
+    in_flight_http: HashSet<String>,
+    retry_counts: HashMap<String, u8>,
     pending_decoded: DecodedSpriteQueue,
+    failed_http: Arc<Mutex<VecDeque<String>>>,
     pub base_url: String,
     pub loaded_any_new: bool,
 }
@@ -22,8 +24,10 @@ impl ShellArtCache {
     pub fn new(base_url: String) -> Self {
         Self {
             handles: HashMap::new(),
-            requested_http: HashSet::new(),
+            in_flight_http: HashSet::new(),
+            retry_counts: HashMap::new(),
             pending_decoded: Arc::new(Mutex::new(VecDeque::new())),
+            failed_http: Arc::new(Mutex::new(VecDeque::new())),
             base_url,
             loaded_any_new: false,
         }
@@ -53,11 +57,17 @@ impl ShellArtCache {
             self.handles.insert(key, h.clone());
             return Some(h);
         }
-        if !self.requested_http.contains(&key) && !self.base_url.is_empty() {
-            self.requested_http.insert(key.clone());
+        const MAX_ART_RETRIES: u8 = 3;
+        let retries = self.retry_counts.get(&key).copied().unwrap_or(0);
+        if !self.in_flight_http.contains(&key)
+            && retries < MAX_ART_RETRIES
+            && !self.base_url.is_empty()
+        {
+            self.in_flight_http.insert(key.clone());
             let base = self.base_url.trim_end_matches('/');
             let url = format!("{base}/assets/ui/{key}");
             let queue = self.pending_decoded.clone();
+            let failed = self.failed_http.clone();
             let req = ehttp::Request::get(url);
             let key_clone = key.clone();
             ehttp::fetch(req, move |res| {
@@ -69,6 +79,8 @@ impl ShellArtCache {
                         .lock()
                         .unwrap()
                         .push_back((key_clone, dec.width, dec.height, dec.rgba8));
+                } else {
+                    failed.lock().unwrap().push_back(key_clone);
                 }
             });
         }
@@ -151,12 +163,20 @@ impl ShellArtCache {
     }
 
     pub fn poll_async_uploads(&mut self, images: &mut Assets<Image>) -> bool {
+        let failed: Vec<String> = self.failed_http.lock().unwrap().drain(..).collect();
+        for key in failed {
+            self.in_flight_http.remove(&key);
+            let entry = self.retry_counts.entry(key).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
         let items: Vec<(String, u32, u32, Vec<u8>)> =
             self.pending_decoded.lock().unwrap().drain(..).collect();
         if items.is_empty() {
             return false;
         }
         for (key, w, h, rgba) in items {
+            self.in_flight_http.remove(&key);
+            self.retry_counts.remove(&key);
             let handle = insert_rgba_image(images, w, h, rgba);
             self.handles.insert(key, handle);
         }

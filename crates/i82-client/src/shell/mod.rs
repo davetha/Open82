@@ -408,7 +408,7 @@ fn shell_input_system(
                 shell.dirty = true;
                 break;
             }
-            set_keybind(&mut shell.keybindings, bind_id, ev.key_code);
+            let swapped = set_keybind(&mut shell.keybindings, bind_id, ev.key_code);
             if let Some(sim) = active_sim.as_deref_mut() {
                 sim.keybindings = shell.keybindings.clone();
             }
@@ -418,7 +418,19 @@ fn shell_input_system(
                     .keybindings
                     .save_to_file(&dir.join("bindings_open82.json"));
             }
-            shell.status_message = Some(format!("Bound {bind_id} to {:?}", ev.key_code));
+            let bind_label = KEYBIND_LABELS
+                .iter()
+                .find(|&&(id, _)| id == bind_id)
+                .map(|&(_, lbl)| lbl)
+                .unwrap_or(bind_id);
+            shell.status_message = Some(if let Some(other) = swapped {
+                format!(
+                    "Bound {bind_label} to {:?} (swapped with {other})",
+                    ev.key_code
+                )
+            } else {
+                format!("Bound {bind_label} to {:?}", ev.key_code)
+            });
             shell.rebinding_key = None;
             shell.dirty = true;
             break;
@@ -541,7 +553,7 @@ fn shell_input_system(
     if !shell.open
         && shell.loading_level.is_none()
         && net.ws_connected
-        && keys.just_pressed(KeyCode::KeyT)
+        && keys.just_pressed(shell.keybindings.chat)
     {
         shell.ingame_chat_open = true;
         shell.chat_input.clear();
@@ -2177,6 +2189,12 @@ fn shell_net_and_art_poll_system(
                             .and_then(|s| s.variant_idx)
                             .is_some();
                         restore_or_default_vehicle(sh, &catalog, has_explicit);
+                    }
+                }
+                NetEvent::CatalogError(err) => {
+                    net.last_error = Some(err.clone());
+                    if let Some(sh) = shell.as_deref_mut() {
+                        sh.status_message = Some(err);
                     }
                 }
                 NetEvent::ArenasLoaded(arenas) => {
