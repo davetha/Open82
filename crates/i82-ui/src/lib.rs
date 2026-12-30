@@ -615,38 +615,25 @@ pub fn world_label_team_color(palette_index: i32) -> Color {
 }
 
 /// Rasterize one line of ASCII text using the retail 1999 `font.tga` (256×256 top-origin RGBA)
-/// and `font.met` metrics (`0x10142e9a`), adding a crisp 1px dark drop shadow.
-/// Returns `(Image, width_px, height_px)`.
-pub fn rasterize_retail_font_line(
+fn measure_retail_font_run(text: &str, metrics: &BitmapFontMetrics) -> f32 {
+    let mut w = 0.0_f32;
+    for &b in text.as_bytes() {
+        w += metrics.glyph(b).map(|g| g.width.max(3.0)).unwrap_or(6.0);
+    }
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_retail_font_run(
     text: &str,
+    mut cursor_x: f32,
+    out_w: usize,
+    out_h: usize,
+    buf: &mut [u8],
     metrics: &BitmapFontMetrics,
     atlas_rgba: &[u8],
-) -> Option<(Image, f32, f32)> {
-    if atlas_rgba.len() != 256 * 256 * 4 {
-        return None;
-    }
-    let clean = sanitize_hud_ascii(text);
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let mut total_w = 2.0_f32;
-    for &b in trimmed.as_bytes() {
-        let adv = metrics.glyph(b).map(|g| g.width.max(3.0)).unwrap_or(6.0);
-        total_w += adv;
-    }
-    let out_w = (total_w.ceil() as usize).clamp(4, 1024);
-    // Retail `font.met` `height` is each glyph's vertical bottom coordinate relative to the top of
-    // the line: quotes `"`/`'` = 9.0, `-` = 14.0, baseline glyphs (`A`, `0`, `a`, `.`) = 18.0,
-    // descenders (`g`, `p`, `q`, `y`, `_`) = 22.0. Each cell in `font.tga` is 16×16 bottom-aligned,
-    // so `glyph_top = (g.height - 16.0) - 2.0` places cap-top at row 2, baseline at row 15, and
-    // descenders cleanly at rows 16..19 with 1px drop shadow inside `out_h = 22`.
-    let out_h: usize = 22;
-    let mut buf = vec![0u8; out_w * out_h * 4];
-
-    let mut cursor_x = 1.0_f32;
-    for &b in trimmed.as_bytes() {
+) {
+    for &b in text.as_bytes() {
         let Some(g) = metrics.glyph(b) else {
             cursor_x += 6.0;
             continue;
@@ -684,7 +671,6 @@ pub fn rasterize_retail_font_line(
                     if alpha < 16 {
                         continue;
                     }
-                    // 1px dark drop shadow at (dx+1, dy+1)
                     let sh_x = (dx as usize) + 1;
                     let sh_y = dy + 1;
                     if sh_x < out_w && sh_y < out_h {
@@ -698,7 +684,6 @@ pub fn rasterize_retail_font_line(
                         }
                     }
                     let dst_off = (dy * out_w + dx as usize) * 4;
-                    // Pure white glyph so ImageNode::color tints cleanly to any HUD/team color.
                     buf[dst_off] = 255;
                     buf[dst_off + 1] = 255;
                     buf[dst_off + 2] = 255;
@@ -708,6 +693,115 @@ pub fn rasterize_retail_font_line(
         }
         cursor_x += adv;
     }
+}
+
+fn split_tabular_tail(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+                break;
+            }
+            i += 1;
+        }
+        let tok = s[start..i].trim();
+        if !tok.is_empty() {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+/// Rasterizes a scoreboard table row using retail proportional `font.met` glyphs snapped to
+/// fixed pixel column stops so headers and numeric stats align vertically across every mode.
+pub fn rasterize_retail_font_tabular_line(
+    text: &str,
+    metrics: &BitmapFontMetrics,
+    atlas_rgba: &[u8],
+) -> Option<(Image, f32, f32)> {
+    if atlas_rgba.len() != 256 * 256 * 4 {
+        return None;
+    }
+    let clean = sanitize_hud_ascii(text);
+    if clean.len() < 44 {
+        return rasterize_retail_font_line(&clean, metrics, atlas_rgba);
+    }
+    let indented = clean.starts_with("  ");
+    let col0 = clean[..18].trim();
+    let col1 = clean[18..43].trim();
+    let tail_cols = split_tabular_tail(&clean[43..]);
+    if col1.is_empty() || tail_cols.is_empty() {
+        return rasterize_retail_font_line(&clean, metrics, atlas_rgba);
+    }
+
+    let out_w: usize = 816;
+    let out_h: usize = 22;
+    let mut buf = vec![0u8; out_w * out_h * 4];
+
+    let x0 = if indented { 16.0 } else { 2.0 };
+    blit_retail_font_run(col0, x0, out_w, out_h, &mut buf, metrics, atlas_rgba);
+    blit_retail_font_run(col1, 186.0, out_w, out_h, &mut buf, metrics, atlas_rgba);
+
+    let stops: &[f32] = match tail_cols.len() {
+        5 => &[492.0, 578.0, 652.0, 724.0, 804.0],
+        4 => &[512.0, 608.0, 706.0, 804.0],
+        3 => &[544.0, 678.0, 804.0],
+        _ => &[520.0, 616.0, 712.0, 804.0],
+    };
+    let mut min_x = 420.0_f32;
+    for (idx, tok) in tail_cols.iter().enumerate() {
+        let w = measure_retail_font_run(tok, metrics);
+        let right = stops.get(idx).copied().unwrap_or(min_x + w + 12.0);
+        let x = (right - w).max(min_x);
+        blit_retail_font_run(tok, x, out_w, out_h, &mut buf, metrics, atlas_rgba);
+        min_x = x + w + 8.0;
+    }
+
+    let mut image = Image::new(
+        Extent3d {
+            width: out_w as u32,
+            height: out_h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        buf,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = bevy::image::ImageSampler::nearest();
+    Some((image, out_w as f32, out_h as f32))
+}
+
+/// and `font.met` metrics (`0x10142e9a`), adding a crisp 1px dark drop shadow.
+/// Returns `(Image, width_px, height_px)`.
+pub fn rasterize_retail_font_line(
+    text: &str,
+    metrics: &BitmapFontMetrics,
+    atlas_rgba: &[u8],
+) -> Option<(Image, f32, f32)> {
+    if atlas_rgba.len() != 256 * 256 * 4 {
+        return None;
+    }
+    let clean = sanitize_hud_ascii(text);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let total_w = 2.0 + measure_retail_font_run(trimmed, metrics);
+    let out_w = (total_w.ceil() as usize).clamp(4, 1024);
+    let out_h: usize = 22;
+    let mut buf = vec![0u8; out_w * out_h * 4];
+    blit_retail_font_run(trimmed, 1.0, out_w, out_h, &mut buf, metrics, atlas_rgba);
 
     let mut image = Image::new(
         Extent3d {
@@ -957,7 +1051,7 @@ fn sync_mirror_hud(
                 };
                 node.right = Val::Percent(26.0);
             }
-            MirrorHud::Scoreboard => node.top = Val::Px((below + 54.0).max(118.0)),
+            MirrorHud::Scoreboard => node.top = Val::Px((below + 54.0).max(154.0)),
             MirrorHud::Shields => {
                 node.max_width = rect.map_or(Val::Auto, |_| Val::Percent(14.0));
                 node.flex_wrap = if rect.is_some() {
@@ -2930,7 +3024,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(14.0),
                 right: Val::Percent(14.0),
-                top: Val::Px(136.0),
+                top: Val::Px(154.0),
                 padding: UiRect::all(Val::Px(14.0)),
                 border: UiRect::all(Val::Px(2.0)),
                 flex_direction: FlexDirection::Column,
@@ -3083,25 +3177,32 @@ fn sync_retail_bitmap_hud_system(
     let font_ready =
         images.is_some() && art.bitmap_font_rgba.is_some() && art.bitmap_font_metrics.is_some();
 
-    let mut get_or_rasterize = |line: &str| -> Option<(Handle<Image>, f32, f32)> {
+    let mut get_or_rasterize = |line: &str, tabular: bool| -> Option<(Handle<Image>, f32, f32)> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(hit) = cache.entries.get(trimmed) {
+        let key = if tabular {
+            format!("TAB:{line}")
+        } else {
+            trimmed.to_string()
+        };
+        if let Some(hit) = cache.entries.get(&key) {
             return Some(hit.clone());
         }
         let images = images.as_deref_mut()?;
         let metrics = art.bitmap_font_metrics.as_ref()?;
         let atlas = art.bitmap_font_rgba.as_deref()?;
-        let (img, w, h) = rasterize_retail_font_line(trimmed, metrics, atlas)?;
+        let (img, w, h) = if tabular {
+            rasterize_retail_font_tabular_line(line, metrics, atlas)?
+        } else {
+            rasterize_retail_font_line(trimmed, metrics, atlas)?
+        };
         if cache.entries.len() >= 160 {
             cache.entries.clear();
         }
         let handle = images.add(img);
-        cache
-            .entries
-            .insert(trimmed.to_string(), (handle.clone(), w, h));
+        cache.entries.insert(key, (handle.clone(), w, h));
         Some((handle, w, h))
     };
 
@@ -3250,7 +3351,8 @@ fn sync_retail_bitmap_hud_system(
                 (line, color, 0.78_f32)
             }
         };
-        if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw) {
+        let is_tabular = matches!(kind, HudBitmapBanner::ScoreboardLine(r) if *r >= 1);
+        if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw, is_tabular) {
             img_node.image = handle;
             img_node.color = tint;
             node.width = Val::Px(w * scale);
@@ -3276,7 +3378,7 @@ fn sync_retail_bitmap_hud_system(
         if show_world
             && font_ready
             && let Some(lbl) = world_labels.labels.get(*idx)
-            && let Some((handle, w, h)) = get_or_rasterize(&lbl.text)
+            && let Some((handle, w, h)) = get_or_rasterize(&lbl.text, false)
         {
             // Retail M1 (`0x100c08d0`): fixed retail bitmap font size; only vertical offset changes.
             let sw = w;
@@ -6683,5 +6785,21 @@ mod tests {
         assert!(mode_on.contains("RAM SOMEONE!"));
         assert_eq!(reticle_on, "LOCKED");
         assert_eq!(gear_on, Display::Flex);
+    }
+
+    #[test]
+    fn wave186_tabular_scoreboard_columns_parse_and_align() {
+        assert_eq!(
+            split_tabular_tail("Score  Catches  Saves  Kills  Ping"),
+            vec!["Score", "Catches", "Saves", "Kills", "Ping"]
+        );
+        assert_eq!(
+            split_tabular_tail("Laps  Last Lap  Ping"),
+            vec!["Laps", "Last Lap", "Ping"]
+        );
+        assert_eq!(
+            split_tabular_tail("   12        3      1      4    18"),
+            vec!["12", "3", "1", "4", "18"]
+        );
     }
 }
