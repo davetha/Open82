@@ -1189,6 +1189,114 @@ function initCustomAiRosterUi() {
   });
 
   renderRoster();
+  bindHostCustomAiRosterUi();
+}
+
+function bindHostCustomAiRosterUi() {
+  const listEl = document.getElementById("host-ai-roster-list");
+  const addBtn = document.getElementById("host-ai-add");
+  const clearBtn = document.getElementById("host-ai-clear");
+  if (!listEl || listEl.dataset.bound === "1") return;
+  listEl.dataset.bound = "1";
+  if (!Array.isArray(shell.hostCustomAiRoster)) shell.hostCustomAiRoster = [];
+
+  const renderHostRoster = () => {
+    listEl.replaceChildren();
+    if (!shell.hostCustomAiRoster.length) {
+      const empty = document.createElement("div");
+      empty.style.opacity = "0.78";
+      empty.textContent = "Using AI Bots count above (click + Add AI for per-bot rides & 5-level aggression).";
+      listEl.appendChild(empty);
+      return;
+    }
+    const rides = (shell.garage?.vehicles || []).slice(0, 39);
+    shell.hostCustomAiRoster.forEach((bot, idx) => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:grid;grid-template-columns:1.1fr 1.2fr 0.7fr 0.95fr auto;gap:3px;align-items:center;";
+
+      const nameIn = document.createElement("input");
+      nameIn.type = "text";
+      nameIn.value = bot.name;
+      nameIn.maxLength = 20;
+      nameIn.style.cssText = "min-width:0;font:10px var(--mono);padding:2px 4px;";
+      nameIn.addEventListener("input", () => { bot.name = nameIn.value.trim() || `Bot ${idx + 1}`; });
+
+      const rideSel = document.createElement("select");
+      rideSel.style.cssText = "min-width:0;font:10px var(--mono);padding:2px;";
+      const rideOpts = rides.length
+        ? rides.map((v) => ({ vdf: v.vdf, label: v.name }))
+        : [
+            { vdf: "litstock.vdf", label: "'69 Dover Lightning" },
+            { vdf: "fiasport.vdf", label: "'82 Fiarello 803GHBs" },
+            { vdf: "vanstock.vdf", label: "'75 Courser Van" },
+            { vdf: "busstock.vdf", label: "'82 Moth Dudehauler" },
+          ];
+      for (const r of rideOpts) {
+        const o = document.createElement("option");
+        o.value = r.vdf;
+        o.textContent = r.label;
+        if (r.vdf.toLowerCase() === String(bot.vdf_file || "").toLowerCase()) o.selected = true;
+        rideSel.appendChild(o);
+      }
+      rideSel.addEventListener("change", () => { bot.vdf_file = rideSel.value; });
+
+      const teamSel = document.createElement("select");
+      teamSel.style.cssText = "min-width:0;font:10px var(--mono);padding:2px;";
+      for (const [val, lbl] of [[0, "FFA"], [1, "Blue"], [2, "Red"], [3, "Gold"], [4, "Grey"]]) {
+        const o = document.createElement("option");
+        o.value = String(val);
+        o.textContent = lbl;
+        if (Number(bot.team) === val) o.selected = true;
+        teamSel.appendChild(o);
+      }
+      teamSel.addEventListener("change", () => { bot.team = Number(teamSel.value) || 0; });
+
+      const aggrSel = document.createElement("select");
+      aggrSel.style.cssText = "min-width:0;font:10px var(--mono);padding:2px;";
+      RETAIL_AI_AGGRESSION_LABELS.forEach((lbl, lvl) => {
+        const o = document.createElement("option");
+        o.value = String(lvl);
+        o.textContent = lbl;
+        if (Number(bot.aggression) === lvl) o.selected = true;
+        aggrSel.appendChild(o);
+      });
+      aggrSel.addEventListener("change", () => { bot.aggression = Math.max(0, Math.min(4, Number(aggrSel.value) || 0)); });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.textContent = "×";
+      delBtn.title = "Remove AI driver";
+      delBtn.style.cssText = "padding:1px 5px;font:700 11px var(--mono);";
+      delBtn.addEventListener("click", () => {
+        shell.hostCustomAiRoster.splice(idx, 1);
+        renderHostRoster();
+      });
+
+      row.append(nameIn, rideSel, teamSel, aggrSel, delBtn);
+      listEl.appendChild(row);
+    });
+  };
+
+  addBtn?.addEventListener("click", () => {
+    if (shell.hostCustomAiRoster.length >= 7) return;
+    const idx = shell.hostCustomAiRoster.length;
+    const rides = shell.garage?.vehicles || [];
+    const pick = rides.length ? rides[idx % rides.length].vdf : "litstock.vdf";
+    shell.hostCustomAiRoster.push({
+      name: DEFAULT_CUSTOM_AI_NAMES[idx % DEFAULT_CUSTOM_AI_NAMES.length],
+      vdf_file: pick,
+      team: (idx % 2) + 1,
+      aggression: 2,
+    });
+    renderHostRoster();
+  });
+
+  clearBtn?.addEventListener("click", () => {
+    shell.hostCustomAiRoster = [];
+    renderHostRoster();
+  });
+
+  renderHostRoster();
 }
 
 function renderInstantActionPresets() {
@@ -5009,6 +5117,7 @@ function wireUi() {
           restrict_flags: restrictFlags,
           auto_respawn: Boolean(dom.hostAutoRespawn?.checked),
           sync_launch: Boolean(document.getElementById("host-sync-launch")?.checked),
+          custom_bots: Array.isArray(shell.hostCustomAiRoster) ? shell.hostCustomAiRoster : [],
           host: callsign,
         }),
       });

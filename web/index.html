@@ -1885,6 +1885,16 @@ body.touch-hud-active .ingame-chat {
               </div>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-bottom:4px;"><input id="host-auto-respawn" type="checkbox"> Room-Wide Auto-Respawn (Host rule synced to all players)</label>
               <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;"><input id="host-sync-launch" type="checkbox"> Synchronize Launch (Hold start until all players Ready)</label>
+              <div class="dd-form-row" style="margin-bottom:6px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <label>Custom MP AI Roster (M4 &mdash; 5-Level Aggression)</label>
+                  <span style="display:flex;gap:4px;">
+                    <button id="host-ai-add" type="button" class="dd-btn-sm">+ Add AI</button>
+                    <button id="host-ai-clear" type="button" class="dd-btn-sm">Default</button>
+                  </span>
+                </div>
+                <div id="host-ai-roster-list" style="display:flex;flex-direction:column;gap:4px;max-height:92px;overflow:auto;padding:4px;background:#070d14;border:1px solid #264159;font:10.5px var(--mono);color:#9ce6b0;"></div>
+              </div>
               <div style="font:11px/1.45 var(--mono);color:#9ce6b0;padding:6px 8px;background:#070d14;border:1px solid #264159;">
                 AI bots take player slots. Remove bots in the lobby to make room for friends. The game closes when the last human leaves.
               </div>

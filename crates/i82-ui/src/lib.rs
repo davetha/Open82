@@ -1066,7 +1066,9 @@ enum HudBarRole {
     ArmorCondFill,
     WeaponAmmo(usize),
     WeaponReload(usize),
+    WeaponChargeClip(usize),
     SpecialAmmo(usize),
+    SpecialChargeClip(usize),
     TargetInternalBar,
     TargetArmorBar,
 }
@@ -1099,7 +1101,9 @@ enum HudImageRole {
     InternalIcon(usize),
     ThreatIcon(usize),
     WeaponIcon(usize),
+    WeaponIconLit(usize),
     SpecialIcon(usize),
+    SpecialIconLit(usize),
     ObjectiveCheck,
     MapFrameBg,
     ScoreboardBg,
@@ -1332,7 +1336,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
-            BackgroundColor(Color::srgba(0.02, 0.14, 0.05, 0.44)),
+            // Retail NH9 (`0x1014e34d`): circular radar draws radarring.tga directly with no dark disc backing.
+            BackgroundColor(Color::NONE),
             Node {
                 position_type: PositionType::Absolute,
                 // H1 (DLL PHYSICS_RE.md §11.2): retail radar rect (5, 3, 104x104) @ 640x480
@@ -1828,14 +1833,57 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 },
             ))
             .id();
+        let wpn_icon_wrap = commands
+            .spawn((
+                ChildOf(bar_box),
+                Node {
+                    width: Val::Px(78.0),
+                    height: Val::Px(18.0),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
         commands.spawn((
-            ChildOf(bar_box),
+            ChildOf(wpn_icon_wrap),
             HudImageRole::WeaponIcon(idx),
             ImageNode::default(),
             Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
                 width: Val::Px(78.0),
                 height: Val::Px(18.0),
-                flex_shrink: 0.0,
+                ..default()
+            },
+        ));
+        // Retail NH3 (`0x10155fd9..0x101561ee`): bright left-to-right recharge wipe over dim base icon.
+        let wpn_lit_clip = commands
+            .spawn((
+                ChildOf(wpn_icon_wrap),
+                HudBarRole::WeaponChargeClip(idx),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(wpn_lit_clip),
+            HudImageRole::WeaponIconLit(idx),
+            ImageNode::default(),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Px(78.0),
+                height: Val::Px(18.0),
                 ..default()
             },
         ));
@@ -1988,14 +2036,56 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 },
             ))
             .id();
+        let spc_icon_wrap = commands
+            .spawn((
+                ChildOf(sbox),
+                Node {
+                    width: Val::Px(48.0),
+                    height: Val::Px(18.0),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
         commands.spawn((
-            ChildOf(sbox),
+            ChildOf(spc_icon_wrap),
             HudImageRole::SpecialIcon(idx),
             ImageNode::default(),
             Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
                 width: Val::Px(48.0),
                 height: Val::Px(18.0),
-                flex_shrink: 0.0,
+                ..default()
+            },
+        ));
+        let spc_lit_clip = commands
+            .spawn((
+                ChildOf(spc_icon_wrap),
+                HudBarRole::SpecialChargeClip(idx),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(spc_lit_clip),
+            HudImageRole::SpecialIconLit(idx),
+            ImageNode::default(),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Px(48.0),
+                height: Val::Px(18.0),
                 ..default()
             },
         ));
@@ -4184,6 +4274,45 @@ fn update_driving_hud_panels_and_bars(
                     .unwrap_or(0.0);
                 node.width = Val::Percent(frac * 100.0);
             }
+            HudBarRole::WeaponChargeClip(idx) => {
+                // Retail NH3 (`0x10155fd9..0x101561ee`): horizontal left-to-right charge wipe.
+                let frac = snap
+                    .weapon_states
+                    .get(idx)
+                    .map(|s| if s.usable { s.charge_frac } else { 0.0 })
+                    .or_else(|| {
+                        snap.weapons.get(idx).map(|w| {
+                            if w.ammo == 0 && w.max_ammo > 0 {
+                                0.0
+                            } else if w.cooldown <= 0.02 {
+                                1.0
+                            } else {
+                                0.35
+                            }
+                        })
+                    })
+                    .unwrap_or(0.0);
+                node.width = Val::Percent(frac.clamp(0.0, 1.0) * 100.0);
+            }
+            HudBarRole::SpecialChargeClip(idx) => {
+                let frac = snap
+                    .special_states
+                    .get(idx)
+                    .map(|s| if s.usable { s.charge_frac } else { 0.0 })
+                    .or_else(|| {
+                        snap.specials.get(idx).map(|s| {
+                            if s.ammo == 0 && s.max_ammo > 0 {
+                                0.0
+                            } else if s.cooldown <= 0.02 {
+                                1.0
+                            } else {
+                                0.35
+                            }
+                        })
+                    })
+                    .unwrap_or(0.0);
+                node.width = Val::Percent(frac.clamp(0.0, 1.0) * 100.0);
+            }
             HudBarRole::SpecialAmmo(idx) => {
                 // Retail NH2 (`0x10156a24..0x10156a44`): bottom-anchored vertical bar shrinking downward.
                 let frac = if snap.control_mode == ControlMode::OnFoot {
@@ -4543,22 +4672,29 @@ fn update_driving_hud_images_and_radar(
                 {
                     img_node.image = h.clone();
                     node.display = Display::Flex;
-                    // Retail NH3 + NH11: grey out empty/unusable weapons; dim while recharging.
-                    let st =
-                        snap.weapon_states
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(i82_sim::HudWeaponState {
-                                charge_frac: if slot.cooldown <= 0.02 { 1.0 } else { 0.35 },
-                                usable: slot.ammo > 0 || slot.max_ammo == 0,
-                            });
-                    img_node.color = if !st.usable {
-                        Color::srgba(0.45, 0.45, 0.45, 0.55)
-                    } else if st.charge_frac < 0.98 {
-                        Color::srgba(1.0, 1.0, 1.0, 0.25 + 0.32 * st.charge_frac.clamp(0.0, 1.0))
+                    let usable = snap
+                        .weapon_states
+                        .get(idx)
+                        .map(|s| s.usable)
+                        .unwrap_or(slot.ammo > 0 || slot.max_ammo == 0);
+                    // Retail NH3 + NH11: dim base layer (`0x40ffffff`), grey when empty.
+                    img_node.color = if usable {
+                        Color::srgba(1.0, 1.0, 1.0, 0.25)
                     } else {
-                        Color::srgba(1.0, 1.0, 1.0, 0.90)
+                        Color::srgba(0.45, 0.45, 0.45, 0.42)
                     };
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::WeaponIconLit(idx) => {
+                if let Some(slot) = snap.weapons.get(idx)
+                    && let Some(h) = art.weapon_icons.get(&retail_weapon_icon_slot(slot))
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                    // Retail NH3: bright charged portion (`0x90ffffff`) clipped left-to-right.
+                    img_node.color = Color::srgba(1.0, 1.0, 1.0, 0.90);
                 } else {
                     node.display = Display::None;
                 }
@@ -4569,21 +4705,27 @@ fn update_driving_hud_images_and_radar(
                 {
                     img_node.image = h.clone();
                     node.display = Display::Flex;
-                    let st =
-                        snap.special_states
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(i82_sim::HudWeaponState {
-                                charge_frac: if slot.cooldown <= 0.02 { 1.0 } else { 0.35 },
-                                usable: slot.ammo > 0 || slot.max_ammo == 0,
-                            });
-                    img_node.color = if !st.usable {
-                        Color::srgba(0.45, 0.45, 0.45, 0.55)
-                    } else if st.charge_frac < 0.98 {
-                        Color::srgba(1.0, 1.0, 1.0, 0.25 + 0.32 * st.charge_frac.clamp(0.0, 1.0))
+                    let usable = snap
+                        .special_states
+                        .get(idx)
+                        .map(|s| s.usable)
+                        .unwrap_or(slot.ammo > 0 || slot.max_ammo == 0);
+                    img_node.color = if usable {
+                        Color::srgba(1.0, 1.0, 1.0, 0.25)
                     } else {
-                        Color::srgba(1.0, 1.0, 1.0, 0.90)
+                        Color::srgba(0.45, 0.45, 0.45, 0.42)
                     };
+                } else {
+                    node.display = Display::None;
+                }
+            }
+            HudImageRole::SpecialIconLit(idx) => {
+                if let Some(slot) = snap.specials.get(idx)
+                    && let Some(h) = art.special_icons.get(&special_icon_key(slot.class))
+                {
+                    img_node.image = h.clone();
+                    node.display = Display::Flex;
+                    img_node.color = Color::srgba(1.0, 1.0, 1.0, 0.90);
                 } else {
                     node.display = Display::None;
                 }
@@ -4646,11 +4788,22 @@ fn update_driving_hud_images_and_radar(
         }
     }
 
-    // H1: percentage-relative radar blips inside viewport-scaled circular radar panel (retail 4-5px dots)
+    // H1 / NH9: percentage-relative radar blips inside viewport-scaled circular radar panel.
+    // Hide blips on foot or engine off; blink trout & hot-potato carriers at retail 4 Hz.
     const MAX_RADAR_RADIUS_PCT: f32 = 42.0;
+    let radar_active = snap.control_mode != ControlMode::OnFoot && snap.engine_running;
+    let blink_4hz_on = ((t_now * 8.0) as u32).is_multiple_of(2);
 
     for (blip_node, mut node, mut bg, mut border) in &mut blip_q {
-        if let Some(blip) = snap.radar_blips.get(blip_node.0) {
+        if radar_active && let Some(blip) = snap.radar_blips.get(blip_node.0) {
+            let is_blinking_obj = matches!(
+                blip.kind,
+                RadarBlipKind::TroutBlue
+                    | RadarBlipKind::TroutRed
+                    | RadarBlipKind::TroutGold
+                    | RadarBlipKind::TroutGrey
+                    | RadarBlipKind::HotPotato
+            );
             let mut px = blip.rel_x * MAX_RADAR_RADIUS_PCT;
             let mut py = -blip.rel_z * MAX_RADAR_RADIUS_PCT;
             let dist = (px * px + py * py).sqrt();
@@ -4658,9 +4811,13 @@ fn update_driving_hud_images_and_radar(
                 px = px / dist * MAX_RADAR_RADIUS_PCT;
                 py = py / dist * MAX_RADAR_RADIUS_PCT;
             }
-            node.display = Display::Flex;
-            let sz_px = if blip.targeted { 8.0 } else { 5.0 };
-            let half_pct = if blip.targeted { 2.8 } else { 1.8 };
+            node.display = if is_blinking_obj && !blink_4hz_on {
+                Display::None
+            } else {
+                Display::Flex
+            };
+            let sz_px = if blip.targeted { 8.0 } else { 4.0 };
+            let half_pct = if blip.targeted { 2.8 } else { 1.6 };
             node.width = Val::Px(sz_px);
             node.height = Val::Px(sz_px);
             node.left = Val::Percent(50.0 + px - half_pct);
