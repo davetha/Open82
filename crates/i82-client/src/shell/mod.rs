@@ -1,0 +1,1463 @@
+pub mod art;
+pub mod garage;
+pub mod net;
+pub mod state;
+pub mod ui;
+
+use bevy::app::AppExit;
+use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::prelude::*;
+use i82_audio::I82AudioBank;
+use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::catalog::{build_garage_catalog, scan_arenas, scan_unreferenced_audio_clips};
+use i82_sim::modes::GameMode;
+use i82_ui::{HudDisplayOptions, HudState, LensFlareOverlayState};
+
+use crate::shell::art::ShellArtCache;
+use crate::shell::garage::{grid_for_vehicle, part_allowed_in_space};
+use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
+use crate::shell::state::{
+    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, ShellCatalogRes, ShellScreen, ShellState,
+    TextFieldId, set_keybind,
+};
+use crate::shell::ui::{
+    PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
+    spawn_shell_root,
+};
+use crate::{
+    ActiveSim, ActiveVfs, KeyBindings, LaunchConfigRes, PendingSceneReload, RearViewMirrorEnabled,
+};
+
+pub struct DynaDyneShellPlugin;
+
+impl Plugin for DynaDyneShellPlugin {
+    fn build(&self, app: &mut App) {
+        let base_url = default_server_base_url();
+        app.init_resource::<ShellCatalogRes>()
+            .init_resource::<PendingShellActions>()
+            .insert_resource(ShellArtCache::new(base_url.clone()))
+            .insert_resource(ShellNetClient::new(base_url))
+            .add_systems(Startup, setup_shell_system)
+            .add_systems(
+                Update,
+                (
+                    shell_net_and_art_poll_system,
+                    shell_input_system,
+                    shell_pointer_hit_test_system,
+                    shell_button_system,
+                    rebuild_shell_ui_system,
+                )
+                    .chain(),
+            );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_shell_system(
+    mut commands: Commands,
+    vfs: Res<ActiveVfs>,
+    launch: Option<Res<LaunchConfigRes>>,
+    mut images: ResMut<Assets<Image>>,
+    mut art: ResMut<ShellArtCache>,
+    mut catalog: ResMut<ShellCatalogRes>,
+    mut net: ResMut<ShellNetClient>,
+    existing_state: Option<Res<ShellState>>,
+) {
+    let (start_in_menu, initial_level, initial_mode, game_dir, keybindings) =
+        if let Some(l) = launch.as_deref() {
+            (
+                l.0.start_in_menu,
+                l.0.level.clone(),
+                l.0.initial_game_mode,
+                l.0.resolved_game_dir.clone(),
+                l.0.initial_keybindings.clone(),
+            )
+        } else {
+            (
+                true,
+                "m10".to_string(),
+                GameMode::KillFest,
+                None,
+                KeyBindings::default(),
+            )
+        };
+
+    let gd_ref = game_dir.as_deref();
+    let local_garage = build_garage_catalog(vfs.provider.as_ref(), gd_ref);
+    let local_arenas = scan_arenas(vfs.provider.as_ref());
+    let local_clips = scan_unreferenced_audio_clips(vfs.provider.as_ref());
+    if !local_garage.vehicles.is_empty() || !local_arenas.is_empty() {
+        catalog.garage = local_garage;
+        catalog.arenas = local_arenas;
+        catalog.lost_audio_clips = local_clips;
+        catalog.loaded = true;
+    } else {
+        net.fetch_remote_catalog();
+    }
+
+    art.preload_core(vfs.provider.as_ref(), &mut images);
+    let bg_img = art
+        .ensure("smannbg.rim", vfs.provider.as_ref(), &mut images)
+        .unwrap_or_default();
+
+    let mut state = existing_state.map(|s| s.clone()).unwrap_or_else(|| {
+        ShellState::new(
+            start_in_menu,
+            initial_level,
+            initial_mode,
+            game_dir,
+            keybindings,
+        )
+    });
+    if let Some(default_car) = catalog
+        .garage
+        .vehicles
+        .iter()
+        .find(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
+        .or_else(|| catalog.garage.vehicles.first())
+        && state.garage.placements.is_empty()
+    {
+        state.garage.load_vehicle(default_car, &catalog.garage);
+    }
+
+    let start_open = state.open;
+    commands.insert_resource(state);
+    spawn_shell_root(&mut commands, start_open, bg_img);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shell_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut kb_events: MessageReader<KeyboardInput>,
+    mut shell: Option<ResMut<ShellState>>,
+    mut net: ResMut<ShellNetClient>,
+    mut active_sim: Option<ResMut<ActiveSim>>,
+    mut hud_state: Option<ResMut<HudState>>,
+) {
+    let Some(shell) = shell.as_deref_mut() else {
+        return;
+    };
+
+    if let Some(bind_id) = shell.rebinding_key {
+        for ev in kb_events.read() {
+            if ev.state != ButtonState::Pressed {
+                continue;
+            }
+            if ev.key_code == KeyCode::Escape {
+                shell.rebinding_key = None;
+                shell.dirty = true;
+                break;
+            }
+            set_keybind(&mut shell.keybindings, bind_id, ev.key_code);
+            if let Some(sim) = active_sim.as_deref_mut() {
+                sim.keybindings = shell.keybindings.clone();
+            }
+            shell.status_message = Some(format!("Bound {bind_id} to {:?}", ev.key_code));
+            shell.rebinding_key = None;
+            shell.dirty = true;
+            break;
+        }
+        return;
+    }
+
+    if shell.open && shell.focused_field.is_some() {
+        for ev in kb_events.read() {
+            if ev.state != ButtonState::Pressed {
+                continue;
+            }
+            match &ev.logical_key {
+                Key::Escape => {
+                    shell.focused_field = None;
+                    shell.dirty = true;
+                }
+                Key::Enter => {
+                    let field = shell.focused_field.take();
+                    if field == Some(TextFieldId::ChatInput) && !shell.chat_input.trim().is_empty()
+                    {
+                        let txt = std::mem::take(&mut shell.chat_input);
+                        let pkt = serde_json::json!({
+                            "type": "chat",
+                            "text": txt,
+                        });
+                        net.send_ws_json(pkt.to_string());
+                    } else if field == Some(TextFieldId::CheatCode)
+                        && !shell.cheat_input.trim().is_empty()
+                    {
+                        let code = std::mem::take(&mut shell.cheat_input)
+                            .trim()
+                            .to_ascii_uppercase();
+                        if let Some(sim) = active_sim.as_deref_mut() {
+                            let _ = sim.session.apply_cheat_code(&code);
+                            shell.status_message = Some(format!("Applied cheat [{code}]"));
+                        } else {
+                            shell.status_message =
+                                Some(format!("Launch a mission first to apply [{code}]"));
+                        }
+                    }
+                    shell.dirty = true;
+                }
+                Key::Backspace => {
+                    if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url) {
+                        buf.pop();
+                        shell.dirty = true;
+                    }
+                }
+                Key::Space => {
+                    if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url)
+                        && buf.len() < 80
+                    {
+                        buf.push(' ');
+                        shell.dirty = true;
+                    }
+                }
+                Key::Character(ch) => {
+                    if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url) {
+                        for c in ch.chars() {
+                            if !c.is_control() && buf.len() < 80 {
+                                buf.push(c);
+                            }
+                        }
+                        shell.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    kb_events.clear();
+
+    if keys.just_pressed(KeyCode::Escape) {
+        shell.handle_escape();
+    }
+    if let Some(hud) = hud_state.as_deref_mut() {
+        hud.visible = !shell.open;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_arena_launch(
+    shell: &mut ShellState,
+    pending: &mut PendingSceneReload,
+    level: &str,
+    mode: GameMode,
+    vehicle_vdf: Option<String>,
+    custom_vdf: Option<String>,
+    solo_bots: Option<usize>,
+    ai_skill: Option<u8>,
+) {
+    let clean = level.trim().trim_end_matches(".msa").to_ascii_lowercase();
+    shell.active_level = clean.clone();
+    shell.active_mode = mode;
+    shell.has_launched_game = true;
+    shell.open = false;
+    shell.focused_field = None;
+    shell.dirty = true;
+
+    pending.next_mode = Some(mode);
+    pending.next_vehicle_vdf = vehicle_vdf;
+    if let Some(cv) = custom_vdf {
+        pending.next_custom_vdf = Some(cv);
+        pending.clear_custom_vdf = false;
+    } else {
+        pending.next_custom_vdf = None;
+        pending.clear_custom_vdf = true;
+    }
+    pending.next_solo_bots = solo_bots;
+    pending.next_ai_skill = ai_skill;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::wasm_request_level_switch(&clean);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        pending.next_level = Some(clean);
+    }
+}
+
+fn build_join_packet_json(
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    room_id: &str,
+    arena: &str,
+    mode: &str,
+) -> String {
+    let car = shell.current_vehicle(catalog);
+    let custom_vdf = if shell.garage.dirty_custom_vdf {
+        let all = shell.available_vehicles(catalog);
+        Some(shell.garage.build_vdf_text(&car, &all, &catalog.garage))
+    } else {
+        None
+    };
+    serde_json::json!({
+        "type": "join",
+        "room": room_id,
+        "name": shell.player_name,
+        "arena": arena,
+        "mode": mode,
+        "vehicle": car.vdf,
+        "custom_vdf": custom_vdf,
+        "paint": shell.garage.paint,
+        "client_version": "open82-0.3.0",
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shell_button_system(
+    mut shell: Option<ResMut<ShellState>>,
+    mut pending_actions: ResMut<PendingShellActions>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut catalog: ResMut<ShellCatalogRes>,
+    mut net: ResMut<ShellNetClient>,
+    mut pending: ResMut<PendingSceneReload>,
+    mut render_cfg: ResMut<I82RenderConfig>,
+    mut hud_opts: Option<ResMut<HudDisplayOptions>>,
+    mut mirror: Option<ResMut<RearViewMirrorEnabled>>,
+    mut lens_flare: Option<ResMut<LensFlareOverlayState>>,
+    mut audio_bank: Option<ResMut<I82AudioBank>>,
+    mut active_sim: Option<ResMut<ActiveSim>>,
+    vfs: Res<ActiveVfs>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let actions: Vec<ShellAction> = pending_actions.0.drain(..).collect();
+    if actions.is_empty() {
+        return;
+    }
+    let Some(shell) = shell.as_deref_mut() else {
+        return;
+    };
+    if !shell.open {
+        return;
+    }
+
+    for action in actions {
+        if !matches!(action, ShellAction::FocusField(_)) {
+            shell.focused_field = None;
+        }
+        match action {
+            ShellAction::Nav(screen) => {
+                shell.screen = screen;
+                if screen == ShellScreen::Multiplayer && !net.ws_connected {
+                    net.fetch_rooms();
+                }
+                shell.dirty = true;
+            }
+            ShellAction::ResumeOrQuickDrive => {
+                if shell.has_launched_game && active_sim.is_some() {
+                    shell.open = false;
+                    shell.dirty = true;
+                } else {
+                    let car = shell.current_vehicle(&catalog);
+                    let custom_vdf = if shell.garage.dirty_custom_vdf {
+                        let all = shell.available_vehicles(&catalog);
+                        Some(shell.garage.build_vdf_text(&car, &all, &catalog.garage))
+                    } else {
+                        None
+                    };
+                    let lvl = shell.active_level.clone();
+                    let mode = shell.active_mode;
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        &lvl,
+                        mode,
+                        Some(car.vdf),
+                        custom_vdf,
+                        Some(shell.ia_bots),
+                        Some(shell.ia_skill),
+                    );
+                }
+            }
+            ShellAction::RestartCurrent => {
+                let lvl = shell.active_level.clone();
+                let mode = shell.active_mode;
+                let car = shell.current_vehicle(&catalog);
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    &lvl,
+                    mode,
+                    Some(car.vdf),
+                    None,
+                    Some(shell.ia_bots),
+                    Some(shell.ia_skill),
+                );
+            }
+            ShellAction::ExitToMainMenu => {
+                net.disconnect_ws();
+                shell.screen = ShellScreen::Main;
+                shell.dirty = true;
+            }
+            ShellAction::LaunchTrip(code) => {
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    code,
+                    GameMode::KillFest,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            ShellAction::LaunchTraining(code) => {
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    code,
+                    GameMode::KillFest,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            ShellAction::LaunchInstantPreset(idx) => {
+                if let Some(p) = catalog.garage.instant_presets.get(idx).cloned() {
+                    let mode = GameMode::from_str_lossy(&p.mode);
+                    let car = shell.current_vehicle(&catalog);
+                    pending.next_time_limit_min = Some(p.time_limit_min);
+                    pending.next_condition_limit = Some(p.condition_limit);
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        &p.arena,
+                        mode,
+                        Some(car.vdf),
+                        None,
+                        Some(p.ai_bots as usize),
+                        Some(shell.ia_skill),
+                    );
+                }
+            }
+            ShellAction::LaunchInstantAction => {
+                let arenas = shell.available_arenas(&catalog);
+                let vehicles = shell.available_vehicles(&catalog);
+                let arena = arenas
+                    .get(shell.ia_arena_idx % arenas.len().max(1))
+                    .map(|a| a.0.clone())
+                    .unwrap_or_else(|| "m10".to_string());
+                let mode = ALL_GAME_MODES[shell.ia_mode_idx % ALL_GAME_MODES.len()];
+                let car = vehicles
+                    .get(shell.ia_vehicle_idx % vehicles.len().max(1))
+                    .cloned()
+                    .unwrap_or_else(|| shell.current_vehicle(&catalog));
+                let custom_vdf = if shell.garage.dirty_custom_vdf
+                    && car.vdf.eq_ignore_ascii_case(&shell.garage.vehicle_vdf)
+                {
+                    Some(
+                        shell
+                            .garage
+                            .build_vdf_text(&car, &vehicles, &catalog.garage),
+                    )
+                } else {
+                    None
+                };
+                pending.next_time_limit_min = Some(shell.ia_time_limit_min);
+                pending.next_condition_limit = Some(shell.ia_condition_limit);
+                if shell.ia_use_custom_roster {
+                    pending.next_custom_ai_roster = Some(shell.ia_custom_roster.clone());
+                    pending.clear_custom_ai_roster = false;
+                } else {
+                    pending.next_custom_ai_roster = None;
+                    pending.clear_custom_ai_roster = true;
+                }
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    &arena,
+                    mode,
+                    Some(car.vdf),
+                    custom_vdf,
+                    Some(shell.ia_bots),
+                    Some(shell.ia_skill),
+                );
+            }
+            ShellAction::CycleIaArena(d) => {
+                let len = shell.available_arenas(&catalog).len().max(1);
+                shell.ia_arena_idx =
+                    (shell.ia_arena_idx as i32 + d).rem_euclid(len as i32) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaMode(d) => {
+                let len = ALL_GAME_MODES.len();
+                shell.ia_mode_idx = (shell.ia_mode_idx as i32 + d).rem_euclid(len as i32) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaVehicle(d) => {
+                let vehicles = shell.available_vehicles(&catalog);
+                let len = vehicles.len().max(1);
+                shell.ia_vehicle_idx =
+                    (shell.ia_vehicle_idx as i32 + d).rem_euclid(len as i32) as usize;
+                if let Some(v) = vehicles.get(shell.ia_vehicle_idx) {
+                    shell.garage.load_vehicle(v, &catalog.garage);
+                }
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaBots(d) => {
+                shell.ia_bots = (shell.ia_bots as i32 + d).clamp(0, 7) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaSkill(d) => {
+                shell.ia_skill = (shell.ia_skill as i32 + d).rem_euclid(3) as u8;
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaTime(d) => {
+                shell.ia_time_limit_min = (shell.ia_time_limit_min as i32 + d).clamp(0, 60) as u32;
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaCondition(d) => {
+                shell.ia_condition_limit =
+                    (shell.ia_condition_limit as i32 + d).clamp(0, 50) as u32;
+                shell.dirty = true;
+            }
+            ShellAction::ToggleIaCustomRoster => {
+                shell.ia_use_custom_roster = !shell.ia_use_custom_roster;
+                shell.dirty = true;
+            }
+            ShellAction::CycleCustomBotLevel(idx, d) => {
+                if let Some(bot) = shell.ia_custom_roster.get_mut(idx) {
+                    bot.aggression = (bot.aggression as i32 + d).rem_euclid(5) as u8;
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::FocusField(field) => {
+                shell.focused_field = Some(field);
+                shell.dirty = true;
+            }
+            ShellAction::MpRefreshRooms => {
+                net.fetch_rooms();
+                shell.dirty = true;
+            }
+            ShellAction::MpJoinRoom {
+                room_id,
+                arena,
+                mode,
+            } => {
+                let pkt = build_join_packet_json(shell, &catalog, &room_id, &arena, &mode);
+                net.connect_ws(pkt);
+                shell.status_message = Some(format!("Connecting to room '{room_id}'..."));
+                shell.dirty = true;
+            }
+            ShellAction::MpLeaveRoom => {
+                net.disconnect_ws();
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.session.set_local_peer_id(None);
+                    sim.mp_status = "SOLO + BOTS".to_string();
+                }
+                shell.status_message = Some("Left multiplayer room.".to_string());
+                shell.dirty = true;
+            }
+            ShellAction::MpToggleReady => {
+                net.local_ready = !net.local_ready;
+                net.send_ws_json(
+                    serde_json::json!({ "type": "set_ready", "ready": net.local_ready })
+                        .to_string(),
+                );
+                shell.dirty = true;
+            }
+            ShellAction::MpCycleTeam => {
+                net.local_team = (net.local_team + 1) % 5;
+                net.send_ws_json(
+                    serde_json::json!({ "type": "set_team", "team": net.local_team }).to_string(),
+                );
+                shell.dirty = true;
+            }
+            ShellAction::MpLaunchMatch => {
+                net.send_ws_json(serde_json::json!({ "type": "launch_match" }).to_string());
+            }
+            ShellAction::MpSendChat => {
+                if !shell.chat_input.trim().is_empty() {
+                    let txt = std::mem::take(&mut shell.chat_input);
+                    net.send_ws_json(
+                        serde_json::json!({ "type": "chat", "text": txt }).to_string(),
+                    );
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::MpStartLocalServer => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let msg =
+                        crate::shell::net::launch_local_server_binary(shell.game_dir.as_ref());
+                    shell.status_message = Some(msg);
+                    net.server_base_url = "http://127.0.0.1:8080".to_string();
+                    net.fetch_rooms();
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::HostCycleArena(d) => {
+                let len = shell.available_arenas(&catalog).len().max(1);
+                shell.host_arena_idx =
+                    (shell.host_arena_idx as i32 + d).rem_euclid(len as i32) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::HostCycleMode(d) => {
+                let len = ALL_GAME_MODES.len();
+                shell.host_mode_idx =
+                    (shell.host_mode_idx as i32 + d).rem_euclid(len as i32) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::HostCycleMaxPlayers(d) => {
+                shell.host_max_players = (shell.host_max_players as i32 + d).clamp(2, 8) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::HostCycleBots(d) => {
+                shell.host_ai_bots = (shell.host_ai_bots as i32 + d).clamp(0, 7) as u8;
+                shell.dirty = true;
+            }
+            ShellAction::HostCycleSkill(d) => {
+                shell.host_ai_skill = (shell.host_ai_skill as i32 + d).rem_euclid(3) as u8;
+                shell.dirty = true;
+            }
+            ShellAction::HostToggleSyncLaunch => {
+                shell.host_sync_launch = !shell.host_sync_launch;
+                shell.dirty = true;
+            }
+            ShellAction::HostCreateAndJoin => {
+                let arenas = shell.available_arenas(&catalog);
+                let arena = arenas
+                    .get(shell.host_arena_idx % arenas.len().max(1))
+                    .map(|a| a.0.clone())
+                    .unwrap_or_else(|| "m10".to_string());
+                let mode = ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()].slug();
+                let body = serde_json::json!({
+                    "name": shell.host_room_name,
+                    "description": shell.host_room_desc,
+                    "arena": arena,
+                    "mode": mode,
+                    "max_players": shell.host_max_players,
+                    "ai_bots": shell.host_ai_bots,
+                    "ai_difficulty": shell.host_ai_skill,
+                    "time_limit_min": shell.host_time_limit_min,
+                    "condition_limit": shell.host_condition_limit,
+                    "sync_launch": shell.host_sync_launch,
+                    "host": shell.player_name,
+                });
+                net.create_room(body.to_string());
+                shell.status_message = Some("Creating multiplayer room...".to_string());
+                shell.screen = ShellScreen::Multiplayer;
+                shell.dirty = true;
+            }
+            ShellAction::GarageSelectSpace(idx) => {
+                shell.garage.active_space_idx = idx;
+                shell.dirty = true;
+            }
+            ShellAction::GarageSetPartFilter(f) => {
+                shell.garage.part_filter = f;
+                shell.dirty = true;
+            }
+            ShellAction::GarageSelectPart(idx) => {
+                shell.garage.selected_part_idx = idx;
+                shell.dirty = true;
+            }
+            ShellAction::GarageClickCell(x, y) => {
+                let car = shell.current_vehicle(&catalog);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
+                    && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
+                {
+                    if shell
+                        .garage
+                        .remove_at(&sp.name, x, y, &catalog.garage.weapons)
+                    {
+                        shell.status_message = Some(format!("Removed part at ({x},{y})"));
+                    } else if let Some(wp) =
+                        catalog.garage.weapons.get(shell.garage.selected_part_idx)
+                    {
+                        if shell
+                            .garage
+                            .try_place_at(sp, wp, x, y, &catalog.garage.weapons)
+                        {
+                            shell.status_message =
+                                Some(format!("Mounted {} in {} ({x},{y})", wp.name, sp.name));
+                        } else {
+                            shell.status_message = Some(format!(
+                                "Cannot mount {} at ({x},{y}) in {}",
+                                wp.name, sp.name
+                            ));
+                        }
+                    }
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::GarageAutoPlaceSelected => {
+                let car = shell.current_vehicle(&catalog);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
+                    && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
+                {
+                    let maybe_wp = catalog
+                        .garage
+                        .weapons
+                        .get(shell.garage.selected_part_idx)
+                        .filter(|w| part_allowed_in_space(w, sp))
+                        .or_else(|| {
+                            catalog.garage.weapons.iter().find(|w| {
+                                w.item_type == u32::from(shell.garage.part_filter)
+                                    && part_allowed_in_space(w, sp)
+                            })
+                        });
+                    if let Some(wp) = maybe_wp {
+                        if shell.garage.try_auto_place(sp, wp, &catalog.garage.weapons) {
+                            shell.status_message =
+                                Some(format!("Mounted {} in {}", wp.name, sp.name));
+                        } else {
+                            shell.status_message =
+                                Some(format!("No open cells left in {} for {}", sp.name, wp.name));
+                        }
+                    }
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::GarageClearSpace => {
+                let car = shell.current_vehicle(&catalog);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
+                    && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
+                {
+                    shell
+                        .garage
+                        .placements
+                        .retain(|p| !p.space_name.eq_ignore_ascii_case(&sp.name));
+                    shell.garage.dirty_custom_vdf = true;
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::GarageCycleUpgrade(kind, d) => {
+                let max_tier = match kind {
+                    0 => catalog.garage.engine_tiers.len().saturating_sub(1),
+                    1 => catalog.garage.transmission_tiers.len().saturating_sub(1),
+                    2 => catalog.garage.suspension_tiers.len().saturating_sub(1),
+                    _ => catalog.garage.brakes_tiers.len().saturating_sub(1),
+                } as i32;
+                let target = match kind {
+                    0 => &mut shell.garage.engine,
+                    1 => &mut shell.garage.transmission,
+                    2 => &mut shell.garage.suspension,
+                    _ => &mut shell.garage.brakes,
+                };
+                *target = (*target as i32 + d).clamp(0, max_tier.max(0)) as u32;
+                shell.garage.dirty_custom_vdf = true;
+                shell.dirty = true;
+            }
+            ShellAction::GarageEquipAndDrive => {
+                let car = shell.current_vehicle(&catalog);
+                let all = shell.available_vehicles(&catalog);
+                let vdf_text = shell.garage.build_vdf_text(&car, &all, &catalog.garage);
+                if shell.has_launched_game
+                    && let Some(sim) = active_sim.as_deref_mut()
+                {
+                    sim.session
+                        .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref());
+                    sim.persisted_custom_vdf = Some(vdf_text);
+                    shell.open = false;
+                    shell.dirty = true;
+                } else {
+                    let lvl = shell.active_level.clone();
+                    let mode = shell.active_mode;
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        &lvl,
+                        mode,
+                        Some(car.vdf),
+                        Some(vdf_text),
+                        Some(shell.ia_bots),
+                        Some(shell.ia_skill),
+                    );
+                }
+            }
+            ShellAction::ChassisSetClassFilter(idx) => {
+                shell.garage.chassis_class_filter = idx;
+                shell.dirty = true;
+            }
+            ShellAction::ChassisSelectVehicle(vdf) => {
+                let vehicles = shell.available_vehicles(&catalog);
+                if let Some((i, car)) = vehicles
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.vdf.eq_ignore_ascii_case(&vdf))
+                {
+                    shell.ia_vehicle_idx = i;
+                    shell.garage.load_vehicle(car, &catalog.garage);
+                    shell.status_message = Some(format!("Selected chassis: {}", car.name));
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::RepaintSelect(paint) => {
+                shell.garage.paint = Some(paint.clone());
+                shell.garage.dirty_custom_vdf = true;
+                shell.status_message = Some(format!("Applied paint: {paint}"));
+                shell.dirty = true;
+            }
+            ShellAction::LostToggleMaster => {
+                shell.lost_features = !shell.lost_features;
+                if let Some(bank) = audio_bank.as_deref_mut() {
+                    bank.lost_features_audio = shell.lost_features;
+                }
+                shell.status_message = Some(if shell.lost_features {
+                    "Lost Features unlocked across Garage, Chassis, Instant Action & Audio!"
+                        .to_string()
+                } else {
+                    "Lost Features OFF (strict 1:1 retail stock mode).".to_string()
+                });
+                shell.dirty = true;
+            }
+            ShellAction::LostLaunchVehicle(vdf) => {
+                shell.lost_features = true;
+                if let Some(bank) = audio_bank.as_deref_mut() {
+                    bank.lost_features_audio = true;
+                }
+                let vehicles = shell.available_vehicles(&catalog);
+                if let Some((i, car)) = vehicles
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.vdf.eq_ignore_ascii_case(vdf))
+                {
+                    shell.ia_vehicle_idx = i;
+                    shell.garage.load_vehicle(car, &catalog.garage);
+                }
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    "m10",
+                    GameMode::KillFest,
+                    Some(vdf.to_string()),
+                    None,
+                    Some(2),
+                    Some(1),
+                );
+            }
+            ShellAction::LostLaunchOrphanVault => {
+                shell.lost_features = true;
+                if let Some(bank) = audio_bank.as_deref_mut() {
+                    bank.lost_features_audio = true;
+                }
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    "m07a",
+                    GameMode::KillFest,
+                    Some("lostbike.vdf".to_string()),
+                    None,
+                    Some(0),
+                    Some(1),
+                );
+            }
+            ShellAction::LostPlayAudioClip(clip) => {
+                shell.status_message = Some(format!("Playing lost audio clip: {clip}"));
+                #[cfg(target_arch = "wasm32")]
+                crate::wasm_push_audio_event(&clip);
+                shell.dirty = true;
+            }
+            ShellAction::LostAudioPage(d) => {
+                let pages = catalog.lost_audio_clips.len().div_ceil(8).max(1) as i32;
+                shell.lost_audio_page =
+                    (shell.lost_audio_page as i32 + d).rem_euclid(pages) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::OptionsSetTab(t) => {
+                shell.options_tab = t;
+                shell.dirty = true;
+            }
+            ShellAction::OptionsCyclePreset => {
+                let next = GraphicsPreset::from_config(&render_cfg).next();
+                next.apply(&mut render_cfg);
+                if shell.has_launched_game {
+                    let lvl = shell.active_level.clone();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        pending.next_level = Some(lvl);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    crate::wasm_request_level_switch(&lvl);
+                }
+                shell.status_message = Some(format!("Graphics preset: {}", next.label()));
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleRealism(bits) => {
+                let toggled = render_cfg.realism.bits() ^ bits;
+                render_cfg.realism = RealismOptions::from_bits(toggled);
+                if shell.has_launched_game {
+                    let lvl = shell.active_level.clone();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        pending.next_level = Some(lvl);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    crate::wasm_request_level_switch(&lvl);
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleFog => {
+                render_cfg.authentic_1999_fog = !render_cfg.authentic_1999_fog;
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleMirror => {
+                if let Some(m) = mirror.as_deref_mut() {
+                    m.0 = !m.0;
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleCarShine => {
+                render_cfg.car_shine = !render_cfg.car_shine;
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleWaterReflections => {
+                render_cfg.water_reflections = !render_cfg.water_reflections;
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleLensFlares => {
+                if let Some(lf) = lens_flare.as_deref_mut() {
+                    lf.enabled = !lf.enabled;
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleHudHelpers => {
+                if let Some(h) = hud_opts.as_deref_mut() {
+                    h.show_helper_banners = !h.show_helper_banners;
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleMute => {
+                if let Some(b) = audio_bank.as_deref_mut() {
+                    b.muted = !b.muted;
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleProfanityVo => {
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.session.profanity_vo = !sim.session.profanity_vo;
+                    shell.status_message = Some(format!(
+                        "Profanity VO: {}",
+                        if sim.session.profanity_vo {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ));
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsTestPoetry => {
+                if let Some(clip) = catalog.garage.poetry_clips.first() {
+                    shell.status_message = Some(format!("Playing poetry clip: {clip}"));
+                    #[cfg(target_arch = "wasm32")]
+                    crate::wasm_push_audio_event(clip);
+                } else {
+                    shell.status_message = Some("Playing Taurus poetry [P]".to_string());
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsStartRebind(id) => {
+                shell.rebinding_key = Some(id);
+                shell.dirty = true;
+            }
+            ShellAction::OptionsResetKeybinds => {
+                shell.keybindings = KeyBindings::default();
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.keybindings = shell.keybindings.clone();
+                }
+                shell.status_message = Some("Reset all 42 key bindings to 1999 defaults.".into());
+                shell.dirty = true;
+            }
+            ShellAction::OptionsKeybindPage(d) => {
+                let pages = KEYBIND_LABELS.len().div_ceil(14).max(1) as i32;
+                shell.keybind_page = (shell.keybind_page as i32 + d).rem_euclid(pages) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::OptionsApplyCheat => {
+                let code = std::mem::take(&mut shell.cheat_input)
+                    .trim()
+                    .to_ascii_uppercase();
+                if !code.is_empty() {
+                    if let Some(sim) = active_sim.as_deref_mut() {
+                        let _ = sim.session.apply_cheat_code(&code);
+                        shell.status_message = Some(format!("Applied cheat [{code}]"));
+                    } else {
+                        shell.status_message =
+                            Some(format!("Start a mission first to apply [{code}]"));
+                    }
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::PickLocalFolder => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Select Interstate '82 Game Folder or Addon Mod Dir")
+                        .pick_folder()
+                    {
+                        let mut count = 0usize;
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for ent in rd.flatten() {
+                                let p = ent.path();
+                                if p.is_file()
+                                    && let Ok(bytes) = std::fs::read(&p)
+                                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                                {
+                                    vfs.overlay.insert(name, bytes);
+                                    count += 1;
+                                }
+                            }
+                        }
+                        catalog.arenas = scan_arenas(vfs.provider.as_ref());
+                        catalog.garage = build_garage_catalog(vfs.provider.as_ref(), Some(&dir));
+                        shell.game_dir = Some(dir.clone());
+                        shell.status_message =
+                            Some(format!("Mounted {} ({count} overlay files)", dir.display()));
+                        shell.dirty = true;
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    crate::wasm_request_host_action("pick_folder");
+                    shell.status_message = Some("Opening browser folder picker...".to_string());
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::PickCustomMap => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Select Custom Interstate '82 .msa Map")
+                        .add_filter("Interstate '82 Arena", &["msa", "MSA"])
+                        .pick_file()
+                        && let Ok(bytes) = std::fs::read(&file)
+                        && let Some(name) = file.file_name().and_then(|n| n.to_str())
+                    {
+                        vfs.overlay.insert(name, bytes);
+                        if let Some(parent) = file.parent()
+                            && let Ok(rd) = std::fs::read_dir(parent)
+                        {
+                            for ent in rd.flatten() {
+                                let p = ent.path();
+                                if p.is_file()
+                                    && let Some(en) = p.file_name().and_then(|n| n.to_str())
+                                    && let Ok(b) = std::fs::read(&p)
+                                {
+                                    vfs.overlay.insert(en, b);
+                                }
+                            }
+                        }
+                        catalog.arenas = scan_arenas(vfs.provider.as_ref());
+                        queue_arena_launch(
+                            shell,
+                            &mut pending,
+                            name,
+                            GameMode::KillFest,
+                            None,
+                            None,
+                            Some(shell.ia_bots),
+                            Some(shell.ia_skill),
+                        );
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    crate::wasm_request_host_action("pick_msa");
+                    shell.status_message = Some("Opening custom .msa file picker...".to_string());
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::QuitApp => {
+                exit.write(AppExit::Success);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shell_net_and_art_poll_system(
+    time: Res<Time>,
+    mut images: ResMut<Assets<Image>>,
+    mut art: ResMut<ShellArtCache>,
+    mut catalog: ResMut<ShellCatalogRes>,
+    mut net: ResMut<ShellNetClient>,
+    mut shell: Option<ResMut<ShellState>>,
+    mut pending: ResMut<PendingSceneReload>,
+    mut active_sim: Option<ResMut<ActiveSim>>,
+    vfs: Res<ActiveVfs>,
+) {
+    if art.poll_async_uploads(&mut images)
+        && let Some(sh) = shell.as_deref_mut()
+    {
+        sh.dirty = true;
+    }
+
+    let events = net.drain_events();
+    if !events.is_empty() {
+        for ev in events {
+            match ev {
+                NetEvent::RoomsLoaded(rooms) => {
+                    net.rooms = rooms;
+                    net.rooms_loading = false;
+                    net.last_error = None;
+                }
+                NetEvent::RoomsError(err) => {
+                    net.rooms_loading = false;
+                    net.last_error = Some(err);
+                }
+                NetEvent::RoomCreated { room_id, name } => {
+                    if let Some(sh) = shell.as_deref_mut() {
+                        let arenas = sh.available_arenas(&catalog);
+                        let arena = arenas
+                            .get(sh.host_arena_idx % arenas.len().max(1))
+                            .map(|a| a.0.clone())
+                            .unwrap_or_else(|| "m10".to_string());
+                        let mode = ALL_GAME_MODES[sh.host_mode_idx % ALL_GAME_MODES.len()].slug();
+                        let pkt = build_join_packet_json(sh, &catalog, &room_id, &arena, mode);
+                        net.connect_ws(pkt);
+                        sh.status_message = Some(format!("Created & joining room '{name}'"));
+                    }
+                }
+                NetEvent::RoomCreateError(err) => {
+                    net.last_error = Some(err.clone());
+                    if let Some(sh) = shell.as_deref_mut() {
+                        sh.status_message = Some(format!("Create room failed: {err}"));
+                    }
+                }
+                NetEvent::CatalogLoaded(cat) => {
+                    catalog.garage = *cat;
+                    catalog.loaded = true;
+                    if let Some(sh) = shell.as_deref_mut()
+                        && sh.garage.placements.is_empty()
+                        && let Some(default_car) = catalog
+                            .garage
+                            .vehicles
+                            .iter()
+                            .find(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
+                            .or_else(|| catalog.garage.vehicles.first())
+                    {
+                        sh.garage.load_vehicle(default_car, &catalog.garage);
+                    }
+                }
+                NetEvent::ArenasLoaded(arenas) => {
+                    catalog.arenas = arenas;
+                }
+                NetEvent::WsOpened => {
+                    net.ws_connected = true;
+                }
+                NetEvent::WsClosed(reason) => {
+                    net.ws_connected = false;
+                    net.local_peer_id = None;
+                    net.current_room_id = None;
+                    net.peers.clear();
+                    net.last_error = Some(reason.clone());
+                    if let Some(sh) = shell.as_deref_mut() {
+                        sh.status_message = Some(format!("MP disconnected: {reason}"));
+                    }
+                }
+                NetEvent::WsMessage(raw) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        handle_ws_packet(
+                            &v,
+                            &mut net,
+                            shell.as_deref_mut(),
+                            &mut pending,
+                            active_sim.as_deref_mut(),
+                            vfs.provider.as_ref(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(sh) = shell.as_deref_mut() {
+            sh.dirty = true;
+        }
+    }
+
+    if net.ws_connected
+        && let Some(sim) = active_sim.as_deref()
+        && let Some(player) = sim.session.vehicles.first()
+    {
+        net.state_send_accum += time.delta_secs();
+        if net.state_send_accum >= 0.05 {
+            net.state_send_accum = 0.0;
+            let pos = player.position;
+            let rot = player.rotation;
+            let vel = player.velocity;
+            let pkt = serde_json::json!({
+                "type": "state",
+                "pos": [pos.x, pos.y, pos.z],
+                "rot": [rot.x, rot.y, rot.z, rot.w],
+                "vel": [vel.x, vel.y, vel.z],
+                "destroyed": player.destroyed,
+                "vehicle": player.spec.vdf_file,
+                "health": player.internal,
+                "armor": player.armor,
+                "max_armor": player.spec.max_armor,
+                "max_internal": player.spec.max_internal,
+                "engine_running": player.engine_running,
+            });
+            net.send_ws_json(pkt.to_string());
+        }
+    }
+}
+
+fn handle_ws_packet(
+    v: &serde_json::Value,
+    net: &mut ShellNetClient,
+    shell: Option<&mut ShellState>,
+    pending: &mut PendingSceneReload,
+    active_sim: Option<&mut ActiveSim>,
+    vfs: &dyn i82_vfs::VfsProvider,
+) {
+    let ty = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+    match ty {
+        "welcome" => {
+            let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let hpid = v.get("host_peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let room = v
+                .get("room")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let room_name = v
+                .get("room_name")
+                .and_then(|s| s.as_str())
+                .unwrap_or(&room)
+                .to_string();
+            let arena = v
+                .get("arena")
+                .and_then(|s| s.as_str())
+                .unwrap_or("m10")
+                .to_string();
+            let mode_str = v
+                .get("mode")
+                .and_then(|s| s.as_str())
+                .unwrap_or("ctt")
+                .to_string();
+            let sync_launch = v
+                .get("sync_launch")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let team = v.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+
+            net.local_peer_id = Some(pid);
+            net.host_peer_id = Some(hpid);
+            net.current_room_id = Some(room);
+            net.current_room_name = room_name.clone();
+            net.current_arena = arena.clone();
+            net.current_mode = mode_str.clone();
+            net.sync_launch = sync_launch;
+            net.local_team = team;
+            net.peers.clear();
+            if let Some(arr) = v.get("peers").and_then(|a| a.as_array()) {
+                for p in arr {
+                    net.peers.push(parse_lobby_peer(p));
+                }
+            }
+            if let Some(sh) = shell {
+                sh.status_message =
+                    Some(format!("Joined room '{room_name}' ({arena} / {mode_str})"));
+                if !sync_launch {
+                    let mode = GameMode::from_str_lossy(&mode_str);
+                    queue_arena_launch(
+                        sh,
+                        pending,
+                        &arena,
+                        mode,
+                        Some(sh.garage.vehicle_vdf.clone()),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            if let Some(sim) = active_sim {
+                sim.session.set_local_peer_id(Some(pid));
+                sim.mp_status = format!("MP: {room_name}");
+            }
+        }
+        "peer_joined" => {
+            if let Some(p) = v.get("peer") {
+                let info = parse_lobby_peer(p);
+                net.peers.retain(|x| x.peer_id != info.peer_id);
+                net.peers.push(info);
+            }
+        }
+        "peer_left" => {
+            let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            net.peers.retain(|x| x.peer_id != pid);
+            if let Some(sim) = active_sim {
+                sim.session.remove_remote_vehicle(pid);
+            }
+        }
+        "peer_ready_changed" => {
+            let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let ready = v.get("ready").and_then(|b| b.as_bool()).unwrap_or(false);
+            if let Some(p) = net.peers.iter_mut().find(|x| x.peer_id == pid) {
+                p.ready = ready;
+            }
+        }
+        "peer_team_changed" => {
+            let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let team = v.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            if let Some(p) = net.peers.iter_mut().find(|x| x.peer_id == pid) {
+                p.team = team;
+            }
+        }
+        "host_changed" => {
+            net.host_peer_id = v
+                .get("host_peer_id")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as u32);
+        }
+        "chat" => {
+            let from = v
+                .get("from_name")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Player");
+            let text = v.get("text").and_then(|s| s.as_str()).unwrap_or("");
+            net.chat_log.push(format!("{from}: {text}"));
+            if net.chat_log.len() > 64 {
+                net.chat_log.remove(0);
+            }
+        }
+        "match_launched" | "match_restarted" | "match_changed" => {
+            let arena = v
+                .get("arena")
+                .and_then(|s| s.as_str())
+                .unwrap_or(&net.current_arena)
+                .to_string();
+            let mode_str = v
+                .get("mode")
+                .and_then(|s| s.as_str())
+                .unwrap_or(&net.current_mode)
+                .to_string();
+            net.current_arena = arena.clone();
+            net.current_mode = mode_str.clone();
+            if let Some(sh) = shell {
+                let mode = GameMode::from_str_lossy(&mode_str);
+                queue_arena_launch(
+                    sh,
+                    pending,
+                    &arena,
+                    mode,
+                    Some(sh.garage.vehicle_vdf.clone()),
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        "peer_state" => {
+            if let Some(p) = v.get("peer")
+                && let Some(sim) = active_sim
+            {
+                let pid = p.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if Some(pid) != net.local_peer_id {
+                    let name = p
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Peer")
+                        .to_string();
+                    let team = p.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                    let vehicle = p
+                        .get("vehicle")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("litstock.vdf")
+                        .to_string();
+                    let paint = p
+                        .get("paint")
+                        .and_then(|s| s.as_str())
+                        .map(ToOwned::to_owned);
+                    let pos = json_vec3(p.get("pos"));
+                    let rot = json_quat(p.get("rot"));
+                    let vel = json_vec3(p.get("vel"));
+                    let destroyed = p
+                        .get("destroyed")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let on_foot = p.get("on_foot").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let ped_pos = json_vec3(p.get("ped_pos"));
+                    let ped_yaw = p.get("ped_yaw").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let ped_vel = json_vec3(p.get("ped_vel"));
+                    let ped_grounded = p
+                        .get("ped_grounded")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(true);
+                    sim.session.remote_smoothing_enabled = true;
+                    sim.session.upsert_remote_peer_state(
+                        pid,
+                        name,
+                        team,
+                        vehicle.clone(),
+                        paint,
+                        pos,
+                        rot,
+                        vel,
+                        destroyed,
+                        on_foot,
+                        ped_pos,
+                        ped_yaw,
+                        ped_vel,
+                        ped_grounded,
+                    );
+                    let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                }
+            }
+        }
+        "peer_damaged" => {
+            if let Some(sim) = active_sim {
+                let from = v.get("from_peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let target = v
+                    .get("target_peer_id")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as u32;
+                let amount = v.get("amount").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                let wcls = v.get("weapon_class").and_then(|s| s.as_str()).unwrap_or("");
+                if Some(target) == net.local_peer_id {
+                    sim.session.apply_remote_damage(from, amount, Some(wcls));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_lobby_peer(p: &serde_json::Value) -> LobbyPeerInfo {
+    LobbyPeerInfo {
+        peer_id: p.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        name: p
+            .get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Driver")
+            .to_string(),
+        team: p.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        vehicle: p
+            .get("vehicle")
+            .and_then(|s| s.as_str())
+            .unwrap_or("litstock.vdf")
+            .to_string(),
+        ready: p.get("ready").and_then(|b| b.as_bool()).unwrap_or(false),
+        ping_ms: p.get("ping_ms").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+    }
+}
+
+fn json_vec3(v: Option<&serde_json::Value>) -> Vec3 {
+    let Some(arr) = v.and_then(|a| a.as_array()) else {
+        return Vec3::ZERO;
+    };
+    Vec3::new(
+        arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        arr.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        arr.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+    )
+}
+
+fn json_quat(v: Option<&serde_json::Value>) -> Quat {
+    let Some(arr) = v.and_then(|a| a.as_array()) else {
+        return Quat::IDENTITY;
+    };
+    Quat::from_xyzw(
+        arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        arr.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        arr.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        arr.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+    )
+    .normalize()
+}

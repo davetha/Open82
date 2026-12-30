@@ -3223,8 +3223,19 @@ fn integrate_vehicle(
         let hub_world = v.position + v.rotation * mount_local;
         let full_droop_probe = hub_world - up_world * (r_wheel + rest_droop);
         let tire_base = hub_world - up_world * r_wheel;
-        let (contact, surface) = world
+        let (mut contact, surface) = world
             .wheel_contact_with_surface(tire_base + up_world * max_up_travel, full_droop_probe);
+        if !contact.on_driveable_prop
+            && v.prev_wheel_on_prop[i]
+            && let Some((seam_y, seam_n)) =
+                world.sample_driveable_seam(full_droop_probe, full_droop_probe.y + 1.50)
+            && seam_y > contact.height
+        {
+            contact.height = seam_y;
+            contact.normal = seam_n;
+            contact.on_driveable_prop = true;
+            contact.damage_per_sec = 0.0;
+        }
         // The DLL samples WHRF before testing compression (0x100cc4c6).
         // Its material can change with only the other wheels supporting us.
         if i == 1 {
@@ -3720,22 +3731,33 @@ fn integrate_vehicle(
     // The recovery ray may only include decks crossed from above. On an
     // ascent (or a short descent), only terrain can require deep recovery.
     const MAX_DEPTH: f32 = 1.15;
-    let floor = if previous_position.y - v.position.y > MAX_DEPTH && v.velocity.y < 0.0 {
-        world
-            .sample_ground_below(v.position, previous_position.y)
-            .height
+    let terrain_y = world
+        .terrain
+        .sample_height(v.position.x, v.position.z)
+        .unwrap_or_default();
+    let mut crossed_deck = false;
+    let floor = if v.velocity.y < 0.0 && previous_position.y > v.position.y {
+        let swept = world.sample_ground_below(v.position, previous_position.y + 0.35);
+        if swept.on_driveable_prop && previous_position.y >= swept.height - 0.35 {
+            crossed_deck = true;
+            swept.height.max(terrain_y)
+        } else if previous_position.y - v.position.y > MAX_DEPTH {
+            swept.height.max(terrain_y)
+        } else {
+            terrain_y
+        }
     } else {
-        world
-            .terrain
-            .sample_height(v.position.x, v.position.z)
-            .unwrap_or_default()
+        terrain_y
     };
     #[cfg(test)]
     {
         v.contact_sample.uncorrected_depth = floor - v.position.y;
     }
     let recovery_height = floor - 0.25;
-    if !was_grounded
+    if crossed_deck && v.position.y < recovery_height {
+        v.position.y = recovery_height;
+        v.velocity.y = v.velocity.y.max(0.0);
+    } else if !was_grounded
         && bottomed_out_wheels == 4
         && previous_position.y >= recovery_height
         && v.position.y < recovery_height
@@ -6187,6 +6209,76 @@ mod tests {
                 assert_eq!(v.armor, armor);
             }
         }
+    }
+
+    #[test]
+    fn wave162_bridge_deck_drop_and_span_seam_never_tunnel() {
+        let mut world = audit_world();
+        let y = 20.0;
+        let tri = crate::mission::wave66::triangle;
+        let span1 = vec![
+            tri(
+                Vec3::new(6., y, 2.0),
+                Vec3::new(26., y, 2.0),
+                Vec3::new(26., y, 16.0),
+            ),
+            tri(
+                Vec3::new(6., y, 2.0),
+                Vec3::new(26., y, 16.0),
+                Vec3::new(6., y, 16.0),
+            ),
+        ];
+        let span2 = vec![
+            tri(
+                Vec3::new(6., y, 16.02),
+                Vec3::new(26., y, 16.02),
+                Vec3::new(26., y, 30.0),
+            ),
+            tri(
+                Vec3::new(6., y, 16.02),
+                Vec3::new(26., y, 30.0),
+                Vec3::new(6., y, 30.0),
+            ),
+        ];
+        world.mesh_colliders.push(
+            crate::world::make_mesh_collider(None, "bridge1".into(), true, span1, vec![]).unwrap(),
+        );
+        world.mesh_colliders.push(
+            crate::world::make_mesh_collider(None, "bridge2".into(), true, span2, vec![]).unwrap(),
+        );
+
+        let mut v = VehicleState::spawn(
+            1,
+            1,
+            "BridgeTest",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::new(16.0, y + 1.2, 5.0),
+            Quat::IDENTITY,
+        );
+        v.velocity = Vec3::new(0.0, -15.0, 16.0);
+        let inp = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..80 {
+            step_vehicle(&mut v, inp, &world, 1.0 / 60.0);
+            if v.position.z > 26.0 {
+                break;
+            }
+            assert!(
+                v.position.y > y - 0.5,
+                "vehicle fell through bridge deck at z={} y={}",
+                v.position.z,
+                v.position.y
+            );
+        }
+        assert!(
+            v.position.z > 20.0,
+            "vehicle should cross bridge seam to span 2 (z={})",
+            v.position.z
+        );
     }
 }
 

@@ -1,0 +1,538 @@
+use std::path::PathBuf;
+
+use bevy::prelude::*;
+use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
+use i82_sim::catalog::{ArenaInfo, GarageCatalog};
+use i82_sim::modes::GameMode;
+
+use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellScreen {
+    #[default]
+    Main,
+    Trip,
+    Training,
+    InstantAction,
+    Multiplayer,
+    HostMp,
+    Garage,
+    Chassis,
+    Repaint,
+    LostFeatures,
+    Options,
+    Credits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFieldId {
+    PlayerName,
+    ServerUrl,
+    HostRoomName,
+    HostRoomDesc,
+    ChatInput,
+    CheatCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsPreset {
+    Classic1999,
+    EnhancedV4,
+    PhotorealV5,
+}
+
+impl GraphicsPreset {
+    pub fn from_config(cfg: &I82RenderConfig) -> Self {
+        if cfg.realism.bits() != 0 {
+            Self::PhotorealV5
+        } else if cfg.enhanced_lighting
+            || cfg.texture_upscale_2x
+            || cfg.raytraced_bake
+            || cfg.mesh_subdivision
+        {
+            Self::EnhancedV4
+        } else {
+            Self::Classic1999
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic1999 => "Classic 1999 (1:1 Default)",
+            Self::EnhancedV4 => "Enhanced Graphics v4",
+            Self::PhotorealV5 => "Enhanced Graphics v5 (Photoreal)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Classic1999 => "1999",
+            Self::EnhancedV4 => "V4",
+            Self::PhotorealV5 => "V5",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Classic1999 => Self::EnhancedV4,
+            Self::EnhancedV4 => Self::PhotorealV5,
+            Self::PhotorealV5 => Self::Classic1999,
+        }
+    }
+
+    pub fn apply(self, cfg: &mut I82RenderConfig) {
+        match self {
+            Self::Classic1999 => {
+                cfg.authentic_1999_fog = true;
+                cfg.texture_upscale_2x = false;
+                cfg.anisotropic_filtering = false;
+                cfg.enhanced_lighting = false;
+                cfg.raytraced_bake = false;
+                cfg.mesh_subdivision = false;
+                cfg.ultra_post_fx = false;
+                cfg.realism = RealismOptions::default();
+            }
+            Self::EnhancedV4 => {
+                cfg.authentic_1999_fog = false;
+                cfg.texture_upscale_2x = true;
+                cfg.anisotropic_filtering = true;
+                cfg.enhanced_lighting = true;
+                cfg.raytraced_bake = true;
+                cfg.mesh_subdivision = true;
+                cfg.realism = RealismOptions::default();
+            }
+            Self::PhotorealV5 => {
+                cfg.authentic_1999_fog = false;
+                cfg.texture_upscale_2x = true;
+                cfg.anisotropic_filtering = true;
+                cfg.enhanced_lighting = true;
+                cfg.raytraced_bake = true;
+                cfg.mesh_subdivision = true;
+                cfg.realism = RealismOptions::photoreal();
+            }
+        }
+    }
+}
+
+pub const ALL_GAME_MODES: &[GameMode] = &[
+    GameMode::KillFest,
+    GameMode::CaptureTheTrout,
+    GameMode::HotPotato,
+    GameMode::Scored,
+    GameMode::Race,
+];
+
+pub const STOCK_MP_ARENAS: &[(&str, &str)] = &[
+    ("m10", "Circle of Death"),
+    ("m05", "Vegas, Baby"),
+    ("m03", "Mall Brawl"),
+    ("m01", "Area 49 Brawl"),
+    ("m02", "Country Club"),
+    ("m04", "Urban Riverbed"),
+    ("m06", "Circus Brawl"),
+    ("m07", "Construction Site"),
+    ("m08", "Rank's Pit"),
+    ("m09", "Action Sewers"),
+    ("m11", "3 the Hard Way"),
+    ("m12", "Area 49 Surface"),
+    ("m13", "On High"),
+    ("m14", "Action Mall"),
+    ("m15", "Action Construction"),
+];
+
+pub const KEYBIND_LABELS: &[(&str, &str)] = &[
+    ("accelerate", "Accelerate"),
+    ("brake", "Brake / Reverse"),
+    ("steer_left", "Steer Left"),
+    ("steer_right", "Steer Right"),
+    ("handbrake", "Handbrake"),
+    ("fire", "Fire Weapon"),
+    ("use_special", "Use Special"),
+    ("cycle_weapon", "Next Weapon"),
+    ("cycle_special", "Next Special"),
+    ("group_weapons", "Group All Weapons"),
+    ("target_enemy", "Target Enemy"),
+    ("target_friendly", "Target Friendly"),
+    ("handgun", "Fire Handgun"),
+    ("horn", "Horn"),
+    ("exit_enter", "Exit / Enter Vehicle"),
+    ("map", "Toggle Radar Map"),
+    ("start_engine", "Ignition On/Off"),
+    ("headlights", "Headlights"),
+    ("poetry", "Play Taurus Poetry"),
+    ("respawn", "Respawn"),
+    ("mute_audio", "Mute Audio"),
+    ("ped_roll_left", "Ped Roll Left"),
+    ("ped_roll_right", "Ped Roll Right"),
+    ("hp1", "Weapon Slot 1"),
+    ("hp2", "Weapon Slot 2"),
+    ("hp3", "Weapon Slot 3"),
+    ("hp4", "Weapon Slot 4"),
+    ("hp5", "Weapon Slot 5"),
+    ("hp6", "Weapon Slot 6"),
+    ("sp1", "Special Slot 1"),
+    ("sp2", "Special Slot 2"),
+    ("sp3", "Special Slot 3"),
+    ("sp4", "Special Slot 4"),
+    ("sp5", "Special Slot 5"),
+    ("view_interior", "Interior View"),
+    ("view_chase", "Chase View"),
+    ("view_target", "Target View"),
+    ("view_cinematic", "Cinematic View"),
+    ("look_left", "Look Left"),
+    ("look_right", "Look Right"),
+    ("look_back", "Look Back"),
+    ("show_scores", "Scoreboard"),
+];
+
+pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
+    match id {
+        "accelerate" => kb.accelerate,
+        "brake" => kb.brake,
+        "steer_left" => kb.steer_left,
+        "steer_right" => kb.steer_right,
+        "handbrake" => kb.handbrake,
+        "fire" => kb.fire,
+        "use_special" => kb.use_special,
+        "cycle_weapon" => kb.cycle_weapon,
+        "cycle_special" => kb.cycle_special,
+        "group_weapons" => kb.group_weapons,
+        "target_enemy" => kb.target_enemy,
+        "target_friendly" => kb.target_friendly,
+        "handgun" => kb.handgun,
+        "horn" => kb.horn,
+        "exit_enter" => kb.exit_enter,
+        "map" => kb.map,
+        "start_engine" => kb.start_engine,
+        "headlights" => kb.headlights,
+        "poetry" => kb.poetry,
+        "respawn" => kb.respawn,
+        "mute_audio" => kb.mute_audio,
+        "ped_roll_left" => kb.ped_roll_left,
+        "ped_roll_right" => kb.ped_roll_right,
+        "hp1" => kb.hardpoints[0],
+        "hp2" => kb.hardpoints[1],
+        "hp3" => kb.hardpoints[2],
+        "hp4" => kb.hardpoints[3],
+        "hp5" => kb.hardpoints[4],
+        "hp6" => kb.hardpoints[5],
+        "sp1" => kb.specials[0],
+        "sp2" => kb.specials[1],
+        "sp3" => kb.specials[2],
+        "sp4" => kb.specials[3],
+        "sp5" => kb.specials[4],
+        "view_interior" => kb.view_interior,
+        "view_chase" => kb.view_chase,
+        "view_target" => kb.view_target,
+        "view_cinematic" => kb.view_cinematic,
+        "look_left" => kb.look_left,
+        "look_right" => kb.look_right,
+        "look_back" => kb.look_back,
+        "show_scores" => kb.show_scores,
+        _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
+    }
+}
+
+pub fn set_keybind(kb: &mut KeyBindings, id: &str, code: KeyCode) {
+    match id {
+        "accelerate" => kb.accelerate = code,
+        "brake" => kb.brake = code,
+        "steer_left" => kb.steer_left = code,
+        "steer_right" => kb.steer_right = code,
+        "handbrake" => kb.handbrake = code,
+        "fire" => kb.fire = code,
+        "use_special" => kb.use_special = code,
+        "cycle_weapon" => kb.cycle_weapon = code,
+        "cycle_special" => kb.cycle_special = code,
+        "group_weapons" => kb.group_weapons = code,
+        "target_enemy" => kb.target_enemy = code,
+        "target_friendly" => kb.target_friendly = code,
+        "handgun" => kb.handgun = code,
+        "horn" => kb.horn = code,
+        "exit_enter" => kb.exit_enter = code,
+        "map" => kb.map = code,
+        "start_engine" => kb.start_engine = code,
+        "headlights" => kb.headlights = code,
+        "poetry" => kb.poetry = code,
+        "respawn" => kb.respawn = code,
+        "mute_audio" => kb.mute_audio = code,
+        "ped_roll_left" => kb.ped_roll_left = code,
+        "ped_roll_right" => kb.ped_roll_right = code,
+        "hp1" => kb.hardpoints[0] = code,
+        "hp2" => kb.hardpoints[1] = code,
+        "hp3" => kb.hardpoints[2] = code,
+        "hp4" => kb.hardpoints[3] = code,
+        "hp5" => kb.hardpoints[4] = code,
+        "hp6" => kb.hardpoints[5] = code,
+        "sp1" => kb.specials[0] = code,
+        "sp2" => kb.specials[1] = code,
+        "sp3" => kb.specials[2] = code,
+        "sp4" => kb.specials[3] = code,
+        "sp5" => kb.specials[4] = code,
+        "view_interior" => kb.view_interior = code,
+        "view_chase" => kb.view_chase = code,
+        "view_target" => kb.view_target = code,
+        "view_cinematic" => kb.view_cinematic = code,
+        "look_left" => kb.look_left = code,
+        "look_right" => kb.look_right = code,
+        "look_back" => kb.look_back = code,
+        "show_scores" => kb.show_scores = code,
+        _ => {}
+    }
+}
+
+#[derive(Resource, Default, Clone)]
+pub struct ShellCatalogRes {
+    pub garage: GarageCatalog,
+    pub arenas: Vec<ArenaInfo>,
+    pub lost_audio_clips: Vec<String>,
+    pub loaded: bool,
+}
+
+#[derive(Resource, Debug, Clone)]
+pub struct ShellState {
+    pub open: bool,
+    pub has_launched_game: bool,
+    pub screen: ShellScreen,
+    pub active_level: String,
+    pub active_mode: GameMode,
+    pub player_name: String,
+    pub ia_arena_idx: usize,
+    pub ia_mode_idx: usize,
+    pub ia_vehicle_idx: usize,
+    pub ia_bots: usize,
+    pub ia_skill: u8,
+    pub ia_time_limit_min: u32,
+    pub ia_condition_limit: u32,
+    pub ia_custom_roster: Vec<CustomBotConfig>,
+    pub ia_use_custom_roster: bool,
+    pub host_room_name: String,
+    pub host_room_desc: String,
+    pub host_arena_idx: usize,
+    pub host_mode_idx: usize,
+    pub host_max_players: usize,
+    pub host_ai_bots: u8,
+    pub host_ai_skill: u8,
+    pub host_time_limit_min: u32,
+    pub host_condition_limit: u32,
+    pub host_sync_launch: bool,
+    pub chat_input: String,
+    pub cheat_input: String,
+    pub focused_field: Option<TextFieldId>,
+    pub rebinding_key: Option<&'static str>,
+    pub options_tab: u8,
+    pub lost_features: bool,
+    pub lost_audio_page: usize,
+    pub keybind_page: usize,
+    pub garage: GarageEditorState,
+    pub keybindings: KeyBindings,
+    pub status_message: Option<String>,
+    pub game_dir: Option<PathBuf>,
+    pub dirty: bool,
+}
+
+impl ShellState {
+    pub fn new(
+        start_in_menu: bool,
+        initial_level: String,
+        initial_mode: GameMode,
+        game_dir: Option<PathBuf>,
+        keybindings: KeyBindings,
+    ) -> Self {
+        Self {
+            open: start_in_menu,
+            has_launched_game: !start_in_menu,
+            screen: ShellScreen::Main,
+            active_level: initial_level,
+            active_mode: initial_mode,
+            player_name: "Taurus".to_string(),
+            ia_arena_idx: 0,
+            ia_mode_idx: 0,
+            ia_vehicle_idx: 0,
+            ia_bots: 3,
+            ia_skill: 1,
+            ia_time_limit_min: 0,
+            ia_condition_limit: 0,
+            ia_custom_roster: vec![
+                CustomBotConfig {
+                    name: "Skeeter".into(),
+                    vdf_file: "vanstock.vdf".into(),
+                    team: 0,
+                    aggression: 2,
+                },
+                CustomBotConfig {
+                    name: "Groove".into(),
+                    vdf_file: "fiasport.vdf".into(),
+                    team: 0,
+                    aggression: 3,
+                },
+                CustomBotConfig {
+                    name: "Creeper".into(),
+                    vdf_file: "shvstock.vdf".into(),
+                    team: 0,
+                    aggression: 4,
+                },
+            ],
+            ia_use_custom_roster: false,
+            host_room_name: "Open82 Arena".to_string(),
+            host_room_desc: "Cross-play Desktop & Web room".to_string(),
+            host_arena_idx: 0,
+            host_mode_idx: 1,
+            host_max_players: 8,
+            host_ai_bots: 3,
+            host_ai_skill: 1,
+            host_time_limit_min: 10,
+            host_condition_limit: 0,
+            host_sync_launch: false,
+            chat_input: String::new(),
+            cheat_input: String::new(),
+            focused_field: None,
+            rebinding_key: None,
+            options_tab: 0,
+            lost_features: false,
+            lost_audio_page: 0,
+            keybind_page: 0,
+            garage: GarageEditorState::default(),
+            keybindings,
+            status_message: None,
+            game_dir,
+            dirty: true,
+        }
+    }
+
+    pub fn available_arenas(&self, catalog: &ShellCatalogRes) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = if !catalog.arenas.is_empty() {
+            catalog
+                .arenas
+                .iter()
+                .filter(|a| self.lost_features || !a.id.eq_ignore_ascii_case("m07a"))
+                .map(|a| {
+                    let lbl = if a.description.trim().is_empty() {
+                        a.id.clone()
+                    } else {
+                        format!("{} - {}", a.id, a.description.trim())
+                    };
+                    (a.id.clone(), lbl)
+                })
+                .collect()
+        } else {
+            STOCK_MP_ARENAS
+                .iter()
+                .map(|(id, desc)| ((*id).to_string(), format!("{id} - {desc}")))
+                .collect()
+        };
+        if self.lost_features && !out.iter().any(|(id, _)| id.eq_ignore_ascii_case("m07a")) {
+            out.push((
+                "m07a".to_string(),
+                "m07a - Lost Construction (Orphan Vault)".to_string(),
+            ));
+        }
+        out
+    }
+
+    pub fn available_vehicles(
+        &self,
+        catalog: &ShellCatalogRes,
+    ) -> Vec<i82_sim::catalog::VehicleCatalogEntry> {
+        vehicles_with_lost(&catalog.garage, self.lost_features)
+    }
+
+    pub fn current_vehicle(
+        &self,
+        catalog: &ShellCatalogRes,
+    ) -> i82_sim::catalog::VehicleCatalogEntry {
+        let list = self.available_vehicles(catalog);
+        list.iter()
+            .find(|v| v.vdf.eq_ignore_ascii_case(&self.garage.vehicle_vdf))
+            .cloned()
+            .unwrap_or_else(|| list[0].clone())
+    }
+
+    pub fn handle_escape(&mut self) {
+        if self.rebinding_key.is_some() {
+            self.rebinding_key = None;
+            self.dirty = true;
+            return;
+        }
+        if self.focused_field.is_some() {
+            self.focused_field = None;
+            self.dirty = true;
+            return;
+        }
+        if !self.open {
+            self.open = true;
+            self.screen = ShellScreen::Main;
+            self.dirty = true;
+        } else if self.screen != ShellScreen::Main {
+            self.screen = ShellScreen::Main;
+            self.dirty = true;
+        } else if self.has_launched_game {
+            self.open = false;
+            self.dirty = true;
+        }
+    }
+
+    pub fn focused_text_mut<'a>(
+        &'a mut self,
+        server_url: &'a mut String,
+    ) -> Option<&'a mut String> {
+        match self.focused_field? {
+            TextFieldId::PlayerName => Some(&mut self.player_name),
+            TextFieldId::ServerUrl => Some(server_url),
+            TextFieldId::HostRoomName => Some(&mut self.host_room_name),
+            TextFieldId::HostRoomDesc => Some(&mut self.host_room_desc),
+            TextFieldId::ChatInput => Some(&mut self.chat_input),
+            TextFieldId::CheatCode => Some(&mut self.cheat_input),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave162_unified_shell_escape_and_presets() {
+        let mut st = ShellState::new(
+            true,
+            "m10".into(),
+            GameMode::KillFest,
+            None,
+            KeyBindings::default(),
+        );
+        assert!(st.open);
+        assert!(!st.has_launched_game);
+        st.handle_escape();
+        assert!(st.open);
+
+        st.screen = ShellScreen::Garage;
+        st.handle_escape();
+        assert!(st.open);
+        assert_eq!(st.screen, ShellScreen::Main);
+
+        st.has_launched_game = true;
+        st.open = false;
+        st.handle_escape();
+        assert!(st.open);
+        st.handle_escape();
+        assert!(!st.open);
+
+        let mut cfg = I82RenderConfig::default();
+        assert_eq!(
+            GraphicsPreset::from_config(&cfg),
+            GraphicsPreset::Classic1999
+        );
+        GraphicsPreset::PhotorealV5.apply(&mut cfg);
+        assert_eq!(
+            GraphicsPreset::from_config(&cfg),
+            GraphicsPreset::PhotorealV5
+        );
+        assert_ne!(cfg.realism.bits(), 0);
+        GraphicsPreset::Classic1999.apply(&mut cfg);
+        assert!(cfg.authentic_1999_fog);
+        assert_eq!(cfg.realism.bits(), 0);
+    }
+}

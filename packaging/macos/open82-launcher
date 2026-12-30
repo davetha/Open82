@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-exec "$DIR/open82-server" --web-dir "$DIR/../Resources/web" "$@"
+if [ "${1:-}" = "--web" ]; then
+  shift
+  exec "$DIR/open82-server" --web-dir "$DIR/../Resources/web" "$@"
+fi
+exec "$DIR/open82" "$@"

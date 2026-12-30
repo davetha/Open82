@@ -1418,6 +1418,43 @@ impl SimWorld {
         (contact, surface)
     }
 
+    pub(crate) fn sample_driveable_seam(&self, pos: Vec3, max_step_up: f32) -> Option<(f32, Vec3)> {
+        const SEAM_PAD: f32 = 0.04;
+        let mut best_y = f32::NEG_INFINITY;
+        let mut best_n = Vec3::Y;
+        for mc in &self.mesh_colliders {
+            if !mc.active
+                || !mc.is_support
+                || mc.floor_tris.is_empty()
+                || pos.x < mc.min_x - SEAM_PAD
+                || pos.x > mc.max_x + SEAM_PAD
+                || pos.z < mc.min_z - SEAM_PAD
+                || pos.z > mc.max_z + SEAM_PAD
+                || max_step_up < mc.min_y
+            {
+                continue;
+            }
+            for tri in &mc.floor_tris {
+                if pos.x < tri.min_x - SEAM_PAD
+                    || pos.x > tri.max_x + SEAM_PAD
+                    || pos.z < tri.min_z - SEAM_PAD
+                    || pos.z > tri.max_z + SEAM_PAD
+                    || tri.max_y < best_y
+                {
+                    continue;
+                }
+                if let Some(h) = tri_height_at_xz_padded(tri, pos.x, pos.z)
+                    && h <= max_step_up
+                    && h > best_y
+                {
+                    best_y = h;
+                    best_n = tri.normal;
+                }
+            }
+        }
+        best_y.is_finite().then_some((best_y, best_n))
+    }
+
     pub(crate) fn sample_ground_below(&self, pos: Vec3, max_step_up: f32) -> GroundContact {
         self.ground_in(pos, max_step_up, self.mesh_colliders.iter())
             .0
@@ -2848,6 +2885,36 @@ fn tri_height_at_xz(tri: &MeshTri, x: f32, z: f32) -> Option<f32> {
     let v = (dot00 * dot12 - dot01 * dot02) * inv;
     if u >= -0.001 && v >= -0.001 && (u + v) <= 1.001 {
         Some(tri.a.y + u * (tri.c.y - tri.a.y) + v * (tri.b.y - tri.a.y))
+    } else {
+        None
+    }
+}
+
+fn tri_height_at_xz_padded(tri: &MeshTri, x: f32, z: f32) -> Option<f32> {
+    let v0x = tri.c.x - tri.a.x;
+    let v0z = tri.c.z - tri.a.z;
+    let v1x = tri.b.x - tri.a.x;
+    let v1z = tri.b.z - tri.a.z;
+    let v2x = x - tri.a.x;
+    let v2z = z - tri.a.z;
+
+    let dot00 = v0x * v0x + v0z * v0z;
+    let dot01 = v0x * v1x + v0z * v1z;
+    let dot02 = v0x * v2x + v0z * v2z;
+    let dot11 = v1x * v1x + v1z * v1z;
+    let dot12 = v1x * v2x + v1z * v2z;
+
+    let denom = dot00 * dot11 - dot01 * dot01;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    let u = (dot11 * dot02 - dot01 * dot12) * inv;
+    let v = (dot00 * dot12 - dot01 * dot02) * inv;
+    if u >= -0.01 && v >= -0.01 && (u + v) <= 1.01 {
+        let cu = u.clamp(0.0, 1.0);
+        let cv = v.clamp(0.0, 1.0 - cu);
+        Some(tri.a.y + cu * (tri.c.y - tri.a.y) + cv * (tri.b.y - tri.a.y))
     } else {
         None
     }

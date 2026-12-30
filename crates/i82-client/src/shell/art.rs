@@ -1,0 +1,167 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use i82_formats::image_fmt::decode_texture_by_ext;
+use i82_vfs::VfsProvider;
+
+type DecodedSpriteQueue = Arc<Mutex<VecDeque<(String, u32, u32, Vec<u8>)>>>;
+
+#[derive(Resource)]
+pub struct ShellArtCache {
+    pub handles: HashMap<String, Handle<Image>>,
+    requested_http: HashSet<String>,
+    pending_decoded: DecodedSpriteQueue,
+    pub base_url: String,
+    pub loaded_any_new: bool,
+}
+
+impl ShellArtCache {
+    pub fn new(base_url: String) -> Self {
+        Self {
+            handles: HashMap::new(),
+            requested_http: HashSet::new(),
+            pending_decoded: Arc::new(Mutex::new(VecDeque::new())),
+            base_url,
+            loaded_any_new: false,
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Handle<Image>> {
+        self.handles.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    pub fn ensure(
+        &mut self,
+        name: &str,
+        vfs: &dyn VfsProvider,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(h) = self.handles.get(&key) {
+            return Some(h.clone());
+        }
+        if let Ok(bytes) = vfs.read_bytes(&key)
+            && let Ok(dec) = decode_texture_by_ext(&key, &bytes)
+        {
+            let h = insert_rgba_image(images, dec.width, dec.height, dec.rgba8);
+            self.handles.insert(key, h.clone());
+            return Some(h);
+        }
+        if !self.requested_http.contains(&key) && !self.base_url.is_empty() {
+            self.requested_http.insert(key.clone());
+            let base = self.base_url.trim_end_matches('/');
+            let url = format!("{base}/assets/ui/{key}");
+            let queue = self.pending_decoded.clone();
+            let req = ehttp::Request::get(url);
+            let key_clone = key.clone();
+            ehttp::fetch(req, move |res| {
+                if let Ok(resp) = res
+                    && resp.ok
+                    && let Ok(dec) = decode_texture_by_ext("sprite.png", &resp.bytes)
+                {
+                    queue
+                        .lock()
+                        .unwrap()
+                        .push_back((key_clone, dec.width, dec.height, dec.rgba8));
+                }
+            });
+        }
+        None
+    }
+
+    pub fn preload_core(&mut self, vfs: &dyn VfsProvider, images: &mut Assets<Image>) {
+        for name in [
+            "smannbg.rim",
+            "smannwn.rim",
+            "smanstu2.rim",
+            "socredit.rim",
+            "siaaibg2.rim",
+            "svcwbg01.rim",
+            "smplbybg.rim",
+            "sopwnbg1.rim",
+            "sgvcrp01.rim",
+            "stropbg1.rim",
+            "smannn11.rim",
+            "smannn12.rim",
+            "smannn13.rim",
+            "ssbnm11.rim",
+            "ssbnm12.rim",
+            "ssbnm13.rim",
+            "sgbnrd11.rim",
+            "sgbnrd12.rim",
+            "sgbnrd13.rim",
+            "sgbnor11.rim",
+            "sgbnor12.rim",
+            "sgbnor13.rim",
+            "sgbnbl11.rim",
+            "sgbnbl12.rim",
+            "sgbnbl13.rim",
+            "sgbngr11.rim",
+            "sgbngr12.rim",
+            "sgbngr13.rim",
+            "litsnap.rim",
+            "fiasnap.rim",
+            "vansnap.rim",
+            "bussnap.rim",
+            "delsnap.rim",
+            "persnap.rim",
+            "cftbik01.rim",
+            "sgrlgbm1.rim",
+            "sgrlghd1.rim",
+            "sgrlgrf1.rim",
+            "sgrlgtr1.rim",
+            "sgrmdbm1.rim",
+            "sgrmdhd1.rim",
+            "sgrmdrf1.rim",
+            "sgrsmbm1.rim",
+            "sgrsmhd1.rim",
+            "sgrsmrf1.rim",
+            "sgrtkbm1.rim",
+            "sgrtkhd1.rim",
+            "sgrtkrf1.rim",
+            "sgrtktr1.rim",
+        ] {
+            let _ = self.ensure(name, vfs, images);
+        }
+    }
+
+    pub fn poll_async_uploads(&mut self, images: &mut Assets<Image>) -> bool {
+        let items: Vec<(String, u32, u32, Vec<u8>)> =
+            self.pending_decoded.lock().unwrap().drain(..).collect();
+        if items.is_empty() {
+            return false;
+        }
+        for (key, w, h, rgba) in items {
+            let handle = insert_rgba_image(images, w, h, rgba);
+            self.handles.insert(key, handle);
+        }
+        self.loaded_any_new = true;
+        true
+    }
+}
+
+fn insert_rgba_image(
+    images: &mut Assets<Image>,
+    width: u32,
+    height: u32,
+    rgba8: Vec<u8>,
+) -> Handle<Image> {
+    let img = Image::new(
+        Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba8,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    images.add(img)
+}

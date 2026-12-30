@@ -1,4 +1,5 @@
 mod ai;
+pub mod catalog;
 mod cheats;
 mod difficulty;
 mod labels;

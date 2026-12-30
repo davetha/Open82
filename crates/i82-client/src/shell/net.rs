@@ -1,0 +1,578 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use bevy::prelude::*;
+use i82_sim::catalog::{ArenaInfo, GarageCatalog};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomSummaryDto {
+    #[serde(alias = "room")]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub arena: String,
+    pub mode: String,
+    pub players: usize,
+    pub max_players: usize,
+    #[serde(default)]
+    pub ai_bots: u8,
+    #[serde(default)]
+    pub sync_launch: bool,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LobbyPeerInfo {
+    pub peer_id: u32,
+    pub name: String,
+    pub team: i32,
+    pub vehicle: String,
+    pub ready: bool,
+    pub ping_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    RoomsLoaded(Vec<RoomSummaryDto>),
+    RoomsError(String),
+    RoomCreated { room_id: String, name: String },
+    RoomCreateError(String),
+    CatalogLoaded(Box<GarageCatalog>),
+    ArenasLoaded(Vec<ArenaInfo>),
+    WsOpened,
+    WsMessage(String),
+    WsClosed(String),
+}
+
+#[derive(Resource)]
+pub struct ShellNetClient {
+    pub server_base_url: String,
+    events: Arc<Mutex<VecDeque<NetEvent>>>,
+    ws_handle: Option<PlatformWs>,
+    pub ws_connected: bool,
+    pub rooms: Vec<RoomSummaryDto>,
+    pub rooms_loading: bool,
+    pub last_error: Option<String>,
+    pub local_peer_id: Option<u32>,
+    pub host_peer_id: Option<u32>,
+    pub current_room_id: Option<String>,
+    pub current_room_name: String,
+    pub current_arena: String,
+    pub current_mode: String,
+    pub sync_launch: bool,
+    pub local_ready: bool,
+    pub local_team: i32,
+    pub peers: Vec<LobbyPeerInfo>,
+    pub chat_log: Vec<String>,
+    pub state_send_accum: f32,
+    pub ping_accum: f32,
+}
+
+impl ShellNetClient {
+    pub fn new(default_base_url: String) -> Self {
+        Self {
+            server_base_url: default_base_url,
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            ws_handle: None,
+            ws_connected: false,
+            rooms: Vec::new(),
+            rooms_loading: false,
+            last_error: None,
+            local_peer_id: None,
+            host_peer_id: None,
+            current_room_id: None,
+            current_room_name: String::new(),
+            current_arena: "m10".to_string(),
+            current_mode: "ctt".to_string(),
+            sync_launch: false,
+            local_ready: false,
+            local_team: 0,
+            peers: Vec::new(),
+            chat_log: Vec::new(),
+            state_send_accum: 0.0,
+            ping_accum: 0.0,
+        }
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.local_peer_id.is_some() && self.local_peer_id == self.host_peer_id
+    }
+
+    pub fn ws_url(&self) -> String {
+        let base = self.server_base_url.trim().trim_end_matches('/');
+        if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}/ws")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}/ws")
+        } else if base.starts_with("ws://") || base.starts_with("wss://") {
+            if base.ends_with("/ws") {
+                base.to_string()
+            } else {
+                format!("{base}/ws")
+            }
+        } else {
+            format!("ws://{base}/ws")
+        }
+    }
+
+    pub fn http_url(&self, path: &str) -> String {
+        let base = self.server_base_url.trim().trim_end_matches('/');
+        let base = if base.starts_with("http://") || base.starts_with("https://") {
+            base.to_string()
+        } else {
+            format!("http://{base}")
+        };
+        format!("{base}{path}")
+    }
+
+    pub fn fetch_rooms(&mut self) {
+        self.rooms_loading = true;
+        self.last_error = None;
+        let events = self.events.clone();
+        let req = ehttp::Request::get(self.http_url("/api/rooms"));
+        ehttp::fetch(req, move |res| {
+            let mut q = events.lock().unwrap();
+            match res {
+                Ok(resp) if resp.ok => {
+                    match serde_json::from_slice::<Vec<RoomSummaryDto>>(&resp.bytes) {
+                        Ok(list) => q.push_back(NetEvent::RoomsLoaded(list)),
+                        Err(err) => q.push_back(NetEvent::RoomsError(format!("rooms json: {err}"))),
+                    }
+                }
+                Ok(resp) => q.push_back(NetEvent::RoomsError(format!(
+                    "HTTP {}: {}",
+                    resp.status, resp.status_text
+                ))),
+                Err(err) => q.push_back(NetEvent::RoomsError(err)),
+            }
+        });
+    }
+
+    pub fn fetch_remote_catalog(&mut self) {
+        let events = self.events.clone();
+        let req = ehttp::Request::get(self.http_url("/api/garage"));
+        ehttp::fetch(req, move |res| {
+            if let Ok(resp) = res
+                && resp.ok
+                && let Ok(cat) = serde_json::from_slice::<GarageCatalog>(&resp.bytes)
+            {
+                events
+                    .lock()
+                    .unwrap()
+                    .push_back(NetEvent::CatalogLoaded(Box::new(cat)));
+            }
+        });
+        let events2 = self.events.clone();
+        let req2 = ehttp::Request::get(self.http_url("/api/arenas"));
+        ehttp::fetch(req2, move |res| {
+            if let Ok(resp) = res
+                && resp.ok
+                && let Ok(arenas) = serde_json::from_slice::<Vec<ArenaInfo>>(&resp.bytes)
+            {
+                events2
+                    .lock()
+                    .unwrap()
+                    .push_back(NetEvent::ArenasLoaded(arenas));
+            }
+        });
+    }
+
+    pub fn create_room(&mut self, body_json: String) {
+        self.last_error = None;
+        let events = self.events.clone();
+        let mut req = ehttp::Request::post(self.http_url("/api/rooms"), body_json.into_bytes());
+        req.headers.insert("content-type", "application/json");
+        ehttp::fetch(req, move |res| {
+            let mut q = events.lock().unwrap();
+            match res {
+                Ok(resp) if resp.ok => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.bytes) {
+                        let room_id = v
+                            .get("room")
+                            .or_else(|| v.get("id"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("room")
+                            .to_string();
+                        let name = v
+                            .get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or(&room_id)
+                            .to_string();
+                        q.push_back(NetEvent::RoomCreated { room_id, name });
+                    } else {
+                        q.push_back(NetEvent::RoomCreateError("invalid room response".into()));
+                    }
+                }
+                Ok(resp) => {
+                    let body = String::from_utf8_lossy(&resp.bytes);
+                    q.push_back(NetEvent::RoomCreateError(format!(
+                        "HTTP {}: {}",
+                        resp.status,
+                        body.trim()
+                    )));
+                }
+                Err(err) => q.push_back(NetEvent::RoomCreateError(err)),
+            }
+        });
+    }
+
+    pub fn connect_ws(&mut self, join_packet_json: String) {
+        self.disconnect_ws();
+        let url = self.ws_url();
+        let events = self.events.clone();
+        match PlatformWs::connect(&url, join_packet_json, events) {
+            Ok(ws) => {
+                self.ws_handle = Some(ws);
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+            }
+        }
+    }
+
+    pub fn disconnect_ws(&mut self) {
+        if let Some(ws) = self.ws_handle.take() {
+            ws.close();
+        }
+        self.ws_connected = false;
+        self.local_peer_id = None;
+        self.host_peer_id = None;
+        self.current_room_id = None;
+        self.peers.clear();
+        self.local_ready = false;
+    }
+
+    pub fn send_ws_json(&self, text: String) {
+        if let Some(ws) = &self.ws_handle {
+            ws.send(text);
+        }
+    }
+
+    pub fn drain_events(&self) -> Vec<NetEvent> {
+        let mut q = self.events.lock().unwrap();
+        q.drain(..).collect()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PlatformWs {
+    outbound: std::sync::mpsc::Sender<String>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlatformWs {
+    fn connect(
+        url: &str,
+        first_message: String,
+        events: Arc<Mutex<VecDeque<NetEvent>>>,
+    ) -> Result<Self, String> {
+        use std::io::ErrorKind;
+        use std::net::TcpStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let url_owned = url.to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_bg = closed.clone();
+
+        let _ = tx.send(first_message);
+
+        std::thread::Builder::new()
+            .name("open82-ws".to_string())
+            .spawn(move || {
+                let host_port = parse_ws_host_port(&url_owned);
+                let stream = match host_port.and_then(|hp| {
+                    TcpStream::connect(&hp).map_err(|e| format!("TCP connect {hp}: {e}"))
+                }) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        events.lock().unwrap().push_back(NetEvent::WsClosed(err));
+                        return;
+                    }
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let (mut socket, _) = match tungstenite::client::client(url_owned.as_str(), stream)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        events
+                            .lock()
+                            .unwrap()
+                            .push_back(NetEvent::WsClosed(format!("WS handshake: {err}")));
+                        return;
+                    }
+                };
+                events.lock().unwrap().push_back(NetEvent::WsOpened);
+
+                while !closed_bg.load(Ordering::Relaxed) {
+                    while let Ok(msg) = rx.try_recv() {
+                        if let Err(err) = socket.send(tungstenite::Message::Text(msg.into())) {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push_back(NetEvent::WsClosed(format!("WS send: {err}")));
+                            return;
+                        }
+                    }
+                    match socket.read() {
+                        Ok(tungstenite::Message::Text(txt)) => {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push_back(NetEvent::WsMessage(txt.to_string()));
+                        }
+                        Ok(tungstenite::Message::Close(_)) => {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push_back(NetEvent::WsClosed("Disconnected by server".into()));
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(ref io_err))
+                            if matches!(
+                                io_err.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                            ) => {}
+                        Err(err) => {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push_back(NetEvent::WsClosed(format!("WS read: {err}")));
+                            return;
+                        }
+                    }
+                }
+                let _ = socket.close(None);
+            })
+            .map_err(|e| format!("spawn ws thread: {e}"))?;
+
+        Ok(Self {
+            outbound: tx,
+            closed,
+        })
+    }
+
+    fn send(&self, text: String) {
+        let _ = self.outbound.send(text);
+    }
+
+    fn close(self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_ws_host_port(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("ws://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| {
+            "Native WS currently supports ws:// LAN/local servers directly; use ws://host:port"
+                .to_string()
+        })?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("Empty server host".to_string());
+    }
+    if authority.contains(':') {
+        Ok(authority.to_string())
+    } else {
+        Ok(format!("{authority}:80"))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PlatformWs {
+    ws: web_sys::WebSocket,
+    pending: Arc<Mutex<Vec<String>>>,
+    _on_open: wasm_bindgen::closure::Closure<dyn FnMut()>,
+    _on_msg: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::MessageEvent)>,
+    _on_close: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::CloseEvent)>,
+    _on_err: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::ErrorEvent)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+unsafe impl Send for PlatformWs {}
+#[cfg(target_arch = "wasm32")]
+unsafe impl Sync for PlatformWs {}
+
+#[cfg(target_arch = "wasm32")]
+impl PlatformWs {
+    fn connect(
+        url: &str,
+        first_message: String,
+        events: Arc<Mutex<VecDeque<NetEvent>>>,
+    ) -> Result<Self, String> {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::closure::Closure;
+
+        let ws = web_sys::WebSocket::new(url).map_err(|e| format!("{e:?}"))?;
+        let pending = Arc::new(Mutex::new(vec![first_message]));
+
+        let ws_open = ws.clone();
+        let pending_open = pending.clone();
+        let ev_open = events.clone();
+        let on_open = Closure::wrap(Box::new(move || {
+            let queued: Vec<String> = pending_open.lock().unwrap().drain(..).collect();
+            for m in queued {
+                let _ = ws_open.send_with_str(&m);
+            }
+            ev_open.lock().unwrap().push_back(NetEvent::WsOpened);
+        }) as Box<dyn FnMut()>);
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+
+        let ev_msg = events.clone();
+        let on_msg = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
+            if let Some(txt) = e.data().as_string() {
+                ev_msg.lock().unwrap().push_back(NetEvent::WsMessage(txt));
+            }
+        }) as Box<dyn FnMut(web_sys::MessageEvent)>);
+        ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
+
+        let ev_close = events.clone();
+        let on_close = Closure::wrap(Box::new(move |e: web_sys::CloseEvent| {
+            let reason = if e.reason().is_empty() {
+                format!("Closed ({})", e.code())
+            } else {
+                e.reason()
+            };
+            ev_close
+                .lock()
+                .unwrap()
+                .push_back(NetEvent::WsClosed(reason));
+        }) as Box<dyn FnMut(web_sys::CloseEvent)>);
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+
+        let ev_err = events.clone();
+        let on_err = Closure::wrap(Box::new(move |_e: web_sys::ErrorEvent| {
+            ev_err
+                .lock()
+                .unwrap()
+                .push_back(NetEvent::WsClosed("WebSocket error".into()));
+        }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
+        ws.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+
+        Ok(Self {
+            ws,
+            pending,
+            _on_open: on_open,
+            _on_msg: on_msg,
+            _on_close: on_close,
+            _on_err: on_err,
+        })
+    }
+
+    fn send(&self, text: String) {
+        if self.ws.ready_state() == web_sys::WebSocket::OPEN {
+            let _ = self.ws.send_with_str(&text);
+        } else {
+            self.pending.lock().unwrap().push(text);
+        }
+    }
+
+    fn close(self) {
+        let _ = self.ws.close();
+    }
+}
+
+pub fn default_server_base_url() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window()
+            && let Ok(origin) = win.location().origin()
+            && !origin.is_empty()
+            && origin != "null"
+        {
+            return origin;
+        }
+        "http://127.0.0.1:8080".to_string()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("OPEN82_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn launch_local_server_binary(game_dir: Option<&std::path::PathBuf>) -> String {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    if std::net::TcpStream::connect("127.0.0.1:8080").is_ok() {
+        return "Local Open82 server is already running on 127.0.0.1:8080".to_string();
+    }
+    let exe_name = if cfg!(target_os = "windows") {
+        "open82-server.exe"
+    } else {
+        "open82-server"
+    };
+    let dev_name = if cfg!(target_os = "windows") {
+        "i82-server.exe"
+    } else {
+        "i82-server"
+    };
+    let mut candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let web_dir = dir.join("web");
+        let wd = web_dir.is_dir().then_some(web_dir);
+        for name in [exe_name, dev_name] {
+            let p = dir.join(name);
+            if p.is_file() {
+                candidates.push((p, wd.clone()));
+            }
+        }
+    }
+    candidates.push((PathBuf::from(exe_name), None));
+    for (bin, web_dir) in candidates {
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--no-open");
+        if let Some(gd) = game_dir {
+            cmd.arg("--game-dir").arg(gd);
+        }
+        if let Some(wd) = web_dir {
+            cmd.arg("--web-dir").arg(wd);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if cmd.spawn().is_ok() {
+            return format!(
+                "Started local server ({}) on http://127.0.0.1:8080",
+                bin.display()
+            );
+        }
+    }
+    "Could not locate open82-server beside open82.".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave162_net_ws_url_normalization() {
+        let c1 = ShellNetClient::new("http://127.0.0.1:8080".into());
+        assert_eq!(c1.ws_url(), "ws://127.0.0.1:8080/ws");
+        let c2 = ShellNetClient::new("https://open82.example.com/".into());
+        assert_eq!(c2.ws_url(), "wss://open82.example.com/ws");
+        let c3 = ShellNetClient::new("192.168.1.50:8080".into());
+        assert_eq!(c3.ws_url(), "ws://192.168.1.50:8080/ws");
+        assert_eq!(
+            c3.http_url("/api/rooms"),
+            "http://192.168.1.50:8080/api/rooms"
+        );
+    }
+}

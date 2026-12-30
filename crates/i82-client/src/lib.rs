@@ -1,3 +1,5 @@
+pub mod shell;
+
 use std::collections::HashMap;
 #[cfg(any(target_arch = "wasm32", test))]
 use std::collections::HashSet;
@@ -113,6 +115,8 @@ pub struct ClientLaunchConfig {
     pub bots_enabled: bool,
     pub render_config: I82RenderConfig,
     pub window_size: (u32, u32),
+    pub start_in_menu: bool,
+    pub resolved_game_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ClientLaunchConfig {
@@ -131,6 +135,8 @@ impl Default for ClientLaunchConfig {
                 ..default()
             },
             window_size: (1280, 720),
+            start_in_menu: false,
+            resolved_game_dir: None,
         }
     }
 }
@@ -147,6 +153,16 @@ pub struct LaunchConfigRes(pub ClientLaunchConfig);
 #[derive(Resource, Default)]
 pub struct PendingSceneReload {
     pub next_level: Option<String>,
+    pub next_mode: Option<GameMode>,
+    pub next_vehicle_vdf: Option<String>,
+    pub next_custom_vdf: Option<String>,
+    pub clear_custom_vdf: bool,
+    pub next_solo_bots: Option<usize>,
+    pub next_ai_skill: Option<u8>,
+    pub next_time_limit_min: Option<u32>,
+    pub next_condition_limit: Option<u32>,
+    pub next_custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
+    pub clear_custom_ai_roster: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -3221,6 +3237,20 @@ pub fn setup_initial_scene(
                 &mut clear_color,
             );
             (p, t, f, s, None, None)
+        } else if launch.0.start_in_menu {
+            clear_color.0 = Color::srgb(0.02, 0.04, 0.08);
+            (
+                Vec3::new(0.0, 20.0, 40.0),
+                Vec3::ZERO,
+                None,
+                LoadedArenaSummary {
+                    level_name: launch.0.level.clone(),
+                    description: "DynaDyne 8200 Main Menu".to_string(),
+                    ..default()
+                },
+                None,
+                None,
+            )
         } else {
             match spawn_playable_arena(
                 &mut commands,
@@ -3827,11 +3857,15 @@ pub fn step_simulation_system(
             ),
         >,
     ),
-    (hud_state, hud_opts): (
+    (hud_state, hud_opts, shell_state): (
         Option<ResMut<HudState>>,
         Option<Res<i82_ui::HudDisplayOptions>>,
+        Option<Res<crate::shell::state::ShellState>>,
     ),
 ) {
+    if shell_state.as_deref().is_some_and(|s| s.open) {
+        return;
+    }
     let Some(mut sim_res) = active_sim else {
         return;
     };
@@ -10955,6 +10989,7 @@ pub fn sync_sky_to_camera(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_viewer_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     mut render_cfg: ResMut<I82RenderConfig>,
@@ -10962,8 +10997,12 @@ pub fn handle_viewer_hotkeys(
     summary: Option<Res<LoadedArenaSummary>>,
     vfs: Res<ActiveVfs>,
     haze: Option<Res<AerialHaze>>,
+    shell_state: Option<Res<crate::shell::state::ShellState>>,
     mut fog_q: Query<&mut DistanceFog, With<FlyCamera>>,
 ) {
+    if shell_state.as_deref().is_some_and(|s| s.open) {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyF) {
         render_cfg.authentic_1999_fog = !render_cfg.authentic_1999_fog;
         if let Some(sum) = &summary
@@ -11016,18 +11055,18 @@ pub fn process_pending_reload(
     // M1: preserve MP identity, team, match options, custom VDF, and vehicle across arena reloads/rematches!
     let (
         preserved_cam,
-        preserved_mode,
+        mut preserved_mode,
         preserved_mp,
         preserved_peer_id,
         preserved_team,
-        preserved_time_limit,
-        preserved_condition_limit,
+        mut preserved_time_limit,
+        mut preserved_condition_limit,
         preserved_team_count,
         preserved_potato_sec,
-        preserved_ai_skill,
-        preserved_solo_bots,
-        preserved_custom_vdf,
-        preserved_vehicle_vdf,
+        mut preserved_ai_skill,
+        mut preserved_solo_bots,
+        mut preserved_custom_vdf,
+        mut preserved_vehicle_vdf,
     ) = active_sim
         .as_ref()
         .map(|s| {
@@ -11086,9 +11125,41 @@ pub fn process_pending_reload(
             )
         });
 
-    let preserved_custom_roster = active_sim
+    let mut preserved_custom_roster = active_sim
         .as_ref()
         .and_then(|s| s.persisted_custom_ai_roster.clone());
+    if let Some(m) = pending.next_mode.take() {
+        preserved_mode = m;
+    }
+    if let Some(v) = pending.next_vehicle_vdf.take() {
+        preserved_vehicle_vdf = Some(v);
+    }
+    if pending.clear_custom_vdf {
+        pending.clear_custom_vdf = false;
+        preserved_custom_vdf = None;
+    }
+    if let Some(cv) = pending.next_custom_vdf.take() {
+        preserved_custom_vdf = Some(cv);
+    }
+    if let Some(bots) = pending.next_solo_bots.take() {
+        preserved_solo_bots = Some(bots);
+    }
+    if let Some(sk) = pending.next_ai_skill.take() {
+        preserved_ai_skill = sk;
+    }
+    if let Some(tl) = pending.next_time_limit_min.take() {
+        preserved_time_limit = tl;
+    }
+    if let Some(cl) = pending.next_condition_limit.take() {
+        preserved_condition_limit = cl;
+    }
+    if pending.clear_custom_ai_roster {
+        pending.clear_custom_ai_roster = false;
+        preserved_custom_roster = None;
+    }
+    if let Some(roster) = pending.next_custom_ai_roster.take() {
+        preserved_custom_roster = Some(roster);
+    }
     let preserved_keybindings = active_sim
         .as_ref()
         .map(|s| s.keybindings.clone())
@@ -11277,7 +11348,7 @@ pub fn process_pending_reload(
 }
 
 #[derive(Resource, Default)]
-struct RearViewMirrorEnabled(bool);
+pub struct RearViewMirrorEnabled(pub bool);
 
 struct RearViewMirrorPlugin;
 
@@ -11858,6 +11929,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         DrivingHudPlugin,
         RearViewMirrorPlugin,
         PlanarWaterReflectionPlugin,
+        crate::shell::DynaDyneShellPlugin,
     ));
     #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
     if hw_rt {
@@ -12172,6 +12244,87 @@ mod wasm_entry {
     static WASM_OUTBOUND_MP: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_AUDIO_STATE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_AUDIO_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static WASM_SHELL_HOST_ACTIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static WASM_SHELL_MENU_OPEN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(true);
+    static WASM_OPEN_MENU_REQUEST: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static WASM_REFRESH_CATALOG_REQUEST: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn request_level_switch(level: &str) {
+        if let Some(lock) = WASM_NEXT_LEVEL.get() {
+            *lock.lock().unwrap() = Some(level.to_string());
+        }
+    }
+
+    pub(crate) fn request_host_action(action: &str) {
+        if let Some(q) = WASM_SHELL_HOST_ACTIONS.get() {
+            q.lock().unwrap().push(action.to_string());
+        }
+    }
+
+    #[wasm_bindgen]
+    pub fn drain_shell_host_actions() -> String {
+        let Some(q) = WASM_SHELL_HOST_ACTIONS.get() else {
+            return "[]".to_string();
+        };
+        let list: Vec<String> = q.lock().unwrap().drain(..).collect();
+        serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    #[wasm_bindgen]
+    pub fn is_shell_menu_open() -> bool {
+        WASM_SHELL_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[wasm_bindgen]
+    pub fn open_shell_menu() {
+        WASM_OPEN_MENU_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[wasm_bindgen]
+    pub fn refresh_shell_catalog() {
+        WASM_REFRESH_CATALOG_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn sync_wasm_shell_flags_system(
+        mut shell: Option<ResMut<super::shell::state::ShellState>>,
+        mut catalog: Option<ResMut<super::shell::state::ShellCatalogRes>>,
+        vfs: Res<ActiveVfs>,
+    ) {
+        if let Some(sh) = shell.as_deref_mut() {
+            if WASM_OPEN_MENU_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                sh.open = true;
+                sh.screen = super::shell::state::ShellScreen::Main;
+                sh.dirty = true;
+            }
+            if WASM_REFRESH_CATALOG_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed)
+                && let Some(cat) = catalog.as_deref_mut()
+            {
+                let g = i82_sim::catalog::build_garage_catalog(vfs.provider.as_ref(), None);
+                let a = i82_sim::catalog::scan_arenas(vfs.provider.as_ref());
+                let c = i82_sim::catalog::scan_unreferenced_audio_clips(vfs.provider.as_ref());
+                if !g.vehicles.is_empty() {
+                    cat.garage = g;
+                }
+                if !a.is_empty() {
+                    cat.arenas = a;
+                }
+                if !c.is_empty() {
+                    cat.lost_audio_clips = c;
+                }
+                cat.loaded = true;
+                sh.status_message = Some(format!(
+                    "Local folder mounted ({} arenas, {} vehicles)",
+                    cat.arenas.len(),
+                    cat.garage.vehicles.len()
+                ));
+                sh.dirty = true;
+            }
+            WASM_SHELL_MENU_OPEN.store(sh.open, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     pub(super) fn queue_outbound_mp_json(json: String) {
         if let Some(q) = WASM_OUTBOUND_MP.get() {
@@ -12362,6 +12515,9 @@ mod wasm_entry {
     }
 
     fn wasm_start_level_fetch(mut loader: ResMut<WasmAssetLoader>) {
+        if loader.stage != WasmLoadStage::FetchingMsa {
+            return;
+        }
         let msa_name = if loader.level.to_ascii_lowercase().ends_with(".msa") {
             loader.level.clone()
         } else {
@@ -15001,9 +15157,9 @@ mod wasm_entry {
     pub fn wasm_main() {
         console_error_panic_hook::set_once();
 
-        let level = query_param("level")
-            .or_else(|| query_param("arena"))
-            .unwrap_or_else(|| "m10".to_string());
+        let explicit_level = query_param("level").or_else(|| query_param("arena"));
+        let start_in_menu = explicit_level.is_none();
+        let level = explicit_level.unwrap_or_else(|| "m10".to_string());
         let base_url = origin_base_url();
 
         let overlay = Arc::new(MemoryOverlayProvider::new());
@@ -15015,6 +15171,7 @@ mod wasm_entry {
         let _ = WASM_OUTBOUND_MP.set(Mutex::new(Vec::new()));
         let _ = WASM_AUDIO_STATE_JSON.set(Mutex::new(String::new()));
         let _ = WASM_AUDIO_EVENTS.set(Mutex::new(Vec::new()));
+        let _ = WASM_SHELL_HOST_ACTIONS.set(Mutex::new(Vec::new()));
 
         let vfs = ActiveVfs {
             provider: overlay.clone(),
@@ -15026,7 +15183,7 @@ mod wasm_entry {
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        title: format!("Interstate '82 Web - {level}"),
+                        title: format!("Open82 - Interstate '82 ({level})"),
                         canvas: Some("#i82-canvas".to_string()),
                         fit_canvas_to_parent: true,
                         ..default()
@@ -15039,8 +15196,14 @@ mod wasm_entry {
             DrivingHudPlugin,
             RearViewMirrorPlugin,
             PlanarWaterReflectionPlugin,
+            crate::shell::DynaDyneShellPlugin,
         ))
         .insert_resource(vfs)
+        .insert_resource(LaunchConfigRes(ClientLaunchConfig {
+            level: level.clone(),
+            start_in_menu,
+            ..default()
+        }))
         .insert_resource(I82RenderConfig {
             spawn_static_vehicles: false,
             ..default()
@@ -15053,7 +15216,11 @@ mod wasm_entry {
             queue: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(Mutex::new(0)),
             requested: HashSet::new(),
-            stage: WasmLoadStage::FetchingMsa,
+            stage: if start_in_menu {
+                WasmLoadStage::Ready
+            } else {
+                WasmLoadStage::FetchingMsa
+            },
             pending_vehicle: query_param("vehicle").map(|v| {
                 let low = v.trim().to_ascii_lowercase();
                 if low.ends_with(".vdf") {
@@ -15076,6 +15243,7 @@ mod wasm_entry {
         .add_systems(
             Update,
             (
+                sync_wasm_shell_flags_system,
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
@@ -15200,6 +15368,21 @@ fn resolve_horn_or_siren_wav(is_cop: bool, siren_active: bool) -> &'static str {
     } else {
         "vhorn4xx.wav"
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_request_level_switch(level: &str) {
+    wasm_entry::request_level_switch(level);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_push_audio_event(wav: &str) {
+    wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":0.9}}"));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_request_host_action(action: &str) {
+    wasm_entry::request_host_action(action);
 }
 
 #[cfg(target_arch = "wasm32")]

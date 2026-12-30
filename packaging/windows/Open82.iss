@@ -40,13 +40,13 @@ Source: "..\..\dist\Open82-windows-x64\QUICKSTART.txt"; DestDir: "{app}"; Flags:
 Source: "..\..\dist\Open82-windows-x64\web\*"; DestDir: "{app}\web"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Open82 (Play in Browser + Multiplayer)"; Filename: "{app}\open82-server.exe"; WorkingDir: "{app}"; Comment: "Launch Open82 with DynaDyne 8200 menus, Garage, and Multiplayer"
-Name: "{group}\Open82 Native 3D Client (Classic 1999)"; Filename: "{app}\open82.exe"; WorkingDir: "{app}"
-Name: "{group}\Open82 Native 3D Client (Enhanced Graphics v4)"; Filename: "{app}\open82.exe"; Parameters: "--enhanced-graphics"; WorkingDir: "{app}"
-Name: "{group}\Open82 Native 3D Client (Hardware Ray Tracing)"; Filename: "{app}\open82.exe"; Parameters: "--ray-tracing"; WorkingDir: "{app}"
-Name: "{group}\Choose Interstate '82 Game Folder..."; Filename: "{app}\open82-server.exe"; Parameters: "--pick-dir"; WorkingDir: "{app}"
+Name: "{group}\Open82 (Native Desktop — Classic 1999)"; Filename: "{app}\open82.exe"; WorkingDir: "{app}"; Comment: "Launch Open82 with unified Rust DynaDyne 8200 menus, Garage, and Multiplayer"
+Name: "{group}\Open82 (Native Desktop — Enhanced Graphics v5 Photoreal)"; Filename: "{app}\open82.exe"; Parameters: "--photoreal-graphics"; WorkingDir: "{app}"
+Name: "{group}\Open82 (Native Desktop — Hardware Ray Tracing)"; Filename: "{app}\open82.exe"; Parameters: "--ray-tracing"; WorkingDir: "{app}"
+Name: "{group}\Open82 Web & Multiplayer Server"; Filename: "{app}\open82-server.exe"; WorkingDir: "{app}"; Comment: "Host Open82 WebAssembly + Cross-Play Multiplayer Server"
+Name: "{group}\Choose Interstate '82 Game Folder..."; Filename: "{app}\open82.exe"; Parameters: "--pick-dir"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Open82"; Filename: "{app}\open82-server.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\Open82"; Filename: "{app}\open82.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\open82-server.exe"; Description: "Launch Open82 now (select your Interstate '82 folder if not auto-detected)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\open82.exe"; Description: "Launch Open82 now (select your Interstate '82 folder if not auto-detected)"; Flags: nowait postinstall skipifsilent

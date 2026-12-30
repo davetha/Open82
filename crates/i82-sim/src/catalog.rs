@@ -1,0 +1,860 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use i82_formats::ascii::{
+    ChassisGridDef, MountedItem, decode_i82_text, parse_cdf, parse_chassis_grid, parse_msa,
+    parse_vdf, parse_wdf,
+};
+use i82_vfs::VfsProvider;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaInfo {
+    pub id: String,
+    pub file: String,
+    pub description: String,
+    pub terrain_file: String,
+    pub music_track: Option<u32>,
+    pub instant_action: bool,
+    pub underground: bool,
+    pub spawns: usize,
+    pub ctf_bases: usize,
+    pub regen_pads: usize,
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VehicleVariantEntry {
+    pub vdf: String,
+    pub variant_name: String,
+    pub cost: u32,
+    pub engine: u32,
+    pub transmission: u32,
+    pub suspension: u32,
+    pub brakes: u32,
+    pub paint: Option<String>,
+    pub weapons: Vec<MountedItem>,
+    pub specials: Vec<MountedItem>,
+    pub shields: Vec<MountedItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VehicleCatalogEntry {
+    pub vdf: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub class: String,
+    pub grid_key: String,
+    pub chassis: String,
+    pub cost: u32,
+    pub weight_lb: f32,
+    pub armor: u32,
+    pub internal: u32,
+    pub engine_power: f32,
+    pub engine_power_tiers: Vec<f32>,
+    pub coef_drag: f32,
+    pub snap_file: String,
+    pub silhouette_file: String,
+    pub paints: Vec<String>,
+    #[serde(default)]
+    pub custom_paints: Vec<String>,
+    pub weapons: Vec<String>,
+    pub variants: Vec<VehicleVariantEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeaponCatalogEntry {
+    pub id: String,
+    pub file_stem: String,
+    pub name: String,
+    pub manuf: String,
+    pub description: String,
+    pub kind: String,
+    pub mount_point: String,
+    pub width: u32,
+    pub height: u32,
+    pub mask: u32,
+    pub item_type: u32,
+    pub turreted: bool,
+    pub sprite_file: String,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub damage: u32,
+    pub ammo: u32,
+    pub armor_points: u32,
+    pub cost: u32,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstantPresetEntry {
+    pub name: String,
+    pub description: String,
+    pub arena: String,
+    pub mode: String,
+    pub max_players: u32,
+    pub ai_bots: u32,
+    pub condition_limit: u32,
+    pub time_limit_min: u32,
+    pub ais_file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpgradeTierInfo {
+    pub name: String,
+    pub cost: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GarageCatalog {
+    pub vehicles: Vec<VehicleCatalogEntry>,
+    pub weapons: Vec<WeaponCatalogEntry>,
+    pub grids: BTreeMap<String, ChassisGridDef>,
+    pub instant_presets: Vec<InstantPresetEntry>,
+    pub engine_tiers: Vec<UpgradeTierInfo>,
+    pub transmission_tiers: Vec<UpgradeTierInfo>,
+    pub suspension_tiers: Vec<UpgradeTierInfo>,
+    pub brakes_tiers: Vec<UpgradeTierInfo>,
+    pub poetry_clips: Vec<String>,
+}
+
+pub const RETAIL_POEMS: &[&str] = &[
+    "ep001v01.wav",
+    "ep002v00.wav",
+    "ep003v00.wav",
+    "ep004v00.wav",
+    "ep005v00.wav",
+    "ep007v00.wav",
+    "ep008v00.wav",
+    "ep009v00.wav",
+    "ep011v00.wav",
+    "ep023v00.wav",
+    "gnta4v10.wav",
+    "gnta4v11.wav",
+    "gnta4v12.wav",
+    "gntauv00.wav",
+    "gntauv01.wav",
+    "gntauv02.wav",
+    "gntauv03.wav",
+    "gntauv04.wav",
+    "gntauv05.wav",
+    "gntauv06.wav",
+    "gntauv07.wav",
+    "gntauv08.wav",
+    "gntauv09.wav",
+];
+
+pub const TRIP_MISSIONS: &[(&str, &str, &str)] = &[
+    (
+        "t01",
+        "01. Vegas Outskirts",
+        "Intercept the local Creeper patrol outside Las Vegas.",
+    ),
+    (
+        "t03",
+        "02. Search for Groove",
+        "Track down Groove Champion along the highway.",
+    ),
+    (
+        "t04",
+        "03. Inbound Creepers",
+        "Hold off the inbound Creeper raid.",
+    ),
+    (
+        "t05",
+        "04. Shopping Spree",
+        "Clear the Creepers out of the desert shopping mall.",
+    ),
+    ("t06", "05. Ambush!", "Survive the desert canyon ambush."),
+    (
+        "t07",
+        "06. Rank's Pit",
+        "Fight through Rank's Pit demolition bowl.",
+    ),
+    (
+        "t08",
+        "07. Boogie, Baby!",
+        "Escort and fight through the Vegas strip.",
+    ),
+    (
+        "t09",
+        "08. Stop the Flow",
+        "Shut down the enemy supply convoy.",
+    ),
+    (
+        "t11",
+        "09. Catch a Creeper",
+        "Chase down the fleeing Creeper courier.",
+    ),
+    (
+        "t12",
+        "10. Canyon Run",
+        "High-speed pursuit through Red Rock Canyon.",
+    ),
+    (
+        "t14",
+        "11. Trench Run",
+        "Navigate the fortified desert trench.",
+    ),
+    (
+        "t16",
+        "12. Area 49 Perimeter",
+        "Breach the Area 49 outer security perimeter.",
+    ),
+    (
+        "t17",
+        "13. Kill Solarzano",
+        "Take down Solarzano's armored convoy.",
+    ),
+    ("t21", "14. Brimstone", "Assault the Brimstone compound."),
+    (
+        "t23",
+        "15. Underground",
+        "Infiltrate the subterranean Area 49 complex.",
+    ),
+    (
+        "t24",
+        "16. Duck Party",
+        "Clean out the inner bunker defenses.",
+    ),
+    (
+        "t25",
+        "17. Final Showdown",
+        "Defeat the final boss and save Groove.",
+    ),
+];
+
+pub const TRAINING_MISSIONS: &[(&str, &str, &str)] = &[
+    (
+        "a01",
+        "Tape 1: Driver's Ed",
+        "Learn steering, braking, ramps, and gates in a01.msa.",
+    ),
+    (
+        "a02",
+        "Tape 2: Weapons & You",
+        "Master primary weapons, specials, targeting, and salvage in a02.msa.",
+    ),
+];
+
+pub const LOST_VEHICLES: &[(&str, &str, &str)] = &[
+    (
+        "lostbike.vdf",
+        "'81 Messernacht Cut Bike",
+        "Reconstructed from shipped ui565.zfs bike grids & physics",
+    ),
+    (
+        "ufogen01.vdf",
+        "Flyable Area 49 UFO",
+        "Unshipped disc flying saucer with plasma pulse",
+    ),
+    (
+        "heligen01.vdf",
+        "Attack Helicopter",
+        "Unshipped disc rotorcraft with full rotor spin & rockets",
+    ),
+    (
+        "robot01.vdf",
+        "'82rina Giant Boss Robot",
+        "Unshipped boss mech chassis with articulated stomp",
+    ),
+];
+
+pub const LOST_ORPHAN_MODELS: &[(&str, &str)] = &[
+    ("ufo01.sbx", "Area 49 UFO saucer"),
+    ("heli01.sbx", "Attack Helicopter"),
+    ("robot01.sbx", "'82rina Giant Robot"),
+    ("a_bmb01.sbx", "Unplaced A-Bomb prop"),
+    ("a_tank01.sbx", "Heavy Tank hull"),
+    ("a_sat01.sbx", "Satellite dish array"),
+    ("a_oil01.sbx", "Oil derrick rig"),
+    ("a_cow01.sbx", "Desert cow prop"),
+    ("a_trn01.sbx", "Locomotive train car"),
+    ("a_jet01.sbx", "Area 49 fighter jet"),
+];
+
+pub fn default_engine_tiers() -> Vec<UpgradeTierInfo> {
+    vec![
+        UpgradeTierInfo {
+            name: "Stock".into(),
+            cost: 0,
+        },
+        UpgradeTierInfo {
+            name: "Intake/Header".into(),
+            cost: 495,
+        },
+        UpgradeTierInfo {
+            name: "Cam/HEI Ignition".into(),
+            cost: 1495,
+        },
+        UpgradeTierInfo {
+            name: "Heads/Cylinder Bore".into(),
+            cost: 2995,
+        },
+    ]
+}
+
+pub fn default_transmission_tiers() -> Vec<UpgradeTierInfo> {
+    vec![
+        UpgradeTierInfo {
+            name: "Stock".into(),
+            cost: 0,
+        },
+        UpgradeTierInfo {
+            name: "Transmission Cooler".into(),
+            cost: 495,
+        },
+        UpgradeTierInfo {
+            name: "Shift Kit".into(),
+            cost: 1495,
+        },
+        UpgradeTierInfo {
+            name: "Torque Converter".into(),
+            cost: 2995,
+        },
+    ]
+}
+
+pub fn default_suspension_tiers() -> Vec<UpgradeTierInfo> {
+    vec![
+        UpgradeTierInfo {
+            name: "Stock".into(),
+            cost: 0,
+        },
+        UpgradeTierInfo {
+            name: "Custom Springs".into(),
+            cost: 495,
+        },
+        UpgradeTierInfo {
+            name: "Rally Shocks".into(),
+            cost: 1495,
+        },
+    ]
+}
+
+pub fn default_brakes_tiers() -> Vec<UpgradeTierInfo> {
+    vec![
+        UpgradeTierInfo {
+            name: "Stock".into(),
+            cost: 0,
+        },
+        UpgradeTierInfo {
+            name: "Vented Discs".into(),
+            cost: 295,
+        },
+        UpgradeTierInfo {
+            name: "ABS".into(),
+            cost: 895,
+        },
+    ]
+}
+
+pub fn scan_chassis_grids(vfs: &dyn VfsProvider) -> BTreeMap<String, ChassisGridDef> {
+    let mut map = BTreeMap::new();
+    for (key, file) in [
+        ("Small", "cftsml00.def"),
+        ("Medium", "cftmed00.def"),
+        ("Large", "cftlrg00.def"),
+        ("Other", "cftbus00.def"),
+    ] {
+        if let Ok(bytes) = vfs.read_bytes(file)
+            && let Ok(grid) = parse_chassis_grid(&decode_i82_text(&bytes))
+        {
+            map.insert(key.to_string(), grid);
+        }
+    }
+    map
+}
+
+fn decode_cstr(slice: &[u8]) -> String {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+fn game_type_byte_to_mode(code: u8) -> &'static str {
+    match code {
+        0 => "scored",
+        1 => "killfest",
+        2 => "potato",
+        3 => "ctt",
+        4 => "race",
+        _ => "killfest",
+    }
+}
+
+pub fn parse_igames_cfg_bytes(bytes: &[u8]) -> Vec<InstantPresetEntry> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 96 <= bytes.len() && bytes[off] == 0x5f {
+        let user_len = bytes[off + 95] as usize;
+        let rec_end = off + 96 + user_len;
+        if rec_end > bytes.len() {
+            break;
+        }
+        let rec = &bytes[off..rec_end];
+        let hdr_max_players = rec[17] as u32;
+        let name = decode_cstr(&rec[23..95]);
+        let user = &rec[96..];
+        let Some(desc_nul) = user.iter().position(|&b| b == 0) else {
+            break;
+        };
+        let description = String::from_utf8_lossy(&user[..desc_nul])
+            .trim()
+            .to_string();
+        let tail = &user[desc_nul + 1..];
+        if tail.len() < 52 {
+            break;
+        }
+        let mode = game_type_byte_to_mode(tail[0]).to_string();
+        let max_players = u32::from_le_bytes([tail[5], tail[6], tail[7], tail[8]])
+            .max(hdr_max_players)
+            .clamp(2, 8);
+        let condition_limit = u32::from_le_bytes([tail[9], tail[10], tail[11], tail[12]]);
+        let time_limit_min = u32::from_le_bytes([tail[13], tail[14], tail[15], tail[16]]);
+        let arena_raw = decode_cstr(&tail[47..]).to_ascii_lowercase();
+        let arena = arena_raw.trim_end_matches(".msa").to_string();
+        if !name.is_empty() && !arena.is_empty() {
+            let idx = out.len();
+            out.push(InstantPresetEntry {
+                name,
+                description,
+                arena,
+                mode,
+                max_players,
+                ai_bots: max_players.saturating_sub(1),
+                condition_limit,
+                time_limit_min,
+                ais_file: format!("ais{idx:02}.cfg"),
+            });
+        }
+        off = rec_end;
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    let mut strings: Vec<String> = Vec::new();
+    let mut cur = Vec::new();
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) {
+            cur.push(b);
+        } else {
+            if cur.len() >= 5 {
+                let s = String::from_utf8_lossy(&cur).trim().to_string();
+                if !s.is_empty() {
+                    strings.push(s);
+                }
+            }
+            cur.clear();
+        }
+    }
+    let mut i = 0;
+    while i + 2 < strings.len() {
+        if strings[i + 2].to_ascii_lowercase().ends_with(".msa") {
+            let arena = strings[i + 2]
+                .to_ascii_lowercase()
+                .trim_end_matches(".msa")
+                .to_string();
+            let idx = out.len();
+            out.push(InstantPresetEntry {
+                name: strings[i].clone(),
+                description: strings[i + 1].clone(),
+                arena,
+                mode: "killfest".to_string(),
+                max_players: 4,
+                ai_bots: 3,
+                condition_limit: 0,
+                time_limit_min: 0,
+                ais_file: format!("ais{idx:02}.cfg"),
+            });
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn scan_instant_presets(
+    game_dir: Option<&Path>,
+    vfs: &dyn VfsProvider,
+) -> Vec<InstantPresetEntry> {
+    if let Some(dir) = game_dir
+        && let Ok(bytes) = std::fs::read(dir.join("igames.cfg"))
+    {
+        let parsed = parse_igames_cfg_bytes(&bytes);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Ok(bytes) = vfs.read_bytes("igames.cfg") {
+        let parsed = parse_igames_cfg_bytes(&bytes);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
+pub fn scan_poetry_clips(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(dir) = game_dir {
+        for rel in ["Data/VO", "data/vo"] {
+            let p = dir.join(rel);
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    let low = name.to_ascii_lowercase();
+                    if RETAIL_POEMS.contains(&low.as_str()) {
+                        out.push(name);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        for poem in RETAIL_POEMS {
+            if vfs.exists(poem) {
+                out.push((*poem).to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn scan_retail_custom_paints(game_dir: Option<&Path>) -> BTreeMap<String, Vec<String>> {
+    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(dir) = game_dir else {
+        return by_prefix;
+    };
+    for rel in ["paint", "Paint", "PAINT"] {
+        let p = dir.join(rel);
+        let Ok(rd) = std::fs::read_dir(&p) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if !ent.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            let Some(stem) = low.strip_suffix(".tga") else {
+                continue;
+            };
+            if stem.len() > 3 && stem[3..].bytes().all(|b| b.is_ascii_digit()) {
+                by_prefix
+                    .entry(stem[..3].to_string())
+                    .or_default()
+                    .push(low);
+            }
+        }
+        break;
+    }
+    for list in by_prefix.values_mut() {
+        list.sort();
+        list.dedup();
+    }
+    by_prefix
+}
+
+pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<VehicleCatalogEntry> {
+    let retail_custom_paints = scan_retail_custom_paints(game_dir);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Ok(bytes) = vfs.read_bytes("carlist.def") {
+        let txt = decode_i82_text(&bytes);
+        let mut current_class = "Other".to_string();
+        for raw_line in txt.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            if let Some(cls) = line.strip_suffix('{') {
+                let clean = cls.trim().replace("_Car", "");
+                if !clean.is_empty() {
+                    current_class = clean;
+                }
+            } else if line.to_ascii_lowercase().ends_with(".vdf") {
+                entries.push((current_class.clone(), line.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    let mut all_variants_by_cdf: BTreeMap<String, Vec<VehicleVariantEntry>> = BTreeMap::new();
+    for file in vfs.list_by_ext("vdf") {
+        let Ok(bytes) = vfs.read_bytes(&file) else {
+            continue;
+        };
+        let Ok(vdf) = parse_vdf(&decode_i82_text(&bytes)) else {
+            continue;
+        };
+        let cdf_key = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
+            vdf.chassis.to_ascii_lowercase()
+        } else {
+            format!("{}.cdf", vdf.chassis.to_ascii_lowercase())
+        };
+        let low_file = file.to_ascii_lowercase();
+        let vname = if vdf.variant_name.trim().is_empty() {
+            low_file.trim_end_matches(".vdf").to_string()
+        } else {
+            vdf.variant_name.trim().to_string()
+        };
+        all_variants_by_cdf
+            .entry(cdf_key)
+            .or_default()
+            .push(VehicleVariantEntry {
+                vdf: low_file,
+                variant_name: vname,
+                cost: vdf.cost.unwrap_or(0.0).max(0.0) as u32,
+                engine: vdf.engine,
+                transmission: vdf.transmission,
+                suspension: vdf.suspension,
+                brakes: vdf.brakes,
+                paint: vdf.paint,
+                weapons: vdf.weapons,
+                specials: vdf.specials,
+                shields: vdf.shields,
+            });
+    }
+    for list in all_variants_by_cdf.values_mut() {
+        list.sort_by(|a, b| {
+            let rank = |v: &VehicleVariantEntry| {
+                if v.variant_name.eq_ignore_ascii_case("stock") {
+                    0
+                } else if v.variant_name.to_ascii_lowercase().starts_with("preconfig") {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.variant_name.cmp(&b.variant_name))
+        });
+    }
+
+    let mut out = Vec::new();
+    for (class, vdf_file) in entries {
+        let Ok(vdf_bytes) = vfs.read_bytes(&vdf_file) else {
+            continue;
+        };
+        let Ok(vdf) = parse_vdf(&decode_i82_text(&vdf_bytes)) else {
+            continue;
+        };
+        let cdf_file = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
+            vdf.chassis.to_ascii_lowercase()
+        } else {
+            format!("{}.cdf", vdf.chassis.to_ascii_lowercase())
+        };
+        let Ok(cdf_bytes) = vfs.read_bytes(&cdf_file) else {
+            continue;
+        };
+        let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes)) else {
+            continue;
+        };
+        let prefix: String = vdf_file.chars().take(3).collect();
+        let snap_file = format!("{prefix}snap.rim");
+        let grid_key = if vdf_file.starts_with("gol") || cdf_file.contains("golf") {
+            "Small".to_string()
+        } else if class.eq_ignore_ascii_case("Other") {
+            "Other".to_string()
+        } else {
+            class.clone()
+        };
+        let silhouette_file = if grid_key.eq_ignore_ascii_case("Other") {
+            "svcwcr04.rim".to_string()
+        } else {
+            "svcwcr01.rim".to_string()
+        };
+        let mut paints = Vec::new();
+        if let Some(p) = &cdf.chassis.stock_paint {
+            paints.push(p.file.clone());
+        }
+        for p in &cdf.chassis.alt_paints {
+            paints.push(p.file.clone());
+        }
+        let custom_paints = retail_custom_paints
+            .get(&prefix)
+            .cloned()
+            .unwrap_or_default();
+        let weapons = vdf.weapons.iter().map(|w| w.name.clone()).collect();
+        let variants = all_variants_by_cdf
+            .get(&cdf_file)
+            .cloned()
+            .unwrap_or_default();
+        let cost = if cdf.chassis.cost > 0 {
+            cdf.chassis.cost.min(u64::from(u32::MAX)) as u32
+        } else {
+            vdf.cost.unwrap_or(0.0).max(0.0) as u32
+        };
+        out.push(VehicleCatalogEntry {
+            vdf: vdf_file,
+            name: cdf.chassis.name,
+            description: cdf.chassis.description,
+            class,
+            grid_key,
+            chassis: cdf_file,
+            cost,
+            weight_lb: vdf.weight.unwrap_or(cdf.chassis.weight),
+            armor: vdf.armor.unwrap_or(cdf.chassis.armor),
+            internal: cdf.chassis.internal,
+            engine_power: *cdf.chassis.engine_power.first().unwrap_or(&260.0),
+            engine_power_tiers: cdf.chassis.engine_power.clone(),
+            coef_drag: *cdf.chassis.coef_drag.first().unwrap_or(&6.0),
+            snap_file,
+            silhouette_file,
+            paints,
+            custom_paints,
+            weapons,
+            variants,
+        });
+    }
+    out
+}
+
+pub fn scan_weapons(vfs: &dyn VfsProvider) -> Vec<WeaponCatalogEntry> {
+    let mut out = Vec::new();
+    for file in vfs.list_by_ext("wdf") {
+        let Ok(bytes) = vfs.read_bytes(&file) else {
+            continue;
+        };
+        let Ok(wdf) = parse_wdf(&decode_i82_text(&bytes)) else {
+            continue;
+        };
+        let file_stem = file
+            .trim_end_matches(".wdf")
+            .trim_end_matches(".WDF")
+            .to_ascii_lowercase();
+        let mount_point = wdf.mount_point.clone().unwrap_or_else(|| {
+            if wdf.item_type == 1 {
+                "Special".to_string()
+            } else if wdf.item_type == 2 {
+                "Shield".to_string()
+            } else if wdf.yaw_rate.is_some() {
+                "Turret".to_string()
+            } else {
+                "Weapon".to_string()
+            }
+        });
+        let sprite_stem = wdf
+            .icon_filename
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches(".bmp")
+            .trim_end_matches(".tga")
+            .trim_end_matches(".rim")
+            .to_string();
+        let sprite_file = if sprite_stem.is_empty() {
+            format!("{file_stem}.rim")
+        } else {
+            format!("{sprite_stem}.rim")
+        };
+        out.push(WeaponCatalogEntry {
+            id: wdf.id,
+            file_stem,
+            name: wdf.name,
+            manuf: wdf.manuf,
+            description: wdf.description,
+            kind: wdf.kind,
+            mount_point,
+            width: wdf.width.max(1),
+            height: wdf.height.max(1),
+            mask: wdf.mask,
+            item_type: wdf.item_type,
+            turreted: wdf.yaw_rate.is_some(),
+            sprite_file,
+            image_width: wdf.image_width,
+            image_height: wdf.image_height,
+            damage: wdf.damages.max(0.0) as u32,
+            ammo: wdf.max_ammo.max(0) as u32,
+            armor_points: wdf.armor_points.unwrap_or(0),
+            cost: wdf.price,
+            weight: wdf.weight.max(0.0) as u32,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.item_type
+            .cmp(&b.item_type)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+pub fn scan_arenas(vfs: &dyn VfsProvider) -> Vec<ArenaInfo> {
+    let mut arenas = Vec::new();
+    for name in vfs.list_by_ext("msa") {
+        if let Ok(arena) = read_arena(vfs, &name) {
+            arenas.push(arena);
+        }
+    }
+    arenas.sort_by(|a, b| a.id.cmp(&b.id));
+    arenas
+}
+
+pub fn read_arena(vfs: &dyn VfsProvider, name: &str) -> Result<ArenaInfo, String> {
+    let bytes = vfs.read_bytes(name).map_err(|err| err.to_string())?;
+    let level = parse_msa(&decode_i82_text(&bytes)).map_err(|err| err.to_string())?;
+    let placed = |class: &str| {
+        level
+            .objects
+            .iter()
+            .filter(|object| object.file.to_ascii_lowercase().contains(class))
+            .count()
+    };
+    let is_custom = vfs
+        .entry_info(name)
+        .is_some_and(|info| info.source.to_ascii_lowercase().starts_with("addon/"));
+    let (stem, _) = name.rsplit_once('.').unwrap_or((name, ""));
+    Ok(ArenaInfo {
+        id: stem.to_ascii_lowercase(),
+        file: name.to_string(),
+        description: level.world.mission_description,
+        terrain_file: level.terrain_file,
+        music_track: level.music_track,
+        instant_action: level.world.instant_action,
+        underground: level.world.underground,
+        spawns: placed("spawn"),
+        ctf_bases: placed("ctfba"),
+        regen_pads: placed("gyrpt"),
+        is_custom,
+    })
+}
+
+pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> GarageCatalog {
+    GarageCatalog {
+        vehicles: scan_vehicles(vfs, game_dir),
+        weapons: scan_weapons(vfs),
+        grids: scan_chassis_grids(vfs),
+        instant_presets: scan_instant_presets(game_dir, vfs),
+        engine_tiers: default_engine_tiers(),
+        transmission_tiers: default_transmission_tiers(),
+        suspension_tiers: default_suspension_tiers(),
+        brakes_tiers: default_brakes_tiers(),
+        poetry_clips: scan_poetry_clips(game_dir, vfs),
+    }
+}
+
+pub fn scan_unreferenced_audio_clips(vfs: &dyn VfsProvider) -> Vec<String> {
+    let mut clips: Vec<String> = vfs
+        .list_by_ext("wav")
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            s.starts_with("ep")
+                || s.starts_with("gn")
+                || s.starts_with("ta")
+                || s.starts_with("sk")
+                || s.starts_with("gr")
+                || s.starts_with("vo")
+                || s.contains("cut")
+                || s.contains("unused")
+                || s.contains("boss")
+                || s.contains("ufo")
+                || s.contains("heli")
+        })
+        .collect();
+    clips.sort();
+    clips.dedup();
+    clips
+}

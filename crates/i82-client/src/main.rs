@@ -179,6 +179,9 @@ mod native {
 
         #[arg(long)]
         markers: bool,
+
+        #[arg(long)]
+        menu: bool,
     }
 
     fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -406,6 +409,9 @@ mod native {
                 .disable::<bevy::audio::AudioPlugin>(),
         )
         .add_plugins(DrivingHudPlugin);
+        if launch.start_in_menu {
+            app.add_plugins(i82_client::shell::DynaDyneShellPlugin);
+        }
         #[cfg(feature = "raytracing")]
         if hw_rt {
             app.add_plugins(SolariPlugins);
@@ -418,6 +424,7 @@ mod native {
         app.insert_resource(vfs)
             .insert_resource(LaunchConfigRes(launch.clone()))
             .insert_resource(launch.render_config.clone())
+            .insert_resource(i82_client::PendingSceneReload::default())
             .init_resource::<No2FlameState>()
             .add_systems(
                 Update,
@@ -956,6 +963,18 @@ mod native {
             .and_then(|dir| KeyBindings::load_from_file(&dir.join("bindings_open82.json")))
             .unwrap_or_default();
 
+        let explicit_arena_flag = std::env::args().any(|a| {
+            a == "--level"
+                || a.starts_with("--level=")
+                || a == "--vehicle"
+                || a.starts_with("--vehicle=")
+                || a == "--screenshot"
+                || a.starts_with("--screenshot=")
+                || a == "--record-dir"
+                || a.starts_with("--record-dir=")
+        });
+        let start_in_menu = cli.menu || !explicit_arena_flag;
+
         let photoreal = cli.photoreal_graphics;
         let enhanced = cli.enhanced_graphics || cli.ultra_graphics || hw_rt || photoreal;
         let launch = ClientLaunchConfig {
@@ -987,6 +1006,8 @@ mod native {
                 ..default()
             },
             window_size: cli.size,
+            start_in_menu,
+            resolved_game_dir,
         };
 
         let offscreen = if let Some(dir) = cli.record_dir {

@@ -6,20 +6,22 @@ You must supply your own extracted Interstate '82 folder (containing i82.zfs, mr
 such as from the GOG Classic release).
 
 HOW TO PLAY:
-  1. Full Browser / DynaDyne 8200 / Multiplayer Mode (Recommended):
-     Double-click `open82-server` (`open82-server.exe` on Windows, `Open82.app` on macOS,
-     or the Open82 Flatpak icon on Linux).
-     - Automatically detects GOG/retail installs or opens a native folder picker so you can
-       select your Interstate '82 directory once (saved automatically).
-     - Automatically opens Open82 in your browser.
-     - Pass `--pick-dir` anytime to pick a different Interstate '82 folder.
+  1. Native Desktop Client (Vulkan / DX12 / Metal — Unified Rust DynaDyne 8200 Shell):
+     Double-click `open82` (`open82.exe` on Windows, `Open82.app` on macOS, or the Open82 Flatpak icon).
+     - Boots straight into the unified Rust DynaDyne 8200 Main Menu (identical to WebAssembly!).
+     - Automatically detects GOG/retail installs or opens a native folder picker (saved automatically).
+     - Press `ESC` anytime to pause or return to the DynaDyne 8200 console (Trip, Training, Instant
+       Action, Tetris Vehicle Garage, Chassis Showroom, Paint Shop, Lost Features Vault, Options &
+       42 Key Bindings, and Cross-Platform V-Net Multiplayer).
+     - Optional graphics flags:
+       - `--enhanced-graphics` : Enhanced Graphics v4 (baked RT GI/AO, smooth terrain, rounded peds, IBL)
+       - `--photoreal-graphics`: Enhanced Graphics v5 Photoreal (v4 + 7 opt-in realism layers from original art)
+       - `--realism pbr,wet`   : Pick individual v5 layers (pbr,parallax,flake,wet,haze,lights,grade)
+       - `--ultra-graphics`    : Native ULTRA (+ SSAO, SSR, Contact Shadows, Motion Blur)
+       - `--ray-tracing`       : Live Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI)
+       - `--pathtracer`        : Progressive Unbiased Hardware Path Tracer
+       - `--pick-dir`          : Choose a different Interstate '82 game folder
 
-  2. Native Desktop 3D Client (Vulkan / DX12 / Metal):
-     Run `open82` (`open82.exe` on Windows).
-     - `--enhanced-graphics` : Enhanced Graphics v4 (baked RT GI/AO, smooth terrain, rounded peds, IBL)
-     - `--photoreal-graphics`: Enhanced Graphics v5 Photoreal (v4 + 7 opt-in realism layers from original art)
-     - `--realism pbr,wet`   : Pick individual v5 layers (pbr,parallax,flake,wet,haze,lights,grade)
-     - `--ultra-graphics`    : Native ULTRA (+ SSAO, SSR, Contact Shadows, Motion Blur)
-     - `--ray-tracing`       : Live Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI)
-     - `--pathtracer`        : Progressive Unbiased Hardware Path Tracer
-     - `--pick-dir`          : Choose a different Interstate '82 game folder
+  2. Web Browser & Multiplayer Server (`open82-server`):
+     Run `open82-server` (`open82-server.exe` on Windows) — or click "Start Local Server" inside
+     the Multiplayer menu of the desktop app — to host cross-play Desktop + WebAssembly rooms.

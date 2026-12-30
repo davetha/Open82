@@ -3501,7 +3501,9 @@ dependencies = [
  "i82-ui",
  "i82-vfs",
  "rfd",
+ "serde",
  "serde_json",
+ "tungstenite",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -3545,6 +3547,7 @@ dependencies = [
  "axum",
  "clap",
  "i82-formats",
+ "i82-sim",
  "i82-vfs",
  "image",
  "rfd",

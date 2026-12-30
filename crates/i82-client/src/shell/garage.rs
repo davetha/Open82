@@ -1,0 +1,900 @@
+use std::collections::BTreeMap;
+
+use i82_formats::ascii::{ChassisGridDef, GridSpace, MountedItem};
+use i82_sim::catalog::{
+    GarageCatalog, VehicleCatalogEntry, VehicleVariantEntry, WeaponCatalogEntry,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedPart {
+    pub space_name: String,
+    pub part_id: String,
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GarageTotals {
+    pub cost: u32,
+    pub weight: u32,
+    pub armor: u32,
+    pub hp: u32,
+    pub internal_used: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GarageEditorState {
+    pub vehicle_vdf: String,
+    pub variant_name: String,
+    pub engine: u32,
+    pub transmission: u32,
+    pub suspension: u32,
+    pub brakes: u32,
+    pub paint: Option<String>,
+    pub placements: Vec<PlacedPart>,
+    pub active_space_idx: usize,
+    pub part_filter: u8,
+    pub selected_part_idx: usize,
+    pub chassis_class_filter: usize,
+    pub dirty_custom_vdf: bool,
+}
+
+impl Default for GarageEditorState {
+    fn default() -> Self {
+        Self {
+            vehicle_vdf: "litstock.vdf".to_string(),
+            variant_name: "Custom".to_string(),
+            engine: 0,
+            transmission: 0,
+            suspension: 0,
+            brakes: 0,
+            paint: None,
+            placements: Vec::new(),
+            active_space_idx: 0,
+            part_filter: 0,
+            selected_part_idx: 0,
+            chassis_class_filter: 0,
+            dirty_custom_vdf: false,
+        }
+    }
+}
+
+pub fn lost_vault_garage_vehicles() -> Vec<VehicleCatalogEntry> {
+    vec![
+        VehicleCatalogEntry {
+            vdf: "lostbike.vdf".into(),
+            name: "[LOST] '81 Messernacht Cut Bike".into(),
+            description: "Reconstructed from shipped ui565.zfs cftbik01/02.rim bike bays.".into(),
+            class: "Lost".into(),
+            grid_key: "Bike".into(),
+            chassis: "cshiva.cdf".into(),
+            cost: 12_500,
+            weight_lb: 1150.0,
+            armor: 6500,
+            internal: 5500,
+            engine_power: 420.0,
+            engine_power_tiers: vec![420.0, 520.0, 610.0, 700.0],
+            coef_drag: 6.0,
+            snap_file: "shvsnap.rim".into(),
+            silhouette_file: "cftbik01.rim".into(),
+            paints: vec!["cshiva.tga".into(), "cshiv2.tga".into()],
+            custom_paints: vec![],
+            weapons: vec!["Light_Machine_Gun".into(), "Rocket_Launcher".into()],
+            variants: vec![VehicleVariantEntry {
+                vdf: "lostbike.vdf".into(),
+                variant_name: "Cut Bike Prototype".into(),
+                cost: 0,
+                engine: 2,
+                transmission: 2,
+                suspension: 0,
+                brakes: 0,
+                paint: None,
+                weapons: vec![
+                    MountedItem {
+                        mount: "Front".into(),
+                        name: "Light_Machine_Gun".into(),
+                        x: 0,
+                        y: 0,
+                        extra_fields: vec![],
+                    },
+                    MountedItem {
+                        mount: "Back1".into(),
+                        name: "Rocket_Launcher".into(),
+                        x: 0,
+                        y: 0,
+                        extra_fields: vec![],
+                    },
+                ],
+                specials: vec![MountedItem {
+                    mount: "Front".into(),
+                    name: "NO2_Special_1".into(),
+                    x: 0,
+                    y: 2,
+                    extra_fields: vec![],
+                }],
+                shields: vec![],
+            }],
+        },
+        VehicleCatalogEntry {
+            vdf: "ufogen01.vdf".into(),
+            name: "[LOST] Area 49 UFO".into(),
+            description: "Unshipped disc flying saucer with plasma laser & missiles.".into(),
+            class: "Lost".into(),
+            grid_key: "Other".into(),
+            chassis: "cheliufo.cdf".into(),
+            cost: 82_000,
+            weight_lb: 4200.0,
+            armor: 18_000,
+            internal: 12_000,
+            engine_power: 1200.0,
+            engine_power_tiers: vec![1200.0, 1400.0, 1600.0, 1800.0],
+            coef_drag: 4.0,
+            snap_file: "cftbik01.rim".into(),
+            silhouette_file: "svcwcr04.rim".into(),
+            paints: vec![],
+            custom_paints: vec![],
+            weapons: vec![],
+            variants: vec![VehicleVariantEntry {
+                vdf: "ufogen01.vdf".into(),
+                variant_name: "1999 Disc Vault".into(),
+                cost: 0,
+                engine: 2,
+                transmission: 2,
+                suspension: 2,
+                brakes: 2,
+                paint: None,
+                weapons: vec![
+                    MountedItem {
+                        mount: "Front".into(),
+                        name: "Cutting_Laser".into(),
+                        x: 0,
+                        y: 0,
+                        extra_fields: vec![],
+                    },
+                    MountedItem {
+                        mount: "Top_Turret".into(),
+                        name: "Turreted_Radar_Missile_Launcher".into(),
+                        x: 0,
+                        y: 0,
+                        extra_fields: vec![],
+                    },
+                ],
+                specials: vec![MountedItem {
+                    mount: "Front".into(),
+                    name: "NO2_Special_2".into(),
+                    x: 2,
+                    y: 0,
+                    extra_fields: vec![],
+                }],
+                shields: vec![],
+            }],
+        },
+        VehicleCatalogEntry {
+            vdf: "helgen01.vdf".into(),
+            name: "[LOST] Attack Helicopter".into(),
+            description: "Unshipped disc attack helicopter with rotorcraft flight.".into(),
+            class: "Lost".into(),
+            grid_key: "Other".into(),
+            chassis: "chelicop1.cdf".into(),
+            cost: 85_000,
+            weight_lb: 6800.0,
+            armor: 20_000,
+            internal: 12_000,
+            engine_power: 1400.0,
+            engine_power_tiers: vec![1400.0, 1550.0, 1700.0, 1900.0],
+            coef_drag: 8.0,
+            snap_file: "cftbik02.rim".into(),
+            silhouette_file: "svcwcr04.rim".into(),
+            paints: vec![],
+            custom_paints: vec![],
+            weapons: vec![],
+            variants: vec![],
+        },
+        VehicleCatalogEntry {
+            vdf: "robot01.vdf".into(),
+            name: "[LOST] '82rina Giant Boss Robot".into(),
+            description: "Unshipped disc bipedal boss mech chassis.".into(),
+            class: "Lost".into(),
+            grid_key: "Other".into(),
+            chassis: "crobot01.cdf".into(),
+            cost: 95_000,
+            weight_lb: 14_000.0,
+            armor: 28_000,
+            internal: 18_000,
+            engine_power: 1800.0,
+            engine_power_tiers: vec![1800.0, 2100.0, 2400.0, 2800.0],
+            coef_drag: 10.0,
+            snap_file: "cftbik01.rim".into(),
+            silhouette_file: "svcwcr04.rim".into(),
+            paints: vec![],
+            custom_paints: vec![],
+            weapons: vec![],
+            variants: vec![],
+        },
+    ]
+}
+
+pub fn bike_chassis_grid() -> ChassisGridDef {
+    ChassisGridDef {
+        chassis_size: Some(0),
+        num_internal_comp: 1,
+        chassis_image: "cftbik01.rim".into(),
+        spaces: vec![
+            GridSpace {
+                name: "FrontSpace".into(),
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 3,
+                mask: 0b111111,
+                filename: "sgrsmhd1.rim".into(),
+                image_width: 64,
+                image_height: 96,
+                max_cell: 6,
+                turreted: false,
+            },
+            GridSpace {
+                name: "RearSpace1".into(),
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                mask: 0b1111,
+                filename: "sgrsmbm1.rim".into(),
+                image_width: 64,
+                image_height: 64,
+                max_cell: 4,
+                turreted: false,
+            },
+            GridSpace {
+                name: "IntSpace1".into(),
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                mask: 0b1111,
+                filename: "sgrlgin2.rim".into(),
+                image_width: 64,
+                image_height: 64,
+                max_cell: 4,
+                turreted: false,
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+pub fn canonical_space_to_vdf_mount(space_name: &str, part: &WeaponCatalogEntry) -> String {
+    let s = space_name.to_ascii_lowercase();
+    let mp = part.mount_point.to_ascii_lowercase();
+    match s.as_str() {
+        "frontspace" => {
+            if mp == "bumper" {
+                "Bumper".into()
+            } else {
+                "Front".into()
+            }
+        }
+        "roofspace" => {
+            if part.turreted || part.id.to_ascii_lowercase().starts_with("turreted_") {
+                "Top_Turret".into()
+            } else {
+                "Top".into()
+            }
+        }
+        "rearspace1" => {
+            if mp == "dropper" {
+                "Dropper1".into()
+            } else {
+                "Back1".into()
+            }
+        }
+        "rearspace2" => {
+            if mp == "dropper" {
+                "Dropper2".into()
+            } else {
+                "Back2".into()
+            }
+        }
+        _ => space_name.to_string(),
+    }
+}
+
+pub fn vdf_mount_to_space_name(mount: &str, spaces: &[GridSpace]) -> String {
+    let m = mount.trim().to_ascii_lowercase();
+    let has = |n: &str| spaces.iter().any(|s| s.name.eq_ignore_ascii_case(n));
+    match m.as_str() {
+        "front" | "bumper" | "frontspace" => "FrontSpace".into(),
+        "top" | "top_turret" | "roof" | "roofspace" => "RoofSpace".into(),
+        "back1" | "dropper1" | "back" | "rear" | "rearspace1" => "RearSpace1".into(),
+        "back2" | "dropper2" | "rearspace2" => {
+            if has("RearSpace2") {
+                "RearSpace2".into()
+            } else {
+                "RearSpace1".into()
+            }
+        }
+        "intspace1" | "internal1" | "internal" => "IntSpace1".into(),
+        "intspace2" | "internal2" => "IntSpace2".into(),
+        "intspace3" | "internal3" => "IntSpace3".into(),
+        _ => spaces
+            .first()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "FrontSpace".into()),
+    }
+}
+
+pub fn part_allowed_in_space(part: &WeaponCatalogEntry, space: &GridSpace) -> bool {
+    let s = space.name.to_ascii_lowercase();
+    let mp = part.mount_point.to_ascii_lowercase();
+    if mp == "bumper" {
+        return s == "frontspace";
+    }
+    if mp == "dropper" {
+        return s == "rearspace1" || s == "rearspace2";
+    }
+    if part.turreted {
+        return s == "roofspace" && space.turreted;
+    }
+    if part.item_type == 2 {
+        if part.file_stem == "garmor" {
+            return true;
+        }
+        return s.starts_with("intspace");
+    }
+    if part.item_type == 1 {
+        return s.starts_with("intspace")
+            || s == "roofspace"
+            || s == "frontspace"
+            || s.starts_with("rearspace");
+    }
+    s == "frontspace" || s == "roofspace" || s.starts_with("rearspace")
+}
+
+pub fn find_weapon<'a>(
+    weapons: &'a [WeaponCatalogEntry],
+    key: &str,
+) -> Option<&'a WeaponCatalogEntry> {
+    let low = key.trim().to_ascii_lowercase();
+    weapons.iter().find(|w| {
+        w.id.eq_ignore_ascii_case(&low)
+            || w.file_stem.eq_ignore_ascii_case(&low)
+            || w.name.eq_ignore_ascii_case(&low)
+    })
+}
+
+pub fn grid_for_vehicle(
+    catalog: &GarageCatalog,
+    car: &VehicleCatalogEntry,
+) -> Option<ChassisGridDef> {
+    if car.grid_key.eq_ignore_ascii_case("Bike") {
+        return Some(bike_chassis_grid());
+    }
+    catalog
+        .grids
+        .get(&car.grid_key)
+        .or_else(|| catalog.grids.get(&car.class))
+        .or_else(|| catalog.grids.values().next())
+        .cloned()
+}
+
+pub fn cell_usable(space: &GridSpace, x: u32, y: u32) -> bool {
+    if x >= space.width || y >= space.height {
+        return false;
+    }
+    if space.mask == 0 {
+        return true;
+    }
+    let bit = y * space.width + x;
+    if bit >= 32 {
+        return true;
+    }
+    (space.mask & (1u32 << bit)) != 0
+}
+
+pub fn part_cell_filled(part: &WeaponCatalogEntry, dx: u32, dy: u32) -> bool {
+    if dx >= part.width || dy >= part.height {
+        return false;
+    }
+    if part.mask == 0 {
+        return true;
+    }
+    let bit = dy * part.width + dx;
+    if bit >= 32 {
+        return true;
+    }
+    (part.mask & (1u32 << bit)) != 0
+}
+
+impl GarageEditorState {
+    pub fn load_vehicle(&mut self, car: &VehicleCatalogEntry, catalog: &GarageCatalog) {
+        self.vehicle_vdf = car.vdf.clone();
+        self.variant_name = "Custom".to_string();
+        self.active_space_idx = 0;
+        self.placements.clear();
+        self.dirty_custom_vdf = false;
+
+        let grid = grid_for_vehicle(catalog, car);
+        let spaces = grid.map(|g| g.spaces).unwrap_or_default();
+
+        if let Some(var) = car.variants.first() {
+            self.engine = var.engine;
+            self.transmission = var.transmission;
+            self.suspension = var.suspension;
+            self.brakes = var.brakes;
+            self.paint = var.paint.clone().or_else(|| car.paints.first().cloned());
+
+            for item in var
+                .weapons
+                .iter()
+                .chain(var.specials.iter())
+                .chain(var.shields.iter())
+            {
+                if let Some(wp) = find_weapon(&catalog.weapons, &item.name) {
+                    let space_name = vdf_mount_to_space_name(&item.mount, &spaces);
+                    self.placements.push(PlacedPart {
+                        space_name,
+                        part_id: wp.id.clone(),
+                        x: item.x.max(0) as u32,
+                        y: item.y.max(0) as u32,
+                    });
+                }
+            }
+        } else {
+            self.engine = 0;
+            self.transmission = 0;
+            self.suspension = 0;
+            self.brakes = 0;
+            self.paint = car.paints.first().cloned();
+        }
+    }
+
+    pub fn can_place(
+        &self,
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        if !part_allowed_in_space(part, space) {
+            return false;
+        }
+        if x + part.width > space.width || y + part.height > space.height {
+            return false;
+        }
+        for dy in 0..part.height {
+            for dx in 0..part.width {
+                if !part_cell_filled(part, dx, dy) {
+                    continue;
+                }
+                if !cell_usable(space, x + dx, y + dy) {
+                    return false;
+                }
+            }
+        }
+        for existing in &self.placements {
+            if !existing.space_name.eq_ignore_ascii_case(&space.name) {
+                continue;
+            }
+            let Some(ew) = find_weapon(weapons, &existing.part_id) else {
+                continue;
+            };
+            for dy in 0..part.height {
+                for dx in 0..part.width {
+                    if !part_cell_filled(part, dx, dy) {
+                        continue;
+                    }
+                    let gx = x + dx;
+                    let gy = y + dy;
+                    if gx >= existing.x
+                        && gx < existing.x + ew.width
+                        && gy >= existing.y
+                        && gy < existing.y + ew.height
+                        && part_cell_filled(ew, gx - existing.x, gy - existing.y)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn try_place_at(
+        &mut self,
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        if !self.can_place(space, part, x, y, weapons) {
+            return false;
+        }
+        self.placements.push(PlacedPart {
+            space_name: space.name.clone(),
+            part_id: part.id.clone(),
+            x,
+            y,
+        });
+        self.dirty_custom_vdf = true;
+        true
+    }
+
+    pub fn try_auto_place(
+        &mut self,
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        for y in 0..space.height {
+            for x in 0..space.width {
+                if self.try_place_at(space, part, x, y, weapons) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn remove_at(
+        &mut self,
+        space_name: &str,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        let idx = self.placements.iter().position(|pl| {
+            if !pl.space_name.eq_ignore_ascii_case(space_name) {
+                return false;
+            }
+            let (w, h) = find_weapon(weapons, &pl.part_id)
+                .map(|wp| (wp.width, wp.height))
+                .unwrap_or((1, 1));
+            x >= pl.x && x < pl.x + w && y >= pl.y && y < pl.y + h
+        });
+        if let Some(i) = idx {
+            self.placements.remove(i);
+            self.dirty_custom_vdf = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn compute_totals(
+        &self,
+        car: &VehicleCatalogEntry,
+        catalog: &GarageCatalog,
+    ) -> GarageTotals {
+        let mut cost = car.cost;
+        let mut weight = car.weight_lb.max(0.0) as u32;
+        let mut armor = car.armor;
+        let mut internal_used = 0u32;
+
+        if let Some(t) = catalog.engine_tiers.get(self.engine as usize) {
+            cost += t.cost;
+        }
+        if let Some(t) = catalog.transmission_tiers.get(self.transmission as usize) {
+            cost += t.cost;
+        }
+        if let Some(t) = catalog.suspension_tiers.get(self.suspension as usize) {
+            cost += t.cost;
+        }
+        if let Some(t) = catalog.brakes_tiers.get(self.brakes as usize) {
+            cost += t.cost;
+        }
+        let hp = car
+            .engine_power_tiers
+            .get(self.engine as usize)
+            .copied()
+            .unwrap_or(car.engine_power)
+            .max(0.0) as u32;
+
+        for pl in &self.placements {
+            if let Some(wp) = find_weapon(&catalog.weapons, &pl.part_id) {
+                cost += wp.cost;
+                weight += wp.weight;
+                armor += wp.armor_points;
+                if pl.space_name.to_ascii_lowercase().starts_with("intspace") {
+                    internal_used += 1;
+                }
+            }
+        }
+        GarageTotals {
+            cost,
+            weight,
+            armor,
+            hp,
+            internal_used,
+        }
+    }
+
+    pub fn build_vdf_text(
+        &self,
+        car: &VehicleCatalogEntry,
+        all_vehicles: &[VehicleCatalogEntry],
+        catalog: &GarageCatalog,
+    ) -> String {
+        let totals = self.compute_totals(car, catalog);
+        let vname = self.variant_name.trim().replace(['\r', '\n'], "");
+        let vname = if vname.is_empty() {
+            "Custom".to_string()
+        } else {
+            vname
+        };
+        let car_idx = all_vehicles
+            .iter()
+            .position(|v| v.vdf.eq_ignore_ascii_case(&car.vdf))
+            .unwrap_or(0);
+        let stock_idx = car
+            .variants
+            .iter()
+            .position(|v| v.variant_name.eq_ignore_ascii_case(&vname))
+            .unwrap_or(0);
+
+        let mut lines = vec![
+            "Vehicle_Object".to_string(),
+            "Vehicle_Data {".to_string(),
+            format!("\tVariant_Name = {vname}"),
+            format!("\tCost = {}.00", totals.cost),
+            format!("\tChassis = {}", car.chassis),
+            format!("\tWeight = {}", totals.weight),
+            "\tTopSpeed = 0".to_string(),
+            "\tZeroToSixty = 0.00".to_string(),
+            "\tTurn = 0".to_string(),
+            "\tLateral = 0.00".to_string(),
+            "\tStop = 0".to_string(),
+            format!("\tArmor = {}", totals.armor),
+            format!("\tEngine = {}", self.engine),
+            format!("\tTransmission = {}", self.transmission),
+            format!("\tSuspension = {}", self.suspension),
+            format!("\tBrakes = {}", self.brakes),
+            format!("\tIndex = {car_idx}"),
+            format!("\tStock_Index = {stock_idx}"),
+        ];
+        if let Some(paint) = &self.paint
+            && !paint.trim().is_empty()
+        {
+            lines.push(format!("\tPaint = {}", paint.trim()));
+        }
+
+        let mut w_blocks = Vec::new();
+        let mut sp_blocks = Vec::new();
+        let mut sh_blocks = Vec::new();
+        for pl in &self.placements {
+            let Some(wp) = find_weapon(&catalog.weapons, &pl.part_id) else {
+                continue;
+            };
+            let mount = canonical_space_to_vdf_mount(&pl.space_name, wp);
+            let blk = format!(
+                "\t\t{mount} {{\r\n\t\t\tName = {}\r\n\t\t\tX = {}\r\n\t\t\tY = {}\r\n\t\t}}",
+                wp.id, pl.x, pl.y
+            );
+            match wp.item_type {
+                1 => sp_blocks.push(blk),
+                2 => sh_blocks.push(blk),
+                _ => w_blocks.push(blk),
+            }
+        }
+        lines.push("\tWeapons {".to_string());
+        lines.extend(w_blocks);
+        lines.push("\t}".to_string());
+        lines.push("\tSpecials {".to_string());
+        lines.extend(sp_blocks);
+        lines.push("\t}".to_string());
+        lines.push("\tShields {".to_string());
+        lines.extend(sh_blocks);
+        lines.push("\t}".to_string());
+        lines.push("}".to_string());
+        lines.join("\r\n")
+    }
+}
+
+pub fn grid_plate_rim(car: &VehicleCatalogEntry, space: &GridSpace) -> &'static str {
+    let cls = car.grid_key.to_ascii_lowercase();
+    let s = space.name.to_ascii_lowercase();
+    if s.starts_with("intspace") {
+        return if space.width >= 4 {
+            "sgrlgin4.rim"
+        } else {
+            "sgrlgin2.rim"
+        };
+    }
+    match (cls.as_str(), s.as_str()) {
+        ("small" | "bike", "frontspace") => "sgrsmhd1.rim",
+        ("small" | "bike", "roofspace") => "sgrsmrf1.rim",
+        ("small" | "bike", _) => "sgrsmbm1.rim",
+        ("medium", "frontspace") => "sgrmdhd1.rim",
+        ("medium", "roofspace") => "sgrmdrf1.rim",
+        ("medium", _) => "sgrmdbm1.rim",
+        ("other", "frontspace") => "sgrtkhd1.rim",
+        ("other", "roofspace") => "sgrtkrf1.rim",
+        ("other", "rearspace1") => "sgrtktr1.rim",
+        ("other", _) => "sgrtkbm1.rim",
+        (_, "frontspace") => "sgrlghd1.rim",
+        (_, "roofspace") => "sgrlgrf1.rim",
+        (_, "rearspace1") => "sgrlgtr1.rim",
+        _ => "sgrlgbm1.rim",
+    }
+}
+
+pub fn vehicles_with_lost(catalog: &GarageCatalog, include_lost: bool) -> Vec<VehicleCatalogEntry> {
+    let mut list = catalog.vehicles.clone();
+    if include_lost {
+        for lv in lost_vault_garage_vehicles() {
+            if !list.iter().any(|v| v.vdf.eq_ignore_ascii_case(&lv.vdf)) {
+                list.push(lv);
+            }
+        }
+    }
+    if list.is_empty() {
+        list.push(VehicleCatalogEntry {
+            vdf: "litstock.vdf".into(),
+            name: "'69 Dover Lightning V/X".into(),
+            description: "Classic muscle car.".into(),
+            class: "Medium".into(),
+            grid_key: "Medium".into(),
+            chassis: "clightn.cdf".into(),
+            cost: 15_000,
+            weight_lb: 3200.0,
+            armor: 10_000,
+            internal: 8_000,
+            engine_power: 350.0,
+            engine_power_tiers: vec![350.0, 420.0, 500.0, 600.0],
+            coef_drag: 6.0,
+            snap_file: "litsnap.rim".into(),
+            silhouette_file: "svcwcr01.rim".into(),
+            paints: vec!["clightn.tga".into()],
+            custom_paints: vec![],
+            weapons: vec![],
+            variants: vec![],
+        });
+    }
+    list
+}
+
+pub fn cell_occupant_map<'a>(
+    placements: &'a [PlacedPart],
+    space_name: &str,
+    weapons: &'a [WeaponCatalogEntry],
+) -> BTreeMap<(u32, u32), &'a WeaponCatalogEntry> {
+    let mut map = BTreeMap::new();
+    for pl in placements {
+        if !pl.space_name.eq_ignore_ascii_case(space_name) {
+            continue;
+        }
+        let Some(wp) = find_weapon(weapons, &pl.part_id) else {
+            continue;
+        };
+        for dy in 0..wp.height {
+            for dx in 0..wp.width {
+                if part_cell_filled(wp, dx, dy) {
+                    map.insert((pl.x + dx, pl.y + dy), wp);
+                }
+            }
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i82_formats::ascii::parse_vdf;
+    use i82_sim::catalog::{
+        default_brakes_tiers, default_engine_tiers, default_suspension_tiers,
+        default_transmission_tiers,
+    };
+
+    #[test]
+    fn wave162_rust_tetris_garage_places_validates_and_roundtrips_vdf() {
+        let front = GridSpace {
+            name: "FrontSpace".into(),
+            width: 3,
+            height: 2,
+            mask: 0b111111,
+            turreted: false,
+            ..Default::default()
+        };
+        let roof = GridSpace {
+            name: "RoofSpace".into(),
+            width: 2,
+            height: 2,
+            mask: 0b1111,
+            turreted: true,
+            ..Default::default()
+        };
+        let gun = WeaponCatalogEntry {
+            id: "Heavy_Machine_Gun".into(),
+            file_stem: "ghvymg".into(),
+            name: "Heavy Machine Gun".into(),
+            manuf: "Browning".into(),
+            description: "".into(),
+            kind: "Weapon".into(),
+            mount_point: "Weapon".into(),
+            width: 2,
+            height: 1,
+            mask: 0,
+            item_type: 0,
+            turreted: false,
+            sprite_file: "ghvymg.rim".into(),
+            image_width: 64,
+            image_height: 32,
+            damage: 180,
+            ammo: 200,
+            armor_points: 0,
+            cost: 1200,
+            weight: 300,
+        };
+        let turret = WeaponCatalogEntry {
+            id: "Turreted_Radar_Missile_Launcher".into(),
+            file_stem: "gturmisl".into(),
+            name: "Turreted Missile".into(),
+            manuf: "DynaDyne".into(),
+            description: "".into(),
+            kind: "Weapon".into(),
+            mount_point: "Turret".into(),
+            width: 2,
+            height: 2,
+            mask: 0,
+            item_type: 0,
+            turreted: true,
+            sprite_file: "gturmisl.rim".into(),
+            image_width: 64,
+            image_height: 64,
+            damage: 800,
+            ammo: 12,
+            armor_points: 0,
+            cost: 4000,
+            weight: 500,
+        };
+        let weapons = vec![gun.clone(), turret.clone()];
+
+        let mut g = GarageEditorState::default();
+        assert!(g.try_place_at(&front, &gun, 0, 0, &weapons));
+        assert!(!g.try_place_at(&front, &gun, 1, 0, &weapons));
+        assert!(!g.try_place_at(&front, &turret, 0, 0, &weapons));
+        assert!(g.try_place_at(&roof, &turret, 0, 0, &weapons));
+
+        let car = VehicleCatalogEntry {
+            vdf: "litstock.vdf".into(),
+            name: "Lightning".into(),
+            description: "".into(),
+            class: "Medium".into(),
+            grid_key: "Medium".into(),
+            chassis: "clightn.cdf".into(),
+            cost: 15_000,
+            weight_lb: 3000.0,
+            armor: 8000,
+            internal: 6000,
+            engine_power: 320.0,
+            engine_power_tiers: vec![320.0, 420.0],
+            coef_drag: 6.0,
+            snap_file: "litsnap.rim".into(),
+            silhouette_file: "svcwcr01.rim".into(),
+            paints: vec!["clightn.tga".into()],
+            custom_paints: vec![],
+            weapons: vec![],
+            variants: vec![],
+        };
+        let catalog = GarageCatalog {
+            vehicles: vec![car.clone()],
+            weapons,
+            grids: BTreeMap::new(),
+            instant_presets: vec![],
+            engine_tiers: default_engine_tiers(),
+            transmission_tiers: default_transmission_tiers(),
+            suspension_tiers: default_suspension_tiers(),
+            brakes_tiers: default_brakes_tiers(),
+            poetry_clips: vec![],
+        };
+        let vdf_text = g.build_vdf_text(&car, std::slice::from_ref(&car), &catalog);
+        let parsed = parse_vdf(&vdf_text).expect("valid retail VDF");
+        assert_eq!(parsed.chassis, "clightn.cdf");
+        assert_eq!(parsed.weapons.len(), 2);
+        assert_eq!(parsed.weapons[0].mount, "Front");
+        assert_eq!(parsed.weapons[1].mount, "Top_Turret");
+    }
+}
