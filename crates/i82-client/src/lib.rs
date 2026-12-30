@@ -5795,8 +5795,10 @@ pub fn step_simulation_system(
                 .map(|rt| &rt.presentation),
         );
         let music_track_val = music_track_opt.unwrap_or(0);
+        let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
+        let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"muted\":{muted},\"voices\":{voices_json}}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":{voices_json}}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;

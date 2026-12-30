@@ -358,7 +358,22 @@ fn shell_button_system(
     vfs: Res<ActiveVfs>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let actions: Vec<ShellAction> = pending_actions.0.drain(..).collect();
+    let now_secs = time.elapsed_secs();
+    if pending_actions.hover_entered {
+        pending_actions.hover_entered = false;
+        if shell.as_deref().is_some_and(|s| s.open) {
+            play_shell_sfx(
+                &mut commands,
+                audio_bank.as_deref_mut(),
+                audio_assets.as_deref_mut(),
+                vfs.provider.as_ref(),
+                now_secs,
+                "btover.wav",
+                0.35,
+            );
+        }
+    }
+    let actions: Vec<ShellAction> = pending_actions.actions.drain(..).collect();
     if actions.is_empty() {
         return;
     }
@@ -369,7 +384,6 @@ fn shell_button_system(
         return;
     }
 
-    let now_secs = time.elapsed_secs();
     play_shell_sfx(
         &mut commands,
         audio_bank.as_deref_mut(),
@@ -793,6 +807,12 @@ fn shell_button_system(
                     shell.dirty = true;
                 }
             }
+            ShellAction::GarageRestoreStock => {
+                let car = shell.current_vehicle(&catalog);
+                shell.garage.load_vehicle(&car, &catalog.garage);
+                shell.status_message = Some(format!("Restored {} stock loadout.", car.name));
+                shell.dirty = true;
+            }
             ShellAction::GarageCycleUpgrade(kind, d) => {
                 let max_tier = match kind {
                     0 => catalog.garage.engine_tiers.len().saturating_sub(1),
@@ -1016,6 +1036,22 @@ fn shell_button_system(
             ShellAction::OptionsToggleMute => {
                 if let Some(b) = audio_bank.as_deref_mut() {
                     b.muted = !b.muted;
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsCycleSfxVol(delta) => {
+                if let Some(b) = audio_bank.as_deref_mut() {
+                    let pct = ((b.sfx_volume * 100.0).round() as i32 + delta).clamp(0, 100);
+                    b.sfx_volume = pct as f32 / 100.0;
+                    shell.status_message = Some(format!("SFX Volume: {pct}%"));
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsCycleMusicVol(delta) => {
+                if let Some(b) = audio_bank.as_deref_mut() {
+                    let pct = ((b.music_volume * 100.0).round() as i32 + delta).clamp(0, 100);
+                    b.music_volume = pct as f32 / 100.0;
+                    shell.status_message = Some(format!("Music Volume: {pct}%"));
                 }
                 shell.dirty = true;
             }

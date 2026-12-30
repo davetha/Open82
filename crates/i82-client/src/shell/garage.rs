@@ -470,6 +470,29 @@ impl GarageEditorState {
         }
     }
 
+    pub fn used_cells_in_space(
+        &self,
+        space_name: &str,
+        weapons: &[WeaponCatalogEntry],
+    ) -> u32 {
+        let mut count = 0u32;
+        for pl in &self.placements {
+            if !pl.space_name.eq_ignore_ascii_case(space_name) {
+                continue;
+            }
+            if let Some(wp) = find_weapon(weapons, &pl.part_id) {
+                for dy in 0..wp.height {
+                    for dx in 0..wp.width {
+                        if part_cell_filled(wp, dx, dy) {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        count
+    }
+
     pub fn can_place(
         &self,
         space: &GridSpace,
@@ -483,6 +506,19 @@ impl GarageEditorState {
         }
         if x + part.width > space.width || y + part.height > space.height {
             return false;
+        }
+        if space.max_cell > 0 {
+            let mut part_cells = 0u32;
+            for dy in 0..part.height {
+                for dx in 0..part.width {
+                    if part_cell_filled(part, dx, dy) {
+                        part_cells += 1;
+                    }
+                }
+            }
+            if self.used_cells_in_space(&space.name, weapons) + part_cells > space.max_cell {
+                return false;
+            }
         }
         for dy in 0..part.height {
             for dx in 0..part.width {

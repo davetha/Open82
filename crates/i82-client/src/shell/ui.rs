@@ -18,7 +18,11 @@ use crate::shell::state::{
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
 #[derive(Resource, Default)]
-pub struct PendingShellActions(pub Vec<ShellAction>);
+pub struct PendingShellActions {
+    pub actions: Vec<ShellAction>,
+    pub last_hovered: Option<Entity>,
+    pub hover_entered: bool,
+}
 
 #[derive(Component, Clone)]
 pub struct ShellSpriteButton {
@@ -157,6 +161,7 @@ pub enum ShellAction {
     GarageClickCell(u32, u32),
     GarageAutoPlaceSelected,
     GarageClearSpace,
+    GarageRestoreStock,
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
     ChassisSetClassFilter(usize),
@@ -178,6 +183,8 @@ pub enum ShellAction {
     OptionsToggleLensFlares,
     OptionsToggleHudHelpers,
     OptionsToggleMute,
+    OptionsCycleSfxVol(i32),
+    OptionsCycleMusicVol(i32),
     OptionsToggleProfanityVo,
     OptionsTestPoetry,
     OptionsStartRebind(&'static str),
@@ -207,6 +214,7 @@ pub fn shell_pointer_hit_test_system(
     window_q: Query<&Window, With<PrimaryWindow>>,
     mut pending: ResMut<PendingShellActions>,
     mut buttons: Query<(
+        Entity,
         &ComputedNode,
         &UiGlobalTransform,
         &ShellAction,
@@ -229,8 +237,12 @@ pub fn shell_pointer_hit_test_system(
     let held = mouse.pressed(MouseButton::Left);
 
     let mut fired = false;
-    for (computed, transform, action, sprite_btn, maybe_img) in &mut buttons {
+    let mut now_hovered: Option<Entity> = None;
+    for (ent, computed, transform, action, sprite_btn, maybe_img) in &mut buttons {
         let inside = phys_pos.is_some_and(|pt| computed.contains_point(*transform, pt));
+        if inside && now_hovered.is_none() {
+            now_hovered = Some(ent);
+        }
         if let (Some(sb), Some(mut img)) = (sprite_btn, maybe_img) {
             let want = if inside && held {
                 &sb.pressed
@@ -244,10 +256,14 @@ pub fn shell_pointer_hit_test_system(
             }
         }
         if clicked && inside && !fired {
-            pending.0.push(action.clone());
+            pending.actions.push(action.clone());
             fired = true;
         }
     }
+    if now_hovered.is_some() && now_hovered != pending.last_hovered {
+        pending.hover_entered = true;
+    }
+    pending.last_hovered = now_hovered;
 }
 
 pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handle<Image>) {
@@ -2332,6 +2348,14 @@ fn render_garage_screen(
         C_RED,
         chrome,
     );
+    spawn_small_btn(
+        commands,
+        act,
+        "Restore Stock",
+        ShellAction::GarageRestoreStock,
+        C_AMBER,
+        chrome,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2777,6 +2801,8 @@ fn render_options_screen(
             }
         }
         1 => {
+            let sfx_pct = (audio_bank.map_or(0.65, |b| b.sfx_volume) * 100.0).round() as u32;
+            let mus_pct = (audio_bank.map_or(0.30, |b| b.music_volume) * 100.0).round() as u32;
             spawn_push_btn(
                 commands,
                 body,
@@ -2787,6 +2813,24 @@ fn render_options_screen(
                     "ON"
                 },
                 ShellAction::OptionsToggleMute,
+                chrome,
+            );
+            spawn_cycle_row(
+                commands,
+                body,
+                "SFX & ENGINE VOLUME",
+                &format!("{sfx_pct}%"),
+                ShellAction::OptionsCycleSfxVol(-10),
+                ShellAction::OptionsCycleSfxVol(10),
+                chrome,
+            );
+            spawn_cycle_row(
+                commands,
+                body,
+                "MUSIC VOLUME",
+                &format!("{mus_pct}%"),
+                ShellAction::OptionsCycleMusicVol(-10),
+                ShellAction::OptionsCycleMusicVol(10),
                 chrome,
             );
             spawn_push_btn(

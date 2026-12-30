@@ -326,8 +326,8 @@ function playVoClip(clipName, vol = 0.8) {
   webAudio.voAudio.play().catch(() => {});
 }
 
-function syncMusicTrack(trackNum, pausedOrMuted) {
-  if (!trackNum || trackNum <= 0 || pausedOrMuted) {
+function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
+  if (!trackNum || trackNum <= 0 || pausedOrMuted || musicVol <= 0.005) {
     if (webAudio.musicEl && !webAudio.musicEl.paused) webAudio.musicEl.pause();
     return;
   }
@@ -337,8 +337,8 @@ function syncMusicTrack(trackNum, pausedOrMuted) {
     if (webAudio.musicEl) webAudio.musicEl.pause();
     webAudio.musicEl = new Audio(`/assets/file/Track${num}.ogg`);
     webAudio.musicEl.loop = true;
-    webAudio.musicEl.volume = 0.35;
   }
+  webAudio.musicEl.volume = Math.max(0, Math.min(1, Number(musicVol) || 0.35));
   if (webAudio.ctx?.state === "running" && webAudio.musicEl.paused) {
     webAudio.musicEl.play().catch(() => {});
   }
@@ -348,29 +348,31 @@ function tickAudioFrame() {
   requestAnimationFrame(tickAudioFrame);
   if (!webAudio.ctx || webAudio.ctx.state !== "running") return;
   try {
+    let sfxScale = 1.0;
     const stRaw = wasm.get_audio_state_json?.();
     if (stRaw) {
       const st = JSON.parse(stRaw);
       const muted = Boolean(st.muted);
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;
       const silenceLoops = muted || menuOpen;
-      syncLoopVoice("engine", st.engineWav, silenceLoops ? 0 : st.engineVol, st.enginePitch || 1.0);
-      syncLoopVoice("skid", st.skidWav, silenceLoops ? 0 : st.skidVol, 1.0);
-      syncLoopVoice("roadNoise", st.roadWav, silenceLoops ? 0 : st.roadVol, st.roadPitch || 1.0);
-      syncLoopVoice("ambient", st.ambientWav, silenceLoops ? 0 : st.ambientVol, 1.0);
-      syncLoopVoice("sticky", st.stickyWav, silenceLoops ? 0 : st.stickyVol, 1.0);
-      syncLoopVoice("siren", st.sirenWav, silenceLoops ? 0 : st.sirenVol, 1.0);
-      syncLoopVoice("fireLoop", st.fireLoopWav, silenceLoops ? 0 : st.fireLoopVol, 1.0);
-      syncLoopVoice("stallLoop", st.stallLoopWav, silenceLoops ? 0 : st.stallLoopVol, 1.0);
-      syncLoopVoice("weaponLoop", silenceLoops ? "" : st.weaponLoopWav, silenceLoops ? 0 : (st.weaponLoopVol ?? 0.42), 1.0);
+      sfxScale = Number.isFinite(st.sfxVol) ? Math.max(0, Math.min(1.5, st.sfxVol / 0.65)) : 1.0;
+      syncLoopVoice("engine", st.engineWav, silenceLoops ? 0 : st.engineVol * sfxScale, st.enginePitch || 1.0);
+      syncLoopVoice("skid", st.skidWav, silenceLoops ? 0 : st.skidVol * sfxScale, 1.0);
+      syncLoopVoice("roadNoise", st.roadWav, silenceLoops ? 0 : st.roadVol * sfxScale, st.roadPitch || 1.0);
+      syncLoopVoice("ambient", st.ambientWav, silenceLoops ? 0 : st.ambientVol * sfxScale, 1.0);
+      syncLoopVoice("sticky", st.stickyWav, silenceLoops ? 0 : st.stickyVol * sfxScale, 1.0);
+      syncLoopVoice("siren", st.sirenWav, silenceLoops ? 0 : st.sirenVol * sfxScale, 1.0);
+      syncLoopVoice("fireLoop", st.fireLoopWav, silenceLoops ? 0 : st.fireLoopVol * sfxScale, 1.0);
+      syncLoopVoice("stallLoop", st.stallLoopWav, silenceLoops ? 0 : st.stallLoopVol * sfxScale, 1.0);
+      syncLoopVoice("weaponLoop", silenceLoops ? "" : st.weaponLoopWav, silenceLoops ? 0 : (st.weaponLoopVol ?? 0.42) * sfxScale, 1.0);
       syncPositionalVoices(st.voices, silenceLoops);
-      syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused));
+      syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused), st.musicVol ?? 0.30);
     }
     const evRaw = wasm.drain_audio_events_json?.();
     if (evRaw && evRaw !== "[]") {
       for (const ev of JSON.parse(evRaw)) {
-        if (ev?.vo) playVoClip(ev.vo, ev.vol ?? 0.8);
-        if (ev?.wav) playOneShotWav(ev.wav, ev.vol ?? 0.7, ev.pan ?? 0);
+        if (ev?.vo) playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale);
+        if (ev?.wav) playOneShotWav(ev.wav, (ev.vol ?? 0.7) * sfxScale, ev.pan ?? 0);
       }
     }
   } catch {}
