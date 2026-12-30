@@ -2369,11 +2369,7 @@ fn render_garage_screen(
                 font_size: FontSize::Px(12.0),
                 ..default()
             },
-            TextColor(if active {
-                C_RETAIL_GREEN
-            } else {
-                C_RETAIL_LABEL
-            }),
+            TextColor(if active { Color::BLACK } else { C_RETAIL_LABEL }),
         ));
     }
 
@@ -2904,12 +2900,12 @@ fn render_garage_screen(
     commands.spawn((
         ChildOf(info_box),
         Text::new(format!(
-            "Armor: {} pts.  |  Weight: {} lb",
+            "Armor: {} pts. | Wt: {} lb",
             totals.armor / 100,
             totals.weight
         )),
         TextFont {
-            font_size: FontSize::Px(11.0),
+            font_size: FontSize::Px(10.5),
             ..default()
         },
         TextColor(C_RETAIL_GREEN),
@@ -4098,7 +4094,7 @@ fn render_mobile_shell(
                             width: Val::Percent(100.0),
                             min_height: Val::Px(btn_h),
                             padding: UiRect {
-                                left: Val::Px(24.0),
+                                left: Val::Px(if vp.portrait { 34.0 } else { 32.0 }),
                                 right: Val::Px(8.0),
                                 top: Val::Px(4.0),
                                 bottom: Val::Px(4.0),
@@ -4113,7 +4109,7 @@ fn render_mobile_shell(
                     ChildOf(btn),
                     Text::new(lbl),
                     TextFont {
-                        font_size: FontSize::Px(14.0),
+                        font_size: FontSize::Px(if vp.portrait { 12.5 } else { 13.5 }),
                         ..default()
                     },
                     TextColor(C_PHOSPHOR),

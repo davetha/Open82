@@ -1,9 +1,9 @@
 use super::wave64::parked_session;
 use super::*;
-use crate::world::{GateInstance, MeshTri, SolidBoxCollider, make_mesh_collider};
+use crate::world::{make_mesh_collider, GateInstance, MeshTri, SolidBoxCollider};
 use crate::{
-    FIXED_DT, PlayerCommand, SimSession, VehicleInput, modes::GameMode, step_vehicle,
-    tests::load_test_session_mode,
+    modes::GameMode, step_vehicle, tests::load_test_session_mode, PlayerCommand, SimSession,
+    VehicleInput, FIXED_DT,
 };
 
 fn interact(sim: &mut SimSession) {
@@ -162,12 +162,14 @@ fn wave66_t11_replacement_walk_from_front() {
 pub(crate) fn triangle(a: Vec3, b: Vec3, c: Vec3) -> MeshTri {
     let min = a.min(b).min(c);
     let max = a.max(b).max(c);
+    let n = (b - a).cross(c - a).normalize();
     MeshTri {
         surface: None,
         a,
         b,
         c,
-        normal: (b - a).cross(c - a).normalize(),
+        normal: n,
+        faces_up: n.y > 0.0,
         min_x: min.x,
         min_y: min.y,
         min_z: min.z,
@@ -328,11 +330,10 @@ fn wave66_half_cell_gap_and_deep_pocket() {
         let mut crossed = false;
         for _ in 0..720 {
             ped.walk_to(goal, &sim.world, FIXED_DT);
-            assert!(
-                sim.world
-                    .resolve_horizontal_collision(ped.position, 0.54, 0.85)
-                    .is_none()
-            );
+            assert!(sim
+                .world
+                .resolve_horizontal_collision(ped.position, 0.54, 0.85)
+                .is_none());
             if (ped.position.z - start.z - 6.).abs() < 0.05 {
                 assert!(
                     (ped.position.x - start.x - x).abs() < 0.06,
@@ -533,8 +534,8 @@ fn wave66_irregular_prop_blast_and_late_join() {
 
 #[test]
 fn wave66_camera_interruption_skip_and_early_reveal() {
-    use SlcOpcode::*;
     use i82_formats::slc::{SlcInstruction, SlcThreadInit};
+    use SlcOpcode::*;
     for skip in [false, true] {
         let mut sim = parked_session();
         let script = SlcScript {
@@ -617,12 +618,11 @@ fn wave66_camera_interruption_skip_and_early_reveal() {
             cmd.vehicle.brake = 1.;
             sim.step(FIXED_DT, &cmd);
         } else {
-            assert!(
-                sim.mission_runtime
-                    .as_mut()
-                    .unwrap()
-                    .complete_camera_transition(second)
-            );
+            assert!(sim
+                .mission_runtime
+                .as_mut()
+                .unwrap()
+                .complete_camera_transition(second));
             tick(&mut sim);
         }
         let rt = sim.mission_runtime.as_mut().unwrap();

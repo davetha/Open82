@@ -49,6 +49,10 @@ pub struct MeshTri {
     pub b: Vec3,
     pub c: Vec3,
     pub normal: Vec3,
+    /// True when the raw (unflipped) triangle normal faces upward (`raw_n.y > 0.0`).
+    /// Preserves deck tops vs tunnel/overpass undersides so ceiling clamps never push
+    /// vehicles downward through bridge or Capture the Trout base decks.
+    pub faces_up: bool,
     pub min_x: f32,
     pub max_x: f32,
     pub min_y: f32,
@@ -721,6 +725,7 @@ fn extract_mesh_tris_and_coll_boxes(
                     b,
                     c,
                     normal: if n.y < 0.0 { -n } else { n },
+                    faces_up: n.y > 0.0,
                     min_x: a.x.min(b.x).min(c.x),
                     max_x: a.x.max(b.x).max(c.x),
                     min_y: a.y.min(b.y).min(c.y),
@@ -1712,6 +1717,9 @@ impl SimWorld {
                 && mesh.max_z >= origin.z - radius
             {
                 for t in &mesh.floor_tris {
+                    if t.faces_up && mesh.is_support && recovery_center.is_none() {
+                        continue;
+                    }
                     if t.min_y < top
                         && (recovery_center.is_some() || t.max_y > middle)
                         && t.min_x <= origin.x + radius
@@ -1978,9 +1986,17 @@ impl SimWorld {
         Some((hi, None, None))
     }
 
-    // A roof approaching a polygon from below must meet its underside. Keep
-    // this sweep independent of support eligibility and SBX triangle winding.
+    // A roof approaching a polygon from below must meet its underside.
     pub(crate) fn ceiling_hit(&self, from: Vec3, to: Vec3) -> Option<CollisionHit> {
+        self.ceiling_hit_filtered(from, to, false)
+    }
+
+    pub(crate) fn ceiling_hit_filtered(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        skip_support_up_faces: bool,
+    ) -> Option<CollisionHit> {
         if to.y <= from.y {
             return None;
         }
@@ -2002,6 +2018,9 @@ impl SimWorld {
                 continue;
             }
             for tri in &mc.floor_tris {
+                if skip_support_up_faces && tri.faces_up && mc.is_support {
+                    continue;
+                }
                 let before = (from - tri.a).dot(tri.normal);
                 let after = (to - tri.a).dot(tri.normal);
                 if before > 0.0 || after <= 0.0 {

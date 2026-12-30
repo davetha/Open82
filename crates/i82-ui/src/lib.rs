@@ -3193,7 +3193,10 @@ fn sync_retail_bitmap_hud_system(
                 0.80_f32,
             ),
             HudBitmapBanner::PromptBanner => (
-                prompt_banner_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
+                prompt_banner_val
+                    .as_ref()
+                    .map(|v| v.0.as_str())
+                    .unwrap_or(""),
                 prompt_banner_val
                     .as_ref()
                     .map(|v| v.1)
@@ -4068,13 +4071,15 @@ fn update_driving_hud_panels_and_bars(
             HudTextRole::ModeSub => {
                 let mut line = if snap.game_mode == GameMode::Race {
                     snap.mode_banner.clone()
-                } else if let Some(obj) = &snap.mission_objective {
+                } else if hud_opts.show_helper_banners
+                    && let Some(obj) = &snap.mission_objective
+                {
                     if let Some(dist_m) = state.mission_beacon_dist_m {
                         format!("OBJ: {obj} ({:.0}m)", dist_m.max(0.0))
                     } else {
                         format!("OBJ: {obj}")
                     }
-                } else if state.is_scripted_mission {
+                } else if hud_opts.show_helper_banners && state.is_scripted_mission {
                     let desc = snap.description.trim();
                     if desc.is_empty() {
                         "MISSION BRIEFING".to_string()
@@ -5713,6 +5718,22 @@ mod tests {
             is_scripted_mission: true,
         });
         app.update();
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<(&HudTextRole, &Text)>();
+            for (role, txt) in q.iter(world) {
+                if *role == HudTextRole::ModeSub {
+                    assert_eq!(
+                        txt.0, "",
+                        "Classic HUD (show_helper_banners=false) hides invented OBJ: helper banner"
+                    );
+                }
+            }
+        }
+        app.insert_resource(HudDisplayOptions {
+            show_helper_banners: true,
+        });
+        app.update();
         let world = app.world_mut();
         let mut mode_sub = None;
         let mut feed_top = None;
@@ -5774,6 +5795,9 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             is_scripted_mission: true,
+        });
+        app.insert_resource(HudDisplayOptions {
+            show_helper_banners: true,
         });
         app.update();
         let world = app.world_mut();

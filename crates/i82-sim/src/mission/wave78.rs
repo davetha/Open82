@@ -4091,6 +4091,7 @@ fn wave105_shields() {
     assert!(!car.engine_running);
     for scripted in [false, true] {
         let mut victim = car.clone();
+        victim.is_player = true;
         victim.occupied = true;
         victim.script_controlled = scripted;
         victim.threats.stall_timer = FIXED_DT;
@@ -4102,6 +4103,18 @@ fn wave105_shields() {
         assert_eq!(victim.threats.magma_beacon_timer, 0.);
         assert_eq!(victim.engine_running, scripted);
         println!("DAMAGE havik {scripted} {}", victim.engine_running);
+    }
+    {
+        let mut bot = car.clone();
+        bot.is_player = false;
+        bot.occupied = true;
+        bot.script_controlled = false;
+        bot.threats.stall_timer = FIXED_DT;
+        let world = parked_session().world;
+        crate::step_vehicle(&mut bot, Default::default(), &world, FIXED_DT);
+        assert!(!bot.engine_running);
+        crate::step_vehicle(&mut bot, Default::default(), &world, FIXED_DT);
+        assert!(bot.engine_running, "occupied AI bot must auto-restart after HaVIK stall");
     }
     car.spec.shields.fire_shield = false;
     weapons::ignite_vehicle(&mut car, false, false, &mut events);

@@ -1819,6 +1819,12 @@ fn shell_net_and_art_poll_system(
         if let Some(pid) = net.local_peer_id {
             sim.session.set_local_peer_id(Some(pid));
             sim.mp_status = format!("MP: {}", net.current_room_name);
+            sim.session.mp_auto_respawn = net.room_auto_respawn;
+            sim.session
+                .set_match_options(net.room_time_limit_min, net.room_potato_timer_sec);
+            sim.session.set_condition_limit(net.room_condition_limit);
+            sim.session.set_team_count(net.room_team_count);
+            crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
             sim.session.set_mp_ai_config(
                 net.room_ai_bots,
                 net.room_ai_difficulty,
@@ -1927,6 +1933,12 @@ fn shell_net_and_art_poll_system(
                 .first()
                 .and_then(|ws| ws.iter().find(|w| w.turreted).map(|w| w.turret_yaw))
                 .unwrap_or(0.0);
+            let wheel_blown: u8 = player
+                .wheel_blown
+                .iter()
+                .enumerate()
+                .fold(0u8, |acc, (i, &b)| acc | if b { 1 << i } else { 0 });
+            let ped_anim = crate::ped_animation_code(ped);
             let pkt = serde_json::json!({
                 "type": "state",
                 "pos": [pos.x, pos.y, pos.z],
@@ -1940,8 +1952,10 @@ fn shell_net_and_art_poll_system(
                 "ped_yaw": ped.yaw,
                 "ped_vel": [ped.velocity.x, ped.velocity.y, ped.velocity.z],
                 "ped_grounded": ped.grounded,
+                "ped_anim": ped_anim,
                 "steer": player.steer_angle,
                 "flags": flags,
+                "wheel_blown": wheel_blown,
                 "ping_ms": net.last_rtt_ms,
                 "health": player.internal,
                 "armor": player.armor,
@@ -2008,6 +2022,38 @@ fn handle_ws_packet(
             let team = v.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
             let ai_bots = v.get("ai_bots").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
             let ai_difficulty = v.get("ai_difficulty").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
+            let time_limit_min = v
+                .get("time_limit_min")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(10) as u32;
+            let condition_limit = v
+                .get("condition_limit")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as u32;
+            let potato_timer_sec = v
+                .get("potato_timer_sec")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(45) as u32;
+            let team_count = v.get("team_count").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            let auto_respawn = v
+                .get("auto_respawn")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let max_value = v.get("max_value").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let max_weight_class = v
+                .get("max_weight_class")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let restrict_flags: Vec<String> = v
+                .get("restrict_flags")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
 
             net.local_peer_id = Some(pid);
             net.host_peer_id = Some(hpid);
@@ -2017,6 +2063,14 @@ fn handle_ws_packet(
             net.current_mode = mode_str.clone();
             net.room_ai_bots = ai_bots;
             net.room_ai_difficulty = ai_difficulty;
+            net.room_time_limit_min = time_limit_min;
+            net.room_condition_limit = condition_limit;
+            net.room_potato_timer_sec = potato_timer_sec;
+            net.room_team_count = team_count;
+            net.room_auto_respawn = auto_respawn;
+            net.room_max_value = max_value;
+            net.room_max_weight_class = max_weight_class;
+            net.room_restrict_flags = restrict_flags;
             net.sync_launch = sync_launch;
             net.local_team = team;
             net.peers.clear();
@@ -2077,6 +2131,12 @@ fn handle_ws_packet(
             if let Some(sim) = active_sim {
                 sim.session.set_local_peer_id(Some(pid));
                 sim.mp_status = format!("MP: {room_name}");
+                sim.session.mp_auto_respawn = net.room_auto_respawn;
+                sim.session
+                    .set_match_options(net.room_time_limit_min, net.room_potato_timer_sec);
+                sim.session.set_condition_limit(net.room_condition_limit);
+                sim.session.set_team_count(net.room_team_count);
+                crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
                 sim.session
                     .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
             }
@@ -2117,6 +2177,12 @@ fn handle_ws_packet(
             let team = v.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
             if let Some(p) = net.peers.iter_mut().find(|x| x.peer_id == pid) {
                 p.team = team;
+            }
+            if net.local_peer_id == Some(pid) {
+                net.local_team = team;
+                if let Some(sim) = active_sim {
+                    crate::apply_local_team_and_relocate(&mut sim.session, team);
+                }
             }
         }
         "host_changed" => {

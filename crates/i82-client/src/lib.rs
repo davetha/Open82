@@ -1484,7 +1484,7 @@ pub fn mission_beacon_dist_m(sim: &SimSession) -> Option<f32> {
     Some((beacon.x - origin.x).hypot(beacon.z - origin.z))
 }
 
-fn apply_local_team_and_relocate(session: &mut SimSession, team: i32) {
+pub(crate) fn apply_local_team_and_relocate(session: &mut SimSession, team: i32) {
     let prev_team = session
         .player_vehicle_index()
         .map(|i| session.vehicles[i].team);
@@ -2317,7 +2317,7 @@ pub fn ped_anim_code_to_clip(code: u8) -> usize {
     }
 }
 
-fn ped_animation_code(ped: &PedestrianState) -> u8 {
+pub(crate) fn ped_animation_code(ped: &PedestrianState) -> u8 {
     if ped.swimming {
         6
     } else if ped.roll_timer > 0.0 {
@@ -5566,6 +5566,9 @@ pub fn step_simulation_system(
 
     let listener_pos = sim_res.session.player_position();
     let sticky_muted = audio_bank.as_deref().is_some_and(|b| b.muted);
+    #[cfg(target_arch = "wasm32")]
+    let sticky_sfx_scale = 1.0;
+    #[cfg(not(target_arch = "wasm32"))]
     let sticky_sfx_scale = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
     let (sticky_wav_opt, sticky_vol_raw) = select_sticky_loop(
         listener_pos,
@@ -10242,7 +10245,8 @@ pub fn step_vfx_and_extras_system(
             hud.target_internal_frac =
                 (tgt.internal / tgt.spec.max_internal.max(1.0)).clamp(0.0, 1.0);
             hud.target_armor_frac = (tgt.armor / tgt.spec.max_armor.max(1.0)).clamp(0.0, 1.0);
-            let world_pt = tgt.position + Vec3::Y * (tgt.spec.half_height * 2.0 + 0.9);
+            // Retail 0x10153b6e: project target hull center (not 0.9 m above the roof).
+            let world_pt = tgt.position + tgt.rotation * (Vec3::Y * tgt.spec.half_height);
             if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
                 && ndc.z > 0.0
                 && ndc.x.abs() <= 0.96
@@ -10250,12 +10254,16 @@ pub fn step_vfx_and_extras_system(
             {
                 hud.target_screen_norm = Some([(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5]);
                 hud.target_offscreen_dir = None;
-                // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px.
+                // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px,
+                // normalized by UiScale so high-DPI / 1080p viewports do not double-scale.
                 let depth = (tgt.position - cam_gtf.translation()).length().max(1.5);
                 let size_m = tgt.spec.half_width.max(tgt.spec.half_length).max(2.0);
-                let vp_h = camera.logical_viewport_size().map(|v| v.y).unwrap_or(720.0);
-                let focal_px = vp_h * 0.78;
-                let proj_r = (focal_px * size_m / depth).clamp(23.0, 150.0);
+                let vp_sz = camera
+                    .logical_viewport_size()
+                    .unwrap_or(Vec2::new(1280.0, 720.0));
+                let ui_s = i82_ui::retail_hud_ui_scale(vp_sz.x, vp_sz.y).max(0.38);
+                let focal_px = vp_sz.y * 0.78;
+                let proj_r = (focal_px * size_m / (depth * ui_s)).clamp(23.0, 150.0);
                 if let Some(tov) = target_overlay.as_deref_mut() {
                     tov.projected_radius_px = proj_r;
                     tov.label_y_offset_px = -(16.0 + 0.5333 * proj_r);

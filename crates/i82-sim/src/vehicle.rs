@@ -1746,10 +1746,10 @@ impl VehicleState {
 
     pub(crate) fn tick_attachments(&mut self, dt: f32) {
         self.tick_magma(dt);
-        // 0x1005f550 -> 0x1007c5e0 bypasses the manual input gate.
-        // Even a surviving wreck can roll ignition. It cannot drive.
+        // Retail CAR::vtable+0x198: player car (0x1005f550) restarts only under script control,
+        // while base CAR (0x10053be0) restarts whenever scripted OR occupied by a driver/bot.
         if self.tick_havik(dt)
-            && self.script_controlled
+            && (self.script_controlled || (!self.is_player && self.occupied))
             && !self.engine_running
             && self.ignition_delay == 0.
         {
@@ -3721,7 +3721,7 @@ fn integrate_vehicle(
         for &corner in &corners[4..] {
             let from = previous_position + previous_rotation * corner;
             let to = v.position + v.rotation * corner;
-            if let Some(hit) = world.ceiling_hit(from, to) {
+            if let Some(hit) = world.ceiling_hit_filtered(from, to, true) {
                 v.position += hit.push_out;
                 v.velocity -= hit.normal * v.velocity.dot(hit.normal).min(0.0);
             }
@@ -6279,6 +6279,62 @@ mod tests {
             "vehicle should cross bridge seam to span 2 (z={})",
             v.position.z
         );
+    }
+
+    #[test]
+    fn wave173_sloped_bridge_ramp_and_hard_landing_never_trigger_ceiling_pushdown() {
+        let mut world = audit_world();
+        let tri = crate::mission::wave66::triangle;
+        let ramp = vec![
+            tri(
+                Vec3::new(6.0, 20.0, 2.0),
+                Vec3::new(26.0, 23.5, 22.0),
+                Vec3::new(26.0, 20.0, 2.0),
+            ),
+            tri(
+                Vec3::new(6.0, 20.0, 2.0),
+                Vec3::new(6.0, 23.5, 22.0),
+                Vec3::new(26.0, 23.5, 22.0),
+            ),
+        ];
+        assert!(
+            ramp.iter().all(|t| t.faces_up),
+            "sloped ramp top faces must be marked faces_up"
+        );
+        world.mesh_colliders.push(
+            crate::world::make_mesh_collider(None, "trout_ramp".into(), true, ramp, vec![])
+                .unwrap(),
+        );
+
+        let mut v = VehicleState::spawn(
+            2,
+            2,
+            "RampLanding",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::new(16.0, 22.2, 12.0),
+            Quat::IDENTITY,
+        );
+        v.velocity = Vec3::new(0.0, -20.0, 18.0);
+        let inp = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..40 {
+            step_vehicle(&mut v, inp, &world, 1.0 / 60.0);
+            if v.position.z > 20.5 {
+                break;
+            }
+            let deck_y = 20.0 + 3.5 * ((v.position.z - 2.0) / 20.0).clamp(0.0, 1.0);
+            assert!(
+                v.position.y >= deck_y - 0.55,
+                "hard landing pushed vehicle through sloped deck at z={} y={} deck={}",
+                v.position.z,
+                v.position.y,
+                deck_y
+            );
+        }
     }
 }
 

@@ -503,7 +503,8 @@ pub fn announcer_event_for_sim_event(ev: &SimEvent) -> Option<(AnnouncerEvent, f
                 Some((AnnouncerEvent::TroutTaken, 4.0))
             } else if low.contains("held the hot potato too long") {
                 Some((AnnouncerEvent::HotPotatoBoom, 4.0))
-            } else if low.contains("has the hot potato") || low.contains("you have the hot potato") {
+            } else if low.contains("has the hot potato") || low.contains("you have the hot potato")
+            {
                 Some((AnnouncerEvent::HotPotatoPass, 4.0))
             } else {
                 None
@@ -672,8 +673,10 @@ pub fn event_audio_cue_with_pos_opts_for(
             }
             let min_int = if is_looping_weapon_wav(mapped) {
                 0.14
+            } else if matches!(class, WeaponClass::Slug | WeaponClass::Cannon) {
+                0.08
             } else {
-                0.22
+                0.20
             };
             Some((mapped.to_ascii_lowercase(), 0.72, min_int, Some(*position)))
         }

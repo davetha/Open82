@@ -1,7 +1,7 @@
 use super::wave64::parked_session;
 use super::*;
-use crate::world::{MeshTri, SolidBoxCollider, make_mesh_collider};
-use crate::{FIXED_DT, PlayerCommand, VehicleInput, WeaponClass, step_vehicle, weapons};
+use crate::world::{make_mesh_collider, MeshTri, SolidBoxCollider};
+use crate::{step_vehicle, weapons, PlayerCommand, VehicleInput, WeaponClass, FIXED_DT};
 use i82_formats::slc::{SlcInstruction, SlcThreadInit};
 
 fn wall(center: Vec3, x: f32, z: f32) -> SolidBoxCollider {
@@ -19,12 +19,14 @@ fn deck(world: &mut SimWorld, id: u32, p: Vec3, rot: Quat) {
         [(-30., -30.), (0., 30.), (30., -30.)].map(|(x, z)| p + rot * Vec3::new(x, 0., z));
     let min = a.min(b).min(c);
     let max = a.max(b).max(c);
+    let n = rot * Vec3::Y;
     let tri = MeshTri {
         surface: None,
         a,
         b,
         c,
-        normal: rot * Vec3::Y,
+        normal: n,
+        faces_up: n.y > 0.0,
         min_x: min.x,
         max_x: max.x,
         min_y: min.y,
@@ -107,11 +109,9 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
             .breakable_boxes
             .insert(id, vec![wall(box_pos - Vec3::Y, 1., 1.)]);
         assert!(world.sample_ground(support).on_driveable_prop);
-        assert!(
-            world
-                .resolve_horizontal_collision(box_pos, 0.2, 0.5)
-                .is_some()
-        );
+        assert!(world
+            .resolve_horizontal_collision(box_pos, 0.2, 0.5)
+            .is_some());
 
         let script = SlcScript {
             commands: vec!["destroy".into(), "isDead".into()],
@@ -187,18 +187,16 @@ fn wave65_unified_prop_break_idempotency_and_collider_removal() {
         assert_eq!(sim.world.breakables[0].impact_velocity, first);
         assert_eq!(sim.events.iter().filter(|e| matches!(e, SimEvent::PropBroken { prop_id: 42, position, sound } if *position == center && sound == "break.wav")).count(), 1);
         sim.world.step_gates_and_switches(FIXED_DT);
-        assert!(
-            sim.world
-                .mesh_colliders
-                .iter()
-                .all(|m| m.active == (m.prop_id != Some(id)))
-        );
+        assert!(sim
+            .world
+            .mesh_colliders
+            .iter()
+            .all(|m| m.active == (m.prop_id != Some(id))));
         assert!(!sim.world.sample_ground(support).on_driveable_prop);
-        assert!(
-            sim.world
-                .resolve_horizontal_collision(box_pos, 0.2, 0.5)
-                .is_none()
-        );
+        assert!(sim
+            .world
+            .resolve_horizontal_collision(box_pos, 0.2, 0.5)
+            .is_none());
     }
 }
 
@@ -221,11 +219,10 @@ fn wave65_pedestrian_corner_detour_and_entry_limits() {
         let mut crossing = 0.0_f32;
         for _ in 0..640 {
             ped.walk_to(goal, &sim.world, FIXED_DT);
-            assert!(
-                sim.world
-                    .resolve_horizontal_collision(ped.position, 0.54, 0.85)
-                    .is_none()
-            );
+            assert!(sim
+                .world
+                .resolve_horizontal_collision(ped.position, 0.54, 0.85)
+                .is_none());
             if (ped.position.z - start.z - 6.).abs() < 0.05 {
                 crossing = ped.position.x - start.x;
             }
