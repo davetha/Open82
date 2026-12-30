@@ -71,7 +71,7 @@ Built into native desktop releases via `--features raytracing` (Vulkan `VK_KHR_r
 | :---: | :---: |
 | ![Lost Features Cut Motorcycle](docs/screenshots/13_lost_cut_motorcycle.jpg) | ![Lost Features Vault UFO](docs/screenshots/lost_vault_ufo.jpg) |
 
-Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycle** (`cce_bik1.sbx`), hovering **UFO** (`cheliufo`), **Attack Helicopter** (`chelicop1`), **`'82rina` Giant Robot** (`crobot`), **Rank's Drill Rig**, the orphaned 35th terrain (`m07a.mrm`) with 20 unplaced `.sbx` models, and all **73 unused retail VO clips** in an in-game jukebox — inside an optional showcase toggle while keeping normal gameplay strictly 1:1 stock.
+Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycle** (`cce_bik1.sbx`), hovering **UFO** (`cheliufo`), **Attack Helicopter** (`chelicop1`), **`'82rina` Giant Robot** (`crobot` / `rbtgen01.vdf`), **Rank's Drill Rig**, the orphaned 35th terrain (`m07a.mrm`) with 20 unplaced `.sbx` models, and all **119 unreferenced retail audio/VO clips** in an in-game jukebox — inside an optional showcase toggle while keeping normal gameplay strictly 1:1 stock.
 
 </details>
 
@@ -84,7 +84,7 @@ Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycl
 - **Modern WebSocket Multiplayer (`i82-server`)**:
   - All classic modes: **Capture the Trout** (2–4 teams), **Hot Potato**, **Kill Fest** (FFA & 2–4 Team Kill Fest), **Scored**, and **Race**.
   - Custom player-hosted rooms (auto-closing at 0 players), password protection, Ready/Launch staging, `editgame.ldl` + `.msa` `No_*` restrictions, host-managed AI bot slots (`0–7` bots with host migration), and live custom map/mod sharing.
-- **Unified Cross-Platform Rust DynaDyne 8200 Shell (Desktop & Web Identical)**: Both the native Vulkan / DX12 / Metal desktop app (`open82`) and the WebAssembly WebGL2 build (`web/`) compile the exact same Rust/Bevy DynaDyne 8200 shell (`crates/i82-client/src/shell/`) rendered with authentic 1999 `ui565.zfs` `.rim` art, booting straight to the Main Menu with `ESC` pause, Trip Campaign (17 missions), Training Tapes 1 & 2, Instant Action, Tetris Vehicle Garage with retail MSB-first bitmasks & `.vdf` export, Paint Shop, 42-key rebind, Options, Match/Mission Debriefing, and Cross-Play Multiplayer (`T` in-game chat + `Tab` ALL/TEAM/WHISPER).
+- **Unified Cross-Platform Rust DynaDyne 8200 Shell (Desktop, Web & Mobile)**: Both the native Vulkan / DX12 / Metal desktop app (`open82`) and the WebAssembly WebGL2 build (`web/`) compile the exact same Rust/Bevy DynaDyne 8200 shell (`crates/i82-client/src/shell/`) rendered with authentic 1999 `ui565.zfs` `.rim` art, pure-black retail `logload1/2.bmp` loading screen, interactive dropdown menus, responsive mobile portrait/landscape layouts, persistent settings & Trip Campaign completion, Trip (17 missions), Training Tapes 1 & 2, Instant Action, authentic top-down Tetris Vehicle Garage (`svcwbg01`/`svcwcr01`, MSB-first bitmasks, internal-upgrade cell locking, `Revert`, `Save .VDF` & `Load .VDF`), live `.tga` Paint Shop swatches, 42-key rebind, Options, Match/Mission Debriefing, and Cross-Play `ws://`/`wss://` Multiplayer (`T` in-game chat + `Tab` ALL/TEAM/WHISPER).
 - **Cross-Platform Desktop, Web & Mobile**:
   - Native Vulkan / DX12 / Metal desktop binary (`open82`) + WebAssembly WebGL2 browser build (`web/`).
   - Multi-touch mobile/tablet driving overlay with a tactile `SLIDE TO STEER` analog thumb-slider, plus Gamepad API support.
@@ -120,7 +120,7 @@ Pre-built installers and bundles are built automatically on [GitHub Releases](ht
 **Easy Game-Folder Setup (Zero Config):**
 1. On first launch, Open82 automatically checks common GOG/retail *Interstate '82* locations (`GOG Games/Interstate '82`, etc.).
 2. If not found, a **native OS folder picker** opens automatically (Windows Explorer, macOS Finder, or Linux XDG Desktop Portal) — just select the folder containing `i82.zfs` once.
-3. Open82 remembers your folder in `open82_config.json` and automatically opens the full **DynaDyne 8200** interface, Tetris Garage, Trip Campaign, and Multiplayer in your browser.
+3. Open82 remembers your folder in `open82_config.json` and launches straight into the native **DynaDyne 8200** interface, Tetris Garage, Trip Campaign, and Cross-Play Multiplayer (identical to the WebAssembly build).
 4. Need to switch folders later? Use the **Choose Interstate '82 Game Folder...** shortcut (or run with `--pick-dir`).
 5. **Native Desktop 3D Client (`open82`):** Supports `--enhanced-graphics` (v4 remaster), `--photoreal-graphics` (Enhanced Graphics v5 — all 7 realism layers, or `--realism pbr,parallax,flake,wet,haze,lights,grade`), `--ultra-graphics` (SSAO + SSR + Contact Shadows + Motion Blur), `--ray-tracing` (live Bevy Solari ReSTIR hardware ray tracing), and `--pathtracer` (progressive unbiased path tracing).
 
