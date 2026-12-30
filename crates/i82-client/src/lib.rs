@@ -65,13 +65,13 @@ use i82_render::{
     PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
     SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
     VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
-    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig,
-    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, WaterReflectionCamera, WaterReflectionTarget,
-    build_opaque_paint_image_from_rgba, compute_reflected_camera_transform,
-    create_water_reflection_target, decode_raw_rgba_for_paint, main_camera_render_layers,
-    raycast_bdy_paint_uv, spawn_water_reflection_camera, stamp_paint_damage_rgba,
-    water_surface_render_layers,
+    VehicleHeadlightProjector, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
+    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
+    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
+    compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
+    main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
+    stamp_paint_damage_rgba, water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
@@ -340,6 +340,7 @@ pub struct ActiveSim {
     pub persisted_potato_timer_sec: u32,
     pub persisted_ai_skill: u8,
     pub persisted_solo_bot_count: Option<usize>,
+    pub persisted_custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
     pub thunder_timer: f32,
     pub thunder_flash_timer: f32,
     pub thunder_sound_delay: f32,
@@ -948,6 +949,7 @@ pub(crate) struct PendingMpWelcomeBuffer {
     pub team_count: Option<u8>,
     pub mp_ai_config: Option<(u8, u8, bool)>,
     pub solo_ai_config: Option<(usize, u8)>,
+    pub custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
     pub difficulty_level: Option<u8>,
     pub peers: HashMap<u32, PendingRemotePeer>,
     pub peer_visuals: HashMap<u32, (f32, u8, u8, u8)>,
@@ -968,6 +970,7 @@ impl PendingMpWelcomeBuffer {
             && self.team_count.is_none()
             && self.mp_ai_config.is_none()
             && self.solo_ai_config.is_none()
+            && self.custom_ai_roster.is_none()
             && self.difficulty_level.is_none()
             && self.peers.is_empty()
             && self.peer_visuals.is_empty()
@@ -1026,6 +1029,11 @@ impl PendingMpWelcomeBuffer {
         if let Some((bot_count, skill)) = self.solo_ai_config {
             sim.persisted_ai_skill = skill;
             sim.persisted_solo_bot_count = Some(bot_count);
+            sim.persisted_custom_ai_roster = None;
+        }
+        if let Some(ref roster) = self.custom_ai_roster {
+            sim.persisted_custom_ai_roster = Some(roster.clone());
+            sim.persisted_solo_bot_count = None;
         }
         if let Some(skill) = self.difficulty_level {
             sim.persisted_ai_skill = skill;
@@ -1071,6 +1079,11 @@ impl PendingMpWelcomeBuffer {
             if session.mission_runtime.is_none() {
                 session.set_solo_bot_count(bot_count, vfs);
             }
+        }
+        if let Some(roster) = self.custom_ai_roster.take()
+            && session.mission_runtime.is_none()
+        {
+            session.set_custom_ai_roster(&roster, vfs);
         }
         if let Some(skill) = self.difficulty_level.take() {
             session.set_ai_skill(i82_sim::modes::AiSkill::from_u8(skill));
@@ -1982,11 +1995,6 @@ fn paint_override_ready_in_vfs(paint_override: Option<&str>, vfs: &dyn VfsProvid
 }
 
 #[derive(Component)]
-pub struct VehicleHeadlight {
-    pub vehicle_id: u32,
-}
-
-#[derive(Component)]
 pub struct LaserBeamVisual {
     pub beam_index: usize,
 }
@@ -2531,25 +2539,6 @@ pub fn spawn_sim_vehicle_mesh(
         weapon_sig,
         rendered_destroyed: destroyed,
     });
-    if !destroyed {
-        for side in [-0.62_f32, 0.62_f32] {
-            commands.spawn((
-                VehicleHeadlight { vehicle_id },
-                SpotLight {
-                    color: Color::srgb(1.0, 0.96, 0.84),
-                    intensity: 0.0,
-                    range: 75.0,
-                    inner_angle: 0.24,
-                    outer_angle: 0.56,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_xyz(side, 0.78, 2.25)
-                    .looking_at(Vec3::new(side * 0.7, 0.35, 32.0), Vec3::Y),
-                ChildOf(entity),
-            ));
-        }
-    }
     Some(entity)
 }
 
@@ -3006,6 +2995,7 @@ pub fn spawn_playable_arena(
             persisted_potato_timer_sec: 60,
             persisted_ai_skill: 1,
             persisted_solo_bot_count: None,
+            persisted_custom_ai_roster: None,
             thunder_timer: 11.0,
             thunder_flash_timer: 0.0,
             thunder_sound_delay: -1.0,
@@ -7637,11 +7627,7 @@ pub fn sync_vehicle_lights_system(
             let parent_rot = gtf.to_scale_rotation_translation().1;
             light_map.insert(
                 ent,
-                (
-                    v.braking && !v.destroyed,
-                    v.headlights_on && !v.destroyed,
-                    parent_rot,
-                ),
+                (v.braking && !v.destroyed, v.headlights_lit(), parent_rot),
             );
         }
     }
@@ -9338,7 +9324,7 @@ pub fn step_vfx_and_extras_system(
             Without<TrafficLightLens>,
         ),
     >,
-    mut light_q: Query<(&VehicleHeadlight, &mut SpotLight)>,
+    mut light_q: Query<(&ChildOf, &mut SpotLight), With<VehicleHeadlightProjector>>,
     mut turret_q: Query<
         (&ChildOf, &VehicleWeaponTurret, &mut Transform),
         (Without<ParticleVfx>, Without<ScorchDecalVfx>),
@@ -9534,12 +9520,18 @@ pub fn step_vfx_and_extras_system(
         };
     }
 
-    for (hl, mut spot) in &mut light_q {
-        let on = sim
-            .vehicles
-            .iter()
-            .find(|v| v.id == hl.vehicle_id)
-            .is_some_and(|v| v.headlights_on && !v.destroyed);
+    let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
+    for (parent, mut spot) in &mut light_q {
+        // Retail DLL 0x1006a63e / 0x1006a767 (R4): projected beam at SBX HLGTL is active ONLY on
+        // the local player vehicle when v.headlights_lit() is true; remote cars draw flares only.
+        let on = veh_vis_q.get(parent.parent()).ok().is_some_and(|(_, sv)| {
+            Some(sv.vehicle_id) == local_veh_id
+                && sim
+                    .vehicles
+                    .iter()
+                    .find(|v| v.id == sv.vehicle_id)
+                    .is_some_and(|v| v.headlights_lit())
+        });
         spot.intensity = if on { 2_800_000.0 } else { 0.0 };
     }
 
@@ -10504,6 +10496,9 @@ pub fn process_pending_reload(
             )
         });
 
+    let preserved_custom_roster = active_sim
+        .as_ref()
+        .and_then(|s| s.persisted_custom_ai_roster.clone());
     let preserved_keybindings = active_sim
         .as_ref()
         .map(|s| s.keybindings.clone())
@@ -10585,6 +10580,7 @@ pub fn process_pending_reload(
             new_sim.persisted_potato_timer_sec = preserved_potato_sec;
             new_sim.persisted_ai_skill = preserved_ai_skill;
             new_sim.persisted_solo_bot_count = preserved_solo_bots;
+            new_sim.persisted_custom_ai_roster = preserved_custom_roster.clone();
             new_sim
                 .session
                 .set_ai_skill(i82_sim::modes::AiSkill::from_u8(preserved_ai_skill));
@@ -10596,7 +10592,14 @@ pub fn process_pending_reload(
                     vfs.provider.as_ref(),
                 );
             }
-            if let Some(cnt) = preserved_solo_bots
+            if let Some(ref roster) = preserved_custom_roster
+                && preserved_peer_id.is_none()
+                && new_sim.session.mission_runtime.is_none()
+            {
+                new_sim
+                    .session
+                    .set_custom_ai_roster(roster, vfs.provider.as_ref());
+            } else if let Some(cnt) = preserved_solo_bots
                 && preserved_peer_id.is_none()
                 && new_sim.session.mission_runtime.is_none()
             {
@@ -11411,6 +11414,7 @@ mod wasm_entry {
             bot_count: usize,
             skill: u8,
         },
+        SetCustomAiRoster(Vec<i82_sim::CustomBotConfig>),
         SetDifficultyLevel(u8),
         SetMpAiConfig {
             bot_count: u8,
@@ -12518,6 +12522,7 @@ mod wasm_entry {
                         if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
                             sim.persisted_ai_skill = skill;
                             sim.persisted_solo_bot_count = Some(bot_count);
+                            sim.persisted_custom_ai_roster = None;
                             sim.session
                                 .set_ai_skill(i82_sim::modes::AiSkill::from_u8(skill));
                             if sim.session.mission_runtime.is_none() {
@@ -12526,6 +12531,20 @@ mod wasm_entry {
                             }
                         } else {
                             loader.pending_mp.solo_ai_config = Some((bot_count, skill));
+                            loader.pending_mp.custom_ai_roster = None;
+                        }
+                    }
+                    WasmBridgeCmd::SetCustomAiRoster(roster) => {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            sim.persisted_custom_ai_roster = Some(roster.clone());
+                            sim.persisted_solo_bot_count = None;
+                            if sim.session.mission_runtime.is_none() {
+                                sim.session
+                                    .set_custom_ai_roster(&roster, vfs.provider.as_ref());
+                            }
+                        } else {
+                            loader.pending_mp.custom_ai_roster = Some(roster);
+                            loader.pending_mp.solo_ai_config = None;
                         }
                     }
                     WasmBridgeCmd::SetDifficultyLevel(skill) => {
@@ -13740,6 +13759,42 @@ mod wasm_entry {
             bot_count: bot_count as usize,
             skill,
         });
+    }
+
+    #[wasm_bindgen]
+    pub fn set_custom_ai_roster_json(json: &str) {
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json)
+        {
+            let roster = items
+                .into_iter()
+                .take(7)
+                .filter_map(|v| {
+                    let obj = v.as_object()?;
+                    let name = obj.get("name")?.as_str()?.trim().to_string();
+                    let vdf_file = obj.get("vdf_file")?.as_str()?.trim().to_string();
+                    if vdf_file.is_empty() {
+                        return None;
+                    }
+                    let team = obj
+                        .get("team")
+                        .and_then(|t| t.as_i64())
+                        .unwrap_or(0)
+                        .clamp(0, 4) as i32;
+                    let aggression = obj
+                        .get("aggression")
+                        .and_then(|a| a.as_u64())
+                        .unwrap_or(2)
+                        .min(4) as u8;
+                    Some(i82_sim::CustomBotConfig {
+                        name,
+                        vdf_file,
+                        team,
+                        aggression,
+                    })
+                })
+                .collect();
+            push_bridge_cmd(WasmBridgeCmd::SetCustomAiRoster(roster));
+        }
     }
 
     #[wasm_bindgen]

@@ -4,6 +4,17 @@ use crate::{BOT_PRESETS, decode_i82_text, parse_vdf};
 use i82_formats::ascii::parse_carlist;
 use i82_vfs::VfsProvider;
 
+/// One occupied slot in a custom solo arena lineup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomBotConfig {
+    pub name: String,
+    pub vdf_file: String,
+    /// Zero for unteamed play, otherwise the arena team number.
+    pub team: i32,
+    /// Zero-based tactic row, Very Easy (0) through Very Hard (4).
+    pub aggression: u8,
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Driver {
     pub name: String,
@@ -11,6 +22,18 @@ pub(super) struct Driver {
     pub aggression: Option<i32>,
     pub team: i32,
     pub active: bool,
+}
+
+impl From<&CustomBotConfig> for Driver {
+    fn from(bot: &CustomBotConfig) -> Self {
+        Self {
+            name: bot.name.clone(),
+            vdf: Some(bot.vdf_file.clone()),
+            aggression: Some(i32::from(bot.aggression.min(4))),
+            team: bot.team.clamp(0, 4),
+            active: true,
+        }
+    }
 }
 
 pub(super) fn load(level: &str, vfs: &dyn VfsProvider) -> Vec<Driver> {

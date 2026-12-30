@@ -3,7 +3,7 @@ use super::wave66::{deck, panel, wall};
 use super::wave67::actor;
 use super::wave68::disable_survivor;
 use super::wave68::{SPAN, crest};
-use super::wave69::{assert_released, on_bridge, survivor_session, traverse};
+use super::wave69::{assert_released, on_bridge, stop_in_first, survivor_session, traverse};
 use super::*;
 use crate::{
     FIXED_DT, PlayerCommand, VehicleInput, modes::GameMode, step_vehicle,
@@ -349,10 +349,6 @@ fn wave70_heavy_reverse_flat_and_service_brake() {
         brake: 1.,
         ..Default::default()
     };
-    let stop = VehicleInput {
-        handbrake: true,
-        ..reverse
-    };
     // Above 4 m/s in reverse the forward pedal applies service braking.
     let service = VehicleInput {
         throttle: 1.,
@@ -383,6 +379,7 @@ fn wave70_heavy_reverse_flat_and_service_brake() {
                     step_vehicle(&mut v, VehicleInput::default(), &world, FIXED_DT);
                     traverse(&mut v, &world, false);
                     for _ in 0..320 {
+                        let stop = stop_in_first(&v);
                         step_vehicle(&mut v, stop, &world, FIXED_DT);
                         if v.velocity.z < 0.1 {
                             break;

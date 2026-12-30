@@ -733,11 +733,11 @@ impl WeaponSlot {
     pub(crate) fn valid_target(shooter: &VehicleState, target: &VehicleState) -> bool {
         shooter.id != target.id
             && target.seeker_powered()
-            && Self::in_tracking_range(shooter, target.position)
+            && Self::in_tracking_range(shooter.position, target.position)
     }
 
-    pub(crate) fn in_tracking_range(shooter: &VehicleState, position: Vec3) -> bool {
-        let offset = position - shooter.position;
+    pub(crate) fn in_tracking_range(origin: Vec3, position: Vec3) -> bool {
+        let offset = position - origin;
         offset.x * offset.x + offset.z * offset.z < 300.0 * 300.0
     }
 

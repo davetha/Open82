@@ -31,6 +31,7 @@ pub use crate::modes::SalvageHud;
 use crate::modes::{AiSkill, GameMode, ModeRuntime, ScoreRow};
 pub use crate::pedestrian::PedAnimState;
 use crate::pedestrian::{ControlMode, PedestrianInput, PedestrianState, RemotePedestrian};
+pub use crate::roster::CustomBotConfig;
 #[cfg(test)]
 use crate::vehicle::step_vehicle;
 pub use crate::vehicle::{ChassisLocomotion, PaintDentHit};
@@ -1420,6 +1421,30 @@ impl SimSession {
     }
 
     pub fn set_solo_bot_count(&mut self, desired_bots: usize, vfs: &dyn VfsProvider) {
+        self.configure_solo_bots(desired_bots, None, vfs);
+    }
+
+    /// Replace the solo arena lineup in slot order, leaving parked cars alone.
+    /// Up to seven bots are used. Aggression above row 4 selects Very Hard.
+    /// An empty lineup disables bots. Trips and network sessions ignore it.
+    pub fn set_custom_ai_roster(&mut self, bots: &[CustomBotConfig], vfs: &dyn VfsProvider) {
+        if self.mission_runtime.is_some() {
+            return;
+        }
+        let drivers: Vec<_> = bots
+            .iter()
+            .take(BOT_PRESETS.len())
+            .map(roster::Driver::from)
+            .collect();
+        self.configure_solo_bots(drivers.len(), Some(&drivers), vfs);
+    }
+
+    fn configure_solo_bots(
+        &mut self,
+        desired_bots: usize,
+        custom: Option<&[roster::Driver]>,
+        vfs: &dyn VfsProvider,
+    ) {
         if self.local_peer_id.is_some() || !self.remote_vehicle_ids.is_empty() {
             return;
         }
@@ -1432,10 +1457,24 @@ impl SimSession {
             .filter(|(_, v)| !v.is_player && v.occupied)
             .map(|(i, _)| i)
             .collect();
+        if let Some(drivers) = custom {
+            for (slot, (&idx, driver)) in current_bots.iter().zip(drivers).enumerate() {
+                self.update_solo_driver(idx, slot, driver, vfs);
+            }
+        }
         if current_bots.len() > target {
             let remove_count = current_bots.len() - target;
             for &idx in current_bots.iter().rev().take(remove_count) {
                 let vid = self.vehicles[idx].id;
+                if custom.is_some() {
+                    self.mode_runtime.remove_objective_holder(
+                        vid,
+                        Some(self.vehicles[idx].objective_position()),
+                    );
+                    if self.target_lock.targeted_vehicle_id == Some(vid) {
+                        self.target_lock = TargetLockState::default();
+                    }
+                }
                 self.solo_cash.forget(vid);
                 self.vehicles.remove(idx);
                 self.vehicle_weapons.remove(idx);
@@ -1447,7 +1486,13 @@ impl SimSession {
         }
         if current_bots.len() < target {
             let need = target - current_bots.len();
-            let retail_roster = roster::load(&self.world.level_name, vfs);
+            let retail_roster;
+            let drivers = if let Some(drivers) = custom {
+                drivers
+            } else {
+                retail_roster = roster::load(&self.world.level_name, vfs);
+                &retail_roster
+            };
             let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
             let p_pos = self.player_position();
             let base_vid = self.vehicles.iter().map(|v| v.id).max().unwrap_or(1) + 1;
@@ -1471,7 +1516,7 @@ impl SimSession {
                         )
                     });
                 pos.y = self.world.sample_ground(pos).height + 0.04;
-                let driver = retail_roster.get(idx);
+                let driver = drivers.get(idx);
                 let (spec, wpns, specs, contact) = self.bot_loadout(idx, driver, vfs);
                 let team = if !is_team_mode {
                     0
@@ -1480,7 +1525,9 @@ impl SimSession {
                 } else {
                     1
                 };
-                let team = driver.filter(|d| d.team > 0).map_or(team, |d| d.team);
+                let team = driver
+                    .filter(|d| custom.is_some() || d.team > 0)
+                    .map_or(team, |d| d.team);
                 let bot_name = driver
                     .map(|r| r.name.clone())
                     .unwrap_or_else(|| format!("Driver {}", idx + 1));
@@ -1492,6 +1539,63 @@ impl SimSession {
                 self.vehicle_weapons.push(wpns);
                 self.vehicle_specials.push(specs);
             }
+        }
+    }
+
+    fn update_solo_driver(
+        &mut self,
+        idx: usize,
+        slot: usize,
+        driver: &roster::Driver,
+        vfs: &dyn VfsProvider,
+    ) {
+        let car = &self.vehicles[idx];
+        if car.team != driver.team {
+            self.mode_runtime
+                .remove_objective_holder(car.id, Some(car.objective_position()));
+        }
+        // Keep the slot ID, pose and score when swapping chassis. Editing a
+        // driver alone must not repair the car or replenish its ammunition.
+        if driver.vdf.as_deref() != Some(car.spec.vdf_file.as_str()) {
+            let (spec, weapons, specials, contact) = self.bot_loadout(slot, Some(driver), vfs);
+            let mut replacement = VehicleState::spawn(
+                car.id,
+                driver.team,
+                driver.name.clone(),
+                true,
+                false,
+                spec,
+                car.position,
+                car.rotation,
+            );
+            replacement.bot_aggression = driver.aggression;
+            replacement.contact_damage_bonus = contact;
+            self.vehicles[idx] = replacement;
+            self.vehicle_weapons[idx] = weapons;
+            self.vehicle_specials[idx] = specials;
+        } else if car.team != driver.team
+            || car.bot_aggression != driver.aggression
+            || car.driver_name != driver.name
+        {
+            let car = &mut self.vehicles[idx];
+            car.bind_driver(false, None);
+            car.team = driver.team;
+            car.driver_name.clone_from(&driver.name);
+            car.bot_aggression = driver.aggression;
+        } else {
+            return;
+        }
+        let car = &self.vehicles[idx];
+        self.mode_runtime.ensure_score_row(car);
+        if let Some(row) = self
+            .mode_runtime
+            .scores
+            .iter_mut()
+            .find(|r| r.vehicle_id == car.id)
+        {
+            row.player_name.clone_from(&car.driver_name);
+            row.vehicle_name.clone_from(&car.spec.name);
+            row.team = car.team;
         }
     }
 
@@ -7345,7 +7449,8 @@ mod tests {
         assert_eq!(sim.vehicles[idx].spec.vdf_file, "busstock.vdf");
     }
 
-    fn remote_vdf_fixture() -> (SimSession, i82_vfs::MemoryOverlayProvider, &'static str) {
+    pub(super) fn remote_vdf_fixture() -> (SimSession, i82_vfs::MemoryOverlayProvider, &'static str)
+    {
         let vfs = i82_vfs::MemoryOverlayProvider::new();
         for (name, weight, armor) in [
             ("peer", 3500, 4000),

@@ -474,13 +474,20 @@ fn wave67_heavy_brakes() {
                 surface.friction = if ice_side == Some(i) { 0.08 } else { 1.9 };
             }
             car.reset_at(p, rot);
+            // Isolate rear parking grip from the centered pedal's service
+            // braking. A failed service circuit leaves the rear lock intact.
+            let mut healthy = car.clone();
+            car.internal_damage.brakes = 1.;
             for _ in 0..160 {
                 step_vehicle(&mut car, hold, &sim.world, FIXED_DT);
+                step_vehicle(&mut healthy, hold, &sim.world, FIXED_DT);
             }
             if ice_side.is_some() {
                 assert!(car.position.z < p.z - 1. && car.velocity.z < -1., "{name}");
+                assert!(healthy.position.z > car.position.z && healthy.position.z < p.z);
                 continue;
             }
+            assert!(healthy.position.distance(p) < 0.05 && healthy.speed_mps < 0.01);
             assert!(
                 car.position.distance(p) < 0.05 && car.speed_mps < 0.01,
                 "{name}"

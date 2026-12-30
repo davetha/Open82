@@ -282,6 +282,16 @@ pub(super) fn traverse(car: &mut VehicleState, world: &SimWorld, reverse: bool) 
     panic!("incomplete crest traversal, reverse={reverse}");
 }
 
+// Release the signed pedal at the changeover so the test stops in first.
+// Holding it below 4 m/s requests reverse even with the rear wheels locked.
+pub(super) fn stop_in_first(car: &VehicleState) -> VehicleInput {
+    VehicleInput {
+        handbrake: true,
+        brake: f32::from(car.velocity.dot(car.forward()) > 4.),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn wave69_heavy_worn_brakes_and_powered_reverse() {
     let Some(retail) = load_test_session_mode("m03", GameMode::KillFest, false) else {
@@ -289,11 +299,6 @@ fn wave69_heavy_worn_brakes_and_powered_reverse() {
     };
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
     let vfs = i82_vfs::LocalDirProvider::open(dir).unwrap();
-    let brake = VehicleInput {
-        handbrake: true,
-        brake: 1.,
-        ..Default::default()
-    };
     for name in ["busstock.vdf", "trkstock.vdf"] {
         let spec = crate::load_vehicle_spec_and_loadout(name, &vfs, &retail.catalog, false).0;
         assert!(spec.mass_kg > 8000.);
@@ -321,7 +326,7 @@ fn wave69_heavy_worn_brakes_and_powered_reverse() {
                 healthy.internal_damage.brakes = 0.;
                 for v in [&mut healthy, &mut car] {
                     for _ in 0..320 {
-                        step_vehicle(v, brake, &world, FIXED_DT);
+                        step_vehicle(v, stop_in_first(v), &world, FIXED_DT);
                         assert!(v.braking && v.gear == 1 && v.grounded);
                         assert!(v.yaw.abs() < 0.1 && v.angular_velocity.y.abs() < 0.35);
                         if v.velocity.z < 0.1 {
@@ -339,8 +344,8 @@ fn wave69_heavy_worn_brakes_and_powered_reverse() {
                     step_vehicle(
                         &mut car,
                         VehicleInput {
-                            handbrake: false,
-                            ..brake
+                            brake: 1.,
+                            ..Default::default()
                         },
                         &world,
                         FIXED_DT,

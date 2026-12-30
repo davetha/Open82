@@ -14,10 +14,10 @@ pub use texture::{
     build_opaque_paint_image_from_rgba, decode_raw_rgba_for_paint, stamp_paint_damage_rgba,
 };
 pub use water::{
+    compute_reflected_camera_transform, create_water_reflection_target, main_camera_render_layers,
+    reflection_camera_render_layers, spawn_water_reflection_camera, water_surface_render_layers,
     PlanarWaterMaterial, PlanarWaterPlugin, PlanarWaterUniform, WaterReflectionCamera,
-    WaterReflectionTarget, compute_reflected_camera_transform, create_water_reflection_target,
-    main_camera_render_layers, reflection_camera_render_layers, spawn_water_reflection_camera,
-    water_surface_render_layers,
+    WaterReflectionTarget,
 };
 
 use bevy::light::EnvironmentMapLight;
@@ -195,6 +195,12 @@ pub struct VehicleHeadlightFlare;
 pub struct VehiclePoliceLight {
     pub is_red: bool,
 }
+
+/// Retail DLL `0x10057668` / `0x10113bba` (R4): single white projected headlight `SpotLight`
+/// anchored at the chassis SBX `HLGTL` node origin (`+X` left, `+Z` forward), active on the
+/// local player vehicle when `v.headlights_lit()` is true.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleHeadlightProjector;
 
 /// Retail camera-facing light flare billboard (DLL `0x100573c5..0x100575ed`, `0x1008c895`).
 /// Attached to headlight, brake light, tail light, and police lightbar quads so the client
@@ -451,7 +457,11 @@ impl AnimatedWater {
     pub const SPAN: f32 = 4096.0;
 
     pub fn repeats(&self) -> f32 {
-        if self.enhanced { 96.0 } else { 64.0 }
+        if self.enhanced {
+            96.0
+        } else {
+            64.0
+        }
     }
 }
 

@@ -20,10 +20,11 @@ use crate::{
     GateAnimNode, HandgunSide, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
     SwitchAnimNode, VehicleBrakeLight, VehicleCockpitArrow, VehicleCockpitGauge,
     VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
-    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightFlare, VehicleMortar,
-    VehiclePaintMesh, VehiclePaintSurface, VehiclePoliceLight, VehiclePovHandgunRig,
-    VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
+    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightFlare,
+    VehicleHeadlightProjector, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
+    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb,
+    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3233,6 +3234,7 @@ pub fn spawn_vehicle_with_opts(
             ..default()
         });
 
+        let mut spawned_hlgt_projector = false;
         for child_idx in light_nodes {
             let name_low = body_model.nodes[child_idx].name.to_ascii_lowercase();
             let pos = body_model.world_transform(child_idx).w_axis.truncate();
@@ -3259,7 +3261,9 @@ pub fn spawn_vehicle_with_opts(
                 ));
             } else if name_low.contains("hlgt") {
                 // Retail DLL 0x100573c5..0x100575ed: headlights render as camera-facing star flares
-                // plus projected ground illumination (no floating mid-air light cone mesh).
+                // plus a single white projector strictly anchored at HLGTL (0x10057642..0x10057668,
+                // aimed along chassis forward +Z, 60 m range, cos(25 deg) inner / cos(37.5 deg)
+                // outer radial falloff at 0x10113bba).
                 commands.spawn((
                     VehicleHeadlightFlare,
                     BillboardLightFlare { base_scale: 1.15 },
@@ -3269,6 +3273,23 @@ pub fn spawn_vehicle_with_opts(
                     Visibility::Hidden,
                     ChildOf(car_root),
                 ));
+                if !spawned_hlgt_projector && name_low.contains("hlgtl") {
+                    spawned_hlgt_projector = true;
+                    commands.spawn((
+                        VehicleHeadlightProjector,
+                        SpotLight {
+                            color: Color::WHITE,
+                            intensity: 0.0,
+                            range: 60.0,
+                            inner_angle: 25.0_f32.to_radians(),
+                            outer_angle: 37.5_f32.to_radians(),
+                            shadow_maps_enabled: false,
+                            ..default()
+                        },
+                        Transform::from_translation(pos).looking_to(Vec3::Z, Vec3::Y),
+                        ChildOf(car_root),
+                    ));
+                }
             } else if name_low.contains("clgt") {
                 let is_red = name_low.ends_with('r');
                 commands.spawn((
@@ -4823,5 +4844,67 @@ mod tests {
             raycast_bdy_paint_uv(&tris, Vec3::new(50.0, 50.0, 50.0), Vec3::X).is_none(),
             "miss outside chassis must return None"
         );
+    }
+
+    #[test]
+    fn wave147_headlight_projector_anchors_at_sbx_hlgtl_with_retail_cone() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let vdf = i82_formats::ascii::parse_vdf(&i82_formats::ascii::decode_i82_text(
+            &vfs.read_bytes("litstock.vdf").unwrap(),
+        ))
+        .unwrap();
+        let cdf = i82_formats::ascii::parse_cdf(&i82_formats::ascii::decode_i82_text(
+            &vfs.read_bytes("colightn.cdf").unwrap(),
+        ))
+        .unwrap();
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut textures = TextureCache::new();
+        {
+            let mut commands = world.commands();
+            spawn_vehicle(
+                &mut commands,
+                None,
+                Transform::IDENTITY,
+                &vdf,
+                &cdf,
+                &vfs,
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .unwrap();
+        }
+        world.flush();
+        let projectors: Vec<(&Transform, &SpotLight)> = world
+            .query_filtered::<(&Transform, &SpotLight), With<VehicleHeadlightProjector>>()
+            .iter(&world)
+            .collect();
+        assert_eq!(
+            projectors.len(),
+            1,
+            "retail DLL 0x10057668 spawns exactly ONE headlight projector at HLGTL"
+        );
+        let (tf, spot) = projectors[0];
+        assert!(
+            tf.translation.x > 0.5 && tf.translation.z > 2.5,
+            "colightn HLGTL must anchor on +X left front (~+0.68, 0.77, 2.73), got {:?}",
+            tf.translation
+        );
+        assert!((spot.range - 60.0).abs() < 1e-3);
+        assert!((spot.inner_angle - 25.0_f32.to_radians()).abs() < 1e-4);
+        assert!((spot.outer_angle - 37.5_f32.to_radians()).abs() < 1e-4);
+        let flares = world
+            .query_filtered::<Entity, With<VehicleHeadlightFlare>>()
+            .iter(&world)
+            .count();
+        assert_eq!(flares, 2, "both HLGTL and HLGTR must still spawn flares");
     }
 }

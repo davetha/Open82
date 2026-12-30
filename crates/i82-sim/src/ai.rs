@@ -1361,6 +1361,11 @@ pub(crate) fn mesh_speed(
 }
 
 impl AttackTactic {
+    #[cfg(test)]
+    pub(crate) fn profile(&self) -> usize {
+        self.profile
+    }
+
     pub(crate) fn reversing(&self) -> bool {
         self.reverse.is_some()
     }

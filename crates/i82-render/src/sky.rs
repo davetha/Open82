@@ -697,8 +697,13 @@ pub(crate) fn spawn_sky_with_fog(
             unlit: true,
             fog_enabled: false,
             cull_mode: None,
-            alpha_mode: if has_alpha || cfg.hardware_raytracing {
+            // Retail DLL 0x100aad80 (R9): horizon panorama silhouettes use binary alpha-test
+            // (AlphaMode::Mask(0.5)) so distant mountains write depth cleanly behind transparent
+            // water, glass, and smoke without sort artifacts (Blend only under hardware RT).
+            alpha_mode: if cfg.hardware_raytracing {
                 AlphaMode::Blend
+            } else if has_alpha {
+                AlphaMode::Mask(0.5)
             } else {
                 AlphaMode::Opaque
             },
@@ -919,5 +924,44 @@ mod tests {
                 "{arena} underground reflection map presence mismatch"
             );
         }
+    }
+
+    #[test]
+    fn wave147_horizon_silhouette_uses_alpha_mask_in_raster_mode() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m10.msa").unwrap())).unwrap();
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut textures = TextureCache::new();
+        let root = world.spawn_empty().id();
+        {
+            let mut commands = world.commands();
+            spawn_sky_and_lighting(
+                &mut commands,
+                root,
+                &msa,
+                &vfs,
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &I82RenderConfig::default(),
+            )
+            .unwrap();
+        }
+        world.flush();
+        let has_masked_horizon = materials
+            .iter()
+            .any(|(_, mat)| matches!(mat.alpha_mode, AlphaMode::Mask(t) if (t - 0.5).abs() < 1e-4));
+        assert!(
+            has_masked_horizon,
+            "m10 horizon panorama must use AlphaMode::Mask(0.5) in raster mode (R9)"
+        );
     }
 }

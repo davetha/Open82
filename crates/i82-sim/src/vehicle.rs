@@ -1246,6 +1246,12 @@ impl VehicleState {
             && self.threats.stall_timer <= 0.
     }
 
+    /// CAR +0x51d (0x1006a4af..0x1006a632). Keep the +0x51c switch
+    /// latched across power loss for scripts, replication and restart.
+    pub fn headlights_lit(&self) -> bool {
+        self.headlights_on && self.engine_powered() && !self.destroyed
+    }
+
     // A replacement driver inherits the chassis, not the previous driver's
     // cached route, recovery maneuver or missile lock.
     pub(crate) fn seat_driver(&mut self, player: bool, mission_driver: Option<String>) {
@@ -2955,8 +2961,8 @@ fn integrate_vehicle(
     };
 
     // 0x100ff7bf..0x100ff862: both directions use the same 4 m/s
-    // changeover band. With the rear wheels locked, keep the service
-    // pedal braking the front axle until the handbrake is released.
+    // changeover band. CAR +0x52c selects reverse at 0x1006280c before
+    // +0x514 locks only the rear wheels at 0x10062a1f and 0x10062a78.
     let changeover = if powered { 4. } else { 0. };
     // 0x100ff824..0x100ff864: the combined player pedal must cross
     // ±0.4 to change direction. AI writes its own signed control bank.
@@ -2977,11 +2983,25 @@ fn integrate_vehicle(
     let request_reverse = if v.is_player {
         v.reverse_direction
     } else {
-        brake_in > 0. || (throttle == 0. && v.gear < 0)
+        // The AI adapter also uses brake for stopping under handbrake.
+        !input.handbrake && (brake_in > 0. || (throttle == 0. && v.gear < 0))
     };
-    let reverse_engaged = v_fwd < -changeover
-        || (v_fwd <= changeover && can_drive && !input.handbrake && request_reverse);
-    let (eff_throttle, eff_brake) = if reverse_engaged && v.occupied && !v.destroyed {
+    let reverse_engaged =
+        v_fwd < -changeover || (v_fwd <= changeover && can_drive && request_reverse);
+    // Mode 1 feeds the front service brakes independently of rear lock.
+    // A centered pedal holds the current direction, with full braking up
+    // to 1 m/s and a linear release by 4 m/s (0x100ff864..0x100ff8c0).
+    let (eff_throttle, eff_brake) = if v.is_player && input.handbrake && can_drive {
+        let signed = if v_fwd.abs() <= changeover && pedal.abs() <= 0.4 {
+            ((v_fwd.abs() - 4.) / 3.).max(-1.)
+        } else if reverse_engaged {
+            -pedal
+        } else {
+            pedal
+        };
+        // 0x100ffa87..0x100ffaf9. The brake damage gate follows below.
+        (if signed > 0.4 { signed } else { 0. }, (-signed).max(0.))
+    } else if reverse_engaged && v.occupied && !v.destroyed {
         (brake_in, throttle)
     } else {
         (throttle, brake_in)

@@ -431,8 +431,13 @@ fn wave68_banked_split_traction_crest() {
                 assert_eq!(contact.friction, if material == ice { 0.08 } else { 1.9 });
             }
             let mut settled = Vec3::ZERO;
+            // Measure the split rear axle alone, without low-speed service
+            // braking from the centered player pedal.
+            let mut healthy = car.clone();
+            car.internal_damage.brakes = 1.;
             for t in 0..200 {
                 step_vehicle(&mut car, hold, &world, FIXED_DT);
+                step_vehicle(&mut healthy, hold, &world, FIXED_DT);
                 yaw = yaw.max(car.yaw.abs());
                 omega = omega.max(car.angular_velocity.y.abs());
                 if t == 139 {
@@ -447,8 +452,10 @@ fn wave68_banked_split_traction_crest() {
             assert!(car.braking && car.wheel_skidding[2] && car.wheel_skidding[3]);
             if slope == 2. {
                 assert!(car.position.distance(settled) < 0.02 && car.speed_mps < 0.01);
+                assert!(healthy.speed_mps < 0.01);
             } else {
                 assert!(car.position.z < settled.z - 0.15 && car.velocity.z < -0.2);
+                assert!(healthy.velocity.z > car.velocity.z && healthy.velocity.z < 0.);
             }
             // The DLL retains opposed spin while RPM is above idle.
             // Killing ignition must still clear both on the first tick.

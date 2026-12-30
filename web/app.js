@@ -994,6 +994,130 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+const RETAIL_AI_AGGRESSION_LABELS = [
+  "1 · Very Easy",
+  "2 · Easy",
+  "3 · Medium",
+  "4 · Hard",
+  "5 · Very Hard",
+];
+
+const DEFAULT_CUSTOM_AI_NAMES = [
+  "Night Writer",
+  "Sprocket",
+  "Blue Llama",
+  "Skeeter",
+  "Chopper",
+  "Grease Monkey",
+  "Road Hog",
+];
+
+function initCustomAiRosterUi() {
+  const listEl = document.getElementById("ia-ai-roster");
+  const addBtn = document.getElementById("ia-ai-add");
+  const clearBtn = document.getElementById("ia-ai-clear");
+  if (!listEl) return;
+  if (!Array.isArray(shell.customAiRoster)) shell.customAiRoster = [];
+
+  const renderRoster = () => {
+    listEl.replaceChildren();
+    if (!shell.customAiRoster.length) {
+      const empty = document.createElement("div");
+      empty.style.opacity = "0.78";
+      empty.textContent = "Using retail ais*.cfg arena roster (click + Add AI to customize up to 7 opponents).";
+      listEl.appendChild(empty);
+      return;
+    }
+    const rides = (shell.garage?.vehicles || []).slice(0, 39);
+    shell.customAiRoster.forEach((bot, idx) => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:grid;grid-template-columns:1.1fr 1.2fr 0.7fr 0.95fr auto;gap:3px;align-items:center;";
+
+      const nameIn = document.createElement("input");
+      nameIn.type = "text";
+      nameIn.value = bot.name;
+      nameIn.maxLength = 20;
+      nameIn.style.cssText = "min-width:0;font:10px var(--mono);padding:2px 4px;";
+      nameIn.addEventListener("input", () => { bot.name = nameIn.value.trim() || `Bot ${idx + 1}`; });
+
+      const rideSel = document.createElement("select");
+      rideSel.style.cssText = "min-width:0;font:10px var(--mono);padding:2px;";
+      const rideOpts = rides.length
+        ? rides.map((v) => ({ vdf: v.vdf, label: v.name }))
+        : [
+            { vdf: "litstock.vdf", label: "'69 Dover Lightning" },
+            { vdf: "fiasport.vdf", label: "'82 Fiarello 803GHBs" },
+            { vdf: "vanstock.vdf", label: "'75 Courser Van" },
+            { vdf: "busstock.vdf", label: "'82 Moth Dudehauler" },
+          ];
+      for (const r of rideOpts) {
+        const o = document.createElement("option");
+        o.value = r.vdf;
+        o.textContent = r.label;
+        if (r.vdf.toLowerCase() === String(bot.vdf_file || "").toLowerCase()) o.selected = true;
+        rideSel.appendChild(o);
+      }
+      rideSel.addEventListener("change", () => { bot.vdf_file = rideSel.value; });
+
+      const teamSel = document.createElement("select");
+      teamSel.style.cssText = "min-width:0;font:10px var(--mono);padding:2px;";
+      for (const [val, lbl] of [[0, "FFA"], [1, "Blue"], [2, "Red"], [3, "Gold"], [4, "Grey"]]) {
+        const o = document.createElement("option");
+        o.value = String(val);
+        o.textContent = lbl;
+        if (Number(bot.team) === val) o.selected = true;
+        teamSel.appendChild(o);
+      }
+      teamSel.addEventListener("change", () => { bot.team = Number(teamSel.value) || 0; });
+
+      const aggrSel = document.createElement("select");
+      aggrSel.style.cssText = "min-width:0;font:10px var(--mono);padding:2px;";
+      RETAIL_AI_AGGRESSION_LABELS.forEach((lbl, lvl) => {
+        const o = document.createElement("option");
+        o.value = String(lvl);
+        o.textContent = lbl;
+        if (Number(bot.aggression) === lvl) o.selected = true;
+        aggrSel.appendChild(o);
+      });
+      aggrSel.addEventListener("change", () => { bot.aggression = Math.max(0, Math.min(4, Number(aggrSel.value) || 0)); });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.textContent = "×";
+      delBtn.title = "Remove AI driver";
+      delBtn.style.cssText = "padding:1px 5px;font:700 11px var(--mono);";
+      delBtn.addEventListener("click", () => {
+        shell.customAiRoster.splice(idx, 1);
+        renderRoster();
+      });
+
+      row.append(nameIn, rideSel, teamSel, aggrSel, delBtn);
+      listEl.appendChild(row);
+    });
+  };
+
+  addBtn?.addEventListener("click", () => {
+    if (shell.customAiRoster.length >= 7) return;
+    const idx = shell.customAiRoster.length;
+    const rides = shell.garage?.vehicles || [];
+    const pick = rides.length ? rides[idx % rides.length].vdf : "litstock.vdf";
+    shell.customAiRoster.push({
+      name: DEFAULT_CUSTOM_AI_NAMES[idx % DEFAULT_CUSTOM_AI_NAMES.length],
+      vdf_file: pick,
+      team: (idx % 2) + 1,
+      aggression: 2,
+    });
+    renderRoster();
+  });
+
+  clearBtn?.addEventListener("click", () => {
+    shell.customAiRoster = [];
+    renderRoster();
+  });
+
+  renderRoster();
+}
+
 function renderInstantActionPresets() {
   if (!dom.iaPresetsBody) return;
   const presets = shell.garage?.instant_presets || [];
@@ -4623,7 +4747,11 @@ function wireUi() {
         }
         shell.wasm?.set_team_count?.(teamCount);
         shell.wasm?.set_condition_limit?.(Number(shell.quickConditionLimit) || 0);
-        shell.wasm?.set_solo_ai_config?.(bots, skill);
+        if (Array.isArray(shell.customAiRoster) && shell.customAiRoster.length > 0 && shell.wasm?.set_custom_ai_roster_json) {
+          shell.wasm.set_custom_ai_roster_json(JSON.stringify(shell.customAiRoster));
+        } else {
+          shell.wasm?.set_solo_ai_config?.(bots, skill);
+        }
         if (wasStarted && a && a !== currentArenaId()) await switchArena(a);
         else startArenaMusic(a || currentArenaId());
         syncTopBarMissionControls(a || currentArenaId());
@@ -4644,6 +4772,7 @@ function wireUi() {
     shell.quickConditionLimit = 0;
     renderInstantActionPresets();
   });
+  initCustomAiRosterUi();
   initTripAndTrainingHandlers();
   dom.ddMpRefresh?.addEventListener("click", refreshLobbyRooms);
   const updateHostSlots = () => limitBotOptions(dom.ddHostAiBots, Number(dom.hostMaxPlayers?.value || 8) - 1);

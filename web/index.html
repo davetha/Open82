@@ -1685,6 +1685,16 @@ body.touch-hud-active .ingame-chat {
                   </select>
                 </div>
               </div>
+              <div style="margin-top:4px;padding:6px 7px;background:#070d14;border:1px solid #264159;border-radius:3px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <span style="color:var(--amber);font:700 10px var(--mono);">CUSTOM AI ROSTER (M4 &mdash; 5-LEVEL AGGRESSION)</span>
+                  <span style="display:flex;gap:4px;">
+                    <button id="ia-ai-add" type="button" style="font:700 10px var(--mono);padding:2px 6px;">+ Add AI</button>
+                    <button id="ia-ai-clear" type="button" style="font:700 10px var(--mono);padding:2px 6px;">Default</button>
+                  </span>
+                </div>
+                <div id="ia-ai-roster" style="display:flex;flex-direction:column;gap:4px;max-height:112px;overflow-y:auto;font:10.5px var(--mono);color:#9cc2d9;"></div>
+              </div>
               <img id="ia-snap" class="dd-polaroid" alt="Active vehicle Polaroid">
               <div id="ia-car-label" style="font:600 11.5px var(--mono);color:#7be89a;text-align:center;"></div>
             </div>

@@ -261,7 +261,8 @@ fn wave66_hill_hold_brake_tiers_and_reverse() {
 
             if grade < 16. {
                 assert!(car.position.distance(p) < 0.2 && car.speed_mps < 0.01);
-                assert_eq!(car.gear, 1);
+                // The rear lock holds the car even with reverse selected.
+                assert_eq!(car.gear, -1);
                 step_vehicle(
                     &mut car,
                     VehicleInput {
