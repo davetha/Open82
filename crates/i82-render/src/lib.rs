@@ -84,7 +84,8 @@ impl Default for I82RenderConfig {
         Self {
             fog_scale: 2.5,
             clip_scale: 3.5,
-            authentic_1999_fog: false,
+            // Retail R7: Classic 1999 uses each arena's authentic Fog_Min/Max/Clipping_Plane by default.
+            authentic_1999_fog: true,
             show_markers: false,
             terrain_chunk_tiles: 16,
             spawn_static_vehicles: true,
@@ -99,6 +100,18 @@ impl Default for I82RenderConfig {
             car_shine: true,
             water_reflections: true,
         }
+    }
+}
+
+/// Retail NR1: Classic 1999 uses fixed-function linear gamma lighting with no filmic curve
+/// (`Tonemapping::None`), while Enhanced / Hardware RT modes use `Tonemapping::AcesFitted`.
+pub fn tonemapping_for_config(
+    cfg: &I82RenderConfig,
+) -> bevy::core_pipeline::tonemapping::Tonemapping {
+    if cfg.enhanced_lighting || cfg.hardware_raytracing {
+        bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted
+    } else {
+        bevy::core_pipeline::tonemapping::Tonemapping::None
     }
 }
 

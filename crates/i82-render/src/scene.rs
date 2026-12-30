@@ -758,15 +758,21 @@ pub fn spawn_arena(
             .map(|(h, _)| h);
         let water_normal = textures.load_normal_map(water_tex_name, water_role, 1.15, vfs, images);
         let alpha = f32::from(msa.water.alpha) / 255.0;
-        let [fr, fg, fb, _] = msa.world.fog.color_rgba;
-        let sky_tint = Vec3::new(
-            f32::from(fr) / 255.0,
-            f32::from(fg) / 255.0,
-            f32::from(fb) / 255.0,
-        );
-        let base_water = Vec3::new(0.28, 0.46, 0.56).lerp(sky_tint, 0.24);
+        let base_color = if cfg.enhanced_lighting {
+            let [fr, fg, fb, _] = msa.world.fog.color_rgba;
+            let sky_tint = Vec3::new(
+                f32::from(fr) / 255.0,
+                f32::from(fg) / 255.0,
+                f32::from(fb) / 255.0,
+            );
+            let base_water = Vec3::new(0.28, 0.46, 0.56).lerp(sky_tint, 0.24);
+            Color::srgba(base_water.x, base_water.y, base_water.z, alpha)
+        } else {
+            // Retail R1 (`0x100e4540`): untinted water surface vertex color `0x7f7f7f7f`.
+            Color::srgba(1.0, 1.0, 1.0, alpha)
+        };
         let mut water_std = StandardMaterial {
-            base_color: Color::srgba(base_water.x, base_water.y, base_water.z, alpha),
+            base_color,
             base_color_texture: water_tex,
             normal_map_texture: water_normal,
             uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(motion.repeats())),
@@ -803,11 +809,22 @@ pub fn spawn_arena(
     }
 
     for light in &msa.lights {
-        let range = light.radius.max(light.distance).max(25.0);
+        let range = if cfg.enhanced_lighting {
+            light.radius.max(light.distance).max(25.0)
+        } else {
+            // Retail NR6: derive range and intensity directly from `.msa` light records
+            // rather than flooding Classic scenes with 140,000 cd lights.
+            light.radius.max(light.distance).max(8.0)
+        };
+        let intensity = if cfg.enhanced_lighting || cfg.hardware_raytracing {
+            140_000.0
+        } else {
+            (range * range * 45.0).clamp(4_000.0, 45_000.0)
+        };
         commands.spawn((
             PointLight {
                 color: Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]),
-                intensity: 140_000.0,
+                intensity,
                 range,
                 shadow_maps_enabled: false,
                 ..default()

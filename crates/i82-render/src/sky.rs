@@ -40,10 +40,15 @@ pub struct UndergroundLightingConfig {
 
 impl UndergroundLightingConfig {
     pub fn from_msa(msa: &MsaLevel) -> Self {
+        Self::from_msa_with_config(msa, &I82RenderConfig::default())
+    }
+
+    pub fn from_msa_with_config(msa: &MsaLevel, cfg: &I82RenderConfig) -> Self {
         let light = &msa.world.lighting;
         let ug_light = &msa.world.underground_lighting;
         let fog = &msa.world.fog;
         let ug_fog = &msa.world.underground_fog;
+        let hdr_mode = cfg.enhanced_lighting || cfg.hardware_raytracing;
 
         let has_altitude_band = fog.altitude > ug_fog.altitude && fog.altitude > 0.0;
         let enabled = msa.world.underground || has_altitude_band;
@@ -60,15 +65,24 @@ impl UndergroundLightingConfig {
 
         let surface_ambient_color =
             Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]);
-        let surface_ambient_brightness = (light.ambient * 1600.0).clamp(220.0, 950.0);
+        // Retail NR1: in Classic 1999 mode (`Tonemapping::None`), match D3D fixed-function
+        // `albedo * (ambient + diffuse * N·L)` so m10 sand (source 175,143,109) renders around
+        // 136-154, 107-121, 85-96 instead of washed-out 206,183,150. Enhanced/RT keep HDR lux.
+        let surface_ambient_brightness = if hdr_mode {
+            (light.ambient * 1600.0).clamp(220.0, 950.0)
+        } else {
+            (light.ambient * 950.0).clamp(40.0, 950.0)
+        };
         let surface_sun_color = surface_ambient_color;
-        let surface_sun_illuminance = 14_000.0 * light.diffuse.clamp(0.15, 1.5);
+        let surface_sun_illuminance = if hdr_mode {
+            14_000.0 * light.diffuse.clamp(0.15, 1.5)
+        } else {
+            2_670.0 * light.diffuse.clamp(0.10, 1.5)
+        };
         let surface_fog_color =
             Color::srgb_u8(fog.color_rgba[0], fog.color_rgba[1], fog.color_rgba[2]);
-        let surface_fog_range = (
-            (fog.min * 2.5).max(80.0),
-            (fog.max * 2.5).max(fog.min * 2.5 + 80.0),
-        );
+        let (sf_min, sf_max, _) = crate::effective_fog_range(&msa.world, cfg);
+        let surface_fog_range = (sf_min, sf_max);
 
         let underground_ambient_color = Color::srgb_u8(
             ug_light.color_rgb[0],
@@ -76,9 +90,17 @@ impl UndergroundLightingConfig {
             ug_light.color_rgb[2],
         );
         // Retail R8: obey Underground_Light_Ambiant / Diffuse (m08 = 0.0/0.0 pitch black tunnels)
-        let underground_ambient_brightness = (ug_light.ambient * 1600.0).clamp(15.0, 500.0);
+        let underground_ambient_brightness = if hdr_mode {
+            (ug_light.ambient * 1600.0).clamp(15.0, 500.0)
+        } else {
+            (ug_light.ambient * 950.0).clamp(10.0, 450.0)
+        };
         let underground_sun_color = underground_ambient_color;
-        let underground_sun_illuminance = 14_000.0 * ug_light.diffuse.clamp(0.0, 1.5);
+        let underground_sun_illuminance = if hdr_mode {
+            14_000.0 * ug_light.diffuse.clamp(0.0, 1.5)
+        } else {
+            2_670.0 * ug_light.diffuse.clamp(0.0, 1.5)
+        };
         let underground_fog_color = Color::srgb_u8(
             ug_fog.color_rgba[0],
             ug_fog.color_rgba[1],
@@ -90,7 +112,8 @@ impl UndergroundLightingConfig {
         } else {
             ug_min + 75.0
         };
-        let underground_fog_range = (ug_min * 1.6, ug_max * 1.6);
+        let ug_scale = if cfg.authentic_1999_fog { 1.0 } else { 1.6 };
+        let underground_fog_range = (ug_min * ug_scale, ug_max * ug_scale);
 
         Self {
             enabled,
@@ -565,7 +588,7 @@ pub(crate) fn spawn_sky_with_fog(
     let light = &msa.world.lighting;
 
     let sun_dir = Vec3::from_array(light.dir).normalize_or(Vec3::new(0.41, 0.82, 0.41));
-    let mut lighting = UndergroundLightingConfig::from_msa(msa);
+    let mut lighting = UndergroundLightingConfig::from_msa_with_config(msa, cfg);
     if let Some(color) = surface_fog {
         lighting.surface_fog_color = color;
     }
@@ -824,14 +847,14 @@ mod tests {
         let vfs = LocalDirProvider::open(&dir).unwrap();
         let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m10.msa").unwrap())).unwrap();
 
-        let ext = build_distance_fog(&msa, &I82RenderConfig::default());
-        let auth = build_distance_fog(
+        let ext = build_distance_fog(
             &msa,
             &I82RenderConfig {
-                authentic_1999_fog: true,
+                authentic_1999_fog: false,
                 ..default()
             },
         );
+        let auth = build_distance_fog(&msa, &I82RenderConfig::default());
         match (ext.falloff, auth.falloff) {
             (
                 FogFalloff::Linear { start: es, end: ee },

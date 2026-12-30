@@ -490,21 +490,11 @@ pub fn mode_announcement_wav(banner: &str) -> Option<&'static str> {
     if low.is_empty() {
         return None;
     }
-    if low.contains("victory")
-        || low.contains("has won")
-        || low.contains("you win")
-        || low.contains("winner")
-        || low.contains("scored with")
-    {
-        Some("bcheerup.wav")
-    } else if low.contains("hot potato") || low.contains("potato") || low.contains("boom in") {
+    // Retail NA5: do not play invented bcheerup.wav / sirenon.wav stings on mode banners.
+    if low.contains("hot potato") || low.contains("potato") || low.contains("boom in") {
         Some("ckalarm1.wav")
-    } else if low.contains("trout") {
-        if low.contains("saved") || low.contains("returned") {
-            Some("magping.wav")
-        } else {
-            Some("sirenon.wav")
-        }
+    } else if low.contains("trout") && (low.contains("saved") || low.contains("returned")) {
+        Some("magping.wav")
     } else {
         None
     }
@@ -601,16 +591,10 @@ pub fn engine_wav_for_tier(
 pub fn level_ambient_wav(level_stem: &str) -> Option<&'static str> {
     let norm = level_stem.trim().to_ascii_lowercase();
     let stem = norm.strip_suffix(".msa").unwrap_or(&norm);
+    // Retail NA4: only m01, m06, and m12 declare continuous ambient sound loops in retail `.msa`.
     match stem {
-        "m01" | "m12" | "a01" | "a02" | "t16" | "t17" => Some("adeserta.wav"),
-        "m02" | "t06" => Some("acountry.wav"),
-        "m04" | "m09" => Some("brivlarg.wav"),
-        "m05" => Some("avegtraf.wav"),
-        "m06" | "t09" | "t11" | "t21" => Some("adesertd.wav"),
-        "m07" | "m10" | "m15" | "t03" | "t04" => Some("adesertb.wav"),
-        "m08" => Some("a49under.wav"),
-        "m11" => Some("adesertc.wav"),
-        "m13" => Some("wind.wav"),
+        "m01" | "m12" => Some("adeserta.wav"),
+        "m06" => Some("adesertd.wav"),
         _ => None,
     }
 }
@@ -627,8 +611,22 @@ pub fn event_audio_cue_with_pos_opts(
     ev: &SimEvent,
     lost_features_audio: bool,
 ) -> Option<(String, f32, f32, Option<Vec3>)> {
+    event_audio_cue_with_pos_opts_for(ev, lost_features_audio, None)
+}
+
+/// Maps a simulation event to a one-shot audio cue.
+///
+/// Retail NA1: continuous looping weapon WAVs (`wlmgun`, `whmgun`, `wvulcan`, `wcutlase`,
+/// `wflamthr`) are only suppressed for `local_player_vid` (which owns a dedicated smooth loop
+/// voice); AI and remote vehicle shots MUST remain audible.
+pub fn event_audio_cue_with_pos_opts_for(
+    ev: &SimEvent,
+    lost_features_audio: bool,
+    local_player_vid: Option<u32>,
+) -> Option<(String, f32, f32, Option<Vec3>)> {
     match ev {
         SimEvent::WeaponFired {
+            vehicle_id,
             class,
             sound,
             position,
@@ -641,10 +639,15 @@ pub fn event_audio_cue_with_pos_opts(
                 WeaponClass::Rocket => "wrockfire.wav",
                 _ => sound.as_str(),
             };
-            if is_looping_weapon_wav(mapped) {
+            if is_looping_weapon_wav(mapped) && local_player_vid == Some(*vehicle_id) {
                 return None;
             }
-            Some((mapped.to_ascii_lowercase(), 0.72, 0.22, Some(*position)))
+            let min_int = if is_looping_weapon_wav(mapped) {
+                0.14
+            } else {
+                0.22
+            };
+            Some((mapped.to_ascii_lowercase(), 0.72, min_int, Some(*position)))
         }
         SimEvent::HazardDropped { kind, position, .. } => {
             let wav = match kind {
@@ -924,11 +927,11 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3, F4>(
                 bank.last_engine_vol = -1.0;
             }
         } else {
-            let speed_pitch = (0.62 + (rpm / 6500.0).clamp(0.0, 1.0) * 1.18).clamp(0.55, 1.9);
+            let speed_pitch = retail_engine_pitch(rpm);
             let target_vol = if bank.muted || !engine_running || on_foot {
                 0.0
             } else {
-                (0.20 + (rpm / 6500.0) * 0.28) * bank.sfx_volume
+                RETAIL_ENGINE_BASE_VOL * bank.sfx_volume
             };
 
             if (speed_pitch - bank.last_engine_pitch).abs() > 0.02 {
@@ -1419,6 +1422,17 @@ pub struct PositionalVoiceLoop {
     pub max_dist: f32,
 }
 
+/// Retail Miles 3D inverse-distance + stereo pan helper for positional looping voices (NA1/NA2/NA7).
+pub fn positional_stereo_mix(
+    source: Vec3,
+    min_dist: f32,
+    max_dist: f32,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+) -> (f32, f32) {
+    SampleDistances { min_dist, max_dist }.stereo_mix(Some(source), listener_pos, listener_right)
+}
+
 /// Keep native and browser events on the same curve. UI and radio cues
 /// without a position bypass both distance and panning.
 pub fn event_stereo_mix_for(
@@ -1536,6 +1550,31 @@ pub fn play_sim_events_audio(
     listener_right: Vec3,
     now_secs: f32,
 ) {
+    play_sim_events_audio_for(
+        commands,
+        bank,
+        vfs,
+        audio_assets,
+        events,
+        listener_pos,
+        listener_right,
+        now_secs,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn play_sim_events_audio_for(
+    commands: &mut Commands,
+    bank: &mut I82AudioBank,
+    vfs: &dyn VfsProvider,
+    audio_assets: &mut Assets<AudioSource>,
+    events: &[SimEvent],
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    now_secs: f32,
+    local_player_vid: Option<u32>,
+) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (
@@ -1547,6 +1586,7 @@ pub fn play_sim_events_audio(
             listener_pos,
             listener_right,
             now_secs,
+            local_player_vid,
         );
     }
 
@@ -1558,7 +1598,7 @@ pub fn play_sim_events_audio(
         let lost_audio = bank.lost_features_audio;
         for ev in events {
             if let Some((wav, vol_scale, min_int, source)) =
-                event_audio_cue_with_pos_opts(ev, lost_audio)
+                event_audio_cue_with_pos_opts_for(ev, lost_audio, local_player_vid)
             {
                 let (gain, pan) =
                     event_stereo_mix_for(ev, &wav, source, listener_pos, listener_right);
@@ -1880,17 +1920,12 @@ mod tests {
 
     #[test]
     fn mode_announcement_wav_matches_trout_potato_and_victory_cues() {
-        assert_eq!(
-            mode_announcement_wav("Blue team has won!"),
-            Some("bcheerup.wav")
-        );
-        assert_eq!(
-            mode_announcement_wav("VICTORY - Taurus wins!"),
-            Some("bcheerup.wav")
-        );
+        // Retail NA5: no invented bcheerup.wav or sirenon.wav stings on mode banners.
+        assert_eq!(mode_announcement_wav("Blue team has won!"), None);
+        assert_eq!(mode_announcement_wav("VICTORY - Taurus wins!"), None);
         assert_eq!(
             mode_announcement_wav("Taurus has scored with Red team's trout!"),
-            Some("bcheerup.wav")
+            None
         );
         assert_eq!(
             mode_announcement_wav("Taurus has saved Blue team's trout"),
@@ -1898,7 +1933,7 @@ mod tests {
         );
         assert_eq!(
             mode_announcement_wav("Taurus has taken Red team's trout!"),
-            Some("sirenon.wav")
+            None
         );
         assert_eq!(
             mode_announcement_wav("Hot Potato | Holder: Taurus | BOOM in 4.2s"),
@@ -1913,6 +1948,24 @@ mod tests {
             None
         );
         assert_eq!(mode_announcement_wav(""), None);
+    }
+
+    #[test]
+    fn wave148_retail_engine_pitch_and_nonlocal_looping_guns() {
+        assert!((retail_engine_pitch(1050.0) - 0.45).abs() < 1e-4);
+        assert!((retail_engine_pitch(500.0) - 0.45).abs() < 1e-4);
+        assert!((retail_engine_pitch(6500.0) - 1.60).abs() < 0.005);
+        assert!((retail_engine_pitch(9000.0) - 1.60).abs() < 1e-4);
+
+        let enemy_mg = SimEvent::WeaponFired {
+            vehicle_id: 2,
+            class: WeaponClass::Slug,
+            sound: "wlmgun.wav".into(),
+            position: Vec3::new(10.0, 0.0, 0.0),
+            projectile_id: None,
+        };
+        assert!(event_audio_cue_with_pos_opts_for(&enemy_mg, false, Some(1)).is_some());
+        assert!(event_audio_cue_with_pos_opts_for(&enemy_mg, false, Some(2)).is_none());
     }
 
     #[test]
@@ -1946,10 +1999,7 @@ mod tests {
             }
         }
         let banners = [
-            "Blue team has won!",
-            "Taurus has scored with Red team's trout!",
             "Taurus has saved Blue team's trout",
-            "Taurus has taken Red team's trout!",
             "Hot Potato | Holder: Taurus | BOOM in 4.2s",
         ];
         for b in banners {
@@ -2023,9 +2073,9 @@ mod tests {
         assert_eq!(level_ambient_wav("M01.MSA"), Some("adeserta.wav"));
         assert_eq!(level_ambient_wav("m06"), Some("adesertd.wav"));
         assert_eq!(level_ambient_wav("m12.msa"), Some("adeserta.wav"));
-        assert_eq!(level_ambient_wav("m02"), Some("acountry.wav"));
-        assert_eq!(level_ambient_wav("m05"), Some("avegtraf.wav"));
-        assert_eq!(level_ambient_wav("m08"), Some("a49under.wav"));
+        assert_eq!(level_ambient_wav("m02"), None);
+        assert_eq!(level_ambient_wav("m05"), None);
+        assert_eq!(level_ambient_wav("m08"), None);
         assert_eq!(level_ambient_wav("m03"), None);
     }
 

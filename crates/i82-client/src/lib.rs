@@ -32,16 +32,14 @@ use bevy::solari::{
     prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
 };
 #[cfg(target_arch = "wasm32")]
-use i82_audio::{
-    AnnouncerEvent, event_audio_cue_with_pos_opts, level_ambient_wav, mode_announcer_vo,
-};
+use i82_audio::{AnnouncerEvent, level_ambient_wav, mode_announcer_vo};
 use i82_audio::{
     EngineAudioMarker, I82AudioBank, MusicAudioMarker, RoadNoiseAudioMarker, SkidAudioMarker,
     StickyAudioMarker, TireLoopMix, WeaponLoopAudioMarker, component_damage_wav_opt,
     engine_wav_for_tier, ensure_level_music, hot_potato_alarm_wav, is_looping_weapon_wav,
-    mode_announcement_wav, ped_footstep_wav_opt, play_one_shot, play_sim_events_audio,
-    radar_warning_wav, resolve_tire_loop_mix, rollover_scrape_wav, select_sticky_loop,
-    sync_engine_and_skid_audio, sync_sticky_audio,
+    mode_announcement_wav, ped_footstep_wav_opt, play_one_shot, radar_warning_wav,
+    resolve_tire_loop_mix, rollover_scrape_wav, select_sticky_loop, sync_engine_and_skid_audio,
+    sync_sticky_audio,
 };
 use i82_formats::ascii::{decode_i82_text, parse_cdf, parse_msa, parse_vdf};
 use i82_formats::image_fmt::{decode_bmp, decode_tga};
@@ -3100,7 +3098,7 @@ pub fn setup_initial_scene(
     let mut cam = commands.spawn((
         Camera3d::default(),
         IsDefaultUiCamera,
-        Tonemapping::AcesFitted,
+        i82_render::tonemapping_for_config(&render_cfg),
         transform,
         FlyCamera {
             yaw,
@@ -4992,36 +4990,33 @@ pub fn step_simulation_system(
     let side_view_primary =
         (cmd.in_car_handgun_yaw.abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-5;
     let primary_vehicle_fire = cmd.vehicle.fire && !side_view_primary;
-    let active_weapon_loop_wav: Option<String> = if (primary_vehicle_fire
-        || cmd.fire_hardpoints != 0)
+    let mut active_weapon_loop_wavs: Vec<String> = Vec::new();
+    if (primary_vehicle_fire || cmd.fire_hardpoints != 0)
         && sim_res.session.player_control != ControlMode::OnFoot
         && let Some(pidx) = sim_res.session.player_vehicle_index()
         && sim_res.session.vehicles[pidx].is_active()
     {
         let slots = &sim_res.session.vehicle_weapons[pidx];
         let sel = sim_res.session.selected_weapon;
-        let pick_loop = |w: &i82_sim::weapons::WeaponSlot| {
-            if w.ammo > 0 || w.max_ammo == 0 {
-                let s = w.firing_sound.to_ascii_lowercase();
-                if is_looping_weapon_wav(&s) {
-                    return Some(s);
-                }
-            }
-            None
-        };
         let active_mask = (if primary_vehicle_fire {
             i82_sim::weapons::linked_weapon_mask(slots, sel, sim_res.session.weapons_grouped)
         } else {
             0
         }) | cmd.fire_hardpoints;
-        slots
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| *idx < 8 && (active_mask & (1u8 << idx)) != 0)
-            .find_map(|(_, w)| pick_loop(w))
-    } else {
-        None
-    };
+        for (idx, w) in slots.iter().enumerate() {
+            if idx < 8 && (active_mask & (1u8 << idx)) != 0 && (w.ammo > 0 || w.max_ammo == 0) {
+                let s = w.firing_sound.to_ascii_lowercase();
+                if is_looping_weapon_wav(&s) && !active_weapon_loop_wavs.contains(&s) {
+                    active_weapon_loop_wavs.push(s);
+                }
+            }
+        }
+    }
+    let active_weapon_loop_wav: Option<String> = active_weapon_loop_wavs.first().cloned();
+    let local_player_vid: Option<u32> = sim_res
+        .session
+        .player_vehicle_index()
+        .map(|i| sim_res.session.vehicles[i].id);
 
     let (cur_player_ignition, cur_start_sound, cur_is_active) =
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
@@ -5296,11 +5291,11 @@ pub fn step_simulation_system(
     #[cfg(target_arch = "wasm32")]
     {
         let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
-        let speed_pitch = (0.62 + (rpm_val / 6500.0).clamp(0.0, 1.0) * 1.18).clamp(0.55, 1.9);
+        let speed_pitch = i82_audio::retail_engine_pitch(rpm_val);
         let eng_vol = if muted || !eng_run_val || on_foot_val {
             0.0
         } else {
-            (0.20 + (rpm_val / 6500.0) * 0.26) * 0.65
+            i82_audio::RETAIL_ENGINE_BASE_VOL * 0.65
         };
         let skid_vol = tire_mix.skid_vol;
         let road_vol = tire_mix.road_vol;
@@ -5361,16 +5356,7 @@ pub fn step_simulation_system(
         } else if cur_player_siren.active {
             0.42
         } else {
-            let mut best = 0.0_f32;
-            for v in &sim_res.session.vehicles {
-                if v.siren_active() {
-                    let dist = v.position.distance(listener_pos);
-                    if dist < 120.0 {
-                        best = best.max(0.40 * (1.0 - dist / 120.0));
-                    }
-                }
-            }
-            best
+            0.0
         };
         let (fire_loop_vol, stall_loop_vol) = if muted || on_foot_val {
             (0.0_f32, 0.0_f32)
@@ -5392,6 +5378,117 @@ pub fn step_simulation_system(
         } else {
             (0.0, 0.0)
         };
+        // Retail NA1/NA2/NA7: build per-car positional looping voices (extra linked local guns,
+        // other cars' running engines, per-car sirens, fire, and stall loops).
+        let mut voices_buf: Vec<(String, String, f32, f32, f32)> = Vec::new();
+        if !muted {
+            if !on_foot_val {
+                for (extra_i, extra_wav) in active_weapon_loop_wavs.iter().skip(1).enumerate() {
+                    let mix = audio_bank
+                        .as_deref()
+                        .map_or(1.0, |b| b.volume_scale(extra_wav));
+                    voices_buf.push((
+                        format!("local_wpn_{extra_i}"),
+                        extra_wav.clone(),
+                        1.0,
+                        (0.42 * mix).clamp(0.0, 1.0),
+                        0.0,
+                    ));
+                }
+            }
+            for v in &sim_res.session.vehicles {
+                if Some(v.id) == local_player_vid {
+                    continue;
+                }
+                if v.is_active() && v.engine_running {
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        5.0,
+                        110.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        let ewav = engine_wav_for_tier(
+                            v.spec.engine_tier,
+                            v.spec.engine_sound.as_deref(),
+                            v.spec.engine_perf_sound.as_deref(),
+                        );
+                        let pitch = i82_audio::retail_engine_pitch(v.rpm);
+                        let vol = (i82_audio::RETAIL_ENGINE_BASE_VOL * 0.65 * gain).clamp(0.0, 1.0);
+                        voices_buf.push((format!("eng_{}", v.id), ewav, pitch, vol, pan));
+                    }
+                }
+                if v.siren_active() {
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        0.0,
+                        64.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        voices_buf.push((
+                            format!("siren_{}", v.id),
+                            "siren.wav".to_string(),
+                            1.0,
+                            (0.42 * gain).clamp(0.0, 1.0),
+                            pan,
+                        ));
+                    }
+                }
+                if v.is_active() && v.threats.fire_timer > 0.0 {
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        5.0,
+                        100.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        voices_buf.push((
+                            format!("fire_{}", v.id),
+                            "vfirblaz.wav".to_string(),
+                            1.0,
+                            (0.45 * gain).clamp(0.0, 1.0),
+                            pan,
+                        ));
+                    }
+                }
+                if v.is_active()
+                    && (v.threats.stall_timer > 0.0 || v.internal_damage.engine >= 0.75)
+                {
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
+                        v.position,
+                        4.0,
+                        85.0,
+                        listener_pos,
+                        listener_right,
+                    );
+                    if gain > 0.015 {
+                        voices_buf.push((
+                            format!("stall_{}", v.id),
+                            "eexonost.wav".to_string(),
+                            1.0,
+                            (0.40 * gain).clamp(0.0, 1.0),
+                            pan,
+                        ));
+                    }
+                }
+            }
+            voices_buf.sort_by(|a, b| b.3.total_cmp(&a.3));
+            voices_buf.truncate(12);
+        }
+        let mut voices_json = String::from("[");
+        for (i, (id, wav, pitch, vol, pan)) in voices_buf.iter().enumerate() {
+            if i > 0 {
+                voices_json.push(',');
+            }
+            voices_json.push_str(&format!(
+                "{{\"id\":\"{id}\",\"wav\":\"{wav}\",\"pitch\":{pitch:.3},\"vol\":{vol:.3},\"pan\":{pan:.3}}}"
+            ));
+        }
+        voices_json.push(']');
         let eng_name = eng_wav_opt.as_deref().unwrap_or("engxohig.wav");
         let skid_name = tire_mix.skid_wav.unwrap_or("");
         let road_name = tire_mix.road_wav.unwrap_or("");
@@ -5410,7 +5507,7 @@ pub fn step_simulation_system(
         );
         let music_track_val = music_track_opt.unwrap_or(0);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"muted\":{muted},\"voices\":[]}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"muted\":{muted},\"voices\":{voices_json}}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
@@ -5422,7 +5519,7 @@ pub fn step_simulation_system(
                     continue;
                 }
                 if let Some((wav, vol, min_int, ev_pos)) =
-                    event_audio_cue_with_pos_opts(ev, lost_audio)
+                    i82_audio::event_audio_cue_with_pos_opts_for(ev, lost_audio, local_player_vid)
                 {
                     let (dist_scale, pan) = i82_audio::event_stereo_mix_for(
                         ev,
@@ -5585,7 +5682,7 @@ pub fn step_simulation_system(
             effective_music_track,
             &mut music_sinks,
         );
-        play_sim_events_audio(
+        i82_audio::play_sim_events_audio_for(
             &mut commands,
             bank,
             vfs.provider.as_ref(),
@@ -5594,6 +5691,7 @@ pub fn step_simulation_system(
             listener_pos,
             listener_right,
             now_secs,
+            local_player_vid,
         );
         if !sim_res.subtitles.entries.is_empty() {
             for ev in &step_events {
@@ -10630,7 +10728,9 @@ pub fn process_pending_reload(
                 fly.yaw = yaw;
                 fly.pitch = pitch;
                 // The web camera exists before any arena has been loaded.
-                commands.entity(camera).insert(fog);
+                commands
+                    .entity(camera)
+                    .insert((fog, i82_render::tonemapping_for_config(&render_cfg)));
             }
             let snap = new_sim.session.hud_snapshot_with_helpers(false);
             let beacon_dist = mission_beacon_dist_m(&new_sim.session);
@@ -10719,8 +10819,31 @@ impl Plugin for PlanarWaterReflectionPlugin {
             .add_systems(PostStartup, spawn_planar_water_reflection_system)
             .add_systems(
                 Update,
-                sync_planar_water_reflection_system.after(sync_sky_to_camera),
+                (
+                    sync_planar_water_reflection_system.after(sync_sky_to_camera),
+                    sync_camera_tonemapping_system,
+                ),
             );
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_camera_tonemapping_system(
+    render_cfg: Res<I82RenderConfig>,
+    mut cams: Query<
+        &mut Tonemapping,
+        (
+            Or<(With<FlyCamera>, With<RearViewMirrorCamera>)>,
+            Without<WaterReflectionCamera>,
+        ),
+    >,
+) {
+    if !render_cfg.is_changed() {
+        return;
+    }
+    let desired = i82_render::tonemapping_for_config(&render_cfg);
+    for mut tm in &mut cams {
+        *tm = desired;
     }
 }
 
@@ -10839,7 +10962,8 @@ fn sync_planar_water_reflection_system(
         *refl_tf = next_tf;
         if let Projection::Perspective(ref mp) = *main_proj {
             let mut rp = mp.clone();
-            rp.aspect_ratio = 256.0 / 144.0;
+            rp.aspect_ratio = i82_render::water::WATER_REFLECTION_WIDTH as f32
+                / i82_render::water::WATER_REFLECTION_HEIGHT as f32;
             refl_vp = rp.get_clip_from_view() * next_tf.to_matrix().inverse();
             *refl_proj = Projection::Perspective(rp);
         }
@@ -10861,6 +10985,11 @@ fn sync_planar_water_reflection_system(
     };
     let t = time.elapsed_secs();
     let refl_strength = if want_refl { 1.0 } else { 0.0 };
+    let enhanced_flag = if render_cfg.enhanced_lighting {
+        1.0
+    } else {
+        0.0
+    };
     for (water, mat_handle) in &mut planar_water_q {
         if let Some(mut mat) = water_mats.get_mut(&mat_handle.0) {
             let (_, uv_off) = water.sample(t);
@@ -10868,7 +10997,7 @@ fn sync_planar_water_reflection_system(
             mat.params.refl_view_proj = refl_vp;
             mat.params.uv_scale_offset = Vec4::new(rep, rep, uv_off.x, uv_off.y);
             mat.params.fog_color_start = Vec4::new(fog_rgb.x, fog_rgb.y, fog_rgb.z, fog_start);
-            mat.params.fog_end_refl_strength = Vec4::new(fog_end, refl_strength, t, 0.0);
+            mat.params.fog_end_refl_strength = Vec4::new(fog_end, refl_strength, t, enhanced_flag);
         }
     }
     let _ = &mut std_mats;
@@ -10884,7 +11013,15 @@ fn toggle_rear_view_mirror(
     }
 }
 
-fn spawn_rear_view_mirror(mut commands: Commands, main_fog: Query<&DistanceFog, With<FlyCamera>>) {
+fn spawn_rear_view_mirror(
+    mut commands: Commands,
+    render_cfg: Option<Res<I82RenderConfig>>,
+    main_fog: Query<&DistanceFog, With<FlyCamera>>,
+) {
+    let tonemapping = render_cfg
+        .as_deref()
+        .map(i82_render::tonemapping_for_config)
+        .unwrap_or(Tonemapping::None);
     commands.spawn((
         RearViewMirrorCamera,
         Camera3d::default(),
@@ -10901,7 +11038,7 @@ fn spawn_rear_view_mirror(mut commands: Commands, main_fog: Query<&DistanceFog, 
             ..default()
         },
         Msaa::Off,
-        Tonemapping::AcesFitted,
+        tonemapping,
         main_fog.single().cloned().unwrap_or_default(),
         Projection::Perspective(PerspectiveProjection {
             fov: 27.0_f32.to_radians(),
@@ -14371,6 +14508,7 @@ mod wasm_entry {
     fn setup_wasm_camera(
         mut commands: Commands,
         vfs: Res<ActiveVfs>,
+        render_cfg: Res<I82RenderConfig>,
         mut meshes: ResMut<Assets<Mesh>>,
         mut materials: ResMut<Assets<StandardMaterial>>,
         mut images: ResMut<Assets<Image>>,
@@ -14385,7 +14523,7 @@ mod wasm_entry {
         commands.spawn((
             Camera3d::default(),
             IsDefaultUiCamera,
-            Tonemapping::AcesFitted,
+            i82_render::tonemapping_for_config(&render_cfg),
             Transform::from_xyz(0.0, 20.0, 40.0).looking_at(Vec3::ZERO, Vec3::Y),
             FlyCamera::default(),
             Projection::Perspective(PerspectiveProjection {

@@ -148,8 +148,9 @@ impl TextureCache {
         if width == 0 || height == 0 {
             return None;
         }
-        let mipmapped = self.world_filtering()
-            && !matches!(role, TextureRole::Sky | TextureRole::HorizonPanorama);
+        // Retail NR3: shipped `i82.cfg` enables `MIPMapping` + `TriLinearFiltering 1` on world
+        // surfaces so distant building windows and terrain tiles never shimmer.
+        let mipmapped = !matches!(role, TextureRole::Sky | TextureRole::HorizonPanorama);
         let edges = TextureEdges::for_texture(&key, role, mipmapped);
         let (width, height, mut rgba8) = if self.texture_upscale_2x && width.max(height) <= 256 {
             let world = matches!(
@@ -936,13 +937,21 @@ pub fn synthesize_vehicle_shine_metallic_roughness_map(
             };
             let is_chrome = shine > 0.72 && max_c > 0.55 && sat < 0.22;
             let rough = if is_chrome {
-                if enhanced { 0.10 } else { 0.16 }
+                if enhanced {
+                    0.10
+                } else {
+                    0.16
+                }
             } else {
                 let min_r = if enhanced { 0.14 } else { 0.20 };
                 (0.92 - shine * (0.92 - min_r)).clamp(min_r, 0.95)
             };
             let metal = if is_chrome {
-                if enhanced { 0.88 } else { 0.72 }
+                if enhanced {
+                    0.88
+                } else {
+                    0.72
+                }
             } else {
                 let max_m = if enhanced { 0.58 } else { 0.42 };
                 (0.04 + shine * max_m).clamp(0.04, 0.85)
@@ -1288,12 +1297,11 @@ mod tests {
             rgba,
             upscale_world(64, 64, &src, edges, TextureRole::Terrain, true).2
         );
-        assert!(
-            rgba.as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| p[3] == 255 && p[0].abs_diff(100) <= 6)
-        );
+        assert!(rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255 && p[0].abs_diff(100) <= 6));
         assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[0] != 100));
         for i in 0..256 {
             assert_eq!(grain(i, 0, 256, 128, 92), grain(i + 256, 128, 256, 128, 92));
@@ -1353,13 +1361,15 @@ mod tests {
         let (base, _) = classic.load(name, role, &vfs, &mut images).unwrap();
         let raw = decode_texture_by_ext(name, &vfs.read_bytes(name).unwrap()).unwrap();
         let img = images.get(&base).unwrap();
-        assert_eq!(img.texture_descriptor.mip_level_count, 1);
-        assert_eq!(img.data.as_deref(), Some(raw.rgba8.as_slice()));
-        assert!(
-            classic
-                .load_normal_map(name, role, 2.6, &vfs, &mut images)
-                .is_none()
+        // Retail NR3: Classic 1999 generates full mipmap chain + trilinear filtering matching i82.cfg.
+        assert_eq!(img.texture_descriptor.mip_level_count, 8);
+        assert_eq!(
+            img.data.as_deref().map(|d| &d[..raw.rgba8.len()]),
+            Some(raw.rgba8.as_slice())
         );
+        assert!(classic
+            .load_normal_map(name, role, 2.6, &vfs, &mut images)
+            .is_none());
         for (upscale, aniso, lighting) in [
             (false, true, false),
             (false, false, true),
@@ -1454,16 +1464,14 @@ mod tests {
             .expect("colightn.tga should load");
         assert!(!paint_alpha, "vehicle paint diffuse must be opaque");
         let paint_img = images.get(&paint_h).unwrap();
-        assert!(
-            paint_img
-                .data
-                .as_ref()
-                .unwrap()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| p[3] == 255)
-        );
+        assert!(paint_img
+            .data
+            .as_ref()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255));
 
         let (_fence_h, fence_alpha) = cache
             .load("atclfnc1.tga", TextureRole::Prop, &vfs, &mut images)

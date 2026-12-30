@@ -9,7 +9,6 @@ mod native {
     #[cfg(feature = "raytracing")]
     use bevy::camera::CameraMainTextureUsages;
     use bevy::camera::RenderTarget;
-    use bevy::core_pipeline::tonemapping::Tonemapping;
     use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
     use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
     use bevy::prelude::*;
@@ -664,7 +663,7 @@ mod native {
             let mut cam = world.spawn((
                 Camera3d::default(),
                 IsDefaultUiCamera,
-                Tonemapping::AcesFitted,
+                i82_render::tonemapping_for_config(&render_cfg),
                 RenderTarget::Image(target_handle.clone().into()),
                 transform,
                 Projection::Perspective(PerspectiveProjection {

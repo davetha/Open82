@@ -734,25 +734,34 @@ pub struct HudDisplayOptions {
     pub show_helper_banners: bool,
 }
 
-/// Retail DLL 0x10152758..0x101527a3 (H11): tracks camera-switch HUD fade `1 - exp(-16*t)`.
+/// Retail DLL `0x10152758..0x101527a3` (NH4): tracks engine on/off HUD power fade (`exp(-16*t)`).
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct HudCameraFadeState {
     last_cam: Option<CameraMode>,
+    last_engine_on: Option<bool>,
     elapsed: f32,
+    engine_on: bool,
 }
 
 impl Default for HudCameraFadeState {
     fn default() -> Self {
         Self {
             last_cam: None,
+            last_engine_on: None,
             elapsed: 1.0,
+            engine_on: true,
         }
     }
 }
 
 impl HudCameraFadeState {
     pub fn alpha(&self) -> f32 {
-        (1.0 - (-16.0 * self.elapsed.max(0.0)).exp()).clamp(0.0, 1.0)
+        let ramp = (1.0 - (-16.0 * self.elapsed.max(0.0)).exp()).clamp(0.0, 1.0);
+        if self.engine_on {
+            ramp
+        } else {
+            (1.0 - ramp).clamp(0.0, 1.0)
+        }
     }
 
     pub fn advance(&mut self, cam: CameraMode, dt: f32) -> f32 {
@@ -760,22 +769,30 @@ impl HudCameraFadeState {
             self.elapsed = 0.0;
         }
         self.last_cam = Some(cam);
+        self.engine_on = true;
+        self.elapsed = (self.elapsed + dt.max(0.0)).min(2.0);
+        self.alpha()
+    }
+
+    /// Retail DLL `0x10152758` (NH4): drives gauge/radar power fade from engine on/off state.
+    pub fn advance_engine(&mut self, engine_running: bool, dt: f32) -> f32 {
+        if self
+            .last_engine_on
+            .is_some_and(|prev| prev != engine_running)
+        {
+            self.elapsed = 0.0;
+        }
+        self.last_engine_on = Some(engine_running);
+        self.engine_on = engine_running;
         self.elapsed = (self.elapsed + dt.max(0.0)).min(2.0);
         self.alpha()
     }
 }
 
-/// Retail DLL 0x10152a9c..0x10152c36 (H9): tach/speedo gauge color ramp from green -> amber -> red.
-pub fn retail_gauge_arc_color(frac: f32, fade_alpha: f32) -> Color {
-    let f = frac.clamp(0.0, 1.0);
-    let (r, g, b) = if f < 0.55 {
-        let t = f / 0.55;
-        (0.24 + 0.72 * t, 0.94, 0.28 * (1.0 - t))
-    } else {
-        let t = (f - 0.55) / 0.45;
-        (1.0, 0.94 - 0.70 * t, 0.08 * (1.0 - t))
-    };
-    Color::srgba(r, g, b, (0.90 * fade_alpha).clamp(0.0, 1.0))
+/// Retail DLL `0x101528f9..0x101529d6` (H9): `zlogtmtr.tga` is already colored in the archive,
+/// so render it untinted modulated only by engine power-fade alpha.
+pub fn retail_gauge_arc_color(_frac: f32, fade_alpha: f32) -> Color {
+    Color::srgba(1.0, 1.0, 1.0, (0.90 * fade_alpha).clamp(0.0, 1.0))
 }
 
 fn is_non_retail_helper_feed(line: &str) -> bool {
@@ -843,9 +860,14 @@ impl Plugin for DrivingHudPlugin {
     }
 }
 
-/// Proportionally scale the 2D HUD on compact mobile/landscape phone viewports (`< 960x640`)
-/// so weapon lists, tach/speed dials, and feed banners never crowd the mobile touch controls.
-/// Desktop/tablet viewports `>= 960x640` stay at exact `1.0`.
+/// Retail NH1 (`0x10144df0`, `0x10144e30`): scale the 2D HUD linearly with viewport dimensions
+/// (authored against a 960×720 reference so 720p = 1.0x, 1080p = 1.5x, 4K = 3.0x, phone = 0.38x..1.0x).
+pub fn retail_hud_ui_scale(width: f32, height: f32) -> f32 {
+    let sx = width / 960.0;
+    let sy = height / 720.0;
+    sx.min(sy).clamp(0.38, 3.0)
+}
+
 fn sync_compact_hud_scale_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut ui_scale: Option<ResMut<UiScale>>,
@@ -856,9 +878,7 @@ fn sync_compact_hud_scale_system(
     let Ok(win) = windows.single() else {
         return;
     };
-    let sx = win.width() / 960.0;
-    let sy = win.height() / 640.0;
-    let target = sx.min(sy).clamp(0.38, 1.0);
+    let target = retail_hud_ui_scale(win.width(), win.height());
     if (ui_scale.0 - target).abs() > 0.01 {
         ui_scale.0 = target;
     }
@@ -1839,11 +1859,11 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(ammo_track),
             HudBarRole::WeaponAmmo(idx),
-            BackgroundColor(Color::srgba(0.22, 0.88, 0.30, 0.62)),
+            BackgroundColor(Color::srgba(0.0, 1.0, 0.0, 0.55)),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
-                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 ..default()
@@ -1999,11 +2019,11 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(sammo),
             HudBarRole::SpecialAmmo(idx),
-            BackgroundColor(Color::srgba(0.22, 0.88, 0.30, 0.62)),
+            BackgroundColor(Color::srgba(0.0, 1.0, 0.0, 0.55)),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
-                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 ..default()
@@ -3541,15 +3561,19 @@ fn update_driving_hud_panels_and_bars(
         extract_timer_badge(&snap.mode_banner)
             .or_else(|| snap.potato_timer.map(|t| format!("{t:.1}s")))
     };
-    let show_crank_status = snap.ignition_delay > 0.0
+    let show_crank_status = hud_opts.show_helper_banners
+        && snap.ignition_delay > 0.0
         && !snap.destroyed
         && !snap.respawn_pending
         && snap.control_mode != ControlMode::OnFoot;
     let show_rpm_bitmap = art.rpm_caption.is_some()
         && art.x100_caption.is_some()
+        && snap.control_mode != ControlMode::OnFoot
         && !show_crank_status
-        && (snap.engine_running || snap.control_mode == ControlMode::OnFoot);
-    let show_mph_bitmap = art.mph_caption.is_some() && !snap.skidding;
+        && (snap.engine_running || !hud_opts.show_helper_banners);
+    let show_mph_bitmap = art.mph_caption.is_some()
+        && snap.control_mode != ControlMode::OnFoot
+        && (!snap.skidding || !hud_opts.show_helper_banners);
 
     if let Ok(mut snode) = score_panel_q.single_mut() {
         snode.display = if state.show_scoreboard {
@@ -3616,12 +3640,9 @@ fn update_driving_hud_panels_and_bars(
 
     for (row, mut node) in &mut wpn_row_q {
         let idx = row.0;
+        // Retail NH6 (`0x101552ec`): hide vehicle weapon panel completely while on foot.
         node.display = if snap.control_mode == ControlMode::OnFoot {
-            if idx == 0 {
-                Display::Flex
-            } else {
-                Display::None
-            }
+            Display::None
         } else if idx < snap.weapons.len() {
             Display::Flex
         } else {
@@ -3636,7 +3657,7 @@ fn update_driving_hud_panels_and_bars(
                 .get(idx - 1)
                 .is_some_and(|prev| !is_rear_or_dropper_weapon(prev));
         if show_divider {
-            node.border = UiRect::top(Val::Px(1.0));
+            node.border = UiRect::top(Val::Px(3.0));
             node.padding = UiRect::top(Val::Px(3.0));
         } else {
             node.border = UiRect::ZERO;
@@ -3654,13 +3675,14 @@ fn update_driving_hud_panels_and_bars(
         snap.weapons_grouped,
     );
     for (dot, mut img, mut bg) in &mut wpn_dot_q {
-        let active = (snap.control_mode == ControlMode::OnFoot && dot.0 == 0)
-            || dot.0 == snap.selected_weapon
-            || (dot.0 < 8 && (linked_mask & (1u8 << dot.0)) != 0);
+        let active = snap.control_mode != ControlMode::OnFoot
+            && (dot.0 == snap.selected_weapon
+                || (dot.0 < 8 && (linked_mask & (1u8 << dot.0)) != 0));
+        // Retail NH12: draw `wpselect.tga` lamp ONLY on selected or grouped weapons (no idle dot).
         let tint = if active {
             Color::srgba(0.12, 0.96, 1.0, active_blink)
         } else {
-            Color::srgba(0.12, 0.45, 0.55, 0.28)
+            Color::NONE
         };
         if let Some(h) = &art.weapon_select {
             if img.image != *h {
@@ -3772,7 +3794,7 @@ fn update_driving_hud_panels_and_bars(
                     }
                     line.push_str("CARRYING TROUT - RETURN TO BASE!");
                 }
-                if state.muted {
+                if hud_opts.show_helper_banners && state.muted {
                     if !line.is_empty() {
                         line.push_str(" | ");
                     }
@@ -3796,18 +3818,20 @@ fn update_driving_hud_panels_and_bars(
                 }
             }
             HudTextRole::RpmCaption => {
-                text_node.display = if show_rpm_bitmap {
+                text_node.display = if show_rpm_bitmap || snap.control_mode == ControlMode::OnFoot {
                     Display::None
                 } else {
                     Display::Flex
                 };
+                // Retail H8: Classic mode shows only "RPM x100" (no ENG OFF / CRANK / START).
                 **text = if show_crank_status {
                     if snap.engine_running {
                         "START".to_string()
                     } else {
                         "CRANK".to_string()
                     }
-                } else if !snap.engine_running
+                } else if hud_opts.show_helper_banners
+                    && !snap.engine_running
                     && !snap.destroyed
                     && !snap.respawn_pending
                     && snap.control_mode != ControlMode::OnFoot
@@ -3829,12 +3853,13 @@ fn update_driving_hud_panels_and_bars(
                 **text = format_gear_glyph(snap.gear).to_string();
             }
             HudTextRole::SpeedCaption => {
-                text_node.display = if show_mph_bitmap {
+                text_node.display = if show_mph_bitmap || snap.control_mode == ControlMode::OnFoot {
                     Display::None
                 } else {
                     Display::Flex
                 };
-                **text = if snap.skidding {
+                // Retail H8: Classic mode shows only "MPH" (no "SKID" replacement).
+                **text = if hud_opts.show_helper_banners && snap.skidding {
                     "SKID".to_string()
                 } else {
                     "MPH".to_string()
@@ -3842,12 +3867,8 @@ fn update_driving_hud_panels_and_bars(
             }
             HudTextRole::WeaponLabel(idx) => {
                 if snap.control_mode == ControlMode::OnFoot {
-                    text_node.display = Display::Flex;
-                    **text = if idx == 0 {
-                        ".45".to_string()
-                    } else {
-                        String::new()
-                    };
+                    text_node.display = Display::None;
+                    **text = String::new();
                 } else if let Some(slot) = snap.weapons.get(idx) {
                     // H2: retail 2D weapon rows show icons only (no truncated prose names) when icons exist
                     if !art.weapon_icons.is_empty() {
@@ -3888,7 +3909,10 @@ fn update_driving_hud_panels_and_bars(
                 **text = String::new();
             }
             HudTextRole::ReticleStatus => {
-                **text = if snap.respawn_pending {
+                // Retail H3: suppress non-retail respawn/lock helper captions in Classic mode.
+                **text = if !hud_opts.show_helper_banners {
+                    String::new()
+                } else if snap.respawn_pending {
                     "RESPAWNING...".to_string()
                 } else if snap.destroyed {
                     if snap.control_mode == ControlMode::OnFoot {
@@ -3896,21 +3920,23 @@ fn update_driving_hud_panels_and_bars(
                     } else {
                         "WRECKED - PRESS FIRE TO RESPAWN".to_string()
                     }
-                } else if hud_opts.show_helper_banners && snap.lock_state.locked {
+                } else if snap.lock_state.locked {
                     "LOCKED".to_string()
-                } else if hud_opts.show_helper_banners && snap.lock_state.lock_progress > 0.05 {
+                } else if snap.lock_state.lock_progress > 0.05 {
                     format!("LOCKING {:>3.0}%", snap.lock_state.lock_progress * 100.0)
                 } else {
                     String::new()
                 };
             }
             HudTextRole::PromptBanner => {
-                **text = snap
-                    .nearby_car_prompt
-                    .as_deref()
-                    .or(state.mission_notification.as_deref())
-                    .map(sanitize_hud_ascii)
-                    .unwrap_or_default();
+                let prompt = if hud_opts.show_helper_banners {
+                    snap.nearby_car_prompt
+                        .as_deref()
+                        .or(state.mission_notification.as_deref())
+                } else {
+                    state.mission_notification.as_deref()
+                };
+                **text = prompt.map(sanitize_hud_ascii).unwrap_or_default();
             }
             HudTextRole::ScoreboardBody => {
                 if state.show_scoreboard {
@@ -3919,6 +3945,17 @@ fn update_driving_hud_panels_and_bars(
             }
         }
     }
+
+    // Retail NH10 (`0x101428ec..0x10142a80`): condition bar scales by 1 / (20 + max_armor + max_internal).
+    let (int_max_pct, arm_max_pct) = if snap.max_armor > 0.0 || snap.max_internal > 0.0 {
+        let denom = (20.0 + snap.max_armor.max(0.0) + snap.max_internal.max(0.0)).max(1.0);
+        (
+            (snap.max_internal.max(0.0) / denom) * 100.0,
+            (snap.max_armor.max(0.0) / denom) * 100.0,
+        )
+    } else {
+        (30.0, 70.0)
+    };
 
     for (role, mut node) in &mut bar_q {
         match *role {
@@ -3931,14 +3968,15 @@ fn update_driving_hud_panels_and_bars(
                 node.width = Val::Percent(frac * 100.0);
             }
             HudBarRole::InternalCondFill => {
-                node.width = Val::Percent(snap.internal_frac.clamp(0.0, 1.0) * 30.0);
+                node.width = Val::Percent(snap.internal_frac.clamp(0.0, 1.0) * int_max_pct);
             }
             HudBarRole::ArmorCondFill => {
-                node.width = Val::Percent(snap.armor_frac.clamp(0.0, 1.0) * 70.0);
+                node.width = Val::Percent(snap.armor_frac.clamp(0.0, 1.0) * arm_max_pct);
             }
             HudBarRole::WeaponAmmo(idx) => {
+                // Retail NH2 (`0x10156a24..0x10156a44`): bottom-anchored vertical bar shrinking downward.
                 let frac = if snap.control_mode == ControlMode::OnFoot {
-                    1.0
+                    0.0
                 } else {
                     snap.weapons
                         .get(idx)
@@ -3951,7 +3989,8 @@ fn update_driving_hud_panels_and_bars(
                         })
                         .unwrap_or(0.0)
                 };
-                node.width = Val::Percent(frac * 100.0);
+                node.width = Val::Percent(100.0);
+                node.height = Val::Percent(frac * 100.0);
             }
             HudBarRole::WeaponReload(idx) => {
                 let frac = snap
@@ -3980,18 +4019,23 @@ fn update_driving_hud_panels_and_bars(
                 node.width = Val::Percent(frac * 100.0);
             }
             HudBarRole::SpecialAmmo(idx) => {
-                let frac = snap
-                    .specials
-                    .get(idx)
-                    .map(|s| {
-                        if s.max_ammo == 0 {
-                            1.0
-                        } else {
-                            (s.ammo as f32 / s.max_ammo as f32).clamp(0.0, 1.0)
-                        }
-                    })
-                    .unwrap_or(0.0);
-                node.width = Val::Percent(frac * 100.0);
+                // Retail NH2 (`0x10156a24..0x10156a44`): bottom-anchored vertical bar shrinking downward.
+                let frac = if snap.control_mode == ControlMode::OnFoot {
+                    0.0
+                } else {
+                    snap.specials
+                        .get(idx)
+                        .map(|s| {
+                            if s.max_ammo == 0 {
+                                1.0
+                            } else {
+                                (s.ammo as f32 / s.max_ammo as f32).clamp(0.0, 1.0)
+                            }
+                        })
+                        .unwrap_or(0.0)
+                };
+                node.width = Val::Percent(100.0);
+                node.height = Val::Percent(frac * 100.0);
             }
             HudBarRole::TargetInternalBar => {
                 node.width = Val::Percent(state.target_internal_frac.clamp(0.0, 1.0) * 30.0);
@@ -4037,7 +4081,11 @@ fn update_driving_hud_images_and_radar(
     };
     let snap = &state.snapshot;
     let t_now = time.elapsed_secs();
-    let fade_alpha = cam_fade.advance(state.cam_mode, time.delta_secs());
+    // Retail NH4 (`0x10152758`): gauge & radar power fade follows engine on/off state.
+    let fade_alpha = cam_fade.advance_engine(
+        snap.engine_running && snap.control_mode != ControlMode::OnFoot,
+        time.delta_secs(),
+    );
     let tach_frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
     let speed_frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
 
@@ -4082,11 +4130,27 @@ fn update_driving_hud_images_and_radar(
                 if let Some(h) = &art.radar_ring {
                     img_node.image = h.clone();
                 }
+                // Retail NH6 (`0x1014e34d`) & NH4 (`0x1014e3d1`): hide radar on foot; grey when engine off.
+                node.display = if snap.control_mode == ControlMode::OnFoot {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+                img_node.color = if snap.engine_running {
+                    Color::WHITE
+                } else {
+                    Color::srgba(0.502, 0.502, 0.502, 0.72)
+                };
             }
             HudImageRole::RadarSweep => {
                 if let Some(h) = &art.radar_sweep {
                     img_node.image = h.clone();
                 }
+                node.display = if snap.control_mode == ControlMode::OnFoot || !snap.engine_running {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
                 if let Some(mut tf) = maybe_tf {
                     // H1 (DLL PHYSICS_RE.md §11.2): retail radar sweep is 5.0 s/rev (TAU / 5 rad/s)
                     tf.rotation = Rot2::radians(
@@ -4095,9 +4159,8 @@ fn update_driving_hud_images_and_radar(
                 }
             }
             HudImageRole::RadarPlayerBlip => {
-                if let Some(h) = &art.user_blip {
-                    img_node.image = h.clone();
-                }
+                // Retail NH9 (`0x10149b82`): player arrow belongs ONLY on the [M] full map, not circular radar.
+                node.display = Display::None;
             }
             HudImageRole::MapOverlayBg => {
                 if let Some(h) = &art.radar_map {
@@ -4123,12 +4186,8 @@ fn update_driving_hud_images_and_radar(
                 } else {
                     Display::None
                 };
-                img_node.color = if snap.lock_state.locked {
-                    let pulse = (t_now * 14.0).sin() * 0.5 + 0.5;
-                    Color::srgba(1.0, 0.16 + 0.16 * pulse, 0.12, 0.80 + 0.20 * pulse)
-                } else {
-                    Color::srgba(1.0, 1.0, 0.72, 0.72)
-                };
+                // Retail NH13: plain white reticle (no cream tint or red lock pulse).
+                img_node.color = Color::srgba(1.0, 1.0, 1.0, 0.85);
             }
             HudImageRole::LockCorner(idx) => {
                 // Retail DLL 0x10153650: 4 rotated red L-brackets from t_rect3.tga (not lockgraf.tga full squares)
@@ -5851,6 +5910,13 @@ mod tests {
                 .find_map(|(r, t)| (*r == HudTextRole::ReticleStatus).then(|| t.0.clone()))
                 .unwrap_or_default()
         };
+        // Retail H3: Classic default suppresses non-retail respawn prompt text.
+        assert_eq!(status_text(&mut app), "");
+
+        app.world_mut()
+            .resource_mut::<HudDisplayOptions>()
+            .show_helper_banners = true;
+        app.update();
         assert_eq!(status_text(&mut app), "WRECKED - PRESS FIRE TO RESPAWN");
 
         app.world_mut()
@@ -5923,6 +5989,16 @@ mod tests {
             }
             (rpm, gear)
         };
+        // Retail H8: Classic default shows only "RPM\nx100" (no START/CRANK/ENG OFF).
+        assert_eq!(
+            caption(&mut app),
+            ("RPM\nx100".to_string(), "N".to_string())
+        );
+
+        app.world_mut()
+            .resource_mut::<HudDisplayOptions>()
+            .show_helper_banners = true;
+        app.update();
         assert_eq!(caption(&mut app), ("START".to_string(), "N".to_string()));
 
         // Failed 3 s crank on damaged engine.
@@ -6014,18 +6090,29 @@ mod tests {
     #[test]
     fn wave145_classic_hud_hides_helper_banners_and_fades_on_camera_switch() {
         let mut fade = HudCameraFadeState::default();
-        assert!(fade.advance(CameraMode::Chase, 0.016) > 0.99);
-        let switched = fade.advance(CameraMode::Interior, 0.016);
+        assert!(fade.advance_engine(true, 0.016) > 0.99);
+        let turning_off = fade.advance_engine(false, 0.016);
         assert!(
-            switched < 0.35,
-            "H11 camera switch fade should start near 0 and follow 1-exp(-16t), got {switched}"
+            turning_off < 0.85 && turning_off > 0.10,
+            "NH4 engine-off fade should decay smoothly as exp(-16t), got {turning_off}"
         );
-        let settled = fade.advance(CameraMode::Interior, 0.5);
-        assert!(settled > 0.99);
+        let off_settled = fade.advance_engine(false, 0.5);
+        assert!(off_settled < 0.01);
+        let turning_on = fade.advance_engine(true, 0.016);
+        assert!(turning_on < 0.35);
+        let on_settled = fade.advance_engine(true, 0.5);
+        assert!(on_settled > 0.99);
 
+        // Retail H9: gauge arc texture is untinted (white modulated only by fade alpha).
         let low = retail_gauge_arc_color(0.1, 1.0).to_srgba();
         let high = retail_gauge_arc_color(0.95, 1.0).to_srgba();
-        assert!(low.green > low.red && high.red > high.green);
+        assert!((low.red - 1.0).abs() < 1e-4 && (high.red - 1.0).abs() < 1e-4);
+        assert!((low.green - 1.0).abs() < 1e-4 && (high.blue - 1.0).abs() < 1e-4);
+
+        // Retail NH1: HUD scales proportionally above 1.0 at 1080p and 4K.
+        assert!((retail_hud_ui_scale(1280.0, 720.0) - 1.0).abs() < 0.01);
+        assert!((retail_hud_ui_scale(1920.0, 1080.0) - 1.5).abs() < 0.01);
+        assert!(retail_hud_ui_scale(3840.0, 2160.0) >= 2.9);
 
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());

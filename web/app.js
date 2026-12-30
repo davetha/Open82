@@ -184,6 +184,78 @@ function syncLoopVoice(slotName, wavName, targetVol, targetPitch = 1.0) {
   webAudio[slotName] = { wav: key, src, gain };
 }
 
+function stopPositionalVoice(id) {
+  if (!webAudio.positionalVoices) return;
+  const v = webAudio.positionalVoices.get(id);
+  if (!v) return;
+  webAudio.positionalVoices.delete(id);
+  try {
+    const now = webAudio.ctx?.currentTime ?? 0;
+    v.gain.gain.cancelScheduledValues(now);
+    v.gain.gain.setTargetAtTime(0.0001, now, 0.03);
+    v.src.stop(now + 0.11);
+  } catch {}
+}
+
+function syncPositionalVoices(voices, muted) {
+  const ctx = webAudio.ctx;
+  if (!webAudio.positionalVoices) webAudio.positionalVoices = new Map();
+  if (!ctx || ctx.state !== "running" || muted || !Array.isArray(voices) || voices.length === 0) {
+    for (const id of Array.from(webAudio.positionalVoices.keys())) {
+      stopPositionalVoice(id);
+    }
+    return;
+  }
+  const now = ctx.currentTime;
+  const sfxScale = shell.volSfx ?? 1.0;
+  const seen = new Set();
+  for (const item of voices) {
+    if (!item || !item.id || !item.wav) continue;
+    const id = String(item.id);
+    const key = String(item.wav).trim().toLowerCase();
+    const effVol = Math.max(0.0, Math.min(1.0, (Number(item.vol) || 0) * sfxScale));
+    if (!key || effVol <= 0.003 || webAudio.missing.has(key)) continue;
+    seen.add(id);
+    const targetPitch = Math.max(0.25, Math.min(2.5, Number(item.pitch) || 1.0));
+    const targetPan = Math.max(-0.95, Math.min(0.95, Number(item.pan) || 0.0));
+    const cur = webAudio.positionalVoices.get(id);
+    if (cur && cur.wav === key) {
+      cur.gain.gain.setTargetAtTime(effVol, now, 0.035);
+      cur.src.playbackRate.setTargetAtTime(targetPitch, now, 0.045);
+      if (cur.panner) cur.panner.pan.setTargetAtTime(targetPan, now, 0.04);
+      continue;
+    }
+    const buf = webAudio.buffers.get(key);
+    if (!buf) {
+      loadWavBuffer(key);
+      continue;
+    }
+    if (cur) stopPositionalVoice(id);
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    src.buffer = buf;
+    src.loop = true;
+    src.playbackRate.setValueAtTime(targetPitch, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.setTargetAtTime(effVol, now, 0.03);
+    src.connect(gain);
+    let panner = null;
+    if (typeof ctx.createStereoPanner === "function") {
+      panner = ctx.createStereoPanner();
+      panner.pan.setValueAtTime(targetPan, now);
+      gain.connect(panner);
+      panner.connect(ctx.destination);
+    } else {
+      gain.connect(ctx.destination);
+    }
+    src.start(now);
+    webAudio.positionalVoices.set(id, { wav: key, src, gain, panner });
+  }
+  for (const id of Array.from(webAudio.positionalVoices.keys())) {
+    if (!seen.has(id)) stopPositionalVoice(id);
+  }
+}
+
 function playWebAudioOneShot(wavName, vol, pan = 0) {
   if (shell.musicMuted) return;
   const ctx = webAudio.ctx;
@@ -481,6 +553,7 @@ function tickWebAudio() {
       syncLoopVoice("fireLoop", st.fireLoopWav || "", muted ? 0 : (st.fireLoopVol || 0), 1.0);
       syncLoopVoice("stallLoop", st.stallLoopWav || "", muted ? 0 : (st.stallLoopVol || 0), 1.0);
       syncLoopVoice("weaponLoop", muted ? "" : st.weaponLoopWav, muted ? 0 : (st.weaponLoopVol ?? 0.42), 1.0);
+      syncPositionalVoices(st.voices, muted);
       syncMissionMusicState(st.musicTrack || 0, Boolean(st.musicPaused));
     } catch {}
   }
@@ -5166,7 +5239,8 @@ function wireUi() {
     lighting: readGfxFlag("i82_gfx_lighting", false),
     rtBake: readGfxFlag("i82_gfx_rtbake", false),
     subdiv: readGfxFlag("i82_gfx_subdiv", false),
-    extFog: readGfxFlag("i82_gfx_extfog", true),
+    // Retail R7: Classic 1999 (1:1 Default) uses authentic 1999 fog/clip distance (extFog=false).
+    extFog: readGfxFlag("i82_gfx_extfog", false),
   };
   const syncGfxUiFromState = () => {
     const g = shell.gfxOpts;
@@ -5177,7 +5251,7 @@ function wireUi() {
     if (gfxSubdiv) gfxSubdiv.checked = g.subdiv;
     if (gfxExtFog) gfxExtFog.checked = g.extFog;
     if (gfxPreset) {
-      if (!g.upscale && !g.aniso && !g.lighting && !g.rtBake && !g.subdiv && g.extFog) {
+      if (!g.upscale && !g.aniso && !g.lighting && !g.rtBake && !g.subdiv && !g.extFog) {
         gfxPreset.value = "classic";
       } else if (g.upscale && g.aniso && g.lighting && g.rtBake && g.subdiv && g.extFog) {
         gfxPreset.value = "enhanced";
@@ -5209,7 +5283,7 @@ function wireUi() {
   syncGfxUiFromState();
   gfxPreset?.addEventListener("change", () => {
     if (gfxPreset.value === "classic") {
-      shell.gfxOpts = { upscale: false, aniso: false, lighting: false, rtBake: false, subdiv: false, extFog: true };
+      shell.gfxOpts = { upscale: false, aniso: false, lighting: false, rtBake: false, subdiv: false, extFog: false };
     } else if (gfxPreset.value === "enhanced") {
       shell.gfxOpts = { upscale: true, aniso: true, lighting: true, rtBake: true, subdiv: true, extFog: true };
     }

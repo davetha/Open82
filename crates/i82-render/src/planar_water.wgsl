@@ -25,17 +25,27 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let inv_w = 1.0 / max(abs(clip.w), 0.0001);
     let ndc = clip.xy * inv_w;
     let raw_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let ripple = sin(in.world_position.x * 0.45 + water.fog_end_refl_strength.z * 2.1)
-        * cos(in.world_position.z * 0.45 - water.fog_end_refl_strength.z * 1.7)
-        * 0.0035;
-    let refl_uv = clamp(raw_uv + vec2<f32>(ripple, ripple * 0.6), vec2<f32>(0.002), vec2<f32>(0.998));
+    let enhanced_mode = water.fog_end_refl_strength.w >= 0.5;
+    let ripple = select(
+        0.0,
+        sin(in.world_position.x * 0.45 + water.fog_end_refl_strength.z * 2.1)
+            * cos(in.world_position.z * 0.45 - water.fog_end_refl_strength.z * 1.7)
+            * 0.0035,
+        enhanced_mode,
+    );
+    let refl_uv = clamp(raw_uv + vec2<f32>(ripple, ripple * 0.6), vec2<f32>(0.001), vec2<f32>(0.999));
     let refl_rgb = textureSample(refl_tex, refl_sampler, refl_uv).rgb;
 
     let to_eye = view.world_position.xyz - in.world_position.xyz;
     let dist = length(to_eye);
     let n_dot_v = clamp(abs(to_eye.y) / max(dist, 0.001), 0.0, 1.0);
-    let fresnel = mix(0.78, 0.36, pow(n_dot_v, 0.75));
-    let refl_mix = clamp(water.fog_end_refl_strength.y * fresnel, 0.0, 0.85);
+    // Retail R1 (`0x100e4540`, `og_08`): crisp plain 50% mirror blend in Classic mode;
+    // keep Fresnel view-angle modulation only in Enhanced mode.
+    let refl_mix = select(
+        clamp(water.fog_end_refl_strength.y * 0.5, 0.0, 0.5),
+        clamp(water.fog_end_refl_strength.y * mix(0.78, 0.36, pow(n_dot_v, 0.75)), 0.0, 0.85),
+        enhanced_mode,
+    );
 
     var rgb = mix(base_rgb, refl_rgb, refl_mix);
 
@@ -44,6 +54,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let fog_t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
     rgb = mix(rgb, water.fog_color_start.rgb, fog_t);
 
-    let alpha = clamp(mix(water.tint_alpha.a, 0.92, refl_mix * 0.65), 0.35, 0.96);
+    let alpha = select(
+        clamp(water.tint_alpha.a, 0.45, 0.92),
+        clamp(mix(water.tint_alpha.a, 0.92, refl_mix * 0.65), 0.35, 0.96),
+        enhanced_mode,
+    );
     return vec4<f32>(rgb, alpha);
 }

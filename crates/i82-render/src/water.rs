@@ -64,10 +64,13 @@ impl Plugin for PlanarWaterPlugin {
     }
 }
 
+pub const WATER_REFLECTION_WIDTH: u32 = 1024;
+pub const WATER_REFLECTION_HEIGHT: u32 = 576;
+
 pub fn create_water_reflection_target(images: &mut Assets<Image>) -> Handle<Image> {
     let size = Extent3d {
-        width: 256,
-        height: 144,
+        width: WATER_REFLECTION_WIDTH,
+        height: WATER_REFLECTION_HEIGHT,
         depth_or_array_layers: 1,
     };
     let mut image = Image::new_uninit(
@@ -113,8 +116,9 @@ pub fn spawn_water_reflection_camera(
         .spawn((
             WaterReflectionCamera,
             Camera3d::default(),
-            Tonemapping::AcesFitted,
+            Tonemapping::None,
             Msaa::Off,
+            DistanceFog::default(),
             Camera {
                 order: -1,
                 is_active: false,
