@@ -1510,6 +1510,13 @@ function applyDynaDyneSkins() {
   }
   updateMpScreenBg();
   if (dom.ddScreenHost) dom.ddScreenHost.style.backgroundImage = `url("${uiAssetUrl("smpgscbg.rim")}")`;
+  for (const aiListId of ["ia-ai-roster-list", "host-ai-roster-list"]) {
+    const el = document.getElementById(aiListId);
+    if (el) {
+      el.style.backgroundImage = `linear-gradient(rgba(6,11,17,0.78), rgba(6,11,17,0.88)), url("${uiAssetUrl("siaaibg2.rim")}")`;
+      el.style.backgroundSize = "100% 100%";
+    }
+  }
   dom.ddScreenGarage.style.backgroundImage = `url("${uiAssetUrl("svcwbg01.rim")}")`;
   const tgInfoBox = document.getElementById("tg-info-box");
   if (tgInfoBox) {
@@ -1737,7 +1744,7 @@ function stopCreditsScreen() {
 
 async function openCreditsScreen() {
   if (dom.creditsStage) {
-    const bgUrl = uiAssetUrl("socredit.tga");
+    const bgUrl = uiAssetUrl("socredit.rim");
     dom.creditsStage.style.backgroundImage = `url("${bgUrl}")`;
   }
   if (!creditsState.loaded && dom.creditsRoll) {

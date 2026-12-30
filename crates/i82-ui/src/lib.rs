@@ -1145,6 +1145,8 @@ const MAX_SCOREBOARD_BITMAP_LINES: usize = 16;
 enum HudBitmapBanner {
     FeedTop,
     ModeSub,
+    TimerBadge,
+    PromptBanner,
     ScoreTicker,
     SalvageLabel,
     Salvage,
@@ -1678,20 +1680,30 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             display: Display::None,
             ..default()
         },
-        children![(
-            HudTextRole::TimerBadge,
-            Text::new(""),
-            TextFont {
-                font_size: FontSize::Px(12.0),
-                ..default()
-            },
-            TextLayout::no_wrap(),
-            TextColor(Color::srgb(1.0, 0.90, 0.36)),
-            TextShadow {
-                offset: Vec2::new(1.0, 1.0),
-                color: Color::srgba(0.0, 0.0, 0.0, 0.90),
-            },
-        )],
+        children![
+            (
+                HudBitmapBanner::TimerBadge,
+                ImageNode::default(),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+            ),
+            (
+                HudTextRole::TimerBadge,
+                Text::new(""),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextLayout::no_wrap(),
+                TextColor(Color::srgb(1.0, 0.90, 0.36)),
+                TextShadow {
+                    offset: Vec2::new(1.0, 1.0),
+                    color: Color::srgba(0.0, 0.0, 0.0, 0.90),
+                },
+            ),
+        ],
     ));
 
     let top_right = commands
@@ -2413,24 +2425,38 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
 
     commands.spawn((
         ChildOf(root),
-        HudTextRole::PromptBanner,
-        Text::new(""),
-        TextFont {
-            font_size: FontSize::Px(15.0),
-            ..default()
-        },
-        TextColor(Color::srgb(1.0, 0.94, 0.48)),
-        TextShadow {
-            offset: Vec2::new(1.5, 1.5),
-            color: Color::srgba(0.0, 0.0, 0.0, 0.9),
-        },
         Node {
             position_type: PositionType::Absolute,
-            left: Val::Percent(50.0),
+            left: Val::Percent(10.0),
+            right: Val::Percent(10.0),
             bottom: Val::Percent(18.0),
-            margin: UiRect::left(Val::Px(-135.0)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
             ..default()
         },
+        children![
+            (
+                HudBitmapBanner::PromptBanner,
+                ImageNode::default(),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+            ),
+            (
+                HudTextRole::PromptBanner,
+                Text::new(""),
+                TextFont {
+                    font_size: FontSize::Px(15.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(1.0, 0.94, 0.48)),
+                TextShadow {
+                    offset: Vec2::new(1.5, 1.5),
+                    color: Color::srgba(0.0, 0.0, 0.0, 0.9),
+                },
+            ),
+        ],
     ));
 
     let internal_row = commands
@@ -3073,10 +3099,12 @@ fn sync_retail_bitmap_hud_system(
         Some((handle, w, h))
     };
 
-    // H1 / H10: render FeedTop, ModeSub, and ScoreboardBody with the real 1999 font.tga +
-    // font.met bitmap font whenever loaded, keeping fallback Text only when font assets are absent.
+    // H1 / H10: render FeedTop, ModeSub, TimerBadge, PromptBanner, and ScoreboardBody with the
+    // real 1999 font.tga + font.met bitmap font whenever loaded, keeping fallback Text only when absent.
     let mut feed_top_val: Option<(String, Color)> = None;
     let mut mode_sub_val: Option<(String, Color)> = None;
+    let mut timer_badge_val: Option<(String, Color)> = None;
+    let mut prompt_banner_val: Option<(String, Color)> = None;
     let mut scoreboard_lines: Vec<String> = Vec::new();
     for (role, text, color, mut node) in &mut banner_text_q {
         match role {
@@ -3090,6 +3118,22 @@ fn sync_retail_bitmap_hud_system(
             }
             HudTextRole::ModeSub => {
                 mode_sub_val = Some((text.0.clone(), color.0));
+                node.display = if font_ready {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            HudTextRole::TimerBadge => {
+                timer_badge_val = Some((text.0.clone(), color.0));
+                node.display = if font_ready {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            HudTextRole::PromptBanner => {
+                prompt_banner_val = Some((text.0.clone(), color.0));
                 node.display = if font_ready {
                     Display::None
                 } else {
@@ -3129,6 +3173,22 @@ fn sync_retail_bitmap_hud_system(
                     .map(|v| v.1)
                     .unwrap_or(Color::srgba(0.75, 0.98, 0.80, 0.88)),
                 0.84_f32,
+            ),
+            HudBitmapBanner::TimerBadge => (
+                timer_badge_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
+                timer_badge_val
+                    .as_ref()
+                    .map(|v| v.1)
+                    .unwrap_or(Color::srgb(1.0, 0.90, 0.36)),
+                0.80_f32,
+            ),
+            HudBitmapBanner::PromptBanner => (
+                prompt_banner_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
+                prompt_banner_val
+                    .as_ref()
+                    .map(|v| v.1)
+                    .unwrap_or(Color::srgb(1.0, 0.94, 0.48)),
+                0.92_f32,
             ),
             HudBitmapBanner::ScoreTicker => (
                 overlays.score_ticker.as_deref().unwrap_or(""),
