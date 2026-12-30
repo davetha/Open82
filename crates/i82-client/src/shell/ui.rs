@@ -346,7 +346,8 @@ pub fn rebuild_shell_ui_system(
     shell.dirty = false;
 
     if let Ok((mut root_node, maybe_children)) = root_q.single_mut() {
-        root_node.display = if shell.open {
+        let show_overlay = shell.open || shell.loading_level.is_some();
+        root_node.display = if show_overlay {
             Display::Flex
         } else {
             Display::None
@@ -369,6 +370,43 @@ pub fn rebuild_shell_ui_system(
         }
     }
     if !shell.open {
+        if let Some(lvl) = &shell.loading_level {
+            let box_ent = commands
+                .spawn((
+                    ChildOf(content_entity),
+                    BackgroundColor(Color::srgba(0.02, 0.05, 0.09, 0.94)),
+                    BorderColor::all(C_AMBER),
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_grow: 1.0,
+                        border: UiRect::all(Val::Px(2.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(12.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            commands.spawn((
+                ChildOf(box_ent),
+                Text::new(format!("DYNADYNE 8200  -  LOADING ARENA {}", lvl.to_ascii_uppercase())),
+                TextFont {
+                    font_size: FontSize::Px(22.0),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            ));
+            commands.spawn((
+                ChildOf(box_ent),
+                Text::new("Streaming original 1999 terrain, vehicles, weapons, and HUD assets..."),
+                TextFont {
+                    font_size: FontSize::Px(13.0),
+                    ..default()
+                },
+                TextColor(C_MINT),
+            ));
+        }
         return;
     }
 

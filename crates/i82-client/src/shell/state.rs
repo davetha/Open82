@@ -330,6 +330,7 @@ pub struct ShellState {
     pub garage: GarageEditorState,
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
+    pub loading_level: Option<String>,
     pub game_dir: Option<PathBuf>,
     pub dirty: bool,
 }
@@ -398,6 +399,7 @@ impl ShellState {
             garage: GarageEditorState::default(),
             keybindings,
             status_message: None,
+            loading_level: None,
             game_dir,
             dirty: true,
         }

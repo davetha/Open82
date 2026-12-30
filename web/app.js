@@ -12,18 +12,107 @@ const isTouchDevice =
   "ontouchstart" in window ||
   navigator.maxTouchPoints > 0;
 
-let audioCtx = null;
-const wavCache = new Map();
-let musicEl = null;
-let currentTrack = 0;
+const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+  34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+  157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+  724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+  3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+  15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+function decodeImaAdpcmWavToPcm16(bytes) {
+  if (!bytes || bytes.length < 44) return bytes;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, false) !== 0x52494646 || dv.getUint32(8, false) !== 0x57415645) return bytes;
+  let fmtTag = 0, channels = 1, sampleRate = 22050, blockAlign = 0, bits = 0;
+  let dataOff = -1, dataLen = 0, pos = 12;
+  while (pos + 8 <= bytes.length) {
+    const id = dv.getUint32(pos, false);
+    const sz = dv.getUint32(pos + 4, true);
+    const body = pos + 8;
+    if (id === 0x666d7420 && body + 16 <= bytes.length) {
+      fmtTag = dv.getUint16(body, true);
+      channels = dv.getUint16(body + 2, true);
+      sampleRate = dv.getUint32(body + 4, true);
+      blockAlign = dv.getUint16(body + 12, true);
+      bits = dv.getUint16(body + 14, true);
+    } else if (id === 0x64617461) {
+      dataOff = body;
+      dataLen = Math.min(sz, bytes.length - body);
+      break;
+    }
+    pos = body + sz + (sz & 1);
+  }
+  if (fmtTag !== 0x0011 || bits !== 4 || channels !== 1 || blockAlign < 4 || dataOff < 0) return bytes;
+  const samples = [];
+  const end = dataOff + dataLen;
+  for (let bOff = dataOff; bOff + 4 <= end; bOff += blockAlign) {
+    const bEnd = Math.min(bOff + blockAlign, end);
+    let pred = dv.getInt16(bOff, true);
+    let idx = Math.max(0, Math.min(88, bytes[bOff + 2]));
+    samples.push(pred);
+    for (let i = bOff + 4; i < bEnd; i += 1) {
+      const byte = bytes[i];
+      for (let shift = 0; shift < 8; shift += 4) {
+        const nib = (byte >> shift) & 0x0f;
+        const step = IMA_STEP_TABLE[idx];
+        let diff = step >> 3;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 4) diff += step;
+        pred = nib & 8 ? pred - diff : pred + diff;
+        if (pred > 32767) pred = 32767;
+        else if (pred < -32768) pred = -32768;
+        idx = Math.max(0, Math.min(88, idx + IMA_INDEX_TABLE[nib]));
+        samples.push(pred);
+      }
+    }
+  }
+  const pcmLen = samples.length * 2;
+  const out = new Uint8Array(44 + pcmLen);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, 0x52494646, false);
+  odv.setUint32(4, 36 + pcmLen, true);
+  odv.setUint32(8, 0x57415645, false);
+  odv.setUint32(12, 0x666d7420, false);
+  odv.setUint32(16, 16, true);
+  odv.setUint16(20, 1, true);
+  odv.setUint16(22, 1, true);
+  odv.setUint32(24, sampleRate, true);
+  odv.setUint32(28, sampleRate * 2, true);
+  odv.setUint16(32, 2, true);
+  odv.setUint16(34, 16, true);
+  odv.setUint32(36, 0x64617461, false);
+  odv.setUint32(40, pcmLen, true);
+  for (let i = 0; i < samples.length; i += 1) {
+    odv.setInt16(44 + i * 2, samples[i], true);
+  }
+  return out;
+}
+
+const webAudio = {
+  ctx: null,
+  buffers: new Map(),
+  loading: new Map(),
+  missing: new Set(),
+  loops: new Map(),
+  positional: new Map(),
+  activeVoices: new Set(),
+  activeByKey: new Map(),
+  voAudio: null,
+  musicEl: null,
+  currentTrack: 0,
+};
 
 function ensureAudioContext() {
-  if (!audioCtx) {
+  if (!webAudio.ctx) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (Ctx) audioCtx = new Ctx();
+    if (Ctx) webAudio.ctx = new Ctx();
   }
-  if (audioCtx?.state === "suspended") {
-    audioCtx.resume().catch(() => {});
+  if (webAudio.ctx?.state === "suspended") {
+    webAudio.ctx.resume().catch(() => {});
   }
 }
 
@@ -31,56 +120,260 @@ window.addEventListener("pointerdown", () => {
   ensureAudioContext();
   canvas?.focus({ preventScroll: true });
 }, { passive: true });
+
 window.addEventListener("keydown", (e) => {
   ensureAudioContext();
   if (e.key === "Escape" && !e.repeat) {
     e.preventDefault();
-    e.stopPropagation();
+    e.stopImmediatePropagation();
     wasm.press_shell_escape?.();
   }
 }, { capture: true });
 
-async function playOneShotWav(wav, volume = 0.85) {
-  if (!audioCtx || audioCtx.state !== "running" || !wav) return;
-  const key = wav.trim().toLowerCase();
-  if (!key) return;
-  try {
-    let buf = wavCache.get(key);
-    if (!buf) {
+async function loadWavBuffer(rawKey) {
+  const key = (rawKey || "").trim().toLowerCase();
+  if (!key || webAudio.missing.has(key)) return null;
+  if (webAudio.buffers.has(key)) return webAudio.buffers.get(key);
+  if (webAudio.loading.has(key)) return webAudio.loading.get(key);
+  const p = (async () => {
+    try {
       let resp = await fetch(`/assets/file/${encodeURIComponent(key)}`);
       if (!resp.ok) resp = await fetch(`/assets/vo/${encodeURIComponent(key)}`);
-      if (!resp.ok) return;
-      const arr = await resp.arrayBuffer();
-      buf = await audioCtx.decodeAudioData(arr);
-      wavCache.set(key, buf);
+      if (!resp.ok) {
+        webAudio.missing.add(key);
+        return null;
+      }
+      const raw = new Uint8Array(await resp.arrayBuffer());
+      const pcm = decodeImaAdpcmWavToPcm16(raw);
+      const copy = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
+      const buf = await webAudio.ctx.decodeAudioData(copy);
+      webAudio.buffers.set(key, buf);
+      return buf;
+    } catch {
+      webAudio.missing.add(key);
+      return null;
+    } finally {
+      webAudio.loading.delete(key);
     }
-    const src = audioCtx.createBufferSource();
-    const gain = audioCtx.createGain();
+  })();
+  webAudio.loading.set(key, p);
+  return p;
+}
+
+function stopLoopSlot(slotName) {
+  const cur = webAudio.loops.get(slotName);
+  if (!cur) return;
+  webAudio.loops.delete(slotName);
+  try {
+    const now = webAudio.ctx?.currentTime ?? 0;
+    cur.gain.gain.cancelScheduledValues(now);
+    cur.gain.gain.setTargetAtTime(0.0001, now, 0.03);
+    cur.src.stop(now + 0.12);
+  } catch {}
+}
+
+function syncLoopVoice(slotName, wavName, vol, pitch = 1.0) {
+  const ctx = webAudio.ctx;
+  const key = (wavName || "").trim().toLowerCase();
+  const effVol = Math.max(0, Math.min(1, Number(vol) || 0));
+  const cur = webAudio.loops.get(slotName);
+  if (!ctx || ctx.state !== "running" || !key || effVol <= 0.003 || webAudio.missing.has(key)) {
+    if (cur) stopLoopSlot(slotName);
+    return;
+  }
+  const now = ctx.currentTime;
+  const targetPitch = Math.max(0.25, Math.min(2.6, Number(pitch) || 1.0));
+  if (cur && cur.wav === key) {
+    cur.gain.gain.setTargetAtTime(effVol, now, 0.03);
+    cur.src.playbackRate.setTargetAtTime(targetPitch, now, 0.04);
+    return;
+  }
+  const buf = webAudio.buffers.get(key);
+  if (!buf) {
+    loadWavBuffer(key);
+    return;
+  }
+  if (cur) stopLoopSlot(slotName);
+  const src = ctx.createBufferSource();
+  const gain = ctx.createGain();
+  src.buffer = buf;
+  src.loop = true;
+  src.playbackRate.setValueAtTime(targetPitch, now);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.setTargetAtTime(effVol, now, 0.025);
+  src.connect(gain);
+  gain.connect(ctx.destination);
+  src.start(now);
+  webAudio.loops.set(slotName, { wav: key, src, gain });
+}
+
+function stopPositionalVoice(id) {
+  const v = webAudio.positional.get(id);
+  if (!v) return;
+  webAudio.positional.delete(id);
+  try {
+    const now = webAudio.ctx?.currentTime ?? 0;
+    v.gain.gain.cancelScheduledValues(now);
+    v.gain.gain.setTargetAtTime(0.0001, now, 0.03);
+    v.src.stop(now + 0.11);
+  } catch {}
+}
+
+function syncPositionalVoices(voices, muted) {
+  const ctx = webAudio.ctx;
+  if (!ctx || ctx.state !== "running" || muted || !Array.isArray(voices) || voices.length === 0) {
+    for (const id of Array.from(webAudio.positional.keys())) stopPositionalVoice(id);
+    return;
+  }
+  const now = ctx.currentTime;
+  const seen = new Set();
+  for (const item of voices) {
+    if (!item?.id || !item?.wav) continue;
+    const id = String(item.id);
+    const key = String(item.wav).trim().toLowerCase();
+    const effVol = Math.max(0, Math.min(1, Number(item.vol) || 0));
+    if (!key || effVol <= 0.003 || webAudio.missing.has(key)) continue;
+    seen.add(id);
+    const targetPitch = Math.max(0.25, Math.min(2.5, Number(item.pitch) || 1.0));
+    const targetPan = Math.max(-0.95, Math.min(0.95, Number(item.pan) || 0.0));
+    const cur = webAudio.positional.get(id);
+    if (cur && cur.wav === key) {
+      cur.gain.gain.setTargetAtTime(effVol, now, 0.035);
+      cur.src.playbackRate.setTargetAtTime(targetPitch, now, 0.045);
+      if (cur.panner) cur.panner.pan.setTargetAtTime(targetPan, now, 0.04);
+      continue;
+    }
+    const buf = webAudio.buffers.get(key);
+    if (!buf) {
+      loadWavBuffer(key);
+      continue;
+    }
+    if (cur) stopPositionalVoice(id);
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
     src.buffer = buf;
-    gain.gain.value = Math.max(0, Math.min(1, volume));
+    src.loop = true;
+    src.playbackRate.setValueAtTime(targetPitch, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.setTargetAtTime(effVol, now, 0.03);
     src.connect(gain);
-    gain.connect(audioCtx.destination);
-    src.start(0);
-  } catch {
+    let panner = null;
+    if (typeof ctx.createStereoPanner === "function") {
+      panner = ctx.createStereoPanner();
+      panner.pan.setValueAtTime(targetPan, now);
+      gain.connect(panner);
+      panner.connect(ctx.destination);
+    } else {
+      gain.connect(ctx.destination);
+    }
+    src.start(now);
+    webAudio.positional.set(id, { wav: key, src, gain, panner });
+  }
+  for (const id of Array.from(webAudio.positional.keys())) {
+    if (!seen.has(id)) stopPositionalVoice(id);
   }
 }
 
-function syncMusicTrack(trackNum, muted) {
-  if (!trackNum || trackNum <= 0 || muted) {
-    if (musicEl && !musicEl.paused) musicEl.pause();
+function playOneShotWav(wav, volume = 0.75, pan = 0) {
+  const ctx = webAudio.ctx;
+  const key = (wav || "").trim().toLowerCase();
+  if (!ctx || ctx.state !== "running" || !key || webAudio.missing.has(key)) return;
+  const buf = webAudio.buffers.get(key);
+  if (!buf) {
+    loadWavBuffer(key).then((b) => {
+      if (b) playOneShotWav(key, volume, pan);
+    });
+    return;
+  }
+  if (webAudio.activeVoices.size >= 24) return;
+  const kc = webAudio.activeByKey.get(key) || 0;
+  if (kc >= 3) return;
+  const effVol = Math.max(0, Math.min(1, Number(volume) || 0.75));
+  if (effVol <= 0.004) return;
+  const now = ctx.currentTime;
+  const src = ctx.createBufferSource();
+  const gain = ctx.createGain();
+  src.buffer = buf;
+  gain.gain.setValueAtTime(effVol, now);
+  src.connect(gain);
+  const clampedPan = Number.isFinite(pan) ? Math.max(-1, Math.min(1, pan)) : 0;
+  if (Math.abs(clampedPan) > 0.02 && typeof ctx.createStereoPanner === "function") {
+    const panner = ctx.createStereoPanner();
+    panner.pan.setValueAtTime(clampedPan, now);
+    gain.connect(panner);
+    panner.connect(ctx.destination);
+  } else {
+    gain.connect(ctx.destination);
+  }
+  webAudio.activeVoices.add(src);
+  webAudio.activeByKey.set(key, kc + 1);
+  src.onended = () => {
+    webAudio.activeVoices.delete(src);
+    const n = (webAudio.activeByKey.get(key) || 1) - 1;
+    if (n <= 0) webAudio.activeByKey.delete(key);
+    else webAudio.activeByKey.set(key, n);
+  };
+  src.start(now);
+}
+
+function playVoClip(clipName, vol = 0.8) {
+  const clean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
+  if (!clean) return;
+  if (!webAudio.voAudio) webAudio.voAudio = new Audio();
+  webAudio.voAudio.pause();
+  webAudio.voAudio.volume = Math.max(0, Math.min(1, Number(vol) || 0.8));
+  webAudio.voAudio.src = `/assets/vo/${encodeURIComponent(clean)}`;
+  webAudio.voAudio.play().catch(() => {});
+}
+
+function syncMusicTrack(trackNum, pausedOrMuted) {
+  if (!trackNum || trackNum <= 0 || pausedOrMuted) {
+    if (webAudio.musicEl && !webAudio.musicEl.paused) webAudio.musicEl.pause();
     return;
   }
   const num = String(trackNum).padStart(2, "0");
-  if (currentTrack !== trackNum || !musicEl) {
-    currentTrack = trackNum;
-    if (musicEl) musicEl.pause();
-    musicEl = new Audio(`/assets/file/Track${num}.ogg`);
-    musicEl.loop = true;
-    musicEl.volume = 0.35;
+  if (webAudio.currentTrack !== trackNum || !webAudio.musicEl) {
+    webAudio.currentTrack = trackNum;
+    if (webAudio.musicEl) webAudio.musicEl.pause();
+    webAudio.musicEl = new Audio(`/assets/file/Track${num}.ogg`);
+    webAudio.musicEl.loop = true;
+    webAudio.musicEl.volume = 0.35;
   }
-  if (audioCtx?.state === "running" && musicEl.paused) {
-    musicEl.play().catch(() => {});
+  if (webAudio.ctx?.state === "running" && webAudio.musicEl.paused) {
+    webAudio.musicEl.play().catch(() => {});
   }
+}
+
+function tickAudioFrame() {
+  requestAnimationFrame(tickAudioFrame);
+  if (!webAudio.ctx || webAudio.ctx.state !== "running") return;
+  try {
+    const stRaw = wasm.get_audio_state_json?.();
+    if (stRaw) {
+      const st = JSON.parse(stRaw);
+      const muted = Boolean(st.muted);
+      const menuOpen = wasm.is_shell_menu_open?.() ?? false;
+      const silenceLoops = muted || menuOpen;
+      syncLoopVoice("engine", st.engineWav, silenceLoops ? 0 : st.engineVol, st.enginePitch || 1.0);
+      syncLoopVoice("skid", st.skidWav, silenceLoops ? 0 : st.skidVol, 1.0);
+      syncLoopVoice("roadNoise", st.roadWav, silenceLoops ? 0 : st.roadVol, st.roadPitch || 1.0);
+      syncLoopVoice("ambient", st.ambientWav, silenceLoops ? 0 : st.ambientVol, 1.0);
+      syncLoopVoice("sticky", st.stickyWav, silenceLoops ? 0 : st.stickyVol, 1.0);
+      syncLoopVoice("siren", st.sirenWav, silenceLoops ? 0 : st.sirenVol, 1.0);
+      syncLoopVoice("fireLoop", st.fireLoopWav, silenceLoops ? 0 : st.fireLoopVol, 1.0);
+      syncLoopVoice("stallLoop", st.stallLoopWav, silenceLoops ? 0 : st.stallLoopVol, 1.0);
+      syncLoopVoice("weaponLoop", silenceLoops ? "" : st.weaponLoopWav, silenceLoops ? 0 : (st.weaponLoopVol ?? 0.42), 1.0);
+      syncPositionalVoices(st.voices, silenceLoops);
+      syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused));
+    }
+    const evRaw = wasm.drain_audio_events_json?.();
+    if (evRaw && evRaw !== "[]") {
+      for (const ev of JSON.parse(evRaw)) {
+        if (ev?.vo) playVoClip(ev.vo, ev.vol ?? 0.8);
+        if (ev?.wav) playOneShotWav(ev.wav, ev.vol ?? 0.7, ev.pan ?? 0);
+      }
+    }
+  } catch {}
 }
 
 async function mountDirectoryHandle(dirHandle) {
@@ -204,17 +497,6 @@ function startHostBridgeLoop() {
           else if (act === "pick_msa") msaInput?.click();
         }
       }
-      const eventsRaw = wasm.drain_audio_events_json?.();
-      if (eventsRaw && eventsRaw !== "[]") {
-        for (const ev of JSON.parse(eventsRaw)) {
-          if (ev?.wav) playOneShotWav(ev.wav, ev.vol ?? 0.85);
-        }
-      }
-      const stateRaw = wasm.get_audio_state_json?.();
-      if (stateRaw) {
-        const st = JSON.parse(stateRaw);
-        syncMusicTrack(st.music_track || 0, Boolean(st.muted));
-      }
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;
       mobileOverlay.classList.toggle("is-visible", isTouchDevice && !menuOpen);
       if (isTouchDevice && !menuOpen && touch.active) {
@@ -228,8 +510,7 @@ function startHostBridgeLoop() {
           true,
         );
       }
-    } catch {
-    }
+    } catch {}
   }, 60);
 }
 
@@ -241,6 +522,7 @@ async function main() {
     window.__open82Wasm = wasm;
     canvas.focus();
     splash.classList.add("is-hidden");
+    requestAnimationFrame(tickAudioFrame);
     startHostBridgeLoop();
   } catch (err) {
     bootStatus.textContent = `Boot error: ${err?.message || err}`;

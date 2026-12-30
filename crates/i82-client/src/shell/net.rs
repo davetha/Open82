@@ -69,6 +69,8 @@ pub struct ShellNetClient {
     pub local_team: i32,
     pub peers: Vec<LobbyPeerInfo>,
     pub chat_log: Vec<String>,
+    pub pending_broken_props: Vec<u32>,
+    pub pending_hazards: Vec<(u32, i82_sim::weapons::HazardKind, Vec3, f32, f32)>,
     pub state_send_accum: f32,
     pub ping_accum: f32,
 }
@@ -94,6 +96,8 @@ impl ShellNetClient {
             local_team: 0,
             peers: Vec::new(),
             chat_log: Vec::new(),
+            pending_broken_props: Vec::new(),
+            pending_hazards: Vec::new(),
             state_send_accum: 0.0,
             ping_accum: 0.0,
         }
@@ -245,6 +249,8 @@ impl ShellNetClient {
         self.host_peer_id = None;
         self.current_room_id = None;
         self.peers.clear();
+        self.pending_broken_props.clear();
+        self.pending_hazards.clear();
         self.local_ready = false;
     }
 

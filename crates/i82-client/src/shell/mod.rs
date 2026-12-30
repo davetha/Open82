@@ -252,6 +252,7 @@ fn queue_arena_launch(
     shell.active_mode = mode;
     shell.has_launched_game = true;
     shell.open = false;
+    shell.loading_level = Some(clean.clone());
     shell.focused_field = None;
     shell.dirty = true;
 
@@ -306,7 +307,34 @@ fn build_join_packet_json(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn play_shell_sfx(
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] commands: &mut Commands,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] audio_bank: Option<
+        &mut I82AudioBank,
+    >,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] audio_assets: Option<
+        &mut Assets<AudioSource>,
+    >,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] vfs: &dyn i82_vfs::VfsProvider,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] now_secs: f32,
+    wav: &str,
+    vol: f32,
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = vol;
+        crate::wasm_push_audio_event(wav);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(bank), Some(assets)) = (audio_bank, audio_assets) {
+        i82_audio::play_one_shot(commands, bank, vfs, assets, wav, vol, now_secs, 0.04);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn shell_button_system(
+    mut commands: Commands,
+    time: Res<Time>,
     mut shell: Option<ResMut<ShellState>>,
     mut pending_actions: ResMut<PendingShellActions>,
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut catalog: ResMut<ShellCatalogRes>,
@@ -317,6 +345,7 @@ fn shell_button_system(
     mut mirror: Option<ResMut<RearViewMirrorEnabled>>,
     mut lens_flare: Option<ResMut<LensFlareOverlayState>>,
     mut audio_bank: Option<ResMut<I82AudioBank>>,
+    mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut active_sim: Option<ResMut<ActiveSim>>,
     vfs: Res<ActiveVfs>,
     mut exit: MessageWriter<AppExit>,
@@ -331,6 +360,17 @@ fn shell_button_system(
     if !shell.open {
         return;
     }
+
+    let now_secs = time.elapsed_secs();
+    play_shell_sfx(
+        &mut commands,
+        audio_bank.as_deref_mut(),
+        audio_assets.as_deref_mut(),
+        vfs.provider.as_ref(),
+        now_secs,
+        "btclick.wav",
+        0.55,
+    );
 
     for action in actions {
         if !matches!(action, ShellAction::FocusField(_)) {
@@ -894,8 +934,15 @@ fn shell_button_system(
             }
             ShellAction::LostPlayAudioClip(clip) => {
                 shell.status_message = Some(format!("Playing lost audio clip: {clip}"));
-                #[cfg(target_arch = "wasm32")]
-                crate::wasm_push_audio_event(&clip);
+                play_shell_sfx(
+                    &mut commands,
+                    audio_bank.as_deref_mut(),
+                    audio_assets.as_deref_mut(),
+                    vfs.provider.as_ref(),
+                    now_secs,
+                    &clip,
+                    0.85,
+                );
                 shell.dirty = true;
             }
             ShellAction::LostAudioPage(d) => {
@@ -990,8 +1037,15 @@ fn shell_button_system(
             ShellAction::OptionsTestPoetry => {
                 if let Some(clip) = catalog.garage.poetry_clips.first() {
                     shell.status_message = Some(format!("Playing poetry clip: {clip}"));
-                    #[cfg(target_arch = "wasm32")]
-                    crate::wasm_push_audio_event(clip);
+                    play_shell_sfx(
+                        &mut commands,
+                        audio_bank.as_deref_mut(),
+                        audio_assets.as_deref_mut(),
+                        vfs.provider.as_ref(),
+                        now_secs,
+                        &format!("Data/VO/{clip}"),
+                        0.85,
+                    );
                 } else {
                     shell.status_message = Some("Playing Taurus poetry [P]".to_string());
                 }
@@ -1209,6 +1263,32 @@ fn shell_net_and_art_poll_system(
         }
     }
 
+    if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref_mut())
+        && let Some(want) = sh.loading_level.as_deref()
+    {
+        let cur = sim
+            .session
+            .world
+            .level_name
+            .trim_end_matches(".msa")
+            .to_ascii_lowercase();
+        if cur == want && pending.next_level.is_none() {
+            sh.loading_level = None;
+            sh.dirty = true;
+            if let Some(pid) = net.local_peer_id {
+                sim.session.set_local_peer_id(Some(pid));
+                sim.mp_status = format!("MP: {}", net.current_room_name);
+            }
+            for prop_id in net.pending_broken_props.drain(..) {
+                sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
+            }
+            for (owner, kind, pos, radius, damage) in net.pending_hazards.drain(..) {
+                sim.session
+                    .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, None);
+            }
+        }
+    }
+
     let outbound_packets = crate::drain_outbound_mp_json();
     if net.ws_connected {
         for raw in outbound_packets {
@@ -1315,6 +1395,29 @@ fn handle_ws_packet(
             if let Some(arr) = v.get("peers").and_then(|a| a.as_array()) {
                 for p in arr {
                     net.peers.push(parse_lobby_peer(p));
+                }
+            }
+            net.pending_broken_props.clear();
+            if let Some(arr) = v.get("broken_props").and_then(|a| a.as_array()) {
+                for bp in arr {
+                    if let Some(id) = bp.as_u64() {
+                        net.pending_broken_props.push(id as u32);
+                    }
+                }
+            }
+            net.pending_hazards.clear();
+            if let Some(arr) = v.get("active_hazards").and_then(|a| a.as_array()) {
+                for h in arr {
+                    let owner = h.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    let kind = match h.get("kind").and_then(|s| s.as_str()).unwrap_or("oil") {
+                        "fire" => i82_sim::weapons::HazardKind::FirePatch,
+                        "mine" => i82_sim::weapons::HazardKind::ProximityMine,
+                        _ => i82_sim::weapons::HazardKind::OilSlick,
+                    };
+                    let pos = json_vec3(h.get("pos"));
+                    let radius = h.get("radius").and_then(|x| x.as_f64()).unwrap_or(3.0) as f32;
+                    let damage = h.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    net.pending_hazards.push((owner, kind, pos, radius, damage));
                 }
             }
             if let Some(sh) = shell {
@@ -1563,6 +1666,89 @@ fn handle_ws_packet(
                     .and_then(|x| x.as_u64())
                     .map(|x| x as u32);
                 sim.session.record_remote_kill(victim, attacker);
+            }
+        }
+        "mode_sync" => {
+            if let Some(sim) = active_sim {
+                let from = v
+                    .get("from_peer_id")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as u32);
+                if from != net.local_peer_id {
+                    let mut team_scores = [0i32; 5];
+                    if let Some(arr) = v.get("team_scores").and_then(|a| a.as_array()) {
+                        for (i, val) in arr.iter().take(5).enumerate() {
+                            team_scores[i] = val.as_i64().unwrap_or(0) as i32;
+                        }
+                    }
+                    let mut trouts = Vec::new();
+                    if let Some(arr) = v.get("trouts").and_then(|a| a.as_array()) {
+                        for t in arr {
+                            let team = t.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                            let carrier =
+                                t.get("carrier").and_then(|x| x.as_u64()).map(|x| x as u32);
+                            let p = json_vec3(t.get("pos"));
+                            let at_home =
+                                t.get("at_home").and_then(|b| b.as_bool()).unwrap_or(true);
+                            trouts.push((team, carrier, [p.x, p.y, p.z], at_home));
+                        }
+                    }
+                    let potato_carrier = v
+                        .get("potato")
+                        .and_then(|p| p.get("carrier"))
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as u32);
+                    let potato_timer = v
+                        .get("potato")
+                        .and_then(|p| p.get("timer"))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0) as f32;
+                    let match_over = v
+                        .get("match_over")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let match_time = v
+                        .get("match_time")
+                        .and_then(|x| x.as_f64())
+                        .map(|x| x as f32);
+                    let mut scores = Vec::new();
+                    if let Some(arr) = v.get("scores").and_then(|a| a.as_array()) {
+                        for s in arr {
+                            let vid = s.get("vid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let sc = s.get("score").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                            let kills = s.get("kills").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let deaths =
+                                s.get("deaths").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let catches =
+                                s.get("catches").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let saves = s.get("saves").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let laps = s.get("laps").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let cp = s
+                                .get("next_checkpoint")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0) as usize;
+                            let cash = s.get("cash").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                            let wins = s.get("wins").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let losses =
+                                s.get("losses").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let carries =
+                                s.get("carries").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            scores.push((
+                                vid, sc, kills, deaths, catches, saves, laps, cp, cash, wins,
+                                losses, carries,
+                            ));
+                        }
+                    }
+                    sim.session.apply_authoritative_mode_sync(
+                        team_scores,
+                        &trouts,
+                        potato_carrier,
+                        potato_timer,
+                        match_over,
+                        match_time,
+                        &scores,
+                    );
+                }
             }
         }
         "peer_damaged" => {
