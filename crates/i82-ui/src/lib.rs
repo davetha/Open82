@@ -1139,6 +1139,7 @@ enum HudBitmapBanner {
     FeedTop,
     ModeSub,
     ScoreTicker,
+    SalvageLabel,
     Salvage,
 }
 
@@ -1603,26 +1604,39 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ))
         .id();
 
-    // Retail DLL 0x101402c0 (H5): large Scored-mode `SALVAGE $XX.XX` / `BAD FORM` / `TOTAL` banner
+    // Retail DLL 0x101402c0 (H5): two-line bottom-centered Scored-mode SALVAGE display
+    // (amount centered at y = 0.9*(H - h), label directly above it).
     commands.spawn((
         ChildOf(root),
         Node {
             position_type: PositionType::Absolute,
-            top: Val::Percent(22.0),
+            bottom: Val::Percent(10.0),
             left: Val::Percent(10.0),
             right: Val::Percent(10.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             ..default()
         },
-        children![(
-            HudBitmapBanner::Salvage,
-            ImageNode::default(),
-            Node {
-                display: Display::None,
-                ..default()
-            },
-        )],
+        children![
+            (
+                HudBitmapBanner::SalvageLabel,
+                ImageNode::default(),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+            ),
+            (
+                HudBitmapBanner::Salvage,
+                ImageNode::default(),
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+            ),
+        ],
     ));
 
     // Retail DLL 0x1008ca6a..0x1008cb65 (R6): 7 screen-space lens-flare ghosts along the sun axis.
@@ -1753,7 +1767,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             .spawn((
                 ChildOf(wpn_col),
                 WeaponRowContainer(idx),
-                BorderColor::all(Color::srgba(0.55, 0.92, 0.65, 0.72)),
+                // Retail H7 (`0x10155900..0x10155dc0`): amber-brown weapon divider `0x99663300`.
+                BorderColor::all(Color::srgba(0.40, 0.20, 0.0, 0.60)),
                 Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(2.0),
@@ -2979,17 +2994,30 @@ fn sync_retail_bitmap_hud_system(
                 Color::srgba(0.95, 0.96, 0.65, 0.94),
                 0.82_f32,
             ),
+            HudBitmapBanner::SalvageLabel => (
+                overlays.salvage_label.as_deref().unwrap_or(""),
+                if overlays.salvage_label.is_some() {
+                    overlays.salvage_color
+                } else {
+                    Color::srgb(0.28, 1.0, 0.36)
+                },
+                1.45_f32,
+            ),
             HudBitmapBanner::Salvage => (
                 overlays
-                    .salvage_banner
-                    .as_ref()
-                    .map(|(s, _)| s.as_str())
+                    .salvage_amount
+                    .as_deref()
+                    .or_else(|| overlays.salvage_banner.as_ref().map(|(s, _)| s.as_str()))
                     .unwrap_or(""),
-                overlays
-                    .salvage_banner
-                    .as_ref()
-                    .map(|(_, c)| *c)
-                    .unwrap_or(Color::srgb(0.28, 1.0, 0.36)),
+                if overlays.salvage_amount.is_some() {
+                    overlays.salvage_color
+                } else {
+                    overlays
+                        .salvage_banner
+                        .as_ref()
+                        .map(|(_, c)| *c)
+                        .unwrap_or(Color::srgb(0.28, 1.0, 0.36))
+                },
                 1.75_f32,
             ),
         };
@@ -3021,14 +3049,18 @@ fn sync_retail_bitmap_hud_system(
             && let Some(lbl) = world_labels.labels.get(*idx)
             && let Some((handle, w, h)) = get_or_rasterize(&lbl.text)
         {
-            let scale = (lbl.font_size / 16.0).clamp(0.62, 1.15);
-            let sw = w * scale;
-            let sh = h * scale;
+            // Retail M1 (`0x100c08d0`): fixed retail bitmap font size; only vertical offset changes.
+            let sw = w;
+            let sh = h;
             img_node.image = handle;
             img_node.color = lbl.color;
             node.width = Val::Px(sw);
             node.height = Val::Px(sh);
-            node.margin = UiRect::left(Val::Px(-sw * 0.5));
+            node.margin = UiRect {
+                left: Val::Px(-sw * 0.5),
+                top: Val::Px(lbl.y_offset_px),
+                ..default()
+            };
             node.display = Display::Flex;
         } else {
             node.display = Display::None;
@@ -3382,11 +3414,12 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_driving_hud_panels_and_bars(
-    (time, state, art, hud_opts, mut reload_peaks): (
+    (time, state, art, hud_opts, target_overlay, mut reload_peaks): (
         Res<Time>,
         Option<Res<HudState>>,
         Res<HudArtwork>,
         Res<HudDisplayOptions>,
+        Option<Res<RetailTargetOverlay>>,
         Local<[f32; 8]>,
     ),
     mut root_q: Query<&mut Visibility, With<I82HudRoot>>,
@@ -3617,20 +3650,29 @@ fn update_driving_hud_panels_and_bars(
             || snap.lock_state.locked
             || state.target_screen_norm.is_some();
         if show_lock {
-            let box_px = if snap.lock_state.lock_progress > 0.02 || snap.lock_state.locked {
-                lock_box_size_px(snap.lock_state.lock_progress)
+            let (box_w, box_h) = if snap.lock_state.lock_progress > 0.02 || snap.lock_state.locked {
+                let b = lock_box_size_px(snap.lock_state.lock_progress);
+                (b, b)
+            } else if let Some(r) = target_overlay
+                .as_deref()
+                .map(|o| o.projected_radius_px)
+                .filter(|&r| r > 0.0)
+            {
+                // Retail NH5 (`0x10153c40..0x10153ed8`): half-extents 0.6r x 0.4r -> 1.2r x 0.8r.
+                let cr = r.clamp(23.0, 150.0);
+                (cr * 1.2, cr * 0.8)
             } else {
-                64.0
+                (64.0, 44.0)
             };
             let [sx, sy] = state.target_screen_norm.unwrap_or([0.5, 0.5]);
             lnode.display = Display::Flex;
             lnode.left = Val::Percent((sx * 100.0).clamp(4.0, 96.0));
             lnode.top = Val::Percent((sy * 100.0).clamp(4.0, 96.0));
-            lnode.width = Val::Px(box_px);
-            lnode.height = Val::Px(box_px);
+            lnode.width = Val::Px(box_w);
+            lnode.height = Val::Px(box_h);
             lnode.margin = UiRect {
-                left: Val::Px(-box_px * 0.5),
-                top: Val::Px(-box_px * 0.5),
+                left: Val::Px(-box_w * 0.5),
+                top: Val::Px(-box_h * 0.5),
                 ..default()
             };
         } else {
@@ -3729,30 +3771,35 @@ fn update_driving_hud_panels_and_bars(
             HudTextRole::FeedTop => {
                 let scripted = state.is_scripted_mission
                     || (snap.game_mode != GameMode::Race && snap.mission_objective.is_some());
-                let top_feed = snap
-                    .feed
-                    .iter()
-                    .rev()
-                    .find(|line| {
-                        // Wave 69B/70B/71B: during scripted Trip/Training missions (including the
-                        // opening briefing before Objective 1 is revealed), suppress duplicate
-                        // `OBJECTIVE: ...`, `Mode switched to ...`, and `Entered ... [Kill Fest]`
-                        // feed banners so ModeSub cleanly owns the mission objective/title slot.
-                        if scripted
-                            && (line.starts_with("OBJECTIVE: ")
-                                || line.starts_with("Mode switched to ")
-                                || (snap.mission_objective.is_none()
-                                    && line.starts_with("Switched vehicle to "))
-                                || (line.starts_with("Entered ") && line.ends_with(']')))
-                        {
-                            return false;
-                        }
-                        // H3: Classic 1999 parity suppresses invented Open82 entry/mode/vehicle toasts
-                        // unless the player opts into HUD Helper Text.
-                        hud_opts.show_helper_banners || !is_non_retail_helper_feed(line)
-                    })
-                    .cloned()
-                    .unwrap_or_default();
+                let keep_line = |line: &str| {
+                    if scripted
+                        && (line.starts_with("OBJECTIVE: ")
+                            || line.starts_with("Mode switched to ")
+                            || (snap.mission_objective.is_none()
+                                && line.starts_with("Switched vehicle to "))
+                            || (line.starts_with("Entered ") && line.ends_with(']')))
+                    {
+                        return false;
+                    }
+                    hud_opts.show_helper_banners || !is_non_retail_helper_feed(line)
+                };
+                // Retail NH7 (`0x100fad50`, `0x100fb798`): prefer timestamped entries (< 5.0 s expiry)
+                // when populated by sim, falling back to `snap.feed` for static test fixtures.
+                let top_feed = if !snap.feed_entries.is_empty() {
+                    snap.feed_entries
+                        .iter()
+                        .rev()
+                        .find(|e| e.age_sec < 5.0 && keep_line(&e.text))
+                        .map(|e| e.text.clone())
+                        .unwrap_or_default()
+                } else {
+                    snap.feed
+                        .iter()
+                        .rev()
+                        .find(|line| keep_line(line))
+                        .cloned()
+                        .unwrap_or_default()
+                };
                 **text = sanitize_hud_ascii(&top_feed);
             }
             HudTextRole::ModeSub => {
@@ -3993,6 +4040,12 @@ fn update_driving_hud_panels_and_bars(
                 node.height = Val::Percent(frac * 100.0);
             }
             HudBarRole::WeaponReload(idx) => {
+                // Retail NH3 (`0x10155fd9..0x101561ee`): Classic mode shows cooldown recharge directly
+                // on the weapon icon tint rather than an invented yellow bar underneath.
+                if !hud_opts.show_helper_banners {
+                    node.width = Val::Percent(0.0);
+                    continue;
+                }
                 let frac = snap
                     .weapons
                     .get(idx)
@@ -4364,13 +4417,11 @@ fn update_driving_hud_images_and_radar(
                     img_node.image = h.clone();
                 }
                 let d = dmg[idx.min(3)];
-                let pulse = (t_now * (4.0 + d * 12.0)).sin() * 0.5 + 0.5;
-                img_node.color = if d > 0.55 {
-                    Color::srgba(1.0, 0.20, 0.16, 0.65 + 0.35 * pulse)
-                } else if d > 0.12 {
-                    Color::srgba(0.98, 0.62, 0.18, 0.60 + 0.30 * pulse)
+                // Retail NH8 (`0x10140f09..0x101412d8`): two-state red damage lamps (idle 0x66550000, lit 0xaaff0000).
+                img_node.color = if d > 0.12 {
+                    Color::srgba(1.0, 0.0, 0.0, 0.67)
                 } else {
-                    Color::srgba(0.45, 0.22, 0.18, 0.42)
+                    Color::srgba(0.333, 0.0, 0.0, 0.40)
                 };
             }
             HudImageRole::WeaponIcon(idx) => {
@@ -4379,6 +4430,22 @@ fn update_driving_hud_images_and_radar(
                 {
                     img_node.image = h.clone();
                     node.display = Display::Flex;
+                    // Retail NH3 + NH11: grey out empty/unusable weapons; dim while recharging.
+                    let st =
+                        snap.weapon_states
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(i82_sim::HudWeaponState {
+                                charge_frac: if slot.cooldown <= 0.02 { 1.0 } else { 0.35 },
+                                usable: slot.ammo > 0 || slot.max_ammo == 0,
+                            });
+                    img_node.color = if !st.usable {
+                        Color::srgba(0.45, 0.45, 0.45, 0.55)
+                    } else if st.charge_frac < 0.98 {
+                        Color::srgba(1.0, 1.0, 1.0, 0.25 + 0.32 * st.charge_frac.clamp(0.0, 1.0))
+                    } else {
+                        Color::srgba(1.0, 1.0, 1.0, 0.90)
+                    };
                 } else {
                     node.display = Display::None;
                 }
@@ -4389,6 +4456,21 @@ fn update_driving_hud_images_and_radar(
                 {
                     img_node.image = h.clone();
                     node.display = Display::Flex;
+                    let st =
+                        snap.special_states
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(i82_sim::HudWeaponState {
+                                charge_frac: if slot.cooldown <= 0.02 { 1.0 } else { 0.35 },
+                                usable: slot.ammo > 0 || slot.max_ammo == 0,
+                            });
+                    img_node.color = if !st.usable {
+                        Color::srgba(0.45, 0.45, 0.45, 0.55)
+                    } else if st.charge_frac < 0.98 {
+                        Color::srgba(1.0, 1.0, 1.0, 0.25 + 0.32 * st.charge_frac.clamp(0.0, 1.0))
+                    } else {
+                        Color::srgba(1.0, 1.0, 1.0, 0.90)
+                    };
                 } else {
                     node.display = Display::None;
                 }
@@ -4441,11 +4523,11 @@ fn update_driving_hud_images_and_radar(
                     img_node.image = h.clone();
                 }
                 let active = threats[idx.min(3)];
-                let pulse = (t_now * 10.0).sin() * 0.5 + 0.5;
+                // Retail NH8 (`0x10140f09..0x101412d8`): two-state yellow threat lamps (idle 0x66555500, lit 0xaaffff00).
                 img_node.color = if active {
-                    Color::srgba(1.0, 0.32, 0.14, 0.72 + 0.28 * pulse)
+                    Color::srgba(1.0, 1.0, 0.0, 0.67)
                 } else {
-                    Color::srgba(0.45, 0.45, 0.25, 0.42)
+                    Color::srgba(0.333, 0.333, 0.0, 0.40)
                 };
             }
         }

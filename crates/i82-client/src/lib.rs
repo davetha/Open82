@@ -3693,11 +3693,19 @@ pub fn step_simulation_system(
     } else if keys.just_pressed(KeyCode::F7) {
         sim_res.cam_mode = CameraMode::Hood;
     }
+    let kb = sim_res.keybindings.clone();
+    // Retail U3 (`bindings.def`): when retail Numpad driving is active, free Arrow keys for
+    // Look Left / Look Right / Look Back instead of hard-wiring them to steer/brake.
+    let retail_numpad_driving = kb.accelerate == KeyCode::Numpad8
+        || kb.steer_left == KeyCode::Numpad4
+        || kb.steer_right == KeyCode::Numpad6;
     // Retail 0x100c2d40..0x100c2dbf: snapped side look (+90° left / -90° right) wins over simultaneous Look Back (180°).
     sim_res.look_yaw_offset = resolve_snapped_look_yaw(
-        keys.pressed(KeyCode::BracketLeft),
-        keys.pressed(KeyCode::BracketRight),
-        keys.pressed(KeyCode::KeyV),
+        keys.pressed(KeyCode::BracketLeft)
+            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft)),
+        keys.pressed(KeyCode::BracketRight)
+            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowRight)),
+        keys.pressed(KeyCode::KeyV) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
     );
     if keys.just_pressed(KeyCode::F5)
         || keys.just_pressed(KeyCode::KeyB)
@@ -3715,7 +3723,6 @@ pub fn step_simulation_system(
             next.slug()
         ));
     }
-    let kb = sim_res.keybindings.clone();
     if keys.just_pressed(kb.respawn) || act("respawn") {
         let carrying_obj = sim_res.session.player_vehicle_index().is_some_and(|pidx| {
             let pv = &sim_res.session.vehicles[pidx];
@@ -3834,26 +3841,26 @@ pub fn step_simulation_system(
                 cmd.vehicle.fire = fire_held;
             } else {
                 if keys.pressed(kb.accelerate)
-                    || keys.pressed(KeyCode::ArrowUp)
+                    || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowUp))
                     || keys.pressed(KeyCode::Numpad8)
                 {
                     cmd.vehicle.throttle = 1.0;
                 }
                 if keys.pressed(kb.brake)
-                    || keys.pressed(KeyCode::ArrowDown)
+                    || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowDown))
                     || keys.pressed(KeyCode::Numpad2)
                 {
                     cmd.vehicle.brake = 1.0;
                 }
                 let mut steer = 0.0_f32;
                 if keys.pressed(kb.steer_left)
-                    || keys.pressed(KeyCode::ArrowLeft)
+                    || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft))
                     || keys.pressed(KeyCode::Numpad4)
                 {
                     steer -= 1.0;
                 }
                 if keys.pressed(kb.steer_right)
-                    || keys.pressed(KeyCode::ArrowRight)
+                    || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowRight))
                     || keys.pressed(KeyCode::Numpad6)
                 {
                     steer += 1.0;
@@ -9514,10 +9521,19 @@ pub fn sync_retail_hud_overlays_system(
             None
         };
 
-    overlays.salvage_banner = sim_res.session.salvage_hud().map(|sh| {
-        let line = format!("{}  {}", sh.label.trim(), sh.amount.trim());
-        (line, unpack_argb_color(sh.argb))
-    });
+    if let Some(sh) = sim_res.session.salvage_hud() {
+        let color = unpack_argb_color(sh.argb);
+        let label = sh.label.trim().to_string();
+        let amount = sh.amount.trim().to_string();
+        overlays.salvage_banner = Some((format!("{label}  {amount}"), color));
+        overlays.salvage_label = (!label.is_empty()).then_some(label);
+        overlays.salvage_amount = (!amount.is_empty()).then_some(amount);
+        overlays.salvage_color = color;
+    } else {
+        overlays.salvage_banner = None;
+        overlays.salvage_label = None;
+        overlays.salvage_amount = None;
+    }
 }
 
 /// Wave 142A/B (R2): consumes per-step `PaintDentHit` records from `SimSession` and stamps
@@ -9592,11 +9608,12 @@ pub fn sync_vehicle_paint_damage_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
-    (time, active_sim, vfx, mut hud_state, mut hulk_burn_state): (
+    (time, active_sim, vfx, mut hud_state, mut target_overlay, mut hulk_burn_state): (
         Res<Time>,
         Option<ResMut<ActiveSim>>,
         Option<Res<VfxAssets>>,
         Option<ResMut<HudState>>,
+        Option<ResMut<i82_ui::RetailTargetOverlay>>,
         Local<std::collections::HashMap<u32, (f32, f32)>>,
     ),
     cam_q: Query<
@@ -9883,15 +9900,31 @@ pub fn step_vfx_and_extras_system(
             {
                 hud.target_screen_norm = Some([(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5]);
                 hud.target_offscreen_dir = None;
+                // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px.
+                let depth = (tgt.position - cam_gtf.translation()).length().max(1.5);
+                let size_m = tgt.spec.half_width.max(tgt.spec.half_length).max(2.0);
+                let vp_h = camera.logical_viewport_size().map(|v| v.y).unwrap_or(720.0);
+                let focal_px = vp_h * 0.78;
+                let proj_r = (focal_px * size_m / depth).clamp(23.0, 150.0);
+                if let Some(tov) = target_overlay.as_deref_mut() {
+                    tov.projected_radius_px = proj_r;
+                    tov.label_y_offset_px = -(16.0 + 0.5333 * proj_r);
+                }
             } else {
                 let cam_local = cam_gtf.affine().inverse().transform_point3(world_pt);
                 let dir = Vec2::new(cam_local.x, -cam_local.y).normalize_or(Vec2::X);
                 hud.target_screen_norm = None;
                 hud.target_offscreen_dir = Some([dir.x, dir.y]);
+                if let Some(tov) = target_overlay.as_deref_mut() {
+                    tov.projected_radius_px = 0.0;
+                }
             }
         } else {
             hud.target_screen_norm = None;
             hud.target_offscreen_dir = None;
+            if let Some(tov) = target_overlay.as_deref_mut() {
+                tov.projected_radius_px = 0.0;
+            }
         }
     }
 
@@ -13566,33 +13599,41 @@ mod wasm_entry {
                 .player_vehicle_index()
                 .and_then(|i| sim.session.vehicles.get(i))
                 .or_else(|| sim.session.vehicles.first());
-            let (ext_health, ext_armor, ext_max_armor, ext_max_internal, ext_engine, ext_ang, ext_turret, ext_sel) =
-                if let Some(v) = ext_v {
-                    let vidx = sim
-                        .session
-                        .vehicles
-                        .iter()
-                        .position(|c| c.id == v.id)
-                        .unwrap_or(0);
-                    let ty = sim
-                        .session
-                        .vehicle_weapons
-                        .get(vidx)
-                        .and_then(|ws| ws.iter().find(|w| w.turreted).map(|w| w.turret_yaw))
-                        .unwrap_or(0.0);
-                    (
-                        v.internal,
-                        v.armor,
-                        v.spec.max_armor,
-                        v.spec.max_internal,
-                        v.engine_running,
-                        v.angular_velocity,
-                        ty,
-                        sim.session.selected_weapon.min(255) as u8,
-                    )
-                } else {
-                    (100.0, 0.0, 100.0, 100.0, false, Vec3::ZERO, 0.0, 0u8)
-                };
+            let (
+                ext_health,
+                ext_armor,
+                ext_max_armor,
+                ext_max_internal,
+                ext_engine,
+                ext_ang,
+                ext_turret,
+                ext_sel,
+            ) = if let Some(v) = ext_v {
+                let vidx = sim
+                    .session
+                    .vehicles
+                    .iter()
+                    .position(|c| c.id == v.id)
+                    .unwrap_or(0);
+                let ty = sim
+                    .session
+                    .vehicle_weapons
+                    .get(vidx)
+                    .and_then(|ws| ws.iter().find(|w| w.turreted).map(|w| w.turret_yaw))
+                    .unwrap_or(0.0);
+                (
+                    v.internal,
+                    v.armor,
+                    v.spec.max_armor,
+                    v.spec.max_internal,
+                    v.engine_running,
+                    v.angular_velocity,
+                    ty,
+                    sim.session.selected_weapon.min(255) as u8,
+                )
+            } else {
+                (100.0, 0.0, 100.0, 100.0, false, Vec3::ZERO, 0.0, 0u8)
+            };
             let bots_json = serde_json::to_string(&sim.session.mp_bot_poses())
                 .unwrap_or_else(|_| "[]".to_string());
             let json = format!(
@@ -14421,7 +14462,9 @@ mod wasm_entry {
             turret_yaw: turret_yaw.is_finite().then_some(turret_yaw),
             ang_vel: (ax.is_finite() && ay.is_finite() && az.is_finite())
                 .then_some(Vec3::new(ax, ay, az)),
-            selected_weapon: (0..=255).contains(&selected_weapon).then_some(selected_weapon as u8),
+            selected_weapon: (0..=255)
+                .contains(&selected_weapon)
+                .then_some(selected_weapon as u8),
         });
     }
 

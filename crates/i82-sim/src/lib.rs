@@ -489,6 +489,9 @@ pub struct SimSession {
     // Keep a separate six-line history so helper toasts cannot displace kills
     // or captions when the host switches HUD presentation mid-match.
     classic_feed: Vec<String>,
+    /// Timestamped retail feed entries `(text, kind, sim_time_posted)` for 5.0 s expiry (`NH7`).
+    classic_feed_entries: Vec<(String, HudFeedKind, f32)>,
+    player_engine_last_state: Option<(bool, f32)>,
     pub sim_time: f32,
     special_time_residual: f64,
     pub local_peer_id: Option<u32>,
@@ -1194,6 +1197,8 @@ impl SimSession {
             emitters: weapons::Emitters::default(),
             events: Vec::new(),
             classic_feed: Vec::new(),
+            classic_feed_entries: Vec::new(),
+            player_engine_last_state: None,
             feed: vec![format!(
                 "Entered {} - \"{}\" [{}]",
                 level_name,
@@ -3323,6 +3328,22 @@ impl SimSession {
 
     /// A caption, localized notification or other line for both HUD styles.
     pub fn push_feed(&mut self, msg: String) {
+        if self.classic_feed_entries.len() == 6 {
+            self.classic_feed_entries.remove(0);
+        }
+        self.classic_feed_entries
+            .push((msg.clone(), HudFeedKind::Status, self.sim_time));
+        Self::append_line(&mut self.classic_feed, msg.clone());
+        Self::append_line(&mut self.feed, msg);
+    }
+
+    /// Retail NH7 (`0x100fada0`): centered alert feed line expiring at 5.0 s.
+    pub fn push_alert_feed(&mut self, msg: String) {
+        if self.classic_feed_entries.len() == 6 {
+            self.classic_feed_entries.remove(0);
+        }
+        self.classic_feed_entries
+            .push((msg.clone(), HudFeedKind::Alert, self.sim_time));
         Self::append_line(&mut self.classic_feed, msg.clone());
         Self::append_line(&mut self.feed, msg);
     }
@@ -4389,6 +4410,17 @@ impl SimSession {
         // Retail NM1: advance smooth remote vehicle & pedestrian pose interpolation/extrapolation.
         self.step_remote_pose_smoothing(dt);
 
+        // Retail NH4: track player engine on/off transition timestamp for HUD power fade.
+        if let Some(pidx) = self.player_vehicle_index() {
+            let cur_eng = self.vehicles[pidx].engine_running;
+            match self.player_engine_last_state {
+                Some((prev, _)) if prev == cur_eng => {}
+                _ => {
+                    self.player_engine_last_state = Some((cur_eng, self.sim_time));
+                }
+            }
+        }
+
         // Gate solidity changes after integration. Resolve a newly active
         // overhead leaf before publishing the pose for this tick.
         if gate_revision != self.world.gate_revision {
@@ -5441,9 +5473,58 @@ impl SimSession {
         };
 
         let player_radar_uv = self.world.world_to_radar_uv(p_pos);
+        let feed_entries: Vec<HudFeedEntry> = self
+            .classic_feed_entries
+            .iter()
+            .filter_map(|(text, kind, posted)| {
+                let age_sec = (self.sim_time - *posted).max(0.0);
+                (age_sec < 5.0).then(|| HudFeedEntry {
+                    text: text.clone(),
+                    kind: *kind,
+                    age_sec,
+                })
+            })
+            .collect();
+        let (target_max_armor, target_max_internal, target_radius_m, target_shielded) = self
+            .target_lock
+            .targeted_vehicle_id
+            .and_then(|tid| self.vehicles.iter().find(|v| v.id == tid && !v.destroyed))
+            .map(|tgt| {
+                (
+                    tgt.spec.max_armor,
+                    tgt.spec.max_internal,
+                    tgt.spec.half_width.max(tgt.spec.half_length).max(2.0),
+                    self.target_lock.shielded || !tgt.spec.equipped_shield_ids.is_empty(),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 2.5, self.target_lock.shielded));
+        let slot_state = |w: &weapons::WeaponSlot| -> HudWeaponState {
+            let usable = w.ammo > 0 || w.max_ammo == 0;
+            let charge_frac = if !usable {
+                0.0
+            } else if w.cooldown <= 0.01 {
+                1.0
+            } else {
+                let interval = (1.0 / w.fire_rate.max(0.25)).max(w.cooldown);
+                (1.0 - w.cooldown / interval).clamp(0.0, 1.0)
+            };
+            HudWeaponState {
+                charge_frac,
+                usable,
+            }
+        };
 
         if let Some(pidx) = self.player_vehicle_index() {
             let v = &self.vehicles[pidx];
+            let engine_state_age_sec = self
+                .player_engine_last_state
+                .filter(|&(st, _)| st == v.engine_running)
+                .map(|(_, t)| (self.sim_time - t).max(0.0))
+                .unwrap_or(10.0);
+            let weapon_states: Vec<HudWeaponState> =
+                self.vehicle_weapons[pidx].iter().map(slot_state).collect();
+            let special_states: Vec<HudWeaponState> =
+                self.vehicle_specials[pidx].iter().map(slot_state).collect();
             HudSnapshot {
                 level_name: self.world.level_name.clone(),
                 description: self.world.description.clone(),
@@ -5453,7 +5534,7 @@ impl SimSession {
                 rpm: v.rpm,
                 gear: v.gear,
                 engine_running: v.engine_running,
-                engine_state_age_sec: 10.0,
+                engine_state_age_sec,
                 ignition_delay: v.ignition_delay(),
                 skidding: v.skidding,
                 armor_frac: (v.armor / v.spec.max_armor.max(1.0)).clamp(0.0, 1.0),
@@ -5466,11 +5547,11 @@ impl SimSession {
                 internal_damage: v.internal_damage,
                 threats: v.threats,
                 weapons: self.vehicle_weapons[pidx].clone(),
-                weapon_states: Vec::new(),
+                weapon_states,
                 selected_weapon: self.selected_weapon,
                 weapons_grouped: self.weapons_grouped,
                 specials: self.vehicle_specials[pidx].clone(),
-                special_states: Vec::new(),
+                special_states,
                 selected_special: self.selected_special,
                 equipped_shields: v
                     .spec
@@ -5489,16 +5570,16 @@ impl SimSession {
                 lock_state: self.target_lock.clone(),
                 target_name,
                 target_distance,
-                target_max_armor: 0.0,
-                target_max_internal: 0.0,
-                target_radius_m: 2.5,
-                target_shielded: self.target_lock.shielded,
+                target_max_armor,
+                target_max_internal,
+                target_radius_m,
+                target_shielded,
                 nearby_car_prompt,
                 player_radar_uv,
                 player_yaw: p_yaw,
                 radar_blips,
                 feed: feed.clone(),
-                feed_entries: Vec::new(),
+                feed_entries,
                 game_mode: self.mode_runtime.mode,
                 mode_banner,
                 mission_objective: self.active_mission_objective(),
@@ -5544,16 +5625,16 @@ impl SimSession {
                 lock_state: TargetLockState::default(),
                 target_name,
                 target_distance,
-                target_max_armor: 0.0,
-                target_max_internal: 0.0,
-                target_radius_m: 1.0,
-                target_shielded: false,
+                target_max_armor,
+                target_max_internal,
+                target_radius_m,
+                target_shielded,
                 nearby_car_prompt,
                 player_radar_uv,
                 player_yaw: p_yaw,
                 radar_blips,
                 feed: feed.clone(),
-                feed_entries: Vec::new(),
+                feed_entries,
                 game_mode: self.mode_runtime.mode,
                 mode_banner,
                 mission_objective: self.active_mission_objective(),
@@ -13521,6 +13602,27 @@ Springs = 0
         assert!(
             !snap.radar_blips.iter().any(|b| b.vehicle_id == 55),
             "NM2 engine-off remote vehicle must disappear from radar"
+        );
+    }
+
+    #[test]
+    fn wave151_hud_snapshot_feed_expiry_and_weapon_states() {
+        let Some(mut sim) = load_test_session("m10") else {
+            return;
+        };
+        sim.push_feed("Taurus killed Night Writer!".to_string());
+        let snap0 = sim.hud_snapshot();
+        assert_eq!(snap0.feed_entries.len(), 1);
+        assert!(snap0.feed_entries[0].age_sec < 0.05);
+        assert_eq!(snap0.weapon_states.len(), snap0.weapons.len());
+        assert!(snap0.weapon_states.iter().all(|s| s.usable));
+
+        // Advance past retail 5.0 s NH7 expiry.
+        sim.sim_time += 5.2;
+        let snap_expired = sim.hud_snapshot();
+        assert!(
+            snap_expired.feed_entries.is_empty(),
+            "NH7 feed entries must expire after 5.0 s"
         );
     }
 }
