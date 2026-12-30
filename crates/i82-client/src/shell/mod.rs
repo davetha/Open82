@@ -120,6 +120,65 @@ fn setup_shell_system(
     spawn_shell_root(&mut commands, start_open, bg_img);
 }
 
+fn cycle_mp_chat_channel(shell: &mut ShellState, net: &ShellNetClient) {
+    let others: Vec<_> = net
+        .peers
+        .iter()
+        .filter(|p| Some(p.peer_id) != net.local_peer_id)
+        .collect();
+    if shell.mp_chat_channel == 2 && !others.is_empty() {
+        if shell.mp_whisper_peer_idx + 1 < others.len() {
+            shell.mp_whisper_peer_idx += 1;
+        } else {
+            shell.mp_chat_channel = 0;
+            shell.mp_whisper_peer_idx = 0;
+        }
+    } else {
+        shell.mp_chat_channel = (shell.mp_chat_channel + 1) % 3;
+        if shell.mp_chat_channel == 2 && others.is_empty() {
+            shell.mp_chat_channel = 0;
+        }
+        shell.mp_whisper_peer_idx = 0;
+    }
+}
+
+fn send_mp_chat_message(shell: &mut ShellState, net: &ShellNetClient) {
+    if shell.chat_input.trim().is_empty() {
+        return;
+    }
+    let txt = std::mem::take(&mut shell.chat_input);
+    let pkt = match shell.mp_chat_channel {
+        1 => serde_json::json!({
+            "type": "chat",
+            "text": txt,
+            "channel": "team",
+        }),
+        2 => {
+            let others: Vec<_> = net
+                .peers
+                .iter()
+                .filter(|p| Some(p.peer_id) != net.local_peer_id)
+                .collect();
+            let target = others
+                .get(shell.mp_whisper_peer_idx % others.len().max(1))
+                .map(|p| (p.peer_id, p.name.clone()));
+            serde_json::json!({
+                "type": "chat",
+                "text": txt,
+                "channel": "whisper",
+                "target_peer_id": target.as_ref().map(|t| t.0),
+                "target_name": target.as_ref().map(|t| t.1.as_str()),
+            })
+        }
+        _ => serde_json::json!({
+            "type": "chat",
+            "text": txt,
+            "channel": "all",
+        }),
+    };
+    net.send_ws_json(pkt.to_string());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shell_input_system(
     keys: Res<ButtonInput<KeyCode>>,
@@ -227,11 +286,66 @@ fn shell_input_system(
         return;
     }
 
+    if !shell.open && shell.ingame_chat_open {
+        for ev in kb_events.read() {
+            if ev.state != ButtonState::Pressed {
+                continue;
+            }
+            match &ev.logical_key {
+                Key::Escape => {
+                    shell.ingame_chat_open = false;
+                    shell.chat_input.clear();
+                    shell.dirty = true;
+                }
+                Key::Tab => {
+                    cycle_mp_chat_channel(shell, &net);
+                    shell.dirty = true;
+                }
+                Key::Enter => {
+                    send_mp_chat_message(shell, &net);
+                    shell.ingame_chat_open = false;
+                    shell.dirty = true;
+                }
+                Key::Backspace => {
+                    shell.chat_input.pop();
+                    shell.dirty = true;
+                }
+                Key::Space => {
+                    if shell.chat_input.len() < 120 {
+                        shell.chat_input.push(' ');
+                        shell.dirty = true;
+                    }
+                }
+                Key::Character(ch) => {
+                    for c in ch.chars() {
+                        if !c.is_control() && shell.chat_input.len() < 120 {
+                            shell.chat_input.push(c);
+                        }
+                    }
+                    shell.dirty = true;
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
     let mut esc_pressed = false;
     for ev in kb_events.read() {
         if ev.state == ButtonState::Pressed && !ev.repeat && ev.key_code == KeyCode::Escape {
             esc_pressed = true;
         }
+    }
+
+    if !shell.open
+        && shell.loading_level.is_none()
+        && net.ws_connected
+        && keys.just_pressed(KeyCode::KeyT)
+    {
+        shell.ingame_chat_open = true;
+        shell.chat_input.clear();
+        shell.dirty = true;
+        return;
     }
 
     if esc_pressed || keys.just_pressed(KeyCode::Escape) {
@@ -317,7 +431,7 @@ fn build_join_packet_json(
         "custom_vdf": custom_vdf,
         "paint": shell.garage.paint,
         "password": pw,
-        "client_version": "open82-0.3.0",
+        "client_version": "open82-0.2.0",
     })
     .to_string()
 }
@@ -411,6 +525,16 @@ fn shell_button_system(
                 shell.screen = screen;
                 if screen == ShellScreen::Multiplayer && !net.ws_connected {
                     net.fetch_rooms();
+                } else if screen == ShellScreen::Credits {
+                    play_shell_sfx(
+                        &mut commands,
+                        audio_bank.as_deref_mut(),
+                        audio_assets.as_deref_mut(),
+                        vfs.provider.as_ref(),
+                        now_secs,
+                        "credits.wav",
+                        0.65,
+                    );
                 }
                 shell.dirty = true;
             }
@@ -639,60 +763,12 @@ fn shell_button_system(
                 net.send_ws_json(serde_json::json!({ "type": "launch_match" }).to_string());
             }
             ShellAction::MpCycleChatChannel => {
-                let others: Vec<_> = net
-                    .peers
-                    .iter()
-                    .filter(|p| Some(p.peer_id) != net.local_peer_id)
-                    .collect();
-                if shell.mp_chat_channel == 2 && !others.is_empty() {
-                    if shell.mp_whisper_peer_idx + 1 < others.len() {
-                        shell.mp_whisper_peer_idx += 1;
-                    } else {
-                        shell.mp_chat_channel = 0;
-                        shell.mp_whisper_peer_idx = 0;
-                    }
-                } else {
-                    shell.mp_chat_channel = (shell.mp_chat_channel + 1) % 3;
-                    if shell.mp_chat_channel == 2 && others.is_empty() {
-                        shell.mp_chat_channel = 0;
-                    }
-                    shell.mp_whisper_peer_idx = 0;
-                }
+                cycle_mp_chat_channel(shell, &net);
                 shell.dirty = true;
             }
             ShellAction::MpSendChat => {
                 if !shell.chat_input.trim().is_empty() {
-                    let txt = std::mem::take(&mut shell.chat_input);
-                    let pkt = match shell.mp_chat_channel {
-                        1 => serde_json::json!({
-                            "type": "chat",
-                            "text": txt,
-                            "channel": "team",
-                        }),
-                        2 => {
-                            let others: Vec<_> = net
-                                .peers
-                                .iter()
-                                .filter(|p| Some(p.peer_id) != net.local_peer_id)
-                                .collect();
-                            let target = others
-                                .get(shell.mp_whisper_peer_idx % others.len().max(1))
-                                .map(|p| (p.peer_id, p.name.clone()));
-                            serde_json::json!({
-                                "type": "chat",
-                                "text": txt,
-                                "channel": "whisper",
-                                "target_peer_id": target.as_ref().map(|t| t.0),
-                                "target_name": target.as_ref().map(|t| t.1.as_str()),
-                            })
-                        }
-                        _ => serde_json::json!({
-                            "type": "chat",
-                            "text": txt,
-                            "channel": "all",
-                        }),
-                    };
-                    net.send_ws_json(pkt.to_string());
+                    send_mp_chat_message(shell, &net);
                     shell.dirty = true;
                 }
             }
@@ -713,7 +789,8 @@ fn shell_button_system(
                         .iter()
                         .position(|(id, _)| id.eq_ignore_ascii_case(&net.current_arena))
                         .unwrap_or(0);
-                    let next_idx = (cur_idx as i32 + d).rem_euclid(arenas.len().max(1) as i32) as usize;
+                    let next_idx =
+                        (cur_idx as i32 + d).rem_euclid(arenas.len().max(1) as i32) as usize;
                     if let Some((next_arena, _)) = arenas.get(next_idx) {
                         net.send_ws_json(
                             serde_json::json!({
@@ -792,8 +869,7 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::HostCycleMaxValue(d) => {
-                shell.host_max_value =
-                    (shell.host_max_value as i32 + d).clamp(0, 150_000) as u32;
+                shell.host_max_value = (shell.host_max_value as i32 + d).clamp(0, 150_000) as u32;
                 shell.dirty = true;
             }
             ShellAction::HostToggleRestrict(flag) => {
@@ -1774,13 +1850,29 @@ fn handle_ws_packet(
         }
         "chat" => {
             let from = v
-                .get("from_name")
+                .get("from")
+                .or_else(|| v.get("from_name"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("Player");
             let text = v.get("text").and_then(|s| s.as_str()).unwrap_or("");
-            net.chat_log.push(format!("{from}: {text}"));
+            let chan = v.get("channel").and_then(|s| s.as_str()).unwrap_or("all");
+            let to = v.get("to").and_then(|s| s.as_str());
+            let line = match chan {
+                "team" => format!("[TEAM] {from}: {text}"),
+                "whisper" => match to {
+                    Some(target) if !target.is_empty() => {
+                        format!("[WHISPER {from}->{target}]: {text}")
+                    }
+                    _ => format!("[WHISPER] {from}: {text}"),
+                },
+                _ => format!("{from}: {text}"),
+            };
+            net.chat_log.push(line.clone());
             if net.chat_log.len() > 64 {
                 net.chat_log.remove(0);
+            }
+            if let Some(sim) = active_sim {
+                sim.session.push_feed(line);
             }
         }
         "match_launched" | "match_restarted" | "match_changed" => {
@@ -2045,6 +2137,18 @@ fn handle_ws_packet(
                         &scores,
                     );
                 }
+            }
+        }
+        "error" => {
+            let msg = v
+                .get("message")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Multiplayer server rejected request")
+                .to_string();
+            net.last_error = Some(msg.clone());
+            if let Some(sh) = shell {
+                sh.status_message = Some(msg);
+                sh.dirty = true;
             }
         }
         "peer_damaged" => {

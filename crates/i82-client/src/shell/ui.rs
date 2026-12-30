@@ -114,6 +114,9 @@ pub struct ShellUiRoot;
 #[derive(Component)]
 pub struct ShellUiContent;
 
+#[derive(Component)]
+pub struct ShellChatBarRoot;
+
 #[derive(Component, Clone, Debug)]
 pub enum ShellAction {
     Nav(ShellScreen),
@@ -340,9 +343,29 @@ pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handl
             ..default()
         },
     ));
+
+    commands.spawn((
+        ShellChatBarRoot,
+        GlobalZIndex(215),
+        BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.90)),
+        BorderColor::all(C_AMBER),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(20.0),
+            right: Val::Percent(20.0),
+            bottom: Val::Px(84.0),
+            padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+            border: UiRect::all(Val::Px(1.5)),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(8.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn rebuild_shell_ui_system(
     mut commands: Commands,
     mut shell: Option<ResMut<ShellState>>,
@@ -356,9 +379,19 @@ pub fn rebuild_shell_ui_system(
     mirror: Option<Res<RearViewMirrorEnabled>>,
     lens_flare: Option<Res<LensFlareOverlayState>>,
     audio_bank: Option<Res<I82AudioBank>>,
-    mut root_q: Query<(&mut Node, Option<&Children>), With<ShellUiRoot>>,
+    mut root_q: Query<
+        (&mut Node, Option<&Children>),
+        (With<ShellUiRoot>, Without<ShellChatBarRoot>),
+    >,
+    mut chat_q: Query<
+        (Entity, &mut Node, Option<&Children>),
+        (With<ShellChatBarRoot>, Without<ShellUiRoot>),
+    >,
     mut img_q: Query<&mut ImageNode>,
-    content_q: Query<(Entity, Option<&Children>), With<ShellUiContent>>,
+    content_q: Query<
+        (Entity, Option<&Children>),
+        (With<ShellUiContent>, Without<ShellChatBarRoot>),
+    >,
 ) {
     let Some(shell) = shell.as_deref_mut() else {
         return;
@@ -371,6 +404,56 @@ pub fn rebuild_shell_ui_system(
         return;
     }
     shell.dirty = false;
+
+    if let Ok((chat_ent, mut chat_node, maybe_chat_children)) = chat_q.single_mut() {
+        if let Some(children) = maybe_chat_children {
+            for c in children.iter() {
+                commands.entity(c).despawn();
+            }
+        }
+        let show_chat = !shell.open && shell.loading_level.is_none() && shell.ingame_chat_open;
+        chat_node.display = if show_chat {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if show_chat {
+            let chan_lbl = match shell.mp_chat_channel {
+                1 => "[TEAM]".to_string(),
+                2 => {
+                    let others: Vec<_> = net
+                        .peers
+                        .iter()
+                        .filter(|p| Some(p.peer_id) != net.local_peer_id)
+                        .collect();
+                    if let Some(t) = others.get(shell.mp_whisper_peer_idx % others.len().max(1)) {
+                        format!("[WHISPER {}]", t.name)
+                    } else {
+                        "[WHISPER]".to_string()
+                    }
+                }
+                _ => "[ALL]".to_string(),
+            };
+            commands.spawn((
+                ChildOf(chat_ent),
+                Text::new(format!("{chan_lbl} (Tab=Channel):")),
+                TextFont {
+                    font_size: FontSize::Px(12.5),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            ));
+            commands.spawn((
+                ChildOf(chat_ent),
+                Text::new(format!("{}_", shell.chat_input)),
+                TextFont {
+                    font_size: FontSize::Px(13.0),
+                    ..default()
+                },
+                TextColor(C_MINT),
+            ));
+        }
+    }
 
     if let Ok((mut root_node, maybe_children)) = root_q.single_mut() {
         let show_overlay = shell.open || shell.loading_level.is_some();

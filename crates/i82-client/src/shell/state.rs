@@ -378,6 +378,7 @@ pub struct ShellState {
     pub host_sync_launch: bool,
     pub mp_chat_channel: u8,
     pub mp_whisper_peer_idx: usize,
+    pub ingame_chat_open: bool,
     pub chat_input: String,
     pub cheat_input: String,
     pub focused_field: Option<TextFieldId>,
@@ -456,6 +457,7 @@ impl ShellState {
             host_sync_launch: false,
             mp_chat_channel: 0,
             mp_whisper_peer_idx: 0,
+            ingame_chat_open: false,
             chat_input: String::new(),
             cheat_input: String::new(),
             focused_field: None,
@@ -555,6 +557,12 @@ impl ShellState {
     }
 
     pub fn handle_escape(&mut self) {
+        if self.ingame_chat_open {
+            self.ingame_chat_open = false;
+            self.chat_input.clear();
+            self.dirty = true;
+            return;
+        }
         if self.rebinding_key.is_some() {
             self.rebinding_key = None;
             self.dirty = true;

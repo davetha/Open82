@@ -84,9 +84,10 @@ Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycl
 - **Modern WebSocket Multiplayer (`i82-server`)**:
   - All classic modes: **Capture the Trout** (2–4 teams), **Hot Potato**, **Kill Fest** (FFA & 2–4 Team Kill Fest), **Scored**, and **Race**.
   - Custom player-hosted rooms (auto-closing at 0 players), password protection, Ready/Launch staging, `editgame.ldl` + `.msa` `No_*` restrictions, host-managed AI bot slots (`0–7` bots with host migration), and live custom map/mod sharing.
+- **Unified Cross-Platform Rust DynaDyne 8200 Shell (Desktop & Web Identical)**: Both the native Vulkan / DX12 / Metal desktop app (`open82`) and the WebAssembly WebGL2 build (`web/`) compile the exact same Rust/Bevy DynaDyne 8200 shell (`crates/i82-client/src/shell/`) rendered with authentic 1999 `ui565.zfs` `.rim` art, booting straight to the Main Menu with `ESC` pause, Trip Campaign (17 missions), Training Tapes 1 & 2, Instant Action, Tetris Vehicle Garage with retail MSB-first bitmasks & `.vdf` export, Paint Shop, 42-key rebind, Options, Match/Mission Debriefing, and Cross-Play Multiplayer (`T` in-game chat + `Tab` ALL/TEAM/WHISPER).
 - **Cross-Platform Desktop, Web & Mobile**:
-  - Native Vulkan / DX12 / Metal desktop binary (`i82-client`) + WebAssembly WebGL2 browser build (`web/`).
-  - Responsive mobile/tablet DynaDyne menus and multi-touch driving overlay with a tactile `SLIDE TO STEER` analog thumb-slider, plus Gamepad API support.
+  - Native Vulkan / DX12 / Metal desktop binary (`open82`) + WebAssembly WebGL2 browser build (`web/`).
+  - Multi-touch mobile/tablet driving overlay with a tactile `SLIDE TO STEER` analog thumb-slider, plus Gamepad API support.
 - **Native Custom Maps, Paints & Variants**: Drop legacy Terraformer maps (`.msa`, `.mrm`/`.mr~`, `.stf`, `.sbx`), custom `.tga` skins, or `.vdf` variants into `addon/` / `paint/` / `variant/` or drag-and-drop them straight into the browser.
 
 ---

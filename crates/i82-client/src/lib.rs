@@ -3966,6 +3966,9 @@ pub fn step_simulation_system(
     if shell_state.as_deref().is_some_and(|s| s.open) {
         return;
     }
+    let typing_chat = shell_state.as_deref().is_some_and(|s| s.ingame_chat_open);
+    let empty_keys = ButtonInput::<KeyCode>::default();
+    let keys: &ButtonInput<KeyCode> = if typing_chat { &empty_keys } else { &keys };
     let Some(mut sim_res) = active_sim else {
         return;
     };
@@ -11095,7 +11098,10 @@ pub fn handle_viewer_hotkeys(
     shell_state: Option<Res<crate::shell::state::ShellState>>,
     mut fog_q: Query<&mut DistanceFog, With<FlyCamera>>,
 ) {
-    if shell_state.as_deref().is_some_and(|s| s.open) {
+    if shell_state
+        .as_deref()
+        .is_some_and(|s| s.open || s.ingame_chat_open)
+    {
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {
