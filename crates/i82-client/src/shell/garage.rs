@@ -228,40 +228,40 @@ pub fn bike_chassis_grid() -> ChassisGridDef {
         spaces: vec![
             GridSpace {
                 name: "FrontSpace".into(),
-                x: 0,
-                y: 0,
+                x: 438,
+                y: 120,
                 width: 2,
                 height: 3,
                 mask: 0xfc00_0000,
                 filename: "cftbik01.rim".into(),
-                image_width: 64,
-                image_height: 96,
+                image_width: 45,
+                image_height: 67,
                 max_cell: 6,
                 turreted: false,
             },
             GridSpace {
-                name: "RearSpace1".into(),
-                x: 0,
-                y: 0,
+                name: "IntSpace1".into(),
+                x: 438,
+                y: 242,
                 width: 2,
                 height: 2,
                 mask: 0xf000_0000,
-                filename: "cftbik02.rim".into(),
-                image_width: 64,
-                image_height: 64,
+                filename: "svcgric4.rim".into(),
+                image_width: 45,
+                image_height: 45,
                 max_cell: 4,
                 turreted: false,
             },
             GridSpace {
-                name: "IntSpace1".into(),
-                x: 0,
-                y: 0,
+                name: "RearSpace1".into(),
+                x: 438,
+                y: 344,
                 width: 2,
                 height: 2,
                 mask: 0xf000_0000,
-                filename: "sgrlgin2.rim".into(),
-                image_width: 64,
-                image_height: 64,
+                filename: "cftbik02.rim".into(),
+                image_width: 45,
+                image_height: 45,
                 max_cell: 4,
                 turreted: false,
             },
@@ -410,13 +410,18 @@ pub fn part_cell_filled(part: &WeaponCatalogEntry, dx: u32, dy: u32) -> bool {
 }
 
 impl GarageEditorState {
-    pub fn load_vehicle(&mut self, car: &VehicleCatalogEntry, catalog: &GarageCatalog) {
+    pub fn load_vehicle(
+        &mut self,
+        car: &VehicleCatalogEntry,
+        catalog: &GarageCatalog,
+        include_lost: bool,
+    ) {
         let default_idx = car
             .variants
             .iter()
             .position(|v| !v.weapons.is_empty() || !v.specials.is_empty())
             .unwrap_or(0);
-        self.load_variant(car, default_idx, catalog);
+        self.load_variant(car, default_idx, catalog, include_lost);
     }
 
     pub fn load_variant(
@@ -424,6 +429,7 @@ impl GarageEditorState {
         car: &VehicleCatalogEntry,
         variant_idx: usize,
         catalog: &GarageCatalog,
+        include_lost: bool,
     ) {
         self.vehicle_vdf = car.vdf.clone();
         self.active_space_idx = 0;
@@ -431,6 +437,7 @@ impl GarageEditorState {
         self.placements.clear();
         self.dirty_custom_vdf = false;
 
+        let all_weapons = weapons_with_lost(catalog, include_lost);
         let grid = grid_for_vehicle(catalog, car);
         let spaces = grid.map(|g| g.spaces).unwrap_or_default();
 
@@ -450,7 +457,7 @@ impl GarageEditorState {
                 .chain(var.specials.iter())
                 .chain(var.shields.iter())
             {
-                if let Some(wp) = find_weapon(&catalog.weapons, &item.name) {
+                if let Some(wp) = find_weapon(&all_weapons, &item.name) {
                     let space_name = vdf_mount_to_space_name(&item.mount, &spaces);
                     self.placements.push(PlacedPart {
                         space_name,
@@ -503,6 +510,29 @@ impl GarageEditorState {
     ) -> bool {
         if !part_allowed_in_space(part, space) {
             return false;
+        }
+        // Retail part caps (P1-14): max 1 non-armor shield, max 2 specials
+        if part.item_type == 2 && part.file_stem != "garmor" {
+            let shields = self
+                .placements
+                .iter()
+                .filter_map(|p| find_weapon(weapons, &p.part_id))
+                .filter(|w| w.item_type == 2 && w.file_stem != "garmor")
+                .count();
+            if shields >= 1 {
+                return false;
+            }
+        }
+        if part.item_type == 1 {
+            let specials = self
+                .placements
+                .iter()
+                .filter_map(|p| find_weapon(weapons, &p.part_id))
+                .filter(|w| w.item_type == 1)
+                .count();
+            if specials >= 2 {
+                return false;
+            }
         }
         if x + part.width > space.width || y + part.height > space.height {
             return false;
@@ -606,10 +636,14 @@ impl GarageEditorState {
             if !pl.space_name.eq_ignore_ascii_case(space_name) {
                 return false;
             }
-            let (w, h) = find_weapon(weapons, &pl.part_id)
-                .map(|wp| (wp.width, wp.height))
-                .unwrap_or((1, 1));
-            x >= pl.x && x < pl.x + w && y >= pl.y && y < pl.y + h
+            let Some(wp) = find_weapon(weapons, &pl.part_id) else {
+                return false;
+            };
+            x >= pl.x
+                && x < pl.x + wp.width
+                && y >= pl.y
+                && y < pl.y + wp.height
+                && part_cell_filled(wp, x - pl.x, y - pl.y)
         });
         if let Some(i) = idx {
             self.placements.remove(i);
@@ -624,11 +658,13 @@ impl GarageEditorState {
         &self,
         car: &VehicleCatalogEntry,
         catalog: &GarageCatalog,
+        include_lost: bool,
     ) -> GarageTotals {
+        let all_weapons = weapons_with_lost(catalog, include_lost);
         let mut cost = car.cost;
         let mut weight = car.weight_lb.max(0.0) as u32;
         let mut armor = car.armor;
-        let mut internal_used = 0u32;
+        let mut internal_used = self.engine + self.transmission + self.suspension + self.brakes;
 
         if let Some(t) = catalog.engine_tiers.get(self.engine as usize) {
             cost += t.cost;
@@ -650,12 +686,18 @@ impl GarageEditorState {
             .max(0.0) as u32;
 
         for pl in &self.placements {
-            if let Some(wp) = find_weapon(&catalog.weapons, &pl.part_id) {
+            if let Some(wp) = find_weapon(&all_weapons, &pl.part_id) {
                 cost += wp.cost;
                 weight += wp.weight;
                 armor += wp.armor_points;
                 if pl.space_name.to_ascii_lowercase().starts_with("intspace") {
-                    internal_used += 1;
+                    for dy in 0..wp.height {
+                        for dx in 0..wp.width {
+                            if part_cell_filled(wp, dx, dy) {
+                                internal_used += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -673,8 +715,10 @@ impl GarageEditorState {
         car: &VehicleCatalogEntry,
         all_vehicles: &[VehicleCatalogEntry],
         catalog: &GarageCatalog,
+        include_lost: bool,
     ) -> String {
-        let totals = self.compute_totals(car, catalog);
+        let all_weapons = weapons_with_lost(catalog, include_lost);
+        let totals = self.compute_totals(car, catalog, include_lost);
         let vname = self.variant_name.trim().replace(['\r', '\n'], "");
         let vname = if vname.is_empty() {
             "Custom".to_string()
@@ -721,7 +765,7 @@ impl GarageEditorState {
         let mut sp_blocks = Vec::new();
         let mut sh_blocks = Vec::new();
         for pl in &self.placements {
-            let Some(wp) = find_weapon(&catalog.weapons, &pl.part_id) else {
+            let Some(wp) = find_weapon(&all_weapons, &pl.part_id) else {
                 continue;
             };
             let mount = canonical_space_to_vdf_mount(&pl.space_name, wp);
@@ -749,32 +793,55 @@ impl GarageEditorState {
     }
 }
 
-pub fn grid_plate_rim(car: &VehicleCatalogEntry, space: &GridSpace) -> &'static str {
-    let cls = car.grid_key.to_ascii_lowercase();
+pub fn grid_plate_rim(car: &VehicleCatalogEntry, space: &GridSpace) -> String {
     let s = space.name.to_ascii_lowercase();
     if s.starts_with("intspace") {
-        return if space.width >= 4 {
-            "sgrlgin4.rim"
+        let mut usable = 0u32;
+        for y in 0..space.height {
+            for x in 0..space.width {
+                if cell_usable(space, x, y) {
+                    usable += 1;
+                }
+            }
+        }
+        let open = if space.max_cell > 0 {
+            usable.min(space.max_cell)
         } else {
-            "sgrlgin2.rim"
-        };
+            usable
+        }
+        .clamp(0, 4);
+        return format!("svcgric{open}.rim");
     }
+    let trimmed = space.filename.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() {
+        let stem = trimmed
+            .trim_end_matches(".bmp")
+            .trim_end_matches(".tga")
+            .trim_end_matches(".rim");
+        if !stem.is_empty() {
+            return format!("{stem}.rim");
+        }
+    }
+    let cls = car.grid_key.to_ascii_lowercase();
     match (cls.as_str(), s.as_str()) {
-        ("small" | "bike", "frontspace") => "sgrsmhd1.rim",
-        ("small" | "bike", "roofspace") => "sgrsmrf1.rim",
-        ("small" | "bike", _) => "sgrsmbm1.rim",
+        ("small", "frontspace") => "sgrsmhd1.rim",
+        ("small", "roofspace") => "sgrsmrf1.rim",
+        ("small", _) => "sgrsmbm1.rim",
+        ("bike", "frontspace") => "cftbik01.rim",
+        ("bike", _) => "cftbik02.rim",
         ("medium", "frontspace") => "sgrmdhd1.rim",
         ("medium", "roofspace") => "sgrmdrf1.rim",
         ("medium", _) => "sgrmdbm1.rim",
         ("other", "frontspace") => "sgrtkhd1.rim",
         ("other", "roofspace") => "sgrtkrf1.rim",
-        ("other", "rearspace1") => "sgrtktr1.rim",
-        ("other", _) => "sgrtkbm1.rim",
+        ("other", "rearspace1") => "sgrtkbm1.rim",
+        ("other", _) => "sgrtktr1.rim",
         (_, "frontspace") => "sgrlghd1.rim",
         (_, "roofspace") => "sgrlgrf1.rim",
-        (_, "rearspace1") => "sgrlgtr1.rim",
-        _ => "sgrlgbm1.rim",
+        (_, "rearspace1") => "sgrlgbm1.rim",
+        _ => "sgrlgtr1.rim",
     }
+    .to_string()
 }
 
 pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
@@ -1077,7 +1144,7 @@ mod tests {
             brakes_tiers: default_brakes_tiers(),
             poetry_clips: vec![],
         };
-        let vdf_text = g.build_vdf_text(&car, std::slice::from_ref(&car), &catalog);
+        let vdf_text = g.build_vdf_text(&car, std::slice::from_ref(&car), &catalog, false);
         let parsed = parse_vdf(&vdf_text).expect("valid retail VDF");
         assert_eq!(parsed.chassis, "clightn.cdf");
         assert_eq!(parsed.weapons.len(), 2);

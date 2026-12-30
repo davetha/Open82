@@ -24,6 +24,12 @@ pub struct RoomSummaryDto {
     pub persistent: bool,
     #[serde(default)]
     pub has_password: bool,
+    #[serde(default)]
+    pub max_value: u32,
+    #[serde(default)]
+    pub max_weight_class: String,
+    #[serde(default)]
+    pub restrict_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,8 +324,8 @@ impl PlatformWs {
                         return;
                     }
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                 let (mut socket, _) = match tungstenite::client::client(url_owned.as_str(), stream)
                 {
                     Ok(pair) => pair,
@@ -331,6 +337,12 @@ impl PlatformWs {
                         return;
                     }
                 };
+                let _ = socket
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(25)));
+                let _ = socket
+                    .get_ref()
+                    .set_write_timeout(Some(Duration::from_secs(5)));
                 events.lock().unwrap().push_back(NetEvent::WsOpened);
 
                 while !closed_bg.load(Ordering::Relaxed) {

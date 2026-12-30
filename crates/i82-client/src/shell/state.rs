@@ -23,9 +23,24 @@ pub enum ShellScreen {
     Chassis,
     Repaint,
     LostFeatures,
+    Open82Extras,
     Options,
     Credits,
     MatchResult,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    pub level: String,
+    pub mode: GameMode,
+    pub is_mission: bool,
+    pub vehicle_vdf: Option<String>,
+    pub custom_vdf: Option<String>,
+    pub solo_bots: Option<usize>,
+    pub ai_skill: Option<u8>,
+    pub time_limit_min: Option<u32>,
+    pub condition_limit: Option<u32>,
+    pub custom_ai_roster: Option<Vec<CustomBotConfig>>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +406,12 @@ pub struct ShellState {
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
     pub loading_level: Option<String>,
+    pub loading_progress: f32,
+    pub loading_error: Option<String>,
+    pub load_generation: u64,
+    pub completed_load_generation: u64,
+    pub last_launch: Option<LaunchSpec>,
+    pub last_viewport_layout: Option<(bool, bool)>,
     pub match_result: Option<MatchResultSummary>,
     pub prev_match_over: bool,
     pub game_dir: Option<PathBuf>,
@@ -470,6 +491,12 @@ impl ShellState {
             keybindings,
             status_message: None,
             loading_level: None,
+            loading_progress: 0.0,
+            loading_error: None,
+            load_generation: 0,
+            completed_load_generation: 0,
+            last_launch: None,
+            last_viewport_layout: None,
             match_result: None,
             prev_match_over: false,
             game_dir,
@@ -534,8 +561,18 @@ impl ShellState {
             .or_else(|| vehicles.first().map(|v| (0, v)))
         {
             self.ia_vehicle_idx = idx;
-            self.garage.load_vehicle(car, &catalog.garage);
+            self.garage
+                .load_vehicle(car, &catalog.garage, self.lost_features);
         }
+    }
+
+    pub fn current_loadout(&self, catalog: &ShellCatalogRes) -> (String, String) {
+        let car = self.current_vehicle(catalog);
+        let all = self.available_vehicles(catalog);
+        let vdf_text = self
+            .garage
+            .build_vdf_text(&car, &all, &catalog.garage, self.lost_features);
+        (car.vdf, vdf_text)
     }
 
     pub fn available_vehicles(

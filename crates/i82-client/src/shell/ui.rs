@@ -1,9 +1,10 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use i82_audio::I82AudioBank;
 use i82_render::I82RenderConfig;
 use i82_sim::catalog::{LOST_ORPHAN_MODELS, LOST_VEHICLES, TRAINING_MISSIONS, TRIP_MISSIONS};
-use i82_ui::{HudDisplayOptions, LensFlareOverlayState};
+use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
 use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{
@@ -20,7 +21,7 @@ use crate::{ActiveVfs, RearViewMirrorEnabled};
 #[derive(Resource, Default)]
 pub struct PendingShellActions {
     pub actions: Vec<ShellAction>,
-    pub last_hovered: Option<Entity>,
+    pub last_hovered_key: Option<String>,
     pub hover_entered: bool,
 }
 
@@ -112,7 +113,16 @@ enum KeyColor {
 pub struct ShellUiRoot;
 
 #[derive(Component)]
+pub struct ShellConsoleRoot;
+
+#[derive(Component)]
 pub struct ShellUiContent;
+
+#[derive(Component)]
+pub struct LoadingScreenRoot;
+
+#[derive(Component)]
+pub struct LoadingScreenContent;
 
 #[derive(Component)]
 pub struct ShellChatBarRoot;
@@ -169,6 +179,7 @@ pub enum ShellAction {
     GaragePartPage(i32),
     GarageCycleVariant(i32),
     GarageClickCell(u32, u32),
+    GarageClickBayCell(usize, u32, u32),
     GarageAutoPlaceSelected,
     GarageClearSpace,
     GarageRestoreStock,
@@ -217,6 +228,38 @@ const C_RED: Color = Color::srgb(0.96, 0.44, 0.36);
 const C_CRT_BG: Color = Color::srgba(0.03, 0.05, 0.07, 0.88);
 const C_CRT_BORDER: Color = Color::srgba(0.28, 0.44, 0.56, 0.78);
 
+const C_RETAIL_LABEL: Color = Color::srgb(0.75, 0.75, 0.75);
+const C_RETAIL_GREEN: Color = Color::srgb(0.06, 1.0, 0.13);
+const LDL_SCALE: f32 = 1.2;
+
+#[inline]
+fn lx(v: f32) -> Val {
+    Val::Px(v * LDL_SCALE)
+}
+
+#[derive(Clone, Copy)]
+struct ViewportLayout {
+    mobile: bool,
+    portrait: bool,
+    width: f32,
+    height: f32,
+}
+
+impl ViewportLayout {
+    fn from_window(win: &Window) -> Self {
+        let width = win.width().max(320.0);
+        let height = win.height().max(240.0);
+        let mobile = width < 760.0 || height < 540.0;
+        let portrait = height > width;
+        Self {
+            mobile,
+            portrait,
+            width,
+            height,
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub fn shell_pointer_hit_test_system(
     shell: Option<Res<ShellState>>,
@@ -225,7 +268,6 @@ pub fn shell_pointer_hit_test_system(
     window_q: Query<&Window, With<PrimaryWindow>>,
     mut pending: ResMut<PendingShellActions>,
     mut buttons: Query<(
-        Entity,
         &ComputedNode,
         &UiGlobalTransform,
         &ShellAction,
@@ -248,11 +290,11 @@ pub fn shell_pointer_hit_test_system(
     let held = mouse.pressed(MouseButton::Left);
 
     let mut fired = false;
-    let mut now_hovered: Option<Entity> = None;
-    for (ent, computed, transform, action, sprite_btn, maybe_img) in &mut buttons {
+    let mut now_hovered_key: Option<String> = None;
+    for (computed, transform, action, sprite_btn, maybe_img) in &mut buttons {
         let inside = phys_pos.is_some_and(|pt| computed.contains_point(*transform, pt));
-        if inside && now_hovered.is_none() {
-            now_hovered = Some(ent);
+        if inside && now_hovered_key.is_none() {
+            now_hovered_key = Some(format!("{action:?}"));
         }
         if let (Some(sb), Some(mut img)) = (sprite_btn, maybe_img) {
             let want = if inside && held {
@@ -271,10 +313,10 @@ pub fn shell_pointer_hit_test_system(
             fired = true;
         }
     }
-    if now_hovered.is_some() && now_hovered != pending.last_hovered {
+    if now_hovered_key.is_some() && now_hovered_key != pending.last_hovered_key {
         pending.hover_entered = true;
     }
-    pending.last_hovered = now_hovered;
+    pending.last_hovered_key = now_hovered_key;
 }
 
 pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handle<Image>) {
@@ -282,7 +324,7 @@ pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handl
         .spawn((
             ShellUiRoot,
             GlobalZIndex(220),
-            BackgroundColor(Color::srgba(0.01, 0.02, 0.04, 0.98)),
+            BackgroundColor(Color::BLACK),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -304,28 +346,19 @@ pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handl
     let console = commands
         .spawn((
             ChildOf(root),
+            ShellConsoleRoot,
             ImageNode {
                 image: bg_img,
                 color: Color::WHITE,
                 image_mode: NodeImageMode::Stretch,
                 ..default()
             },
-            BackgroundColor(Color::srgb(0.07, 0.14, 0.22)),
-            BorderColor::all(Color::srgb(0.24, 0.40, 0.55)),
+            BackgroundColor(Color::BLACK),
             Node {
+                position_type: PositionType::Relative,
                 width: Val::Px(960.0),
-                max_width: Val::Percent(98.0),
-                height: Val::Px(690.0),
-                max_height: Val::Percent(96.0),
-                border: UiRect::all(Val::Px(3.0)),
-                padding: UiRect {
-                    left: Val::Px(18.0),
-                    right: Val::Px(18.0),
-                    top: Val::Px(12.0),
-                    bottom: Val::Px(6.0),
-                },
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
+                height: Val::Px(720.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
@@ -335,11 +368,41 @@ pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handl
         ChildOf(console),
         ShellUiContent,
         Node {
+            position_type: PositionType::Relative,
             width: Val::Percent(100.0),
             height: Val::Percent(100.0),
-            flex_direction: FlexDirection::Column,
-            justify_content: JustifyContent::SpaceBetween,
-            row_gap: Val::Px(6.0),
+            overflow: Overflow::clip(),
+            ..default()
+        },
+    ));
+
+    let load_root = commands
+        .spawn((
+            LoadingScreenRoot,
+            GlobalZIndex(230),
+            BackgroundColor(Color::BLACK),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .id();
+
+    commands.spawn((
+        ChildOf(load_root),
+        LoadingScreenContent,
+        Node {
+            position_type: PositionType::Relative,
+            width: Val::Px(960.0),
+            height: Val::Px(720.0),
+            overflow: Overflow::clip(),
             ..default()
         },
     ));
@@ -353,7 +416,7 @@ pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handl
             position_type: PositionType::Absolute,
             left: Val::Percent(20.0),
             right: Val::Percent(20.0),
-            bottom: Val::Px(84.0),
+            bottom: Val::Px(130.0),
             padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
             border: UiRect::all(Val::Px(1.5)),
             flex_direction: FlexDirection::Row,
@@ -363,6 +426,82 @@ pub fn spawn_shell_root(commands: &mut Commands, start_open: bool, bg_img: Handl
             ..default()
         },
     ));
+}
+
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct ShellUiQueries<'w, 's> {
+    window_q: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    root_q: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<ShellUiRoot>,
+            Without<ShellConsoleRoot>,
+            Without<LoadingScreenRoot>,
+            Without<LoadingScreenContent>,
+            Without<ShellChatBarRoot>,
+        ),
+    >,
+    console_q: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static mut ImageNode),
+        (
+            With<ShellConsoleRoot>,
+            Without<ShellUiRoot>,
+            Without<LoadingScreenRoot>,
+            Without<LoadingScreenContent>,
+            Without<ShellChatBarRoot>,
+        ),
+    >,
+    load_root_q: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<LoadingScreenRoot>,
+            Without<ShellUiRoot>,
+            Without<ShellConsoleRoot>,
+            Without<LoadingScreenContent>,
+            Without<ShellChatBarRoot>,
+        ),
+    >,
+    load_content_q: Query<
+        'w,
+        's,
+        (Entity, &'static mut Node, Option<&'static Children>),
+        (
+            With<LoadingScreenContent>,
+            Without<ShellUiRoot>,
+            Without<ShellConsoleRoot>,
+            Without<LoadingScreenRoot>,
+            Without<ShellChatBarRoot>,
+        ),
+    >,
+    chat_q: Query<
+        'w,
+        's,
+        (Entity, &'static mut Node, Option<&'static Children>),
+        (
+            With<ShellChatBarRoot>,
+            Without<ShellUiRoot>,
+            Without<ShellConsoleRoot>,
+            Without<LoadingScreenRoot>,
+            Without<LoadingScreenContent>,
+        ),
+    >,
+    content_q: Query<
+        'w,
+        's,
+        (Entity, Option<&'static Children>),
+        (
+            With<ShellUiContent>,
+            Without<ShellChatBarRoot>,
+            Without<LoadingScreenContent>,
+        ),
+    >,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -379,23 +518,39 @@ pub fn rebuild_shell_ui_system(
     mirror: Option<Res<RearViewMirrorEnabled>>,
     lens_flare: Option<Res<LensFlareOverlayState>>,
     audio_bank: Option<Res<I82AudioBank>>,
-    mut root_q: Query<
-        (&mut Node, Option<&Children>),
-        (With<ShellUiRoot>, Without<ShellChatBarRoot>),
-    >,
-    mut chat_q: Query<
-        (Entity, &mut Node, Option<&Children>),
-        (With<ShellChatBarRoot>, Without<ShellUiRoot>),
-    >,
-    mut img_q: Query<&mut ImageNode>,
-    content_q: Query<
-        (Entity, Option<&Children>),
-        (With<ShellUiContent>, Without<ShellChatBarRoot>),
-    >,
+    mut scale_override: Option<ResMut<UiScaleOverride>>,
+    mut ui_q: ShellUiQueries,
 ) {
     let Some(shell) = shell.as_deref_mut() else {
         return;
     };
+    let vp = ui_q
+        .window_q
+        .single()
+        .map(ViewportLayout::from_window)
+        .unwrap_or(ViewportLayout {
+            mobile: false,
+            portrait: false,
+            width: 1280.0,
+            height: 720.0,
+        });
+    let layout_key = (vp.mobile, vp.portrait);
+    if shell.last_viewport_layout != Some(layout_key) {
+        shell.last_viewport_layout = Some(layout_key);
+        shell.dirty = true;
+    }
+
+    if let Some(ov) = scale_override.as_deref_mut() {
+        let want = if (shell.open || shell.loading_level.is_some()) && vp.mobile {
+            Some(1.0)
+        } else {
+            None
+        };
+        if ov.0 != want {
+            ov.0 = want;
+        }
+    }
+
     if art.loaded_any_new {
         art.loaded_any_new = false;
         shell.dirty = true;
@@ -405,7 +560,7 @@ pub fn rebuild_shell_ui_system(
     }
     shell.dirty = false;
 
-    if let Ok((chat_ent, mut chat_node, maybe_chat_children)) = chat_q.single_mut() {
+    if let Ok((chat_ent, mut chat_node, maybe_chat_children)) = ui_q.chat_q.single_mut() {
         if let Some(children) = maybe_chat_children {
             for c in children.iter() {
                 commands.entity(c).despawn();
@@ -455,23 +610,156 @@ pub fn rebuild_shell_ui_system(
         }
     }
 
-    if let Ok((mut root_node, maybe_children)) = root_q.single_mut() {
-        let show_overlay = shell.open || shell.loading_level.is_some();
-        root_node.display = if show_overlay {
+    let is_loading = shell.loading_level.is_some();
+
+    if let Ok(mut load_root) = ui_q.load_root_q.single_mut() {
+        load_root.display = if is_loading {
             Display::Flex
         } else {
             Display::None
         };
-        if let Some(children) = maybe_children
-            && let Some(&console_ent) = children.first()
-            && let Ok(mut img) = img_q.get_mut(console_ent)
-            && let Some(bg) = art.ensure("smannbg.rim", vfs.provider.as_ref(), &mut images)
-        {
-            img.image = bg;
+    }
+    if let Ok((load_content_ent, mut load_content_node, maybe_children)) =
+        ui_q.load_content_q.single_mut()
+    {
+        if let Some(children) = maybe_children {
+            for child in children.iter() {
+                commands.entity(child).despawn();
+            }
+        }
+        if is_loading {
+            let (stage_w, stage_h, s640) = if vp.mobile {
+                let s = (vp.width / 640.0).min(vp.height / 480.0).clamp(0.48, 1.5);
+                (640.0 * s, 480.0 * s, s)
+            } else {
+                (960.0, 720.0, 1.5)
+            };
+            load_content_node.width = Val::Px(stage_w);
+            load_content_node.height = Val::Px(stage_h);
+
+            let load1 = art.ensure("logload1.bmp", vfs.provider.as_ref(), &mut images);
+            let load2 = art.ensure("logload2.bmp", vfs.provider.as_ref(), &mut images);
+            let redbar = art.ensure("redbar.tga", vfs.provider.as_ref(), &mut images);
+            let glow = art.ensure("lfhhead.tga", vfs.provider.as_ref(), &mut images);
+
+            // Retail i82sim.dll (0x100eee6d..0x100efd80) on 640x480 pure black canvas:
+            // logload1.bmp: x 60..315, y 112..367; logload2.bmp: x 315..570, y 112..367
+            if let Some(l1) = load1 {
+                commands.spawn((
+                    ChildOf(load_content_ent),
+                    ImageNode {
+                        image: l1,
+                        color: Color::WHITE,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(60.0 * s640),
+                        top: Val::Px(112.0 * s640),
+                        width: Val::Px(256.0 * s640),
+                        height: Val::Px(256.0 * s640),
+                        ..default()
+                    },
+                ));
+            }
+            if let Some(l2) = load2 {
+                commands.spawn((
+                    ChildOf(load_content_ent),
+                    ImageNode {
+                        image: l2,
+                        color: Color::WHITE,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(315.0 * s640),
+                        top: Val::Px(112.0 * s640),
+                        width: Val::Px(256.0 * s640),
+                        height: Val::Px(256.0 * s640),
+                        ..default()
+                    },
+                ));
+            }
+
+            // Retail redbar.tga: x 147 .. 147 + 347*p, y 214..219 tinted 0xff2380ff (electric blue)
+            let p = shell.loading_progress.clamp(0.06, 1.0);
+            let bar_w = 347.0 * p * s640;
+            let bar_x = 147.0 * s640;
+            let bar_y = 214.0 * s640;
+            let bar_h = (5.0 * s640).max(4.0);
+            const RETAIL_BAR_TINT: Color = Color::srgb(35.0 / 255.0, 128.0 / 255.0, 1.0);
+            const RETAIL_GLOW_TINT: Color = Color::srgba(35.0 / 255.0, 1.0, 128.0 / 255.0, 0.72);
+            if let Some(rb) = redbar {
+                commands.spawn((
+                    ChildOf(load_content_ent),
+                    ImageNode {
+                        image: rb,
+                        color: RETAIL_BAR_TINT,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(bar_x),
+                        top: Val::Px(bar_y),
+                        width: Val::Px(bar_w),
+                        height: Val::Px(bar_h),
+                        ..default()
+                    },
+                ));
+            }
+            if let Some(gl) = glow {
+                let tip_x = bar_x + bar_w;
+                let tip_y = 216.5 * s640;
+                for (sz, alpha) in [(64.0, 0.35), (32.0, 0.55), (16.0, 0.85)] {
+                    let dim = sz * s640;
+                    let mut col = RETAIL_GLOW_TINT;
+                    col.set_alpha(alpha);
+                    commands.spawn((
+                        ChildOf(load_content_ent),
+                        ImageNode {
+                            image: gl.clone(),
+                            color: col,
+                            image_mode: NodeImageMode::Stretch,
+                            ..default()
+                        },
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(tip_x - dim * 0.5),
+                            top: Val::Px(tip_y - dim * 0.5),
+                            width: Val::Px(dim),
+                            height: Val::Px(dim),
+                            ..default()
+                        },
+                    ));
+                }
+            }
         }
     }
 
-    let Ok((content_entity, maybe_children)) = content_q.single() else {
+    if let Ok(mut root_node) = ui_q.root_q.single_mut() {
+        root_node.display = if shell.open && !is_loading {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok((mut console_node, mut console_img)) = ui_q.console_q.single_mut() {
+        if vp.mobile {
+            console_node.width = Val::Percent(100.0);
+            console_node.height = Val::Percent(100.0);
+        } else {
+            console_node.width = Val::Px(960.0);
+            console_node.height = Val::Px(720.0);
+        }
+        if let Some(bg) = art.ensure("smannbg.rim", vfs.provider.as_ref(), &mut images) {
+            console_img.image = bg;
+        }
+    }
+
+    let Ok((content_entity, maybe_children)) = ui_q.content_q.single() else {
         return;
     };
     if let Some(children) = maybe_children {
@@ -479,246 +767,230 @@ pub fn rebuild_shell_ui_system(
             commands.entity(child).despawn();
         }
     }
-    if !shell.open {
-        if let Some(lvl) = &shell.loading_level {
-            let load1 = art.ensure("logload1.bmp", vfs.provider.as_ref(), &mut images);
-            let load2 = art.ensure("logload2.bmp", vfs.provider.as_ref(), &mut images);
-            let redbar = art.ensure("redbar.tga", vfs.provider.as_ref(), &mut images);
-            let box_ent = commands
-                .spawn((
-                    ChildOf(content_entity),
-                    BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.94)),
-                    BorderColor::all(C_AMBER),
-                    Node {
-                        width: Val::Percent(100.0),
-                        flex_grow: 1.0,
-                        border: UiRect::all(Val::Px(2.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(14.0),
-                        ..default()
-                    },
-                ))
-                .id();
-            if let (Some(l1), Some(l2)) = (load1, load2) {
-                let splash_row = commands
-                    .spawn((
-                        ChildOf(box_ent),
-                        Node {
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::Center,
-                            ..default()
-                        },
-                    ))
-                    .id();
-                for img in [l1, l2] {
-                    commands.spawn((
-                        ChildOf(splash_row),
-                        ImageNode::new(img),
-                        Node {
-                            width: Val::Px(256.0),
-                            height: Val::Px(256.0),
-                            ..default()
-                        },
-                    ));
-                }
-            }
-            commands.spawn((
-                ChildOf(box_ent),
-                Text::new(format!(
-                    "DYNADYNE 8200  -  LOADING ARENA {}",
-                    lvl.to_ascii_uppercase()
-                )),
-                TextFont {
-                    font_size: FontSize::Px(18.0),
-                    ..default()
-                },
-                TextColor(C_AMBER),
-            ));
-            let bar_frame = commands
-                .spawn((
-                    ChildOf(box_ent),
-                    BackgroundColor(Color::srgba(0.05, 0.08, 0.12, 0.95)),
-                    BorderColor::all(C_AMBER),
-                    Node {
-                        width: Val::Px(420.0),
-                        height: Val::Px(18.0),
-                        padding: UiRect::all(Val::Px(2.0)),
-                        border: UiRect::all(Val::Px(1.5)),
-                        ..default()
-                    },
-                ))
-                .id();
-            if let Some(rb) = redbar {
-                commands.spawn((
-                    ChildOf(bar_frame),
-                    ImageNode {
-                        image: rb,
-                        color: Color::WHITE,
-                        image_mode: NodeImageMode::Stretch,
-                        ..default()
-                    },
-                    Node {
-                        width: Val::Percent(72.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                ));
-            }
-            commands.spawn((
-                ChildOf(box_ent),
-                Text::new("Streaming original 1999 terrain, vehicles, weapons, and HUD assets..."),
-                TextFont {
-                    font_size: FontSize::Px(12.0),
-                    ..default()
-                },
-                TextColor(C_MINT),
-            ));
-        }
+    if !shell.open || is_loading {
         return;
     }
 
     let chrome = ShellChromeSprites::resolve(&mut art, vfs.provider.as_ref(), &mut images);
 
-    if shell.has_launched_game {
-        render_pause_strip(&mut commands, content_entity, shell, &chrome);
-    }
-
-    let sub_bg_name = match shell.screen {
-        ShellScreen::Main => None,
-        ShellScreen::Trip | ShellScreen::Training => Some("stropbg1.rim"),
-        ShellScreen::InstantAction => Some("siaaibg2.rim"),
-        ShellScreen::Multiplayer | ShellScreen::HostMp => Some("smplbybg.rim"),
-        ShellScreen::Garage => Some("svcwbg01.rim"),
-        ShellScreen::Chassis | ShellScreen::Repaint => Some("sgvcrp01.rim"),
-        ShellScreen::Options => Some("sopwnbg1.rim"),
-        ShellScreen::LostFeatures => Some("siaaibg2.rim"),
-        ShellScreen::Credits => Some("socredit.rim"),
-        ShellScreen::MatchResult => Some("smplbybg.rim"),
-    };
-
-    let upper_bay = if let Some(rim_name) = sub_bg_name {
-        let rim = art
-            .ensure(rim_name, vfs.provider.as_ref(), &mut images)
-            .unwrap_or_default();
-        commands
-            .spawn((
-                ChildOf(content_entity),
-                ImageNode {
-                    image: rim,
-                    color: Color::WHITE,
-                    image_mode: NodeImageMode::Stretch,
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.03, 0.06, 0.10, 0.90)),
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    padding: UiRect::all(Val::Px(14.0)),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(7.0),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-            ))
-            .id()
-    } else {
-        commands
-            .spawn((
-                ChildOf(content_entity),
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(7.0),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-            ))
-            .id()
-    };
-
-    render_header(&mut commands, upper_bay, shell);
-
-    match shell.screen {
-        ShellScreen::Main => render_main_screen(
+    if vp.mobile {
+        render_mobile_shell(
             &mut commands,
-            upper_bay,
+            content_entity,
+            vp,
             shell,
             &catalog,
             &mut art,
             vfs.provider.as_ref(),
             &mut images,
-            &render_cfg,
-            &net,
-            &chrome,
-        ),
-        ShellScreen::Trip => render_trip_screen(&mut commands, upper_bay, &chrome),
-        ShellScreen::Training => render_training_screen(&mut commands, upper_bay, &chrome),
-        ShellScreen::InstantAction => {
-            render_instant_action_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
-        }
-        ShellScreen::Multiplayer => {
-            render_multiplayer_screen(&mut commands, upper_bay, shell, &net, &chrome);
-        }
-        ShellScreen::HostMp => {
-            render_host_mp_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
-        }
-        ShellScreen::Garage => render_garage_screen(
-            &mut commands,
-            upper_bay,
-            shell,
-            &catalog,
-            &mut art,
-            vfs.provider.as_ref(),
-            &mut images,
-            &chrome,
-        ),
-        ShellScreen::Chassis => render_chassis_screen(
-            &mut commands,
-            upper_bay,
-            shell,
-            &catalog,
-            &mut art,
-            vfs.provider.as_ref(),
-            &mut images,
-            &chrome,
-        ),
-        ShellScreen::Repaint => {
-            render_repaint_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
-        }
-        ShellScreen::LostFeatures => {
-            render_lost_features_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
-        }
-        ShellScreen::Options => render_options_screen(
-            &mut commands,
-            upper_bay,
-            shell,
             &render_cfg,
             hud_opts.as_deref(),
             mirror.as_deref(),
             lens_flare.as_deref(),
             audio_bank.as_deref(),
+            &net,
             &chrome,
-        ),
-        ShellScreen::Credits => render_credits_screen(&mut commands, upper_bay),
-        ShellScreen::MatchResult => {
-            render_match_result_screen(&mut commands, upper_bay, shell, &chrome);
+        );
+        return;
+    }
+
+    // Desktop / tablet: exact 800x600 * 1.2 = 960x720 DynaDyne 8200 retail layout.
+    match shell.screen {
+        ShellScreen::Main => {
+            render_main_screen(
+                &mut commands,
+                content_entity,
+                shell,
+                &catalog,
+                &mut art,
+                vfs.provider.as_ref(),
+                &mut images,
+                &render_cfg,
+                &net,
+                &chrome,
+            );
+        }
+        ShellScreen::Garage => {
+            render_garage_screen(
+                &mut commands,
+                content_entity,
+                shell,
+                &catalog,
+                &mut art,
+                vfs.provider.as_ref(),
+                &mut images,
+                &chrome,
+            );
+        }
+        _ => {
+            let sub_bg_name = match shell.screen {
+                ShellScreen::Trip | ShellScreen::Training => Some("stropbg1.rim"),
+                ShellScreen::InstantAction => Some("siaaibg2.rim"),
+                ShellScreen::Multiplayer | ShellScreen::HostMp | ShellScreen::MatchResult => {
+                    Some("smplbybg.rim")
+                }
+                ShellScreen::Chassis | ShellScreen::Repaint => Some("sgvcrp01.rim"),
+                ShellScreen::Options => Some("sopwnbg1.rim"),
+                ShellScreen::LostFeatures | ShellScreen::Open82Extras => Some("siaaibg2.rim"),
+                ShellScreen::Credits => Some("socredit.rim"),
+                ShellScreen::Main | ShellScreen::Garage => None,
+            };
+
+            let upper_bay = if let Some(rim_name) = sub_bg_name {
+                let rim = art
+                    .ensure(rim_name, vfs.provider.as_ref(), &mut images)
+                    .unwrap_or_default();
+                commands
+                    .spawn((
+                        ChildOf(content_entity),
+                        ImageNode {
+                            image: rim,
+                            color: Color::WHITE,
+                            image_mode: NodeImageMode::Stretch,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.03, 0.06, 0.10, 0.92)),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(18.0),
+                            right: Val::Px(18.0),
+                            top: Val::Px(14.0),
+                            bottom: Val::Px(112.0),
+                            padding: UiRect::all(Val::Px(14.0)),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(7.0),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                    ))
+                    .id()
+            } else {
+                commands
+                    .spawn((
+                        ChildOf(content_entity),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(18.0),
+                            right: Val::Px(18.0),
+                            top: Val::Px(14.0),
+                            bottom: Val::Px(112.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(7.0),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                    ))
+                    .id()
+            };
+
+            render_header(&mut commands, upper_bay, shell);
+
+            match shell.screen {
+                ShellScreen::Trip => render_trip_screen(&mut commands, upper_bay, &chrome),
+                ShellScreen::Training => render_training_screen(&mut commands, upper_bay, &chrome),
+                ShellScreen::InstantAction => {
+                    render_instant_action_screen(
+                        &mut commands,
+                        upper_bay,
+                        shell,
+                        &catalog,
+                        &chrome,
+                    );
+                }
+                ShellScreen::Multiplayer => {
+                    render_multiplayer_screen(&mut commands, upper_bay, shell, &net, &chrome);
+                }
+                ShellScreen::HostMp => {
+                    render_host_mp_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
+                }
+                ShellScreen::Chassis => render_chassis_screen(
+                    &mut commands,
+                    upper_bay,
+                    shell,
+                    &catalog,
+                    &mut art,
+                    vfs.provider.as_ref(),
+                    &mut images,
+                    &chrome,
+                ),
+                ShellScreen::Repaint => {
+                    render_repaint_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
+                }
+                ShellScreen::LostFeatures => {
+                    render_lost_features_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
+                }
+                ShellScreen::Open82Extras => {
+                    render_open82_extras_screen(
+                        &mut commands,
+                        upper_bay,
+                        shell,
+                        &catalog,
+                        &mut art,
+                        vfs.provider.as_ref(),
+                        &mut images,
+                        &render_cfg,
+                        &chrome,
+                    );
+                }
+                ShellScreen::Options => render_options_screen(
+                    &mut commands,
+                    upper_bay,
+                    shell,
+                    &render_cfg,
+                    hud_opts.as_deref(),
+                    mirror.as_deref(),
+                    lens_flare.as_deref(),
+                    audio_bank.as_deref(),
+                    &chrome,
+                ),
+                ShellScreen::Credits => render_credits_screen(&mut commands, upper_bay),
+                ShellScreen::MatchResult => {
+                    render_match_result_screen(&mut commands, upper_bay, shell, &chrome);
+                }
+                ShellScreen::Main | ShellScreen::Garage => {}
+            }
         }
     }
 
-    if let Some(msg) = &shell.status_message {
+    if shell.has_launched_game {
+        render_pause_strip(&mut commands, content_entity, shell, &chrome);
+    }
+
+    if let Some(err) = &shell.loading_error {
         commands.spawn((
-            ChildOf(upper_bay),
+            ChildOf(content_entity),
+            BackgroundColor(Color::srgba(0.18, 0.02, 0.02, 0.95)),
+            BorderColor::all(C_RED),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(24.0),
+                right: Val::Px(24.0),
+                bottom: Val::Px(114.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                border: UiRect::all(Val::Px(1.5)),
+                ..default()
+            },
+            children![(
+                Text::new(format!("Load error: {err}")),
+                TextFont {
+                    font_size: FontSize::Px(11.5),
+                    ..default()
+                },
+                TextColor(C_RED),
+            )],
+        ));
+    } else if let Some(msg) = &shell.status_message {
+        commands.spawn((
+            ChildOf(content_entity),
             BackgroundColor(Color::srgba(0.02, 0.08, 0.04, 0.94)),
             BorderColor::all(C_MINT),
             Node {
-                width: Val::Percent(100.0),
+                position_type: PositionType::Absolute,
+                left: Val::Px(24.0),
+                right: Val::Px(24.0),
+                bottom: Val::Px(114.0),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.0)),
-                margin: UiRect::top(Val::Auto),
                 ..default()
             },
             children![(
@@ -735,35 +1007,8 @@ pub fn rebuild_shell_ui_system(
     render_bottom_hardware_keys(&mut commands, content_entity, shell, &chrome);
 }
 
-fn render_bottom_hardware_keys(
-    commands: &mut Commands,
-    parent: Entity,
-    shell: &ShellState,
-    chrome: &ShellChromeSprites,
-) {
-    let row = commands
-        .spawn((
-            ChildOf(parent),
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Px(74.0),
-                padding: UiRect {
-                    left: Val::Percent(27.5),
-                    right: Val::Percent(11.5),
-                    top: Val::Px(4.0),
-                    bottom: Val::Px(2.0),
-                },
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::FlexEnd,
-                column_gap: Val::Px(14.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    type KeySlot = (&'static str, ShellAction);
-    let [k1, k2, k3, k4]: [KeySlot; 4] = match shell.screen {
+fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
+    match shell.screen {
         ShellScreen::Main => [
             (
                 if shell.has_launched_game {
@@ -775,10 +1020,7 @@ fn render_bottom_hardware_keys(
             ),
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
             ("MULTIPLAYER", ShellAction::Nav(ShellScreen::Multiplayer)),
-            (
-                "INSTANT ACTION",
-                ShellAction::Nav(ShellScreen::InstantAction),
-            ),
+            ("OPEN82 / LOST", ShellAction::Nav(ShellScreen::Open82Extras)),
         ],
         ShellScreen::InstantAction => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
@@ -810,6 +1052,19 @@ fn render_bottom_hardware_keys(
             ("CHASSIS", ShellAction::Nav(ShellScreen::Chassis)),
             ("EQUIP & DRIVE", ShellAction::GarageEquipAndDrive),
         ],
+        ShellScreen::Open82Extras => [
+            ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
+            ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
+            ("LOST VAULT", ShellAction::Nav(ShellScreen::LostFeatures)),
+            (
+                if shell.has_launched_game {
+                    "RESUME"
+                } else {
+                    "QUICK DRIVE"
+                },
+                ShellAction::ResumeOrQuickDrive,
+            ),
+        ],
         _ => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
@@ -823,46 +1078,69 @@ fn render_bottom_hardware_keys(
                 ShellAction::ResumeOrQuickDrive,
             ),
         ],
-    };
-
-    spawn_hardware_key(commands, row, k1.0, k1.1, KeyColor::Red, chrome);
-    spawn_hardware_key(commands, row, k2.0, k2.1, KeyColor::Orange, chrome);
-    spawn_hardware_key(commands, row, k3.0, k3.1, KeyColor::Blue, chrome);
-    spawn_hardware_key(commands, row, k4.0, k4.1, KeyColor::Green, chrome);
+    }
 }
 
-fn spawn_hardware_key(
+/// Retail i82.ldl bottom hardware keys (104x67 at y=527; 112x16 metal-slot labels at y=512).
+fn render_bottom_hardware_keys(
     commands: &mut Commands,
     parent: Entity,
-    label: &str,
-    action: ShellAction,
-    color: KeyColor,
+    shell: &ShellState,
     chrome: &ShellChromeSprites,
 ) {
-    let (normal, hover, pressed) = match color {
-        KeyColor::Red => (
-            chrome.key_red_normal.clone(),
-            chrome.key_red_hover.clone(),
-            chrome.key_red_pressed.clone(),
-        ),
-        KeyColor::Orange => (
-            chrome.key_orange_normal.clone(),
-            chrome.key_orange_hover.clone(),
-            chrome.key_orange_pressed.clone(),
-        ),
-        KeyColor::Blue => (
-            chrome.key_blue_normal.clone(),
-            chrome.key_blue_hover.clone(),
-            chrome.key_blue_pressed.clone(),
-        ),
-        KeyColor::Green => (
-            chrome.key_green_normal.clone(),
-            chrome.key_green_hover.clone(),
-            chrome.key_green_pressed.clone(),
-        ),
-    };
-    let key = commands
-        .spawn((
+    let [k1, k2, k3, k4] = bottom_key_slots(shell);
+    let specs: [(&str, ShellAction, KeyColor, f32, f32); 4] = [
+        (k1.0, k1.1, KeyColor::Red, 214.0, 217.0),
+        (k2.0, k2.1, KeyColor::Orange, 334.0, 336.0),
+        (k3.0, k3.1, KeyColor::Blue, 452.0, 454.0),
+        (k4.0, k4.1, KeyColor::Green, 572.0, 573.0),
+    ];
+
+    for (label, action, color, key_x, lbl_x) in specs {
+        commands.spawn((
+            ChildOf(parent),
+            Node {
+                position_type: PositionType::Absolute,
+                left: lx(lbl_x - 4.0),
+                top: lx(510.0),
+                width: lx(112.0),
+                height: lx(16.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            children![(
+                Text::new(label.to_string()),
+                TextFont {
+                    font_size: FontSize::Px(11.0),
+                    ..default()
+                },
+                TextColor(C_RETAIL_LABEL),
+            )],
+        ));
+        let (normal, hover, pressed) = match color {
+            KeyColor::Red => (
+                chrome.key_red_normal.clone(),
+                chrome.key_red_hover.clone(),
+                chrome.key_red_pressed.clone(),
+            ),
+            KeyColor::Orange => (
+                chrome.key_orange_normal.clone(),
+                chrome.key_orange_hover.clone(),
+                chrome.key_orange_pressed.clone(),
+            ),
+            KeyColor::Blue => (
+                chrome.key_blue_normal.clone(),
+                chrome.key_blue_hover.clone(),
+                chrome.key_blue_pressed.clone(),
+            ),
+            KeyColor::Green => (
+                chrome.key_green_normal.clone(),
+                chrome.key_green_hover.clone(),
+                chrome.key_green_pressed.clone(),
+            ),
+        };
+        commands.spawn((
             ChildOf(parent),
             action,
             ShellSpriteButton {
@@ -877,31 +1155,15 @@ fn spawn_hardware_key(
                 ..default()
             },
             Node {
-                flex_grow: 1.0,
-                height: Val::Px(64.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
+                position_type: PositionType::Absolute,
+                left: lx(key_x),
+                top: lx(527.0),
+                width: lx(104.0),
+                height: lx(67.0),
                 ..default()
             },
-        ))
-        .id();
-    commands.spawn((
-        ChildOf(key),
-        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
-        Node {
-            padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
-            margin: UiRect::bottom(Val::Px(8.0)),
-            ..default()
-        },
-        children![(
-            Text::new(label.to_string()),
-            TextFont {
-                font_size: FontSize::Px(10.5),
-                ..default()
-            },
-            TextColor(Color::WHITE),
-        )],
-    ));
+        ));
+    }
 }
 
 fn render_pause_strip(
@@ -913,12 +1175,15 @@ fn render_pause_strip(
     let bar = commands
         .spawn((
             ChildOf(parent),
-            BackgroundColor(Color::srgba(0.05, 0.08, 0.12, 0.96)),
+            BackgroundColor(Color::srgba(0.04, 0.07, 0.11, 0.94)),
             BorderColor::all(Color::srgb(0.32, 0.48, 0.62)),
             Node {
-                width: Val::Percent(100.0),
+                position_type: PositionType::Absolute,
+                left: Val::Px(14.0),
+                right: Val::Px(14.0),
+                top: Val::Px(6.0),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
-                border: UiRect::bottom(Val::Px(1.5)),
+                border: UiRect::all(Val::Px(1.5)),
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
@@ -930,7 +1195,7 @@ fn render_pause_strip(
     commands.spawn((
         ChildOf(bar),
         Text::new(format!(
-            "MISSION PAUSED  |  {} ({})",
+            "PAUSED  |  {} ({})",
             shell.active_level.to_ascii_uppercase(),
             shell.active_mode.label()
         )),
@@ -953,7 +1218,7 @@ fn render_pause_strip(
     spawn_small_btn(
         commands,
         btns,
-        "Return To Game",
+        "Return",
         ShellAction::ResumeOrQuickDrive,
         C_MINT,
         chrome,
@@ -1007,10 +1272,11 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         ShellScreen::InstantAction => "INSTANT ACTION  -  ARENA & MODE SETUP",
         ShellScreen::Multiplayer => "MULTIPLAYER  -  V-NET ROOMS",
         ShellScreen::HostMp => "HOST MULTIPLAYER GAME",
-        ShellScreen::Garage => "CUSTOMIZE CAR  -  TETRIS GARAGE",
+        ShellScreen::Garage => "VEHICLE CUSTOMIZATION",
         ShellScreen::Chassis => "PURCHASE CHASSIS SHOWROOM",
         ShellScreen::Repaint => "VEHICLE PAINT SHOP",
         ShellScreen::LostFeatures => "LOST FEATURES VAULT",
+        ShellScreen::Open82Extras => "OPEN82 EXTRAS  -  GARAGE / MODS / LOST VAULT",
         ShellScreen::Options => "OPTIONS  -  GRAPHICS / AUDIO / 42 KEYS",
         ShellScreen::Credits => "INTERSTATE '82  -  CREDITS",
         ShellScreen::MatchResult => "DEBRIEFING  -  MISSION & MATCH RESULTS",
@@ -1031,7 +1297,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
     } else if shell.has_launched_game {
         "ESC: RETURN TO GAME"
     } else {
-        "SELECT A GAME MODE TO LAUNCH"
+        "DYNADYNE 8200"
     };
     commands.spawn((
         ChildOf(header),
@@ -1044,332 +1310,135 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
     ));
 }
 
+/// Retail 1999 Main Menu (`i82.ldl` 800x600 * 1.2):
+/// - `smanstu2.rim` right gauge panel at (436, 0) 302x485, unobstructed
+/// - `smannwn.rim` left button bay at (108, 55) 250x437
+/// - 8x `smannn11/12/13.rim` buttons (161x42) at x=150, y=106 + 43*i
 #[allow(clippy::too_many_arguments)]
 fn render_main_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
-    catalog: &ShellCatalogRes,
+    _catalog: &ShellCatalogRes,
     art: &mut ShellArtCache,
     vfs: &dyn i82_vfs::VfsProvider,
     images: &mut Assets<Image>,
-    render_cfg: &I82RenderConfig,
-    net: &ShellNetClient,
+    _render_cfg: &I82RenderConfig,
+    _net: &ShellNetClient,
     chrome: &ShellChromeSprites,
 ) {
-    let body = commands
-        .spawn((
+    if let Some(dash) = art.ensure("smanstu2.rim", vfs, images) {
+        commands.spawn((
             ChildOf(parent),
-            Node {
-                width: Val::Percent(100.0),
-                flex_grow: 1.0,
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(12.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    let bay_bg = art.ensure("smannwn.rim", vfs, images).unwrap_or_default();
-    let left = commands
-        .spawn((
-            ChildOf(body),
             ImageNode {
-                image: bay_bg,
+                image: dash,
                 color: Color::WHITE,
                 image_mode: NodeImageMode::Stretch,
                 ..default()
             },
             Node {
-                width: Val::Percent(47.0),
-                padding: UiRect {
-                    left: Val::Px(18.0),
-                    right: Val::Px(18.0),
-                    top: Val::Px(16.0),
-                    bottom: Val::Px(16.0),
-                },
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(5.0),
+                position_type: PositionType::Absolute,
+                left: lx(436.0),
+                top: lx(0.0),
+                width: lx(302.0),
+                height: lx(485.0),
                 ..default()
             },
-        ))
-        .id();
+        ));
+    }
 
-    spawn_push_btn(
-        commands,
-        left,
-        "New Trip",
-        "17 MISSIONS",
-        ShellAction::LaunchTrip("t01"),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        "Load Trip",
-        "ALL MISSIONS",
-        ShellAction::Nav(ShellScreen::Trip),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        "Training",
-        "TAPE 1 & 2",
-        ShellAction::Nav(ShellScreen::Training),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        "Instant Action",
-        "34 MAPS",
-        ShellAction::Nav(ShellScreen::InstantAction),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        "Multiplayer",
-        if net.ws_connected { "IN ROOM" } else { "V-NET" },
-        ShellAction::Nav(ShellScreen::Multiplayer),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        "Options",
-        GraphicsPreset::from_config(render_cfg).short_label(),
-        ShellAction::Nav(ShellScreen::Options),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        "Credits",
-        "1999",
-        ShellAction::Nav(ShellScreen::Credits),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        left,
-        if shell.has_launched_game {
-            "Return To Game"
-        } else {
-            "Exit / Drive"
-        },
-        "ESC",
-        ShellAction::ResumeOrQuickDrive,
-        chrome,
-    );
-    #[cfg(not(target_arch = "wasm32"))]
-    spawn_push_btn(
-        commands,
-        left,
-        "Quit",
-        "DESKTOP",
-        ShellAction::QuitApp,
-        chrome,
-    );
-
-    let dash_bg = art.ensure("smanstu2.rim", vfs, images).unwrap_or_default();
-    let right = commands
-        .spawn((
-            ChildOf(body),
+    if let Some(bay) = art.ensure("smannwn.rim", vfs, images) {
+        commands.spawn((
+            ChildOf(parent),
             ImageNode {
-                image: dash_bg,
+                image: bay,
                 color: Color::WHITE,
                 image_mode: NodeImageMode::Stretch,
                 ..default()
             },
             Node {
-                width: Val::Percent(53.0),
-                padding: UiRect::all(Val::Px(14.0)),
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::SpaceBetween,
-                row_gap: Val::Px(8.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    let car = shell.current_vehicle(catalog);
-    let snap = art
-        .ensure(&car.snap_file, vfs, images)
-        .or_else(|| art.ensure("litsnap.rim", vfs, images));
-    let hero = commands
-        .spawn((
-            ChildOf(right),
-            BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.94)),
-            BorderColor::all(C_CRT_BORDER),
-            Node {
-                width: Val::Percent(100.0),
-                padding: UiRect::all(Val::Px(10.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(10.0),
-                align_items: AlignItems::Center,
-                ..default()
-            },
-        ))
-        .id();
-    if let Some(h) = snap {
-        commands.spawn((
-            ChildOf(hero),
-            ImageNode::new(h),
-            Node {
-                width: Val::Px(156.0),
-                height: Val::Px(118.0),
+                position_type: PositionType::Absolute,
+                left: lx(108.0),
+                top: lx(55.0),
+                width: lx(250.0),
+                height: lx(437.0),
                 ..default()
             },
         ));
     }
-    let meta = commands
-        .spawn((
-            ChildOf(hero),
-            Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(3.0),
-                flex_grow: 1.0,
-                ..default()
-            },
-        ))
-        .id();
-    let totals = shell.garage.compute_totals(&car, &catalog.garage);
-    for (txt, sz, col) in [
-        (car.name.clone(), 13.5, C_PHOSPHOR),
-        (
-            format!("{} | {} HP | {} Armor", car.class, totals.hp, totals.armor),
-            11.0,
-            C_MINT,
-        ),
-        (
-            format!(
-                "${} | {} mounted parts",
-                totals.cost,
-                shell.garage.placements.len()
-            ),
-            11.0,
-            C_AMBER,
-        ),
-        (format!("Driver: {}", shell.player_name), 10.5, C_DIM),
-    ] {
-        commands.spawn((
-            ChildOf(meta),
-            Text::new(txt),
-            TextFont {
-                font_size: FontSize::Px(sz),
-                ..default()
-            },
-            TextColor(col),
-        ));
-    }
 
-    let qgrid = commands
-        .spawn((
-            ChildOf(right),
-            Node {
-                width: Val::Percent(100.0),
-                display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
-                row_gap: Val::Px(6.0),
-                column_gap: Val::Px(8.0),
-                ..default()
-            },
-        ))
-        .id();
-    spawn_push_btn(
-        commands,
-        qgrid,
-        "Customize Car",
-        "",
-        ShellAction::Nav(ShellScreen::Garage),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        qgrid,
-        "Purchase Chassis",
-        "",
-        ShellAction::Nav(ShellScreen::Chassis),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        qgrid,
-        "Paint Shop",
-        "",
-        ShellAction::Nav(ShellScreen::Repaint),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        qgrid,
-        "Lost Features",
-        if shell.lost_features { "ON" } else { "" },
-        ShellAction::Nav(ShellScreen::LostFeatures),
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        qgrid,
-        "Local Dir / Mods",
-        "",
-        ShellAction::PickLocalFolder,
-        chrome,
-    );
-    spawn_push_btn(
-        commands,
-        qgrid,
-        "Load Custom .MSA",
-        "",
-        ShellAction::PickCustomMap,
-        chrome,
-    );
-
-    let foot = commands
-        .spawn((
-            ChildOf(right),
-            BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.92)),
-            BorderColor::all(C_CRT_BORDER),
-            Node {
-                width: Val::Percent(100.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(3.0),
-                ..default()
-            },
-        ))
-        .id();
-    let rt = if render_cfg.pathtracer {
-        "Hardware Path Tracer ACTIVE"
-    } else if render_cfg.hardware_raytracing {
-        "Hardware Ray Tracing (ReSTIR) ACTIVE"
-    } else if cfg!(target_arch = "wasm32") {
-        "Open82 WebGL2 - Unified Rust DynaDyne 8200"
+    let exit_action = if cfg!(target_arch = "wasm32") || shell.has_launched_game {
+        ShellAction::ResumeOrQuickDrive
     } else {
-        "Open82 Native Desktop - Unified Rust DynaDyne 8200"
+        ShellAction::QuitApp
     };
-    commands.spawn((
-        ChildOf(foot),
-        Text::new(rt),
-        TextFont {
-            font_size: FontSize::Px(10.5),
-            ..default()
-        },
-        TextColor(C_MINT),
-    ));
-    commands.spawn((
-        ChildOf(foot),
-        Text::new("WASD Drive | Space Fire | E Special | Tab Weapon | X Exit Car | ESC Menu"),
-        TextFont {
-            font_size: FontSize::Px(10.0),
-            ..default()
-        },
-        TextColor(C_DIM),
-    ));
+    let exit_label = if shell.has_launched_game {
+        "RETURN"
+    } else if cfg!(target_arch = "wasm32") {
+        "DRIVE"
+    } else {
+        "EXIT"
+    };
+
+    let buttons: [(&str, ShellAction); 8] = [
+        ("NEW TRIP", ShellAction::LaunchTrip("t01")),
+        ("LOAD TRIP", ShellAction::Nav(ShellScreen::Trip)),
+        ("TRAINING", ShellAction::Nav(ShellScreen::Training)),
+        (
+            "INSTANT ACTION",
+            ShellAction::Nav(ShellScreen::InstantAction),
+        ),
+        ("MULTIPLAYER", ShellAction::Nav(ShellScreen::Multiplayer)),
+        ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
+        ("CREDITS", ShellAction::Nav(ShellScreen::Credits)),
+        (exit_label, exit_action),
+    ];
+
+    for (i, (label, action)) in buttons.into_iter().enumerate() {
+        let y = 106.0 + (i as f32) * 43.0;
+        let btn = commands
+            .spawn((
+                ChildOf(parent),
+                action,
+                ShellSpriteButton {
+                    normal: chrome.push_normal.clone(),
+                    hover: chrome.push_hover.clone(),
+                    pressed: chrome.push_pressed.clone(),
+                },
+                ImageNode {
+                    image: chrome.push_normal.clone(),
+                    color: Color::WHITE,
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: lx(150.0),
+                    top: lx(y),
+                    width: lx(161.0),
+                    height: lx(42.0),
+                    padding: UiRect {
+                        left: lx(28.0),
+                        right: lx(8.0),
+                        top: Val::Px(0.0),
+                        bottom: Val::Px(0.0),
+                    },
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(btn),
+            Text::new(label.to_string()),
+            TextFont {
+                font_size: FontSize::Px(13.0),
+                ..default()
+            },
+            TextColor(C_RETAIL_LABEL),
+        ));
+    }
 }
 
 fn render_trip_screen(commands: &mut Commands, parent: Entity, chrome: &ShellChromeSprites) {
@@ -2186,6 +2255,7 @@ fn render_host_mp_screen(
     );
 }
 
+/// Retail 1999 Vehicle Customization (`svcwbg01.rim` + `svcwcr01/04.rim` + all bays + `svcwbg02/03.rim`).
 #[allow(clippy::too_many_arguments)]
 fn render_garage_screen(
     commands: &mut Commands,
@@ -2198,146 +2268,537 @@ fn render_garage_screen(
     chrome: &ShellChromeSprites,
 ) {
     let car = shell.current_vehicle(catalog);
-    let totals = shell.garage.compute_totals(&car, &catalog.garage);
-    let grid = grid_for_vehicle(&catalog.garage, &car);
-    let spaces = grid.map(|g| g.spaces).unwrap_or_default();
-    let active_idx = shell
+    let totals = shell
         .garage
-        .active_space_idx
-        .min(spaces.len().saturating_sub(1));
+        .compute_totals(&car, &catalog.garage, shell.lost_features);
+    let grid = grid_for_vehicle(&catalog.garage, &car);
+    let spaces = grid.as_ref().map(|g| g.spaces.clone()).unwrap_or_default();
+    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
 
-    let split = commands
-        .spawn((
+    // 1) Main left/center panel (`svcwbg01.rim`: 0,0, 561x504)
+    if let Some(bg1) = art.ensure("svcwbg01.rim", vfs, images) {
+        commands.spawn((
             ChildOf(parent),
-            Node {
-                width: Val::Percent(100.0),
-                flex_grow: 1.0,
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(10.0),
+            ImageNode {
+                image: bg1,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
                 ..default()
             },
-        ))
-        .id();
-
-    let left = commands
-        .spawn((
-            ChildOf(split),
-            BackgroundColor(C_CRT_BG),
-            BorderColor::all(C_CRT_BORDER),
             Node {
-                width: Val::Percent(52.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
+                position_type: PositionType::Absolute,
+                left: lx(0.0),
+                top: lx(0.0),
+                width: lx(561.0),
+                height: lx(504.0),
                 ..default()
             },
-        ))
-        .id();
-
-    commands.spawn((
-        ChildOf(left),
-        Text::new(format!(
-            "{} | ${} | {} HP | {} Armor | {} lb",
-            car.name, totals.cost, totals.hp, totals.armor, totals.weight
-        )),
-        TextFont {
-            font_size: FontSize::Px(11.5),
-            ..default()
-        },
-        TextColor(C_MINT),
-    ));
-
-    let tabs = commands
-        .spawn((
-            ChildOf(left),
-            Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: Val::Px(4.0),
-                row_gap: Val::Px(4.0),
-                ..default()
-            },
-        ))
-        .id();
-    for (i, sp) in spaces.iter().enumerate() {
-        spawn_small_btn(
-            commands,
-            tabs,
-            &sp.name,
-            ShellAction::GarageSelectSpace(i),
-            if i == active_idx { C_AMBER } else { C_PHOSPHOR },
-            chrome,
-        );
+        ));
     }
 
-    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
-    if let Some(sp) = spaces.get(active_idx) {
-        let plate_img = art
-            .ensure(grid_plate_rim(&car, sp), vfs, images)
-            .unwrap_or_default();
-        let occ = cell_occupant_map(&shell.garage.placements, &sp.name, &all_weapons);
-        let cell_w = 40.0f32;
-        let cell_h = 30.0f32;
-        let gap = 3.0f32;
-        let pad = 8.0f32;
-        let board = commands
+    // Retail title ("VEHICLE CUSTOMIZATION" at 190, 44)
+    commands.spawn((
+        ChildOf(parent),
+        Node {
+            position_type: PositionType::Absolute,
+            left: lx(190.0),
+            top: lx(41.0),
+            width: lx(320.0),
+            height: lx(22.0),
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        children![(
+            Text::new("VEHICLE CUSTOMIZATION"),
+            TextFont {
+                font_size: FontSize::Px(15.0),
+                ..default()
+            },
+            TextColor(C_RETAIL_LABEL),
+        )],
+    ));
+
+    // 2) Four vertical Parts Catalog tabs along left edge of list
+    let tab_specs: [(u8, &str, f32); 4] = [
+        (0, "Weapons", 100.0),
+        (1, "Specials", 164.0),
+        (2, "Shields", 228.0),
+        (3, "Internal", 292.0),
+    ];
+    for (idx, lbl, y) in tab_specs {
+        let active = shell.garage.part_filter == idx;
+        let btn = commands
             .spawn((
-                ChildOf(left),
+                ChildOf(parent),
+                ShellAction::GarageSetPartFilter(idx),
+                ShellSpriteButton {
+                    normal: if active {
+                        chrome.small_hover.clone()
+                    } else {
+                        chrome.small_normal.clone()
+                    },
+                    hover: chrome.small_hover.clone(),
+                    pressed: chrome.small_pressed.clone(),
+                },
                 ImageNode {
-                    image: plate_img,
+                    image: if active {
+                        chrome.small_hover.clone()
+                    } else {
+                        chrome.small_normal.clone()
+                    },
                     color: Color::WHITE,
                     image_mode: NodeImageMode::Stretch,
                     ..default()
                 },
                 Node {
-                    position_type: PositionType::Relative,
-                    padding: UiRect::all(Val::Px(pad)),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(gap),
-                    align_self: AlignSelf::Start,
+                    position_type: PositionType::Absolute,
+                    left: lx(56.0),
+                    top: lx(y),
+                    width: lx(88.0),
+                    height: lx(54.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
                     ..default()
                 },
             ))
             .id();
-        for y in 0..sp.height.min(7) {
+        commands.spawn((
+            ChildOf(btn),
+            Text::new(lbl),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(if active {
+                C_RETAIL_GREEN
+            } else {
+                C_RETAIL_LABEL
+            }),
+        ));
+    }
+
+    // 3) Parts list box (`svcwlb01.rim`: x=148, y=68, 210x409)
+    let list_bg = art.ensure("svcwlb01.rim", vfs, images).unwrap_or_default();
+    let list_box = commands
+        .spawn((
+            ChildOf(parent),
+            ImageNode {
+                image: list_bg,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                left: lx(148.0),
+                top: lx(68.0),
+                width: lx(212.0),
+                height: lx(409.0),
+                padding: UiRect {
+                    left: Val::Px(8.0),
+                    right: Val::Px(14.0),
+                    top: Val::Px(8.0),
+                    bottom: Val::Px(8.0),
+                },
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(5.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    if shell.garage.part_filter == 3 {
+        fn tier_lbl(list: &[i82_sim::catalog::UpgradeTierInfo], idx: u32) -> String {
+            list.get(idx as usize)
+                .map(|t| format!("{} (${})", t.name, t.cost))
+                .unwrap_or_else(|| "Stock".to_string())
+        }
+        commands.spawn((
+            ChildOf(list_box),
+            Text::new("INTERNAL COMPONENTS"),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+        for (lbl, val, slot) in [
+            (
+                "ENGINE",
+                tier_lbl(&catalog.garage.engine_tiers, shell.garage.engine),
+                0u8,
+            ),
+            (
+                "TRANS",
+                tier_lbl(
+                    &catalog.garage.transmission_tiers,
+                    shell.garage.transmission,
+                ),
+                1,
+            ),
+            (
+                "SUSP",
+                tier_lbl(&catalog.garage.suspension_tiers, shell.garage.suspension),
+                2,
+            ),
+            (
+                "BRAKES",
+                tier_lbl(&catalog.garage.brakes_tiers, shell.garage.brakes),
+                3,
+            ),
+        ] {
             let row = commands
                 .spawn((
-                    ChildOf(board),
+                    ChildOf(list_box),
+                    BackgroundColor(Color::srgba(0.02, 0.05, 0.07, 0.88)),
+                    BorderColor::all(C_CRT_BORDER),
                     Node {
-                        flex_direction: FlexDirection::Row,
-                        column_gap: Val::Px(gap),
+                        width: Val::Percent(100.0),
+                        padding: UiRect::all(Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(4.0),
                         ..default()
                     },
                 ))
                 .id();
-            for x in 0..sp.width.min(7) {
-                let usable = cell_usable(sp, x, y);
-                let occupant = occ.get(&(x, y)).copied();
-                let (bg, border) = if !usable {
-                    (
-                        Color::srgba(0.03, 0.03, 0.05, 0.30),
-                        Color::srgba(0.2, 0.2, 0.2, 0.25),
-                    )
-                } else if occupant.is_some() {
-                    (Color::srgba(0.62, 0.34, 0.08, 0.62), C_AMBER)
-                } else {
-                    (Color::srgba(0.05, 0.20, 0.14, 0.42), C_MINT)
-                };
+            commands.spawn((
+                ChildOf(row),
+                Text::new(format!("{lbl}: {val}")),
+                TextFont {
+                    font_size: FontSize::Px(11.0),
+                    ..default()
+                },
+                TextColor(C_RETAIL_GREEN),
+            ));
+            let ctrls = commands
+                .spawn((
+                    ChildOf(row),
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(6.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            spawn_small_btn(
+                commands,
+                ctrls,
+                "< Downgrade",
+                ShellAction::GarageCycleUpgrade(slot, -1),
+                C_PHOSPHOR,
+                chrome,
+            );
+            spawn_small_btn(
+                commands,
+                ctrls,
+                "Upgrade >",
+                ShellAction::GarageCycleUpgrade(slot, 1),
+                C_AMBER,
+                chrome,
+            );
+        }
+    } else {
+        let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter))
+            .collect();
+        let per_page = 6usize;
+        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        let page = shell.garage.part_page.min(total_pages - 1);
+
+        for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
+            let selected = shell.garage.selected_part_idx == *orig_idx;
+            let row = commands
+                .spawn((
+                    ChildOf(list_box),
+                    ShellAction::GarageSelectPart(*orig_idx),
+                    BackgroundColor(if selected {
+                        Color::srgba(0.06, 0.24, 0.12, 0.92)
+                    } else {
+                        Color::srgba(0.02, 0.04, 0.07, 0.82)
+                    }),
+                    BorderColor::all(if selected {
+                        C_RETAIL_GREEN
+                    } else {
+                        Color::srgba(0.20, 0.34, 0.44, 0.55)
+                    }),
+                    Node {
+                        width: Val::Percent(100.0),
+                        height: Val::Px(64.0),
+                        padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
+                        border: UiRect::all(Val::Px(if selected { 1.5 } else { 1.0 })),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(6.0),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                ))
+                .id();
+            if let Some(icon) = art.ensure(&wp.sprite_file, vfs, images) {
+                let iw = (wp.width as f32 * 16.0).clamp(24.0, 52.0);
+                let ih = (wp.height as f32 * 16.0).clamp(24.0, 52.0);
                 commands.spawn((
                     ChildOf(row),
-                    ShellAction::GarageClickCell(x, y),
+                    ImageNode {
+                        image: icon,
+                        color: Color::WHITE,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        width: Val::Px(iw),
+                        height: Val::Px(ih),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                ));
+            }
+            let info = commands
+                .spawn((
+                    ChildOf(row),
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(2.0),
+                        flex_grow: 1.0,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                ))
+                .id();
+            commands.spawn((
+                ChildOf(info),
+                Text::new(wp.name.clone()),
+                TextFont {
+                    font_size: FontSize::Px(11.5),
+                    ..default()
+                },
+                TextColor(if selected { C_RETAIL_GREEN } else { C_PHOSPHOR }),
+            ));
+            commands.spawn((
+                ChildOf(info),
+                Text::new(format!(
+                    "${}  |  {} lb  |  {}x{}",
+                    wp.cost, wp.weight, wp.width, wp.height
+                )),
+                TextFont {
+                    font_size: FontSize::Px(10.0),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            ));
+            commands.spawn((
+                ChildOf(info),
+                Text::new(format!("Mount: {} | Ammo {}", wp.mount_point, wp.ammo)),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(C_DIM),
+            ));
+        }
+
+        let pager = commands
+            .spawn((
+                ChildOf(list_box),
+                Node {
+                    width: Val::Percent(100.0),
+                    margin: UiRect::top(Val::Auto),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(4.0),
+                    ..default()
+                },
+            ))
+            .id();
+        if total_pages > 1 {
+            spawn_small_btn(
+                commands,
+                pager,
+                "< Prev",
+                ShellAction::GaragePartPage(-1),
+                C_PHOSPHOR,
+                chrome,
+            );
+            commands.spawn((
+                ChildOf(pager),
+                Text::new(format!("{}/{total_pages}", page + 1)),
+                TextFont {
+                    font_size: FontSize::Px(10.5),
+                    ..default()
+                },
+                TextColor(C_RETAIL_LABEL),
+            ));
+            spawn_small_btn(
+                commands,
+                pager,
+                "Next >",
+                ShellAction::GaragePartPage(1),
+                C_PHOSPHOR,
+                chrome,
+            );
+        }
+    }
+
+    // Utility strip at bottom of list_box (always accessible)
+    let util_row = commands
+        .spawn((
+            ChildOf(list_box),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(4.0),
+                row_gap: Val::Px(3.0),
+                ..default()
+            },
+        ))
+        .id();
+    spawn_small_btn(
+        commands,
+        util_row,
+        "Auto-Fit",
+        ShellAction::GarageAutoPlaceSelected,
+        C_RETAIL_GREEN,
+        chrome,
+    );
+    spawn_small_btn(
+        commands,
+        util_row,
+        "Stock",
+        ShellAction::GarageRestoreStock,
+        C_AMBER,
+        chrome,
+    );
+    spawn_small_btn(
+        commands,
+        util_row,
+        "Save .VDF",
+        ShellAction::GarageSaveVdf,
+        C_PHOSPHOR,
+        chrome,
+    );
+
+    // 4) Car Blueprint Outline (`svcwcr01.rim` or `svcwcr04.rim` for Truck/Bus: x=366, y=68, 183x409)
+    let blueprint_name = grid
+        .as_ref()
+        .map(|g| {
+            let low = g.chassis_image.to_ascii_lowercase();
+            if low.contains("svcwcr04")
+                || car
+                    .silhouette_file
+                    .to_ascii_lowercase()
+                    .contains("svcwcr04")
+            {
+                "svcwcr04.rim"
+            } else {
+                "svcwcr01.rim"
+            }
+        })
+        .unwrap_or("svcwcr01.rim");
+    if let Some(bp_img) = art.ensure(blueprint_name, vfs, images) {
+        commands.spawn((
+            ChildOf(parent),
+            ImageNode {
+                image: bp_img,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                left: lx(366.0),
+                top: lx(68.0),
+                width: lx(183.0),
+                height: lx(409.0),
+                ..default()
+            },
+        ));
+    }
+
+    // 5) Render ALL bays simultaneously on top of the blueprint at exact retail .def coordinates!
+    // Cell size is retail 22px * 1.2 = 26.4px square.
+    let cell_px = 22.0 * LDL_SCALE;
+    let selected_wp = all_weapons.get(shell.garage.selected_part_idx);
+
+    for (bay_idx, sp) in spaces.iter().enumerate() {
+        let bx = sp.x as f32 * LDL_SCALE;
+        let by = sp.y as f32 * LDL_SCALE;
+        let bw = sp.width as f32 * cell_px;
+        let bh = sp.height as f32 * cell_px;
+        let plate_name = grid_plate_rim(&car, sp);
+        let bay_accepts = selected_wp.is_some_and(|w| part_allowed_in_space(w, sp));
+
+        if let Some(plate_img) = art.ensure(&plate_name, vfs, images) {
+            commands.spawn((
+                ChildOf(parent),
+                ImageNode {
+                    image: plate_img,
+                    color: if bay_accepts {
+                        Color::WHITE
+                    } else {
+                        Color::srgb(0.72, 0.76, 0.80)
+                    },
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(bx),
+                    top: Val::Px(by),
+                    width: Val::Px(bw),
+                    height: Val::Px(bh),
+                    ..default()
+                },
+            ));
+        }
+
+        let occ = cell_occupant_map(&shell.garage.placements, &sp.name, &all_weapons);
+        for y in 0..sp.height.min(7) {
+            for x in 0..sp.width.min(7) {
+                if !cell_usable(sp, x, y) {
+                    continue;
+                }
+                let occupied = occ.contains_key(&(x, y));
+                let (bg, border) = if occupied {
+                    (
+                        Color::srgba(0.10, 0.25, 0.12, 0.16),
+                        Color::srgba(0.45, 0.90, 0.50, 0.35),
+                    )
+                } else if bay_accepts {
+                    (
+                        Color::srgba(0.06, 0.30, 0.16, 0.18),
+                        Color::srgba(0.25, 0.95, 0.45, 0.42),
+                    )
+                } else {
+                    (
+                        Color::srgba(0.0, 0.0, 0.0, 0.06),
+                        Color::srgba(0.35, 0.48, 0.58, 0.22),
+                    )
+                };
+                commands.spawn((
+                    ChildOf(parent),
+                    ShellAction::GarageClickBayCell(bay_idx, x, y),
                     BackgroundColor(bg),
                     BorderColor::all(border),
                     Node {
-                        width: Val::Px(cell_w),
-                        height: Val::Px(cell_h),
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(bx + x as f32 * cell_px),
+                        top: Val::Px(by + y as f32 * cell_px),
+                        width: Val::Px(cell_px),
+                        height: Val::Px(cell_px),
                         border: UiRect::all(Val::Px(1.0)),
                         ..default()
                     },
                 ));
             }
         }
+
+        // Mounted weapon sprites over the bay (no ShellAction component so clicks pass through to cells!)
         for pl in &shell.garage.placements {
             if !pl.space_name.eq_ignore_ascii_case(&sp.name) {
                 continue;
@@ -2345,13 +2806,9 @@ fn render_garage_screen(
             let Some(wp) = find_weapon(&all_weapons, &pl.part_id) else {
                 continue;
             };
-            let px_x = pad + pl.x as f32 * (cell_w + gap);
-            let px_y = pad + pl.y as f32 * (cell_h + gap);
-            let px_w = wp.width as f32 * cell_w + (wp.width.saturating_sub(1)) as f32 * gap;
-            let px_h = wp.height as f32 * cell_h + (wp.height.saturating_sub(1)) as f32 * gap;
             if let Some(icon) = art.ensure(&wp.sprite_file, vfs, images) {
                 commands.spawn((
-                    ChildOf(board),
+                    ChildOf(parent),
                     ImageNode {
                         image: icon,
                         color: Color::WHITE,
@@ -2360,10 +2817,10 @@ fn render_garage_screen(
                     },
                     Node {
                         position_type: PositionType::Absolute,
-                        left: Val::Px(px_x + 2.0),
-                        top: Val::Px(px_y + 2.0),
-                        width: Val::Px((px_w - 4.0).max(16.0)),
-                        height: Val::Px((px_h - 4.0).max(16.0)),
+                        left: Val::Px(bx + pl.x as f32 * cell_px + 1.0),
+                        top: Val::Px(by + pl.y as f32 * cell_px + 1.0),
+                        width: Val::Px((wp.width as f32 * cell_px - 2.0).max(16.0)),
+                        height: Val::Px((wp.height as f32 * cell_px - 2.0).max(16.0)),
                         ..default()
                     },
                 ));
@@ -2371,178 +2828,135 @@ fn render_garage_screen(
         }
     }
 
-    let upg = commands
-        .spawn((
-            ChildOf(left),
-            Node {
-                width: Val::Percent(100.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(3.0),
-                margin: UiRect::top(Val::Auto),
+    // 6) Right Column: Polaroid (558,32, 220x183), Vehicle Info (`svcwbg02.rim`: 558,215, 218x206),
+    //    Cash Box (`svcwbg03.rim`: 558,421, 218x83)
+    if let Some(snap) = art
+        .ensure(&car.snap_file, vfs, images)
+        .or_else(|| art.ensure("litsnap.rim", vfs, images))
+    {
+        commands.spawn((
+            ChildOf(parent),
+            ImageNode {
+                image: snap,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
                 ..default()
             },
-        ))
-        .id();
-    fn tier(list: &[i82_sim::catalog::UpgradeTierInfo], idx: u32) -> &str {
-        list.get(idx as usize)
-            .map(|t| t.name.as_str())
-            .unwrap_or("Stock")
-    }
-    if !car.variants.is_empty() {
-        let var_lbl = format!(
-            "{} ({}/{})",
-            shell.garage.variant_name,
-            shell.garage.variant_idx + 1,
-            car.variants.len()
-        );
-        spawn_cycle_row(
-            commands,
-            upg,
-            "VARIANT",
-            &var_lbl,
-            ShellAction::GarageCycleVariant(-1),
-            ShellAction::GarageCycleVariant(1),
-            chrome,
-        );
-    }
-    spawn_cycle_row(
-        commands,
-        upg,
-        "ENGINE",
-        tier(&catalog.garage.engine_tiers, shell.garage.engine),
-        ShellAction::GarageCycleUpgrade(0, -1),
-        ShellAction::GarageCycleUpgrade(0, 1),
-        chrome,
-    );
-    spawn_cycle_row(
-        commands,
-        upg,
-        "TRANS",
-        tier(
-            &catalog.garage.transmission_tiers,
-            shell.garage.transmission,
-        ),
-        ShellAction::GarageCycleUpgrade(1, -1),
-        ShellAction::GarageCycleUpgrade(1, 1),
-        chrome,
-    );
-    spawn_cycle_row(
-        commands,
-        upg,
-        "SUSP",
-        tier(&catalog.garage.suspension_tiers, shell.garage.suspension),
-        ShellAction::GarageCycleUpgrade(2, -1),
-        ShellAction::GarageCycleUpgrade(2, 1),
-        chrome,
-    );
-    spawn_cycle_row(
-        commands,
-        upg,
-        "BRAKES",
-        tier(&catalog.garage.brakes_tiers, shell.garage.brakes),
-        ShellAction::GarageCycleUpgrade(3, -1),
-        ShellAction::GarageCycleUpgrade(3, 1),
-        chrome,
-    );
-
-    let right = commands
-        .spawn((
-            ChildOf(split),
-            BackgroundColor(C_CRT_BG),
-            BorderColor::all(C_CRT_BORDER),
             Node {
-                width: Val::Percent(48.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                border: UiRect::all(Val::Px(1.0)),
+                position_type: PositionType::Absolute,
+                left: lx(558.0),
+                top: lx(32.0),
+                width: lx(220.0),
+                height: lx(183.0),
+                ..default()
+            },
+        ));
+    }
+
+    let info_bg = art.ensure("svcwbg02.rim", vfs, images).unwrap_or_default();
+    let info_box = commands
+        .spawn((
+            ChildOf(parent),
+            ImageNode {
+                image: info_bg,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                left: lx(558.0),
+                top: lx(215.0),
+                width: lx(218.0),
+                height: lx(206.0),
+                padding: UiRect {
+                    left: Val::Px(14.0),
+                    right: Val::Px(14.0),
+                    top: Val::Px(20.0),
+                    bottom: Val::Px(10.0),
+                },
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(4.0),
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
         .id();
 
-    let filters = commands
-        .spawn((
-            ChildOf(right),
-            Node {
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(4.0),
-                ..default()
-            },
-        ))
-        .id();
-    for (idx, lbl) in [(0u8, "Weapons"), (1, "Specials"), (2, "Armor")] {
-        spawn_small_btn(
-            commands,
-            filters,
-            lbl,
-            ShellAction::GarageSetPartFilter(idx),
-            if shell.garage.part_filter == idx {
-                C_AMBER
-            } else {
-                C_PHOSPHOR
-            },
-            chrome,
-        );
-    }
+    commands.spawn((
+        ChildOf(info_box),
+        Text::new(car.name.clone()),
+        TextFont {
+            font_size: FontSize::Px(13.0),
+            ..default()
+        },
+        TextColor(C_AMBER),
+    ));
+    commands.spawn((
+        ChildOf(info_box),
+        Text::new(format!("Class: {}  |  {} HP", car.class, totals.hp)),
+        TextFont {
+            font_size: FontSize::Px(11.0),
+            ..default()
+        },
+        TextColor(C_RETAIL_GREEN),
+    ));
+    commands.spawn((
+        ChildOf(info_box),
+        Text::new(format!(
+            "Armor: {} pts.  |  Weight: {} lb",
+            totals.armor / 100,
+            totals.weight
+        )),
+        TextFont {
+            font_size: FontSize::Px(11.0),
+            ..default()
+        },
+        TextColor(C_RETAIL_GREEN),
+    ));
+    commands.spawn((
+        ChildOf(info_box),
+        Text::new(format!(
+            "Mounted: {} parts  |  Click cell to add/remove",
+            shell.garage.placements.len()
+        )),
+        TextFont {
+            font_size: FontSize::Px(10.0),
+            ..default()
+        },
+        TextColor(C_PHOSPHOR),
+    ));
 
-    let cur_space = spaces.get(active_idx);
-    let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter))
-        .filter(|(_, w)| cur_space.is_none_or(|sp| part_allowed_in_space(w, sp)))
-        .collect();
-    let per_page = 7usize;
-    let total_pages = filtered.len().div_ceil(per_page).max(1);
-    let page = shell.garage.part_page.min(total_pages - 1);
-    for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
-        let mark = if shell.garage.selected_part_idx == *orig_idx {
-            "* "
-        } else {
-            ""
-        };
-        let icon = art.ensure(&wp.sprite_file, vfs, images);
-        spawn_push_btn_with_icon(
-            commands,
-            right,
-            &format!("{mark}{}", wp.name),
-            &format!("{}x{} ${}", wp.width, wp.height, wp.cost),
-            icon,
-            ShellAction::GarageSelectPart(*orig_idx),
-            chrome,
-        );
-    }
-
-    if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
-        let spec_box = commands
+    if !car.variants.is_empty() {
+        let vrow = commands
             .spawn((
-                ChildOf(right),
-                BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.92)),
-                BorderColor::all(C_CRT_BORDER),
+                ChildOf(info_box),
                 Node {
                     width: Val::Percent(100.0),
-                    padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
-                    border: UiRect::all(Val::Px(1.0)),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(2.0),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: Val::Px(4.0),
+                    margin: UiRect::top(Val::Px(3.0)),
                     ..default()
                 },
             ))
             .id();
+        spawn_small_btn(
+            commands,
+            vrow,
+            "<",
+            ShellAction::GarageCycleVariant(-1),
+            C_PHOSPHOR,
+            chrome,
+        );
         commands.spawn((
-            ChildOf(spec_box),
+            ChildOf(vrow),
             Text::new(format!(
-                "{} ({})  |  Mount: {}  |  {}x{}",
-                wp.name,
-                if wp.manuf.is_empty() {
-                    "DynaDyne"
-                } else {
-                    &wp.manuf
-                },
-                wp.mount_point,
-                wp.width,
-                wp.height
+                "{} ({}/{})",
+                shell.garage.variant_name,
+                shell.garage.variant_idx + 1,
+                car.variants.len()
             )),
             TextFont {
                 font_size: FontSize::Px(10.5),
@@ -2550,83 +2964,121 @@ fn render_garage_screen(
             },
             TextColor(C_AMBER),
         ));
+        spawn_small_btn(
+            commands,
+            vrow,
+            ">",
+            ShellAction::GarageCycleVariant(1),
+            C_PHOSPHOR,
+            chrome,
+        );
+    }
+
+    if let Some(wp) = selected_wp {
         commands.spawn((
-            ChildOf(spec_box),
-            Text::new(format!(
-                "DMG {} | AMMO {} | ARMOR +{} | WT {} lb | ${}",
-                wp.damage, wp.ammo, wp.armor_points, wp.weight, wp.cost
-            )),
-            TextFont {
-                font_size: FontSize::Px(10.0),
+            ChildOf(info_box),
+            BackgroundColor(Color::srgba(0.02, 0.06, 0.04, 0.85)),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                margin: UiRect::top(Val::Auto),
+                padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(1.5),
                 ..default()
             },
-            TextColor(C_MINT),
+            children![
+                (
+                    Text::new(format!("Selected: {} (${})", wp.name, wp.cost)),
+                    TextFont {
+                        font_size: FontSize::Px(10.5),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                ),
+                (
+                    Text::new(format!(
+                        "DMG {} | AMMO {} | +{} Armor | {}",
+                        wp.damage,
+                        wp.ammo,
+                        wp.armor_points / 100,
+                        wp.mount_point
+                    )),
+                    TextFont {
+                        font_size: FontSize::Px(9.8),
+                        ..default()
+                    },
+                    TextColor(C_RETAIL_GREEN),
+                ),
+            ],
         ));
     }
 
-    let act = commands
+    let cash_bg = art.ensure("svcwbg03.rim", vfs, images).unwrap_or_default();
+    let cash_box = commands
         .spawn((
-            ChildOf(right),
+            ChildOf(parent),
+            ImageNode {
+                image: cash_bg,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
             Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: Val::Px(5.0),
-                row_gap: Val::Px(4.0),
-                margin: UiRect::top(Val::Auto),
+                position_type: PositionType::Absolute,
+                left: lx(558.0),
+                top: lx(421.0),
+                width: lx(218.0),
+                height: lx(83.0),
+                padding: UiRect {
+                    left: Val::Px(14.0),
+                    right: Val::Px(14.0),
+                    top: Val::Px(16.0),
+                    bottom: Val::Px(8.0),
+                },
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
                 ..default()
             },
         ))
         .id();
-    if total_pages > 1 {
-        spawn_small_btn(
-            commands,
-            act,
-            "<",
-            ShellAction::GaragePartPage(-1),
-            C_PHOSPHOR,
-            chrome,
-        );
-        spawn_small_btn(
-            commands,
-            act,
-            &format!("{}/{total_pages} >", page + 1),
-            ShellAction::GaragePartPage(1),
-            C_PHOSPHOR,
-            chrome,
-        );
+    let parts_cost = totals.cost.saturating_sub(car.cost);
+    for (lbl, val) in [
+        ("CHASSIS BASE:", format!("${}", car.cost)),
+        ("PARTS & UPG:", format!("${parts_cost}")),
+        ("TOTAL VALUE:", format!("${}", totals.cost)),
+    ] {
+        let row = commands
+            .spawn((
+                ChildOf(cash_box),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(row),
+            Text::new(lbl),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_RETAIL_LABEL),
+        ));
+        commands.spawn((
+            ChildOf(row),
+            Text::new(val),
+            TextFont {
+                font_size: FontSize::Px(11.0),
+                ..default()
+            },
+            TextColor(C_RETAIL_GREEN),
+        ));
     }
-    spawn_small_btn(
-        commands,
-        act,
-        "Auto-Fit Part",
-        ShellAction::GarageAutoPlaceSelected,
-        C_MINT,
-        chrome,
-    );
-    spawn_small_btn(
-        commands,
-        act,
-        "Clear Bay",
-        ShellAction::GarageClearSpace,
-        C_RED,
-        chrome,
-    );
-    spawn_small_btn(
-        commands,
-        act,
-        "Restore Stock",
-        ShellAction::GarageRestoreStock,
-        C_AMBER,
-        chrome,
-    );
-    spawn_small_btn(
-        commands,
-        act,
-        "Save .VDF",
-        ShellAction::GarageSaveVdf,
-        C_MINT,
-        chrome,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3233,6 +3685,968 @@ fn render_options_screen(
                 chrome,
             );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_open82_extras_screen(
+    commands: &mut Commands,
+    parent: Entity,
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
+    render_cfg: &I82RenderConfig,
+    chrome: &ShellChromeSprites,
+) {
+    let car = shell.current_vehicle(catalog);
+    let totals = shell
+        .garage
+        .compute_totals(&car, &catalog.garage, shell.lost_features);
+    let snap = art
+        .ensure(&car.snap_file, vfs, images)
+        .or_else(|| art.ensure("litsnap.rim", vfs, images));
+
+    let hero = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(C_CRT_BG),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(12.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    if let Some(h) = snap {
+        commands.spawn((
+            ChildOf(hero),
+            ImageNode::new(h),
+            Node {
+                width: Val::Px(156.0),
+                height: Val::Px(118.0),
+                ..default()
+            },
+        ));
+    }
+    let meta = commands
+        .spawn((
+            ChildOf(hero),
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(3.0),
+                flex_grow: 1.0,
+                ..default()
+            },
+        ))
+        .id();
+    for (txt, sz, col) in [
+        (format!("Active Vehicle: {}", car.name), 14.0, C_AMBER),
+        (
+            format!(
+                "{} | {} HP | {} Armor pts | {} lb",
+                car.class,
+                totals.hp,
+                totals.armor / 100,
+                totals.weight
+            ),
+            12.0,
+            C_RETAIL_GREEN,
+        ),
+        (
+            format!(
+                "Variant: {} | ${} | {} mounted parts",
+                shell.garage.variant_name,
+                totals.cost,
+                shell.garage.placements.len()
+            ),
+            11.5,
+            C_PHOSPHOR,
+        ),
+        (
+            format!(
+                "Graphics: {} | Driver: {}",
+                GraphicsPreset::from_config(render_cfg).short_label(),
+                shell.player_name
+            ),
+            11.0,
+            C_DIM,
+        ),
+    ] {
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(txt),
+            TextFont {
+                font_size: FontSize::Px(sz),
+                ..default()
+            },
+            TextColor(col),
+        ));
+    }
+
+    let grid = commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                width: Val::Percent(100.0),
+                display: Display::Grid,
+                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                row_gap: Val::Px(8.0),
+                column_gap: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .id();
+    spawn_push_btn(
+        commands,
+        grid,
+        "Customize Car",
+        "TETRIS GARAGE",
+        ShellAction::Nav(ShellScreen::Garage),
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
+        "Purchase Chassis",
+        "SHOWROOM",
+        ShellAction::Nav(ShellScreen::Chassis),
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
+        "Vehicle Paint Shop",
+        "LIVERIES",
+        ShellAction::Nav(ShellScreen::Repaint),
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
+        "Lost Features Vault",
+        if shell.lost_features {
+            "ENABLED"
+        } else {
+            "OFF"
+        },
+        ShellAction::Nav(ShellScreen::LostFeatures),
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
+        "Select Local Game Dir",
+        "MODS / FILES",
+        ShellAction::PickLocalFolder,
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
+        "Load Custom .MSA Map",
+        "COMMUNITY",
+        ShellAction::PickCustomMap,
+        chrome,
+    );
+}
+
+/// Mobile-first responsive DynaDyne 8200 shell (UiScale = 1.0 CSS px on phone viewports)
+/// so buttons are >=44px tall and text is 13-16px crisp in both portrait and landscape.
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_shell(
+    commands: &mut Commands,
+    parent: Entity,
+    vp: ViewportLayout,
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
+    render_cfg: &I82RenderConfig,
+    hud_opts: Option<&HudDisplayOptions>,
+    mirror: Option<&RearViewMirrorEnabled>,
+    lens_flare: Option<&LensFlareOverlayState>,
+    audio_bank: Option<&I82AudioBank>,
+    net: &ShellNetClient,
+    chrome: &ShellChromeSprites,
+) {
+    let wrap = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(Color::srgba(0.02, 0.04, 0.07, 0.88)),
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                padding: UiRect::all(Val::Px(8.0)),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
+                row_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    // Compact readable top title bar
+    let hdr = commands
+        .spawn((
+            ChildOf(wrap),
+            BackgroundColor(Color::srgba(0.03, 0.07, 0.11, 0.96)),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.5)),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    let title = match shell.screen {
+        ShellScreen::Main => "INTERSTATE '82  -  DYNADYNE 8200",
+        ShellScreen::Trip => "TRIP CAMPAIGN",
+        ShellScreen::Training => "TRAINING TAPES",
+        ShellScreen::InstantAction => "INSTANT ACTION",
+        ShellScreen::Multiplayer => "MULTIPLAYER V-NET",
+        ShellScreen::HostMp => "HOST GAME",
+        ShellScreen::Garage => "CUSTOMIZE CAR",
+        ShellScreen::Chassis => "PURCHASE CHASSIS",
+        ShellScreen::Repaint => "PAINT SHOP",
+        ShellScreen::LostFeatures => "LOST FEATURES",
+        ShellScreen::Open82Extras => "OPEN82 EXTRAS",
+        ShellScreen::Options => "OPTIONS",
+        ShellScreen::Credits => "CREDITS",
+        ShellScreen::MatchResult => "DEBRIEFING",
+    };
+    commands.spawn((
+        ChildOf(hdr),
+        Text::new(title),
+        TextFont {
+            font_size: FontSize::Px(15.0),
+            ..default()
+        },
+        TextColor(C_AMBER),
+    ));
+    if shell.screen != ShellScreen::Main {
+        spawn_mobile_chip_btn(
+            commands,
+            hdr,
+            "< MENU",
+            ShellAction::Nav(ShellScreen::Main),
+            C_PHOSPHOR,
+            chrome,
+        );
+    } else if shell.has_launched_game {
+        spawn_mobile_chip_btn(
+            commands,
+            hdr,
+            "RESUME",
+            ShellAction::ResumeOrQuickDrive,
+            C_RETAIL_GREEN,
+            chrome,
+        );
+    }
+
+    let body = commands
+        .spawn((
+            ChildOf(wrap),
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    match shell.screen {
+        ShellScreen::Main => {
+            let car = shell.current_vehicle(catalog);
+            let totals = shell
+                .garage
+                .compute_totals(&car, &catalog.garage, shell.lost_features);
+            let car_strip = commands
+                .spawn((
+                    ChildOf(body),
+                    BackgroundColor(Color::srgba(0.03, 0.06, 0.10, 0.94)),
+                    BorderColor::all(C_CRT_BORDER),
+                    Node {
+                        width: Val::Percent(100.0),
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(10.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            if let Some(snap) = art
+                .ensure(&car.snap_file, vfs, images)
+                .or_else(|| art.ensure("litsnap.rim", vfs, images))
+            {
+                let (sw, sh) = if vp.portrait {
+                    (88.0, 68.0)
+                } else {
+                    (72.0, 56.0)
+                };
+                commands.spawn((
+                    ChildOf(car_strip),
+                    ImageNode::new(snap),
+                    Node {
+                        width: Val::Px(sw),
+                        height: Val::Px(sh),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                ));
+            }
+            let cmeta = commands
+                .spawn((
+                    ChildOf(car_strip),
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(2.0),
+                        flex_grow: 1.0,
+                        ..default()
+                    },
+                ))
+                .id();
+            commands.spawn((
+                ChildOf(cmeta),
+                Text::new(car.name.clone()),
+                TextFont {
+                    font_size: FontSize::Px(15.0),
+                    ..default()
+                },
+                TextColor(C_PHOSPHOR),
+            ));
+            commands.spawn((
+                ChildOf(cmeta),
+                Text::new(format!(
+                    "{} | {} HP | ${} | {} parts",
+                    shell.garage.variant_name,
+                    totals.hp,
+                    totals.cost,
+                    shell.garage.placements.len()
+                )),
+                TextFont {
+                    font_size: FontSize::Px(12.5),
+                    ..default()
+                },
+                TextColor(C_RETAIL_GREEN),
+            ));
+
+            // 2-column (portrait) or 4-column (landscape) large touch button grid (>=46px tall)
+            let cols = if vp.portrait { 2 } else { 4 };
+            let grid = commands
+                .spawn((
+                    ChildOf(body),
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_grow: 1.0,
+                        display: Display::Grid,
+                        grid_template_columns: (0..cols).map(|_| GridTrack::fr(1.0)).collect(),
+                        row_gap: Val::Px(8.0),
+                        column_gap: Val::Px(8.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            let items: [(&str, ShellAction); 8] = [
+                ("NEW TRIP", ShellAction::LaunchTrip("t01")),
+                ("LOAD TRIP", ShellAction::Nav(ShellScreen::Trip)),
+                ("TRAINING", ShellAction::Nav(ShellScreen::Training)),
+                (
+                    "INSTANT ACTION",
+                    ShellAction::Nav(ShellScreen::InstantAction),
+                ),
+                ("MULTIPLAYER", ShellAction::Nav(ShellScreen::Multiplayer)),
+                ("CUSTOMIZE CAR", ShellAction::Nav(ShellScreen::Garage)),
+                ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
+                ("OPEN82 / LOST", ShellAction::Nav(ShellScreen::Open82Extras)),
+            ];
+            let btn_h = if vp.portrait { 52.0 } else { 46.0 };
+            for (lbl, act) in items {
+                let btn = commands
+                    .spawn((
+                        ChildOf(grid),
+                        act,
+                        ShellSpriteButton {
+                            normal: chrome.push_normal.clone(),
+                            hover: chrome.push_hover.clone(),
+                            pressed: chrome.push_pressed.clone(),
+                        },
+                        ImageNode {
+                            image: chrome.push_normal.clone(),
+                            color: Color::WHITE,
+                            image_mode: NodeImageMode::Stretch,
+                            ..default()
+                        },
+                        Node {
+                            width: Val::Percent(100.0),
+                            min_height: Val::Px(btn_h),
+                            padding: UiRect {
+                                left: Val::Px(24.0),
+                                right: Val::Px(8.0),
+                                top: Val::Px(4.0),
+                                bottom: Val::Px(4.0),
+                            },
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                    ))
+                    .id();
+                commands.spawn((
+                    ChildOf(btn),
+                    Text::new(lbl),
+                    TextFont {
+                        font_size: FontSize::Px(14.0),
+                        ..default()
+                    },
+                    TextColor(C_PHOSPHOR),
+                ));
+            }
+        }
+        ShellScreen::Garage => {
+            render_mobile_garage(commands, body, vp, shell, catalog, art, vfs, images, chrome);
+        }
+        ShellScreen::Trip => render_trip_screen(commands, body, chrome),
+        ShellScreen::Training => render_training_screen(commands, body, chrome),
+        ShellScreen::InstantAction => {
+            render_instant_action_screen(commands, body, shell, catalog, chrome);
+        }
+        ShellScreen::Multiplayer => render_multiplayer_screen(commands, body, shell, net, chrome),
+        ShellScreen::HostMp => render_host_mp_screen(commands, body, shell, catalog, chrome),
+        ShellScreen::Chassis => {
+            render_chassis_screen(commands, body, shell, catalog, art, vfs, images, chrome);
+        }
+        ShellScreen::Repaint => render_repaint_screen(commands, body, shell, catalog, chrome),
+        ShellScreen::LostFeatures => {
+            render_lost_features_screen(commands, body, shell, catalog, chrome);
+        }
+        ShellScreen::Open82Extras => {
+            render_open82_extras_screen(
+                commands, body, shell, catalog, art, vfs, images, render_cfg, chrome,
+            );
+        }
+        ShellScreen::Options => render_options_screen(
+            commands, body, shell, render_cfg, hud_opts, mirror, lens_flare, audio_bank, chrome,
+        ),
+        ShellScreen::Credits => render_credits_screen(commands, body),
+        ShellScreen::MatchResult => render_match_result_screen(commands, body, shell, chrome),
+    }
+
+    if let Some(err) = &shell.loading_error {
+        commands.spawn((
+            ChildOf(wrap),
+            BackgroundColor(Color::srgba(0.20, 0.02, 0.02, 0.95)),
+            BorderColor::all(C_RED),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            children![(
+                Text::new(format!("Load error: {err}")),
+                TextFont {
+                    font_size: FontSize::Px(12.5),
+                    ..default()
+                },
+                TextColor(C_RED),
+            )],
+        ));
+    } else if let Some(msg) = &shell.status_message {
+        commands.spawn((
+            ChildOf(wrap),
+            BackgroundColor(Color::srgba(0.02, 0.10, 0.05, 0.94)),
+            BorderColor::all(C_MINT),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            children![(
+                Text::new(msg.clone()),
+                TextFont {
+                    font_size: FontSize::Px(12.5),
+                    ..default()
+                },
+                TextColor(C_MINT),
+            )],
+        ));
+    }
+
+    // Large mobile bottom jewel bar (>=52px tall)
+    let [k1, k2, k3, k4] = bottom_key_slots(shell);
+    let key_row = commands
+        .spawn((
+            ChildOf(wrap),
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(if vp.portrait { 56.0 } else { 48.0 }),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+    for ((lbl, act), color) in [
+        (k1, KeyColor::Red),
+        (k2, KeyColor::Orange),
+        (k3, KeyColor::Blue),
+        (k4, KeyColor::Green),
+    ] {
+        let (normal, hover, pressed) = match color {
+            KeyColor::Red => (
+                chrome.key_red_normal.clone(),
+                chrome.key_red_hover.clone(),
+                chrome.key_red_pressed.clone(),
+            ),
+            KeyColor::Orange => (
+                chrome.key_orange_normal.clone(),
+                chrome.key_orange_hover.clone(),
+                chrome.key_orange_pressed.clone(),
+            ),
+            KeyColor::Blue => (
+                chrome.key_blue_normal.clone(),
+                chrome.key_blue_hover.clone(),
+                chrome.key_blue_pressed.clone(),
+            ),
+            KeyColor::Green => (
+                chrome.key_green_normal.clone(),
+                chrome.key_green_hover.clone(),
+                chrome.key_green_pressed.clone(),
+            ),
+        };
+        let key = commands
+            .spawn((
+                ChildOf(key_row),
+                act,
+                ShellSpriteButton {
+                    normal: normal.clone(),
+                    hover,
+                    pressed,
+                },
+                ImageNode {
+                    image: normal,
+                    color: Color::WHITE,
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    flex_grow: 1.0,
+                    height: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(key),
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.62)),
+            Node {
+                padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                ..default()
+            },
+            children![(
+                Text::new(lbl),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+            )],
+        ));
+    }
+}
+
+fn spawn_mobile_chip_btn(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    action: ShellAction,
+    color: Color,
+    chrome: &ShellChromeSprites,
+) {
+    let btn = commands
+        .spawn((
+            ChildOf(parent),
+            action,
+            ShellSpriteButton {
+                normal: chrome.small_normal.clone(),
+                hover: chrome.small_hover.clone(),
+                pressed: chrome.small_pressed.clone(),
+            },
+            ImageNode {
+                image: chrome.small_normal.clone(),
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                height: Val::Px(36.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(btn),
+        Text::new(label),
+        TextFont {
+            font_size: FontSize::Px(13.0),
+            ..default()
+        },
+        TextColor(color),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_garage(
+    commands: &mut Commands,
+    parent: Entity,
+    vp: ViewportLayout,
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
+    chrome: &ShellChromeSprites,
+) {
+    let car = shell.current_vehicle(catalog);
+    let totals = shell
+        .garage
+        .compute_totals(&car, &catalog.garage, shell.lost_features);
+    let grid = grid_for_vehicle(&catalog.garage, &car);
+    let spaces = grid.map(|g| g.spaces).unwrap_or_default();
+    let active_idx = shell
+        .garage
+        .active_space_idx
+        .min(spaces.len().saturating_sub(1));
+    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+
+    commands.spawn((
+        ChildOf(parent),
+        Text::new(format!(
+            "{} | {} | ${} | {} parts",
+            car.name,
+            shell.garage.variant_name,
+            totals.cost,
+            shell.garage.placements.len()
+        )),
+        TextFont {
+            font_size: FontSize::Px(13.5),
+            ..default()
+        },
+        TextColor(C_RETAIL_GREEN),
+    ));
+
+    let tabs = commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+    for (idx, lbl) in [(0u8, "Weapons"), (1, "Specials"), (2, "Shields")] {
+        spawn_mobile_chip_btn(
+            commands,
+            tabs,
+            lbl,
+            ShellAction::GarageSetPartFilter(idx),
+            if shell.garage.part_filter == idx {
+                C_AMBER
+            } else {
+                C_PHOSPHOR
+            },
+            chrome,
+        );
+    }
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
+        "Auto-Fit",
+        ShellAction::GarageAutoPlaceSelected,
+        C_RETAIL_GREEN,
+        chrome,
+    );
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
+        "Stock",
+        ShellAction::GarageRestoreStock,
+        C_AMBER,
+        chrome,
+    );
+
+    let split = commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                flex_direction: if vp.portrait {
+                    FlexDirection::Column
+                } else {
+                    FlexDirection::Row
+                },
+                row_gap: Val::Px(8.0),
+                column_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    // Active bay selector + large tappable cells
+    let bay_col = commands
+        .spawn((
+            ChildOf(split),
+            BackgroundColor(C_CRT_BG),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                flex_grow: 1.0,
+                padding: UiRect::all(Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+    let bay_tabs = commands
+        .spawn((
+            ChildOf(bay_col),
+            Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(4.0),
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+    for (i, sp) in spaces.iter().enumerate() {
+        spawn_small_btn(
+            commands,
+            bay_tabs,
+            &sp.name,
+            ShellAction::GarageSelectSpace(i),
+            if i == active_idx { C_AMBER } else { C_PHOSPHOR },
+            chrome,
+        );
+    }
+    if let Some(sp) = spaces.get(active_idx) {
+        let cell = if vp.portrait { 40.0 } else { 32.0 };
+        let occ = cell_occupant_map(&shell.garage.placements, &sp.name, &all_weapons);
+        let board = commands
+            .spawn((
+                ChildOf(bay_col),
+                Node {
+                    position_type: PositionType::Relative,
+                    width: Val::Px(sp.width as f32 * cell),
+                    height: Val::Px(sp.height as f32 * cell),
+                    ..default()
+                },
+            ))
+            .id();
+        if let Some(plate) = art.ensure(&grid_plate_rim(&car, sp), vfs, images) {
+            commands.spawn((
+                ChildOf(board),
+                ImageNode {
+                    image: plate,
+                    color: Color::WHITE,
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+            ));
+        }
+        for y in 0..sp.height.min(7) {
+            for x in 0..sp.width.min(7) {
+                if !cell_usable(sp, x, y) {
+                    continue;
+                }
+                let occupied = occ.contains_key(&(x, y));
+                commands.spawn((
+                    ChildOf(board),
+                    ShellAction::GarageClickBayCell(active_idx, x, y),
+                    BackgroundColor(if occupied {
+                        Color::srgba(0.15, 0.35, 0.16, 0.25)
+                    } else {
+                        Color::srgba(0.05, 0.24, 0.14, 0.22)
+                    }),
+                    BorderColor::all(C_RETAIL_GREEN),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(x as f32 * cell),
+                        top: Val::Px(y as f32 * cell),
+                        width: Val::Px(cell),
+                        height: Val::Px(cell),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                ));
+            }
+        }
+        for pl in &shell.garage.placements {
+            if !pl.space_name.eq_ignore_ascii_case(&sp.name) {
+                continue;
+            }
+            if let Some(wp) = find_weapon(&all_weapons, &pl.part_id)
+                && let Some(icon) = art.ensure(&wp.sprite_file, vfs, images)
+            {
+                commands.spawn((
+                    ChildOf(board),
+                    ImageNode {
+                        image: icon,
+                        color: Color::WHITE,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(pl.x as f32 * cell + 2.0),
+                        top: Val::Px(pl.y as f32 * cell + 2.0),
+                        width: Val::Px((wp.width as f32 * cell - 4.0).max(20.0)),
+                        height: Val::Px((wp.height as f32 * cell - 4.0).max(20.0)),
+                        ..default()
+                    },
+                ));
+            }
+        }
+    }
+
+    // Parts picker column
+    let parts_col = commands
+        .spawn((
+            ChildOf(split),
+            BackgroundColor(C_CRT_BG),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                flex_grow: 1.0,
+                padding: UiRect::all(Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter.min(2)))
+        .collect();
+    let per_page = if vp.portrait { 5usize } else { 4usize };
+    let total_pages = filtered.len().div_ceil(per_page).max(1);
+    let page = shell.garage.part_page.min(total_pages - 1);
+    for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
+        let selected = shell.garage.selected_part_idx == *orig_idx;
+        let row = commands
+            .spawn((
+                ChildOf(parts_col),
+                ShellAction::GarageSelectPart(*orig_idx),
+                BackgroundColor(if selected {
+                    Color::srgba(0.06, 0.25, 0.12, 0.94)
+                } else {
+                    Color::srgba(0.03, 0.06, 0.09, 0.90)
+                }),
+                BorderColor::all(if selected {
+                    C_RETAIL_GREEN
+                } else {
+                    C_CRT_BORDER
+                }),
+                Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(40.0),
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(row),
+            Text::new(wp.name.clone()),
+            TextFont {
+                font_size: FontSize::Px(13.0),
+                ..default()
+            },
+            TextColor(if selected { C_RETAIL_GREEN } else { C_PHOSPHOR }),
+        ));
+        commands.spawn((
+            ChildOf(row),
+            Text::new(format!("${} {}x{}", wp.cost, wp.width, wp.height)),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+    }
+    if total_pages > 1 {
+        let pr = commands
+            .spawn((
+                ChildOf(parts_col),
+                Node {
+                    margin: UiRect::top(Val::Auto),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_mobile_chip_btn(
+            commands,
+            pr,
+            "< Prev",
+            ShellAction::GaragePartPage(-1),
+            C_PHOSPHOR,
+            chrome,
+        );
+        spawn_mobile_chip_btn(
+            commands,
+            pr,
+            "Next >",
+            ShellAction::GaragePartPage(1),
+            C_PHOSPHOR,
+            chrome,
+        );
     }
 }
 

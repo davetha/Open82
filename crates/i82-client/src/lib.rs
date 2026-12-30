@@ -255,6 +255,7 @@ pub struct PendingSceneReload {
     pub next_level: Option<String>,
     pub next_mode: Option<GameMode>,
     pub next_vehicle_vdf: Option<String>,
+    pub clear_vehicle_vdf: bool,
     pub next_custom_vdf: Option<String>,
     pub clear_custom_vdf: bool,
     pub next_solo_bots: Option<usize>,
@@ -3963,15 +3964,16 @@ pub fn step_simulation_system(
         Option<Res<crate::shell::state::ShellState>>,
     ),
 ) {
-    if shell_state.as_deref().is_some_and(|s| s.open) {
-        return;
-    }
-    let typing_chat = shell_state.as_deref().is_some_and(|s| s.ingame_chat_open);
-    let empty_keys = ButtonInput::<KeyCode>::default();
-    let keys: &ButtonInput<KeyCode> = if typing_chat { &empty_keys } else { &keys };
     let Some(mut sim_res) = active_sim else {
         return;
     };
+    let menu_open = shell_state.as_deref().is_some_and(|s| s.open);
+    if menu_open && sim_res.session.local_peer_id.is_none() {
+        return;
+    }
+    let typing_chat = menu_open || shell_state.as_deref().is_some_and(|s| s.ingame_chat_open);
+    let empty_keys = ButtonInput::<KeyCode>::default();
+    let keys: &ButtonInput<KeyCode> = if typing_chat { &empty_keys } else { &keys };
 
     let queued_actions = std::mem::take(&mut sim_res.pending_actions);
     let act = |name: &str| queued_actions.iter().any(|a| a == name);
@@ -11148,6 +11150,7 @@ pub fn process_pending_reload(
     mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
     mut audio_bank: Option<ResMut<I82AudioBank>>,
+    mut shell_state: Option<ResMut<crate::shell::state::ShellState>>,
 ) {
     let Some(next_level) = pending.next_level.take() else {
         return;
@@ -11232,6 +11235,10 @@ pub fn process_pending_reload(
     if let Some(m) = pending.next_mode.take() {
         preserved_mode = m;
     }
+    if pending.clear_vehicle_vdf {
+        pending.clear_vehicle_vdf = false;
+        preserved_vehicle_vdf = None;
+    }
     if let Some(v) = pending.next_vehicle_vdf.take() {
         preserved_vehicle_vdf = Some(v);
     }
@@ -11264,6 +11271,7 @@ pub fn process_pending_reload(
     let preserved_keybindings = active_sim
         .as_ref()
         .map(|s| s.keybindings.clone())
+        .or_else(|| shell_state.as_ref().map(|s| s.keybindings.clone()))
         .unwrap_or_default();
     let preserved_particle_detail = active_sim
         .as_ref()
@@ -11423,13 +11431,30 @@ pub fn process_pending_reload(
             if let Some(bank) = audio_bank.as_deref_mut() {
                 bank.load_vol_overrides(vfs.provider.as_ref(), &next_level);
             }
+            if let Some(sh) = shell_state.as_deref_mut() {
+                sh.completed_load_generation = sh.load_generation;
+                sh.loading_level = None;
+                sh.loading_progress = 1.0;
+                sh.loading_error = None;
+                sh.prev_match_over = new_sim.session.mode_runtime.match_over;
+                sh.dirty = true;
+            }
             commands.insert_resource(new_sim);
             commands.insert_resource(summary);
         }
         Err(err) => {
             error!("Failed to reload arena {next_level}: {err}");
-            // M2: fail loudly on-screen & notify web shell while preserving the currently loaded arena
+            // M2: fail loudly on-screen & notify shell while preserving the currently loaded arena
             let banner = format!("ARENA LOAD FAILED ({next_level}): {err}");
+            if let Some(sh) = shell_state.as_deref_mut() {
+                sh.completed_load_generation = sh.load_generation;
+                sh.loading_level = None;
+                sh.loading_progress = 0.0;
+                sh.loading_error = Some(banner.clone());
+                sh.status_message = Some(banner.clone());
+                sh.open = true;
+                sh.dirty = true;
+            }
             if let Some(sim) = active_sim.as_deref_mut() {
                 sim.session.push_feed(banner);
                 if let Some(hud) = hud_state.as_deref_mut() {
@@ -12354,11 +12379,19 @@ mod wasm_entry {
         std::sync::atomic::AtomicBool::new(false);
     static WASM_REFRESH_CATALOG_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    static WASM_LOAD_PROGRESS_PCT: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
 
     pub(crate) fn request_level_switch(level: &str) {
+        WASM_LOAD_PROGRESS_PCT.store(6, std::sync::atomic::Ordering::Relaxed);
         if let Some(lock) = WASM_NEXT_LEVEL.get() {
             *lock.lock().unwrap() = Some(level.to_string());
         }
+    }
+
+    pub(crate) fn loading_progress_frac() -> f32 {
+        (WASM_LOAD_PROGRESS_PCT.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0)
+            .clamp(0.0, 1.0)
     }
 
     pub(crate) fn request_host_action(action: &str) {
@@ -14445,6 +14478,14 @@ mod wasm_entry {
                 }
             }
             WasmLoadStage::FetchingDependencies => {
+                let cur_in_flight = *loader.in_flight.lock().unwrap();
+                let cur_total = loader.requested.len().max(1);
+                let cur_done = cur_total.saturating_sub(cur_in_flight);
+                let pct = ((cur_done as f32 / cur_total as f32) * 86.0).round() as u32 + 6;
+                let prev = WASM_LOAD_PROGRESS_PCT.load(std::sync::atomic::Ordering::Relaxed);
+                if pct > prev {
+                    WASM_LOAD_PROGRESS_PCT.store(pct.min(95), std::sync::atomic::Ordering::Relaxed);
+                }
                 let mut more = Vec::new();
                 for name in vfs.overlay.list_files() {
                     if (name.ends_with(".mrm") || name.ends_with(".mr~"))
@@ -15502,8 +15543,20 @@ pub(crate) fn wasm_request_level_switch(level: &str) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn wasm_push_audio_event(wav: &str) {
-    wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":0.9}}"));
+pub(crate) fn wasm_loading_progress() -> f32 {
+    wasm_entry::loading_progress_frac()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_push_audio_event(wav: &str, vol: f32) {
+    let v = vol.clamp(0.0, 1.0);
+    wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":{v:.3}}}"));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_push_vo_event(vo: &str, vol: f32) {
+    let v = vol.clamp(0.0, 1.0);
+    wasm_entry::queue_audio_event_json(format!("{{\"vo\":\"{vo}\",\"vol\":{v:.3}}}"));
 }
 
 #[cfg(target_arch = "wasm32")]

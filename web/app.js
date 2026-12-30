@@ -288,7 +288,8 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
   if (webAudio.activeVoices.size >= 24) return;
   const kc = webAudio.activeByKey.get(key) || 0;
   if (kc >= 3) return;
-  const effVol = Math.max(0, Math.min(1, Number(volume) || 0.75));
+  const rawVol = Number(volume);
+  const effVol = Math.max(0, Math.min(1, Number.isFinite(rawVol) ? rawVol : 0.75));
   if (effVol <= 0.004) return;
   const now = ctx.currentTime;
   const src = ctx.createBufferSource();
@@ -319,9 +320,12 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
 function playVoClip(clipName, vol = 0.8) {
   const clean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
   if (!clean) return;
+  const rawVol = Number(vol);
+  const effVol = Math.max(0, Math.min(1, Number.isFinite(rawVol) ? rawVol : 0.8));
+  if (effVol <= 0.004) return;
   if (!webAudio.voAudio) webAudio.voAudio = new Audio();
   webAudio.voAudio.pause();
-  webAudio.voAudio.volume = Math.max(0, Math.min(1, Number(vol) || 0.8));
+  webAudio.voAudio.volume = effVol;
   webAudio.voAudio.src = `/assets/vo/${encodeURIComponent(clean)}`;
   webAudio.voAudio.play().catch(() => {});
 }
@@ -346,15 +350,16 @@ function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
 
 function tickAudioFrame() {
   requestAnimationFrame(tickAudioFrame);
-  if (!webAudio.ctx || webAudio.ctx.state !== "running") return;
   try {
+    const audioRunning = Boolean(webAudio.ctx && webAudio.ctx.state === "running");
     let sfxScale = 1.0;
+    let muted = false;
     const stRaw = wasm.get_audio_state_json?.();
     if (stRaw) {
       const st = JSON.parse(stRaw);
-      const muted = Boolean(st.muted);
+      muted = Boolean(st.muted);
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;
-      const silenceLoops = muted || menuOpen;
+      const silenceLoops = muted || menuOpen || !audioRunning;
       sfxScale = Number.isFinite(st.sfxVol) ? Math.max(0, Math.min(1.5, st.sfxVol / 0.65)) : 1.0;
       syncLoopVoice("engine", st.engineWav, silenceLoops ? 0 : st.engineVol * sfxScale, st.enginePitch || 1.0);
       syncLoopVoice("skid", st.skidWav, silenceLoops ? 0 : st.skidVol * sfxScale, 1.0);
@@ -366,13 +371,16 @@ function tickAudioFrame() {
       syncLoopVoice("stallLoop", st.stallLoopWav, silenceLoops ? 0 : st.stallLoopVol * sfxScale, 1.0);
       syncLoopVoice("weaponLoop", silenceLoops ? "" : st.weaponLoopWav, silenceLoops ? 0 : (st.weaponLoopVol ?? 0.42) * sfxScale, 1.0);
       syncPositionalVoices(st.voices, silenceLoops);
-      syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused), st.musicVol ?? 0.30);
+      syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused) || !audioRunning, st.musicVol ?? 0.30);
     }
+    // Always drain events so hovers never pile up while AudioContext is still locked!
     const evRaw = wasm.drain_audio_events_json?.();
-    if (evRaw && evRaw !== "[]") {
+    if (evRaw && evRaw !== "[]" && audioRunning && !muted) {
       for (const ev of JSON.parse(evRaw)) {
+        const isUiSfx = ev?.wav === "btover.wav" || ev?.wav === "btclick.wav" || ev?.wav === "listclick.wav" || ev?.wav === "notfit.wav" || /^fit[0-2]\.wav$/i.test(ev?.wav || "");
+        const mult = isUiSfx ? 1.0 : sfxScale;
         if (ev?.vo) playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale);
-        if (ev?.wav) playOneShotWav(ev.wav, (ev.vol ?? 0.7) * sfxScale, ev.pan ?? 0);
+        if (ev?.wav) playOneShotWav(ev.wav, (ev.vol ?? 0.7) * mult, ev.pan ?? 0);
       }
     }
   } catch {}

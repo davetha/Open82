@@ -16,11 +16,12 @@ use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, HudState, LensFlareOverlayState};
 
 use crate::shell::art::ShellArtCache;
-use crate::shell::garage::{grid_for_vehicle, part_allowed_in_space, weapons_with_lost};
+use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
-    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, MatchResultSummary, ShellCatalogRes,
-    ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
+    ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, LaunchSpec, MatchResultSummary,
+    ShellCatalogRes, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS,
+    next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -234,12 +235,7 @@ fn shell_input_system(
                     let field = shell.focused_field.take();
                     if field == Some(TextFieldId::ChatInput) && !shell.chat_input.trim().is_empty()
                     {
-                        let txt = std::mem::take(&mut shell.chat_input);
-                        let pkt = serde_json::json!({
-                            "type": "chat",
-                            "text": txt,
-                        });
-                        net.send_ws_json(pkt.to_string());
+                        send_mp_chat_message(shell, &net);
                     } else if field == Some(TextFieldId::CheatCode)
                         && !shell.cheat_input.trim().is_empty()
                     {
@@ -356,39 +352,72 @@ fn shell_input_system(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn queue_arena_launch(
-    shell: &mut ShellState,
-    pending: &mut PendingSceneReload,
-    level: &str,
-    mode: GameMode,
-    vehicle_vdf: Option<String>,
-    custom_vdf: Option<String>,
-    solo_bots: Option<usize>,
-    ai_skill: Option<u8>,
-) {
-    let clean = level.trim().trim_end_matches(".msa").to_ascii_lowercase();
+fn leave_multiplayer(net: &mut ShellNetClient, active_sim: Option<&mut ActiveSim>) {
+    net.disconnect_ws();
+    if let Some(sim) = active_sim {
+        sim.session.set_local_peer_id(None);
+        sim.mp_status = "SOLO + BOTS".to_string();
+    }
+}
+
+fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, spec: LaunchSpec) {
+    let clean = spec
+        .level
+        .trim()
+        .trim_end_matches(".msa")
+        .to_ascii_lowercase();
+    shell.load_generation = shell.load_generation.wrapping_add(1);
     shell.active_level = clean.clone();
-    shell.active_mode = mode;
+    shell.active_mode = spec.mode;
     shell.has_launched_game = true;
     shell.open = false;
     shell.loading_level = Some(clean.clone());
+    shell.loading_progress = 0.08;
+    shell.loading_error = None;
     shell.match_result = None;
     shell.prev_match_over = false;
     shell.focused_field = None;
     shell.dirty = true;
 
-    pending.next_mode = Some(mode);
-    pending.next_vehicle_vdf = vehicle_vdf;
-    if let Some(cv) = custom_vdf {
-        pending.next_custom_vdf = Some(cv);
-        pending.clear_custom_vdf = false;
-    } else {
-        pending.next_custom_vdf = None;
+    pending.next_mode = Some(spec.mode);
+    if spec.is_mission {
+        pending.clear_vehicle_vdf = true;
+        pending.next_vehicle_vdf = None;
         pending.clear_custom_vdf = true;
+        pending.next_custom_vdf = None;
+        pending.next_solo_bots = None;
+        pending.next_ai_skill = None;
+        pending.next_time_limit_min = Some(0);
+        pending.next_condition_limit = Some(0);
+        pending.clear_custom_ai_roster = true;
+        pending.next_custom_ai_roster = None;
+    } else {
+        pending.clear_vehicle_vdf = spec.vehicle_vdf.is_none();
+        pending.next_vehicle_vdf = spec.vehicle_vdf.clone();
+        if let Some(cv) = spec.custom_vdf.clone() {
+            pending.next_custom_vdf = Some(cv);
+            pending.clear_custom_vdf = false;
+        } else {
+            pending.next_custom_vdf = None;
+            pending.clear_custom_vdf = true;
+        }
+        pending.next_solo_bots = spec.solo_bots;
+        pending.next_ai_skill = spec.ai_skill;
+        if let Some(tl) = spec.time_limit_min {
+            pending.next_time_limit_min = Some(tl);
+        }
+        if let Some(cl) = spec.condition_limit {
+            pending.next_condition_limit = Some(cl);
+        }
+        if let Some(roster) = spec.custom_ai_roster.clone() {
+            pending.next_custom_ai_roster = Some(roster);
+            pending.clear_custom_ai_roster = false;
+        } else {
+            pending.next_custom_ai_roster = None;
+            pending.clear_custom_ai_roster = true;
+        }
     }
-    pending.next_solo_bots = solo_bots;
-    pending.next_ai_skill = ai_skill;
+    shell.last_launch = Some(spec);
 
     #[cfg(target_arch = "wasm32")]
     {
@@ -400,6 +429,36 @@ fn queue_arena_launch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn queue_arena_launch(
+    shell: &mut ShellState,
+    pending: &mut PendingSceneReload,
+    level: &str,
+    mode: GameMode,
+    vehicle_vdf: Option<String>,
+    custom_vdf: Option<String>,
+    solo_bots: Option<usize>,
+    ai_skill: Option<u8>,
+) {
+    let is_mission = vehicle_vdf.is_none() && custom_vdf.is_none() && solo_bots.is_none();
+    queue_launch_spec(
+        shell,
+        pending,
+        LaunchSpec {
+            level: level.to_string(),
+            mode,
+            is_mission,
+            vehicle_vdf,
+            custom_vdf,
+            solo_bots,
+            ai_skill,
+            time_limit_min: None,
+            condition_limit: None,
+            custom_ai_roster: None,
+        },
+    );
+}
+
 fn build_join_packet_json(
     shell: &ShellState,
     catalog: &ShellCatalogRes,
@@ -407,17 +466,9 @@ fn build_join_packet_json(
     arena: &str,
     mode: &str,
 ) -> String {
-    let car = shell.current_vehicle(catalog);
-    let custom_vdf = if shell.garage.dirty_custom_vdf {
-        let all = shell.available_vehicles(catalog);
-        Some(shell.garage.build_vdf_text(&car, &all, &catalog.garage))
-    } else {
-        None
-    };
+    let (car_vdf, vdf_text) = shell.current_loadout(catalog);
     let pw = if !shell.join_password.trim().is_empty() {
         Some(shell.join_password.trim().to_string())
-    } else if !shell.host_password.trim().is_empty() {
-        Some(shell.host_password.trim().to_string())
     } else {
         None
     };
@@ -427,8 +478,8 @@ fn build_join_packet_json(
         "name": shell.player_name,
         "arena": arena,
         "mode": mode,
-        "vehicle": car.vdf,
-        "custom_vdf": custom_vdf,
+        "vehicle": car_vdf,
+        "custom_vdf": Some(vdf_text),
         "paint": shell.garage.paint,
         "password": pw,
         "client_version": "open82-0.2.0",
@@ -452,12 +503,14 @@ fn play_shell_sfx(
 ) {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = vol;
-        crate::wasm_push_audio_event(wav);
+        crate::wasm_push_audio_event(wav, vol);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(bank), Some(assets)) = (audio_bank, audio_assets) {
-        i82_audio::play_one_shot(commands, bank, vfs, assets, wav, vol, now_secs, 0.04);
+        let saved_sfx = bank.sfx_volume;
+        bank.sfx_volume = 1.0;
+        i82_audio::play_one_shot(commands, bank, vfs, assets, wav, vol, now_secs, 0.03);
+        bank.sfx_volume = saved_sfx;
     }
 }
 
@@ -491,7 +544,7 @@ fn shell_button_system(
                 vfs.provider.as_ref(),
                 now_secs,
                 "btover.wav",
-                0.35,
+                1.0,
             );
         }
     }
@@ -506,15 +559,26 @@ fn shell_button_system(
         return;
     }
 
-    play_shell_sfx(
-        &mut commands,
-        audio_bank.as_deref_mut(),
-        audio_assets.as_deref_mut(),
-        vfs.provider.as_ref(),
-        now_secs,
-        "btclick.wav",
-        0.55,
+    let skip_default_click = matches!(
+        actions.first(),
+        Some(
+            ShellAction::GarageClickCell(..)
+                | ShellAction::GarageClickBayCell(..)
+                | ShellAction::GarageAutoPlaceSelected
+                | ShellAction::GarageSelectPart(..)
+        )
     );
+    if !skip_default_click {
+        play_shell_sfx(
+            &mut commands,
+            audio_bank.as_deref_mut(),
+            audio_assets.as_deref_mut(),
+            vfs.provider.as_ref(),
+            now_secs,
+            "btclick.wav",
+            0.65,
+        );
+    }
 
     for action in actions {
         if !matches!(action, ShellAction::FocusField(_)) {
@@ -523,6 +587,7 @@ fn shell_button_system(
         match action {
             ShellAction::Nav(screen) => {
                 shell.screen = screen;
+                shell.status_message = None;
                 if screen == ShellScreen::Multiplayer && !net.ws_connected {
                     net.fetch_rooms();
                 } else if screen == ShellScreen::Credits {
@@ -543,13 +608,7 @@ fn shell_button_system(
                     shell.open = false;
                     shell.dirty = true;
                 } else {
-                    let car = shell.current_vehicle(&catalog);
-                    let custom_vdf = if shell.garage.dirty_custom_vdf {
-                        let all = shell.available_vehicles(&catalog);
-                        Some(shell.garage.build_vdf_text(&car, &all, &catalog.garage))
-                    } else {
-                        None
-                    };
+                    let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                     let lvl = shell.active_level.clone();
                     let mode = shell.active_mode;
                     queue_arena_launch(
@@ -557,30 +616,42 @@ fn shell_button_system(
                         &mut pending,
                         &lvl,
                         mode,
-                        Some(car.vdf),
-                        custom_vdf,
+                        Some(car_vdf),
+                        Some(vdf_text),
                         Some(shell.ia_bots),
                         Some(shell.ia_skill),
                     );
                 }
             }
             ShellAction::RestartCurrent => {
-                let lvl = shell.active_level.clone();
-                let mode = shell.active_mode;
-                let car = shell.current_vehicle(&catalog);
-                queue_arena_launch(
-                    shell,
-                    &mut pending,
-                    &lvl,
-                    mode,
-                    Some(car.vdf),
-                    None,
-                    Some(shell.ia_bots),
-                    Some(shell.ia_skill),
-                );
+                if net.ws_connected {
+                    if net.is_host() {
+                        net.send_ws_json(
+                            serde_json::json!({ "type": "restart_match" }).to_string(),
+                        );
+                        shell.open = false;
+                        shell.dirty = true;
+                    }
+                } else if let Some(spec) = shell.last_launch.clone() {
+                    queue_launch_spec(shell, &mut pending, spec);
+                } else {
+                    let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                    let lvl = shell.active_level.clone();
+                    let mode = shell.active_mode;
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        &lvl,
+                        mode,
+                        Some(car_vdf),
+                        Some(vdf_text),
+                        Some(shell.ia_bots),
+                        Some(shell.ia_skill),
+                    );
+                }
             }
             ShellAction::ExitToMainMenu => {
-                net.disconnect_ws();
+                leave_multiplayer(&mut net, active_sim.as_deref_mut());
                 shell.screen = ShellScreen::Main;
                 shell.dirty = true;
             }
@@ -611,62 +682,51 @@ fn shell_button_system(
             ShellAction::LaunchInstantPreset(idx) => {
                 if let Some(p) = catalog.garage.instant_presets.get(idx).cloned() {
                     let mode = GameMode::from_str_lossy(&p.mode);
-                    let car = shell.current_vehicle(&catalog);
-                    pending.next_time_limit_min = Some(p.time_limit_min);
-                    pending.next_condition_limit = Some(p.condition_limit);
-                    queue_arena_launch(
+                    let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                    queue_launch_spec(
                         shell,
                         &mut pending,
-                        &p.arena,
-                        mode,
-                        Some(car.vdf),
-                        None,
-                        Some(p.ai_bots as usize),
-                        Some(shell.ia_skill),
+                        LaunchSpec {
+                            level: p.arena,
+                            mode,
+                            is_mission: false,
+                            vehicle_vdf: Some(car_vdf),
+                            custom_vdf: Some(vdf_text),
+                            solo_bots: Some(p.ai_bots as usize),
+                            ai_skill: Some(shell.ia_skill),
+                            time_limit_min: Some(p.time_limit_min),
+                            condition_limit: Some(p.condition_limit),
+                            custom_ai_roster: None,
+                        },
                     );
                 }
             }
             ShellAction::LaunchInstantAction => {
                 let arenas = shell.available_arenas(&catalog);
-                let vehicles = shell.available_vehicles(&catalog);
                 let arena = arenas
                     .get(shell.ia_arena_idx % arenas.len().max(1))
                     .map(|a| a.0.clone())
                     .unwrap_or_else(|| "m10".to_string());
                 let mode = ALL_GAME_MODES[shell.ia_mode_idx % ALL_GAME_MODES.len()];
-                let car = vehicles
-                    .get(shell.ia_vehicle_idx % vehicles.len().max(1))
-                    .cloned()
-                    .unwrap_or_else(|| shell.current_vehicle(&catalog));
-                let custom_vdf = if shell.garage.dirty_custom_vdf
-                    && car.vdf.eq_ignore_ascii_case(&shell.garage.vehicle_vdf)
-                {
-                    Some(
-                        shell
-                            .garage
-                            .build_vdf_text(&car, &vehicles, &catalog.garage),
-                    )
-                } else {
-                    None
-                };
-                pending.next_time_limit_min = Some(shell.ia_time_limit_min);
-                pending.next_condition_limit = Some(shell.ia_condition_limit);
-                if shell.ia_use_custom_roster {
-                    pending.next_custom_ai_roster = Some(shell.ia_custom_roster.clone());
-                    pending.clear_custom_ai_roster = false;
-                } else {
-                    pending.next_custom_ai_roster = None;
-                    pending.clear_custom_ai_roster = true;
-                }
-                queue_arena_launch(
+                let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                let roster = shell
+                    .ia_use_custom_roster
+                    .then(|| shell.ia_custom_roster.clone());
+                queue_launch_spec(
                     shell,
                     &mut pending,
-                    &arena,
-                    mode,
-                    Some(car.vdf),
-                    custom_vdf,
-                    Some(shell.ia_bots),
-                    Some(shell.ia_skill),
+                    LaunchSpec {
+                        level: arena,
+                        mode,
+                        is_mission: false,
+                        vehicle_vdf: Some(car_vdf),
+                        custom_vdf: Some(vdf_text),
+                        solo_bots: Some(shell.ia_bots),
+                        ai_skill: Some(shell.ia_skill),
+                        time_limit_min: Some(shell.ia_time_limit_min),
+                        condition_limit: Some(shell.ia_condition_limit),
+                        custom_ai_roster: roster,
+                    },
                 );
             }
             ShellAction::CycleIaArena(d) => {
@@ -686,7 +746,9 @@ fn shell_button_system(
                 shell.ia_vehicle_idx =
                     (shell.ia_vehicle_idx as i32 + d).rem_euclid(len as i32) as usize;
                 if let Some(v) = vehicles.get(shell.ia_vehicle_idx) {
-                    shell.garage.load_vehicle(v, &catalog.garage);
+                    shell
+                        .garage
+                        .load_vehicle(v, &catalog.garage, shell.lost_features);
                 }
                 shell.dirty = true;
             }
@@ -736,11 +798,7 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::MpLeaveRoom => {
-                net.disconnect_ws();
-                if let Some(sim) = active_sim.as_deref_mut() {
-                    sim.session.set_local_peer_id(None);
-                    sim.mp_status = "SOLO + BOTS".to_string();
-                }
+                leave_multiplayer(&mut net, active_sim.as_deref_mut());
                 shell.status_message = Some("Left multiplayer room.".to_string());
                 shell.dirty = true;
             }
@@ -923,25 +981,38 @@ fn shell_button_system(
             ShellAction::GarageSetPartFilter(f) => {
                 shell.garage.part_filter = f;
                 shell.garage.part_page = 0;
+                if f < 3 {
+                    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+                    if let Some((idx, _)) = all_weapons
+                        .iter()
+                        .enumerate()
+                        .find(|(_, w)| w.item_type == u32::from(f))
+                    {
+                        shell.garage.selected_part_idx = idx;
+                    }
+                }
                 shell.dirty = true;
             }
             ShellAction::GarageSelectPart(idx) => {
                 shell.garage.selected_part_idx = idx;
+                play_shell_sfx(
+                    &mut commands,
+                    audio_bank.as_deref_mut(),
+                    audio_assets.as_deref_mut(),
+                    vfs.provider.as_ref(),
+                    now_secs,
+                    "listclick.wav",
+                    0.75,
+                );
                 shell.dirty = true;
             }
             ShellAction::GaragePartPage(d) => {
-                let car = shell.current_vehicle(&catalog);
                 let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
-                let spaces = grid_for_vehicle(&catalog.garage, &car)
-                    .map(|g| g.spaces)
-                    .unwrap_or_default();
-                let cur_space = spaces.get(shell.garage.active_space_idx);
                 let count = all_weapons
                     .iter()
-                    .filter(|w| w.item_type == u32::from(shell.garage.part_filter))
-                    .filter(|w| cur_space.is_none_or(|sp| part_allowed_in_space(w, sp)))
+                    .filter(|w| w.item_type == u32::from(shell.garage.part_filter.min(2)))
                     .count();
-                let pages = count.div_ceil(7).max(1) as i32;
+                let pages = count.div_ceil(6).max(1) as i32;
                 shell.garage.part_page =
                     (shell.garage.part_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
@@ -951,27 +1022,111 @@ fn shell_button_system(
                 if !car.variants.is_empty() {
                     let len = car.variants.len() as i32;
                     let next = (shell.garage.variant_idx as i32 + d).rem_euclid(len) as usize;
-                    shell.garage.load_variant(&car, next, &catalog.garage);
+                    shell
+                        .garage
+                        .load_variant(&car, next, &catalog.garage, shell.lost_features);
                     shell.status_message =
                         Some(format!("Loaded variant: {}", shell.garage.variant_name));
                     shell.dirty = true;
                 }
             }
             ShellAction::GarageClickCell(x, y) => {
+                let bay_idx = shell.garage.active_space_idx;
                 let car = shell.current_vehicle(&catalog);
                 let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
-                    && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
+                    && let Some(sp) = grid.spaces.get(bay_idx)
                 {
                     if shell.garage.remove_at(&sp.name, x, y, &all_weapons) {
+                        play_shell_sfx(
+                            &mut commands,
+                            audio_bank.as_deref_mut(),
+                            audio_assets.as_deref_mut(),
+                            vfs.provider.as_ref(),
+                            now_secs,
+                            "listclick.wav",
+                            0.8,
+                        );
                         shell.status_message = Some(format!("Removed part at ({x},{y})"));
                     } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
                         if shell.garage.try_place_at(sp, wp, x, y, &all_weapons) {
+                            let fit_wav =
+                                ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
+                            play_shell_sfx(
+                                &mut commands,
+                                audio_bank.as_deref_mut(),
+                                audio_assets.as_deref_mut(),
+                                vfs.provider.as_ref(),
+                                now_secs,
+                                fit_wav,
+                                0.85,
+                            );
                             shell.status_message =
-                                Some(format!("Mounted {} in {} ({x},{y})", wp.name, sp.name));
+                                Some(format!("Mounted {} in {}", wp.name, sp.name));
                         } else {
+                            play_shell_sfx(
+                                &mut commands,
+                                audio_bank.as_deref_mut(),
+                                audio_assets.as_deref_mut(),
+                                vfs.provider.as_ref(),
+                                now_secs,
+                                "notfit.wav",
+                                0.85,
+                            );
                             shell.status_message = Some(format!(
                                 "Cannot mount {} at ({x},{y}) in {}",
+                                wp.name, sp.name
+                            ));
+                        }
+                    }
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::GarageClickBayCell(bay_idx, x, y) => {
+                shell.garage.active_space_idx = bay_idx;
+                let car = shell.current_vehicle(&catalog);
+                let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
+                    && let Some(sp) = grid.spaces.get(bay_idx)
+                {
+                    if shell.garage.remove_at(&sp.name, x, y, &all_weapons) {
+                        play_shell_sfx(
+                            &mut commands,
+                            audio_bank.as_deref_mut(),
+                            audio_assets.as_deref_mut(),
+                            vfs.provider.as_ref(),
+                            now_secs,
+                            "listclick.wav",
+                            0.8,
+                        );
+                        shell.status_message = Some(format!("Removed part from {}", sp.name));
+                    } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
+                        if shell.garage.try_place_at(sp, wp, x, y, &all_weapons) {
+                            let fit_wav =
+                                ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
+                            play_shell_sfx(
+                                &mut commands,
+                                audio_bank.as_deref_mut(),
+                                audio_assets.as_deref_mut(),
+                                vfs.provider.as_ref(),
+                                now_secs,
+                                fit_wav,
+                                0.85,
+                            );
+                            shell.status_message =
+                                Some(format!("Mounted {} in {}", wp.name, sp.name));
+                        } else {
+                            play_shell_sfx(
+                                &mut commands,
+                                audio_bank.as_deref_mut(),
+                                audio_assets.as_deref_mut(),
+                                vfs.provider.as_ref(),
+                                now_secs,
+                                "notfit.wav",
+                                0.85,
+                            );
+                            shell.status_message = Some(format!(
+                                "{} does not fit at ({x},{y}) in {}",
                                 wp.name, sp.name
                             ));
                         }
@@ -983,25 +1138,37 @@ fn shell_button_system(
                 let car = shell.current_vehicle(&catalog);
                 let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
-                    && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
+                    && let Some(wp) = all_weapons.get(shell.garage.selected_part_idx)
                 {
-                    let maybe_wp = all_weapons
-                        .get(shell.garage.selected_part_idx)
-                        .filter(|w| part_allowed_in_space(w, sp))
-                        .or_else(|| {
-                            all_weapons.iter().find(|w| {
-                                w.item_type == u32::from(shell.garage.part_filter)
-                                    && part_allowed_in_space(w, sp)
-                            })
-                        });
-                    if let Some(wp) = maybe_wp {
+                    let mut mounted_in = None;
+                    for sp in &grid.spaces {
                         if shell.garage.try_auto_place(sp, wp, &all_weapons) {
-                            shell.status_message =
-                                Some(format!("Mounted {} in {}", wp.name, sp.name));
-                        } else {
-                            shell.status_message =
-                                Some(format!("No open cells left in {} for {}", sp.name, wp.name));
+                            mounted_in = Some(sp.name.clone());
+                            break;
                         }
+                    }
+                    if let Some(bname) = mounted_in {
+                        play_shell_sfx(
+                            &mut commands,
+                            audio_bank.as_deref_mut(),
+                            audio_assets.as_deref_mut(),
+                            vfs.provider.as_ref(),
+                            now_secs,
+                            "fit0.wav",
+                            0.85,
+                        );
+                        shell.status_message = Some(format!("Mounted {} in {bname}", wp.name));
+                    } else {
+                        play_shell_sfx(
+                            &mut commands,
+                            audio_bank.as_deref_mut(),
+                            audio_assets.as_deref_mut(),
+                            vfs.provider.as_ref(),
+                            now_secs,
+                            "notfit.wav",
+                            0.85,
+                        );
+                        shell.status_message = Some(format!("No open legal bay for {}", wp.name));
                     }
                     shell.dirty = true;
                 }
@@ -1021,15 +1188,15 @@ fn shell_button_system(
             }
             ShellAction::GarageRestoreStock => {
                 let car = shell.current_vehicle(&catalog);
-                shell.garage.load_vehicle(&car, &catalog.garage);
+                shell
+                    .garage
+                    .load_vehicle(&car, &catalog.garage, shell.lost_features);
                 shell.status_message = Some(format!("Restored {} stock loadout.", car.name));
                 shell.dirty = true;
             }
             ShellAction::GarageSaveVdf => {
-                let car = shell.current_vehicle(&catalog);
-                let all = shell.available_vehicles(&catalog);
-                let vdf_text = shell.garage.build_vdf_text(&car, &all, &catalog.garage);
-                let stem = car.vdf.trim_end_matches(".vdf");
+                let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                let stem = car_vdf.trim_end_matches(".vdf");
                 let filename = format!("{stem}_custom.vdf");
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -1081,17 +1248,31 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::GarageEquipAndDrive => {
-                let car = shell.current_vehicle(&catalog);
-                let all = shell.available_vehicles(&catalog);
-                let vdf_text = shell.garage.build_vdf_text(&car, &all, &catalog.garage);
+                let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                 if shell.has_launched_game
                     && let Some(sim) = active_sim.as_deref_mut()
                 {
-                    sim.session
-                        .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref());
-                    sim.persisted_custom_vdf = Some(vdf_text);
-                    shell.open = false;
-                    shell.dirty = true;
+                    if sim
+                        .session
+                        .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref())
+                    {
+                        sim.persisted_custom_vdf = Some(vdf_text);
+                        shell.open = false;
+                        shell.dirty = true;
+                    } else {
+                        let lvl = shell.active_level.clone();
+                        let mode = shell.active_mode;
+                        queue_arena_launch(
+                            shell,
+                            &mut pending,
+                            &lvl,
+                            mode,
+                            Some(car_vdf),
+                            Some(vdf_text),
+                            Some(shell.ia_bots),
+                            Some(shell.ia_skill),
+                        );
+                    }
                 } else {
                     let lvl = shell.active_level.clone();
                     let mode = shell.active_mode;
@@ -1100,7 +1281,7 @@ fn shell_button_system(
                         &mut pending,
                         &lvl,
                         mode,
-                        Some(car.vdf),
+                        Some(car_vdf),
                         Some(vdf_text),
                         Some(shell.ia_bots),
                         Some(shell.ia_skill),
@@ -1136,7 +1317,9 @@ fn shell_button_system(
                     .find(|(_, v)| v.vdf.eq_ignore_ascii_case(&vdf))
                 {
                     shell.ia_vehicle_idx = i;
-                    shell.garage.load_vehicle(car, &catalog.garage);
+                    shell
+                        .garage
+                        .load_vehicle(car, &catalog.garage, shell.lost_features);
                     shell.status_message = Some(format!("Selected chassis: {}", car.name));
                     shell.dirty = true;
                 }
@@ -1172,15 +1355,18 @@ fn shell_button_system(
                     .find(|(_, v)| v.vdf.eq_ignore_ascii_case(vdf))
                 {
                     shell.ia_vehicle_idx = i;
-                    shell.garage.load_vehicle(car, &catalog.garage);
+                    shell
+                        .garage
+                        .load_vehicle(car, &catalog.garage, shell.lost_features);
                 }
+                let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                 queue_arena_launch(
                     shell,
                     &mut pending,
                     "m10",
                     GameMode::KillFest,
-                    Some(vdf.to_string()),
-                    None,
+                    Some(car_vdf),
+                    Some(vdf_text),
                     Some(2),
                     Some(1),
                 );
@@ -1190,13 +1376,25 @@ fn shell_button_system(
                 if let Some(bank) = audio_bank.as_deref_mut() {
                     bank.lost_features_audio = true;
                 }
+                let vehicles = shell.available_vehicles(&catalog);
+                if let Some((i, car)) = vehicles
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.vdf.eq_ignore_ascii_case("lostbike.vdf"))
+                {
+                    shell.ia_vehicle_idx = i;
+                    shell
+                        .garage
+                        .load_vehicle(car, &catalog.garage, shell.lost_features);
+                }
+                let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                 queue_arena_launch(
                     shell,
                     &mut pending,
                     "m07a",
                     GameMode::KillFest,
-                    Some("lostbike.vdf".to_string()),
-                    None,
+                    Some(car_vdf),
+                    Some(vdf_text),
                     Some(0),
                     Some(1),
                 );
@@ -1215,7 +1413,7 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::LostAudioPage(d) => {
-                let pages = catalog.lost_audio_clips.len().div_ceil(8).max(1) as i32;
+                let pages = catalog.lost_audio_clips.len().div_ceil(7).max(1) as i32;
                 shell.lost_audio_page =
                     (shell.lost_audio_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
@@ -1322,6 +1520,9 @@ fn shell_button_system(
             ShellAction::OptionsTestPoetry => {
                 if let Some(clip) = catalog.garage.poetry_clips.first() {
                     shell.status_message = Some(format!("Playing poetry clip: {clip}"));
+                    #[cfg(target_arch = "wasm32")]
+                    crate::wasm_push_vo_event(clip, 0.85);
+                    #[cfg(not(target_arch = "wasm32"))]
                     play_shell_sfx(
                         &mut commands,
                         audio_bank.as_deref_mut(),
@@ -1475,17 +1676,19 @@ fn shell_button_system(
                     net.send_ws_json(serde_json::json!({ "type": "restart_match" }).to_string());
                     shell.open = false;
                     shell.dirty = true;
+                } else if let Some(spec) = shell.last_launch.clone() {
+                    queue_launch_spec(shell, &mut pending, spec);
                 } else {
+                    let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                     let lvl = shell.active_level.clone();
                     let mode = shell.active_mode;
-                    let car = shell.current_vehicle(&catalog);
                     queue_arena_launch(
                         shell,
                         &mut pending,
                         &lvl,
                         mode,
-                        Some(car.vdf),
-                        None,
+                        Some(car_vdf),
+                        Some(vdf_text),
                         Some(shell.ia_bots),
                         Some(shell.ia_skill),
                     );
@@ -1564,10 +1767,7 @@ fn shell_net_and_art_poll_system(
                     net.ws_connected = true;
                 }
                 NetEvent::WsClosed(reason) => {
-                    net.ws_connected = false;
-                    net.local_peer_id = None;
-                    net.current_room_id = None;
-                    net.peers.clear();
+                    leave_multiplayer(&mut net, active_sim.as_deref_mut());
                     net.last_error = Some(reason.clone());
                     if let Some(sh) = shell.as_deref_mut() {
                         sh.status_message = Some(format!("MP disconnected: {reason}"));
@@ -1580,6 +1780,7 @@ fn shell_net_and_art_poll_system(
                             time.elapsed_secs_f64(),
                             &mut net,
                             shell.as_deref_mut(),
+                            &catalog,
                             &mut pending,
                             active_sim.as_deref_mut(),
                             vfs.provider.as_ref(),
@@ -1593,41 +1794,50 @@ fn shell_net_and_art_poll_system(
         }
     }
 
-    if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref_mut())
-        && let Some(want) = sh.loading_level.as_deref()
+    if let Some(sh) = shell.as_deref_mut()
+        && sh.loading_level.is_some()
     {
-        let cur = sim
-            .session
-            .world
-            .level_name
-            .trim_end_matches(".msa")
-            .to_ascii_lowercase();
-        if cur == want && pending.next_level.is_none() {
-            sh.loading_level = None;
-            sh.dirty = true;
-            if let Some(pid) = net.local_peer_id {
-                sim.session.set_local_peer_id(Some(pid));
-                sim.mp_status = format!("MP: {}", net.current_room_name);
-                sim.session.set_mp_ai_config(
-                    net.room_ai_bots,
-                    net.room_ai_difficulty,
-                    net.is_host(),
-                    vfs.provider.as_ref(),
-                );
+        #[cfg(target_arch = "wasm32")]
+        {
+            let p = crate::wasm_loading_progress();
+            if (p - sh.loading_progress).abs() > 0.01 {
+                sh.loading_progress = p.max(sh.loading_progress);
+                sh.dirty = true;
             }
-            for prop_id in net.pending_broken_props.drain(..) {
-                sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
-            }
-            for (owner, kind, pos, radius, damage) in net.pending_hazards.drain(..) {
-                sim.session
-                    .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, None);
-            }
-            let pending_vdfs: Vec<(u32, String)> = net.pending_remote_custom_vdfs.drain().collect();
-            for (peer_id, vdf_text) in pending_vdfs {
-                let _ =
-                    sim.session
-                        .set_remote_custom_vdf(peer_id, &vdf_text, vfs.provider.as_ref());
-            }
+        }
+    }
+
+    if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref_mut())
+        && sh.loading_level.is_some()
+        && sh.completed_load_generation == sh.load_generation
+        && pending.next_level.is_none()
+    {
+        sh.loading_level = None;
+        sh.loading_progress = 1.0;
+        sh.prev_match_over = sim.session.mode_runtime.match_over;
+        sh.dirty = true;
+        if let Some(pid) = net.local_peer_id {
+            sim.session.set_local_peer_id(Some(pid));
+            sim.mp_status = format!("MP: {}", net.current_room_name);
+            sim.session.set_mp_ai_config(
+                net.room_ai_bots,
+                net.room_ai_difficulty,
+                net.is_host(),
+                vfs.provider.as_ref(),
+            );
+        }
+        for prop_id in net.pending_broken_props.drain(..) {
+            sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
+        }
+        for (owner, kind, pos, radius, damage) in net.pending_hazards.drain(..) {
+            sim.session
+                .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, None);
+        }
+        let pending_vdfs: Vec<(u32, String)> = net.pending_remote_custom_vdfs.drain().collect();
+        for (peer_id, vdf_text) in pending_vdfs {
+            let _ = sim
+                .session
+                .set_remote_custom_vdf(peer_id, &vdf_text, vfs.provider.as_ref());
         }
     }
 
@@ -1646,7 +1856,9 @@ fn shell_net_and_art_poll_system(
         sh.dirty = true;
     }
 
-    if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref()) {
+    if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref())
+        && sh.loading_level.is_none()
+    {
         let now_over = sim.session.mission_runtime.is_none() && sim.session.mode_runtime.match_over;
         if now_over && !sh.prev_match_over {
             let mut rows: Vec<(String, i32, u32, u32)> = sim
@@ -1753,11 +1965,13 @@ fn shell_net_and_art_poll_system(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ws_packet(
     v: &serde_json::Value,
     elapsed_secs: f64,
     net: &mut ShellNetClient,
     shell: Option<&mut ShellState>,
+    catalog: &ShellCatalogRes,
     pending: &mut PendingSceneReload,
     active_sim: Option<&mut ActiveSim>,
     vfs: &dyn i82_vfs::VfsProvider,
@@ -1847,13 +2061,14 @@ fn handle_ws_packet(
                     Some(format!("Joined room '{room_name}' ({arena} / {mode_str})"));
                 if !sync_launch {
                     let mode = GameMode::from_str_lossy(&mode_str);
+                    let (car_vdf, vdf_text) = sh.current_loadout(catalog);
                     queue_arena_launch(
                         sh,
                         pending,
                         &arena,
                         mode,
-                        Some(sh.garage.vehicle_vdf.clone()),
-                        None,
+                        Some(car_vdf),
+                        Some(vdf_text),
                         None,
                         None,
                     );
@@ -1973,17 +2188,28 @@ fn handle_ws_packet(
             if let Some(ad) = v.get("ai_difficulty").and_then(|x| x.as_u64()) {
                 net.room_ai_difficulty = ad as u8;
             }
+            if let Some(sl) = v.get("sync_launch").and_then(|b| b.as_bool()) {
+                net.sync_launch = sl;
+            }
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
-            if let Some(sh) = shell {
+            if ty == "match_launched" {
+                net.local_ready = false;
+                for p in &mut net.peers {
+                    p.ready = false;
+                }
+            }
+            let should_launch = ty != "match_changed" || !net.sync_launch;
+            if should_launch && let Some(sh) = shell {
                 let mode = GameMode::from_str_lossy(&mode_str);
+                let (car_vdf, vdf_text) = sh.current_loadout(catalog);
                 queue_arena_launch(
                     sh,
                     pending,
                     &arena,
                     mode,
-                    Some(sh.garage.vehicle_vdf.clone()),
-                    None,
+                    Some(car_vdf),
+                    Some(vdf_text),
                     None,
                     None,
                 );

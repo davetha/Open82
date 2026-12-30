@@ -832,6 +832,7 @@ impl Plugin for DrivingHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudArtwork>()
             .init_resource::<HudDisplayOptions>()
+            .init_resource::<UiScaleOverride>()
             .init_resource::<HudCameraFadeState>()
             .init_resource::<WorldNameLabels>()
             .init_resource::<LensFlareOverlayState>()
@@ -860,6 +861,11 @@ impl Plugin for DrivingHudPlugin {
     }
 }
 
+/// Optional UI scale override (used by the unified Rust shell on phone viewports so menus stay
+/// readable at 1:1 CSS pixels instead of shrinking a 960x720 desktop console to ~40%).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct UiScaleOverride(pub Option<f32>);
+
 /// Retail NH1 (`0x10144df0`, `0x10144e30`): scale the 2D HUD linearly with viewport dimensions
 /// (authored against a 960×720 reference so 720p = 1.0x, 1080p = 1.5x, 4K = 3.0x, phone = 0.38x..1.0x).
 pub fn retail_hud_ui_scale(width: f32, height: f32) -> f32 {
@@ -870,6 +876,7 @@ pub fn retail_hud_ui_scale(width: f32, height: f32) -> f32 {
 
 fn sync_compact_hud_scale_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    scale_override: Option<Res<UiScaleOverride>>,
     mut ui_scale: Option<ResMut<UiScale>>,
 ) {
     let Some(ui_scale) = ui_scale.as_deref_mut() else {
@@ -878,7 +885,10 @@ fn sync_compact_hud_scale_system(
     let Ok(win) = windows.single() else {
         return;
     };
-    let target = retail_hud_ui_scale(win.width(), win.height());
+    let target = scale_override
+        .as_deref()
+        .and_then(|o| o.0)
+        .unwrap_or_else(|| retail_hud_ui_scale(win.width(), win.height()));
     if (ui_scale.0 - target).abs() > 0.01 {
         ui_scale.0 = target;
     }

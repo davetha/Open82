@@ -250,7 +250,7 @@ pub const LOST_VEHICLES: &[(&str, &str, &str)] = &[
         "Unshipped disc flying saucer with plasma pulse",
     ),
     (
-        "heligen01.vdf",
+        "helgen01.vdf",
         "Attack Helicopter",
         "Unshipped disc rotorcraft with full rotor spin & rockets",
     ),
