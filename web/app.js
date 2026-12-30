@@ -3732,7 +3732,8 @@ async function toggleMultiplayer(opts = null) {
       shell.wasm?.remove_remote_peer(msg.peer_id);
       shell.wasm?.set_mp_status(`MP: ${shell.mpPeers.size + 1} PLAYERS`);
       if (leaving) {
-        appendLobbyChat("System", `${leaving.name || `Driver-${msg.peer_id}`} left the game`);
+        // Retail M6 (`simtext.txt` #111)
+        appendLobbyChat("System", `${leaving.name || `Driver-${msg.peer_id}`} lost his connection to the host!`);
       }
       renderMpRoster();
     } else if (msg.type === "peer_team_changed") {

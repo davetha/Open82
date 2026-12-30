@@ -994,12 +994,11 @@ fn validate_custom_vdf_for_room_with_classes(
     if raw.len() > 8192 {
         return Err("Custom vehicle VDF exceeds 8192 bytes".to_string());
     }
-    // G3: reject malformed custom VDFs loudly instead of silently passing them
-    let def = i82_formats::ascii::parse_vdf(raw.trim()).map_err(|e| {
-        format!("You were booted for having an invalid vehicle! Invalid custom vehicle VDF: {e}")
-    })?;
+    // Retail M6 (`simtext.txt` #112): exact retail invalid-vehicle message without parser jargon.
+    let def = i82_formats::ascii::parse_vdf(raw.trim())
+        .map_err(|_| "You were booted for having an invalid vehicle!".to_string())?;
     if def.chassis.trim().is_empty() {
-        return Err("You were booted for having an invalid vehicle! Invalid custom vehicle VDF: missing Chassis".to_string());
+        return Err("You were booted for having an invalid vehicle!".to_string());
     }
 
     if room.max_value > 0
@@ -1915,7 +1914,8 @@ impl MpHub {
                                 if let Some(ver) = client_version.as_deref().map(str::trim).filter(|v| !v.is_empty())
                                     && ver != MP_PROTOCOL_VERSION
                                 {
-                                    Err("Your version of Interstate '82 does not match the host's version.".to_string())
+                                    // Retail M6 (`simtext.txt` #116)
+                                    Err("You do not have the same version of I82 as the host!".to_string())
                                 } else if !rooms.contains_key(&room_key) && rooms.len() >= 64 {
                                     Err("Too many active rooms on server".to_string())
                                 } else {
@@ -6065,7 +6065,7 @@ Vehicle_Data {
             .pop();
         match err {
             Some(ServerPacket::Error { message, .. }) => {
-                assert!(message.contains("does not match the host's version"));
+                assert_eq!(message, "You do not have the same version of I82 as the host!");
             }
             other => panic!("unexpected: {other:?}"),
         }

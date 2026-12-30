@@ -33,8 +33,6 @@ use bevy::solari::{
     pathtracer::{Pathtracer, PathtracingPlugin},
     prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins},
 };
-#[cfg(target_arch = "wasm32")]
-use i82_audio::{AnnouncerEvent, level_ambient_wav, mode_announcer_vo};
 use i82_audio::{
     EngineAudioMarker, I82AudioBank, MusicAudioMarker, RoadNoiseAudioMarker, SkidAudioMarker,
     StickyAudioMarker, TireLoopMix, WeaponLoopAudioMarker, component_damage_wav_opt,
@@ -43,6 +41,8 @@ use i82_audio::{
     resolve_tire_loop_mix, rollover_scrape_wav, select_sticky_loop, sync_engine_and_skid_audio,
     sync_sticky_audio,
 };
+#[cfg(target_arch = "wasm32")]
+use i82_audio::{level_ambient_wav, mode_announcer_vo};
 use i82_formats::ascii::{decode_i82_text, parse_cdf, parse_msa, parse_vdf};
 use i82_formats::image_fmt::{decode_bmp, decode_tga};
 use i82_formats::mrm::MrmTerrain;
@@ -5698,29 +5698,7 @@ pub fn step_simulation_system(
                         ));
                     }
                 }
-                let vo_ev = match ev {
-                    SimEvent::VehicleDestroyed { .. } => Some((AnnouncerEvent::Kill, 5.0)),
-                    SimEvent::FeedMessage(m) => {
-                        let low = m.to_ascii_lowercase();
-                        if low.contains("victory") || low.contains("has won") {
-                            Some((AnnouncerEvent::Victory, 6.0))
-                        } else if low.contains("has scored with") {
-                            Some((AnnouncerEvent::TroutScored, 4.0))
-                        } else if low.contains("has saved") {
-                            Some((AnnouncerEvent::TroutSaved, 4.0))
-                        } else if low.contains("has taken") && low.contains("trout") {
-                            Some((AnnouncerEvent::TroutTaken, 4.0))
-                        } else if low.contains("held the hot potato too long") {
-                            Some((AnnouncerEvent::HotPotatoBoom, 4.0))
-                        } else if low.contains("has the hot potato") {
-                            Some((AnnouncerEvent::HotPotatoPass, 4.0))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some((aev, min_vo)) = vo_ev
+                if let Some((aev, min_vo)) = i82_audio::announcer_event_for_sim_event(ev)
                     && bank.allow_one_shot("__cb_radio_vo__", now_secs, min_vo)
                 {
                     let seed = (now_secs * 100.0) as u32;

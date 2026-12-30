@@ -485,6 +485,34 @@ pub fn mode_announcer_vo(ev: AnnouncerEvent, seed: u32) -> &'static str {
     pool[(seed as usize) % pool.len()]
 }
 
+/// Retail NA6 (`mbrawl.slc` / `mpotat.slc` + `simtext.txt` #100–#109, #134):
+/// maps simulation events (including both first-person and third-person `simtext.txt` lines)
+/// to the structured `AnnouncerEvent` and minimum cooldown seconds.
+pub fn announcer_event_for_sim_event(ev: &SimEvent) -> Option<(AnnouncerEvent, f32)> {
+    match ev {
+        SimEvent::VehicleDestroyed { .. } => Some((AnnouncerEvent::Kill, 5.0)),
+        SimEvent::FeedMessage(m) => {
+            let low = m.to_ascii_lowercase();
+            if low.contains("victory") || low.contains("has won") || low.contains("you win") {
+                Some((AnnouncerEvent::Victory, 6.0))
+            } else if low.contains("scored with") {
+                Some((AnnouncerEvent::TroutScored, 4.0))
+            } else if low.contains("saved") && low.contains("trout") {
+                Some((AnnouncerEvent::TroutSaved, 4.0))
+            } else if low.contains("taken") && low.contains("trout") {
+                Some((AnnouncerEvent::TroutTaken, 4.0))
+            } else if low.contains("held the hot potato too long") {
+                Some((AnnouncerEvent::HotPotatoBoom, 4.0))
+            } else if low.contains("has the hot potato") || low.contains("you have the hot potato") {
+                Some((AnnouncerEvent::HotPotatoPass, 4.0))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn mode_announcement_wav(banner: &str) -> Option<&'static str> {
     let low = banner.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -1966,6 +1994,32 @@ mod tests {
         };
         assert!(event_audio_cue_with_pos_opts_for(&enemy_mg, false, Some(1)).is_some());
         assert!(event_audio_cue_with_pos_opts_for(&enemy_mg, false, Some(2)).is_none());
+
+        // Retail NA6: both first-person (#100-#104, #134) and third-person simtext lines map cleanly.
+        assert_eq!(
+            announcer_event_for_sim_event(&SimEvent::FeedMessage(
+                "You have saved your trout".to_string()
+            )),
+            Some((AnnouncerEvent::TroutSaved, 4.0))
+        );
+        assert_eq!(
+            announcer_event_for_sim_event(&SimEvent::FeedMessage(
+                "You have taken Red team's trout".to_string()
+            )),
+            Some((AnnouncerEvent::TroutTaken, 4.0))
+        );
+        assert_eq!(
+            announcer_event_for_sim_event(&SimEvent::FeedMessage(
+                "You held the hot potato too long!".to_string()
+            )),
+            Some((AnnouncerEvent::HotPotatoBoom, 4.0))
+        );
+        assert_eq!(
+            announcer_event_for_sim_event(&SimEvent::FeedMessage(
+                "Taurus has scored with Blue team's trout!".to_string()
+            )),
+            Some((AnnouncerEvent::TroutScored, 4.0))
+        );
     }
 
     #[test]
