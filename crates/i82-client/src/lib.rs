@@ -4237,10 +4237,93 @@ pub fn step_simulation_system(
     ),
 ) {
     let Some(mut sim_res) = active_sim else {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
+            let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
+            let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
+            wasm_entry::set_audio_state_json(format!(
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":0,\"musicPaused\":true,\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+            ));
+        }
         return;
     };
     let menu_open = shell_state.as_deref().is_some_and(|s| s.open);
     if menu_open && sim_res.session.local_peer_id.is_none() {
+        // P1-24: Silence active vehicle/world/weapon loops while paused in solo menu, and
+        // immediately propagate live Music/SFX volume and Master Mute changes from Options.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (_, sink_opt) in engine_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(0.0));
+                }
+            }
+            for (_, sink_opt) in skid_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(0.0));
+                }
+            }
+            for (_, sink_opt) in road_noise_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(0.0));
+                }
+            }
+            for (_, sink_opt) in sticky_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(0.0));
+                }
+            }
+            for (_, sink_opt) in weapon_loop_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(0.0));
+                }
+            }
+            for (_, _, sink_opt) in world_loop_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(0.0));
+                }
+            }
+            if let (Some(bank), Some(assets)) =
+                (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
+            {
+                let (effective_music_track, mission_music_paused) = resolve_mission_music_state(
+                    sim_res.session.world.music_track,
+                    sim_res
+                        .session
+                        .mission_runtime
+                        .as_ref()
+                        .map(|rt| &rt.presentation),
+                );
+                bank.music_paused = mission_music_paused;
+                ensure_level_music(
+                    &mut commands,
+                    bank,
+                    vfs.provider.as_ref(),
+                    assets,
+                    effective_music_track,
+                    &mut music_sinks,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (music_track_opt, mission_music_paused) = resolve_mission_music_state(
+                sim_res.session.world.music_track,
+                sim_res
+                    .session
+                    .mission_runtime
+                    .as_ref()
+                    .map(|rt| &rt.presentation),
+            );
+            let music_track_val = music_track_opt.unwrap_or(0);
+            let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
+            let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
+            let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
+            wasm_entry::set_audio_state_json(format!(
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+            ));
+        }
         return;
     }
     let typing_chat = menu_open || shell_state.as_deref().is_some_and(|s| s.ingame_chat_open);
@@ -16027,6 +16110,11 @@ pub(crate) fn wasm_loading_progress() -> f32 {
 pub(crate) fn wasm_push_audio_event(wav: &str, vol: f32) {
     let v = vol.clamp(0.0, 1.0);
     wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":{v:.3}}}"));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_push_stop_credits_event() {
+    wasm_entry::queue_audio_event_json("{\"stopCredits\":true}".to_string());
 }
 
 #[cfg(target_arch = "wasm32")]

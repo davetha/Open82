@@ -33,6 +33,11 @@ use crate::{
 
 pub struct DynaDyneShellPlugin;
 
+/// Marker component for the 164-second retail `credits.wav` playback entity so it stops
+/// cleanly on leaving Credits and never stacks across repeated visits (P3-3).
+#[derive(Component)]
+pub struct CreditsAudioMarker;
+
 impl Plugin for DynaDyneShellPlugin {
     fn build(&self, app: &mut App) {
         let base_url = default_server_base_url();
@@ -48,10 +53,85 @@ impl Plugin for DynaDyneShellPlugin {
                     shell_input_system,
                     shell_pointer_hit_test_system,
                     shell_button_system,
+                    sync_credits_audio_system,
                     rebuild_shell_ui_system,
                 )
                     .chain(),
             );
+    }
+}
+
+/// Manages single-instance `credits.wav` playback on both native desktop and WebAssembly:
+/// starts once when entering Credits, tracks live mute/volume changes, and stops immediately
+/// upon navigating away or closing the shell (P3-3).
+#[allow(clippy::too_many_arguments)]
+fn sync_credits_audio_system(
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))] mut commands: Commands,
+    shell: Option<Res<ShellState>>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))] mut audio_bank: Option<
+        ResMut<I82AudioBank>,
+    >,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))]
+    mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] vfs: Res<ActiveVfs>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))]
+    mut credits_sinks: Query<(Entity, Option<&mut AudioSink>), With<CreditsAudioMarker>>,
+    mut was_on_credits: Local<bool>,
+) {
+    let on_credits = shell
+        .as_deref()
+        .is_some_and(|s| s.open && s.screen == ShellScreen::Credits);
+    if on_credits && !*was_on_credits {
+        *was_on_credits = true;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::wasm_push_audio_event("credits.wav", 0.65);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (entity, _) in credits_sinks.iter() {
+                commands.entity(entity).despawn();
+            }
+            if let (Some(bank), Some(assets)) =
+                (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
+                && let Some(handle) = bank.load_or_get("credits.wav", vfs.provider.as_ref(), assets)
+            {
+                let vol = if bank.muted {
+                    0.0
+                } else {
+                    (bank.music_volume * 1.4).clamp(0.0, 1.0)
+                };
+                let mut settings = PlaybackSettings::DESPAWN;
+                settings.volume = bevy::audio::Volume::Linear(vol);
+                commands.spawn((AudioPlayer::new(handle), settings, CreditsAudioMarker));
+            }
+        }
+    } else if !on_credits && *was_on_credits {
+        *was_on_credits = false;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::wasm_push_stop_credits_event();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (entity, _) in credits_sinks.iter() {
+                commands.entity(entity).despawn();
+            }
+        }
+    } else if on_credits {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bank) = audio_bank.as_deref() {
+            let vol = if bank.muted {
+                0.0
+            } else {
+                (bank.music_volume * 1.4).clamp(0.0, 1.0)
+            };
+            for (_, sink_opt) in credits_sinks.iter_mut() {
+                if let Some(mut sink) = sink_opt {
+                    sink.set_volume(bevy::audio::Volume::Linear(vol));
+                }
+            }
+        }
     }
 }
 
@@ -723,16 +803,6 @@ fn shell_button_system(
                 shell.status_message = None;
                 if screen == ShellScreen::Multiplayer && !net.ws_connected {
                     net.fetch_rooms();
-                } else if screen == ShellScreen::Credits {
-                    play_shell_sfx(
-                        &mut commands,
-                        audio_bank.as_deref_mut(),
-                        audio_assets.as_deref_mut(),
-                        vfs.provider.as_ref(),
-                        now_secs,
-                        "credits.wav",
-                        0.65,
-                    );
                 }
                 shell.dirty = true;
             }
@@ -3045,4 +3115,86 @@ fn json_quat(v: Option<&serde_json::Value>) -> Quat {
         arr.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
     )
     .normalize()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn wave188_credits_audio_spawns_once_and_despawns_on_leave() {
+        let overlay = i82_vfs::MemoryOverlayProvider::new();
+        // Minimal valid 44-byte PCM WAV for credits.wav
+        let mut wav = Vec::with_capacity(48);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&22050u32.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 4]);
+        overlay.insert("credits.wav", wav);
+
+        let mut app = App::new();
+        let overlay = Arc::new(overlay);
+        app.insert_resource(ActiveVfs {
+            provider: overlay.clone(),
+            overlay,
+        });
+        app.insert_resource(Assets::<AudioSource>::default());
+        app.insert_resource(I82AudioBank::default());
+        let mut shell = ShellState::new(
+            true,
+            "m10".to_string(),
+            GameMode::KillFest,
+            None,
+            KeyBindings::default(),
+        );
+        shell.screen = ShellScreen::Main;
+        app.insert_resource(shell);
+        app.add_systems(Update, sync_credits_audio_system);
+
+        // On Main Menu: zero credits audio entities
+        app.update();
+        let count_menu = app
+            .world_mut()
+            .query_filtered::<Entity, With<CreditsAudioMarker>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(count_menu, 0);
+
+        // Enter Credits: exactly one tagged entity spawns, even across multiple ticks
+        app.world_mut().resource_mut::<ShellState>().screen = ShellScreen::Credits;
+        app.update();
+        app.update();
+        let count_credits = app
+            .world_mut()
+            .query_filtered::<Entity, With<CreditsAudioMarker>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(
+            count_credits, 1,
+            "credits.wav must spawn once and never stack"
+        );
+
+        // Leave Credits: despawns immediately
+        app.world_mut().resource_mut::<ShellState>().screen = ShellScreen::Main;
+        app.update();
+        let count_after = app
+            .world_mut()
+            .query_filtered::<Entity, With<CreditsAudioMarker>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(
+            count_after, 0,
+            "credits.wav must stop immediately on leaving Credits"
+        );
+    }
 }

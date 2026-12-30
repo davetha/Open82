@@ -104,6 +104,8 @@ const webAudio = {
   voAudio: null,
   musicEl: null,
   currentTrack: 0,
+  creditsVoice: null,
+  creditsCancelled: false,
 };
 
 function ensureAudioContext() {
@@ -274,6 +276,47 @@ function syncPositionalVoices(voices, muted) {
   }
 }
 
+function stopCreditsAudio() {
+  const cur = webAudio.creditsVoice;
+  if (!cur) return;
+  webAudio.creditsVoice = null;
+  try {
+    const now = webAudio.ctx?.currentTime ?? 0;
+    cur.gain.gain.cancelScheduledValues(now);
+    cur.gain.gain.setTargetAtTime(0.0001, now, 0.04);
+    cur.src.stop(now + 0.14);
+  } catch {}
+}
+
+function playCreditsWav(volume = 0.65) {
+  stopCreditsAudio();
+  const ctx = webAudio.ctx;
+  if (!ctx || ctx.state !== "running" || webAudio.missing.has("credits.wav")) return;
+  const buf = webAudio.buffers.get("credits.wav");
+  if (!buf) {
+    loadWavBuffer("credits.wav").then((b) => {
+      if (b && !webAudio.creditsCancelled) playCreditsWav(volume);
+    });
+    return;
+  }
+  const rawVol = Number(volume);
+  const effVol = Math.max(0, Math.min(1, Number.isFinite(rawVol) ? rawVol : 0.65));
+  if (effVol <= 0.004) return;
+  const now = ctx.currentTime;
+  const src = ctx.createBufferSource();
+  const gain = ctx.createGain();
+  src.buffer = buf;
+  gain.gain.setValueAtTime(effVol, now);
+  src.connect(gain);
+  gain.connect(ctx.destination);
+  const voice = { src, gain };
+  webAudio.creditsVoice = voice;
+  src.onended = () => {
+    if (webAudio.creditsVoice === voice) webAudio.creditsVoice = null;
+  };
+  src.start(now);
+}
+
 function playOneShotWav(wav, volume = 0.75, pan = 0) {
   const ctx = webAudio.ctx;
   const key = (wav || "").trim().toLowerCase();
@@ -375,8 +418,22 @@ function tickAudioFrame() {
     }
     // Always drain events so hovers never pile up while AudioContext is still locked!
     const evRaw = wasm.drain_audio_events_json?.();
-    if (evRaw && evRaw !== "[]" && audioRunning && !muted) {
+    if (muted && webAudio.creditsVoice) {
+      stopCreditsAudio();
+    }
+    if (evRaw && evRaw !== "[]") {
       for (const ev of JSON.parse(evRaw)) {
+        if (ev?.stopCredits) {
+          webAudio.creditsCancelled = true;
+          stopCreditsAudio();
+          continue;
+        }
+        if (!audioRunning || muted) continue;
+        if (ev?.wav && ev.wav.toLowerCase() === "credits.wav") {
+          webAudio.creditsCancelled = false;
+          playCreditsWav(ev.vol ?? 0.65);
+          continue;
+        }
         const isUiSfx = ev?.wav === "btover.wav" || ev?.wav === "btclick.wav" || ev?.wav === "listclick.wav" || ev?.wav === "notfit.wav" || /^fit[0-2]\.wav$/i.test(ev?.wav || "");
         const mult = isUiSfx ? 1.0 : sfxScale;
         if (ev?.vo) playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale);
