@@ -2033,6 +2033,9 @@ fn shell_net_and_art_poll_system(
                     }
                 }
                 NetEvent::CatalogLoaded(cat) => {
+                    if !cat.lost_audio_clips.is_empty() && catalog.lost_audio_clips.is_empty() {
+                        catalog.lost_audio_clips = cat.lost_audio_clips.clone();
+                    }
                     catalog.garage = *cat;
                     catalog.loaded = true;
                     if let Some(sh) = shell.as_deref_mut()

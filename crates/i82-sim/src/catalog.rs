@@ -119,6 +119,8 @@ pub struct GarageCatalog {
     pub poetry_clips: Vec<String>,
     #[serde(default)]
     pub credits_lines: Vec<String>,
+    #[serde(default)]
+    pub lost_audio_clips: Vec<String>,
 }
 
 pub const RETAIL_POEMS: &[&str] = &[
@@ -881,6 +883,7 @@ pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> G
         brakes_tiers: default_brakes_tiers(),
         poetry_clips: scan_poetry_clips(game_dir, vfs),
         credits_lines: scan_credits_lines(game_dir, vfs),
+        lost_audio_clips: scan_unreferenced_audio_clips(vfs),
     }
 }
 

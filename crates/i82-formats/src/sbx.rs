@@ -775,6 +775,10 @@ mod tests {
     use super::*;
 
     fn zfs_path() -> PathBuf {
+        let cwd = Path::new(".game-data/i82/i82.zfs");
+        if cwd.exists() {
+            return cwd.to_path_buf();
+        }
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82/i82.zfs")
     }
 

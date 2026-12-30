@@ -30,6 +30,10 @@ mod tests {
     use super::*;
 
     fn game_data_dir() -> PathBuf {
+        let cwd = Path::new(".game-data/i82");
+        if cwd.join("i82.zfs").exists() {
+            return cwd.to_path_buf();
+        }
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82")
     }
 

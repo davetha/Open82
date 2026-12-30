@@ -3492,15 +3492,28 @@ fn render_garage_screen(
     commands.spawn((
         ChildOf(info_box),
         Text::new(format!(
-            "Mounted: {} parts  |  Click cell to add/remove",
+            "Mounted: {} parts  |  Click bay cell to mount/remove",
             shell.garage.placements.len()
         )),
         TextFont {
-            font_size: FontSize::Px(10.0),
+            font_size: FontSize::Px(9.8),
             ..default()
         },
         TextColor(C_PHOSPHOR),
     ));
+    let desc_trim = car.description.trim();
+    if !desc_trim.is_empty() {
+        let short_desc: String = desc_trim.chars().take(78).collect();
+        commands.spawn((
+            ChildOf(info_box),
+            Text::new(short_desc),
+            TextFont {
+                font_size: FontSize::Px(9.5),
+                ..default()
+            },
+            TextColor(C_DIM),
+        ));
+    }
 
     if let Some(first_err) = room_violations.first() {
         commands.spawn((
@@ -4123,15 +4136,84 @@ fn render_lost_features_screen(
         },
         TextColor(C_AMBER),
     ));
-    for &(vdf, name, _) in LOST_VEHICLES {
-        spawn_push_btn(
-            commands,
-            left,
-            name,
-            "DRIVE",
-            ShellAction::LostLaunchVehicle(vdf),
-            chrome,
-        );
+    for &(vdf, name, blurb) in LOST_VEHICLES {
+        let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
+        let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
+        let normal_bd = Color::srgba(0.22, 0.38, 0.52, 0.72);
+        let card = commands
+            .spawn((
+                ChildOf(left),
+                ShellAction::LostLaunchVehicle(vdf),
+                ShellHoverBg {
+                    normal: normal_bg,
+                    hover: hover_bg,
+                    border_normal: normal_bd,
+                    border_hover: C_AMBER,
+                },
+                BackgroundColor(normal_bg),
+                BorderColor::all(normal_bd),
+                Node {
+                    width: Val::Percent(100.0),
+                    padding: UiRect::axes(Val::Px(9.0), Val::Px(5.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        let meta = commands
+            .spawn((
+                ChildOf(card),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(1.5),
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(name),
+            TextFont {
+                font_size: FontSize::Px(11.5),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+        commands.spawn((
+            ChildOf(meta),
+            Text::new(blurb),
+            TextFont {
+                font_size: FontSize::Px(9.2),
+                ..default()
+            },
+            TextColor(C_DIM),
+        ));
+        commands.spawn((
+            ChildOf(card),
+            BackgroundColor(Color::srgba(0.05, 0.22, 0.10, 0.92)),
+            BorderColor::all(C_RETAIL_GREEN),
+            Node {
+                padding: UiRect::axes(Val::Px(7.0), Val::Px(3.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            children![(
+                Text::new("DRIVE"),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(C_RETAIL_GREEN),
+            )],
+        ));
     }
     spawn_push_btn(
         commands,
