@@ -1014,6 +1014,18 @@ fn shell_button_system(
                         ];
                         shell.host_max_value = BUDGETS[idx.min(BUDGETS.len() - 1)];
                     }
+                    DropdownId::HostTime => {
+                        const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
+                        shell.host_time_limit_min = TIMES[idx.min(TIMES.len() - 1)];
+                    }
+                    DropdownId::HostCondition => {
+                        const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
+                        shell.host_condition_limit = SCORES[idx.min(SCORES.len() - 1)];
+                    }
+                    DropdownId::HostPotato => {
+                        const POTATO: [u32; 6] = [15, 30, 45, 60, 90, 120];
+                        shell.host_potato_timer_sec = POTATO[idx.min(POTATO.len() - 1)];
+                    }
                 }
                 shell.open_dropdown = None;
                 shell.dropdown_page = 0;
@@ -1210,6 +1222,7 @@ fn shell_button_system(
                     "ai_difficulty": shell.host_ai_skill,
                     "time_limit_min": shell.host_time_limit_min,
                     "condition_limit": shell.host_condition_limit,
+                    "potato_timer_sec": shell.host_potato_timer_sec,
                     "max_weight_class": max_weight_class,
                     "max_value": shell.host_max_value,
                     "restrict_flags": shell.host_restrict_flags,

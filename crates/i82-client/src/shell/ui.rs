@@ -2882,6 +2882,40 @@ fn render_host_mp_screen(
         DropdownId::HostBudget,
         shell.open_dropdown == Some(DropdownId::HostBudget),
     );
+    let time_lbl = if shell.host_time_limit_min == 0 {
+        "Unlimited".to_string()
+    } else {
+        format!("{} min", shell.host_time_limit_min)
+    };
+    spawn_dropdown_row(
+        commands,
+        cols,
+        "TIME LIMIT",
+        &time_lbl,
+        DropdownId::HostTime,
+        shell.open_dropdown == Some(DropdownId::HostTime),
+    );
+    let cond_lbl = if shell.host_condition_limit == 0 {
+        "Unlimited".to_string()
+    } else {
+        format!("{} Pts/Laps", shell.host_condition_limit)
+    };
+    spawn_dropdown_row(
+        commands,
+        cols,
+        "SCORE / LAP LIMIT",
+        &cond_lbl,
+        DropdownId::HostCondition,
+        shell.open_dropdown == Some(DropdownId::HostCondition),
+    );
+    spawn_dropdown_row(
+        commands,
+        cols,
+        "POTATO TIMER",
+        &format!("{} sec", shell.host_potato_timer_sec),
+        DropdownId::HostPotato,
+        shell.open_dropdown == Some(DropdownId::HostPotato),
+    );
     let flags_row = commands
         .spawn((
             ChildOf(form),
@@ -6414,6 +6448,63 @@ fn render_dropdown_overlay(
                         }
                     })
                     .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::HostTime => {
+            const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
+            let sel = TIMES
+                .iter()
+                .position(|&t| t == shell.host_time_limit_min)
+                .unwrap_or(0);
+            (
+                "SELECT MATCH TIME LIMIT".to_string(),
+                TIMES
+                    .iter()
+                    .map(|&t| {
+                        if t == 0 {
+                            "Unlimited".into()
+                        } else {
+                            format!("{t} Minutes")
+                        }
+                    })
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::HostCondition => {
+            const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
+            let sel = SCORES
+                .iter()
+                .position(|&s| s == shell.host_condition_limit)
+                .unwrap_or(0);
+            (
+                "SELECT SCORE / LAP LIMIT".to_string(),
+                SCORES
+                    .iter()
+                    .map(|&s| {
+                        if s == 0 {
+                            "Unlimited".into()
+                        } else {
+                            format!("{s} Points / Laps")
+                        }
+                    })
+                    .collect(),
+                sel,
+                false,
+            )
+        }
+        DropdownId::HostPotato => {
+            const POTATO: [u32; 6] = [15, 30, 45, 60, 90, 120];
+            let sel = POTATO
+                .iter()
+                .position(|&p| p == shell.host_potato_timer_sec)
+                .unwrap_or(2);
+            (
+                "SELECT HOT POTATO TIMER".to_string(),
+                POTATO.iter().map(|&p| format!("{p} Seconds")).collect(),
                 sel,
                 false,
             )

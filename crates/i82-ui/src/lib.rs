@@ -2930,7 +2930,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(14.0),
                 right: Val::Percent(14.0),
-                top: Val::Px(74.0),
+                top: Val::Px(136.0),
                 padding: UiRect::all(Val::Px(14.0)),
                 border: UiRect::all(Val::Px(2.0)),
                 flex_direction: FlexDirection::Column,

@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::I82RenderConfig;
 use i82_render::realism::RealismOptions;
-use i82_sim::CustomBotConfig;
+use i82_render::I82RenderConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
+use i82_sim::CustomBotConfig;
 
+use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
-use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -91,6 +91,9 @@ pub enum DropdownId {
     HostSkill,
     HostWeight,
     HostBudget,
+    HostTime,
+    HostCondition,
+    HostPotato,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +408,7 @@ pub struct ShellState {
     pub host_ai_skill: u8,
     pub host_time_limit_min: u32,
     pub host_condition_limit: u32,
+    pub host_potato_timer_sec: u32,
     pub host_max_weight_idx: usize,
     pub host_max_value: u32,
     pub host_restrict_flags: Vec<String>,
@@ -498,6 +502,7 @@ impl ShellState {
             host_ai_skill: 1,
             host_time_limit_min: 10,
             host_condition_limit: 0,
+            host_potato_timer_sec: 45,
             host_max_weight_idx: 0,
             host_max_value: 0,
             host_restrict_flags: Vec::new(),
