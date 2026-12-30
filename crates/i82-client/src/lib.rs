@@ -3864,10 +3864,8 @@ pub fn step_simulation_system(
         || kb.steer_right == KeyCode::Numpad6;
     // Retail 0x100c2d40..0x100c2dbf: snapped side look (+90° left / -90° right) wins over simultaneous Look Back (180°).
     sim_res.look_yaw_offset = resolve_snapped_look_yaw(
-        keys.pressed(kb.look_left)
-            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft)),
-        keys.pressed(kb.look_right)
-            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowRight)),
+        keys.pressed(kb.look_left) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft)),
+        keys.pressed(kb.look_right) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowRight)),
         keys.pressed(kb.look_back) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
     );
     if keys.just_pressed(KeyCode::F5)
@@ -10095,8 +10093,9 @@ pub fn step_vfx_and_extras_system(
 
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
     for (parent, mut spot) in &mut light_q {
-        // Retail DLL 0x1006a63e / 0x1006a767 (R4): projected beam at SBX HLGTL is active ONLY on
-        // the local player vehicle when v.headlights_lit() is true; remote cars draw flares only.
+        // Retail DLL 0x1006a63e / 0x1006a767 / 0x10110018 (R4): projected beam at SBX HLGTL is
+        // active ONLY on the local player vehicle when v.headlights_lit() is true; when switched
+        // off, RGB cools asymmetrically at retail filament rates (R -= 8*dt, G -= 10*dt, B -= 12*dt).
         let on = veh_vis_q.get(parent.parent()).ok().is_some_and(|(_, sv)| {
             Some(sv.vehicle_id) == local_veh_id
                 && sim
@@ -10105,7 +10104,23 @@ pub fn step_vfx_and_extras_system(
                     .find(|v| v.id == sv.vehicle_id)
                     .is_some_and(|v| v.headlights_lit())
         });
-        spot.intensity = if on { 2_800_000.0 } else { 0.0 };
+        if on {
+            spot.color = Color::WHITE;
+            spot.intensity = 2_800_000.0;
+        } else if spot.intensity > 0.0 {
+            let srgba = spot.color.to_srgba();
+            let r = (srgba.red - 8.0 * dt).max(0.0);
+            let g = (srgba.green - 10.0 * dt).max(0.0);
+            let b = (srgba.blue - 12.0 * dt).max(0.0);
+            let peak = r.max(g).max(b);
+            if peak <= 0.001 {
+                spot.color = Color::WHITE;
+                spot.intensity = 0.0;
+            } else {
+                spot.color = Color::srgb(r, g, b);
+                spot.intensity = 2_800_000.0 * peak;
+            }
+        }
     }
 
     if let (Some(hud), Ok((camera, cam_gtf))) = (hud_state.as_deref_mut(), cam_q.single()) {

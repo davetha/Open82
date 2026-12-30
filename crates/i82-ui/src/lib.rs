@@ -1061,6 +1061,7 @@ enum HudTextRole {
 enum HudBarRole {
     TachArcClip,
     SpeedArcClip,
+    RedStubCondFill,
     InternalCondFill,
     ArmorCondFill,
     WeaponAmmo(usize),
@@ -2727,7 +2728,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
-            BackgroundColor(Color::srgba(0.14, 0.14, 0.14, 0.56)),
+            // Retail NH10 (`0x101428ec..0x10142a80`): depleted condition backing grey `0x90707070`.
+            BackgroundColor(Color::srgba(0.439, 0.439, 0.439, 0.565)),
             BorderColor::all(Color::srgba(0.08, 0.08, 0.08, 0.72)),
             Node {
                 position_type: PositionType::Absolute,
@@ -2743,16 +2745,28 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ))
         .id();
 
+    // Retail NH10: 20-unit red critical stub at the left end of the condition bar.
+    commands.spawn((
+        ChildOf(cond_frame),
+        HudBarRole::RedStubCondFill,
+        BackgroundColor(Color::srgba(1.0, 0.0, 0.0, 0.72)),
+        Node {
+            width: Val::Percent(5.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+
     commands.spawn((
         ChildOf(cond_frame),
         HudBarRole::InternalCondFill,
         HudImageRole::LifeBarInternal,
         ImageNode {
-            color: Color::srgba(0.96, 0.92, 0.18, 0.92),
+            color: Color::srgba(1.0, 1.0, 0.0, 0.90),
             image_mode: NodeImageMode::Stretch,
             ..default()
         },
-        BackgroundColor(Color::srgba(0.86, 0.84, 0.12, 0.25)),
+        BackgroundColor(Color::srgba(1.0, 1.0, 0.0, 0.25)),
         Node {
             width: Val::Percent(30.0),
             height: Val::Percent(100.0),
@@ -2765,13 +2779,13 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         HudBarRole::ArmorCondFill,
         HudImageRole::LifeBarArmor,
         ImageNode {
-            color: Color::srgba(0.14, 0.96, 0.26, 0.92),
+            color: Color::srgba(0.0, 1.0, 0.0, 0.90),
             image_mode: NodeImageMode::Stretch,
             ..default()
         },
-        BackgroundColor(Color::srgba(0.06, 0.86, 0.18, 0.25)),
+        BackgroundColor(Color::srgba(0.0, 1.0, 0.0, 0.25)),
         Node {
-            width: Val::Percent(70.0),
+            width: Val::Percent(65.0),
             height: Val::Percent(100.0),
             ..default()
         },
@@ -4086,16 +4100,19 @@ fn update_driving_hud_panels_and_bars(
         }
     }
 
-    // Retail NH10 (`0x101428ec..0x10142a80`): condition bar scales by 1 / (20 + max_armor + max_internal).
-    let (int_max_pct, arm_max_pct) = if snap.max_armor > 0.0 || snap.max_internal > 0.0 {
-        let denom = (20.0 + snap.max_armor.max(0.0) + snap.max_internal.max(0.0)).max(1.0);
-        (
-            (snap.max_internal.max(0.0) / denom) * 100.0,
-            (snap.max_armor.max(0.0) / denom) * 100.0,
-        )
-    } else {
-        (30.0, 70.0)
-    };
+    // Retail NH10 (`0x101428ec..0x10142a80`): condition bar scales by 1 / (20 + max_armor + max_internal)
+    // with a 20-unit red critical stub at the left edge.
+    let (red_stub_pct, int_max_pct, arm_max_pct) =
+        if snap.max_armor > 0.0 || snap.max_internal > 0.0 {
+            let denom = (20.0 + snap.max_armor.max(0.0) + snap.max_internal.max(0.0)).max(1.0);
+            (
+                (20.0 / denom) * 100.0,
+                (snap.max_internal.max(0.0) / denom) * 100.0,
+                (snap.max_armor.max(0.0) / denom) * 100.0,
+            )
+        } else {
+            (5.0, 28.0, 67.0)
+        };
 
     for (role, mut node) in &mut bar_q {
         match *role {
@@ -4106,6 +4123,9 @@ fn update_driving_hud_panels_and_bars(
             HudBarRole::SpeedArcClip => {
                 let frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
                 node.width = Val::Percent(frac * 100.0);
+            }
+            HudBarRole::RedStubCondFill => {
+                node.width = Val::Percent(if snap.destroyed { 0.0 } else { red_stub_pct });
             }
             HudBarRole::InternalCondFill => {
                 node.width = Val::Percent(snap.internal_frac.clamp(0.0, 1.0) * int_max_pct);
