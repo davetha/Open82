@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::I82RenderConfig;
 use i82_render::realism::RealismOptions;
-use i82_sim::CustomBotConfig;
+use i82_render::I82RenderConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
+use i82_sim::CustomBotConfig;
 
+use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
-use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -427,6 +427,7 @@ pub struct ShellState {
     pub garage_snapshot: Option<GarageEditorState>,
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
+    pub profanity_vo: bool,
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
     pub loading_level: Option<String>,
@@ -518,6 +519,7 @@ impl ShellState {
             garage_snapshot: None,
             completed_missions: Vec::new(),
             last_trip_mission: None,
+            profanity_vo: false,
             keybindings,
             status_message: None,
             loading_level: None,
@@ -693,6 +695,8 @@ pub struct ShellPersistedSettings {
     pub music_volume: f32,
     pub muted: bool,
     pub lost_features: bool,
+    #[serde(default)]
+    pub profanity_vo: bool,
     #[serde(default)]
     pub vehicle_vdf: Option<String>,
     #[serde(default)]

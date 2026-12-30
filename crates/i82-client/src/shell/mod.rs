@@ -150,6 +150,7 @@ fn setup_shell_system(
             bank.lost_features_audio = saved.lost_features;
         }
         state.lost_features = saved.lost_features;
+        state.profanity_vo = saved.profanity_vo;
         if let Some(kb_json) = saved.keybindings_json.as_deref() {
             state.keybindings.apply_json(kb_json);
         }
@@ -234,6 +235,7 @@ fn persist_shell_settings(
         music_volume: audio_bank.map_or(0.30, |b| b.music_volume),
         muted: audio_bank.is_some_and(|b| b.muted),
         lost_features: shell.lost_features,
+        profanity_vo: shell.profanity_vo,
         vehicle_vdf: catalog.loaded.then(|| shell.garage.vehicle_vdf.clone()),
         variant_idx: catalog.loaded.then_some(shell.garage.variant_idx),
         paint: shell.garage.paint.clone(),
@@ -1775,17 +1777,14 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::OptionsToggleProfanityVo => {
+                shell.profanity_vo = !shell.profanity_vo;
                 if let Some(sim) = active_sim.as_deref_mut() {
-                    sim.session.profanity_vo = !sim.session.profanity_vo;
-                    shell.status_message = Some(format!(
-                        "Profanity VO: {}",
-                        if sim.session.profanity_vo {
-                            "ON"
-                        } else {
-                            "OFF"
-                        }
-                    ));
+                    sim.session.profanity_vo = shell.profanity_vo;
                 }
+                shell.status_message = Some(format!(
+                    "Uncensored Profanity VO: {}",
+                    if shell.profanity_vo { "ON" } else { "OFF" }
+                ));
                 shell.dirty = true;
             }
             ShellAction::OptionsTestPoetry => {

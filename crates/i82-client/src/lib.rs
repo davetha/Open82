@@ -11474,7 +11474,7 @@ pub fn process_pending_reload(
     let preserved_profanity_vo = active_sim
         .as_ref()
         .map(|s| s.session.profanity_vo)
-        .unwrap_or(false);
+        .unwrap_or_else(|| shell_state.as_deref().is_some_and(|sh| sh.profanity_vo));
 
     let (preserved_mp_ai_bots, preserved_mp_ai_difficulty, preserved_mp_is_host) = active_sim
         .as_ref()

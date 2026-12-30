@@ -4420,6 +4420,7 @@ fn update_driving_hud_images_and_radar(
     time: Res<Time>,
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
+    hud_opts: Option<Res<HudDisplayOptions>>,
     target_overlay: Option<Res<RetailTargetOverlay>>,
     mut cam_fade: ResMut<HudCameraFadeState>,
     mut img_q: Query<
@@ -4823,8 +4824,10 @@ fn update_driving_hud_images_and_radar(
                 }
             }
             HudImageRole::ObjectiveCheck => {
-                let scripted = state.is_scripted_mission
-                    || (snap.game_mode != GameMode::Race && snap.mission_objective.is_some());
+                let show_helpers = hud_opts.as_deref().is_some_and(|h| h.show_helper_banners);
+                let scripted = show_helpers
+                    && (state.is_scripted_mission
+                        || (snap.game_mode != GameMode::Race && snap.mission_objective.is_some()));
                 let is_complete_banner = |text: &str| {
                     let upper = text.to_ascii_uppercase();
                     !upper.contains("INCOMPLETE")
@@ -5967,6 +5970,22 @@ mod tests {
             mission_beacon_dist_m: None,
             mission_notification: None,
             is_scripted_mission: true,
+        });
+        app.update();
+        {
+            let mut q = app.world_mut().query::<(&HudImageRole, &Node)>();
+            for (role, node) in q.iter(app.world()) {
+                if *role == HudImageRole::ObjectiveCheck {
+                    assert_eq!(
+                        node.display,
+                        Display::None,
+                        "Classic HUD (show_helper_banners=false) must hide ObjectiveCheck icon"
+                    );
+                }
+            }
+        }
+        app.insert_resource(HudDisplayOptions {
+            show_helper_banners: true,
         });
         app.update();
 

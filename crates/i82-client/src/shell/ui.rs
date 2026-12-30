@@ -4434,7 +4434,7 @@ fn render_options_screen(
             spawn_push_btn(
                 commands,
                 body,
-                "Audio Mute [U]",
+                "Master Audio [U]",
                 if audio_bank.is_some_and(|b| b.muted) {
                     "MUTED"
                 } else {
@@ -4481,7 +4481,7 @@ fn render_options_screen(
                 commands,
                 body,
                 "Uncensored Profanity VO",
-                "TOGGLE",
+                on_off(shell.profanity_vo),
                 ShellAction::OptionsToggleProfanityVo,
                 chrome,
             );
