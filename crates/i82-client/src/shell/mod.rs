@@ -16,7 +16,7 @@ use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, HudState, LensFlareOverlayState};
 
 use crate::shell::art::ShellArtCache;
-use crate::shell::garage::{grid_for_vehicle, part_allowed_in_space};
+use crate::shell::garage::{grid_for_vehicle, part_allowed_in_space, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, GraphicsPreset, KEYBIND_LABELS, MatchResultSummary, ShellCatalogRes,
@@ -705,13 +705,12 @@ fn shell_button_system(
             }
             ShellAction::GaragePartPage(d) => {
                 let car = shell.current_vehicle(&catalog);
+                let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 let spaces = grid_for_vehicle(&catalog.garage, &car)
                     .map(|g| g.spaces)
                     .unwrap_or_default();
                 let cur_space = spaces.get(shell.garage.active_space_idx);
-                let count = catalog
-                    .garage
-                    .weapons
+                let count = all_weapons
                     .iter()
                     .filter(|w| w.item_type == u32::from(shell.garage.part_filter))
                     .filter(|w| cur_space.is_none_or(|sp| part_allowed_in_space(w, sp)))
@@ -734,21 +733,14 @@ fn shell_button_system(
             }
             ShellAction::GarageClickCell(x, y) => {
                 let car = shell.current_vehicle(&catalog);
+                let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
                     && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
                 {
-                    if shell
-                        .garage
-                        .remove_at(&sp.name, x, y, &catalog.garage.weapons)
-                    {
+                    if shell.garage.remove_at(&sp.name, x, y, &all_weapons) {
                         shell.status_message = Some(format!("Removed part at ({x},{y})"));
-                    } else if let Some(wp) =
-                        catalog.garage.weapons.get(shell.garage.selected_part_idx)
-                    {
-                        if shell
-                            .garage
-                            .try_place_at(sp, wp, x, y, &catalog.garage.weapons)
-                        {
+                    } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
+                        if shell.garage.try_place_at(sp, wp, x, y, &all_weapons) {
                             shell.status_message =
                                 Some(format!("Mounted {} in {} ({x},{y})", wp.name, sp.name));
                         } else {
@@ -763,22 +755,21 @@ fn shell_button_system(
             }
             ShellAction::GarageAutoPlaceSelected => {
                 let car = shell.current_vehicle(&catalog);
+                let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
                     && let Some(sp) = grid.spaces.get(shell.garage.active_space_idx)
                 {
-                    let maybe_wp = catalog
-                        .garage
-                        .weapons
+                    let maybe_wp = all_weapons
                         .get(shell.garage.selected_part_idx)
                         .filter(|w| part_allowed_in_space(w, sp))
                         .or_else(|| {
-                            catalog.garage.weapons.iter().find(|w| {
+                            all_weapons.iter().find(|w| {
                                 w.item_type == u32::from(shell.garage.part_filter)
                                     && part_allowed_in_space(w, sp)
                             })
                         });
                     if let Some(wp) = maybe_wp {
-                        if shell.garage.try_auto_place(sp, wp, &catalog.garage.weapons) {
+                        if shell.garage.try_auto_place(sp, wp, &all_weapons) {
                             shell.status_message =
                                 Some(format!("Mounted {} in {}", wp.name, sp.name));
                         } else {

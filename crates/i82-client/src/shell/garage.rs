@@ -232,8 +232,8 @@ pub fn bike_chassis_grid() -> ChassisGridDef {
                 y: 0,
                 width: 2,
                 height: 3,
-                mask: 0b111111,
-                filename: "sgrsmhd1.rim".into(),
+                mask: 0xfc00_0000,
+                filename: "cftbik01.rim".into(),
                 image_width: 64,
                 image_height: 96,
                 max_cell: 6,
@@ -245,8 +245,8 @@ pub fn bike_chassis_grid() -> ChassisGridDef {
                 y: 0,
                 width: 2,
                 height: 2,
-                mask: 0b1111,
-                filename: "sgrsmbm1.rim".into(),
+                mask: 0xf000_0000,
+                filename: "cftbik02.rim".into(),
                 image_width: 64,
                 image_height: 64,
                 max_cell: 4,
@@ -258,7 +258,7 @@ pub fn bike_chassis_grid() -> ChassisGridDef {
                 y: 0,
                 width: 2,
                 height: 2,
-                mask: 0b1111,
+                mask: 0xf000_0000,
                 filename: "sgrlgin2.rim".into(),
                 image_width: 64,
                 image_height: 64,
@@ -384,32 +384,29 @@ pub fn grid_for_vehicle(
         .cloned()
 }
 
+pub fn mask_bit_msb(mask: u32, width: u32, x: u32, y: u32) -> bool {
+    if mask == 0 {
+        return true;
+    }
+    let idx = y * width + x;
+    if idx >= 32 {
+        return false;
+    }
+    ((mask >> (31 - idx)) & 1) != 0
+}
+
 pub fn cell_usable(space: &GridSpace, x: u32, y: u32) -> bool {
     if x >= space.width || y >= space.height {
         return false;
     }
-    if space.mask == 0 {
-        return true;
-    }
-    let bit = y * space.width + x;
-    if bit >= 32 {
-        return true;
-    }
-    (space.mask & (1u32 << bit)) != 0
+    mask_bit_msb(space.mask, space.width, x, y)
 }
 
 pub fn part_cell_filled(part: &WeaponCatalogEntry, dx: u32, dy: u32) -> bool {
     if dx >= part.width || dy >= part.height {
         return false;
     }
-    if part.mask == 0 {
-        return true;
-    }
-    let bit = dy * part.width + dx;
-    if bit >= 32 {
-        return true;
-    }
-    (part.mask & (1u32 << bit)) != 0
+    mask_bit_msb(part.mask, part.width, dx, dy)
 }
 
 impl GarageEditorState {
@@ -744,6 +741,136 @@ pub fn grid_plate_rim(car: &VehicleCatalogEntry, space: &GridSpace) -> &'static 
     }
 }
 
+pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
+    vec![
+        WeaponCatalogEntry {
+            id: "Acid_Thrower".into(),
+            file_stem: "gacthro".into(),
+            name: "[LOST] Acid Thrower".into(),
+            manuf: "1999 Disc Vault".into(),
+            description: "Cut corrosive acid projector recovered from ui565.zfs (gacthro.rim) & wacidthr.wav.".into(),
+            kind: "Weapon_Name".into(),
+            mount_point: "Weapon".into(),
+            width: 3,
+            height: 3,
+            mask: 0xff80_0000,
+            item_type: 0,
+            turreted: false,
+            sprite_file: "gacthro.rim".into(),
+            image_width: 67,
+            image_height: 67,
+            damage: 1450,
+            ammo: 18,
+            armor_points: 0,
+            cost: 4295,
+            weight: 1100,
+        },
+        WeaponCatalogEntry {
+            id: "Turreted_Acid_Thrower".into(),
+            file_stem: "gacthrot".into(),
+            name: "[LOST] Turreted Acid Thrower".into(),
+            manuf: "1999 Disc Vault".into(),
+            description: "Cut 360-degree roof-mounted Acid Thrower recovered from ui565.zfs (gacthrot.rim).".into(),
+            kind: "Weapon_Name".into(),
+            mount_point: "Roof".into(),
+            width: 4,
+            height: 4,
+            mask: 0xffff_0000,
+            item_type: 0,
+            turreted: true,
+            sprite_file: "gacthrot.rim".into(),
+            image_width: 89,
+            image_height: 89,
+            damage: 1450,
+            ammo: 18,
+            armor_points: 0,
+            cost: 6895,
+            weight: 1650,
+        },
+        WeaponCatalogEntry {
+            id: "Turreted_IR_Missile_Launcher".into(),
+            file_stem: "grlirmit".into(),
+            name: "[LOST] Turreted AIM-nein IR Missile".into(),
+            manuf: "Lockwell Global".into(),
+            description: "Cut 360-degree roof-mounted IR missile launcher recovered from ui565.zfs (grlirmit.rim).".into(),
+            kind: "Weapon_Name".into(),
+            mount_point: "Roof".into(),
+            width: 3,
+            height: 4,
+            mask: 0x3ffe_0000,
+            item_type: 0,
+            turreted: true,
+            sprite_file: "grlirmit.rim".into(),
+            image_width: 67,
+            image_height: 89,
+            damage: 7500,
+            ammo: 10,
+            armor_points: 0,
+            cost: 4295,
+            weight: 2600,
+        },
+        WeaponCatalogEntry {
+            id: "Turreted_Radar_Missile_Launcher".into(),
+            file_stem: "grradmit".into(),
+            name: "[LOST] Turreted Dr. Radar Missile".into(),
+            manuf: "4U Propulsion".into(),
+            description: "Cut 360-degree roof-mounted radar missile launcher recovered from ui565.zfs (grradmit.rim).".into(),
+            kind: "Weapon_Name".into(),
+            mount_point: "Roof".into(),
+            width: 4,
+            height: 4,
+            mask: 0x1fff_0000,
+            item_type: 0,
+            turreted: true,
+            sprite_file: "grradmit.rim".into(),
+            image_width: 89,
+            image_height: 89,
+            damage: 10_000,
+            ammo: 8,
+            armor_points: 0,
+            cost: 8495,
+            weight: 4800,
+        },
+        WeaponCatalogEntry {
+            id: "PopUp_Mine_Dropper".into(),
+            file_stem: "gbilmin".into(),
+            name: "[LOST] Pop-Up Bouncing Mine".into(),
+            manuf: "1999 Disc Vault".into(),
+            description: "Cut 2x3 bouncing anti-vehicle mine dropper recovered from ui565.zfs (gbilmin.rim).".into(),
+            kind: "Weapon_Name".into(),
+            mount_point: "Dropper".into(),
+            width: 2,
+            height: 3,
+            mask: 0xfc00_0000,
+            item_type: 0,
+            turreted: false,
+            sprite_file: "gbilmin.rim".into(),
+            image_width: 45,
+            image_height: 67,
+            damage: 9000,
+            ammo: 12,
+            armor_points: 0,
+            cost: 3495,
+            weight: 950,
+        },
+    ]
+}
+
+pub fn weapons_with_lost(
+    catalog: &GarageCatalog,
+    include_lost: bool,
+) -> Vec<WeaponCatalogEntry> {
+    let mut list = catalog.weapons.clone();
+    if include_lost {
+        for lw in lost_vault_garage_weapons() {
+            if !list.iter().any(|w| w.id.eq_ignore_ascii_case(&lw.id)) {
+                list.push(lw);
+            }
+        }
+    }
+    list
+}
+
 pub fn vehicles_with_lost(catalog: &GarageCatalog, include_lost: bool) -> Vec<VehicleCatalogEntry> {
     let mut list = catalog.vehicles.clone();
     if include_lost {
@@ -816,9 +943,9 @@ mod tests {
     fn wave162_rust_tetris_garage_places_validates_and_roundtrips_vdf() {
         let front = GridSpace {
             name: "FrontSpace".into(),
-            width: 3,
-            height: 2,
-            mask: 0b111111,
+            width: 5,
+            height: 3,
+            mask: 0xff8b_0000,
             turreted: false,
             ..Default::default()
         };
@@ -826,7 +953,7 @@ mod tests {
             name: "RoofSpace".into(),
             width: 2,
             height: 2,
-            mask: 0b1111,
+            mask: 0xf000_0000,
             turreted: true,
             ..Default::default()
         };
@@ -839,8 +966,8 @@ mod tests {
             kind: "Weapon".into(),
             mount_point: "Weapon".into(),
             width: 2,
-            height: 1,
-            mask: 0,
+            height: 2,
+            mask: 0xf000_0000,
             item_type: 0,
             turreted: false,
             sprite_file: "ghvymg.rim".into(),

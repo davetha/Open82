@@ -7,7 +7,8 @@ use i82_ui::{HudDisplayOptions, LensFlareOverlayState};
 
 use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{
-    cell_occupant_map, cell_usable, grid_for_vehicle, grid_plate_rim, part_allowed_in_space,
+    cell_occupant_map, cell_usable, find_weapon, grid_for_vehicle, grid_plate_rim,
+    part_allowed_in_space, weapons_with_lost,
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
@@ -1991,11 +1992,16 @@ fn render_garage_screen(
         );
     }
 
+    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
     if let Some(sp) = spaces.get(active_idx) {
         let plate_img = art
             .ensure(grid_plate_rim(&car, sp), vfs, images)
             .unwrap_or_default();
-        let occ = cell_occupant_map(&shell.garage.placements, &sp.name, &catalog.garage.weapons);
+        let occ = cell_occupant_map(&shell.garage.placements, &sp.name, &all_weapons);
+        let cell_w = 40.0f32;
+        let cell_h = 30.0f32;
+        let gap = 3.0f32;
+        let pad = 8.0f32;
         let board = commands
             .spawn((
                 ChildOf(left),
@@ -2006,9 +2012,10 @@ fn render_garage_screen(
                     ..default()
                 },
                 Node {
-                    padding: UiRect::all(Val::Px(8.0)),
+                    position_type: PositionType::Relative,
+                    padding: UiRect::all(Val::Px(pad)),
                     flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(3.0),
+                    row_gap: Val::Px(gap),
                     align_self: AlignSelf::Start,
                     ..default()
                 },
@@ -2020,7 +2027,7 @@ fn render_garage_screen(
                     ChildOf(board),
                     Node {
                         flex_direction: FlexDirection::Row,
-                        column_gap: Val::Px(3.0),
+                        column_gap: Val::Px(gap),
                         ..default()
                     },
                 ))
@@ -2028,67 +2035,59 @@ fn render_garage_screen(
             for x in 0..sp.width.min(7) {
                 let usable = cell_usable(sp, x, y);
                 let occupant = occ.get(&(x, y)).copied();
-                let (bg, border, lbl) = if !usable {
+                let (bg, border) = if !usable {
                     (
-                        Color::srgba(0.03, 0.03, 0.05, 0.35),
-                        Color::srgba(0.2, 0.2, 0.2, 0.3),
-                        "",
+                        Color::srgba(0.03, 0.03, 0.05, 0.30),
+                        Color::srgba(0.2, 0.2, 0.2, 0.25),
                     )
-                } else if let Some(wp) = occupant {
-                    let short = wp.file_stem.get(..4).unwrap_or(&wp.file_stem);
-                    (Color::srgba(0.68, 0.36, 0.08, 0.88), C_AMBER, short)
+                } else if occupant.is_some() {
+                    (Color::srgba(0.62, 0.34, 0.08, 0.62), C_AMBER)
                 } else {
-                    (Color::srgba(0.05, 0.16, 0.12, 0.45), C_MINT, "+")
+                    (Color::srgba(0.05, 0.20, 0.14, 0.42), C_MINT)
                 };
-                let cell = commands
-                    .spawn((
-                        ChildOf(row),
-                        ShellAction::GarageClickCell(x, y),
-                        BackgroundColor(bg),
-                        BorderColor::all(border),
-                        Node {
-                            width: Val::Px(38.0),
-                            height: Val::Px(28.0),
-                            border: UiRect::all(Val::Px(1.0)),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            ..default()
-                        },
-                    ))
-                    .id();
-                if let Some(wp) = occupant {
-                    if let Some(icon) = art.ensure(&wp.sprite_file, vfs, images) {
-                        commands.spawn((
-                            ChildOf(cell),
-                            ImageNode::new(icon),
-                            Node {
-                                width: Val::Px(32.0),
-                                height: Val::Px(22.0),
-                                ..default()
-                            },
-                        ));
-                    } else {
-                        commands.spawn((
-                            ChildOf(cell),
-                            Text::new(lbl.to_string()),
-                            TextFont {
-                                font_size: FontSize::Px(10.0),
-                                ..default()
-                            },
-                            TextColor(C_PHOSPHOR),
-                        ));
-                    }
-                } else if !lbl.is_empty() {
-                    commands.spawn((
-                        ChildOf(cell),
-                        Text::new(lbl.to_string()),
-                        TextFont {
-                            font_size: FontSize::Px(10.0),
-                            ..default()
-                        },
-                        TextColor(C_PHOSPHOR),
-                    ));
-                }
+                commands.spawn((
+                    ChildOf(row),
+                    ShellAction::GarageClickCell(x, y),
+                    BackgroundColor(bg),
+                    BorderColor::all(border),
+                    Node {
+                        width: Val::Px(cell_w),
+                        height: Val::Px(cell_h),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                ));
+            }
+        }
+        for pl in &shell.garage.placements {
+            if !pl.space_name.eq_ignore_ascii_case(&sp.name) {
+                continue;
+            }
+            let Some(wp) = find_weapon(&all_weapons, &pl.part_id) else {
+                continue;
+            };
+            let px_x = pad + pl.x as f32 * (cell_w + gap);
+            let px_y = pad + pl.y as f32 * (cell_h + gap);
+            let px_w = wp.width as f32 * cell_w + (wp.width.saturating_sub(1)) as f32 * gap;
+            let px_h = wp.height as f32 * cell_h + (wp.height.saturating_sub(1)) as f32 * gap;
+            if let Some(icon) = art.ensure(&wp.sprite_file, vfs, images) {
+                commands.spawn((
+                    ChildOf(board),
+                    ImageNode {
+                        image: icon,
+                        color: Color::WHITE,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(px_x + 2.0),
+                        top: Val::Px(px_y + 2.0),
+                        width: Val::Px((px_w - 4.0).max(16.0)),
+                        height: Val::Px((px_h - 4.0).max(16.0)),
+                        ..default()
+                    },
+                ));
             }
         }
     }
@@ -2209,9 +2208,7 @@ fn render_garage_screen(
     }
 
     let cur_space = spaces.get(active_idx);
-    let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = catalog
-        .garage
-        .weapons
+    let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
         .iter()
         .enumerate()
         .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter))
@@ -2238,7 +2235,7 @@ fn render_garage_screen(
         );
     }
 
-    if let Some(wp) = catalog.garage.weapons.get(shell.garage.selected_part_idx) {
+    if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
         let spec_box = commands
             .spawn((
                 ChildOf(right),
