@@ -113,7 +113,7 @@ impl Default for I82RenderConfig {
 pub fn tonemapping_for_config(
     cfg: &I82RenderConfig,
 ) -> bevy::core_pipeline::tonemapping::Tonemapping {
-    if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.any() {
+    if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.bits() != 0 {
         bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted
     } else {
         bevy::core_pipeline::tonemapping::Tonemapping::None
