@@ -413,6 +413,23 @@ pub struct MpBotPose<'a> {
     pub wheel_blown: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RemotePoseTarget {
+    target_pos: Vec3,
+    target_rot: Quat,
+    target_vel: Vec3,
+    target_ang_vel: Vec3,
+    age_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RemotePedTarget {
+    target_pos: Vec3,
+    target_yaw: f32,
+    target_vel: Vec3,
+    age_sec: f32,
+}
+
 #[cfg_attr(test, derive(Clone))]
 pub struct SimSession {
     pub world: SimWorld,
@@ -432,6 +449,9 @@ pub struct SimSession {
     wind: Vec3,
     pub remote_vehicle_ids: Vec<u32>,
     remote_generations: std::collections::HashMap<u32, u64>,
+    pub remote_smoothing_enabled: bool,
+    remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
+    remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
     pub remote_pedestrians: Vec<RemotePedestrian>,
     pub bots_enabled: bool,
     pub ai_skill: AiSkill,
@@ -1139,6 +1159,9 @@ impl SimSession {
             wind: Vec3::ZERO,
             remote_vehicle_ids: Vec::new(),
             remote_generations: Default::default(),
+            remote_smoothing_enabled: false,
+            remote_pose_targets: Default::default(),
+            remote_ped_targets: Default::default(),
             remote_pedestrians: Vec::new(),
             bots_enabled,
             ai_skill: AiSkill::Medium,
@@ -2364,10 +2387,23 @@ impl SimSession {
             {
                 rp.name = name;
                 rp.team = team;
-                rp.position = ped_pos;
-                rp.yaw = ped_yaw;
                 rp.velocity = ped_vel;
                 rp.grounded = ped_grounded;
+                if self.remote_smoothing_enabled && rp.position.distance(ped_pos) <= 12.0 {
+                    self.remote_ped_targets.insert(
+                        vehicle_id,
+                        RemotePedTarget {
+                            target_pos: ped_pos,
+                            target_yaw: ped_yaw,
+                            target_vel: ped_vel,
+                            age_sec: 0.0,
+                        },
+                    );
+                } else {
+                    rp.position = ped_pos;
+                    rp.yaw = ped_yaw;
+                    self.remote_ped_targets.remove(&vehicle_id);
+                }
             } else {
                 self.remote_pedestrians.push(RemotePedestrian {
                     peer_id: vehicle_id,
@@ -2379,9 +2415,121 @@ impl SimSession {
                     grounded: ped_grounded,
                     anim: 0,
                 });
+                self.remote_ped_targets.remove(&vehicle_id);
             }
         } else {
             self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
+            self.remote_ped_targets.remove(&vehicle_id);
+        }
+    }
+
+    /// Retail NM2: apply extended optional peer state (armor/health/engine/turret/ang_vel)
+    /// so target bars reflect real remote armor and engine-off remote cars vanish from radar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_remote_peer_extended_state(
+        &mut self,
+        vehicle_id: u32,
+        health: Option<f32>,
+        armor: Option<f32>,
+        max_armor: Option<f32>,
+        max_internal: Option<f32>,
+        engine_running: Option<bool>,
+        turret_yaw: Option<f32>,
+        ang_vel: Option<Vec3>,
+        selected_weapon: Option<u8>,
+    ) {
+        let Some(idx) = self.vehicles.iter().position(|v| v.id == vehicle_id) else {
+            return;
+        };
+        let v = &mut self.vehicles[idx];
+        if let Some(ma) = max_armor.filter(|x| x.is_finite() && *x > 0.0) {
+            v.spec.max_armor = ma;
+        }
+        if let Some(mi) = max_internal.filter(|x| x.is_finite() && *x > 0.0) {
+            v.spec.max_internal = mi;
+        }
+        if let Some(a) = armor.filter(|x| x.is_finite() && *x >= 0.0) {
+            v.armor = a.min(v.spec.max_armor.max(a));
+        }
+        if let Some(h) = health.filter(|x| x.is_finite() && *x >= 0.0) {
+            v.internal = h.min(v.spec.max_internal.max(h));
+        }
+        if let Some(eng) = engine_running {
+            v.engine_running = eng;
+        }
+        if let Some(av) = ang_vel.filter(|v| v.is_finite()) {
+            v.angular_velocity = av;
+            if let Some(target) = self.remote_pose_targets.get_mut(&vehicle_id) {
+                target.target_ang_vel = av;
+            }
+        }
+        if let Some(ty) = turret_yaw.filter(|x| x.is_finite()) {
+            for slot in &mut self.vehicle_weapons[idx] {
+                if slot.turreted {
+                    slot.turret_yaw = ty;
+                }
+            }
+        }
+        if let Some(sel) = selected_weapon {
+            let max_idx = self.vehicle_weapons[idx].len().saturating_sub(1);
+            v.weapon_selection.selected = (sel as usize).min(max_idx);
+        }
+    }
+
+    fn step_remote_pose_smoothing(&mut self, dt: f32) {
+        if !self.remote_smoothing_enabled || dt <= 0.0 {
+            return;
+        }
+        let blend = (1.0 - (-18.0 * dt).exp()).clamp(0.0, 1.0);
+        for v in &mut self.vehicles {
+            if !self.remote_vehicle_ids.contains(&v.id) {
+                continue;
+            }
+            let Some(target) = self.remote_pose_targets.get_mut(&v.id) else {
+                continue;
+            };
+            if target.age_sec < 0.25 {
+                let extrap_dt = dt.min(0.25 - target.age_sec);
+                target.target_pos += target.target_vel * extrap_dt;
+                let w_mag = target.target_ang_vel.length();
+                if w_mag > 1e-4 && w_mag < 12.0 {
+                    let dq =
+                        Quat::from_axis_angle(target.target_ang_vel / w_mag, w_mag * extrap_dt);
+                    target.target_rot = (dq * target.target_rot).normalize();
+                }
+            }
+            target.age_sec = (target.age_sec + dt).min(1.0);
+            if v.position.distance(target.target_pos) > 12.0 {
+                v.position = target.target_pos;
+                v.rotation = target.target_rot;
+            } else {
+                v.position = v.position.lerp(target.target_pos, blend);
+                v.rotation = v.rotation.slerp(target.target_rot, blend);
+            }
+            let (yaw, pitch, roll) = v.rotation.to_euler(glam::EulerRot::YXZ);
+            v.yaw = yaw;
+            v.pitch = pitch;
+            v.roll = roll;
+        }
+        for rp in &mut self.remote_pedestrians {
+            let Some(target) = self.remote_ped_targets.get_mut(&rp.peer_id) else {
+                continue;
+            };
+            if target.age_sec < 0.25 {
+                let extrap_dt = dt.min(0.25 - target.age_sec);
+                target.target_pos += target.target_vel * extrap_dt;
+            }
+            target.age_sec = (target.age_sec + dt).min(1.0);
+            if rp.position.distance(target.target_pos) > 12.0 {
+                rp.position = target.target_pos;
+                rp.yaw = target.target_yaw;
+            } else {
+                rp.position = rp.position.lerp(target.target_pos, blend);
+                let dy = (target.target_yaw - rp.yaw + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                rp.yaw += dy * blend;
+            }
         }
     }
 
@@ -2903,13 +3051,37 @@ impl SimSession {
                 self.vehicle_specials[idx].clear();
                 v.spec.vdf_file = clean_vdf;
             }
-            v.position = pos;
-            v.rotation = rot;
+            let smooth = self.remote_smoothing_enabled
+                && !respawned
+                && !destroyed
+                && !v.destroyed
+                && v.position.distance(pos) <= 12.0;
             v.velocity = vel;
-            let (yaw, pitch, roll) = rot.to_euler(glam::EulerRot::YXZ);
-            v.yaw = yaw;
-            v.pitch = pitch;
-            v.roll = roll;
+            if smooth {
+                let prev_ang = self
+                    .remote_pose_targets
+                    .get(&vehicle_id)
+                    .map(|t| t.target_ang_vel)
+                    .unwrap_or(v.angular_velocity);
+                self.remote_pose_targets.insert(
+                    vehicle_id,
+                    RemotePoseTarget {
+                        target_pos: pos,
+                        target_rot: rot.normalize(),
+                        target_vel: vel,
+                        target_ang_vel: prev_ang,
+                        age_sec: 0.0,
+                    },
+                );
+            } else {
+                v.position = pos;
+                v.rotation = rot;
+                let (yaw, pitch, roll) = rot.to_euler(glam::EulerRot::YXZ);
+                v.yaw = yaw;
+                v.pitch = pitch;
+                v.roll = roll;
+                self.remote_pose_targets.remove(&vehicle_id);
+            }
             if destroyed {
                 v.mark_wreck();
             } else {
@@ -4213,6 +4385,9 @@ impl SimSession {
         for (sound, position) in self.world.step_gates_and_switches(dt) {
             self.events.push(SimEvent::GateSound { sound, position });
         }
+
+        // Retail NM1: advance smooth remote vehicle & pedestrian pose interpolation/extrapolation.
+        self.step_remote_pose_smoothing(dt);
 
         // Gate solidity changes after integration. Resolve a newly active
         // overhead leaf before publishing the pose for this tick.
@@ -13265,5 +13440,87 @@ Springs = 0
 
         sim.set_local_peer_id(Some(99));
         assert!(sim.apply_cheat_code("KISS").contains("disabled"));
+    }
+
+    #[test]
+    fn wave150_remote_smoothing_and_extended_state() {
+        let Some(mut sim) = load_test_session("m10") else {
+            return;
+        };
+        sim.remote_smoothing_enabled = true;
+        let start = sim.vehicles[0].position + Vec3::new(15.0, 0.0, 0.0);
+        sim.upsert_remote_vehicle(
+            55,
+            "Zero".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            start,
+            Quat::IDENTITY,
+            Vec3::new(10.0, 0.0, 0.0),
+            false,
+        );
+        let next = start + Vec3::new(2.0, 0.0, 0.0);
+        sim.upsert_remote_vehicle(
+            55,
+            "Zero".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            next,
+            Quat::IDENTITY,
+            Vec3::new(10.0, 0.0, 0.0),
+            false,
+        );
+        let pos_before_step = sim.vehicles.iter().find(|v| v.id == 55).unwrap().position;
+        assert!(
+            pos_before_step.distance(start) < 0.01,
+            "NM1 smoothing must not hard-teleport on small packet deltas"
+        );
+        sim.step(FIXED_DT, &Default::default());
+        let pos_after_step = sim.vehicles.iter().find(|v| v.id == 55).unwrap().position;
+        assert!(
+            pos_after_step.x > start.x && pos_after_step.x < next.x + 0.5,
+            "NM1 smoothing should advance smoothly toward target, got {pos_after_step:?}"
+        );
+
+        let warp = start + Vec3::new(40.0, 0.0, 0.0);
+        sim.upsert_remote_vehicle(
+            55,
+            "Zero".to_string(),
+            0,
+            "litstock.vdf".to_string(),
+            warp,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+        );
+        assert!(
+            sim.vehicles
+                .iter()
+                .find(|v| v.id == 55)
+                .unwrap()
+                .position
+                .distance(warp)
+                < 0.01
+        );
+
+        sim.apply_remote_peer_extended_state(
+            55,
+            Some(80.0),
+            Some(45.0),
+            Some(120.0),
+            Some(100.0),
+            Some(false),
+            Some(0.75),
+            Some(Vec3::new(0.0, 1.2, 0.0)),
+            Some(0),
+        );
+        let v = sim.vehicles.iter().find(|v| v.id == 55).unwrap();
+        assert!((v.armor - 45.0).abs() < 0.01);
+        assert!(!v.engine_running);
+        let snap = sim.hud_snapshot();
+        assert!(
+            !snap.radar_blips.iter().any(|b| b.vehicle_id == 55),
+            "NM2 engine-off remote vehicle must disappear from radar"
+        );
     }
 }

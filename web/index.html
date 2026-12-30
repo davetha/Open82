@@ -1808,10 +1808,10 @@ body.touch-hud-active .ingame-chat {
                     <label for="host-max-weight">Max Weight Class</label>
                     <select id="host-max-weight">
                       <option value="any" selected>No Limit</option>
+                      <option value="motorcycle">Motorcycles</option>
                       <option value="light">Small</option>
                       <option value="medium">Medium</option>
                       <option value="heavy">Large</option>
-                      <option value="bus">Other (Bus / Truck)</option>
                     </select>
                   </div>
                 </div>
@@ -1883,7 +1883,8 @@ body.touch-hud-active .ingame-chat {
                   <input id="host-potato-timer" type="number" min="15" max="300" value="60">
                 </div>
               </div>
-              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;"><input id="host-auto-respawn" type="checkbox"> Room-Wide Auto-Respawn (Host rule synced to all players)</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-bottom:4px;"><input id="host-auto-respawn" type="checkbox"> Room-Wide Auto-Respawn (Host rule synced to all players)</label>
+              <label class="dd-chk-row" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;"><input id="host-sync-launch" type="checkbox"> Synchronize Launch (Hold start until all players Ready)</label>
               <div style="font:11px/1.45 var(--mono);color:#9ce6b0;padding:6px 8px;background:#070d14;border:1px solid #264159;">
                 AI bots take player slots. Remove bots in the lobby to make room for friends. The game closes when the last human leaves.
               </div>

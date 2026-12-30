@@ -11841,6 +11841,17 @@ mod wasm_entry {
             wheel_blown: u8,
             ped_anim: u8,
         },
+        SetPeerExtendedState {
+            id: u32,
+            health: Option<f32>,
+            armor: Option<f32>,
+            max_armor: Option<f32>,
+            max_internal: Option<f32>,
+            engine_running: Option<bool>,
+            turret_yaw: Option<f32>,
+            ang_vel: Option<Vec3>,
+            selected_weapon: Option<u8>,
+        },
         RemoteFire {
             peer_id: u32,
             origin: Vec3,
@@ -13033,6 +13044,7 @@ mod wasm_entry {
                                 && sim.session.vehicles.iter().find(|v| v.id == id).is_none_or(
                                     |v| !v.spec.vdf_file.eq_ignore_ascii_case(&veh_norm),
                                 );
+                            sim.session.remote_smoothing_enabled = true;
                             sim.session.upsert_remote_peer_state(
                                 id,
                                 name,
@@ -13120,6 +13132,31 @@ mod wasm_entry {
                                 .pending_mp
                                 .peer_visuals
                                 .insert(id, (steer, flags, wheel_blown, ped_anim));
+                        }
+                    }
+                    WasmBridgeCmd::SetPeerExtendedState {
+                        id,
+                        health,
+                        armor,
+                        max_armor,
+                        max_internal,
+                        engine_running,
+                        turret_yaw,
+                        ang_vel,
+                        selected_weapon,
+                    } => {
+                        if sim_is_ready && let Some(sim) = active_sim.as_deref_mut() {
+                            sim.session.apply_remote_peer_extended_state(
+                                id,
+                                health,
+                                armor,
+                                max_armor,
+                                max_internal,
+                                engine_running,
+                                turret_yaw,
+                                ang_vel,
+                                selected_weapon,
+                            );
                         }
                     }
                     WasmBridgeCmd::RemoteFire {
@@ -13524,10 +13561,42 @@ mod wasm_entry {
                     )
                 };
             let ped_anim = if on_foot { ped_animation_code(ped) } else { 0 };
+            let ext_v = sim
+                .session
+                .player_vehicle_index()
+                .and_then(|i| sim.session.vehicles.get(i))
+                .or_else(|| sim.session.vehicles.first());
+            let (ext_health, ext_armor, ext_max_armor, ext_max_internal, ext_engine, ext_ang, ext_turret, ext_sel) =
+                if let Some(v) = ext_v {
+                    let vidx = sim
+                        .session
+                        .vehicles
+                        .iter()
+                        .position(|c| c.id == v.id)
+                        .unwrap_or(0);
+                    let ty = sim
+                        .session
+                        .vehicle_weapons
+                        .get(vidx)
+                        .and_then(|ws| ws.iter().find(|w| w.turreted).map(|w| w.turret_yaw))
+                        .unwrap_or(0.0);
+                    (
+                        v.internal,
+                        v.armor,
+                        v.spec.max_armor,
+                        v.spec.max_internal,
+                        v.engine_running,
+                        v.angular_velocity,
+                        ty,
+                        sim.session.selected_weapon.min(255) as u8,
+                    )
+                } else {
+                    (100.0, 0.0, 100.0, 100.0, false, Vec3::ZERO, 0.0, 0u8)
+                };
             let bots_json = serde_json::to_string(&sim.session.mp_bot_poses())
                 .unwrap_or_else(|_| "[]".to_string());
             let json = format!(
-                "{{\"pos\":[{:.3},{:.3},{:.3}],\"rot\":[{:.4},{:.4},{:.4},{:.4}],\"vel\":[{:.3},{:.3},{:.3}],\"destroyed\":{},\"vehicle\":\"{}\",\"paint\":\"{}\",\"mode\":\"{}\",\"on_foot\":{},\"ped_pos\":[{:.3},{:.3},{:.3}],\"ped_yaw\":{:.4},\"ped_vel\":[{:.3},{:.3},{:.3}],\"ped_grounded\":{},\"steer\":{:.3},\"flags\":{},\"wheel_blown\":{},\"ped_anim\":{},\"bots\":{}}}",
+                "{{\"pos\":[{:.3},{:.3},{:.3}],\"rot\":[{:.4},{:.4},{:.4},{:.4}],\"vel\":[{:.3},{:.3},{:.3}],\"destroyed\":{},\"vehicle\":\"{}\",\"paint\":\"{}\",\"mode\":\"{}\",\"on_foot\":{},\"ped_pos\":[{:.3},{:.3},{:.3}],\"ped_yaw\":{:.4},\"ped_vel\":[{:.3},{:.3},{:.3}],\"ped_grounded\":{},\"steer\":{:.3},\"flags\":{},\"wheel_blown\":{},\"ped_anim\":{},\"health\":{:.2},\"armor\":{:.2},\"max_armor\":{:.2},\"max_internal\":{:.2},\"engine_running\":{},\"turret_yaw\":{:.4},\"ang_vel\":[{:.3},{:.3},{:.3}],\"selected_weapon\":{},\"bots\":{}}}",
                 p.x,
                 p.y,
                 p.z,
@@ -13555,6 +13624,16 @@ mod wasm_entry {
                 flags,
                 wheel_blown,
                 ped_anim,
+                ext_health,
+                ext_armor,
+                ext_max_armor,
+                ext_max_internal,
+                ext_engine,
+                ext_turret,
+                ext_ang.x,
+                ext_ang.y,
+                ext_ang.z,
+                ext_sel,
                 bots_json
             );
             *pose_lock.lock().unwrap() = json;
@@ -14310,6 +14389,39 @@ mod wasm_entry {
             flags,
             wheel_blown,
             ped_anim,
+        });
+    }
+
+    #[wasm_bindgen]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_remote_peer_extended_state(
+        id: u32,
+        health: f32,
+        armor: f32,
+        max_armor: f32,
+        max_internal: f32,
+        engine_running: i32,
+        turret_yaw: f32,
+        ax: f32,
+        ay: f32,
+        az: f32,
+        selected_weapon: i32,
+    ) {
+        push_bridge_cmd(WasmBridgeCmd::SetPeerExtendedState {
+            id,
+            health: (health >= 0.0 && health.is_finite()).then_some(health),
+            armor: (armor >= 0.0 && armor.is_finite()).then_some(armor),
+            max_armor: (max_armor > 0.0 && max_armor.is_finite()).then_some(max_armor),
+            max_internal: (max_internal > 0.0 && max_internal.is_finite()).then_some(max_internal),
+            engine_running: match engine_running {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            turret_yaw: turret_yaw.is_finite().then_some(turret_yaw),
+            ang_vel: (ax.is_finite() && ay.is_finite() && az.is_finite())
+                .then_some(Vec3::new(ax, ay, az)),
+            selected_weapon: (0..=255).contains(&selected_weapon).then_some(selected_weapon as u8),
         });
     }
 

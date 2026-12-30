@@ -3151,6 +3151,7 @@ async function toggleMultiplayer(opts = null) {
         vehicle: dom.vehicleSelect?.value || "litstock.vdf",
         custom_vdf: shell.mpUsingCustomVdf && shell.tetris ? shell.tetris.buildVdfText() : undefined,
         paint: shell.mpUsingCustomVdf ? (shell.tetris?.state?.paint || undefined) : undefined,
+        client_version: "open82-0.2.0",
       }),
     );
     dom.mpToggle.textContent = "Leave MP";
@@ -3335,6 +3336,22 @@ async function toggleMultiplayer(opts = null) {
         Number(merged.wheel_blown) || 0,
         Number(merged.ped_anim) || 0,
       );
+      if (shell.wasm?.set_remote_peer_extended_state) {
+        const av = Array.isArray(merged.ang_vel) ? merged.ang_vel : [NaN, NaN, NaN];
+        shell.wasm.set_remote_peer_extended_state(
+          merged.peer_id,
+          typeof merged.health === "number" ? merged.health : -1,
+          typeof merged.armor === "number" ? merged.armor : -1,
+          typeof merged.max_armor === "number" ? merged.max_armor : -1,
+          typeof merged.max_internal === "number" ? merged.max_internal : -1,
+          typeof merged.engine_running === "boolean" ? (merged.engine_running ? 1 : 0) : -1,
+          typeof merged.turret_yaw === "number" ? merged.turret_yaw : NaN,
+          Number(av[0]),
+          Number(av[1]),
+          Number(av[2]),
+          typeof merged.selected_weapon === "number" ? merged.selected_weapon : -1,
+        );
+      }
       if (bot) return;
       if (merged.custom_vdf && shell.mpPeerVdfs?.get(merged.peer_id) !== merged.custom_vdf) {
         if (!shell.mpPeerVdfs) shell.mpPeerVdfs = new Map();
@@ -4986,6 +5003,7 @@ function wireUi() {
           max_weight_class: maxWeightClass,
           restrict_flags: restrictFlags,
           auto_respawn: Boolean(dom.hostAutoRespawn?.checked),
+          sync_launch: Boolean(document.getElementById("host-sync-launch")?.checked),
           host: callsign,
         }),
       });
@@ -5320,19 +5338,45 @@ function wireUi() {
   }
 
     let ingameChatTeamOnly = false;
+  let ingameChatWhisperTarget = null;
+  const cycleIngameChatRecipient = () => {
+    const peers = Array.from(shell.mpPeers?.values?.() || []).filter((p) => p && p.peer_id !== shell.mpPeerId);
+    if (!ingameChatTeamOnly && !ingameChatWhisperTarget) {
+      ingameChatTeamOnly = true;
+      ingameChatWhisperTarget = null;
+    } else if (ingameChatTeamOnly) {
+      ingameChatTeamOnly = false;
+      ingameChatWhisperTarget = peers.length ? { id: peers[0].peer_id, name: peers[0].name } : null;
+    } else {
+      const idx = peers.findIndex((p) => p.peer_id === ingameChatWhisperTarget?.id);
+      if (idx >= 0 && idx + 1 < peers.length) {
+        ingameChatWhisperTarget = { id: peers[idx + 1].peer_id, name: peers[idx + 1].name };
+      } else {
+        ingameChatWhisperTarget = null;
+      }
+    }
+    syncIngameChatPrompt();
+  };
   const syncIngameChatPrompt = () => {
     if (!dom.ingameChatPrompt) return;
     const raw = dom.ingameChatInput?.value || "";
-    if (ingameChatTeamOnly || /^\/t(\s|$)/i.test(raw)) {
+    if (ingameChatWhisperTarget && !/^\/t(\s|$)/i.test(raw)) {
+      dom.ingameChatPrompt.textContent = `To:${ingameChatWhisperTarget.name}>`;
+    } else if (ingameChatTeamOnly || /^\/t(\s|$)/i.test(raw)) {
       const label = shell.mpTeam >= 1 && shell.mpTeam <= 4 ? `${teamMeta(shell.mpTeam).label} team` : "Team";
       dom.ingameChatPrompt.textContent = `To:${label}>`;
     } else {
       dom.ingameChatPrompt.textContent = "To:All>";
     }
   };
+  dom.ingameChatPrompt?.addEventListener("click", () => {
+    cycleIngameChatRecipient();
+    dom.ingameChatInput?.focus();
+  });
   const openIngameChat = (teamOnly = false) => {
     if (!dom.ingameChatBar || !dom.ingameChatInput) return;
     ingameChatTeamOnly = Boolean(teamOnly);
+    ingameChatWhisperTarget = null;
     dom.ingameChatBar.hidden = false;
     syncIngameChatPrompt();
     dom.ingameChatInput.focus();
@@ -5340,17 +5384,26 @@ function wireUi() {
   dom.ingameChatInput?.addEventListener("input", syncIngameChatPrompt);
   dom.ingameChatInput?.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (e.key === "Tab") {
+      e.preventDefault();
+      cycleIngameChatRecipient();
+      return;
+    }
     if (e.key === "Enter") {
       e.preventDefault();
       const raw = dom.ingameChatInput.value.trim();
       const isTeam = ingameChatTeamOnly || /^\/t\s+/i.test(raw);
+      const whisperTarget = ingameChatWhisperTarget;
       ingameChatTeamOnly = false;
+      ingameChatWhisperTarget = null;
       dom.ingameChatInput.value = "";
       syncIngameChatPrompt();
       if (dom.ingameChatBar) dom.ingameChatBar.hidden = true;
       dom.canvas.focus();
       if (raw) {
-        const pkt = buildChatPacket(raw, isTeam);
+        const pkt = whisperTarget && !/^\/(?:w|whisper|t)\s+/i.test(raw)
+          ? { type: "chat", text: raw, channel: "whisper", target_peer_id: whisperTarget.id, target_name: whisperTarget.name }
+          : buildChatPacket(raw, isTeam);
         if (shell.mpWs?.readyState === WebSocket.OPEN) {
           if (pkt.text) shell.mpWs.send(JSON.stringify(pkt));
         } else {
@@ -5360,6 +5413,7 @@ function wireUi() {
     } else if (e.key === "Escape") {
       e.preventDefault();
       ingameChatTeamOnly = false;
+      ingameChatWhisperTarget = null;
       dom.ingameChatInput.value = "";
       syncIngameChatPrompt();
       if (dom.ingameChatBar) dom.ingameChatBar.hidden = true;

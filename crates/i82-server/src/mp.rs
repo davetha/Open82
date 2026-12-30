@@ -65,6 +65,86 @@ impl BotPose {
     }
 }
 
+pub const MP_PROTOCOL_VERSION: &str = "open82-0.2.0";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MpBotSpec {
+    pub name: String,
+    pub vdf_file: String,
+    #[serde(default)]
+    pub team: i32,
+    #[serde(default)]
+    pub aggression: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedPeerState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_armor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_internal: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turret_yaw: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ang_vel: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_weapon: Option<u8>,
+}
+
+impl ExtendedPeerState {
+    pub fn sanitize(&mut self) {
+        if self.health.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            self.health = None;
+        }
+        if self.armor.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            self.armor = None;
+        }
+        if self.max_armor.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            self.max_armor = None;
+        }
+        if self
+            .max_internal
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            self.max_internal = None;
+        }
+        if self.turret_yaw.is_some_and(|v| !v.is_finite()) {
+            self.turret_yaw = None;
+        }
+        if self
+            .ang_vel
+            .is_some_and(|v| !v.iter().all(|x| x.is_finite()))
+        {
+            self.ang_vel = None;
+        }
+    }
+}
+
+fn sanitize_custom_bots(bots: Vec<MpBotSpec>, max_bots: usize) -> Vec<MpBotSpec> {
+    bots.into_iter()
+        .take(max_bots.min(MAX_BOTS as usize))
+        .map(|mut b| {
+            b.name = b.name.trim().chars().take(32).collect();
+            if b.name.is_empty() {
+                b.name = "AI Driver".to_string();
+            }
+            b.vdf_file = b.vdf_file.trim().to_ascii_lowercase();
+            if b.vdf_file.is_empty() || !b.vdf_file.ends_with(".vdf") {
+                b.vdf_file = "litstock.vdf".to_string();
+            }
+            b.team = b.team.clamp(0, 4);
+            b.aggression = b.aggression.min(4);
+            b
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerPose {
     pub peer_id: u32,
@@ -105,6 +185,8 @@ pub struct PeerPose {
     /// VDF callbacks from a prior connection even if a `peer_id` is reused.
     #[serde(default)]
     pub conn_gen: u64,
+    #[serde(flatten)]
+    pub ext: ExtendedPeerState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +227,10 @@ pub struct CreateRoomRequest {
     pub restrict_flags: Vec<String>,
     #[serde(default)]
     pub auto_respawn: bool,
+    #[serde(default)]
+    pub sync_launch: bool,
+    #[serde(default)]
+    pub custom_bots: Vec<MpBotSpec>,
     #[serde(default)]
     pub host: String,
 }
@@ -240,6 +326,8 @@ pub enum ClientPacket {
         custom_vdf: Option<String>,
         #[serde(default)]
         paint: Option<String>,
+        #[serde(default)]
+        client_version: Option<String>,
     },
     State {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -274,6 +362,8 @@ pub enum ClientPacket {
         wheel_blown: u8,
         #[serde(default)]
         ped_anim: u8,
+        #[serde(flatten)]
+        ext: ExtendedPeerState,
     },
     Fire {
         #[serde(default)]
@@ -349,6 +439,10 @@ pub enum ClientPacket {
         mode: String,
         #[serde(default)]
         team_count: Option<u8>,
+        #[serde(default)]
+        sync_launch: Option<bool>,
+        #[serde(default)]
+        custom_bots: Option<Vec<MpBotSpec>>,
     },
     RestartMatch,
     Ping {
@@ -416,6 +510,10 @@ pub enum ServerPacket {
         restrict_flags: Vec<String>,
         #[serde(default)]
         auto_respawn: bool,
+        #[serde(default)]
+        sync_launch: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        custom_bots: Vec<MpBotSpec>,
         peers: Vec<PeerPose>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bots: Vec<BotPose>,
@@ -535,6 +633,10 @@ pub enum ServerPacket {
         mode: String,
         #[serde(default)]
         team_count: u8,
+        #[serde(default)]
+        sync_launch: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        custom_bots: Vec<MpBotSpec>,
     },
     MatchRestarted {
         by_peer_id: u32,
@@ -597,6 +699,8 @@ pub struct RoomSummary {
     pub restrict_flags: Vec<String>,
     #[serde(default)]
     pub auto_respawn: bool,
+    #[serde(default)]
+    pub sync_launch: bool,
     pub persistent: bool,
     pub has_password: bool,
     pub mods: usize,
@@ -648,6 +752,8 @@ struct RoomState {
     host_flags: Vec<String>,
     restrict_flags: Vec<String>,
     auto_respawn: bool,
+    sync_launch: bool,
+    custom_bots: Vec<MpBotSpec>,
     persistent: bool,
     arena: String,
     mode: String,
@@ -1230,15 +1336,19 @@ fn sanitize_client_packet(mut packet: ClientPacket) -> Option<ClientPacket> {
             ped_pos,
             ped_yaw,
             ped_vel,
+            ext,
             ..
-        } if !all_finite(*pos)
-            || !all_finite(*rot)
-            || !all_finite(*vel)
-            || !ped_yaw.is_finite()
-            || !all_finite(*ped_pos)
-            || !all_finite(*ped_vel) =>
-        {
-            return None;
+        } => {
+            if !all_finite(*pos)
+                || !all_finite(*rot)
+                || !all_finite(*vel)
+                || !ped_yaw.is_finite()
+                || !all_finite(*ped_pos)
+                || !all_finite(*ped_vel)
+            {
+                return None;
+            }
+            ext.sanitize();
         }
         _ => {}
     }
@@ -1337,6 +1447,8 @@ impl MpHub {
                             .unwrap_or_default(),
                     ),
                     auto_respawn: false,
+                    sync_launch: false,
+                    custom_bots: Vec::new(),
                     persistent: true,
                     arena: arena.to_string(),
                     mode: mode.to_string(),
@@ -1425,6 +1537,7 @@ impl MpHub {
                 max_weight_class: r.max_weight_class.clone(),
                 restrict_flags: r.restrict_flags.clone(),
                 auto_respawn: r.auto_respawn,
+                sync_launch: r.sync_launch,
                 persistent: r.persistent,
                 has_password: !r.password.is_empty(),
                 mods: r.mods.len(),
@@ -1466,7 +1579,13 @@ impl MpHub {
             req.mode.trim().to_ascii_lowercase()
         };
         let max_players = req.max_players.clamp(2, 8);
-        let ai_bots = req.ai_bots.min(available_bots(max_players, 0));
+        let custom_bots =
+            sanitize_custom_bots(req.custom_bots, available_bots(max_players, 0) as usize);
+        let ai_bots = if !custom_bots.is_empty() {
+            custom_bots.len() as u8
+        } else {
+            req.ai_bots.min(available_bots(max_players, 0))
+        };
         let ai_difficulty = req.ai_difficulty.min(2);
         let time_limit_min = req.time_limit_min.min(999);
         let condition_limit = req.condition_limit.min(999);
@@ -1513,6 +1632,7 @@ impl MpHub {
             max_weight_class: max_weight_class.clone(),
             restrict_flags: restrict_flags.clone(),
             auto_respawn: req.auto_respawn,
+            sync_launch: req.sync_launch,
             persistent: false,
             has_password: !password.is_empty(),
             mods: 0,
@@ -1536,6 +1656,8 @@ impl MpHub {
                 host_flags,
                 restrict_flags,
                 auto_respawn: req.auto_respawn,
+                sync_launch: req.sync_launch,
+                custom_bots,
                 persistent: false,
                 arena,
                 mode,
@@ -1756,6 +1878,7 @@ impl MpHub {
                             vehicle,
                             custom_vdf,
                             paint,
+                            client_version,
                         } => {
                             // One room per socket. Accepting a second Join left this peer behind in
                             // its first room as a ghost that counted toward the player cap and, as
@@ -1789,7 +1912,11 @@ impl MpHub {
                                 };
                                 let supplied_pw = password.unwrap_or_default().trim().to_string();
                                 // M6: enforce the same 64-room cap on implicit Join room creation
-                                if !rooms.contains_key(&room_key) && rooms.len() >= 64 {
+                                if let Some(ver) = client_version.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                                    && ver != MP_PROTOCOL_VERSION
+                                {
+                                    Err("Your version of Interstate '82 does not match the host's version.".to_string())
+                                } else if !rooms.contains_key(&room_key) && rooms.len() >= 64 {
                                     Err("Too many active rooms on server".to_string())
                                 } else {
                                 let r = rooms.entry(room_key.clone()).or_insert_with(|| {
@@ -1818,6 +1945,8 @@ impl MpHub {
                                         host_flags: Vec::new(),
                                         restrict_flags: merged_flags(&[], self.map_rules.get(&map_filename(&arena)).copied().unwrap_or_default()),
                                         auto_respawn: false,
+                                        sync_launch: false,
+                                        custom_bots: Vec::new(),
                                         persistent: false,
                                         arena: arena.clone(),
                                         mode: mode.clone(),
@@ -1887,6 +2016,7 @@ impl MpHub {
                                         conn_gen: self
                                             .next_conn_gen
                                             .fetch_add(1, Ordering::Relaxed),
+                                        ext: ExtendedPeerState::default(),
                                     };
                                     let existing: Vec<PeerPose> = r.peers.values().cloned().collect();
                                     let broken_props: Vec<u32> = r.broken_props.iter().copied().collect();
@@ -1945,6 +2075,8 @@ impl MpHub {
                                         max_weight_class: r.max_weight_class.clone(),
                                         restrict_flags: r.restrict_flags.clone(),
                                         auto_respawn: r.auto_respawn,
+                                        sync_launch: r.sync_launch,
+                                        custom_bots: r.custom_bots.clone(),
                                         peers: existing,
                                         bots: r.bot_poses.clone(),
                                         broken_props,
@@ -1999,6 +2131,7 @@ impl MpHub {
                             flags,
                             wheel_blown,
                             ped_anim,
+                            ext,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let rejection = {
@@ -2036,6 +2169,7 @@ impl MpHub {
                                             peer.flags = flags;
                                             peer.wheel_blown = wheel_blown & 0x0F;
                                             peer.ped_anim = ped_anim;
+                                            peer.ext = ext;
                                             let mut switched_to_other_stock = false;
                                             if let Some(v) = vehicle
                                                 && !v.trim().is_empty()
@@ -2306,6 +2440,8 @@ impl MpHub {
                             arena,
                             mode,
                             team_count,
+                            sync_launch,
+                            custom_bots,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let rejected = {
@@ -2336,7 +2472,20 @@ impl MpHub {
                                             self.refresh_map_rules(r);
                                             r.mode = mode.clone();
                                             r.team_count = next_team_count;
-                                            r.ai_bots = ai_bots.min(available_bots(r.max_players, r.peers.len()));
+                                            if let Some(sl) = sync_launch {
+                                                r.sync_launch = sl;
+                                            }
+                                            if let Some(cb) = custom_bots {
+                                                let max_b = available_bots(r.max_players, r.peers.len()) as usize;
+                                                r.custom_bots = sanitize_custom_bots(cb, max_b);
+                                                r.ai_bots = if !r.custom_bots.is_empty() {
+                                                    r.custom_bots.len() as u8
+                                                } else {
+                                                    ai_bots.min(available_bots(r.max_players, r.peers.len()))
+                                                };
+                                            } else {
+                                                r.ai_bots = ai_bots.min(available_bots(r.max_players, r.peers.len()));
+                                            }
                                             r.ai_difficulty = ai_difficulty.min(2);
                                             r.bot_poses.truncate(usize::from(r.ai_bots));
                                             // M4 + N2: reassign peer teams when team count changes
@@ -2371,6 +2520,8 @@ impl MpHub {
                                                     arena,
                                                     mode,
                                                     team_count: r.team_count,
+                                                    sync_launch: r.sync_launch,
+                                                    custom_bots: r.custom_bots.clone(),
                                                 },
                                             ) {
                                                 let _ = r.tx.send(RoomMessage::to_room(j));
@@ -2481,11 +2632,15 @@ impl MpHub {
                         }
                         ClientPacket::LaunchMatch => {
                             if let Some(rk) = &joined_room {
-                                let rejected = {
+                                let reject_msg: Option<&'static str> = {
                                     let mut rooms = self.rooms.write().await;
                                     if let Some(r) = rooms.get_mut(rk) {
                                         if r.host_peer_id != Some(peer_id) {
-                                            true
+                                            Some("Only the room host can launch the match")
+                                        } else if r.sync_launch
+                                            && r.peers.values().any(|p| !p.ready)
+                                        {
+                                            Some("Waiting for all players to mark Ready (Synchronize Launch enabled).")
                                         } else {
                                             r.broken_props.clear();
                                             r.active_hazards.clear();
@@ -2506,16 +2661,15 @@ impl MpHub {
                                             ) {
                                                 let _ = r.tx.send(RoomMessage::to_room(j));
                                             }
-                                            false
+                                            None
                                         }
                                     } else {
-                                        false
+                                        None
                                     }
                                 };
-                                if rejected {
+                                if let Some(msg) = reject_msg {
                                     let err_json = serde_json::to_string(&ServerPacket::Error {
-                                        message: "Only the room host can launch the match"
-                                            .to_string(),
+                                        message: msg.to_string(),
                                         fatal: false,
                                     })
                                     .unwrap_or_default();
@@ -2759,6 +2913,8 @@ mod tests {
                 max_weight_class: String::new(),
                 restrict_flags: Vec::new(),
                 auto_respawn: false,
+                sync_launch: false,
+                custom_bots: Vec::new(),
                 host: "Dave".to_string(),
             })
             .await
@@ -2835,6 +2991,8 @@ mod tests {
             max_weight_class: String::new(),
             restrict_flags: vec![],
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             peers: vec![],
             broken_props: vec![],
             active_hazards: vec![],
@@ -3048,6 +3206,8 @@ mod tests {
                 "no_specials".to_string(),
             ],
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             peers: vec![],
             broken_props: vec![],
             active_hazards: vec![],
@@ -3093,6 +3253,7 @@ mod tests {
             max_weight_class: "light".to_string(),
             restrict_flags: vec!["no_missiles".to_string(), "no_lasers".to_string()],
             auto_respawn: false,
+            sync_launch: false,
             persistent: false,
             has_password: false,
             mods: 0,
@@ -3168,6 +3329,8 @@ mod tests {
                     "no_missiles".to_string(),
                 ],
                 auto_respawn: true,
+                sync_launch: false,
+                custom_bots: Vec::new(),
                 host: "Skeeter".to_string(),
             })
             .await
@@ -3209,6 +3372,7 @@ mod tests {
             flags: 0,
             wheel_blown: 0,
             ped_anim: 0,
+            ext: ExtendedPeerState::default(),
         };
         let state_json = serde_json::to_string(&state_pkt).expect("serialize state");
         let state_de: ClientPacket = serde_json::from_str(&state_json).expect("deserialize state");
@@ -3249,6 +3413,7 @@ mod tests {
             wheel_blown: 0,
             ped_anim: 0,
             conn_gen: 1,
+            ext: ExtendedPeerState::default(),
         };
         let pose_de: PeerPose =
             serde_json::from_str(&serde_json::to_string(&pose).expect("serialize pose"))
@@ -3290,6 +3455,8 @@ mod tests {
                 "no_lasers".to_string(),
             ],
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             persistent: false,
             arena: "m10".to_string(),
             mode: "killfest".to_string(),
@@ -3525,6 +3692,7 @@ Vehicle_Data {
             wheel_blown: 0b0101,
             ped_anim: 1,
             conn_gen: 2,
+            ext: ExtendedPeerState::default(),
         };
         let pose_json = serde_json::to_string(&pose).expect("serialize peer pose");
         let pose_de: PeerPose = serde_json::from_str(&pose_json).expect("deserialize peer pose");
@@ -3588,6 +3756,8 @@ Vehicle_Data {
             host_flags: Vec::new(),
             restrict_flags: flags.into_iter().map(str::to_string).collect(),
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             persistent: false,
             arena: "m10".to_string(),
             mode: "ctt".to_string(),
@@ -3702,6 +3872,8 @@ Vehicle_Data {
                 max_weight_class: String::new(),
                 restrict_flags: Vec::new(),
                 auto_respawn: false,
+                sync_launch: false,
+                custom_bots: Vec::new(),
                 host: "Taurus".to_string(),
             })
             .await
@@ -3739,6 +3911,8 @@ Vehicle_Data {
             max_weight_class: String::new(),
             restrict_flags: vec![],
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             peers: vec![],
             broken_props: vec![],
             active_hazards: vec![snap.clone()],
@@ -3779,6 +3953,8 @@ Vehicle_Data {
             host_flags: Vec::new(),
             restrict_flags: flags.into_iter().map(str::to_string).collect(),
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             persistent: false,
             arena: "m10".to_string(),
             mode: "killfest".to_string(),
@@ -3953,6 +4129,8 @@ Vehicle_Data {
             arena: "CUSTOM".into(),
             mode: "killfest".into(),
             team_count: None,
+            sync_launch: None,
+            custom_bots: None,
         })
         .await;
         host.expect("map switch", |p| matches!(p, ServerPacket::MatchChanged { restrict_flags, .. } if restrict_flags == &["no_shields", "no_slug", "no_energy_weapons"])).await;
@@ -4008,6 +4186,8 @@ Vehicle_Data {
             team_count: None,
             ai_bots,
             ai_difficulty: 0,
+            sync_launch: None,
+            custom_bots: None,
         };
         let one_easy = |p: &ServerPacket| {
             matches!(
@@ -4388,6 +4568,7 @@ Vehicle_Data {
             vehicle: "litstock.vdf".to_string(),
             custom_vdf: None,
             paint: None,
+            client_version: None,
         }
     }
 
@@ -4440,6 +4621,7 @@ Vehicle_Data {
             flags: 0,
             wheel_blown: 0,
             ped_anim: 0,
+            ext: ExtendedPeerState::default(),
         }
     }
 
@@ -5425,6 +5607,8 @@ Vehicle_Data {
             team_count: Some(0),
             ai_bots: 0,
             ai_difficulty: 1,
+            sync_launch: None,
+            custom_bots: None,
         })
         .await;
         guest
@@ -5461,6 +5645,8 @@ Vehicle_Data {
             team_count: Some(0),
             ai_bots: 0,
             ai_difficulty: 1,
+            sync_launch: None,
+            custom_bots: None,
         })
         .await;
         guest
@@ -5506,6 +5692,8 @@ Vehicle_Data {
             max_weight_class: String::new(),
             restrict_flags: Vec::new(),
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             host: "Host".to_string(),
         };
         let room = hub.create_room(req).await.unwrap();
@@ -5528,6 +5716,7 @@ Vehicle_Data {
             vehicle: "litstock.vdf".to_string(),
             custom_vdf: Some(custom_vdf.clone()),
             paint: Some("lit02.tga".to_string()),
+            client_version: None,
         })
         .await;
         let host_id = match host
@@ -5564,6 +5753,7 @@ Vehicle_Data {
             flags: 0,
             wheel_blown: 0,
             ped_anim: 0,
+            ext: ExtendedPeerState::default(),
         })
         .await;
 
@@ -5635,6 +5825,8 @@ Vehicle_Data {
             max_weight_class: String::new(),
             restrict_flags: Vec::new(),
             auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
             host: "Observer".to_string(),
         };
         let room = hub.create_room(req).await.unwrap();
@@ -5711,6 +5903,8 @@ Vehicle_Data {
                 max_weight_class: String::new(),
                 restrict_flags: Vec::new(),
                 auto_respawn: false,
+                sync_launch: false,
+                custom_bots: Vec::new(),
                 host: "Alice".to_string(),
             })
             .await
@@ -5767,6 +5961,175 @@ Vehicle_Data {
             !eve_pkts.iter().any(is_secret),
             "eavesdropper Eve must never receive Alice->Bob private whisper"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave150_extended_state_sync_launch_custom_bots_and_version_check() {
+        let hub = MpHub::new();
+        let summary = hub
+            .create_room(CreateRoomRequest {
+                name: "Sync Match".to_string(),
+                description: "M4+M5 test".to_string(),
+                password: String::new(),
+                arena: "m10".to_string(),
+                mode: "killfest".to_string(),
+                max_players: 4,
+                ai_bots: 0,
+                ai_difficulty: 2,
+                time_limit_min: 10,
+                condition_limit: 5,
+                team_count: 0,
+                potato_timer_sec: 30,
+                max_value: 0,
+                max_weight_class: String::new(),
+                restrict_flags: Vec::new(),
+                auto_respawn: false,
+                sync_launch: true,
+                custom_bots: vec![MpBotSpec {
+                    name: "Night Writer".to_string(),
+                    vdf_file: "litstock.vdf".to_string(),
+                    team: 1,
+                    aggression: 4,
+                }],
+                host: "Host".to_string(),
+            })
+            .await
+            .expect("create sync room");
+        assert!(summary.sync_launch);
+        assert_eq!(summary.ai_bots, 1);
+
+        // Legacy State JSON without NM2 fields deserializes cleanly.
+        let legacy: ClientPacket = serde_json::from_str(
+            r#"{"type":"state","pos":[1,2,3],"rot":[0,0,0,1],"vel":[0,0,0],"destroyed":false}"#,
+        )
+        .expect("legacy state");
+        match legacy {
+            ClientPacket::State { ext, .. } => assert_eq!(ext, ExtendedPeerState::default()),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // NM2 extended state fields round-trip flat on the wire.
+        let extended: ClientPacket = serde_json::from_str(
+            r#"{"type":"state","pos":[1,2,3],"rot":[0,0,0,1],"vel":[5,0,0],"destroyed":false,"health":75.5,"armor":40.0,"engine_running":false,"turret_yaw":1.25,"ang_vel":[0,0.5,0],"selected_weapon":2}"#,
+        )
+        .expect("extended state");
+        match extended {
+            ClientPacket::State { ext, .. } => {
+                assert_eq!(ext.health, Some(75.5));
+                assert_eq!(ext.armor, Some(40.0));
+                assert_eq!(ext.engine_running, Some(false));
+                assert_eq!(ext.turret_yaw, Some(1.25));
+                assert_eq!(ext.ang_vel, Some([0.0, 0.5, 0.0]));
+                assert_eq!(ext.selected_weapon, Some(2));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get({
+                let h = hub.clone();
+                move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |s| async move { h.handle_socket(s).await })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // M6: mismatched client_version is rejected with retail simtext #115 wording.
+        let mut bad = Client::connect(addr).await;
+        bad.send(&ClientPacket::Join {
+            room: summary.room.clone(),
+            room_name: None,
+            description: None,
+            password: None,
+            max_players: None,
+            name: "BadVer".to_string(),
+            arena: "m10".to_string(),
+            mode: "killfest".to_string(),
+            vehicle: "litstock.vdf".to_string(),
+            custom_vdf: None,
+            paint: None,
+            client_version: Some("open82-0.0.1".to_string()),
+        })
+        .await;
+        let err = bad
+            .expect("version mismatch error", |p| {
+                matches!(p, ServerPacket::Error { fatal: true, .. })
+            })
+            .await
+            .pop();
+        match err {
+            Some(ServerPacket::Error { message, .. }) => {
+                assert!(message.contains("does not match the host's version"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // M5: Synchronize Launch holds LaunchMatch until all peers are ready.
+        let mut host = Client::connect(addr).await;
+        host.send(&ClientPacket::Join {
+            room: summary.room.clone(),
+            room_name: None,
+            description: None,
+            password: None,
+            max_players: None,
+            name: "Host".to_string(),
+            arena: "m10".to_string(),
+            mode: "killfest".to_string(),
+            vehicle: "litstock.vdf".to_string(),
+            custom_vdf: None,
+            paint: None,
+            client_version: Some(MP_PROTOCOL_VERSION.to_string()),
+        })
+        .await;
+        let w = host
+            .expect("host welcome", |p| {
+                matches!(p, ServerPacket::Welcome { .. })
+            })
+            .await
+            .pop();
+        match w {
+            Some(ServerPacket::Welcome {
+                sync_launch,
+                custom_bots,
+                ..
+            }) => {
+                assert!(sync_launch);
+                assert_eq!(custom_bots.len(), 1);
+                assert_eq!(custom_bots[0].aggression, 4);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        host.send(&ClientPacket::LaunchMatch).await;
+        let hold = host
+            .expect("sync launch hold", |p| {
+                matches!(p, ServerPacket::Error { fatal: false, .. })
+            })
+            .await
+            .pop();
+        match hold {
+            Some(ServerPacket::Error { message, .. }) => {
+                assert!(message.contains("Synchronize Launch"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        host.send(&ClientPacket::SetReady { ready: true }).await;
+        host.expect("host ready", |p| {
+            matches!(p, ServerPacket::PeerReadyChanged { ready: true, .. })
+        })
+        .await;
+        host.send(&ClientPacket::LaunchMatch).await;
+        host.expect("launched", |p| {
+            matches!(p, ServerPacket::MatchLaunched { .. })
+        })
+        .await;
 
         server.abort();
     }
