@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::realism::RealismOptions;
 use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
-use i82_sim::CustomBotConfig;
 
-use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -190,6 +190,7 @@ impl GraphicsPreset {
                 cfg.enhanced_lighting = true;
                 cfg.raytraced_bake = true;
                 cfg.mesh_subdivision = true;
+                cfg.ultra_post_fx = true;
                 cfg.realism = RealismOptions::default();
             }
             Self::PhotorealV5 => {
@@ -199,6 +200,7 @@ impl GraphicsPreset {
                 cfg.enhanced_lighting = true;
                 cfg.raytraced_bake = true;
                 cfg.mesh_subdivision = true;
+                cfg.ultra_post_fx = true;
                 cfg.realism = RealismOptions::photoreal();
             }
         }
@@ -426,6 +428,7 @@ pub struct ShellState {
     pub options_tab: u8,
     pub lost_features: bool,
     pub lost_audio_page: usize,
+    pub mp_room_page: usize,
     pub credits_page: usize,
     pub keybind_page: usize,
     pub garage: GarageEditorState,
@@ -520,6 +523,7 @@ impl ShellState {
             options_tab: 0,
             lost_features: false,
             lost_audio_page: 0,
+            mp_room_page: 0,
             credits_page: 0,
             keybind_page: 0,
             garage: GarageEditorState::default(),
@@ -825,13 +829,23 @@ mod tests {
             GraphicsPreset::Classic1999
         );
         GraphicsPreset::PhotorealV5.apply(&mut cfg);
+        assert!(cfg.ultra_post_fx);
         assert_eq!(
             GraphicsPreset::from_config(&cfg),
             GraphicsPreset::PhotorealV5
         );
         assert_ne!(cfg.realism.bits(), 0);
         GraphicsPreset::Classic1999.apply(&mut cfg);
+        assert!(!cfg.ultra_post_fx);
         assert!(cfg.authentic_1999_fog);
         assert_eq!(cfg.realism.bits(), 0);
+        GraphicsPreset::EnhancedV4.apply(&mut cfg);
+        assert!(cfg.ultra_post_fx);
+        assert_eq!(
+            GraphicsPreset::from_config(&cfg),
+            GraphicsPreset::EnhancedV4
+        );
+        GraphicsPreset::Classic1999.apply(&mut cfg);
+        assert!(!cfg.ultra_post_fx);
     }
 }

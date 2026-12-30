@@ -541,6 +541,29 @@ impl MemoryOverlayProvider {
         guard.insert(key, entry);
     }
 
+    /// Inserts a single file, or if `name` ends with `.zfs` (case-insensitive) and parses as a
+    /// valid Interstate '82 ZFS archive, unpacks every member entry directly into the overlay.
+    /// Returns the number of mounted files.
+    pub fn insert_or_mount_zfs(&self, name: &str, bytes: Vec<u8>) -> usize {
+        if name.trim().to_ascii_lowercase().ends_with(".zfs") {
+            let mut cursor = std::io::Cursor::new(&bytes);
+            if let Ok(dir) = crate::zfs::ZfsDirectory::parse_from_reader(&mut cursor) {
+                let mut mounted = 0usize;
+                for entry in dir.entries() {
+                    if let Ok(member_bytes) = dir.read_entry_from_reader(&mut cursor, entry) {
+                        self.insert(entry.name.clone(), member_bytes);
+                        mounted += 1;
+                    }
+                }
+                if mounted > 0 {
+                    return mounted;
+                }
+            }
+        }
+        self.insert(name.to_string(), bytes);
+        1
+    }
+
     pub fn remove(&self, name: &str) -> Option<Vec<u8>> {
         let key = normalize_lookup_key(name);
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());

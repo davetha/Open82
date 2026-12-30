@@ -12895,6 +12895,7 @@ mod wasm_entry {
     static WASM_AUDIO_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_SHELL_HOST_ACTIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_IMPORTED_VDF: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+    static WASM_CUSTOM_MAP_LAUNCH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     static WASM_SHELL_MENU_OPEN: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(true);
     static WASM_OPEN_MENU_REQUEST: std::sync::atomic::AtomicBool =
@@ -12941,6 +12942,18 @@ mod wasm_entry {
 
     pub(crate) fn take_imported_vdf() -> Option<(String, String)> {
         WASM_IMPORTED_VDF
+            .get()
+            .and_then(|m| m.lock().unwrap().take())
+    }
+
+    #[wasm_bindgen]
+    pub fn launch_custom_map(level: &str) {
+        let slot = WASM_CUSTOM_MAP_LAUNCH.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(level.to_string());
+    }
+
+    pub(crate) fn take_custom_map_launch() -> Option<String> {
+        WASM_CUSTOM_MAP_LAUNCH
             .get()
             .and_then(|m| m.lock().unwrap().take())
     }
@@ -15152,7 +15165,7 @@ mod wasm_entry {
     #[wasm_bindgen]
     pub fn load_overlay_file(name: &str, bytes: &[u8]) {
         if let Some(overlay) = WASM_OVERLAY.get() {
-            overlay.insert(name, bytes.to_vec());
+            overlay.insert_or_mount_zfs(name, bytes.to_vec());
         }
         push_bridge_cmd(WasmBridgeCmd::InvalidateOverlayAsset(name.to_string()));
     }
@@ -16131,6 +16144,11 @@ pub(crate) fn wasm_request_host_action(action: &str) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_take_imported_vdf() -> Option<(String, String)> {
     wasm_entry::take_imported_vdf()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_take_custom_map_launch() -> Option<String> {
+    wasm_entry::take_custom_map_launch()
 }
 
 #[cfg(target_arch = "wasm32")]

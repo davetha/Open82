@@ -163,6 +163,7 @@ pub enum ShellAction {
     DropdownPage(i32),
     SelectDropdownOption(DropdownId, usize),
     MpRefreshRooms,
+    MpRoomPageDelta(i32),
     MpJoinRoom {
         room_id: String,
         arena: String,
@@ -2600,7 +2601,10 @@ fn render_multiplayer_screen(
                     },
                 ));
             }
-            for r in net.rooms.iter().take(9) {
+            let per_page = 8usize;
+            let total_pages = net.rooms.len().div_ceil(per_page).max(1);
+            let cur_page = shell.mp_room_page.min(total_pages - 1);
+            for r in net.rooms.iter().skip(cur_page * per_page).take(per_page) {
                 let sync = if r.sync_launch { " [SYNC]" } else { "" };
                 let lock = if r.has_password { "[LOCK] " } else { "" };
                 let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
@@ -2726,6 +2730,53 @@ fn render_multiplayer_screen(
                         TextColor(C_RETAIL_GREEN),
                     )],
                 ));
+            }
+            if total_pages > 1 {
+                let pager = commands
+                    .spawn((
+                        ChildOf(list),
+                        Node {
+                            width: Val::Percent(100.0),
+                            margin: UiRect::top(Val::Px(4.0)),
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                    ))
+                    .id();
+                spawn_small_btn(
+                    commands,
+                    pager,
+                    "< PREV",
+                    ShellAction::MpRoomPageDelta(-1),
+                    C_AMBER,
+                    chrome,
+                );
+                commands.spawn((
+                    ChildOf(pager),
+                    Text::new(format!(
+                        "ROOMS {}-{} OF {} (PAGE {}/{})",
+                        cur_page * per_page + 1,
+                        ((cur_page + 1) * per_page).min(net.rooms.len()),
+                        net.rooms.len(),
+                        cur_page + 1,
+                        total_pages
+                    )),
+                    TextFont {
+                        font_size: FontSize::Px(10.5),
+                        ..default()
+                    },
+                    TextColor(C_RETAIL_LABEL),
+                ));
+                spawn_small_btn(
+                    commands,
+                    pager,
+                    "NEXT >",
+                    ShellAction::MpRoomPageDelta(1),
+                    C_AMBER,
+                    chrome,
+                );
             }
         }
     }

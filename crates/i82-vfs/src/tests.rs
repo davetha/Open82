@@ -441,4 +441,21 @@ mod http_tests {
         let compressed = make_lzb_compressed_terrain(b"TEST");
         assert_eq!(decompress_lzb(&compressed).unwrap(), b"TESTTESTTEST");
     }
+
+    #[test]
+    fn wave189_memory_overlay_mounts_zfs_archive_members() {
+        let zfs_bytes = crate::zfs::build_test_zfs(
+            ZFS3_MAGIC,
+            4,
+            &[
+                ("custom01.msa", b"World_Data { Mission_Description: \"Custom\" }"),
+                ("custom01.mrm", b"MRM_PAYLOAD_1234"),
+            ],
+        );
+        let overlay = MemoryOverlayProvider::new();
+        let count = overlay.insert_or_mount_zfs("my_map_pack.zfs", zfs_bytes);
+        assert_eq!(count, 2, "must unpack every member inside .zfs into overlay");
+        assert!(overlay.exists("CUSTOM01.MSA"));
+        assert_eq!(overlay.read_bytes("custom01.mrm").unwrap(), b"MRM_PAYLOAD_1234");
+    }
 }

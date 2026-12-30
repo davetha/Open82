@@ -493,8 +493,45 @@ msaInput?.addEventListener("change", async () => {
   const bytes = new Uint8Array(await file.arrayBuffer());
   wasm.load_overlay_file(file.name, bytes);
   wasm.refresh_shell_catalog?.();
-  wasm.switch_arena(file.name);
+  if (wasm.launch_custom_map) {
+    wasm.launch_custom_map(file.name);
+  } else {
+    wasm.switch_arena(file.name);
+  }
   msaInput.value = "";
+});
+
+// Drag-and-drop support for custom .msa/.mrm/.zfs packs and .vdf car builds (P1-26)
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+});
+window.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  const files = Array.from(e.dataTransfer?.files || []);
+  if (!files.length) return;
+  let msaToLaunch = null;
+  let vdfToImport = null;
+  for (const f of files) {
+    const low = f.name.toLowerCase();
+    if (low.endsWith(".vdf") && files.length === 1) {
+      vdfToImport = { name: f.name, text: await f.text() };
+      continue;
+    }
+    if (/\.(msa|mrm|stf|sbx|six|vdf|cdf|wdf|def|txt|cfg|rim|tga|bmp|wav|zfs|vol|ldl|slc)$/.test(low)) {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      wasm.load_overlay_file(f.name, bytes);
+      if (low.endsWith(".msa")) msaToLaunch = f.name;
+    }
+  }
+  if (vdfToImport && wasm.import_shell_vdf) {
+    wasm.import_shell_vdf(vdfToImport.name, vdfToImport.text);
+    return;
+  }
+  wasm.refresh_shell_catalog?.();
+  if (msaToLaunch) {
+    if (wasm.launch_custom_map) wasm.launch_custom_map(msaToLaunch);
+    else wasm.switch_arena(msaToLaunch);
+  }
 });
 
 const touch = { steer: 0, gas: 0, brake: 0, fire: false, spec: false, active: false };

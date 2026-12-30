@@ -1111,7 +1111,13 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::MpRefreshRooms => {
+                shell.mp_room_page = 0;
                 net.fetch_rooms();
+                shell.dirty = true;
+            }
+            ShellAction::MpRoomPageDelta(d) => {
+                let pages = net.rooms.len().div_ceil(8).max(1) as i32;
+                shell.mp_room_page = (shell.mp_room_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
             }
             ShellAction::MpJoinRoom {
@@ -1987,24 +1993,14 @@ fn shell_button_system(
                         .set_title("Select Interstate '82 Game Folder or Addon Mod Dir")
                         .pick_folder()
                     {
-                        let mut count = 0usize;
-                        if let Ok(rd) = std::fs::read_dir(&dir) {
-                            for ent in rd.flatten() {
-                                let p = ent.path();
-                                if p.is_file()
-                                    && let Ok(bytes) = std::fs::read(&p)
-                                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
-                                {
-                                    vfs.overlay.insert(name, bytes);
-                                    count += 1;
-                                }
-                            }
-                        }
+                        let count = mount_i82_dir_into_overlay(&dir, &vfs.overlay, 0);
                         catalog.arenas = scan_arenas(vfs.provider.as_ref());
                         catalog.garage = build_garage_catalog(vfs.provider.as_ref(), Some(&dir));
                         shell.game_dir = Some(dir.clone());
-                        shell.status_message =
-                            Some(format!("Mounted {} ({count} overlay files)", dir.display()));
+                        shell.status_message = Some(format!(
+                            "Mounted {} ({count} game/archive files)",
+                            dir.display()
+                        ));
                         shell.dirty = true;
                     }
                 }
@@ -2033,20 +2029,22 @@ fn shell_button_system(
                                 let p = ent.path();
                                 if p.is_file()
                                     && let Some(en) = p.file_name().and_then(|n| n.to_str())
+                                    && is_i82_asset_filename(en)
                                     && let Ok(b) = std::fs::read(&p)
                                 {
-                                    vfs.overlay.insert(en, b);
+                                    vfs.overlay.insert_or_mount_zfs(en, b);
                                 }
                             }
                         }
                         catalog.arenas = scan_arenas(vfs.provider.as_ref());
+                        let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                         queue_arena_launch(
                             shell,
                             &mut pending,
                             name,
                             GameMode::KillFest,
-                            None,
-                            None,
+                            Some(car_vdf),
+                            Some(vdf_text),
                             Some(shell.ia_bots),
                             Some(shell.ia_skill),
                         );
@@ -2236,6 +2234,24 @@ fn shell_net_and_art_poll_system(
             }
         }
         sh.dirty = true;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if let Some(map_name) = crate::wasm_take_custom_map_launch()
+        && let Some(sh) = shell.as_deref_mut()
+    {
+        catalog.arenas = scan_arenas(vfs.provider.as_ref());
+        let (car_vdf, vdf_text) = sh.current_loadout(&catalog);
+        queue_arena_launch(
+            sh,
+            &mut pending,
+            &map_name,
+            sh.active_mode,
+            Some(car_vdf),
+            Some(vdf_text),
+            Some(sh.ia_bots),
+            Some(sh.ia_skill),
+        );
     }
 
     if let Some(sh) = shell.as_deref_mut()
@@ -3091,6 +3107,43 @@ fn parse_lobby_peer(p: &serde_json::Value) -> LobbyPeerInfo {
         ready: p.get("ready").and_then(|b| b.as_bool()).unwrap_or(false),
         ping_ms: p.get("ping_ms").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_i82_asset_filename(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".msa", ".mrm", ".stf", ".sbx", ".six", ".vdf", ".cdf", ".wdf", ".def", ".txt", ".cfg",
+        ".rim", ".tga", ".bmp", ".wav", ".zfs", ".vol", ".ldl", ".slc",
+    ];
+    EXTS.iter().any(|ext| low.ends_with(ext))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mount_i82_dir_into_overlay(
+    dir: &std::path::Path,
+    overlay: &i82_vfs::MemoryOverlayProvider,
+    depth: usize,
+) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let mut count = 0usize;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                count += mount_i82_dir_into_overlay(&p, overlay, depth + 1);
+            } else if p.is_file()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && is_i82_asset_filename(name)
+                && let Ok(bytes) = std::fs::read(&p)
+            {
+                count += overlay.insert_or_mount_zfs(name, bytes);
+            }
+        }
+    }
+    count
 }
 
 fn json_vec3(v: Option<&serde_json::Value>) -> Vec3 {
