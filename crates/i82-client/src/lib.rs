@@ -3828,16 +3828,30 @@ pub fn clamp_camera_against_world(
     let dist = delta.length();
     let mut best = desired;
     if dist > 1.5 {
+        // Exact retail two-sided solid/mesh/canopy raycast along both the center sightline and a
+        // lower frustum ray (-0.65m Y) so ledges, awnings, and canopies right beneath the
+        // camera lens (e.g. a02 mobile home awning behind spawn) cannot occlude the car body.
+        let low_off = Vec3::Y * -0.65;
+        let hit_center = world.camera_ray_fraction(pivot, desired);
+        let hit_lower = world.camera_ray_fraction(pivot + low_off, desired + low_off);
+        let earliest = match (hit_center, hit_lower) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(hit_t) = earliest {
+            let safe_t = (hit_t - 0.65 / dist).clamp(0.18, 1.0);
+            best = pivot + delta * safe_t;
+        }
+        let sub_delta = best - pivot;
         const STEPS: usize = 16;
-        let mut last_clear = pivot + delta * 0.28;
+        let mut last_clear = pivot + sub_delta * 0.25;
         for i in 4..=STEPS {
             let t = i as f32 / STEPS as f32;
-            let sample = pivot + delta * t;
+            let sample = pivot + sub_delta * t;
             if world
                 .resolve_horizontal_collision(sample, 0.45, 0.85)
                 .is_some()
             {
-                // Back off slightly from the obstructing surface so the near clip plane stays clear.
                 best = last_clear;
                 break;
             }
@@ -3853,7 +3867,23 @@ pub fn clamp_camera_against_world(
             .sample_height(best.x, best.z)
             .unwrap_or(pivot.y - 1.5)
     };
-    Vec3::new(best.x, best.y.max(floor_y + 0.9), best.z)
+    let clamped = Vec3::new(best.x, best.y.max(floor_y + 0.9), best.z);
+    let low_off = Vec3::Y * -0.65;
+    let post_hit = match (
+        world.camera_ray_fraction(pivot, clamped),
+        world.camera_ray_fraction(pivot + low_off, clamped + low_off),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(hit_t) = post_hit {
+        let cd = clamped - pivot;
+        let cdist = cd.length().max(0.01);
+        let safe_t = (hit_t - 0.65 / cdist).clamp(0.15, 1.0);
+        pivot + cd * safe_t
+    } else {
+        clamped
+    }
 }
 
 pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
@@ -4041,9 +4071,16 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
         if mode == CameraMode::Interior {
             return (raw_pos, target);
         }
-        let min_y = sim.world.sample_ground(raw_pos).height + 0.9;
+        if mode == CameraMode::Hood {
+            let min_y = sim.world.sample_ground(raw_pos).height + 0.9;
+            return (
+                Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
+                target,
+            );
+        }
+        let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
         (
-            Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
+            clamp_camera_against_world(&sim.world, pivot, raw_pos),
             target,
         )
     } else {
@@ -4054,10 +4091,10 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
             let eye = p.position + Vec3::Y * 1.62 + fwd * 0.12;
             return (eye, eye + fwd * 14.0);
         }
+        let pivot = p.position + Vec3::Y * 1.45;
         let raw_pos = p.position - fwd * 4.4 + right * 0.65 + Vec3::Y * 2.2;
-        let min_y = sim.world.sample_ground(raw_pos).height + 0.8;
         (
-            Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
+            clamp_camera_against_world(&sim.world, pivot, raw_pos),
             p.position + fwd * 8.0 + Vec3::Y * 1.45,
         )
     }
@@ -12820,7 +12857,9 @@ mod wasm_entry {
     }
 
     pub(crate) fn take_imported_vdf() -> Option<(String, String)> {
-        WASM_IMPORTED_VDF.get().and_then(|m| m.lock().unwrap().take())
+        WASM_IMPORTED_VDF
+            .get()
+            .and_then(|m| m.lock().unwrap().take())
     }
 
     #[wasm_bindgen]
@@ -16608,9 +16647,18 @@ mod tests {
             );
             let v = &sim.vehicles[0];
             let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
-            let fwd = (v.rotation * Vec3::Z).normalize_or(Vec3::Z);
-            let desired = pivot - fwd * 8.0 + Vec3::Y * 2.4;
-            let clamped = clamp_camera_against_world(&sim.world, pivot, desired);
+            let (clamped, _) = chase_camera_pose(&sim, CameraMode::Chase);
+            assert!(
+                sim.world.camera_ray_fraction(pivot, clamped).is_none(),
+                "a02 clamped chase camera center sightline must not cross canopy/awning geometry"
+            );
+            let low_off = Vec3::Y * -0.65;
+            assert!(
+                sim.world
+                    .camera_ray_fraction(pivot + low_off, clamped + low_off)
+                    .is_none(),
+                "a02 clamped chase camera lower frustum ray must not cross mobile home awning"
+            );
             assert!(
                 sim.world
                     .resolve_horizontal_collision(clamped, 0.45, 0.85)

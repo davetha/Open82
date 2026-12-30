@@ -482,6 +482,7 @@ pub struct SimWorld {
     pub radar_map: Option<MapRadarDef>,
     pub nav_mesh: Option<AimNavMesh>,
     pub box_colliders: Vec<SolidBoxCollider>,
+    pub camera_occluder_boxes: Vec<SolidBoxCollider>,
     tower_effects: BTreeMap<u32, Vec3>,
     // STRU actor origins differ from the centers of aggregate collision boxes.
     prop_origins: BTreeMap<u32, Vec3>,
@@ -615,6 +616,7 @@ fn extract_mesh_tris_and_coll_boxes(
     split_animated_leaves: bool,
 ) -> (
     Vec<(Vec3, Vec3)>,
+    Vec<(Vec3, Vec3)>,
     Vec<MeshTri>,
     Vec<MeshTri>,
     Vec<MeshTri>,
@@ -622,6 +624,7 @@ fn extract_mesh_tris_and_coll_boxes(
 ) {
     let mut coll_boxes: Vec<(Vec3, Vec3)> = Vec::new();
     let mut lod1_boxes: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut camera_boxes: Vec<(Vec3, Vec3)> = Vec::new();
     let mut floor_tris: Vec<MeshTri> = Vec::new();
     let mut wall_tris: Vec<MeshTri> = Vec::new();
     let mut leaf_floor_tris: Vec<MeshTri> = Vec::new();
@@ -695,6 +698,11 @@ fn extract_mesh_tris_and_coll_boxes(
 
         if span.y >= 0.45 && min_pt.y < 2.6 && (span.x >= 0.9 || span.z >= 0.9) {
             lod1_boxes.push((local_center, half_extents.max(Vec3::splat(0.2))));
+        } else if (span.x >= 1.2 && span.z >= 1.2) || (span.y >= 0.08 && span.x.max(span.z) >= 2.0)
+        {
+            // Overhead canopies, porch awnings (e.g. a_vmbhm1.six cube1 at Y=2.62), and thin
+            // flat eaves are excluded from ground-level vehicle boxes but must block camera rays.
+            camera_boxes.push((local_center, half_extents.max(Vec3::splat(0.12))));
         }
 
         if extract_tris {
@@ -757,6 +765,7 @@ fn extract_mesh_tris_and_coll_boxes(
     };
     (
         boxes,
+        camera_boxes,
         floor_tris,
         wall_tris,
         leaf_floor_tris,
@@ -823,6 +832,7 @@ impl SimWorld {
         let mut prop_audio = HashMap::new();
         let mut box_props = Vec::new();
         let mut box_colliders = Vec::new();
+        let mut camera_occluder_boxes = Vec::new();
         let mut probe_excluded = vec![false; msa.objects.len()];
         let mut bsp_breakaways = vec![false; msa.objects.len()];
         let mut tower_effects = BTreeMap::new();
@@ -967,7 +977,7 @@ impl SimWorld {
 
             if stf_def.window || stf_def.breakaway {
                 bsp_breakaways[placement_idx] = stf_def.bsp_collision;
-                let (boxes, _, _, _, _) =
+                let (boxes, _, _, _, _, _) =
                     extract_mesh_tris_and_coll_boxes(&model, &[], pos, rot, false, false);
                 let mut min_p = Vec3::splat(f32::INFINITY);
                 let mut max_p = Vec3::splat(f32::NEG_INFINITY);
@@ -1075,7 +1085,7 @@ impl SimWorld {
                 || file_low.contains("hngr")
                 || file_low.contains("tnl");
 
-            let (boxes, floor_tris, wall_tris, leaf_floor_tris, leaf_wall_tris) =
+            let (boxes, camera_boxes, floor_tris, wall_tris, leaf_floor_tris, leaf_wall_tris) =
                 extract_mesh_tris_and_coll_boxes(
                     &model,
                     &qualities,
@@ -1224,6 +1234,20 @@ impl SimWorld {
                     bounding_radius_xz,
                 });
             }
+            if !use_mesh_collision && !(stf_def.destructible || stf_def.explodes) {
+                for (local_center, half_extents) in camera_boxes {
+                    let world_center = pos + rot * local_center;
+                    let bounding_radius_xz =
+                        (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 0.5;
+                    camera_occluder_boxes.push(SolidBoxCollider {
+                        center: world_center,
+                        half_extents,
+                        rotation: rot,
+                        inv_rotation: rot.inverse(),
+                        bounding_radius_xz,
+                    });
+                }
+            }
         }
 
         let user_spawn = msa.user.as_ref().map(|u| SpawnPoint {
@@ -1333,6 +1357,7 @@ impl SimWorld {
             radar_map,
             nav_mesh,
             box_colliders,
+            camera_occluder_boxes,
             tower_effects,
             prop_origins: breakables
                 .iter()
@@ -1759,9 +1784,31 @@ impl SimWorld {
     }
 
     // 0x100ea910 mode 2. A finite segment can cross a thin wall,
-    // hit the underside of a bridge or start inside a solid.
-    pub(crate) fn solid_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
+    // hit the underside of a bridge or canopy, or start inside a solid.
+    pub fn solid_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
         self.solid_ray_except(from, to, None, false).map(|h| h.0)
+    }
+
+    // Camera anti-clip raycast: checks all solid physics colliders plus overhead
+    // architectural canopies, porch awnings, and thin roof eaves excluded from car boxes.
+    pub fn camera_ray_fraction(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let mut first = self
+            .solid_ray_except(from, to, None, false)
+            .map_or(f32::INFINITY, |h| h.0);
+        let delta = to - from;
+        for b in &self.camera_occluder_boxes {
+            if let Some((lo, hi)) = box_interval(
+                b.inv_rotation * (from - b.center),
+                b.inv_rotation * delta,
+                b.half_extents,
+            ) && lo <= 1.
+                && hi >= 0.
+                && lo.max(0.) < first
+            {
+                first = lo.max(0.);
+            }
+        }
+        first.is_finite().then_some(first)
     }
 
     // Mode 3 adds projected walls for steep terrain, without treating
