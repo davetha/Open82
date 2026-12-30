@@ -198,6 +198,7 @@ pub enum ShellAction {
     GarageAutoPlaceSelected,
     GarageClearSpace,
     GarageRestoreStock,
+    GarageRevert,
     GarageSaveVdf,
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
@@ -934,7 +935,7 @@ pub fn rebuild_shell_ui_system(
             render_header(&mut commands, upper_bay, shell);
 
             match shell.screen {
-                ShellScreen::Trip => render_trip_screen(&mut commands, upper_bay, &chrome),
+                ShellScreen::Trip => render_trip_screen(&mut commands, upper_bay, shell, &chrome),
                 ShellScreen::Training => render_training_screen(&mut commands, upper_bay, &chrome),
                 ShellScreen::InstantAction => {
                     render_instant_action_screen(
@@ -1507,7 +1508,12 @@ fn render_main_screen(
     }
 }
 
-fn render_trip_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellChromeSprites) {
+fn render_trip_screen(
+    commands: &mut Commands,
+    parent: Entity,
+    shell: &ShellState,
+    _chrome: &ShellChromeSprites,
+) {
     let grid = commands
         .spawn((
             ChildOf(parent),
@@ -1524,9 +1530,21 @@ fn render_trip_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellCh
         ))
         .id();
     for &(code, label, desc) in TRIP_MISSIONS {
-        let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
+        let cleared = shell
+            .completed_missions
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(code));
+        let normal_bg = if cleared {
+            Color::srgba(0.04, 0.16, 0.08, 0.94)
+        } else {
+            Color::srgba(0.045, 0.085, 0.13, 0.94)
+        };
         let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
-        let normal_bd = Color::srgba(0.22, 0.38, 0.52, 0.72);
+        let normal_bd = if cleared {
+            C_RETAIL_GREEN
+        } else {
+            Color::srgba(0.22, 0.38, 0.52, 0.72)
+        };
         let card = commands
             .spawn((
                 ChildOf(grid),
@@ -1571,7 +1589,7 @@ fn render_trip_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellCh
                 font_size: FontSize::Px(11.5),
                 ..default()
             },
-            TextColor(C_PHOSPHOR),
+            TextColor(if cleared { C_RETAIL_GREEN } else { C_PHOSPHOR }),
         ));
         commands.spawn((
             ChildOf(meta),
@@ -1585,7 +1603,11 @@ fn render_trip_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellCh
         commands.spawn((
             ChildOf(card),
             BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.88)),
-            BorderColor::all(Color::srgba(0.32, 0.48, 0.62, 0.65)),
+            BorderColor::all(if cleared {
+                C_RETAIL_GREEN
+            } else {
+                Color::srgba(0.32, 0.48, 0.62, 0.65)
+            }),
             Node {
                 padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
                 border: UiRect::all(Val::Px(1.0)),
@@ -1593,12 +1615,16 @@ fn render_trip_screen(commands: &mut Commands, parent: Entity, _chrome: &ShellCh
                 ..default()
             },
             children![(
-                Text::new(code.to_ascii_uppercase()),
+                Text::new(if cleared {
+                    format!("{} OK", code.to_ascii_uppercase())
+                } else {
+                    code.to_ascii_uppercase()
+                }),
                 TextFont {
                     font_size: FontSize::Px(9.5),
                     ..default()
                 },
-                TextColor(C_AMBER),
+                TextColor(if cleared { C_RETAIL_GREEN } else { C_AMBER }),
             )],
         ));
     }
@@ -3207,6 +3233,16 @@ fn render_garage_screen(
         C_AMBER,
         chrome,
     );
+    if shell.garage_snapshot.is_some() {
+        spawn_small_btn(
+            commands,
+            util_row,
+            "Revert",
+            ShellAction::GarageRevert,
+            C_RED,
+            chrome,
+        );
+    }
     spawn_small_btn(
         commands,
         util_row,
@@ -4910,7 +4946,7 @@ fn render_mobile_shell(
         ShellScreen::Garage => {
             render_mobile_garage(commands, body, vp, shell, catalog, art, vfs, images, chrome);
         }
-        ShellScreen::Trip => render_trip_screen(commands, body, chrome),
+        ShellScreen::Trip => render_trip_screen(commands, body, shell, chrome),
         ShellScreen::Training => render_training_screen(commands, body, chrome),
         ShellScreen::InstantAction => {
             render_instant_action_screen(commands, body, shell, catalog, art, vfs, images, chrome);

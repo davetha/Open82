@@ -3801,35 +3801,46 @@ fn integrate_vehicle(
         let arm = collision_arm(v, contact_pt);
         let into = contact_velocity(v, contact_pt).dot(hit.normal);
         let bumper = prop.is_some() && v.bumper_hit(contact_pt);
-        v.position += hit.push_out;
-        if into < 0.0 {
-            let impact = -into;
-            let dw = angular_response(v, arm, hit.normal);
-            let j_mag = 1.20 * closing_speed(into) / (inv_mass + arm.cross(hit.normal).dot(dw));
-            v.velocity += hit.normal * (j_mag * inv_mass);
-            v.angular_velocity += dw * j_mag;
-            // The missing second rigid body keeps the 100,000 kg
-            // default at 0x101cff16. Only pairs split the damage.
-            let effective = wall_effective_speed(j_mag, v.spec.mass_kg);
-            if effective > 5. {
-                ev.wall_impact_speed = impact;
+        let candidate = v.position + hit.push_out;
+        let opposing = resolve_pill_world_collision(candidate, v.rotation, &v.spec, world)
+            .filter(|(opp, ..)| opp.normal.dot(hit.normal) < -0.5);
+        if let Some((opp, ..)) = opposing {
+            // P2-7: pinched between two opposing walls/railings; settle cleanly at the
+            // corridor midpoint and cancel normal-axis bounce to eliminate 1 m/tick ping-pong.
+            v.position += hit.push_out + opp.push_out * 0.5;
+            let vn = v.velocity.dot(hit.normal);
+            v.velocity -= hit.normal * vn;
+        } else {
+            v.position = candidate;
+            if into < 0.0 {
+                let impact = -into;
+                let dw = angular_response(v, arm, hit.normal);
+                let j_mag = 1.20 * closing_speed(into) / (inv_mass + arm.cross(hit.normal).dot(dw));
+                v.velocity += hit.normal * (j_mag * inv_mass);
+                v.angular_velocity += dw * j_mag;
+                // The missing second rigid body keeps the 100,000 kg
+                // default at 0x101cff16. Only pairs split the damage.
+                let effective = wall_effective_speed(j_mag, v.spec.mass_kg);
+                if effective > 5. {
+                    ev.wall_impact_speed = impact;
+                }
+                let damage = impact_damage(effective);
+                if damage > 0. {
+                    v.dent(contact_pt + hit.push_out, -hit.normal);
+                }
+                // 0x101d0395 / 0x101d1b14. The opposite actor gets the
+                // original contact normal and the bumper multiplier, once.
+                if let Some(id) = prop
+                    && damage > 0.
+                {
+                    ev.structure_hit =
+                        Some((id, if bumper { 3. * damage } else { damage }, -hit.normal));
+                }
+                // With a second actor, 0x101d129b falls through to the
+                // modified self share at 0x101d140f. An anonymous wall
+                // takes 0x101d1437 and uses the original [ebp-0x20].
+                v.apply_damage(if bumper { 0.2 * damage } else { damage }, 1);
             }
-            let damage = impact_damage(effective);
-            if damage > 0. {
-                v.dent(contact_pt + hit.push_out, -hit.normal);
-            }
-            // 0x101d0395 / 0x101d1b14. The opposite actor gets the
-            // original contact normal and the bumper multiplier, once.
-            if let Some(id) = prop
-                && damage > 0.
-            {
-                ev.structure_hit =
-                    Some((id, if bumper { 3. * damage } else { damage }, -hit.normal));
-            }
-            // With a second actor, 0x101d129b falls through to the
-            // modified self share at 0x101d140f. An anonymous wall
-            // takes 0x101d1437 and uses the original [ebp-0x20].
-            v.apply_damage(if bumper { 0.2 * damage } else { damage }, 1);
         }
     }
 
@@ -6384,6 +6395,68 @@ mod tests {
         assert!(
             v.body_support_only,
             "building roof must give body-only support"
+        );
+    }
+
+    #[test]
+    fn wave178_opposing_railings_wedge_settles_without_ping_pong_jitter() {
+        let mut world = audit_world();
+        let ground_y = world.terrain.sample_height(110.0, 110.0).unwrap_or(0.0);
+        let tri = crate::mission::wave66::triangle;
+        // Two parallel railings separated by 1.6 m (narrower than a full-size car's 2.2 m pill).
+        let left_rail = vec![
+            tri(
+                Vec3::new(109.2, ground_y, 98.0),
+                Vec3::new(109.2, ground_y + 3.0, 98.0),
+                Vec3::new(109.2, ground_y + 3.0, 122.0),
+            ),
+            tri(
+                Vec3::new(109.2, ground_y, 98.0),
+                Vec3::new(109.2, ground_y + 3.0, 122.0),
+                Vec3::new(109.2, ground_y, 122.0),
+            ),
+        ];
+        let right_rail = vec![
+            tri(
+                Vec3::new(110.8, ground_y, 122.0),
+                Vec3::new(110.8, ground_y + 3.0, 122.0),
+                Vec3::new(110.8, ground_y + 3.0, 98.0),
+            ),
+            tri(
+                Vec3::new(110.8, ground_y, 122.0),
+                Vec3::new(110.8, ground_y + 3.0, 98.0),
+                Vec3::new(110.8, ground_y, 98.0),
+            ),
+        ];
+        world.mesh_colliders.push(
+            crate::world::make_mesh_collider(None, "left_rail".into(), false, vec![], left_rail)
+                .unwrap(),
+        );
+        world.mesh_colliders.push(
+            crate::world::make_mesh_collider(None, "right_rail".into(), false, vec![], right_rail)
+                .unwrap(),
+        );
+
+        let mut v = VehicleState::spawn(
+            4,
+            4,
+            "WedgedCar",
+            true,
+            true,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::new(109.6, ground_y + 0.6, 110.0),
+            Quat::IDENTITY,
+        );
+        step_vehicle(&mut v, VehicleInput::default(), &world, 1.0 / 60.0);
+        let mut max_step_dx = 0.0f32;
+        for _ in 0..30 {
+            let prev_x = v.position.x;
+            step_vehicle(&mut v, VehicleInput::default(), &world, 1.0 / 60.0);
+            max_step_dx = max_step_dx.max((v.position.x - prev_x).abs());
+        }
+        assert!(
+            max_step_dx < 0.05,
+            "wedged car between opposing railings must settle without ping-pong jitter (max dx={max_step_dx})"
         );
     }
 }

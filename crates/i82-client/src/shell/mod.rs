@@ -153,6 +153,8 @@ fn setup_shell_system(
         if let Some(kb_json) = saved.keybindings_json.as_deref() {
             state.keybindings.apply_json(kb_json);
         }
+        state.completed_missions = saved.completed_missions;
+        state.last_trip_mission = saved.last_trip_mission;
         if let Some(vdf) = saved.vehicle_vdf
             && !vdf.is_empty()
         {
@@ -236,6 +238,8 @@ fn persist_shell_settings(
         variant_idx: catalog.loaded.then_some(shell.garage.variant_idx),
         paint: shell.garage.paint.clone(),
         keybindings_json: Some(shell.keybindings.to_json()),
+        completed_missions: shell.completed_missions.clone(),
+        last_trip_mission: shell.last_trip_mission.clone(),
     };
     settings.save(shell.game_dir.as_ref());
 }
@@ -708,6 +712,9 @@ fn shell_button_system(
         }
         match action {
             ShellAction::Nav(screen) => {
+                if screen == ShellScreen::Garage && shell.screen != ShellScreen::Garage {
+                    shell.garage_snapshot = Some(shell.garage.clone());
+                }
                 shell.screen = screen;
                 shell.open_dropdown = None;
                 shell.dropdown_page = 0;
@@ -1439,6 +1446,13 @@ fn shell_button_system(
                 shell.status_message = Some(format!("Restored {} stock loadout.", car.name));
                 shell.dirty = true;
             }
+            ShellAction::GarageRevert => {
+                if let Some(snap) = shell.garage_snapshot.clone() {
+                    shell.garage = snap;
+                    shell.status_message = Some("Reverted unsaved Garage changes.".to_string());
+                    shell.dirty = true;
+                }
+            }
             ShellAction::GarageSaveVdf => {
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                 let stem = car_vdf.trim_end_matches(".vdf");
@@ -2121,6 +2135,22 @@ fn shell_net_and_art_poll_system(
         && let Some(sh) = shell.as_deref_mut()
     {
         let next = next_campaign_mission(&sh.active_level);
+        if succeeded {
+            let code = sh.active_level.to_ascii_lowercase();
+            if !sh
+                .completed_missions
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&code))
+            {
+                sh.completed_missions.push(code);
+            }
+            sh.last_trip_mission = next.map(str::to_string);
+            if let Some(mut saved) = ShellPersistedSettings::load(sh.game_dir.as_ref()) {
+                saved.completed_missions = sh.completed_missions.clone();
+                saved.last_trip_mission = sh.last_trip_mission.clone();
+                saved.save(sh.game_dir.as_ref());
+            }
+        }
         sh.match_result = Some(MatchResultSummary::Mission {
             level: sh.active_level.clone(),
             succeeded,

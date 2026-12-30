@@ -424,6 +424,9 @@ pub struct ShellState {
     pub credits_page: usize,
     pub keybind_page: usize,
     pub garage: GarageEditorState,
+    pub garage_snapshot: Option<GarageEditorState>,
+    pub completed_missions: Vec<String>,
+    pub last_trip_mission: Option<String>,
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
     pub loading_level: Option<String>,
@@ -512,6 +515,9 @@ impl ShellState {
             credits_page: 0,
             keybind_page: 0,
             garage: GarageEditorState::default(),
+            garage_snapshot: None,
+            completed_missions: Vec::new(),
+            last_trip_mission: None,
             keybindings,
             status_message: None,
             loading_level: None,
@@ -695,6 +701,10 @@ pub struct ShellPersistedSettings {
     pub paint: Option<String>,
     #[serde(default)]
     pub keybindings_json: Option<String>,
+    #[serde(default)]
+    pub completed_missions: Vec<String>,
+    #[serde(default)]
+    pub last_trip_mission: Option<String>,
 }
 
 impl ShellPersistedSettings {
