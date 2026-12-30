@@ -1933,6 +1933,12 @@ function syncMpAi(msg) {
   if (msg) {
     shell.mpAiBots = Math.max(0, Math.min(7, Number(msg.ai_bots) || 0));
     shell.mpAiDifficulty = Math.max(0, Math.min(2, Number(msg.ai_difficulty ?? 1)));
+    if (typeof msg.sync_launch === "boolean") {
+      shell.mpSyncLaunch = msg.sync_launch;
+    }
+    if (Array.isArray(msg.custom_bots)) {
+      shell.mpCustomBots = msg.custom_bots;
+    }
     for (const id of shell.mpBotNames.keys()) {
       if (!isRoomBot(id)) shell.mpBotNames.delete(id);
     }
@@ -1940,12 +1946,21 @@ function syncMpAi(msg) {
   if (dom.ddMpAiBots) dom.ddMpAiBots.value = String(shell.mpAiBots);
   if (dom.ddMpAiDiff) dom.ddMpAiDiff.value = String(shell.mpAiDifficulty);
   shell.wasm?.set_mp_ai_config?.(shell.mpAiBots, shell.mpAiDifficulty, isMpHost());
+  if (isMpHost() && Array.isArray(shell.mpCustomBots) && shell.mpCustomBots.length > 0) {
+    shell.wasm?.set_custom_ai_roster_json?.(JSON.stringify(shell.mpCustomBots));
+  }
 }
 
 function sendMpMatch(arena, mode, bots = shell.mpAiBots, difficulty = shell.mpAiDifficulty) {
   if (!isMpHost() || shell.mpWs?.readyState !== WebSocket.OPEN) return;
   shell.mpWs.send(JSON.stringify({
-    type: "set_match", arena, mode, ai_bots: bots, ai_difficulty: difficulty,
+    type: "set_match",
+    arena,
+    mode,
+    ai_bots: bots,
+    ai_difficulty: difficulty,
+    sync_launch: typeof shell.mpSyncLaunch === "boolean" ? shell.mpSyncLaunch : undefined,
+    custom_bots: Array.isArray(shell.mpCustomBots) && shell.mpCustomBots.length ? shell.mpCustomBots : undefined,
   }));
 }
 
@@ -1960,7 +1975,7 @@ function renderSelectedRoomInfo() {
   const rulesText = formatRoomRulesLine(r);
   if (dom.ddMpGameInfo) {
     dom.ddMpGameInfo.innerHTML =
-      `<div style="color:var(--amber);font-weight:700;margin-bottom:3px;">${escapeHtml(r.name)}${r.has_password ? " [LOCKED]" : ""}</div>` +
+      `<div style="color:var(--amber);font-weight:700;margin-bottom:3px;">${escapeHtml(r.name)}${r.has_password ? " [LOCKED]" : ""}${r.sync_launch ? " [SYNC LAUNCH]" : ""}</div>` +
       `<div>Host: <b>${escapeHtml(r.host)}</b> (${r.persistent ? "Official" : "Player Hosted"})</div>` +
       `<div>Arena: <b>${escapeHtml(r.arena)}</b> &middot; Mode: <b>${escapeHtml(r.mode)}</b> &middot; Slots: <b>${Number(r.players) + Number(r.ai_bots || 0)}/${Number(r.max_players) || 8}</b></div>` +
       (r.ai_bots ? `<span class="dd-ai-badge">${Number(r.ai_bots)} AI · ${AI_SKILLS[r.ai_difficulty] || "Med"}</span>` : "") +

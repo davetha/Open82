@@ -2,7 +2,7 @@
 ; Clean-room engine only — NO copyrighted Interstate '82 game files are bundled.
 
 #define MyAppName "Open82"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "Open82 Contributors"
 #define MyAppURL "https://github.com/davetha/Open82"
 

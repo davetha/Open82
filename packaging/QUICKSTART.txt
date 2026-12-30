@@ -17,6 +17,8 @@ HOW TO PLAY:
   2. Native Desktop 3D Client (Vulkan / DX12 / Metal):
      Run `open82` (`open82.exe` on Windows).
      - `--enhanced-graphics` : Enhanced Graphics v4 (baked RT GI/AO, smooth terrain, rounded peds, IBL)
+     - `--photoreal-graphics`: Enhanced Graphics v5 Photoreal (v4 + 7 opt-in realism layers from original art)
+     - `--realism pbr,wet`   : Pick individual v5 layers (pbr,parallax,flake,wet,haze,lights,grade)
      - `--ultra-graphics`    : Native ULTRA (+ SSAO, SSR, Contact Shadows, Motion Blur)
      - `--ray-tracing`       : Live Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI)
      - `--pathtracer`        : Progressive Unbiased Hardware Path Tracer

@@ -14,8 +14,9 @@
     </p>
     <p>
       Includes the DynaDyne 8200 menu shell, Tetris weapon garage, modern WebSocket
-      multiplayer, Classic 1999 1:1 fidelity mode, optional Enhanced Graphics v4,
-      native desktop Ultra/Ray-Tracing modes, and custom map loading.
+      multiplayer, Classic 1999 1:1 fidelity mode, optional Enhanced Graphics v4 and
+      v5 (Photoreal), native desktop Ultra/Ray-Tracing modes, Lost Features Disc Vault,
+      and custom map loading.
     </p>
   </description>
   <launchable type="desktop-id">io.github.davetha.Open82.desktop</launchable>
