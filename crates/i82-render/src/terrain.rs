@@ -5,10 +5,10 @@ use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use i82_formats::ascii::{MsaLevel, RoadDef, RoadSegment};
-use i82_formats::mrm::{GRID_TILES, HEIGHT_SCALE, MrmTerrain, MrmTile, TILE_SIZE};
+use i82_formats::mrm::{MrmTerrain, MrmTile, GRID_TILES, HEIGHT_SCALE, TILE_SIZE};
 use i82_vfs::VfsProvider;
 
-use crate::realism::{SurfaceClass, flip_tangent_handedness};
+use crate::realism::{flip_tangent_handedness, SurfaceClass};
 use crate::rt_bake::ArenaRtBaker;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult};
@@ -923,9 +923,11 @@ pub(crate) fn spawn_terrain_with_baker(
         let finish = if textured_relief {
             GroundFinish::from_texture(&tex.name, false)
         } else {
+            // Retail R3: Classic terrain is pure diffuse (reflectance 0.0, roughness 1.0) so
+            // `.msa` reflection cubemaps shine strictly on vehicles.
             GroundFinish {
-                roughness: 0.92,
-                reflectance: 0.1,
+                roughness: 1.0,
+                reflectance: 0.0,
                 relief: 0.0,
             }
         };
@@ -957,8 +959,8 @@ pub(crate) fn spawn_terrain_with_baker(
     }
     let fallback_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.62, 0.54, 0.42),
-        perceptual_roughness: 0.92,
-        reflectance: 0.1,
+        perceptual_roughness: if textured_relief { 0.92 } else { 1.0 },
+        reflectance: if textured_relief { 0.1 } else { 0.0 },
         metallic: 0.0,
         ..default()
     });
@@ -1031,8 +1033,8 @@ pub(crate) fn spawn_terrain_with_baker(
             GroundFinish::from_texture(&road.filename, true)
         } else {
             GroundFinish {
-                roughness: 0.85,
-                reflectance: 0.15,
+                roughness: 1.0,
+                reflectance: 0.0,
                 relief: 0.0,
             }
         };

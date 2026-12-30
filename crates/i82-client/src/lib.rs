@@ -4393,17 +4393,21 @@ pub fn step_simulation_system(
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.7, (*radius).max(2.5)));
-                    commands.spawn((
-                        ExplosionFlash {
-                            age: 0.0,
-                            max_age: 0.55,
-                            max_radius: (*radius).max(2.5),
-                        },
-                        Mesh3d(vfx_assets.decal_mesh.clone()),
-                        MeshMaterial3d(vfx_assets.shockwave_mat.clone()),
-                        Transform::from_translation(*position + Vec3::Y * 0.22),
-                        ChildOf(sim_res.arena_root),
-                    ));
+                    // Retail NR5: keep synthetic expanding shockwave ring + extra filler puffs
+                    // for Enhanced mode; Classic 1999 uses authentic SBX chunks + xplna01..08.
+                    if render_cfg.enhanced_lighting {
+                        commands.spawn((
+                            ExplosionFlash {
+                                age: 0.0,
+                                max_age: 0.55,
+                                max_radius: (*radius).max(2.5),
+                            },
+                            Mesh3d(vfx_assets.decal_mesh.clone()),
+                            MeshMaterial3d(vfx_assets.shockwave_mat.clone()),
+                            Transform::from_translation(*position + Vec3::Y * 0.22),
+                            ChildOf(sim_res.arena_root),
+                        ));
+                    }
                     // Wave 43A (A2): retail 8-frame xplna01..08.tga animated explosion billboard
                     commands.spawn((
                         ParticleVfx {
@@ -4438,8 +4442,9 @@ pub fn step_simulation_system(
                             ChildOf(sim_res.arena_root),
                         ));
                     }
-                    for k in 0..5 {
-                        let a = (k as f32) * std::f32::consts::TAU / 5.0;
+                    let puff_count = if render_cfg.enhanced_lighting { 5 } else { 2 };
+                    for k in 0..puff_count {
+                        let a = (k as f32) * std::f32::consts::TAU / (puff_count as f32);
                         commands.spawn((
                             ParticleVfx {
                                 velocity: Vec3::new(
@@ -4468,17 +4473,19 @@ pub fn step_simulation_system(
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.9, 6.2));
-                    commands.spawn((
-                        ExplosionFlash {
-                            age: 0.0,
-                            max_age: 0.70,
-                            max_radius: 7.0,
-                        },
-                        Mesh3d(vfx_assets.decal_mesh.clone()),
-                        MeshMaterial3d(vfx_assets.shockwave_mat.clone()),
-                        Transform::from_translation(*position + Vec3::Y * 0.25),
-                        ChildOf(sim_res.arena_root),
-                    ));
+                    if render_cfg.enhanced_lighting {
+                        commands.spawn((
+                            ExplosionFlash {
+                                age: 0.0,
+                                max_age: 0.70,
+                                max_radius: 7.0,
+                            },
+                            Mesh3d(vfx_assets.decal_mesh.clone()),
+                            MeshMaterial3d(vfx_assets.shockwave_mat.clone()),
+                            Transform::from_translation(*position + Vec3::Y * 0.25),
+                            ChildOf(sim_res.arena_root),
+                        ));
+                    }
                     commands.spawn((
                         ParticleVfx {
                             velocity: Vec3::new(0.0, 1.4, 0.0),
@@ -9255,12 +9262,67 @@ pub fn sync_lens_flare_overlay_system(
     };
     flare.sun_screen_norm = None;
     flare.intensity = 0.0;
+    flare.extra_flares.clear();
     if !flare.enabled {
         return;
     }
     let (Some(sim_res), Ok((camera, cam_gtf))) = (active_sim, cam_q.single()) else {
         return;
     };
+    let cam_pos = cam_gtf.translation();
+    let cam_fwd = cam_gtf.forward().as_vec3().normalize_or_zero();
+
+    // Retail R5 + R6: populate secondary lens flares from bright oncoming vehicle headlights
+    // facing the camera with line-of-sight occlusion against terrain and solid buildings.
+    let local_vid = sim_res
+        .session
+        .player_vehicle_index()
+        .map(|i| sim_res.session.vehicles[i].id);
+    for v in &sim_res.session.vehicles {
+        if Some(v.id) == local_vid || !v.is_active() || !v.headlights_lit() {
+            continue;
+        }
+        let fwd = (v.rotation * Vec3::Z).normalize_or(Vec3::Z);
+        let light_pos = v.position + fwd * v.spec.half_length + Vec3::Y * 0.75;
+        let to_cam = cam_pos - light_pos;
+        let dist = to_cam.length();
+        if !(4.0..=140.0).contains(&dist) {
+            continue;
+        }
+        let dir_to_cam = to_cam / dist;
+        if fwd.dot(dir_to_cam) < 0.65 || cam_fwd.dot(-dir_to_cam) < 0.35 {
+            continue;
+        }
+        let mut occluded = false;
+        for step in 1..=6 {
+            let t = step as f32 / 7.0;
+            let sample = cam_pos.lerp(light_pos, t);
+            if sample.y < sim_res.session.world.sample_ground(sample).height + 0.2
+                || sim_res
+                    .session
+                    .world
+                    .resolve_horizontal_collision(sample, 0.3, 0.6)
+                    .is_some()
+            {
+                occluded = true;
+                break;
+            }
+        }
+        if !occluded
+            && let Some(ndc) = camera.world_to_ndc(cam_gtf, light_pos)
+            && ndc.z > 0.0
+            && ndc.x.abs() <= 1.05
+            && ndc.y.abs() <= 1.05
+        {
+            let sx = (ndc.x + 1.0) * 0.5;
+            let sy = (1.0 - ndc.y) * 0.5;
+            let atten = (1.0 - dist / 140.0).clamp(0.0, 1.0) * fwd.dot(dir_to_cam);
+            flare
+                .extra_flares
+                .push(([sx, sy], (atten * 0.85).clamp(0.0, 0.9), [1.0, 0.96, 0.88]));
+        }
+    }
+
     // Pick the brightest directional light (the arena sun).
     let Some((sun_light, sun_gtf)) = sun_q
         .iter()
@@ -9268,25 +9330,38 @@ pub fn sync_lens_flare_overlay_system(
     else {
         return;
     };
-    if sun_light.illuminance < 3500.0 {
+    // Retail NR1/R5: Classic 1999 sun illuminance sits around 1,200..2,670 lux (Enhanced ~8,000..18,000).
+    if sun_light.illuminance < 900.0 {
         return;
     }
     let to_sun = sun_gtf.back().as_vec3().normalize_or_zero();
     if to_sun.y < 0.03 {
         return;
     }
-    let cam_fwd = cam_gtf.forward().as_vec3().normalize_or_zero();
     let align = cam_fwd.dot(to_sun);
     if align < 0.35 {
         return;
     }
-    let cam_pos = cam_gtf.translation();
-    // Quick terrain occlusion march along the sightline toward the sun.
-    for step in 1..=14 {
-        let dist = step as f32 * 36.0;
+    // Retail R5: march along the sightline toward the sun checking BOTH terrain height and
+    // solid buildings/bridges so mountains, hangars, and overhangs occlude the sun flare.
+    for step in 1..=16 {
+        let dist = if step <= 6 {
+            step as f32 * 14.0
+        } else {
+            84.0 + (step - 6) as f32 * 42.0
+        };
         let sample_pt = cam_pos + to_sun * dist;
         let ground = sim_res.session.world.sample_ground(sample_pt);
         if sample_pt.y < ground.height + 0.5 {
+            return;
+        }
+        if step <= 8
+            && sim_res
+                .session
+                .world
+                .resolve_horizontal_collision(sample_pt, 0.35, 0.7)
+                .is_some()
+        {
             return;
         }
     }
@@ -9302,7 +9377,11 @@ pub fn sync_lens_flare_overlay_system(
     // Retail DLL 0x1008cae1..0x1008cb12: intensity ramps down smoothly away from screen center.
     let edge_dist = ((sx - 0.5).hypot(sy - 0.5) / 0.72).clamp(0.0, 1.0);
     let edge_fade = (1.0 - edge_dist * 0.65).clamp(0.0, 1.0);
-    let daylight = ((sun_light.illuminance - 3500.0) / 14000.0).clamp(0.0, 1.0);
+    let daylight = if sun_light.illuminance <= 4000.0 {
+        ((sun_light.illuminance - 900.0) / 1800.0).clamp(0.0, 1.0)
+    } else {
+        ((sun_light.illuminance - 3500.0) / 14000.0).clamp(0.0, 1.0)
+    };
     flare.sun_screen_norm = Some([sx, sy]);
     flare.intensity =
         (((align - 0.35) / 0.65).clamp(0.0, 1.0) * edge_fade * daylight).clamp(0.0, 1.0);

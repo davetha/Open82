@@ -1458,7 +1458,9 @@ pub fn spawn_sbx_model_opts(
             } else if enhanced {
                 prop_roughness(mat)
             } else {
-                0.78
+                // Retail R3: Classic scenery/props stay matte so `.msa` reflection cubemap
+                // shines strictly on vehicle bodies/chrome/glass.
+                1.0
             },
             metallic: if has_mr {
                 1.0
@@ -1466,10 +1468,8 @@ pub fn spawn_sbx_model_opts(
                 if enhanced { 0.22 } else { 0.15 }
             } else if is_gloss_surface {
                 if enhanced { 0.42 } else { 0.22 }
-            } else if enhanced {
-                0.0
             } else {
-                0.05
+                0.0
             },
             clearcoat: if enhanced && is_gloss_surface && !is_self_lit {
                 0.85
@@ -1485,8 +1485,12 @@ pub fn spawn_sbx_model_opts(
             },
             reflectance: if enhanced && (is_gloss_surface || is_glass_mat) {
                 0.78
-            } else {
+            } else if is_gloss_surface || is_glass_mat || is_vehicle_paint {
                 0.50
+            } else if enhanced {
+                0.35
+            } else {
+                0.0
             },
             unlit: is_self_lit,
             alpha_mode,
@@ -3407,48 +3411,184 @@ pub fn spawn_vehicle_with_opts(
         }
     }
 
-    // Real 1999 ground contact drop-shadow from shadowmp.tga
-    if let Some((shadow_tex, _)) = textures.load("shadowmp.tga", TextureRole::Prop, vfs, images) {
-        let mut smin = Vec3::splat(f32::INFINITY);
-        let mut smax = Vec3::splat(f32::NEG_INFINITY);
-        for (ni, node) in body_model.nodes.iter().enumerate() {
-            if !should_render_node(&body_model, ni, ModelLod::Lod1) {
-                continue;
-            }
-            let Some(mesh) = &node.mesh else {
-                continue;
-            };
-            let m = body_model.world_transform(ni);
-            for &v in &mesh.vertices {
-                let p = m.transform_point3(Vec3::from_array(v));
-                if p.is_finite() {
-                    smin = smin.min(p);
-                    smax = smax.max(p);
-                }
-            }
-        }
-        if smin.is_finite() && smax.is_finite() {
-            let sw = ((smax.x - smin.x) * 1.18).clamp(1.6, 4.5);
-            let sl = ((smax.z - smin.z) * 1.12).clamp(2.4, 11.5);
-            let shadow_mat = materials.add(StandardMaterial {
-                base_color: Color::srgba(0.0, 0.0, 0.0, 0.55),
-                base_color_texture: Some(shadow_tex),
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            });
-            commands.spawn((
-                Mesh3d(meshes.add(Plane3d::default().mesh().size(sw, sl))),
-                MeshMaterial3d(shadow_mat),
-                Transform::from_xyz(0.0, 0.04, (smin.z + smax.z) * 0.5),
-                ChildOf(car_root),
-            ));
-        }
+    // Retail NR4 (`0x1012ad09..0x1012b43c`): project the vehicle's actual Lod1 SBX chassis
+    // triangles top-down onto a 128x128 silhouette texture (`0x80101010`) so every car, truck,
+    // UFO, and boss casts its real silhouette instead of a flat rectangular shadowmp.tga quad.
+    if let Some((shadow_img, sw, sl, center_x, center_z)) =
+        build_vehicle_silhouette_shadow(&body_model)
+    {
+        let shadow_tex = images.add(shadow_img);
+        let shadow_mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(shadow_tex),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(meshes.add(Plane3d::default().mesh().size(sw, sl))),
+            MeshMaterial3d(shadow_mat),
+            Transform::from_xyz(center_x, 0.04, center_z),
+            ChildOf(car_root),
+        ));
     }
 
     Ok(car_root)
+}
+
+/// Retail NR4 (`0x1012ad09..0x1012b43c`): rasterize an authentic top-down orthographic silhouette
+/// texture (`128x128`, tint `0x80101010`) directly from a vehicle SBX model's `Lod1` triangles.
+pub fn build_vehicle_silhouette_shadow(model: &SbxModel) -> Option<(Image, f32, f32, f32, f32)> {
+    const W: usize = 128;
+    const H: usize = 128;
+    let mut tris: Vec<[Vec2; 3]> = Vec::new();
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+
+    for (ni, node) in model.nodes.iter().enumerate() {
+        if !should_render_node(model, ni, ModelLod::Lod1) {
+            continue;
+        }
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
+        let m = model.world_transform(ni);
+        for face in &mesh.faces {
+            if face.vertex_indices.len() < 3 {
+                continue;
+            }
+            let v0 = mesh
+                .vertices
+                .get(face.vertex_indices[0] as usize)
+                .map(|&v| m.transform_point3(Vec3::from_array(v)));
+            let Some(p0) = v0.filter(|p| p.is_finite()) else {
+                continue;
+            };
+            for i in 1..(face.vertex_indices.len() - 1) {
+                let (Some(&raw1), Some(&raw2)) = (
+                    mesh.vertices.get(face.vertex_indices[i] as usize),
+                    mesh.vertices.get(face.vertex_indices[i + 1] as usize),
+                ) else {
+                    continue;
+                };
+                let p1 = m.transform_point3(Vec3::from_array(raw1));
+                let p2 = m.transform_point3(Vec3::from_array(raw2));
+                if !p1.is_finite() || !p2.is_finite() {
+                    continue;
+                }
+                for p in [p0, p1, p2] {
+                    min_x = min_x.min(p.x);
+                    max_x = max_x.max(p.x);
+                    min_z = min_z.min(p.z);
+                    max_z = max_z.max(p.z);
+                }
+                tris.push([
+                    Vec2::new(p0.x, p0.z),
+                    Vec2::new(p1.x, p1.z),
+                    Vec2::new(p2.x, p2.z),
+                ]);
+            }
+        }
+    }
+
+    if tris.is_empty() || !min_x.is_finite() || !max_x.is_finite() {
+        return None;
+    }
+    let pad_x = ((max_x - min_x) * 0.08).max(0.12);
+    let pad_z = ((max_z - min_z) * 0.08).max(0.16);
+    min_x -= pad_x;
+    max_x += pad_x;
+    min_z -= pad_z;
+    max_z += pad_z;
+    let sw = (max_x - min_x).clamp(1.2, 6.0);
+    let sl = (max_z - min_z).clamp(1.8, 12.5);
+    let inv_w = 1.0 / (max_x - min_x).max(0.01);
+    let inv_l = 1.0 / (max_z - min_z).max(0.01);
+
+    let mut mask = vec![0u8; W * H];
+    let edge = |a: Vec2, b: Vec2, c: Vec2| (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+    for [a, b, c] in tris {
+        let to_px = |p: Vec2| {
+            Vec2::new(
+                ((p.x - min_x) * inv_w) * (W as f32),
+                ((p.y - min_z) * inv_l) * (H as f32),
+            )
+        };
+        let pa = to_px(a);
+        let pb = to_px(b);
+        let pc = to_px(c);
+        let area = edge(pa, pb, pc);
+        if area.abs() < 1e-4 {
+            continue;
+        }
+        let x0 = (pa.x.min(pb.x).min(pc.x).floor() as isize).clamp(0, (W - 1) as isize) as usize;
+        let x1 = (pa.x.max(pb.x).max(pc.x).ceil() as isize).clamp(0, (W - 1) as isize) as usize;
+        let y0 = (pa.y.min(pb.y).min(pc.y).floor() as isize).clamp(0, (H - 1) as isize) as usize;
+        let y1 = (pa.y.max(pb.y).max(pc.y).ceil() as isize).clamp(0, (H - 1) as isize) as usize;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let w0 = edge(pb, pc, p);
+                let w1 = edge(pc, pa, p);
+                let w2 = edge(pa, pb, p);
+                let inside = if area > 0.0 {
+                    w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
+                } else {
+                    w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0
+                };
+                if inside {
+                    mask[y * W + x] = 255;
+                }
+            }
+        }
+    }
+
+    // One-pass 3x3 box soften for anti-aliased silhouette boundary + retail 0x80101010 shadow fill.
+    let mut rgba = vec![0u8; W * H * 4];
+    for y in 0..H {
+        for x in 0..W {
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            for dy in -1isize..=1 {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= H as isize {
+                    continue;
+                }
+                for dx in -1isize..=1 {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= W as isize {
+                        continue;
+                    }
+                    sum += u32::from(mask[ny as usize * W + nx as usize]);
+                    cnt += 1;
+                }
+            }
+            let cov = (sum / cnt.max(1)) as f32 / 255.0;
+            let a = (cov * 136.0).round().clamp(0.0, 255.0) as u8;
+            let off = (y * W + x) * 4;
+            rgba[off] = 16;
+            rgba[off + 1] = 16;
+            rgba[off + 2] = 16;
+            rgba[off + 3] = a;
+        }
+    }
+
+    let img = Image::new(
+        Extent3d {
+            width: W as u32,
+            height: H as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    Some((img, sw, sl, (min_x + max_x) * 0.5, (min_z + max_z) * 0.5))
 }
 
 /// Lost Features Cut Motorcycle Prototype: extracts the authentic 1999 3D motorcycle sub-hierarchy
@@ -5004,5 +5144,27 @@ mod tests {
             .iter(&world)
             .count();
         assert_eq!(flares, 2, "both HLGTL and HLGTR must still spawn flares");
+    }
+
+    #[test]
+    fn wave152_vehicle_silhouette_shadow_projects_real_sbx_footprint() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let model = SbxModel::parse(&vfs.read_bytes("colightn.sbx").unwrap()).unwrap();
+        let (img, sw, sl, cx, cz) =
+            build_vehicle_silhouette_shadow(&model).expect("colightn silhouette shadow");
+        assert!(sw > 1.8 && sw < 3.5, "expected car width, got {sw}");
+        assert!(sl > 4.0 && sl < 7.0, "expected car length, got {sl}");
+        assert!(cx.abs() < 0.4 && cz.abs() < 0.6);
+        let data = img.data.as_deref().expect("rgba silhouette pixels");
+        let opaque_pixels = data.chunks_exact(4).filter(|px| px[3] >= 100).count();
+        let transparent_pixels = data.chunks_exact(4).filter(|px| px[3] == 0).count();
+        assert!(
+            opaque_pixels > 2000 && transparent_pixels > 1000,
+            "silhouette must cover interior and stay transparent outside chassis: opaque={opaque_pixels}, clear={transparent_pixels}"
+        );
     }
 }

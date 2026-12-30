@@ -3088,8 +3088,24 @@ fn sync_lens_flare_ghosts_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut ghosts: Query<(&LensFlareGhostSprite, &mut ImageNode, &mut Node)>,
 ) {
+    let best_extra = flare
+        .extra_flares
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .copied();
+    let (active_pos, active_intensity, tint_mul) = if flare.intensity > 0.02
+        && let Some(sp) = flare.sun_screen_norm
+    {
+        (Some(sp), flare.intensity, [1.0, 1.0, 1.0])
+    } else if let Some((ep, ei, ec)) = best_extra
+        && ei > 0.04
+    {
+        (Some(ep), ei * 0.65, ec)
+    } else {
+        (None, 0.0, [1.0, 1.0, 1.0])
+    };
     let show = flare.enabled
-        && flare.intensity > 0.02
+        && active_intensity > 0.02
         && state
             .as_ref()
             .is_none_or(|s| s.visible && !s.show_scoreboard);
@@ -3099,7 +3115,7 @@ fn sync_lens_flare_ghosts_system(
         }
         return;
     };
-    let sun = if show { flare.sun_screen_norm } else { None };
+    let sun = if show { active_pos } else { None };
     let min_dim = windows
         .single()
         .map(|w| w.width().min(w.height()))
@@ -3123,8 +3139,13 @@ fn sync_lens_flare_ghosts_system(
         if img.image != *ghost_img {
             img.image = ghost_img.clone();
         }
-        let alpha = (flare.intensity * 0.42).clamp(0.0, 0.55);
-        img.color = Color::srgba(r, g, b, alpha);
+        let alpha = (active_intensity * 0.42).clamp(0.0, 0.55);
+        img.color = Color::srgba(
+            (r * tint_mul[0]).clamp(0.0, 1.0),
+            (g * tint_mul[1]).clamp(0.0, 1.0),
+            (b * tint_mul[2]).clamp(0.0, 1.0),
+            alpha,
+        );
         node.left = Val::Percent(gx * 100.0);
         node.top = Val::Percent(gy * 100.0);
         node.width = Val::Px(size_px);
