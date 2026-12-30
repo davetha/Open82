@@ -23,22 +23,29 @@ pub struct PendingShellActions(pub Vec<ShellAction>);
 pub struct ShellSpriteButton {
     pub normal: Handle<Image>,
     pub hover: Handle<Image>,
+    pub pressed: Handle<Image>,
 }
 
 #[derive(Clone)]
 struct ShellChromeSprites {
     push_normal: Handle<Image>,
     push_hover: Handle<Image>,
+    push_pressed: Handle<Image>,
     small_normal: Handle<Image>,
     small_hover: Handle<Image>,
+    small_pressed: Handle<Image>,
     key_red_normal: Handle<Image>,
     key_red_hover: Handle<Image>,
+    key_red_pressed: Handle<Image>,
     key_orange_normal: Handle<Image>,
     key_orange_hover: Handle<Image>,
+    key_orange_pressed: Handle<Image>,
     key_blue_normal: Handle<Image>,
     key_blue_hover: Handle<Image>,
+    key_blue_pressed: Handle<Image>,
     key_green_normal: Handle<Image>,
     key_green_hover: Handle<Image>,
+    key_green_pressed: Handle<Image>,
 }
 
 impl ShellChromeSprites {
@@ -47,30 +54,43 @@ impl ShellChromeSprites {
         vfs: &dyn i82_vfs::VfsProvider,
         images: &mut Assets<Image>,
     ) -> Self {
-        let mut pair = |norm: &str, hov: &str| {
+        let mut triple = |norm: &str, hov: &str, prs: &str| {
             let n = art.ensure(norm, vfs, images).unwrap_or_default();
             let h = art.ensure(hov, vfs, images).unwrap_or_else(|| n.clone());
-            (n, h)
+            let p = art.ensure(prs, vfs, images).unwrap_or_else(|| h.clone());
+            (n, h, p)
         };
-        let (push_normal, push_hover) = pair("smannn11.rim", "smannn12.rim");
-        let (small_normal, small_hover) = pair("ssbnm11.rim", "ssbnm12.rim");
-        let (key_red_normal, key_red_hover) = pair("sgbnrd11.rim", "sgbnrd12.rim");
-        let (key_orange_normal, key_orange_hover) = pair("sgbnor11.rim", "sgbnor12.rim");
-        let (key_blue_normal, key_blue_hover) = pair("sgbnbl11.rim", "sgbnbl12.rim");
-        let (key_green_normal, key_green_hover) = pair("sgbngr11.rim", "sgbngr12.rim");
+        let (push_normal, push_hover, push_pressed) =
+            triple("smannn11.rim", "smannn12.rim", "smannn13.rim");
+        let (small_normal, small_hover, small_pressed) =
+            triple("ssbnm11.rim", "ssbnm12.rim", "ssbnm13.rim");
+        let (key_red_normal, key_red_hover, key_red_pressed) =
+            triple("sgbnrd11.rim", "sgbnrd12.rim", "sgbnrd13.rim");
+        let (key_orange_normal, key_orange_hover, key_orange_pressed) =
+            triple("sgbnor11.rim", "sgbnor12.rim", "sgbnor13.rim");
+        let (key_blue_normal, key_blue_hover, key_blue_pressed) =
+            triple("sgbnbl11.rim", "sgbnbl12.rim", "sgbnbl13.rim");
+        let (key_green_normal, key_green_hover, key_green_pressed) =
+            triple("sgbngr11.rim", "sgbngr12.rim", "sgbngr13.rim");
         Self {
             push_normal,
             push_hover,
+            push_pressed,
             small_normal,
             small_hover,
+            small_pressed,
             key_red_normal,
             key_red_hover,
+            key_red_pressed,
             key_orange_normal,
             key_orange_hover,
+            key_orange_pressed,
             key_blue_normal,
             key_blue_hover,
+            key_blue_pressed,
             key_green_normal,
             key_green_hover,
+            key_green_pressed,
         }
     }
 }
@@ -131,12 +151,15 @@ pub enum ShellAction {
     GarageSelectSpace(usize),
     GarageSetPartFilter(u8),
     GarageSelectPart(usize),
+    GaragePartPage(i32),
+    GarageCycleVariant(i32),
     GarageClickCell(u32, u32),
     GarageAutoPlaceSelected,
     GarageClearSpace,
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
     ChassisSetClassFilter(usize),
+    ChassisPage(i32),
     ChassisSelectVehicle(String),
     RepaintSelect(String),
     LostToggleMaster,
@@ -200,12 +223,19 @@ pub fn shell_pointer_hit_test_system(
         .map(|t| t.position() * win.scale_factor());
     let phys_pos = touch_pos.or_else(|| win.physical_cursor_position());
     let clicked = mouse.just_pressed(MouseButton::Left) || touch_pos.is_some();
+    let held = mouse.pressed(MouseButton::Left);
 
     let mut fired = false;
     for (computed, transform, action, sprite_btn, maybe_img) in &mut buttons {
         let inside = phys_pos.is_some_and(|pt| computed.contains_point(*transform, pt));
         if let (Some(sb), Some(mut img)) = (sprite_btn, maybe_img) {
-            let want = if inside { &sb.hover } else { &sb.normal };
+            let want = if inside && held {
+                &sb.pressed
+            } else if inside {
+                &sb.hover
+            } else {
+                &sb.normal
+            };
             if img.image != *want {
                 img.image = want.clone();
             }
@@ -504,12 +534,17 @@ fn render_bottom_hardware_keys(
             ChildOf(parent),
             Node {
                 width: Val::Percent(100.0),
-                height: Val::Px(82.0),
-                padding: UiRect::axes(Val::Px(14.0), Val::Px(2.0)),
+                height: Val::Px(74.0),
+                padding: UiRect {
+                    left: Val::Percent(27.5),
+                    right: Val::Percent(11.5),
+                    top: Val::Px(4.0),
+                    bottom: Val::Px(2.0),
+                },
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::FlexEnd,
-                column_gap: Val::Px(16.0),
+                column_gap: Val::Px(14.0),
                 ..default()
             },
         ))
@@ -592,40 +627,58 @@ fn spawn_hardware_key(
     color: KeyColor,
     chrome: &ShellChromeSprites,
 ) {
-    let (normal, hover) = match color {
-        KeyColor::Red => (chrome.key_red_normal.clone(), chrome.key_red_hover.clone()),
+    let (normal, hover, pressed) = match color {
+        KeyColor::Red => (
+            chrome.key_red_normal.clone(),
+            chrome.key_red_hover.clone(),
+            chrome.key_red_pressed.clone(),
+        ),
         KeyColor::Orange => (
             chrome.key_orange_normal.clone(),
             chrome.key_orange_hover.clone(),
+            chrome.key_orange_pressed.clone(),
         ),
         KeyColor::Blue => (
             chrome.key_blue_normal.clone(),
             chrome.key_blue_hover.clone(),
+            chrome.key_blue_pressed.clone(),
         ),
         KeyColor::Green => (
             chrome.key_green_normal.clone(),
             chrome.key_green_hover.clone(),
+            chrome.key_green_pressed.clone(),
         ),
     };
-    let col = commands
+    let key = commands
         .spawn((
             ChildOf(parent),
+            action,
+            ShellSpriteButton {
+                normal: normal.clone(),
+                hover,
+                pressed,
+            },
+            ImageNode {
+                image: normal,
+                color: Color::WHITE,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
             Node {
                 flex_grow: 1.0,
-                height: Val::Px(78.0),
-                flex_direction: FlexDirection::Column,
+                height: Val::Px(64.0),
+                justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                justify_content: JustifyContent::FlexEnd,
-                row_gap: Val::Px(2.0),
                 ..default()
             },
         ))
         .id();
     commands.spawn((
-        ChildOf(col),
-        BackgroundColor(Color::srgba(0.02, 0.04, 0.07, 0.86)),
+        ChildOf(key),
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.45)),
         Node {
-            padding: UiRect::axes(Val::Px(8.0), Val::Px(1.5)),
+            padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+            margin: UiRect::bottom(Val::Px(8.0)),
             ..default()
         },
         children![(
@@ -634,27 +687,8 @@ fn spawn_hardware_key(
                 font_size: FontSize::Px(10.5),
                 ..default()
             },
-            TextColor(C_AMBER),
+            TextColor(Color::WHITE),
         )],
-    ));
-    commands.spawn((
-        ChildOf(col),
-        action,
-        ShellSpriteButton {
-            normal: normal.clone(),
-            hover,
-        },
-        ImageNode {
-            image: normal,
-            color: Color::WHITE,
-            image_mode: NodeImageMode::Stretch,
-            ..default()
-        },
-        Node {
-            width: Val::Percent(100.0),
-            height: Val::Px(56.0),
-            ..default()
-        },
     ));
 }
 
@@ -1917,7 +1951,29 @@ fn render_garage_screen(
                         },
                     ))
                     .id();
-                if !lbl.is_empty() {
+                if let Some(wp) = occupant {
+                    if let Some(icon) = art.ensure(&wp.sprite_file, vfs, images) {
+                        commands.spawn((
+                            ChildOf(cell),
+                            ImageNode::new(icon),
+                            Node {
+                                width: Val::Px(32.0),
+                                height: Val::Px(22.0),
+                                ..default()
+                            },
+                        ));
+                    } else {
+                        commands.spawn((
+                            ChildOf(cell),
+                            Text::new(lbl.to_string()),
+                            TextFont {
+                                font_size: FontSize::Px(10.0),
+                                ..default()
+                            },
+                            TextColor(C_PHOSPHOR),
+                        ));
+                    }
+                } else if !lbl.is_empty() {
                     commands.spawn((
                         ChildOf(cell),
                         Text::new(lbl.to_string()),
@@ -1948,6 +2004,23 @@ fn render_garage_screen(
         list.get(idx as usize)
             .map(|t| t.name.as_str())
             .unwrap_or("Stock")
+    }
+    if !car.variants.is_empty() {
+        let var_lbl = format!(
+            "{} ({}/{})",
+            shell.garage.variant_name,
+            shell.garage.variant_idx + 1,
+            car.variants.len()
+        );
+        spawn_cycle_row(
+            commands,
+            upg,
+            "VARIANT",
+            &var_lbl,
+            ShellAction::GarageCycleVariant(-1),
+            ShellAction::GarageCycleVariant(1),
+            chrome,
+        );
     }
     spawn_cycle_row(
         commands,
@@ -2039,17 +2112,22 @@ fn render_garage_screen(
         .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter))
         .filter(|(_, w)| cur_space.is_none_or(|sp| part_allowed_in_space(w, sp)))
         .collect();
-    for (orig_idx, wp) in filtered.iter().take(8) {
+    let per_page = 7usize;
+    let total_pages = filtered.len().div_ceil(per_page).max(1);
+    let page = shell.garage.part_page.min(total_pages - 1);
+    for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
         let mark = if shell.garage.selected_part_idx == *orig_idx {
-            "*"
+            "* "
         } else {
             ""
         };
-        spawn_push_btn(
+        let icon = art.ensure(&wp.sprite_file, vfs, images);
+        spawn_push_btn_with_icon(
             commands,
             right,
             &format!("{mark}{}", wp.name),
             &format!("{}x{} ${}", wp.width, wp.height, wp.cost),
+            icon,
             ShellAction::GarageSelectPart(*orig_idx),
             chrome,
         );
@@ -2060,12 +2138,32 @@ fn render_garage_screen(
             ChildOf(right),
             Node {
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
                 column_gap: Val::Px(5.0),
+                row_gap: Val::Px(4.0),
                 margin: UiRect::top(Val::Auto),
                 ..default()
             },
         ))
         .id();
+    if total_pages > 1 {
+        spawn_small_btn(
+            commands,
+            act,
+            "<",
+            ShellAction::GaragePartPage(-1),
+            C_PHOSPHOR,
+            chrome,
+        );
+        spawn_small_btn(
+            commands,
+            act,
+            &format!("{}/{total_pages} >", page + 1),
+            ShellAction::GaragePartPage(1),
+            C_PHOSPHOR,
+            chrome,
+        );
+    }
     spawn_small_btn(
         commands,
         act,
@@ -2129,6 +2227,13 @@ fn render_chassis_screen(
         .get(shell.garage.chassis_class_filter)
         .copied()
         .unwrap_or("All");
+    let matching: Vec<&i82_sim::catalog::VehicleCatalogEntry> = vehicles
+        .iter()
+        .filter(|v| wanted == "All" || v.class.eq_ignore_ascii_case(wanted))
+        .collect();
+    let per_page = 12usize;
+    let total_pages = matching.len().div_ceil(per_page).max(1);
+    let page = shell.garage.chassis_page.min(total_pages - 1);
     let grid = commands
         .spawn((
             ChildOf(parent),
@@ -2143,23 +2248,48 @@ fn render_chassis_screen(
             },
         ))
         .id();
-    for v in vehicles
-        .iter()
-        .filter(|v| wanted == "All" || v.class.eq_ignore_ascii_case(wanted))
-        .take(14)
-    {
-        let _ = art.ensure(&v.snap_file, vfs, images);
+    for v in matching.iter().skip(page * per_page).take(per_page) {
+        let icon = art.ensure(&v.snap_file, vfs, images);
         let mark = if v.vdf.eq_ignore_ascii_case(&shell.garage.vehicle_vdf) {
             "ACTIVE"
         } else {
             &v.class
         };
-        spawn_push_btn(
+        spawn_push_btn_with_icon(
             commands,
             grid,
             &v.name,
             &format!("{mark} {}HP", v.engine_power as u32),
+            icon,
             ShellAction::ChassisSelectVehicle(v.vdf.clone()),
+            chrome,
+        );
+    }
+    if total_pages > 1 {
+        let pager = commands
+            .spawn((
+                ChildOf(parent),
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_small_btn(
+            commands,
+            pager,
+            "< Prev",
+            ShellAction::ChassisPage(-1),
+            C_PHOSPHOR,
+            chrome,
+        );
+        spawn_small_btn(
+            commands,
+            pager,
+            &format!("Page {}/{total_pages} >", page + 1),
+            ShellAction::ChassisPage(1),
+            C_PHOSPHOR,
             chrome,
         );
     }
@@ -2687,6 +2817,18 @@ fn spawn_push_btn(
     action: ShellAction,
     chrome: &ShellChromeSprites,
 ) {
+    spawn_push_btn_with_icon(commands, parent, label, sublabel, None, action, chrome);
+}
+
+fn spawn_push_btn_with_icon(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    sublabel: &str,
+    icon: Option<Handle<Image>>,
+    action: ShellAction,
+    chrome: &ShellChromeSprites,
+) {
     let btn = commands
         .spawn((
             ChildOf(parent),
@@ -2694,6 +2836,7 @@ fn spawn_push_btn(
             ShellSpriteButton {
                 normal: chrome.push_normal.clone(),
                 hover: chrome.push_hover.clone(),
+                pressed: chrome.push_pressed.clone(),
             },
             ImageNode {
                 image: chrome.push_normal.clone(),
@@ -2704,12 +2847,23 @@ fn spawn_push_btn(
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Px(34.0),
+                ..default()
+            },
+        ))
+        .id();
+    let inner = commands
+        .spawn((
+            ChildOf(btn),
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
                 padding: UiRect {
-                    left: Val::Percent(18.0),
-                    right: Val::Px(12.0),
+                    left: Val::Percent(22.0),
+                    right: Val::Px(14.0),
                     top: Val::Px(2.0),
                     bottom: Val::Px(2.0),
                 },
+                flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(6.0),
@@ -2717,18 +2871,40 @@ fn spawn_push_btn(
             },
         ))
         .id();
+    let left_group = commands
+        .spawn((
+            ChildOf(inner),
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+    if let Some(h) = icon {
+        commands.spawn((
+            ChildOf(left_group),
+            ImageNode::new(h),
+            Node {
+                width: Val::Px(26.0),
+                height: Val::Px(20.0),
+                ..default()
+            },
+        ));
+    }
     commands.spawn((
-        ChildOf(btn),
+        ChildOf(left_group),
         Text::new(label.to_string()),
         TextFont {
-            font_size: FontSize::Px(12.5),
+            font_size: FontSize::Px(12.0),
             ..default()
         },
         TextColor(C_PHOSPHOR),
     ));
     if !sublabel.is_empty() {
         commands.spawn((
-            ChildOf(btn),
+            ChildOf(inner),
             Text::new(sublabel.to_string()),
             TextFont {
                 font_size: FontSize::Px(9.5),
@@ -2754,6 +2930,7 @@ fn spawn_small_btn(
             ShellSpriteButton {
                 normal: chrome.small_normal.clone(),
                 hover: chrome.small_hover.clone(),
+                pressed: chrome.small_pressed.clone(),
             },
             ImageNode {
                 image: chrome.small_normal.clone(),
@@ -2763,6 +2940,15 @@ fn spawn_small_btn(
             },
             Node {
                 height: Val::Px(24.0),
+                ..default()
+            },
+        ))
+        .id();
+    let inner = commands
+        .spawn((
+            ChildOf(btn),
+            Node {
+                height: Val::Percent(100.0),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(2.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
@@ -2771,7 +2957,7 @@ fn spawn_small_btn(
         ))
         .id();
     commands.spawn((
-        ChildOf(btn),
+        ChildOf(inner),
         Text::new(label.to_string()),
         TextFont {
             font_size: FontSize::Px(11.0),

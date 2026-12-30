@@ -111,15 +111,8 @@ fn setup_shell_system(
             keybindings,
         )
     });
-    if let Some(default_car) = catalog
-        .garage
-        .vehicles
-        .iter()
-        .find(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
-        .or_else(|| catalog.garage.vehicles.first())
-        && state.garage.placements.is_empty()
-    {
-        state.garage.load_vehicle(default_car, &catalog.garage);
+    if !catalog.garage.vehicles.is_empty() && state.garage.placements.is_empty() {
+        state.select_default_vehicle(&catalog);
     }
 
     let start_open = state.open;
@@ -228,9 +221,14 @@ fn shell_input_system(
         return;
     }
 
-    kb_events.clear();
+    let mut esc_pressed = false;
+    for ev in kb_events.read() {
+        if ev.state == ButtonState::Pressed && !ev.repeat && ev.key_code == KeyCode::Escape {
+            esc_pressed = true;
+        }
+    }
 
-    if keys.just_pressed(KeyCode::Escape) {
+    if esc_pressed || keys.just_pressed(KeyCode::Escape) {
         shell.handle_escape();
     }
     if let Some(hud) = hud_state.as_deref_mut() {
@@ -645,15 +643,46 @@ fn shell_button_system(
             }
             ShellAction::GarageSelectSpace(idx) => {
                 shell.garage.active_space_idx = idx;
+                shell.garage.part_page = 0;
                 shell.dirty = true;
             }
             ShellAction::GarageSetPartFilter(f) => {
                 shell.garage.part_filter = f;
+                shell.garage.part_page = 0;
                 shell.dirty = true;
             }
             ShellAction::GarageSelectPart(idx) => {
                 shell.garage.selected_part_idx = idx;
                 shell.dirty = true;
+            }
+            ShellAction::GaragePartPage(d) => {
+                let car = shell.current_vehicle(&catalog);
+                let spaces = grid_for_vehicle(&catalog.garage, &car)
+                    .map(|g| g.spaces)
+                    .unwrap_or_default();
+                let cur_space = spaces.get(shell.garage.active_space_idx);
+                let count = catalog
+                    .garage
+                    .weapons
+                    .iter()
+                    .filter(|w| w.item_type == u32::from(shell.garage.part_filter))
+                    .filter(|w| cur_space.is_none_or(|sp| part_allowed_in_space(w, sp)))
+                    .count();
+                let pages = count.div_ceil(7).max(1) as i32;
+                shell.garage.part_page =
+                    (shell.garage.part_page as i32 + d).rem_euclid(pages) as usize;
+                shell.dirty = true;
+            }
+            ShellAction::GarageCycleVariant(d) => {
+                let car = shell.current_vehicle(&catalog);
+                if !car.variants.is_empty() {
+                    let len = car.variants.len() as i32;
+                    let next = (shell.garage.variant_idx as i32 + d).rem_euclid(len) as usize;
+                    shell.garage.load_variant(&car, next, &catalog.garage);
+                    shell.status_message =
+                        Some(format!("Loaded variant: {}", shell.garage.variant_name));
+                    shell.dirty = true;
+                }
             }
             ShellAction::GarageClickCell(x, y) => {
                 let car = shell.current_vehicle(&catalog);
@@ -771,6 +800,23 @@ fn shell_button_system(
             }
             ShellAction::ChassisSetClassFilter(idx) => {
                 shell.garage.chassis_class_filter = idx;
+                shell.garage.chassis_page = 0;
+                shell.dirty = true;
+            }
+            ShellAction::ChassisPage(d) => {
+                let classes = ["All", "Small", "Medium", "Large", "Other", "Lost"];
+                let wanted = classes
+                    .get(shell.garage.chassis_class_filter)
+                    .copied()
+                    .unwrap_or("All");
+                let count = shell
+                    .available_vehicles(&catalog)
+                    .iter()
+                    .filter(|v| wanted == "All" || v.class.eq_ignore_ascii_case(wanted))
+                    .count();
+                let pages = count.div_ceil(12).max(1) as i32;
+                shell.garage.chassis_page =
+                    (shell.garage.chassis_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
             }
             ShellAction::ChassisSelectVehicle(vdf) => {
@@ -1124,14 +1170,8 @@ fn shell_net_and_art_poll_system(
                     catalog.loaded = true;
                     if let Some(sh) = shell.as_deref_mut()
                         && sh.garage.placements.is_empty()
-                        && let Some(default_car) = catalog
-                            .garage
-                            .vehicles
-                            .iter()
-                            .find(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
-                            .or_else(|| catalog.garage.vehicles.first())
                     {
-                        sh.garage.load_vehicle(default_car, &catalog.garage);
+                        sh.select_default_vehicle(&catalog);
                     }
                 }
                 NetEvent::ArenasLoaded(arenas) => {
@@ -1169,6 +1209,13 @@ fn shell_net_and_art_poll_system(
         }
     }
 
+    let outbound_packets = crate::drain_outbound_mp_json();
+    if net.ws_connected {
+        for raw in outbound_packets {
+            net.send_ws_json(raw);
+        }
+    }
+
     if net.ws_connected
         && let Some(sim) = active_sim.as_deref()
         && let Some(player) = sim.session.vehicles.first()
@@ -1179,6 +1226,12 @@ fn shell_net_and_art_poll_system(
             let pos = player.position;
             let rot = player.rotation;
             let vel = player.velocity;
+            let on_foot = sim.session.player_control == i82_sim::pedestrian::ControlMode::OnFoot;
+            let ped = &sim.session.pedestrian;
+            let flags: u8 = (if player.braking { 1 } else { 0 })
+                | (if player.headlights_on { 2 } else { 0 })
+                | (if player.no2_timer > 0.0 { 4 } else { 0 })
+                | (if player.siren_active() { 8 } else { 0 });
             let pkt = serde_json::json!({
                 "type": "state",
                 "pos": [pos.x, pos.y, pos.z],
@@ -1186,6 +1239,13 @@ fn shell_net_and_art_poll_system(
                 "vel": [vel.x, vel.y, vel.z],
                 "destroyed": player.destroyed,
                 "vehicle": player.spec.vdf_file,
+                "on_foot": on_foot,
+                "ped_pos": [ped.position.x, ped.position.y, ped.position.z],
+                "ped_yaw": ped.yaw,
+                "ped_vel": [ped.velocity.x, ped.velocity.y, ped.velocity.z],
+                "ped_grounded": ped.grounded,
+                "steer": player.steer_angle,
+                "flags": flags,
                 "health": player.internal,
                 "armor": player.armor,
                 "max_armor": player.spec.max_armor,
@@ -1193,6 +1253,13 @@ fn shell_net_and_art_poll_system(
                 "engine_running": player.engine_running,
             });
             net.send_ws_json(pkt.to_string());
+        }
+        net.ping_accum += time.delta_secs();
+        if net.ping_accum >= 0.25 {
+            net.ping_accum = 0.0;
+            if net.is_host() && !sim.session.remote_vehicle_ids.is_empty() {
+                net.send_ws_json(crate::build_mode_sync_packet_json(&sim.session));
+            }
         }
     }
 }
@@ -1398,7 +1465,104 @@ fn handle_ws_packet(
                         ped_grounded,
                     );
                     let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                    let steer = p.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let flags = p.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    let wb = p.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    let panim = p.get("ped_anim").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    sim.session
+                        .set_remote_vehicle_visuals(pid, steer, flags, wb, panim);
+                    sim.session.apply_remote_peer_extended_state(
+                        pid,
+                        p.get("health").and_then(|x| x.as_f64()).map(|x| x as f32),
+                        p.get("armor").and_then(|x| x.as_f64()).map(|x| x as f32),
+                        p.get("max_armor")
+                            .and_then(|x| x.as_f64())
+                            .map(|x| x as f32),
+                        p.get("max_internal")
+                            .and_then(|x| x.as_f64())
+                            .map(|x| x as f32),
+                        p.get("engine_running").and_then(|x| x.as_bool()),
+                        p.get("turret_yaw")
+                            .and_then(|x| x.as_f64())
+                            .map(|x| x as f32),
+                        p.get("ang_vel").map(|av| json_vec3(Some(av))),
+                        p.get("selected_weapon")
+                            .and_then(|x| x.as_u64())
+                            .map(|x| x as u8),
+                    );
                 }
+            }
+        }
+        "peer_fired" => {
+            if let Some(sim) = active_sim {
+                let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if Some(pid) != net.local_peer_id {
+                    let origin = json_vec3(v.get("origin"));
+                    let velocity = json_vec3(v.get("velocity"));
+                    let damage = v.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let splash = v.get("splash").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let sound = v
+                        .get("sound")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let wcls = v.get("weapon_class").and_then(|s| s.as_str());
+                    let tgt = v
+                        .get("target_peer_id")
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as u32);
+                    sim.session.spawn_remote_projectile(
+                        pid, origin, velocity, damage, splash, sound, wcls, tgt,
+                    );
+                }
+            }
+        }
+        "peer_dropped_hazard" => {
+            if let Some(sim) = active_sim {
+                let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if Some(pid) != net.local_peer_id {
+                    let kind = match v.get("kind").and_then(|s| s.as_str()).unwrap_or("oil") {
+                        "fire" => i82_sim::weapons::HazardKind::FirePatch,
+                        "mine" => i82_sim::weapons::HazardKind::ProximityMine,
+                        _ => i82_sim::weapons::HazardKind::OilSlick,
+                    };
+                    let pos = json_vec3(v.get("pos"));
+                    let radius = v.get("radius").and_then(|x| x.as_f64()).unwrap_or(3.0) as f32;
+                    let damage = v.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    sim.session
+                        .spawn_remote_hazard_with_ttl(pid, kind, pos, radius, damage, None);
+                }
+            }
+        }
+        "peer_decoy" => {
+            if let Some(sim) = active_sim {
+                let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if Some(pid) != net.local_peer_id {
+                    let is_flare = v.get("is_flare").and_then(|b| b.as_bool()).unwrap_or(true);
+                    let pos = json_vec3(v.get("pos"));
+                    let vel = json_vec3(v.get("velocity"));
+                    sim.session.spawn_remote_decoy(pid, is_flare, pos, vel);
+                }
+            }
+        }
+        "prop_broken" => {
+            if let Some(sim) = active_sim {
+                let prop_id = v.get("prop_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let vel = json_vec3(v.get("velocity"));
+                sim.session.apply_remote_prop_broken(prop_id, vel);
+            }
+        }
+        "peer_killed" => {
+            if let Some(sim) = active_sim {
+                let victim = v
+                    .get("victim_peer_id")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as u32;
+                let attacker = v
+                    .get("attacker_peer_id")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as u32);
+                sim.session.record_remote_kill(victim, attacker);
             }
         }
         "peer_damaged" => {

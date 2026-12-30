@@ -1,3 +1,88 @@
+static SHARED_OUTBOUND_MP: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn queue_outbound_mp_json(json: String) {
+    SHARED_OUTBOUND_MP
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .push(json);
+}
+
+pub(crate) fn drain_outbound_mp_json() -> Vec<String> {
+    let Some(q) = SHARED_OUTBOUND_MP.get() else {
+        return Vec::new();
+    };
+    std::mem::take(&mut *q.lock().unwrap())
+}
+
+pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
+    let mr = &session.mode_runtime;
+    let trouts_json: Vec<serde_json::Value> = mr
+        .trouts
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "team": t.team,
+                "carrier": t.carrier_vehicle_id.map(|id| session.to_wire_vid(id)),
+                "pos": [t.position.x, t.position.y, t.position.z],
+                "at_home": t.at_home,
+            })
+        })
+        .collect();
+    let potato_json = mr
+        .potato
+        .as_ref()
+        .map(|p| {
+            serde_json::json!({
+                "carrier": p.carrier_vehicle_id.map(|id| session.to_wire_vid(id)),
+                "timer": p.timer,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null);
+    let scores_json: Vec<serde_json::Value> = mr
+        .scores
+        .iter()
+        .map(|s| {
+            let (net_kills, net_saves) = mr.net_kills_and_saves(s);
+            serde_json::json!({
+                "vid": session.to_wire_vid(s.vehicle_id),
+                "score": s.score,
+                "kills": s.kills,
+                "net_kills": net_kills,
+                "deaths": s.deaths,
+                "catches": s.catches,
+                "saves": s.saves,
+                "net_saves": net_saves,
+                "laps": s.laps,
+                "next_checkpoint": s.next_checkpoint,
+                "cash": s.cash,
+                "wins": s.wins,
+                "losses": s.losses,
+                "carries": s.carries,
+            })
+        })
+        .collect();
+    let remaining_sec = mr
+        .match_exit_deadline
+        .map(|d| (d - f64::from(mr.match_time)).max(0.0));
+    serde_json::json!({
+        "type": "mode_sync",
+        "mode": mr.mode.slug(),
+        "team_count": mr.team_count,
+        "team_scores": mr.team_scores,
+        "banner": mr.status_banner,
+        "match_over": mr.match_over,
+        "match_exit_due": mr.match_exit_due(),
+        "match_exit_remaining_sec": remaining_sec,
+        "match_time": mr.match_time,
+        "trouts": trouts_json,
+        "potato": potato_json,
+        "scores": scores_json,
+    })
+    .to_string()
+}
+
 pub mod shell;
 
 use std::collections::HashMap;
@@ -3912,8 +3997,7 @@ pub fn step_simulation_system(
     if keys.just_pressed(KeyCode::F6) {
         let next = sim_res.session.mode_runtime.mode.next();
         sim_res.session.set_game_mode(next);
-        #[cfg(target_arch = "wasm32")]
-        wasm_entry::queue_outbound_mp_json(format!(
+        queue_outbound_mp_json(format!(
             "{{\"type\":\"mode_changed\",\"mode\":\"{}\"}}",
             next.slug()
         ));
@@ -4276,80 +4360,84 @@ pub fn step_simulation_system(
                 sim_res.session.pedestrian.yaw,
             );
         }
-        #[cfg(target_arch = "wasm32")]
         {
             let p_vid = match sim_res.session.player_control {
                 ControlMode::InVehicle(id) => Some(id),
                 ControlMode::OnFoot => None,
             };
             let sim_now = sim_res.session.sim_time;
-            let mut rumble_strong: f32 = 0.0;
-            let mut rumble_weak: f32 = 0.0;
-            let mut rumble_ms: u32 = 0;
-            let player_pos = sim_res
-                .session
-                .player_vehicle_index()
-                .map(|i| sim_res.session.vehicles[i].position)
-                .unwrap_or(sim_res.session.pedestrian.position);
-            for ev in &evs {
-                match ev {
-                    SimEvent::WeaponFired {
-                        vehicle_id, class, ..
-                    } if Some(*vehicle_id) == p_vid => {
-                        let (s, w, ms) = match class {
-                            WeaponClass::Cannon | WeaponClass::Mortar => (0.55, 0.35, 110),
-                            WeaponClass::Rocket
-                            | WeaponClass::IrMissile
-                            | WeaponClass::RadarMissile => (0.38, 0.45, 95),
-                            WeaponClass::Laser | WeaponClass::Flame => (0.12, 0.25, 55),
-                            _ => (0.15, 0.30, 50),
-                        };
-                        rumble_strong = rumble_strong.max(s);
-                        rumble_weak = rumble_weak.max(w);
-                        rumble_ms = rumble_ms.max(ms);
-                    }
-                    SimEvent::VehicleCollision {
-                        a_id,
-                        b_id,
-                        impact_speed,
-                        ..
-                    } if Some(*a_id) == p_vid || Some(*b_id) == p_vid => {
-                        let mag = ((*impact_speed - 3.0) / 28.0).clamp(0.15, 1.0);
-                        rumble_strong = rumble_strong.max(mag);
-                        rumble_weak = rumble_weak.max(mag * 0.65);
-                        rumble_ms = rumble_ms.max(180);
-                    }
-                    SimEvent::VehicleHit {
-                        target_id, damage, ..
-                    } if Some(*target_id) == p_vid => {
-                        let mag = (*damage / 600.0).clamp(0.22, 0.95);
-                        rumble_strong = rumble_strong.max(mag);
-                        rumble_weak = rumble_weak.max(mag * 0.8);
-                        rumble_ms = rumble_ms.max(140);
-                    }
-                    SimEvent::Explosion { position, radius } => {
-                        let dist = position.distance(player_pos);
-                        let reach = radius.max(18.0) * 1.4;
-                        if dist < reach {
-                            let mag = (1.0 - dist / reach).clamp(0.18, 1.0);
-                            rumble_strong = rumble_strong.max(mag);
-                            rumble_weak = rumble_weak.max(mag * 0.7);
-                            rumble_ms = rumble_ms.max(220);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut rumble_strong: f32 = 0.0;
+                let mut rumble_weak: f32 = 0.0;
+                let mut rumble_ms: u32 = 0;
+                let player_pos = sim_res
+                    .session
+                    .player_vehicle_index()
+                    .map(|i| sim_res.session.vehicles[i].position)
+                    .unwrap_or(sim_res.session.pedestrian.position);
+                for ev in &evs {
+                    match ev {
+                        SimEvent::WeaponFired {
+                            vehicle_id, class, ..
+                        } if Some(*vehicle_id) == p_vid => {
+                            let (s, w, ms) = match class {
+                                WeaponClass::Cannon | WeaponClass::Mortar => (0.55, 0.35, 110),
+                                WeaponClass::Rocket
+                                | WeaponClass::IrMissile
+                                | WeaponClass::RadarMissile => (0.38, 0.45, 95),
+                                WeaponClass::Laser | WeaponClass::Flame => (0.12, 0.25, 55),
+                                _ => (0.15, 0.30, 50),
+                            };
+                            rumble_strong = rumble_strong.max(s);
+                            rumble_weak = rumble_weak.max(w);
+                            rumble_ms = rumble_ms.max(ms);
                         }
+                        SimEvent::VehicleCollision {
+                            a_id,
+                            b_id,
+                            impact_speed,
+                            ..
+                        } if Some(*a_id) == p_vid || Some(*b_id) == p_vid => {
+                            let mag = ((*impact_speed - 3.0) / 28.0).clamp(0.15, 1.0);
+                            rumble_strong = rumble_strong.max(mag);
+                            rumble_weak = rumble_weak.max(mag * 0.65);
+                            rumble_ms = rumble_ms.max(180);
+                        }
+                        SimEvent::VehicleHit {
+                            target_id, damage, ..
+                        } if Some(*target_id) == p_vid => {
+                            let mag = (*damage / 600.0).clamp(0.22, 0.95);
+                            rumble_strong = rumble_strong.max(mag);
+                            rumble_weak = rumble_weak.max(mag * 0.8);
+                            rumble_ms = rumble_ms.max(140);
+                        }
+                        SimEvent::Explosion { position, radius } => {
+                            let dist = position.distance(player_pos);
+                            let reach = radius.max(18.0) * 1.4;
+                            if dist < reach {
+                                let mag = (1.0 - dist / reach).clamp(0.18, 1.0);
+                                rumble_strong = rumble_strong.max(mag);
+                                rumble_weak = rumble_weak.max(mag * 0.7);
+                                rumble_ms = rumble_ms.max(220);
+                            }
+                        }
+                        SimEvent::VehicleDestroyed { target_id, .. }
+                            if Some(*target_id) == p_vid =>
+                        {
+                            rumble_strong = 1.0;
+                            rumble_weak = 0.85;
+                            rumble_ms = rumble_ms.max(360);
+                        }
+                        _ => {}
                     }
-                    SimEvent::VehicleDestroyed { target_id, .. } if Some(*target_id) == p_vid => {
-                        rumble_strong = 1.0;
-                        rumble_weak = 0.85;
-                        rumble_ms = rumble_ms.max(360);
-                    }
-                    _ => {}
                 }
-            }
-            if rumble_ms > 0 {
-                wasm_entry::queue_outbound_mp_json(format!(
-                    "{{\"type\":\"gamepad_rumble\",\"strong\":{:.2},\"weak\":{:.2},\"ms\":{}}}",
-                    rumble_strong, rumble_weak, rumble_ms
-                ));
+                if rumble_ms > 0 {
+                    wasm_entry::queue_outbound_mp_json(format!(
+                        "{{\"type\":\"gamepad_rumble\",\"strong\":{:.2},\"weak\":{:.2},\"ms\":{}}}",
+                        rumble_strong, rumble_weak, rumble_ms
+                    ));
+                }
             }
             for ev in &evs {
                 match ev {
@@ -4384,7 +4472,7 @@ pub fn step_simulation_system(
                             } else {
                                 ",\"bot_id\":null".to_string()
                             };
-                            wasm_entry::queue_outbound_mp_json(format!(
+                            queue_outbound_mp_json(format!(
                                 "{{\"type\":\"fire\",\"origin\":[{:.2},{:.2},{:.2}],\"velocity\":[{:.2},{:.2},{:.2}],\"damage\":{:.1},\"splash\":{:.1},\"sound\":\"{}\",\"weapon_class\":\"{}\"{}{}}}",
                                 position.x,
                                 position.y,
@@ -4412,7 +4500,7 @@ pub fn step_simulation_system(
                         } else {
                             ",\"bot_id\":null".to_string()
                         };
-                        wasm_entry::queue_outbound_mp_json(format!(
+                        queue_outbound_mp_json(format!(
                             "{{\"type\":\"decoy\",\"is_flare\":{is_flare},\"pos\":[{:.2},{:.2},{:.2}],\"velocity\":[{:.2},{:.2},{:.2}]{}}}",
                             position.x,
                             position.y,
@@ -4440,7 +4528,7 @@ pub fn step_simulation_system(
                         } else {
                             ",\"bot_id\":null".to_string()
                         };
-                        wasm_entry::queue_outbound_mp_json(format!(
+                        queue_outbound_mp_json(format!(
                             "{{\"type\":\"drop_hazard\",\"kind\":\"{kstr}\",\"pos\":[{:.2},{:.2},{:.2}],\"radius\":{:.2},\"damage\":{:.1}{}}}",
                             position.x, position.y, position.z, radius, damage, bot_json
                         ));
@@ -4471,7 +4559,7 @@ pub fn step_simulation_system(
                         } else {
                             ",\"bot_id\":null".to_string()
                         };
-                        wasm_entry::queue_outbound_mp_json(format!(
+                        queue_outbound_mp_json(format!(
                             "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"weapon_class\":\"{}\"{}}}",
                             target_id,
                             damage,
@@ -4493,20 +4581,7 @@ pub fn step_simulation_system(
                             }
                             None => String::new(),
                         };
-                        wasm_entry::queue_outbound_mp_json(format!(
-                            "{{\"type\":\"killed\"{att_json}}}"
-                        ));
-                    }
-                    SimEvent::MissionResult { succeeded, quip } => {
-                        let q_json = match quip {
-                            Some(q) => {
-                                format!("\"{}\"", q.replace('\\', "\\\\").replace('"', "\\\""))
-                            }
-                            None => "null".to_string(),
-                        };
-                        wasm_entry::queue_outbound_mp_json(format!(
-                            "{{\"type\":\"mission_result\",\"succeeded\":{succeeded},\"quip\":{q_json}}}"
-                        ));
+                        queue_outbound_mp_json(format!("{{\"type\":\"killed\"{att_json}}}"));
                     }
                     SimEvent::PropBroken { prop_id, .. } => {
                         let vel = sim_res
@@ -4517,7 +4592,7 @@ pub fn step_simulation_system(
                             .find(|b| b.prop_id == *prop_id)
                             .map(|b| b.impact_velocity)
                             .unwrap_or(Vec3::ZERO);
-                        wasm_entry::queue_outbound_mp_json(format!(
+                        queue_outbound_mp_json(format!(
                             "{{\"type\":\"break_prop\",\"prop_id\":{prop_id},\"velocity\":[{:.4},{:.4},{:.4}]}}",
                             vel.x, vel.y, vel.z
                         ));
@@ -4532,7 +4607,7 @@ pub fn step_simulation_system(
                 } else {
                     ",\"bot_id\":null".to_string()
                 };
-                wasm_entry::queue_outbound_mp_json(format!(
+                queue_outbound_mp_json(format!(
                     "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"weapon_class\":\"laser\"{}}}",
                     target_id, dmg, bot_json
                 ));
@@ -12249,6 +12324,8 @@ mod wasm_entry {
         std::sync::atomic::AtomicBool::new(true);
     static WASM_OPEN_MENU_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    static WASM_ESCAPE_REQUEST: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static WASM_REFRESH_CATALOG_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
@@ -12284,6 +12361,11 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
+    pub fn press_shell_escape() {
+        WASM_ESCAPE_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[wasm_bindgen]
     pub fn refresh_shell_catalog() {
         WASM_REFRESH_CATALOG_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -12298,6 +12380,9 @@ mod wasm_entry {
                 sh.open = true;
                 sh.screen = super::shell::state::ShellScreen::Main;
                 sh.dirty = true;
+            }
+            if WASM_ESCAPE_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                sh.handle_escape();
             }
             if WASM_REFRESH_CATALOG_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed)
                 && let Some(cat) = catalog.as_deref_mut()
@@ -12515,21 +12600,20 @@ mod wasm_entry {
     }
 
     fn wasm_start_level_fetch(mut loader: ResMut<WasmAssetLoader>) {
-        if loader.stage != WasmLoadStage::FetchingMsa {
-            return;
+        if loader.stage == WasmLoadStage::FetchingMsa {
+            let msa_name = if loader.level.to_ascii_lowercase().ends_with(".msa") {
+                loader.level.clone()
+            } else {
+                format!("{}.msa", loader.level)
+            };
+            let level_copy = loader.level.clone();
+            let startup_vdf = loader.pending_vehicle.clone();
+            enqueue_fetch(&mut loader, &msa_name);
+            if let Some(vdf) = startup_vdf {
+                enqueue_fetch(&mut loader, &vdf);
+            }
+            enqueue_level_radar(&mut loader, None, &level_copy);
         }
-        let msa_name = if loader.level.to_ascii_lowercase().ends_with(".msa") {
-            loader.level.clone()
-        } else {
-            format!("{}.msa", loader.level)
-        };
-        let level_copy = loader.level.clone();
-        let startup_vdf = loader.pending_vehicle.clone();
-        enqueue_fetch(&mut loader, &msa_name);
-        if let Some(vdf) = startup_vdf {
-            enqueue_fetch(&mut loader, &vdf);
-        }
-        enqueue_level_radar(&mut loader, None, &level_copy);
         for starter in [
             "terr_sq.def",
             "ldm_sq.def",
@@ -12964,6 +13048,22 @@ mod wasm_entry {
             enqueue_level_radar(&mut loader, Some(&vfs.overlay), &new_level);
             if !vfs.overlay.exists(&msa_name) {
                 enqueue_fetch(&mut loader, &msa_name);
+            }
+            if let Some(ref vdf_name) = pending.next_vehicle_vdf {
+                enqueue_fetch(&mut loader, vdf_name);
+            }
+            if let Some(ref custom_vdf) = pending.next_custom_vdf
+                && let Ok(parsed) = parse_vdf(custom_vdf)
+            {
+                let cdf = if parsed.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                    parsed.chassis
+                } else {
+                    format!("{}.cdf", parsed.chassis)
+                };
+                enqueue_fetch(&mut loader, &cdf);
+                if let Some(p) = parsed.paint {
+                    enqueue_fetch(&mut loader, &p);
+                }
             }
         }
 

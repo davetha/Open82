@@ -27,8 +27,18 @@ function ensureAudioContext() {
   }
 }
 
-window.addEventListener("pointerdown", ensureAudioContext, { passive: true });
-window.addEventListener("keydown", ensureAudioContext, { passive: true });
+window.addEventListener("pointerdown", () => {
+  ensureAudioContext();
+  canvas?.focus({ preventScroll: true });
+}, { passive: true });
+window.addEventListener("keydown", (e) => {
+  ensureAudioContext();
+  if (e.key === "Escape" && !e.repeat) {
+    e.preventDefault();
+    e.stopPropagation();
+    wasm.press_shell_escape?.();
+  }
+}, { capture: true });
 
 async function playOneShotWav(wav, volume = 0.85) {
   if (!audioCtx || audioCtx.state !== "running" || !wav) return;

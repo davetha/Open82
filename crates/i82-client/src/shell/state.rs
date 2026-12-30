@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::I82RenderConfig;
 use i82_render::realism::RealismOptions;
-use i82_sim::CustomBotConfig;
+use i82_render::I82RenderConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
+use i82_sim::CustomBotConfig;
 
+use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
-use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -405,10 +405,28 @@ impl ShellState {
 
     pub fn available_arenas(&self, catalog: &ShellCatalogRes) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = if !catalog.arenas.is_empty() {
-            catalog
+            let mut items: Vec<&ArenaInfo> = catalog
                 .arenas
                 .iter()
                 .filter(|a| self.lost_features || !a.id.eq_ignore_ascii_case("m07a"))
+                .collect();
+            items.sort_by_key(|a| {
+                let low = a.id.to_ascii_lowercase();
+                let group = if low == "m10" {
+                    0u8
+                } else if low.starts_with('m') {
+                    1
+                } else if low.starts_with('a') {
+                    2
+                } else if low.starts_with('t') {
+                    3
+                } else {
+                    4
+                };
+                (group, low)
+            });
+            items
+                .into_iter()
                 .map(|a| {
                     let lbl = if a.description.trim().is_empty() {
                         a.id.clone()
@@ -431,6 +449,19 @@ impl ShellState {
             ));
         }
         out
+    }
+
+    pub fn select_default_vehicle(&mut self, catalog: &ShellCatalogRes) {
+        let vehicles = self.available_vehicles(catalog);
+        if let Some((idx, car)) = vehicles
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
+            .or_else(|| vehicles.first().map(|v| (0, v)))
+        {
+            self.ia_vehicle_idx = idx;
+            self.garage.load_vehicle(car, &catalog.garage);
+        }
     }
 
     pub fn available_vehicles(

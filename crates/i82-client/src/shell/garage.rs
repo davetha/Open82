@@ -35,7 +35,10 @@ pub struct GarageEditorState {
     pub active_space_idx: usize,
     pub part_filter: u8,
     pub selected_part_idx: usize,
+    pub part_page: usize,
+    pub variant_idx: usize,
     pub chassis_class_filter: usize,
+    pub chassis_page: usize,
     pub dirty_custom_vdf: bool,
 }
 
@@ -53,7 +56,10 @@ impl Default for GarageEditorState {
             active_space_idx: 0,
             part_filter: 0,
             selected_part_idx: 0,
+            part_page: 0,
+            variant_idx: 0,
             chassis_class_filter: 0,
+            chassis_page: 0,
             dirty_custom_vdf: false,
         }
     }
@@ -408,16 +414,33 @@ pub fn part_cell_filled(part: &WeaponCatalogEntry, dx: u32, dy: u32) -> bool {
 
 impl GarageEditorState {
     pub fn load_vehicle(&mut self, car: &VehicleCatalogEntry, catalog: &GarageCatalog) {
+        let default_idx = car
+            .variants
+            .iter()
+            .position(|v| !v.weapons.is_empty() || !v.specials.is_empty())
+            .unwrap_or(0);
+        self.load_variant(car, default_idx, catalog);
+    }
+
+    pub fn load_variant(
+        &mut self,
+        car: &VehicleCatalogEntry,
+        variant_idx: usize,
+        catalog: &GarageCatalog,
+    ) {
         self.vehicle_vdf = car.vdf.clone();
-        self.variant_name = "Custom".to_string();
         self.active_space_idx = 0;
+        self.part_page = 0;
         self.placements.clear();
         self.dirty_custom_vdf = false;
 
         let grid = grid_for_vehicle(catalog, car);
         let spaces = grid.map(|g| g.spaces).unwrap_or_default();
 
-        if let Some(var) = car.variants.first() {
+        let clamped = variant_idx.min(car.variants.len().saturating_sub(1));
+        self.variant_idx = clamped;
+        if let Some(var) = car.variants.get(clamped) {
+            self.variant_name = var.variant_name.clone();
             self.engine = var.engine;
             self.transmission = var.transmission;
             self.suspension = var.suspension;
@@ -441,6 +464,7 @@ impl GarageEditorState {
                 }
             }
         } else {
+            self.variant_name = "Custom".to_string();
             self.engine = 0;
             self.transmission = 0;
             self.suspension = 0;
