@@ -1598,17 +1598,14 @@ body.touch-hud-active .ingame-chat {
           </div>
           <div class="dd-main-grid">
             <div id="dd-splash-bay" class="dd-bay dd-splash-col">
-              <button class="dd-pushbtn active" data-dd-nav="trip">Trip (Campaign) <small>17 MISSIONS &middot; SAVE/LOAD</small></button>
-              <button class="dd-pushbtn" data-dd-nav="training">Training <small>TAPE 1 &amp; 2 (A01 / A02)</small></button>
+              <button class="dd-pushbtn active" data-dd-nav="trip">New Trip <small>17 MISSIONS</small></button>
+              <button class="dd-pushbtn" data-dd-nav="trip">Load Trip <small>SAVE / RESUME</small></button>
+              <button class="dd-pushbtn" data-dd-nav="training">Training <small>TAPE 1 &amp; 2</small></button>
               <button class="dd-pushbtn" data-dd-nav="instant">Instant Action <small>7 PRESETS + 34 MAPS</small></button>
-              <button class="dd-pushbtn" data-dd-nav="mp">Multiplayer (V-Net) <small>ROOMS + CHAT</small></button>
-              <button class="dd-pushbtn" data-dd-nav="garage">Customize Car <small>TETRIS GRID</small></button>
-              <button class="dd-pushbtn" data-dd-nav="chassis">Purchase Chassis <small>33 CARS / 239 VARIANTS</small></button>
-              <button class="dd-pushbtn" data-dd-nav="lost" style="color:#ffe299;">Lost Features Mod <small>UFO / ROBOT / VAULT</small></button>
-              <button class="dd-pushbtn" data-dd-nav="options">Options &amp; Controls <small>AUDIO / KEYS</small></button>
-              <button class="dd-pushbtn" data-dd-nav="credits">Credits <small>INTERSTATE '82 TEAM</small></button>
-              <button class="dd-pushbtn" data-dd-action="pick-folder">Load Custom Local Dir <small>MODS</small></button>
-              <button id="dd-btn-return-arena" class="dd-pushbtn" data-dd-action="resume" hidden>Return To Arena <small>ESC</small></button>
+              <button class="dd-pushbtn" data-dd-nav="mp">Multiplayer <small>V-NET ROOMS</small></button>
+              <button class="dd-pushbtn" data-dd-nav="options">Options <small>AUDIO / GFX / 42 KEYS</small></button>
+              <button class="dd-pushbtn" data-dd-nav="credits">Credits <small>INTERSTATE '82</small></button>
+              <button id="dd-btn-return-arena" class="dd-pushbtn" data-dd-action="resume">Exit / Drive <small>ESC</small></button>
             </div>
             <div class="dd-main-right">
               <div id="dd-hero-art" class="dd-hero-art">
@@ -1618,8 +1615,11 @@ body.touch-hud-active .ingame-chat {
                   <div id="dd-main-car-caption" style="font:700 12px var(--display);color:#eef5ff;margin-top:5px;"></div>
                   <div id="dd-main-car-sub" style="font:10.5px var(--mono);color:#7be89a;"></div>
                 </div>
-                <div style="font:11px var(--mono);color:#a7d3ee;background:rgba(6,12,18,0.82);padding:6px 8px;border:1px solid #2b4a66;border-radius:3px;max-width:340px;">
-                  Drop legacy <code>.msa/.mrm</code> maps or <code>.tga</code> paintjobs anywhere onto this window.
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;width:100%;max-width:340px;">
+                  <button class="dd-pushbtn" data-dd-nav="garage" style="font-size:11px;padding:6px 8px;">Customize Car</button>
+                  <button class="dd-pushbtn" data-dd-nav="chassis" style="font-size:11px;padding:6px 8px;">Purchase Chassis</button>
+                  <button class="dd-pushbtn" data-dd-nav="lost" style="font-size:11px;padding:6px 8px;color:#ffe299;">Lost Features</button>
+                  <button class="dd-pushbtn" data-dd-action="pick-folder" style="font-size:11px;padding:6px 8px;">Local Dir / Mods</button>
                 </div>
               </div>
             </div>

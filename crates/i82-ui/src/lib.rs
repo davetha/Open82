@@ -1134,6 +1134,8 @@ struct TargetOverheadBox;
 #[derive(Component)]
 struct LockOnContainer;
 
+const MAX_SCOREBOARD_BITMAP_LINES: usize = 16;
+
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum HudBitmapBanner {
     FeedTop,
@@ -1141,6 +1143,7 @@ enum HudBitmapBanner {
     ScoreTicker,
     SalvageLabel,
     Salvage,
+    ScoreboardLine(usize),
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
@@ -2774,38 +2777,55 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         },
     ));
 
-    commands.spawn((
-        ChildOf(root),
-        MirrorHud::Scoreboard,
-        ScoreboardPanel,
-        HudImageRole::ScoreboardBg,
-        ImageNode {
-            color: Color::srgba(1.0, 1.0, 1.0, 0.94),
-            image_mode: NodeImageMode::Stretch,
-            ..default()
-        },
-        BackgroundColor(Color::srgba(0.03, 0.04, 0.06, 0.90)),
-        BorderColor::all(Color::srgba(0.98, 0.72, 0.22, 0.92)),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Percent(16.0),
-            right: Val::Percent(16.0),
-            top: Val::Px(74.0),
-            padding: UiRect::all(Val::Px(14.0)),
-            border: UiRect::all(Val::Px(2.0)),
-            display: Display::None,
-            ..default()
-        },
-        children![(
-            HudTextRole::ScoreboardBody,
-            Text::new("SCOREBOARD"),
-            TextFont {
-                font_size: FontSize::Px(13.0),
+    let scoreboard_panel = commands
+        .spawn((
+            ChildOf(root),
+            MirrorHud::Scoreboard,
+            ScoreboardPanel,
+            HudImageRole::ScoreboardBg,
+            ImageNode {
+                color: Color::srgba(1.0, 1.0, 1.0, 0.94),
+                image_mode: NodeImageMode::Stretch,
                 ..default()
             },
-            TextColor(cream_text),
-        )],
+            BackgroundColor(Color::srgba(0.03, 0.04, 0.06, 0.90)),
+            BorderColor::all(Color::srgba(0.98, 0.72, 0.22, 0.92)),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(14.0),
+                right: Val::Percent(14.0),
+                top: Val::Px(74.0),
+                padding: UiRect::all(Val::Px(14.0)),
+                border: UiRect::all(Val::Px(2.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(3.0),
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .id();
+    commands.spawn((
+        ChildOf(scoreboard_panel),
+        HudTextRole::ScoreboardBody,
+        Text::new("SCOREBOARD"),
+        TextFont {
+            font_size: FontSize::Px(13.0),
+            ..default()
+        },
+        TextColor(cream_text),
     ));
+    // Retail H10: pooled bitmap-font scoreboard rows rendered onto `textbg.tga`.
+    for row_idx in 0..MAX_SCOREBOARD_BITMAP_LINES {
+        commands.spawn((
+            ChildOf(scoreboard_panel),
+            HudBitmapBanner::ScoreboardLine(row_idx),
+            ImageNode::default(),
+            Node {
+                display: Display::None,
+                ..default()
+            },
+        ));
+    }
 
     // Retail DLL 0x100c08d0 / 0x10096330 / 0x10075f30 (M1): pooled floating 3D world name labels
     // over multiplayer/melee cars, pedestrians, and Capture the Trout bases.
@@ -2949,10 +2969,11 @@ fn sync_retail_bitmap_hud_system(
         Some((handle, w, h))
     };
 
-    // H1: render FeedTop & ModeSub banners with the real 1999 font.tga + font.met bitmap font
-    // whenever loaded, keeping fallback Text only when font assets are absent.
+    // H1 / H10: render FeedTop, ModeSub, and ScoreboardBody with the real 1999 font.tga +
+    // font.met bitmap font whenever loaded, keeping fallback Text only when font assets are absent.
     let mut feed_top_val: Option<(String, Color)> = None;
     let mut mode_sub_val: Option<(String, Color)> = None;
+    let mut scoreboard_lines: Vec<String> = Vec::new();
     for (role, text, color, mut node) in &mut banner_text_q {
         match role {
             HudTextRole::FeedTop => {
@@ -2965,6 +2986,22 @@ fn sync_retail_bitmap_hud_system(
             }
             HudTextRole::ModeSub => {
                 mode_sub_val = Some((text.0.clone(), color.0));
+                node.display = if font_ready {
+                    Display::None
+                } else {
+                    Display::Flex
+                };
+            }
+            HudTextRole::ScoreboardBody => {
+                if state.show_scoreboard {
+                    scoreboard_lines = text
+                        .0
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(MAX_SCOREBOARD_BITMAP_LINES)
+                        .map(|l| l.to_string())
+                        .collect();
+                }
                 node.display = if font_ready {
                     Display::None
                 } else {
@@ -3020,6 +3057,25 @@ fn sync_retail_bitmap_hud_system(
                 },
                 1.75_f32,
             ),
+            HudBitmapBanner::ScoreboardLine(row_idx) => {
+                let line = if state.show_scoreboard {
+                    scoreboard_lines
+                        .get(*row_idx)
+                        .map(String::as_str)
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                // Retail H10: `0xff9f9f9f` body tint, warm highlight for mode header.
+                let color = if *row_idx == 0 {
+                    Color::srgba(0.95, 0.84, 0.56, 1.0)
+                } else if *row_idx == 1 {
+                    Color::srgba(0.84, 0.84, 0.84, 1.0)
+                } else {
+                    Color::srgba(0.624, 0.624, 0.624, 1.0)
+                };
+                (line, color, 0.78_f32)
+            }
         };
         if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw) {
             img_node.image = handle;
