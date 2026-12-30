@@ -163,6 +163,30 @@ pub struct SirenState {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HudFeedKind {
+    #[default]
+    Status,
+    Alert,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HudFeedEntry {
+    pub text: String,
+    #[serde(default)]
+    pub kind: HudFeedKind,
+    #[serde(default)]
+    pub age_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct HudWeaponState {
+    #[serde(default)]
+    pub charge_frac: f32,
+    #[serde(default)]
+    pub usable: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HudSnapshot {
     pub level_name: String,
@@ -174,20 +198,30 @@ pub struct HudSnapshot {
     pub gear: i8,
     pub engine_running: bool,
     #[serde(default)]
+    pub engine_state_age_sec: f32,
+    #[serde(default)]
     pub ignition_delay: f32,
     pub skidding: bool,
     pub armor_frac: f32,
     pub internal_frac: f32,
     pub condition_frac: f32,
+    #[serde(default)]
+    pub max_armor: f32,
+    #[serde(default)]
+    pub max_internal: f32,
     pub destroyed: bool,
     #[serde(default)]
     pub respawn_pending: bool,
     pub internal_damage: InternalDamage,
     pub threats: ThreatFlags,
     pub weapons: Vec<WeaponSlot>,
+    #[serde(default)]
+    pub weapon_states: Vec<HudWeaponState>,
     pub selected_weapon: usize,
     pub weapons_grouped: bool,
     pub specials: Vec<WeaponSlot>,
+    #[serde(default)]
+    pub special_states: Vec<HudWeaponState>,
     pub selected_special: usize,
     /// Equipped shields in loadout order: `(shldicon_idx 0..7, flash_frac 0.0..1.0)`.
     #[serde(default)]
@@ -195,11 +229,21 @@ pub struct HudSnapshot {
     pub lock_state: TargetLockState,
     pub target_name: Option<String>,
     pub target_distance: Option<f32>,
+    #[serde(default)]
+    pub target_max_armor: f32,
+    #[serde(default)]
+    pub target_max_internal: f32,
+    #[serde(default)]
+    pub target_radius_m: f32,
+    #[serde(default)]
+    pub target_shielded: bool,
     pub nearby_car_prompt: Option<String>,
     pub player_radar_uv: Option<[f32; 2]>,
     pub player_yaw: f32,
     pub radar_blips: Vec<RadarBlip>,
     pub feed: Vec<String>,
+    #[serde(default)]
+    pub feed_entries: Vec<HudFeedEntry>,
     pub game_mode: GameMode,
     pub mode_banner: String,
     #[serde(default)]
@@ -5234,19 +5278,24 @@ impl SimSession {
                 rpm: v.rpm,
                 gear: v.gear,
                 engine_running: v.engine_running,
+                engine_state_age_sec: 10.0,
                 ignition_delay: v.ignition_delay(),
                 skidding: v.skidding,
                 armor_frac: (v.armor / v.spec.max_armor.max(1.0)).clamp(0.0, 1.0),
                 internal_frac: (v.internal / v.spec.max_internal.max(1.0)).clamp(0.0, 1.0),
                 condition_frac: v.condition_fraction(),
+                max_armor: v.spec.max_armor,
+                max_internal: v.spec.max_internal,
                 destroyed: v.destroyed,
                 respawn_pending: v.regen.is_some(),
                 internal_damage: v.internal_damage,
                 threats: v.threats,
                 weapons: self.vehicle_weapons[pidx].clone(),
+                weapon_states: Vec::new(),
                 selected_weapon: self.selected_weapon,
                 weapons_grouped: self.weapons_grouped,
                 specials: self.vehicle_specials[pidx].clone(),
+                special_states: Vec::new(),
                 selected_special: self.selected_special,
                 equipped_shields: v
                     .spec
@@ -5265,11 +5314,16 @@ impl SimSession {
                 lock_state: self.target_lock.clone(),
                 target_name,
                 target_distance,
+                target_max_armor: 0.0,
+                target_max_internal: 0.0,
+                target_radius_m: 2.5,
+                target_shielded: self.target_lock.shielded,
                 nearby_car_prompt,
                 player_radar_uv,
                 player_yaw: p_yaw,
                 radar_blips,
                 feed: feed.clone(),
+                feed_entries: Vec::new(),
                 game_mode: self.mode_runtime.mode,
                 mode_banner,
                 mission_objective: self.active_mission_objective(),
@@ -5290,6 +5344,7 @@ impl SimSession {
                 rpm: 0.0,
                 gear: 0,
                 engine_running: false,
+                engine_state_age_sec: 10.0,
                 ignition_delay: 0.0,
                 skidding: false,
                 armor_frac: 0.0,
@@ -5297,24 +5352,33 @@ impl SimSession {
                     .clamp(0.0, 1.0),
                 condition_frac: (self.pedestrian.health / self.pedestrian.max_health)
                     .clamp(0.0, 1.0),
+                max_armor: 0.0,
+                max_internal: self.pedestrian.max_health,
                 destroyed: self.pedestrian.health <= 0.0,
                 respawn_pending: false,
                 internal_damage: InternalDamage::default(),
                 threats: ThreatFlags::default(),
                 weapons: Vec::new(),
+                weapon_states: Vec::new(),
                 selected_weapon: 0,
                 weapons_grouped: false,
                 specials: Vec::new(),
+                special_states: Vec::new(),
                 selected_special: 0,
                 equipped_shields: Vec::new(),
                 lock_state: TargetLockState::default(),
                 target_name,
                 target_distance,
+                target_max_armor: 0.0,
+                target_max_internal: 0.0,
+                target_radius_m: 1.0,
+                target_shielded: false,
                 nearby_car_prompt,
                 player_radar_uv,
                 player_yaw: p_yaw,
                 radar_blips,
                 feed: feed.clone(),
+                feed_entries: Vec::new(),
                 game_mode: self.mode_runtime.mode,
                 mode_banner,
                 mission_objective: self.active_mission_objective(),

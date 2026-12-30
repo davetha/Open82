@@ -5410,7 +5410,7 @@ pub fn step_simulation_system(
         );
         let music_track_val = music_track_opt.unwrap_or(0);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"muted\":{muted}}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"muted\":{muted},\"voices\":[]}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
@@ -8834,6 +8834,7 @@ pub fn sync_world_name_labels_system(
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
                     color: world_label_team_color(label.palette_index),
                     font_size: world_label_font_size(dist),
+                    y_offset_px: 0.0,
                 },
             ));
         }
@@ -8860,6 +8861,7 @@ pub fn sync_world_name_labels_system(
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
                     color: world_label_team_color(label.palette_index),
                     font_size: world_label_font_size(dist),
+                    y_offset_px: 0.0,
                 },
             ));
         }
@@ -8885,6 +8887,7 @@ pub fn sync_world_name_labels_system(
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
                     color: world_label_team_color(label.palette_index),
                     font_size: world_label_font_size(dist * 0.75),
+                    y_offset_px: 0.0,
                 },
             ));
         }

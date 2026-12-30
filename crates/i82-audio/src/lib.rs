@@ -1398,6 +1398,27 @@ impl SampleDistances {
     }
 }
 
+/// Retail DLL `0x101ef436..0x101ef4bf` (NA3): engine playback speed ratio from RPM.
+/// `Pitch % = clamp(45 + (rpm - 1050) * 0.0211009, 45, 160)`.
+pub fn retail_engine_pitch(rpm: f32) -> f32 {
+    (0.45 + (rpm - 1050.0) * 0.000211009).clamp(0.45, 1.60)
+}
+
+/// Retail DLL `0x101ef4bf` constant base engine volume (55 / 127).
+pub const RETAIL_ENGINE_BASE_VOL: f32 = 55.0 / 127.0;
+
+/// Shared descriptor for per-car positional looping audio voices (NA1/NA2/NA7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionalVoiceLoop {
+    pub id: String,
+    pub wav: String,
+    pub pitch: f32,
+    pub vol: f32,
+    pub pos: [f32; 3],
+    pub min_dist: f32,
+    pub max_dist: f32,
+}
+
 /// Keep native and browser events on the same curve. UI and radio cues
 /// without a position bypass both distance and panning.
 pub fn event_stereo_mix_for(

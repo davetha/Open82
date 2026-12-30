@@ -510,6 +510,8 @@ pub struct LensFlareOverlayState {
     pub sun_screen_norm: Option<[f32; 2]>,
     /// Overall intensity `[0..1]` (modulated by camera look angle, occlusion, and daylight).
     pub intensity: f32,
+    /// Additional visible light flares `(screen_norm, intensity, rgb)` from vehicles/map lights (`R6`).
+    pub extra_flares: Vec<([f32; 2], f32, [f32; 3])>,
 }
 
 impl Default for LensFlareOverlayState {
@@ -518,6 +520,7 @@ impl Default for LensFlareOverlayState {
             enabled: true,
             sun_screen_norm: None,
             intensity: 0.0,
+            extra_flares: Vec::new(),
         }
     }
 }
@@ -529,6 +532,19 @@ pub struct RetailHudOverlays {
     pub score_ticker: Option<String>,
     /// Large Scored-mode `SALVAGE $XX.XX` / `BAD FORM` / `TOTAL` banner (`H5`, `0x101402c0`).
     pub salvage_banner: Option<(String, Color)>,
+    /// Separate `H5` SALVAGE top label line (`SALVAGE`, `BAD FORM`, `TOTAL`).
+    pub salvage_label: Option<String>,
+    /// Separate `H5` SALVAGE bottom amount line (`$2,500`, `-$500`, etc.).
+    pub salvage_amount: Option<String>,
+    /// Color tint for `H5` separate SALVAGE lines.
+    pub salvage_color: Color,
+}
+
+/// Shared projected target geometry written by `i82-client` and read by `i82-ui` (`NH5`, `M1`).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct RetailTargetOverlay {
+    pub projected_radius_px: f32,
+    pub label_y_offset_px: f32,
 }
 
 /// Computes the normalized screen position `(x, y)` and pixel size of retail ghost `idx` (`0..7`).
@@ -554,6 +570,7 @@ pub struct WorldNameLabel {
     pub screen_norm: [f32; 2],
     pub color: Color,
     pub font_size: f32,
+    pub y_offset_px: f32,
 }
 
 #[derive(Resource, Default, Clone)]
@@ -802,6 +819,7 @@ impl Plugin for DrivingHudPlugin {
             .init_resource::<WorldNameLabels>()
             .init_resource::<LensFlareOverlayState>()
             .init_resource::<RetailHudOverlays>()
+            .init_resource::<RetailTargetOverlay>()
             .init_resource::<BitmapFontLineCache>()
             .add_systems(Startup, setup_driving_hud_system)
             .add_systems(
@@ -4675,29 +4693,39 @@ mod tests {
             rpm: 5400.0,
             gear: 3,
             engine_running: true,
+            engine_state_age_sec: 10.0,
             ignition_delay: 0.0,
             skidding: false,
             armor_frac: 1.0,
             internal_frac: 1.0,
             condition_frac: 1.0,
+            max_armor: 100.0,
+            max_internal: 100.0,
             destroyed: false,
             respawn_pending: false,
             internal_damage: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
+            weapon_states: Vec::new(),
             selected_weapon: 0,
             weapons_grouped: false,
             specials: Vec::new(),
+            special_states: Vec::new(),
             selected_special: 0,
             equipped_shields: Vec::new(),
             lock_state: i82_sim::weapons::TargetLockState::default(),
             target_name: None,
             target_distance: None,
+            target_max_armor: 0.0,
+            target_max_internal: 0.0,
+            target_radius_m: 2.5,
+            target_shielded: false,
             nearby_car_prompt: None,
             player_radar_uv: None,
             player_yaw: 0.0,
             radar_blips: Vec::new(),
             feed: Vec::new(),
+            feed_entries: Vec::new(),
             game_mode: GameMode::KillFest,
             mode_banner: String::new(),
             mission_objective: None,
@@ -4887,19 +4915,24 @@ mod tests {
             rpm: 5400.0,
             gear: 3,
             engine_running: true,
+            engine_state_age_sec: 10.0,
             ignition_delay: 0.0,
             skidding: false,
             armor_frac: 1.0,
             internal_frac: 1.0,
             condition_frac: 1.0,
+            max_armor: 100.0,
+            max_internal: 100.0,
             destroyed: false,
             respawn_pending: false,
             internal_damage: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
+            weapon_states: Vec::new(),
             selected_weapon: 0,
             weapons_grouped: false,
             specials: Vec::new(),
+            special_states: Vec::new(),
             selected_special: 0,
             equipped_shields: vec![(4, 1.0)],
             lock_state: i82_sim::weapons::TargetLockState {
@@ -4910,11 +4943,16 @@ mod tests {
             },
             target_name: None,
             target_distance: None,
+            target_max_armor: 0.0,
+            target_max_internal: 0.0,
+            target_radius_m: 2.5,
+            target_shielded: false,
             nearby_car_prompt: None,
             player_radar_uv: None,
             player_yaw: 0.0,
             radar_blips: Vec::new(),
             feed: Vec::new(),
+            feed_entries: Vec::new(),
             game_mode: GameMode::KillFest,
             mode_banner: String::new(),
             mission_objective: None,
@@ -5038,29 +5076,39 @@ mod tests {
                 rpm: 4100.0,
                 gear: 3,
                 engine_running: true,
+                engine_state_age_sec: 10.0,
                 ignition_delay: 0.0,
                 skidding: false,
                 armor_frac: 1.0,
                 internal_frac: 1.0,
                 condition_frac: 1.0,
+                max_armor: 100.0,
+                max_internal: 100.0,
                 destroyed: false,
                 respawn_pending: false,
                 internal_damage: Default::default(),
                 threats: Default::default(),
                 weapons: Vec::new(),
+                weapon_states: Vec::new(),
                 selected_weapon: 0,
                 weapons_grouped: false,
                 specials: Vec::new(),
+                special_states: Vec::new(),
                 selected_special: 0,
                 equipped_shields: Vec::new(),
                 lock_state: Default::default(),
                 target_name: None,
                 target_distance: None,
+                target_max_armor: 0.0,
+                target_max_internal: 0.0,
+                target_radius_m: 2.5,
+                target_shielded: false,
                 nearby_car_prompt: None,
                 player_radar_uv: None,
                 player_yaw: 0.0,
                 radar_blips: Vec::new(),
                 feed: Vec::new(),
+                feed_entries: Vec::new(),
                 game_mode: GameMode::KillFest,
                 mode_banner: "Kill Fest".to_string(),
                 mission_objective: None,
