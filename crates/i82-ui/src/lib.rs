@@ -3250,7 +3250,16 @@ fn retail_team_label(team: i32) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
+    format_scoreboard_with_helpers(snap, mp_status, false)
+}
+
+fn format_scoreboard_with_helpers(
+    snap: &HudSnapshot,
+    mp_status: &str,
+    show_helpers: bool,
+) -> String {
     // Retail simtext.txt #8, #68-#79, #87-#88, #95 (H10): clean retail mode/arena header without
     // invented title banners or dashed ASCII divider rules.
     let mut out = format!(
@@ -3475,9 +3484,12 @@ fn format_scoreboard(snap: &HudSnapshot, mp_status: &str) -> String {
             }
         }
     }
-    out.push_str(
-        "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit/Switch  [R] Respawn",
-    );
+    // Retail H3/H10: hide non-retail key-legend footer in Classic 1999 mode.
+    if show_helpers {
+        out.push_str(
+            "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit/Switch  [R] Respawn",
+        );
+    }
     out
 }
 
@@ -4064,7 +4076,11 @@ fn update_driving_hud_panels_and_bars(
             }
             HudTextRole::ScoreboardBody => {
                 if state.show_scoreboard {
-                    **text = sanitize_hud_ascii(&format_scoreboard(snap, &state.mp_status));
+                    **text = sanitize_hud_ascii(&format_scoreboard_with_helpers(
+                        snap,
+                        &state.mp_status,
+                        hud_opts.show_helper_banners,
+                    ));
                 }
             }
         }
@@ -5853,7 +5869,10 @@ mod tests {
             kf.contains("   -2"),
             "signed net kills -2 must display:\n{kf}"
         );
-        assert!(kf.contains("[X] Exit/Switch"));
+        // Retail H3/H10: Classic mode omits the key-legend footer; helper mode includes it.
+        assert!(!kf.contains("[X] Exit/Switch"));
+        let kf_help = format_scoreboard_with_helpers(&snap, "SOLO", true);
+        assert!(kf_help.contains("[X] Exit/Switch"));
 
         // Hot Potato: wins - losses (+1 vs -1) ranks Winner above Loser and displays net score.
         snap.game_mode = GameMode::HotPotato;

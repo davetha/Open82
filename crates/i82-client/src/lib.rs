@@ -377,6 +377,18 @@ pub struct KeyBindings {
     pub poetry: KeyCode,
     pub respawn: KeyCode,
     pub mute_audio: KeyCode,
+    pub ped_roll_left: KeyCode,
+    pub ped_roll_right: KeyCode,
+    pub hardpoints: [KeyCode; 6],
+    pub specials: [KeyCode; 5],
+    pub view_interior: KeyCode,
+    pub view_chase: KeyCode,
+    pub view_target: KeyCode,
+    pub view_cinematic: KeyCode,
+    pub look_left: KeyCode,
+    pub look_right: KeyCode,
+    pub look_back: KeyCode,
+    pub show_scores: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -403,6 +415,31 @@ impl Default for KeyBindings {
             poetry: KeyCode::KeyP,
             respawn: KeyCode::KeyR,
             mute_audio: KeyCode::KeyU,
+            ped_roll_left: KeyCode::Numpad7,
+            ped_roll_right: KeyCode::Numpad9,
+            hardpoints: [
+                KeyCode::Digit1,
+                KeyCode::Digit2,
+                KeyCode::Digit3,
+                KeyCode::Digit4,
+                KeyCode::Digit5,
+                KeyCode::Digit6,
+            ],
+            specials: [
+                KeyCode::Digit7,
+                KeyCode::Digit8,
+                KeyCode::Digit9,
+                KeyCode::Digit0,
+                KeyCode::Minus,
+            ],
+            view_interior: KeyCode::F1,
+            view_chase: KeyCode::F2,
+            view_target: KeyCode::F3,
+            view_cinematic: KeyCode::F4,
+            look_left: KeyCode::BracketLeft,
+            look_right: KeyCode::BracketRight,
+            look_back: KeyCode::KeyV,
+            show_scores: KeyCode::Delete,
         }
     }
 }
@@ -470,6 +507,29 @@ pub fn parse_keycode_name(code: &str) -> Option<KeyCode> {
         "Period" => Some(KeyCode::Period),
         "Slash" => Some(KeyCode::Slash),
         "Backslash" => Some(KeyCode::Backslash),
+        "Digit0" => Some(KeyCode::Digit0),
+        "Digit1" => Some(KeyCode::Digit1),
+        "Digit2" => Some(KeyCode::Digit2),
+        "Digit3" => Some(KeyCode::Digit3),
+        "Digit4" => Some(KeyCode::Digit4),
+        "Digit5" => Some(KeyCode::Digit5),
+        "Digit6" => Some(KeyCode::Digit6),
+        "Digit7" => Some(KeyCode::Digit7),
+        "Digit8" => Some(KeyCode::Digit8),
+        "Digit9" => Some(KeyCode::Digit9),
+        "Minus" => Some(KeyCode::Minus),
+        "Equal" => Some(KeyCode::Equal),
+        "F1" => Some(KeyCode::F1),
+        "F2" => Some(KeyCode::F2),
+        "F3" => Some(KeyCode::F3),
+        "F4" => Some(KeyCode::F4),
+        "F5" => Some(KeyCode::F5),
+        "F6" => Some(KeyCode::F6),
+        "F7" => Some(KeyCode::F7),
+        "Delete" => Some(KeyCode::Delete),
+        "End" => Some(KeyCode::End),
+        "PageDown" => Some(KeyCode::PageDown),
+        "Escape" => Some(KeyCode::Escape),
         _ => None,
     }
 }
@@ -549,12 +609,71 @@ impl KeyBindings {
         if let Some(k) = get("mute_audio") {
             self.mute_audio = k;
         }
+        if let Some(k) = get("ped_roll_left") {
+            self.ped_roll_left = k;
+        }
+        if let Some(k) = get("ped_roll_right") {
+            self.ped_roll_right = k;
+        }
+        for (i, name) in [
+            "hardpoint_1",
+            "hardpoint_2",
+            "hardpoint_3",
+            "hardpoint_4",
+            "hardpoint_5",
+            "hardpoint_6",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(k) = get(name) {
+                self.hardpoints[i] = k;
+            }
+        }
+        for (i, name) in [
+            "special_1",
+            "special_2",
+            "special_3",
+            "special_4",
+            "special_5",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(k) = get(name) {
+                self.specials[i] = k;
+            }
+        }
+        if let Some(k) = get("view_interior") {
+            self.view_interior = k;
+        }
+        if let Some(k) = get("view_chase") {
+            self.view_chase = k;
+        }
+        if let Some(k) = get("view_target") {
+            self.view_target = k;
+        }
+        if let Some(k) = get("view_cinematic") {
+            self.view_cinematic = k;
+        }
+        if let Some(k) = get("look_left") {
+            self.look_left = k;
+        }
+        if let Some(k) = get("look_right") {
+            self.look_right = k;
+        }
+        if let Some(k) = get("look_back") {
+            self.look_back = k;
+        }
+        if let Some(k) = get("show_scores") {
+            self.show_scores = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -576,6 +695,27 @@ impl KeyBindings {
             f(self.poetry),
             f(self.respawn),
             f(self.mute_audio),
+            f(self.ped_roll_left),
+            f(self.ped_roll_right),
+            f(self.hardpoints[0]),
+            f(self.hardpoints[1]),
+            f(self.hardpoints[2]),
+            f(self.hardpoints[3]),
+            f(self.hardpoints[4]),
+            f(self.hardpoints[5]),
+            f(self.specials[0]),
+            f(self.specials[1]),
+            f(self.specials[2]),
+            f(self.specials[3]),
+            f(self.specials[4]),
+            f(self.view_interior),
+            f(self.view_chase),
+            f(self.view_target),
+            f(self.view_cinematic),
+            f(self.look_left),
+            f(self.look_right),
+            f(self.look_back),
+            f(self.show_scores),
         )
     }
 
@@ -656,6 +796,29 @@ pub fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::Period => Some("Period"),
         KeyCode::Slash => Some("Slash"),
         KeyCode::Backslash => Some("Backslash"),
+        KeyCode::Digit0 => Some("Digit0"),
+        KeyCode::Digit1 => Some("Digit1"),
+        KeyCode::Digit2 => Some("Digit2"),
+        KeyCode::Digit3 => Some("Digit3"),
+        KeyCode::Digit4 => Some("Digit4"),
+        KeyCode::Digit5 => Some("Digit5"),
+        KeyCode::Digit6 => Some("Digit6"),
+        KeyCode::Digit7 => Some("Digit7"),
+        KeyCode::Digit8 => Some("Digit8"),
+        KeyCode::Digit9 => Some("Digit9"),
+        KeyCode::Minus => Some("Minus"),
+        KeyCode::Equal => Some("Equal"),
+        KeyCode::F1 => Some("F1"),
+        KeyCode::F2 => Some("F2"),
+        KeyCode::F3 => Some("F3"),
+        KeyCode::F4 => Some("F4"),
+        KeyCode::F5 => Some("F5"),
+        KeyCode::F6 => Some("F6"),
+        KeyCode::F7 => Some("F7"),
+        KeyCode::Delete => Some("Delete"),
+        KeyCode::End => Some("End"),
+        KeyCode::PageDown => Some("PageDown"),
+        KeyCode::Escape => Some("Escape"),
         _ => None,
     }
 }
@@ -3676,24 +3839,24 @@ pub fn step_simulation_system(
     let queued_actions = std::mem::take(&mut sim_res.pending_actions);
     let act = |name: &str| queued_actions.iter().any(|a| a == name);
 
+    let kb = sim_res.keybindings.clone();
     if keys.just_pressed(KeyCode::KeyC) || act("cycle_camera") {
         sim_res.cam_mode = sim_res.cam_mode.next();
     }
-    // Exact retail bindings.def (0x100c6750): F1=Interior, F2=Chase, F3=Target View (auto-acquire), F4=Cinematic, F7=Hood
-    if keys.just_pressed(KeyCode::F1) {
+    // Exact retail bindings.def (0x100c6750): rebindable Interior/Chase/Target/Cinematic views + F7 Hood
+    if keys.just_pressed(kb.view_interior) {
         sim_res.cam_mode = CameraMode::Interior;
-    } else if keys.just_pressed(KeyCode::F2) {
+    } else if keys.just_pressed(kb.view_chase) {
         sim_res.cam_mode = CameraMode::Chase;
-    } else if keys.just_pressed(KeyCode::F3) {
+    } else if keys.just_pressed(kb.view_target) {
         if sim_res.session.ensure_enemy_target() {
             sim_res.cam_mode = CameraMode::Target;
         }
-    } else if keys.just_pressed(KeyCode::F4) {
+    } else if keys.just_pressed(kb.view_cinematic) {
         sim_res.cam_mode = CameraMode::Cinematic;
     } else if keys.just_pressed(KeyCode::F7) {
         sim_res.cam_mode = CameraMode::Hood;
     }
-    let kb = sim_res.keybindings.clone();
     // Retail U3 (`bindings.def`): when retail Numpad driving is active, free Arrow keys for
     // Look Left / Look Right / Look Back instead of hard-wiring them to steer/brake.
     let retail_numpad_driving = kb.accelerate == KeyCode::Numpad8
@@ -3701,15 +3864,15 @@ pub fn step_simulation_system(
         || kb.steer_right == KeyCode::Numpad6;
     // Retail 0x100c2d40..0x100c2dbf: snapped side look (+90° left / -90° right) wins over simultaneous Look Back (180°).
     sim_res.look_yaw_offset = resolve_snapped_look_yaw(
-        keys.pressed(KeyCode::BracketLeft)
+        keys.pressed(kb.look_left)
             || (retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft)),
-        keys.pressed(KeyCode::BracketRight)
+        keys.pressed(kb.look_right)
             || (retail_numpad_driving && keys.pressed(KeyCode::ArrowRight)),
-        keys.pressed(KeyCode::KeyV) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
+        keys.pressed(kb.look_back) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
     );
     if keys.just_pressed(KeyCode::F5)
         || keys.just_pressed(KeyCode::KeyB)
-        || keys.just_pressed(KeyCode::Delete)
+        || keys.just_pressed(kb.show_scores)
         || act("scoreboard")
     {
         sim_res.show_scoreboard = !sim_res.show_scoreboard;
@@ -3896,31 +4059,12 @@ pub fn step_simulation_system(
                 cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
                 cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
                 cmd.target_view = sim_res.cam_mode == CameraMode::Target;
-                for (slot_i, kc) in [
-                    KeyCode::Digit1,
-                    KeyCode::Digit2,
-                    KeyCode::Digit3,
-                    KeyCode::Digit4,
-                    KeyCode::Digit5,
-                    KeyCode::Digit6,
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                for (slot_i, kc) in kb.hardpoints.into_iter().enumerate() {
                     if keys.pressed(kc) {
                         cmd.fire_hardpoints |= 1u8 << slot_i;
                     }
                 }
-                for (spec_i, kc) in [
-                    KeyCode::Digit7,
-                    KeyCode::Digit8,
-                    KeyCode::Digit9,
-                    KeyCode::Digit0,
-                    KeyCode::Minus,
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                for (spec_i, kc) in kb.specials.into_iter().enumerate() {
                     if keys.just_pressed(kc) {
                         cmd.use_special_slot = Some(spec_i);
                     }
@@ -3976,9 +4120,9 @@ pub fn step_simulation_system(
                     keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
                 cmd.pedestrian.jump = keys.just_pressed(KeyCode::Space);
                 cmd.pedestrian.roll_left =
-                    keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::Numpad7);
+                    keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(kb.ped_roll_left);
                 cmd.pedestrian.roll_right =
-                    keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::Numpad9);
+                    keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(kb.ped_roll_right);
                 cmd.pedestrian.fire_handgun = ped_fire_held;
                 // Wave 44B: mirror analog gamepad / mobile touch controls cleanly when on foot
                 if let Some((gt, gb, gs, ghb, _gfire, gspec, _analog)) = sim_res.gamepad_input {

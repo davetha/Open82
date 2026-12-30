@@ -32,12 +32,17 @@
 | ![3D Cockpit View](docs/screenshots/cockpit_3d.jpg) | ![In-Car .45 Side-Window Shooting](docs/screenshots/side_window_45.jpg) |
 | Live 3D dashboard, circular 1:1 reticle, radar sweep, warning lamps, and reflected Rear-View Mirror (`[N]`) | Retail `l_vshtta.sbx` / `r_vshtta.sbx` arm rigs firing out the side windows (`[K]` + Look Left/Right) |
 
-### Classic 1999 1:1 (Default) vs. Enhanced Graphics v4 & Hardware Ray Tracing
+### Classic 1999 1:1 (Default) vs. Enhanced Graphics v5 (Photoreal) & Hardware Ray Tracing
 
-| Classic 1999 (Default 1:1 Parity) | Optional Enhanced Graphics v4 (Web + Native) |
+| Classic 1999 (Default 1:1 Parity) | Optional Enhanced Graphics v5 (Photoreal — Web + Native) |
 | :---: | :---: |
-| ![Classic 1999 m10](docs/screenshots/m10_classic.jpg) | ![Enhanced Graphics v4 m10](docs/screenshots/07_enhanced_v4_remaster.png) |
-| Exact original 1999 nearest/bilinear look, fog, and lighting | Map-load RT shadows/RTAO + 1-bounce GI, 2×2 smooth terrain, 9× rounded peds/cars, per-arena sky IBL, 16× AF, clearcoat & FXAA/Bloom |
+| ![Classic 1999 m10](docs/screenshots/m10_classic.jpg) | ![Enhanced Graphics v5 Photoreal m10](docs/screenshots/09_enhanced_v5_photoreal_m10.jpg) |
+| Authentic 1999 fixed-function lighting, fog, mipmaps, projected car silhouette shadows, scaled HUD & positional audio | 7 opt-in on-the-fly realism layers from 100% original 1999 textures: PBR roughness/AO, parallax relief, metallic-flake clearcoat, wet weather, aerial haze, dynamic combat lights & cinematic grade |
+
+| Enhanced Graphics v5 Photoreal — Las Vegas (`m05`) | DynaDyne 8200 Authentic 8-Button Splash & 42 Retail Keys |
+| :---: | :---: |
+| ![Enhanced Graphics v5 Photoreal Vegas](docs/screenshots/10_enhanced_v5_photoreal_vegas.jpg) | ![DynaDyne 8200 8-Button Splash](docs/screenshots/11_dynadyne_8btn_splash.jpg) |
+| Retail `HLGTL` 60 m headlight projector, parallax asphalt, cast shadows & real-time clearcoat reflections | Exact 8-button retail `splashwindow` layout, authentic `.rim` sprites, bitmap-font scoreboard & all 42 `bindings.def` keys |
 
 <details>
 <summary><b>Native Desktop Hardware Ray Tracing (Bevy Solari — ReSTIR DI+GI & Unbiased Path Tracer)</b></summary>
@@ -52,19 +57,21 @@ Built into native desktop releases via `--features raytracing` (Vulkan `VK_KHR_r
 
 ### DynaDyne 8200 Shell, Multiplayer AI Bots & Lost Features Vault
 
-| DynaDyne 8200 Tetris Garage | Multiplayer Lobby + Host AI Bots |
+| DynaDyne 8200 Tetris Garage | Multiplayer Host — Synchronize Launch & Restrictions |
 | :---: | :---: |
-| ![DynaDyne 8200 Tetris Garage](docs/screenshots/dynadyne_garage.jpg) | ![Multiplayer Lobby with Host AI Bots](docs/screenshots/mp_lobby_bots.jpg) |
-| 33 stock chassis (239 variants), drag-and-drop grid, live weight/cost/restriction validation, custom `.vdf` export & Repaint bay | Player-hosted rooms (auto-close at 0 players), Ready/Launch staging, `editgame.ldl` + `.msa` rules, and `0–7` host-managed AI bots |
+| ![DynaDyne 8200 Tetris Garage](docs/screenshots/dynadyne_garage.jpg) | ![Multiplayer Host with Synchronize Launch](docs/screenshots/12_mp_host_sync_launch.jpg) |
+| 33 stock chassis (239 variants), drag-and-drop grid, retail Cash Box & `pts.` armor math, custom `.vdf` export & Repaint bay | Player-hosted rooms (auto-close at 0 players), Synchronize Launch ready gate, Room-Wide Auto-Respawn, 5-level AI roster & smooth remote sync |
 
 <details>
-<summary><b>Optional "Lost Features" Mod (1999 Disc Vault) — Operable Hidden Chassis</b></summary>
+<summary><b>Optional "Lost Features" Mod (1999 Disc Vault) — Cut Motorcycle, Playable Bosses & Orphan Museum</b></summary>
 
 <br/>
 
-![Lost Features Vault UFO](docs/screenshots/lost_vault_ufo.jpg)
+| Restored Cut `"WIDE RIDE"` Motorcycle (`cce_bik1.sbx`) | Playable Hovering UFO (`cheliufo`) |
+| :---: | :---: |
+| ![Lost Features Cut Motorcycle](docs/screenshots/13_lost_cut_motorcycle.jpg) | ![Lost Features Vault UFO](docs/screenshots/lost_vault_ufo.jpg) |
 
-Unlock hidden/cut 1999 disc vehicles — including the hovering **UFO** (`cheliufo`), **Attack Helicopter** (`chelicop1`), **`'82rina` Giant Robot** (`crobot`), **Rank's Drill Rig**, and **Armored Turret Bunkers** — inside an optional showcase toggle while keeping normal gameplay strictly 1:1 stock.
+Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycle** (`cce_bik1.sbx`), hovering **UFO** (`cheliufo`), **Attack Helicopter** (`chelicop1`), **`'82rina` Giant Robot** (`crobot`), **Rank's Drill Rig**, the orphaned 35th terrain (`m07a.mrm`) with 20 unplaced `.sbx` models, and all **73 unused retail VO clips** in an in-game jukebox — inside an optional showcase toggle while keeping normal gameplay strictly 1:1 stock.
 
 </details>
 
@@ -114,7 +121,7 @@ Pre-built installers and bundles are built automatically on [GitHub Releases](ht
 2. If not found, a **native OS folder picker** opens automatically (Windows Explorer, macOS Finder, or Linux XDG Desktop Portal) — just select the folder containing `i82.zfs` once.
 3. Open82 remembers your folder in `open82_config.json` and automatically opens the full **DynaDyne 8200** interface, Tetris Garage, Trip Campaign, and Multiplayer in your browser.
 4. Need to switch folders later? Use the **Choose Interstate '82 Game Folder...** shortcut (or run with `--pick-dir`).
-5. **Native Desktop 3D Client (`open82`):** Supports `--enhanced-graphics` (v4 remaster), `--ultra-graphics` (SSAO + SSR + Contact Shadows + Motion Blur), `--ray-tracing` (live Bevy Solari ReSTIR hardware ray tracing), and `--pathtracer` (progressive unbiased path tracing).
+5. **Native Desktop 3D Client (`open82`):** Supports `--enhanced-graphics` (v4 remaster), `--photoreal-graphics` (Enhanced Graphics v5 — all 7 realism layers, or `--realism pbr,parallax,flake,wet,haze,lights,grade`), `--ultra-graphics` (SSAO + SSR + Contact Shadows + Motion Blur), `--ray-tracing` (live Bevy Solari ReSTIR hardware ray tracing), and `--pathtracer` (progressive unbiased path tracing).
 
 ---
 
