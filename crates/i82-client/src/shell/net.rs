@@ -64,6 +64,8 @@ pub struct ShellNetClient {
     pub current_room_name: String,
     pub current_arena: String,
     pub current_mode: String,
+    pub room_ai_bots: u8,
+    pub room_ai_difficulty: u8,
     pub sync_launch: bool,
     pub local_ready: bool,
     pub local_team: i32,
@@ -71,6 +73,9 @@ pub struct ShellNetClient {
     pub chat_log: Vec<String>,
     pub pending_broken_props: Vec<u32>,
     pub pending_hazards: Vec<(u32, i82_sim::weapons::HazardKind, Vec3, f32, f32)>,
+    pub pending_remote_custom_vdfs: std::collections::HashMap<u32, String>,
+    pub last_rtt_ms: u32,
+    pub rtt_ping_accum: f32,
     pub state_send_accum: f32,
     pub ping_accum: f32,
 }
@@ -91,6 +96,8 @@ impl ShellNetClient {
             current_room_name: String::new(),
             current_arena: "m10".to_string(),
             current_mode: "ctt".to_string(),
+            room_ai_bots: 0,
+            room_ai_difficulty: 1,
             sync_launch: false,
             local_ready: false,
             local_team: 0,
@@ -98,6 +105,9 @@ impl ShellNetClient {
             chat_log: Vec::new(),
             pending_broken_props: Vec::new(),
             pending_hazards: Vec::new(),
+            pending_remote_custom_vdfs: std::collections::HashMap::new(),
+            last_rtt_ms: 0,
+            rtt_ping_accum: 0.0,
             state_send_accum: 0.0,
             ping_accum: 0.0,
         }
@@ -251,6 +261,10 @@ impl ShellNetClient {
         self.peers.clear();
         self.pending_broken_props.clear();
         self.pending_hazards.clear();
+        self.pending_remote_custom_vdfs.clear();
+        self.room_ai_bots = 0;
+        self.room_ai_difficulty = 1;
+        self.last_rtt_ms = 0;
         self.local_ready = false;
     }
 

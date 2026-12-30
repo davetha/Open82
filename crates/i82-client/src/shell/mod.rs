@@ -893,8 +893,6 @@ fn shell_button_system(
                 let mode = ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()].slug();
                 let max_weight_class =
                     WEIGHT_CLASS_LIMITS[shell.host_max_weight_idx % WEIGHT_CLASS_LIMITS.len()].0;
-                let pw = (!shell.host_password.trim().is_empty())
-                    .then(|| shell.host_password.trim().to_string());
                 let body = serde_json::json!({
                     "name": shell.host_room_name,
                     "description": shell.host_room_desc,
@@ -908,7 +906,7 @@ fn shell_button_system(
                     "max_weight_class": max_weight_class,
                     "max_value": shell.host_max_value,
                     "restrict_flags": shell.host_restrict_flags,
-                    "password": pw,
+                    "password": shell.host_password.trim(),
                     "sync_launch": shell.host_sync_launch,
                     "host": shell.player_name,
                 });
@@ -1579,6 +1577,7 @@ fn shell_net_and_art_poll_system(
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                         handle_ws_packet(
                             &v,
+                            time.elapsed_secs_f64(),
                             &mut net,
                             shell.as_deref_mut(),
                             &mut pending,
@@ -1609,6 +1608,12 @@ fn shell_net_and_art_poll_system(
             if let Some(pid) = net.local_peer_id {
                 sim.session.set_local_peer_id(Some(pid));
                 sim.mp_status = format!("MP: {}", net.current_room_name);
+                sim.session.set_mp_ai_config(
+                    net.room_ai_bots,
+                    net.room_ai_difficulty,
+                    net.is_host(),
+                    vfs.provider.as_ref(),
+                );
             }
             for prop_id in net.pending_broken_props.drain(..) {
                 sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
@@ -1616,6 +1621,12 @@ fn shell_net_and_art_poll_system(
             for (owner, kind, pos, radius, damage) in net.pending_hazards.drain(..) {
                 sim.session
                     .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, None);
+            }
+            let pending_vdfs: Vec<(u32, String)> = net.pending_remote_custom_vdfs.drain().collect();
+            for (peer_id, vdf_text) in pending_vdfs {
+                let _ =
+                    sim.session
+                        .set_remote_custom_vdf(peer_id, &vdf_text, vfs.provider.as_ref());
             }
         }
     }
@@ -1668,6 +1679,15 @@ fn shell_net_and_art_poll_system(
         }
     }
 
+    if net.ws_connected {
+        net.rtt_ping_accum += time.delta_secs();
+        if net.rtt_ping_accum >= 3.0 {
+            net.rtt_ping_accum = 0.0;
+            let now_ms = (time.elapsed_secs_f64() * 1000.0) as u64;
+            net.send_ws_json(serde_json::json!({ "type": "ping", "ts_ms": now_ms }).to_string());
+        }
+    }
+
     if net.ws_connected
         && let Some(sim) = active_sim.as_deref()
         && let Some(player) = sim.session.vehicles.first()
@@ -1684,6 +1704,17 @@ fn shell_net_and_art_poll_system(
                 | (if player.headlights_on { 2 } else { 0 })
                 | (if player.no2_timer > 0.0 { 4 } else { 0 })
                 | (if player.siren_active() { 8 } else { 0 });
+            let bots = if net.is_host() {
+                sim.session.mp_bot_poses()
+            } else {
+                Vec::new()
+            };
+            let turret_yaw = sim
+                .session
+                .vehicle_weapons
+                .first()
+                .and_then(|ws| ws.iter().find(|w| w.turreted).map(|w| w.turret_yaw))
+                .unwrap_or(0.0);
             let pkt = serde_json::json!({
                 "type": "state",
                 "pos": [pos.x, pos.y, pos.z],
@@ -1691,6 +1722,7 @@ fn shell_net_and_art_poll_system(
                 "vel": [vel.x, vel.y, vel.z],
                 "destroyed": player.destroyed,
                 "vehicle": player.spec.vdf_file,
+                "custom_vdf": sim.persisted_custom_vdf,
                 "on_foot": on_foot,
                 "ped_pos": [ped.position.x, ped.position.y, ped.position.z],
                 "ped_yaw": ped.yaw,
@@ -1698,11 +1730,16 @@ fn shell_net_and_art_poll_system(
                 "ped_grounded": ped.grounded,
                 "steer": player.steer_angle,
                 "flags": flags,
+                "ping_ms": net.last_rtt_ms,
                 "health": player.internal,
                 "armor": player.armor,
                 "max_armor": player.spec.max_armor,
                 "max_internal": player.spec.max_internal,
                 "engine_running": player.engine_running,
+                "turret_yaw": turret_yaw,
+                "ang_vel": [player.angular_velocity.x, player.angular_velocity.y, player.angular_velocity.z],
+                "selected_weapon": sim.session.selected_weapon.min(255) as u8,
+                "bots": bots,
             });
             net.send_ws_json(pkt.to_string());
         }
@@ -1718,6 +1755,7 @@ fn shell_net_and_art_poll_system(
 
 fn handle_ws_packet(
     v: &serde_json::Value,
+    elapsed_secs: f64,
     net: &mut ShellNetClient,
     shell: Option<&mut ShellState>,
     pending: &mut PendingSceneReload,
@@ -1754,6 +1792,8 @@ fn handle_ws_packet(
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false);
             let team = v.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let ai_bots = v.get("ai_bots").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            let ai_difficulty = v.get("ai_difficulty").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
 
             net.local_peer_id = Some(pid);
             net.host_peer_id = Some(hpid);
@@ -1761,12 +1801,22 @@ fn handle_ws_packet(
             net.current_room_name = room_name.clone();
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
+            net.room_ai_bots = ai_bots;
+            net.room_ai_difficulty = ai_difficulty;
             net.sync_launch = sync_launch;
             net.local_team = team;
             net.peers.clear();
+            net.pending_remote_custom_vdfs.clear();
             if let Some(arr) = v.get("peers").and_then(|a| a.as_array()) {
                 for p in arr {
-                    net.peers.push(parse_lobby_peer(p));
+                    let info = parse_lobby_peer(p);
+                    if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
+                        && !cv.trim().is_empty()
+                    {
+                        net.pending_remote_custom_vdfs
+                            .insert(info.peer_id, cv.to_string());
+                    }
+                    net.peers.push(info);
                 }
             }
             net.pending_broken_props.clear();
@@ -1812,11 +1862,23 @@ fn handle_ws_packet(
             if let Some(sim) = active_sim {
                 sim.session.set_local_peer_id(Some(pid));
                 sim.mp_status = format!("MP: {room_name}");
+                sim.session
+                    .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
             }
         }
         "peer_joined" => {
             if let Some(p) = v.get("peer") {
                 let info = parse_lobby_peer(p);
+                if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
+                    && !cv.trim().is_empty()
+                {
+                    if let Some(sim) = active_sim {
+                        let _ = sim.session.set_remote_custom_vdf(info.peer_id, cv, vfs);
+                    } else {
+                        net.pending_remote_custom_vdfs
+                            .insert(info.peer_id, cv.to_string());
+                    }
+                }
                 net.peers.retain(|x| x.peer_id != info.peer_id);
                 net.peers.push(info);
             }
@@ -1847,6 +1909,25 @@ fn handle_ws_packet(
                 .get("host_peer_id")
                 .and_then(|x| x.as_u64())
                 .map(|x| x as u32);
+            if let Some(sim) = active_sim {
+                sim.session.set_mp_ai_config(
+                    net.room_ai_bots,
+                    net.room_ai_difficulty,
+                    net.is_host(),
+                    vfs,
+                );
+            }
+        }
+        "pong" => {
+            let sent_ms = v.get("ts_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+            let now_ms = (elapsed_secs * 1000.0) as u64;
+            let rtt = now_ms.saturating_sub(sent_ms).min(9999) as u32;
+            net.last_rtt_ms = rtt;
+            if let Some(my_id) = net.local_peer_id
+                && let Some(me) = net.peers.iter_mut().find(|p| p.peer_id == my_id)
+            {
+                me.ping_ms = rtt;
+            }
         }
         "chat" => {
             let from = v
@@ -1886,6 +1967,12 @@ fn handle_ws_packet(
                 .and_then(|s| s.as_str())
                 .unwrap_or(&net.current_mode)
                 .to_string();
+            if let Some(ab) = v.get("ai_bots").and_then(|x| x.as_u64()) {
+                net.room_ai_bots = ab as u8;
+            }
+            if let Some(ad) = v.get("ai_difficulty").and_then(|x| x.as_u64()) {
+                net.room_ai_difficulty = ad as u8;
+            }
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
             if let Some(sh) = shell {
@@ -1955,7 +2042,18 @@ fn handle_ws_packet(
                         ped_vel,
                         ped_grounded,
                     );
-                    let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                    if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
+                        && !cv.trim().is_empty()
+                    {
+                        let _ = sim.session.set_remote_custom_vdf(pid, cv, vfs);
+                    } else {
+                        let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                    }
+                    if let Some(pm) = p.get("ping_ms").and_then(|x| x.as_u64())
+                        && let Some(lp) = net.peers.iter_mut().find(|x| x.peer_id == pid)
+                    {
+                        lp.ping_ms = pm as u32;
+                    }
                     let steer = p.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                     let flags = p.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
                     let wb = p.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
@@ -1981,6 +2079,58 @@ fn handle_ws_packet(
                             .and_then(|x| x.as_u64())
                             .map(|x| x as u8),
                     );
+                    if !net.is_host()
+                        && let Some(bots) = p.get("bots").and_then(|b| b.as_array())
+                    {
+                        for b in bots {
+                            let bid = b.get("id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            if bid == 0 {
+                                continue;
+                            }
+                            let bname = b
+                                .get("name")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("Bot")
+                                .to_string();
+                            let bteam = b.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                            let bveh = b
+                                .get("vehicle")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("litstock.vdf")
+                                .to_string();
+                            let bpos = json_vec3(b.get("pos"));
+                            let brot = json_quat(b.get("rot"));
+                            let bvel = json_vec3(b.get("vel"));
+                            let bdest = b
+                                .get("destroyed")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            sim.session.upsert_remote_peer_state(
+                                bid,
+                                bname,
+                                bteam,
+                                bveh.clone(),
+                                None,
+                                bpos,
+                                brot,
+                                bvel,
+                                bdest,
+                                false,
+                                Vec3::ZERO,
+                                0.0,
+                                Vec3::ZERO,
+                                true,
+                            );
+                            let _ = sim.session.try_apply_remote_vdf_by_name(bid, &bveh, vfs);
+                            let bsteer =
+                                b.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                            let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                            let bwb =
+                                b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                            sim.session
+                                .set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, 0);
+                        }
+                    }
                 }
             }
         }
@@ -2162,6 +2312,9 @@ fn handle_ws_packet(
                 let wcls = v.get("weapon_class").and_then(|s| s.as_str()).unwrap_or("");
                 if Some(target) == net.local_peer_id {
                     sim.session.apply_remote_damage(from, amount, Some(wcls));
+                } else if target >= 1000 && net.is_host() {
+                    sim.session
+                        .apply_remote_bot_damage(target, from, amount, Some(wcls));
                 }
             }
         }
