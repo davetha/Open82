@@ -259,7 +259,7 @@ pub const LOST_VEHICLES: &[(&str, &str, &str)] = &[
         "Unshipped disc rotorcraft with full rotor spin & rockets",
     ),
     (
-        "robot01.vdf",
+        "rbtgen01.vdf",
         "'82rina Giant Boss Robot",
         "Unshipped boss mech chassis with articulated stomp",
     ),

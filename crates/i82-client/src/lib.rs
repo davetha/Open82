@@ -12774,6 +12774,7 @@ mod wasm_entry {
     static WASM_AUDIO_STATE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_AUDIO_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_SHELL_HOST_ACTIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static WASM_IMPORTED_VDF: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
     static WASM_SHELL_MENU_OPEN: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(true);
     static WASM_OPEN_MENU_REQUEST: std::sync::atomic::AtomicBool =
@@ -12810,6 +12811,16 @@ mod wasm_entry {
         };
         let list: Vec<String> = q.lock().unwrap().drain(..).collect();
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    #[wasm_bindgen]
+    pub fn import_shell_vdf(filename: &str, content: &str) {
+        let slot = WASM_IMPORTED_VDF.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some((filename.to_string(), content.to_string()));
+    }
+
+    pub(crate) fn take_imported_vdf() -> Option<(String, String)> {
+        WASM_IMPORTED_VDF.get().and_then(|m| m.lock().unwrap().take())
     }
 
     #[wasm_bindgen]
@@ -15988,6 +15999,11 @@ pub(crate) fn wasm_push_vo_event(vo: &str, vol: f32) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_request_host_action(action: &str) {
     wasm_entry::request_host_action(action);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_take_imported_vdf() -> Option<(String, String)> {
+    wasm_entry::take_imported_vdf()
 }
 
 #[cfg(target_arch = "wasm32")]

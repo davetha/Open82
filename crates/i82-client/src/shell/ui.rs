@@ -200,6 +200,7 @@ pub enum ShellAction {
     GarageRestoreStock,
     GarageRevert,
     GarageSaveVdf,
+    GarageLoadVdf,
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
     ChassisSetClassFilter(usize),
@@ -3249,6 +3250,14 @@ fn render_garage_screen(
         "Save .VDF",
         ShellAction::GarageSaveVdf,
         C_PHOSPHOR,
+        chrome,
+    );
+    spawn_small_btn(
+        commands,
+        util_row,
+        "Load .VDF",
+        ShellAction::GarageLoadVdf,
+        C_MINT,
         chrome,
     );
 

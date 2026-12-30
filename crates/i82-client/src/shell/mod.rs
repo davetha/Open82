@@ -1491,6 +1491,53 @@ fn shell_button_system(
                 }
                 shell.dirty = true;
             }
+            ShellAction::GarageLoadVdf => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load Custom Interstate '82 Vehicle (.vdf)")
+                        .add_filter("Vehicle Definition", &["vdf", "VDF"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(txt) => {
+                                let vehicles = shell.available_vehicles(&catalog);
+                                match shell.garage.load_from_vdf_text(
+                                    &txt,
+                                    &vehicles,
+                                    &catalog.garage,
+                                    shell.lost_features,
+                                ) {
+                                    Ok((vidx, cname)) => {
+                                        shell.ia_vehicle_idx = vidx;
+                                        shell.status_message = Some(format!(
+                                            "Loaded {} ({} parts) from {}",
+                                            cname,
+                                            shell.garage.placements.len(),
+                                            path.file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("custom.vdf")
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        shell.status_message =
+                                            Some(format!("Load .VDF failed: {e}"));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                shell.status_message = Some(format!("Read .VDF failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    crate::wasm_request_host_action("pick_vdf");
+                    shell.status_message = Some("Opening .VDF file picker...".to_string());
+                }
+                shell.dirty = true;
+            }
             ShellAction::GarageCycleUpgrade(kind, d) => {
                 let max_tier = match kind {
                     0 => catalog.garage.engine_tiers.len().saturating_sub(1),
@@ -2078,6 +2125,29 @@ fn shell_net_and_art_poll_system(
         if let Some(sh) = shell.as_deref_mut() {
             sh.dirty = true;
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if let Some((fname, txt)) = crate::wasm_take_imported_vdf()
+        && let Some(sh) = shell.as_deref_mut()
+    {
+        let vehicles = sh.available_vehicles(&catalog);
+        match sh
+            .garage
+            .load_from_vdf_text(&txt, &vehicles, &catalog.garage, sh.lost_features)
+        {
+            Ok((vidx, cname)) => {
+                sh.ia_vehicle_idx = vidx;
+                sh.status_message = Some(format!(
+                    "Loaded {cname} ({} parts) from {fname}",
+                    sh.garage.placements.len()
+                ));
+            }
+            Err(e) => {
+                sh.status_message = Some(format!("Load {fname} failed: {e}"));
+            }
+        }
+        sh.dirty = true;
     }
 
     if let Some(sh) = shell.as_deref_mut()

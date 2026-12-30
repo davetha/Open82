@@ -505,6 +505,18 @@ function startHostBridgeLoop() {
         for (const act of JSON.parse(actionsRaw)) {
           if (act === "pick_folder") openLocalFolderPicker();
           else if (act === "pick_msa") msaInput?.click();
+          else if (act === "pick_vdf") {
+            const inp = document.createElement("input");
+            inp.type = "file";
+            inp.accept = ".vdf,.VDF";
+            inp.onchange = async () => {
+              const f = inp.files?.[0];
+              if (!f) return;
+              const txt = await f.text();
+              wasm.import_shell_vdf?.(f.name, txt);
+            };
+            inp.click();
+          }
           else if (typeof act === "string" && act.startsWith("{")) {
             try {
               const obj = JSON.parse(act);

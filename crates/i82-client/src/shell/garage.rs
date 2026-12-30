@@ -197,12 +197,12 @@ pub fn lost_vault_garage_vehicles() -> Vec<VehicleCatalogEntry> {
             variants: vec![],
         },
         VehicleCatalogEntry {
-            vdf: "robot01.vdf".into(),
+            vdf: "rbtgen01.vdf".into(),
             name: "[LOST] '82rina Giant Boss Robot".into(),
             description: "Unshipped disc bipedal boss mech chassis.".into(),
             class: "Lost".into(),
             grid_key: "Other".into(),
-            chassis: "crobot01.cdf".into(),
+            chassis: "crobot.cdf".into(),
             cost: 95_000,
             weight_lb: 14_000.0,
             armor: 28_000,
@@ -475,6 +475,72 @@ impl GarageEditorState {
             self.brakes = 0;
             self.paint = car.paints.first().cloned();
         }
+    }
+
+    /// Imports any retail or custom `.vdf` text into the Garage editor, matching its
+    /// chassis to `vehicles`, applying upgrades, and restoring every mounted weapon/special/shield.
+    pub fn load_from_vdf_text(
+        &mut self,
+        vdf_text: &str,
+        vehicles: &[VehicleCatalogEntry],
+        catalog: &GarageCatalog,
+        include_lost: bool,
+    ) -> Result<(usize, String), String> {
+        let parsed = i82_formats::ascii::parse_vdf(vdf_text).map_err(|e| format!("{e}"))?;
+        let wanted_chassis = parsed.chassis.trim().to_ascii_lowercase();
+        let (veh_idx, car) = vehicles
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.chassis.trim().eq_ignore_ascii_case(&wanted_chassis))
+            .or_else(|| {
+                let stem = wanted_chassis.trim_end_matches(".cdf");
+                vehicles.iter().enumerate().find(|(_, v)| {
+                    v.chassis
+                        .trim()
+                        .to_ascii_lowercase()
+                        .trim_end_matches(".cdf")
+                        == stem
+                })
+            })
+            .ok_or_else(|| format!("Unknown vehicle chassis '{}' in .VDF", parsed.chassis))?;
+
+        self.vehicle_vdf = car.vdf.clone();
+        self.variant_name = if parsed.variant_name.trim().is_empty() {
+            "Imported Custom".to_string()
+        } else {
+            parsed.variant_name.trim().to_string()
+        };
+        self.variant_idx = 0;
+        self.engine = parsed.engine;
+        self.transmission = parsed.transmission;
+        self.suspension = parsed.suspension;
+        self.brakes = parsed.brakes;
+        self.active_space_idx = 0;
+        self.part_page = 0;
+        self.placements.clear();
+
+        let all_weapons = weapons_with_lost(catalog, include_lost);
+        let spaces = grid_for_vehicle(catalog, car)
+            .map(|g| g.spaces)
+            .unwrap_or_default();
+        for item in parsed
+            .weapons
+            .iter()
+            .chain(parsed.specials.iter())
+            .chain(parsed.shields.iter())
+        {
+            if let Some(wp) = find_weapon(&all_weapons, &item.name) {
+                let space_name = vdf_mount_to_space_name(&item.mount, &spaces);
+                self.placements.push(PlacedPart {
+                    space_name,
+                    part_id: wp.id.clone(),
+                    x: item.x.max(0) as u32,
+                    y: item.y.max(0) as u32,
+                });
+            }
+        }
+        self.dirty_custom_vdf = true;
+        Ok((veh_idx, car.name.clone()))
     }
 
     pub fn used_cells_in_space(&self, space_name: &str, weapons: &[WeaponCatalogEntry]) -> u32 {
@@ -1433,5 +1499,15 @@ mod tests {
             .is_empty(),
             "large car must fail 'motorcycle' limit"
         );
+
+        // Wave 183: verify Load .VDF roundtrips placements and upgrades
+        let mut loaded = GarageEditorState::default();
+        let (idx, loaded_name) = loaded
+            .load_from_vdf_text(&vdf_text, std::slice::from_ref(&car), &catalog, false)
+            .expect("load_from_vdf_text succeeds");
+        assert_eq!(idx, 0);
+        assert_eq!(loaded_name, "Lightning");
+        assert_eq!(loaded.placements.len(), 2);
+        assert_eq!(loaded.engine, g.engine);
     }
 }
