@@ -8,8 +8,8 @@ use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
 use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{
-    cell_occupant_map, cell_usable, find_weapon, grid_for_vehicle, grid_plate_rim,
-    part_allowed_in_space, weapons_with_lost,
+    cell_occupant_map, cell_usable, find_weapon, grid_for_vehicle, grid_plate_rim_for_state,
+    part_allowed_in_space, part_banned_by_room, room_rule_violations, weapons_with_lost,
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
@@ -210,6 +210,7 @@ pub enum ShellAction {
     LostLaunchOrphanVault,
     LostPlayAudioClip(String),
     LostAudioPage(i32),
+    CreditsPage(i32),
     OptionsSetTab(u8),
     OptionsCyclePreset,
     OptionsToggleRealism(u32),
@@ -868,6 +869,7 @@ pub fn rebuild_shell_ui_system(
                 content_entity,
                 shell,
                 &catalog,
+                &net,
                 &mut art,
                 vfs.provider.as_ref(),
                 &mut images,
@@ -992,7 +994,9 @@ pub fn rebuild_shell_ui_system(
                     audio_bank.as_deref(),
                     &chrome,
                 ),
-                ShellScreen::Credits => render_credits_screen(&mut commands, upper_bay),
+                ShellScreen::Credits => {
+                    render_credits_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
+                }
                 ShellScreen::MatchResult => {
                     render_match_result_screen(&mut commands, upper_bay, shell, &chrome);
                 }
@@ -2637,6 +2641,7 @@ fn render_garage_screen(
     parent: Entity,
     shell: &ShellState,
     catalog: &ShellCatalogRes,
+    net: &ShellNetClient,
     art: &mut ShellArtCache,
     vfs: &dyn i82_vfs::VfsProvider,
     images: &mut Assets<Image>,
@@ -2649,6 +2654,19 @@ fn render_garage_screen(
     let grid = grid_for_vehicle(&catalog.garage, &car);
     let spaces = grid.as_ref().map(|g| g.spaces.clone()).unwrap_or_default();
     let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+    let room_violations = if net.ws_connected {
+        room_rule_violations(
+            &car,
+            &totals,
+            &shell.garage.placements,
+            &all_weapons,
+            net.room_max_value,
+            &net.room_max_weight_class,
+            &net.room_restrict_flags,
+        )
+    } else {
+        Vec::new()
+    };
 
     // 1) Main left/center panel (`svcwbg01.rim`: 0,0, 561x504)
     if let Some(bg1) = art.ensure("svcwbg01.rim", vfs, images) {
@@ -2882,16 +2900,21 @@ fn render_garage_screen(
 
         for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
             let selected = shell.garage.selected_part_idx == *orig_idx;
+            let banned = net.ws_connected && part_banned_by_room(wp, &net.room_restrict_flags);
             let row = commands
                 .spawn((
                     ChildOf(list_box),
                     ShellAction::GarageSelectPart(*orig_idx),
-                    BackgroundColor(if selected {
+                    BackgroundColor(if banned {
+                        Color::srgba(0.18, 0.04, 0.04, 0.88)
+                    } else if selected {
                         Color::srgba(0.06, 0.24, 0.12, 0.92)
                     } else {
                         Color::srgba(0.02, 0.04, 0.07, 0.82)
                     }),
-                    BorderColor::all(if selected {
+                    BorderColor::all(if banned {
+                        C_RED
+                    } else if selected {
                         C_RETAIL_GREEN
                     } else {
                         Color::srgba(0.20, 0.34, 0.44, 0.55)
@@ -2942,12 +2965,22 @@ fn render_garage_screen(
                 .id();
             commands.spawn((
                 ChildOf(info),
-                Text::new(wp.name.clone()),
+                Text::new(if banned {
+                    format!("[BANNED] {}", wp.name)
+                } else {
+                    wp.name.clone()
+                }),
                 TextFont {
                     font_size: FontSize::Px(11.5),
                     ..default()
                 },
-                TextColor(if selected { C_RETAIL_GREEN } else { C_PHOSPHOR }),
+                TextColor(if banned {
+                    C_RED
+                } else if selected {
+                    C_RETAIL_GREEN
+                } else {
+                    C_PHOSPHOR
+                }),
             ));
             commands.spawn((
                 ChildOf(info),
@@ -3101,7 +3134,7 @@ fn render_garage_screen(
         let by = sp.y as f32 * LDL_SCALE;
         let bw = sp.width as f32 * cell_px;
         let bh = sp.height as f32 * cell_px;
-        let plate_name = grid_plate_rim(&car, sp);
+        let plate_name = grid_plate_rim_for_state(&car, &spaces, sp, &shell.garage);
         let bay_accepts = selected_wp.is_some_and(|w| part_allowed_in_space(w, sp));
 
         if let Some(plate_img) = art.ensure(&plate_name, vfs, images) {
@@ -3134,8 +3167,14 @@ fn render_garage_screen(
                 if !cell_usable(sp, x, y) {
                     continue;
                 }
+                let locked = shell.garage.internal_cell_locked(&spaces, &sp.name, x, y);
                 let occupied = occ.contains_key(&(x, y));
-                let (bg, border) = if occupied {
+                let (bg, border) = if locked {
+                    (
+                        Color::srgba(0.18, 0.04, 0.04, 0.52),
+                        Color::srgba(0.60, 0.22, 0.18, 0.55),
+                    )
+                } else if occupied {
                     (
                         Color::srgba(0.10, 0.25, 0.12, 0.16),
                         Color::srgba(0.45, 0.90, 0.50, 0.35),
@@ -3297,6 +3336,18 @@ fn render_garage_screen(
         },
         TextColor(C_PHOSPHOR),
     ));
+
+    if let Some(first_err) = room_violations.first() {
+        commands.spawn((
+            ChildOf(info_box),
+            Text::new(format!("ROOM RULE: {first_err}")),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextColor(C_RED),
+        ));
+    }
 
     if !car.variants.is_empty() {
         let vrow = commands
@@ -4516,7 +4567,9 @@ fn render_mobile_shell(
         ShellScreen::Options => render_options_screen(
             commands, body, shell, render_cfg, hud_opts, mirror, lens_flare, audio_bank, chrome,
         ),
-        ShellScreen::Credits => render_credits_screen(commands, body),
+        ShellScreen::Credits => {
+            render_credits_screen(commands, body, shell, catalog, chrome);
+        }
         ShellScreen::MatchResult => render_match_result_screen(commands, body, shell, chrome),
     }
 
@@ -4847,7 +4900,9 @@ fn render_mobile_garage(
                 },
             ))
             .id();
-        if let Some(plate) = art.ensure(&grid_plate_rim(&car, sp), vfs, images) {
+        if let Some(plate) =
+            art.ensure(&grid_plate_rim_for_state(&car, &spaces, sp, &shell.garage), vfs, images)
+        {
             commands.spawn((
                 ChildOf(board),
                 ImageNode {
@@ -5024,40 +5079,130 @@ fn render_mobile_garage(
     }
 }
 
-fn render_credits_screen(commands: &mut Commands, parent: Entity) {
-    commands.spawn((
-        ChildOf(parent),
-        BackgroundColor(Color::srgba(0.02, 0.04, 0.07, 0.84)),
-        Node {
-            margin: UiRect::top(Val::Auto),
-            padding: UiRect::all(Val::Px(10.0)),
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(3.0),
-            ..default()
-        },
-        children![
-            (
-                Text::new(
-                    "INTERSTATE '82 (1999) - Activision / Original Retail Assets Loaded Directly"
-                ),
-                TextFont {
-                    font_size: FontSize::Px(12.5),
+fn render_credits_screen(
+    commands: &mut Commands,
+    parent: Entity,
+    shell: &ShellState,
+    catalog: &ShellCatalogRes,
+    chrome: &ShellChromeSprites,
+) {
+    let lines = &catalog.garage.credits_lines;
+    let per_page = 18usize;
+    let total_pages = lines.len().div_ceil(per_page).max(1);
+    let page = shell.credits_page.min(total_pages - 1);
+
+    let panel = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(Color::srgba(0.02, 0.04, 0.07, 0.82)),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                padding: UiRect::all(Val::Px(12.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+
+    if lines.is_empty() {
+        commands.spawn((
+            ChildOf(panel),
+            Text::new("INTERSTATE '82 (1999) - Activision / Original Retail Assets Loaded Directly"),
+            TextFont {
+                font_size: FontSize::Px(13.0),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+        commands.spawn((
+            ChildOf(panel),
+            Text::new("Open82 Clean-Room Rust Engine - Unified Native Desktop + WebAssembly Shell"),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+    } else {
+        let cols = commands
+            .spawn((
+                ChildOf(panel),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_grow: 1.0,
+                    display: Display::Grid,
+                    grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                    row_gap: Val::Px(3.0),
+                    column_gap: Val::Px(14.0),
+                    overflow: Overflow::clip(),
                     ..default()
                 },
-                TextColor(C_AMBER),
-            ),
-            (
-                Text::new(
-                    "Open82 Clean-Room Rust Engine - Unified Native Desktop + WebAssembly Shell"
-                ),
+            ))
+            .id();
+        for raw in lines.iter().skip(page * per_page).take(per_page) {
+            let (txt, col, sz) = if let Some(h) = raw.strip_prefix("# ") {
+                (h, C_AMBER, 12.5)
+            } else {
+                (raw.as_str(), C_PHOSPHOR, 11.0)
+            };
+            commands.spawn((
+                ChildOf(cols),
+                Text::new(txt.to_string()),
                 TextFont {
-                    font_size: FontSize::Px(11.5),
+                    font_size: FontSize::Px(sz),
                     ..default()
                 },
-                TextColor(C_PHOSPHOR),
-            ),
-        ],
-    ));
+                TextColor(col),
+            ));
+        }
+
+        let pager = commands
+            .spawn((
+                ChildOf(panel),
+                Node {
+                    width: Val::Percent(100.0),
+                    margin: UiRect::top(Val::Auto),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_small_btn(
+            commands,
+            pager,
+            "< Prev Credits",
+            ShellAction::CreditsPage(-1),
+            C_PHOSPHOR,
+            chrome,
+        );
+        commands.spawn((
+            ChildOf(pager),
+            Text::new(format!(
+                "Retail Credit.txt  -  Page {} of {total_pages}  |  Open82 Clean-Room Rust",
+                page + 1
+            )),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_RETAIL_GREEN),
+        ));
+        spawn_small_btn(
+            commands,
+            pager,
+            "Next Credits >",
+            ShellAction::CreditsPage(1),
+            C_PHOSPHOR,
+            chrome,
+        );
+    }
 }
 
 fn render_match_result_screen(

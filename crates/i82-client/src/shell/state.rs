@@ -421,6 +421,7 @@ pub struct ShellState {
     pub options_tab: u8,
     pub lost_features: bool,
     pub lost_audio_page: usize,
+    pub credits_page: usize,
     pub keybind_page: usize,
     pub garage: GarageEditorState,
     pub keybindings: KeyBindings,
@@ -508,6 +509,7 @@ impl ShellState {
             options_tab: 0,
             lost_features: false,
             lost_audio_page: 0,
+            credits_page: 0,
             keybind_page: 0,
             garage: GarageEditorState::default(),
             keybindings,
@@ -688,7 +690,7 @@ pub struct ShellPersistedSettings {
     #[serde(default)]
     pub vehicle_vdf: Option<String>,
     #[serde(default)]
-    pub variant_idx: usize,
+    pub variant_idx: Option<usize>,
     #[serde(default)]
     pub paint: Option<String>,
     #[serde(default)]

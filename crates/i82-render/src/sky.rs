@@ -740,7 +740,24 @@ pub(crate) fn spawn_sky_with_fog(
         && let Some((hor_tex, has_alpha)) =
             textures.load(&hor_low, TextureRole::HorizonPanorama, vfs, images)
     {
-        // Exact DLL 0x100aace0: ring spans +/-atan(h/2) centered at camera height, repeating 4x around
+        // Exact DLL 0x100aace0: ring spans +/-atan(h/2) centered at camera height, repeating 4x around.
+        // NR2 / P1-5: attenuate panorama luminance toward the arena fog mist band so distant
+        // fogged hills blend naturally into the mountain range instead of dark grey cut-outs.
+        let active_fog = surface_fog.unwrap_or_else(|| {
+            let f = &msa.world.fog;
+            Color::srgb_u8(f.color_rgba[0], f.color_rgba[1], f.color_rgba[2])
+        });
+        let hor_tint = if let Some(mist) = sample_horizon_mist_color(msa, vfs) {
+            let fl = active_fog.to_linear();
+            let ml = mist.to_linear();
+            let mix = 0.72f32;
+            let r = 1.0 + ((fl.red / ml.red.max(0.04)).clamp(0.32, 1.0) - 1.0) * mix;
+            let g = 1.0 + ((fl.green / ml.green.max(0.04)).clamp(0.32, 1.0) - 1.0) * mix;
+            let b = 1.0 + ((fl.blue / ml.blue.max(0.04)).clamp(0.32, 1.0) - 1.0) * mix;
+            Color::linear_rgb(r, g, b)
+        } else {
+            Color::WHITE
+        };
         let h_half = 3100.0 * (msa.sky.horizon_height.clamp(0.15, 0.95) * 0.5);
         let hor_mesh = meshes.add(build_horizon_ring_mesh(
             3100.0,
@@ -750,7 +767,7 @@ pub(crate) fn spawn_sky_with_fog(
             4.0,
         ));
         let hor_mat = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
+            base_color: hor_tint,
             base_color_texture: Some(hor_tex),
             unlit: true,
             fog_enabled: false,
@@ -795,6 +812,53 @@ pub fn build_distance_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> DistanceFog 
         falloff: FogFalloff::Linear { start, end },
         ..default()
     }
+}
+
+/// Samples the lower-band horizon mist color from the arena's panoramic horizon texture
+/// (`msa.sky.horizon_texture`) so distant terrain blends smoothly into the mountain panorama
+/// instead of forming a darker flat grey cardboard cut-out silhouette (NR2 / P1-5).
+pub fn sample_horizon_mist_color(msa: &MsaLevel, vfs: &dyn VfsProvider) -> Option<Color> {
+    let hor_low = msa.sky.horizon_texture.trim().to_ascii_lowercase();
+    if hor_low.is_empty() || hor_low == "hblacksl.tga" {
+        return None;
+    }
+    let bytes = vfs.read_bytes(&hor_low).ok()?;
+    let decoded = i82_formats::image_fmt::decode_tga(&bytes).ok()?;
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let y0 = (h * 62) / 100;
+    let y1 = (h * 92) / 100;
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut count = 0u64;
+    for y in y0..y1 {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let a = decoded.rgba8[idx + 3];
+            if a < 128 {
+                continue;
+            }
+            r_sum += decoded.rgba8[idx] as f64 / 255.0;
+            g_sum += decoded.rgba8[idx + 1] as f64 / 255.0;
+            b_sum += decoded.rgba8[idx + 2] as f64 / 255.0;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let r = (r_sum / count as f64) as f32;
+    let g = (g_sum / count as f64) as f32;
+    let b = (b_sum / count as f64) as f32;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma < 0.22 {
+        return None;
+    }
+    Some(Color::srgb(r, g, b))
 }
 
 #[cfg(test)]

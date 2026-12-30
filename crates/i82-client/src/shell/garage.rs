@@ -477,11 +477,7 @@ impl GarageEditorState {
         }
     }
 
-    pub fn used_cells_in_space(
-        &self,
-        space_name: &str,
-        weapons: &[WeaponCatalogEntry],
-    ) -> u32 {
+    pub fn used_cells_in_space(&self, space_name: &str, weapons: &[WeaponCatalogEntry]) -> u32 {
         let mut count = 0u32;
         for pl in &self.placements {
             if !pl.space_name.eq_ignore_ascii_case(space_name) {
@@ -498,6 +494,183 @@ impl GarageEditorState {
             }
         }
         count
+    }
+
+    pub fn reserved_internal_cells(&self) -> u32 {
+        self.engine + self.transmission + self.suspension + self.brakes
+    }
+
+    /// Retail P1-15: each Engine/Trans/Susp/Brakes tier above Stock reserves one internal cell
+    /// starting from the end of IntSpace3 backward through IntSpace2 and IntSpace1.
+    pub fn internal_cell_locked(
+        &self,
+        spaces: &[GridSpace],
+        space_name: &str,
+        x: u32,
+        y: u32,
+    ) -> bool {
+        let reserved = self.reserved_internal_cells();
+        if reserved == 0 || !space_name.to_ascii_lowercase().starts_with("intspace") {
+            return false;
+        }
+        let mut cells: Vec<(String, u32, u32)> = Vec::new();
+        for name in ["IntSpace1", "IntSpace2", "IntSpace3"] {
+            if let Some(sp) = spaces.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+                let mut added = 0u32;
+                let cap = if sp.max_cell > 0 {
+                    sp.max_cell
+                } else {
+                    sp.width * sp.height
+                };
+                for cy in 0..sp.height {
+                    for cx in 0..sp.width {
+                        if cell_usable(sp, cx, cy) && added < cap {
+                            cells.push((sp.name.clone(), cx, cy));
+                            added += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let total = cells.len();
+        let lock_count = (reserved as usize).min(total);
+        cells[total - lock_count..]
+            .iter()
+            .any(|(sn, cx, cy)| sn.eq_ignore_ascii_case(space_name) && *cx == x && *cy == y)
+    }
+
+    pub fn open_internal_cells_in_space(&self, spaces: &[GridSpace], sp: &GridSpace) -> u32 {
+        let mut open = 0u32;
+        let cap = if sp.max_cell > 0 {
+            sp.max_cell
+        } else {
+            sp.width * sp.height
+        };
+        let mut seen = 0u32;
+        for y in 0..sp.height {
+            for x in 0..sp.width {
+                if cell_usable(sp, x, y) && seen < cap {
+                    seen += 1;
+                    if !self.internal_cell_locked(spaces, &sp.name, x, y) {
+                        open += 1;
+                    }
+                }
+            }
+        }
+        open.clamp(0, 4)
+    }
+
+    pub fn can_place_in_grid(
+        &self,
+        spaces: &[GridSpace],
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        if !self.can_place(space, part, x, y, weapons) {
+            return false;
+        }
+        if space.name.to_ascii_lowercase().starts_with("intspace") {
+            for dy in 0..part.height {
+                for dx in 0..part.width {
+                    if part_cell_filled(part, dx, dy)
+                        && self.internal_cell_locked(spaces, &space.name, x + dx, y + dy)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn try_place_in_grid(
+        &mut self,
+        spaces: &[GridSpace],
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        if !self.can_place_in_grid(spaces, space, part, x, y, weapons) {
+            return false;
+        }
+        self.placements.push(PlacedPart {
+            space_name: space.name.clone(),
+            part_id: part.id.clone(),
+            x,
+            y,
+        });
+        self.dirty_custom_vdf = true;
+        true
+    }
+
+    pub fn try_auto_place_in_grid(
+        &mut self,
+        spaces: &[GridSpace],
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        for y in 0..space.height {
+            for x in 0..space.width {
+                if self.try_place_in_grid(spaces, space, part, x, y, weapons) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Evicts any mounted internal parts overlapping newly locked upgrade cells.
+    pub fn evict_locked_internal_parts(
+        &mut self,
+        spaces: &[GridSpace],
+        weapons: &[WeaponCatalogEntry],
+    ) {
+        let locked_checker: Vec<(String, u32, u32)> = {
+            let mut v = Vec::new();
+            for sp in spaces {
+                if sp.name.to_ascii_lowercase().starts_with("intspace") {
+                    for y in 0..sp.height {
+                        for x in 0..sp.width {
+                            if self.internal_cell_locked(spaces, &sp.name, x, y) {
+                                v.push((sp.name.clone(), x, y));
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        };
+        if locked_checker.is_empty() {
+            return;
+        }
+        self.placements.retain(|pl| {
+            if !pl.space_name.to_ascii_lowercase().starts_with("intspace") {
+                return true;
+            }
+            let Some(wp) = find_weapon(weapons, &pl.part_id) else {
+                return true;
+            };
+            for dy in 0..wp.height {
+                for dx in 0..wp.width {
+                    if part_cell_filled(wp, dx, dy)
+                        && locked_checker.iter().any(|(sn, lx, ly)| {
+                            sn.eq_ignore_ascii_case(&pl.space_name)
+                                && *lx == pl.x + dx
+                                && *ly == pl.y + dy
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
     }
 
     pub fn can_place(
@@ -793,6 +966,84 @@ impl GarageEditorState {
     }
 }
 
+pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -> bool {
+    let low_id = wp.file_stem.to_ascii_lowercase();
+    let low_name = wp.name.to_ascii_lowercase();
+    let low_mount = wp.mount_point.to_ascii_lowercase();
+    for flag in restrict_flags {
+        match flag.as_str() {
+            "no_specials" if wp.item_type == 1 => return true,
+            "no_droppers" if low_mount.contains("dropper") => return true,
+            "no_mortars" if low_id.contains("mort") || low_name.contains("mortar") => return true,
+            "no_shields" if wp.item_type == 2 && low_id != "garmor" => return true,
+            "no_armor" if low_id == "garmor" || low_name.contains("armor") => return true,
+            "no_bumpers"
+                if low_id.contains("bump")
+                    || low_id.contains("cut")
+                    || low_name.contains("bumper")
+                    || low_name.contains("cutter") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn room_rule_violations(
+    car: &VehicleCatalogEntry,
+    totals: &GarageTotals,
+    placements: &[PlacedPart],
+    weapons: &[WeaponCatalogEntry],
+    max_value: u32,
+    max_weight_class: &str,
+    restrict_flags: &[String],
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    if max_value > 0 && totals.cost > max_value {
+        errs.push(format!(
+            "Over room budget (${} > ${max_value})",
+            totals.cost
+        ));
+    }
+    let mw = max_weight_class.trim().to_ascii_lowercase();
+    if !mw.is_empty() {
+        let rank = |k: &str| match k {
+            "bike" | "motorcycle" => 1u8,
+            "small" => 2,
+            "medium" => 3,
+            "large" => 4,
+            _ => 5,
+        };
+        if rank(&car.grid_key.to_ascii_lowercase()) > rank(&mw) {
+            errs.push(format!("Class {} exceeds room limit ({mw})", car.class));
+        }
+    }
+    for pl in placements {
+        if let Some(wp) = find_weapon(weapons, &pl.part_id)
+            && part_banned_by_room(wp, restrict_flags)
+        {
+            errs.push(format!("Banned in room: {}", wp.name));
+            break;
+        }
+    }
+    errs
+}
+
+pub fn grid_plate_rim_for_state(
+    car: &VehicleCatalogEntry,
+    spaces: &[GridSpace],
+    space: &GridSpace,
+    state: &GarageEditorState,
+) -> String {
+    if space.name.to_ascii_lowercase().starts_with("intspace") {
+        let open = state.open_internal_cells_in_space(spaces, space);
+        return format!("svcgric{open}.rim");
+    }
+    grid_plate_rim(car, space)
+}
+
 pub fn grid_plate_rim(car: &VehicleCatalogEntry, space: &GridSpace) -> String {
     let s = space.name.to_ascii_lowercase();
     if s.starts_with("intspace") {
@@ -959,10 +1210,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
     ]
 }
 
-pub fn weapons_with_lost(
-    catalog: &GarageCatalog,
-    include_lost: bool,
-) -> Vec<WeaponCatalogEntry> {
+pub fn weapons_with_lost(catalog: &GarageCatalog, include_lost: bool) -> Vec<WeaponCatalogEntry> {
     let mut list = catalog.weapons.clone();
     if include_lost {
         for lw in lost_vault_garage_weapons() {
@@ -1143,6 +1391,7 @@ mod tests {
             suspension_tiers: default_suspension_tiers(),
             brakes_tiers: default_brakes_tiers(),
             poetry_clips: vec![],
+            credits_lines: vec![],
         };
         let vdf_text = g.build_vdf_text(&car, std::slice::from_ref(&car), &catalog, false);
         let parsed = parse_vdf(&vdf_text).expect("valid retail VDF");

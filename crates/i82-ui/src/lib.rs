@@ -1840,14 +1840,10 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         let bar_box = commands
             .spawn((
                 ChildOf(top_line),
-                BackgroundColor(Color::srgba(0.68, 0.09, 0.09, 0.58)),
-                BorderColor::all(Color::srgba(0.95, 0.24, 0.18, 0.55)),
+                BackgroundColor(Color::NONE),
                 Node {
-                    width: Val::Px(96.0),
+                    width: Val::Px(108.0),
                     height: Val::Px(22.0),
-                    border: UiRect::all(Val::Px(1.0)),
-                    padding: UiRect::horizontal(Val::Px(4.0)),
-                    column_gap: Val::Px(4.0),
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::Center,
                     overflow: Overflow::clip(),
@@ -1859,8 +1855,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             .spawn((
                 ChildOf(bar_box),
                 Node {
-                    width: Val::Px(78.0),
-                    height: Val::Px(18.0),
+                    width: Val::Px(108.0),
+                    height: Val::Px(22.0),
                     flex_shrink: 0.0,
                     overflow: Overflow::clip(),
                     ..default()
@@ -1875,8 +1871,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
                 top: Val::Px(0.0),
-                width: Val::Px(78.0),
-                height: Val::Px(18.0),
+                width: Val::Px(108.0),
+                height: Val::Px(22.0),
                 ..default()
             },
         ));
@@ -1904,8 +1900,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
                 top: Val::Px(0.0),
-                width: Val::Px(78.0),
-                height: Val::Px(18.0),
+                width: Val::Px(108.0),
+                height: Val::Px(22.0),
                 ..default()
             },
         ));
@@ -4424,6 +4420,7 @@ fn update_driving_hud_images_and_radar(
     time: Res<Time>,
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
+    target_overlay: Option<Res<RetailTargetOverlay>>,
     mut cam_fade: ResMut<HudCameraFadeState>,
     mut img_q: Query<
         (
@@ -4569,6 +4566,24 @@ fn update_driving_hud_images_and_radar(
                 if let Some(mut tf) = maybe_tf {
                     tf.rotation = Rot2::radians(idx as f32 * std::f32::consts::FRAC_PI_2);
                 }
+                // P2-5: scale corners proportionally so minimum-size target boxes never overlap into an "H".
+                let (box_w, box_h) =
+                    if snap.lock_state.lock_progress > 0.02 || snap.lock_state.locked {
+                        let b = lock_box_size_px(snap.lock_state.lock_progress);
+                        (b, b)
+                    } else if let Some(r) = target_overlay
+                        .as_deref()
+                        .map(|o| o.projected_radius_px)
+                        .filter(|&r| r > 0.0)
+                    {
+                        let cr = r.clamp(23.0, 150.0);
+                        (cr * 1.2, cr * 0.8)
+                    } else {
+                        (64.0, 44.0)
+                    };
+                let c = (box_w.min(box_h) * 0.40).clamp(8.0, 22.0);
+                node.width = Val::Px(c);
+                node.height = Val::Px(c);
                 img_node.color = if snap.lock_state.locked {
                     if snap.lock_state.shielded {
                         Color::srgba(1.0, 0.90, 0.14, 0.95)

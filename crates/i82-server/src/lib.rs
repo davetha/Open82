@@ -15,7 +15,7 @@ pub use i82_sim::catalog::{
     ArenaInfo, GarageCatalog, InstantPresetEntry, UpgradeTierInfo, VehicleCatalogEntry,
     VehicleVariantEntry, WeaponCatalogEntry, default_brakes_tiers, default_engine_tiers,
     default_suspension_tiers, default_transmission_tiers, scan_arenas, scan_chassis_grids,
-    scan_instant_presets, scan_poetry_clips, scan_vehicles, scan_weapons,
+    scan_credits_lines, scan_instant_presets, scan_poetry_clips, scan_vehicles, scan_weapons,
 };
 use i82_vfs::{LocalDirProvider, VfsError, VfsIndex, VfsProvider, ZfsArchive, sha256_hex};
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -220,6 +220,7 @@ async fn get_garage_catalog(State(state): State<AppState>) -> Response {
         suspension_tiers: default_suspension_tiers(),
         brakes_tiers: default_brakes_tiers(),
         poetry_clips: state.poetry_clips.as_ref().clone(),
+        credits_lines: scan_credits_lines(Some(&state.game_dir), state.vfs.as_ref()),
     };
     json_response(&catalog, None)
 }

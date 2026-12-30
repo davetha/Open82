@@ -117,6 +117,8 @@ pub struct GarageCatalog {
     pub suspension_tiers: Vec<UpgradeTierInfo>,
     pub brakes_tiers: Vec<UpgradeTierInfo>,
     pub poetry_clips: Vec<String>,
+    #[serde(default)]
+    pub credits_lines: Vec<String>,
 }
 
 pub const RETAIL_POEMS: &[&str] = &[
@@ -821,6 +823,52 @@ pub fn read_arena(vfs: &dyn VfsProvider, name: &str) -> Result<ArenaInfo, String
     })
 }
 
+pub fn scan_credits_lines(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec<String> {
+    let raw = game_dir
+        .and_then(|d| {
+            std::fs::read_to_string(d.join("Data/Credit.txt"))
+                .or_else(|_| std::fs::read_to_string(d.join("Data/credit.txt")))
+                .ok()
+        })
+        .or_else(|| {
+            vfs.read_bytes("credit.txt")
+                .or_else(|_| vfs.read_bytes("Data/Credit.txt"))
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        });
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut clean = String::with_capacity(line.len());
+        let mut in_tag = false;
+        let mut is_header = false;
+        let trimmed_raw = line.trim();
+        if trimmed_raw.contains("<p:22>") || trimmed_raw.contains("<p:18>") {
+            is_header = true;
+        }
+        for ch in trimmed_raw.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => clean.push(ch),
+                _ => {}
+            }
+        }
+        let s = clean.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if is_header {
+            out.push(format!("# {s}"));
+        } else {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
 pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> GarageCatalog {
     GarageCatalog {
         vehicles: scan_vehicles(vfs, game_dir),
@@ -832,6 +880,7 @@ pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> G
         suspension_tiers: default_suspension_tiers(),
         brakes_tiers: default_brakes_tiers(),
         poetry_clips: scan_poetry_clips(game_dir, vfs),
+        credits_lines: scan_credits_lines(game_dir, vfs),
     }
 }
 

@@ -118,6 +118,7 @@ fn setup_shell_system(
         )
     });
 
+    let mut has_explicit_variant = false;
     if let Some(saved) = ShellPersistedSettings::load(state.game_dir.as_ref()) {
         if !saved.player_name.trim().is_empty() {
             state.player_name = saved.player_name.clone();
@@ -156,13 +157,16 @@ fn setup_shell_system(
             && !vdf.is_empty()
         {
             state.garage.vehicle_vdf = vdf;
-            state.garage.variant_idx = saved.variant_idx;
+            if let Some(vi) = saved.variant_idx {
+                state.garage.variant_idx = vi;
+                has_explicit_variant = true;
+            }
             state.garage.paint = saved.paint;
         }
     }
 
     if !catalog.garage.vehicles.is_empty() && state.garage.placements.is_empty() {
-        restore_or_default_vehicle(&mut state, &catalog);
+        restore_or_default_vehicle(&mut state, &catalog, has_explicit_variant);
     }
 
     let start_open = state.open;
@@ -170,7 +174,11 @@ fn setup_shell_system(
     spawn_shell_root(&mut commands, start_open, bg_img);
 }
 
-fn restore_or_default_vehicle(state: &mut ShellState, catalog: &ShellCatalogRes) {
+fn restore_or_default_vehicle(
+    state: &mut ShellState,
+    catalog: &ShellCatalogRes,
+    has_explicit_variant: bool,
+) {
     let vehicles = state.available_vehicles(catalog);
     if let Some((i, car)) = vehicles
         .iter()
@@ -183,7 +191,7 @@ fn restore_or_default_vehicle(state: &mut ShellState, catalog: &ShellCatalogRes)
         state
             .garage
             .load_vehicle(car, &catalog.garage, state.lost_features);
-        if saved_var < car.variants.len() {
+        if has_explicit_variant && saved_var < car.variants.len() {
             state
                 .garage
                 .load_variant(car, saved_var, &catalog.garage, state.lost_features);
@@ -199,6 +207,7 @@ fn restore_or_default_vehicle(state: &mut ShellState, catalog: &ShellCatalogRes)
 #[allow(clippy::too_many_arguments)]
 fn persist_shell_settings(
     shell: &ShellState,
+    catalog: &ShellCatalogRes,
     net: &ShellNetClient,
     render_cfg: &I82RenderConfig,
     hud_opts: Option<&HudDisplayOptions>,
@@ -223,8 +232,8 @@ fn persist_shell_settings(
         music_volume: audio_bank.map_or(0.30, |b| b.music_volume),
         muted: audio_bank.is_some_and(|b| b.muted),
         lost_features: shell.lost_features,
-        vehicle_vdf: Some(shell.garage.vehicle_vdf.clone()),
-        variant_idx: shell.garage.variant_idx,
+        vehicle_vdf: catalog.loaded.then(|| shell.garage.vehicle_vdf.clone()),
+        variant_idx: catalog.loaded.then_some(shell.garage.variant_idx),
         paint: shell.garage.paint.clone(),
         keybindings_json: Some(shell.keybindings.to_json()),
     };
@@ -1276,7 +1285,10 @@ fn shell_button_system(
                         );
                         shell.status_message = Some(format!("Removed part at ({x},{y})"));
                     } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
-                        if shell.garage.try_place_at(sp, wp, x, y, &all_weapons) {
+                        if shell
+                            .garage
+                            .try_place_in_grid(&grid.spaces, sp, wp, x, y, &all_weapons)
+                        {
                             let fit_wav =
                                 ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
                             play_shell_sfx(
@@ -1328,7 +1340,10 @@ fn shell_button_system(
                         );
                         shell.status_message = Some(format!("Removed part from {}", sp.name));
                     } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
-                        if shell.garage.try_place_at(sp, wp, x, y, &all_weapons) {
+                        if shell
+                            .garage
+                            .try_place_in_grid(&grid.spaces, sp, wp, x, y, &all_weapons)
+                        {
                             let fit_wav =
                                 ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
                             play_shell_sfx(
@@ -1369,7 +1384,10 @@ fn shell_button_system(
                 {
                     let mut mounted_in = None;
                     for sp in &grid.spaces {
-                        if shell.garage.try_auto_place(sp, wp, &all_weapons) {
+                        if shell
+                            .garage
+                            .try_auto_place_in_grid(&grid.spaces, sp, wp, &all_weapons)
+                        {
                             mounted_in = Some(sp.name.clone());
                             break;
                         }
@@ -1471,7 +1489,19 @@ fn shell_button_system(
                     _ => &mut shell.garage.brakes,
                 };
                 *target = (*target as i32 + d).clamp(0, max_tier.max(0)) as u32;
+                let car = shell.current_vehicle(&catalog);
+                let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car) {
+                    shell
+                        .garage
+                        .evict_locked_internal_parts(&grid.spaces, &all_weapons);
+                }
                 shell.garage.dirty_custom_vdf = true;
+                shell.dirty = true;
+            }
+            ShellAction::CreditsPage(d) => {
+                let pages = catalog.garage.credits_lines.len().div_ceil(18).max(1) as i32;
+                shell.credits_page = (shell.credits_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
             }
             ShellAction::GarageEquipAndDrive => {
@@ -1927,6 +1957,7 @@ fn shell_button_system(
         }
         persist_shell_settings(
             shell,
+            &catalog,
             &net,
             &render_cfg,
             hud_opts.as_deref(),
@@ -1993,7 +2024,10 @@ fn shell_net_and_art_poll_system(
                     if let Some(sh) = shell.as_deref_mut()
                         && sh.garage.placements.is_empty()
                     {
-                        restore_or_default_vehicle(sh, &catalog);
+                        let has_explicit = ShellPersistedSettings::load(sh.game_dir.as_ref())
+                            .and_then(|s| s.variant_idx)
+                            .is_some();
+                        restore_or_default_vehicle(sh, &catalog, has_explicit);
                     }
                 }
                 NetEvent::ArenasLoaded(arenas) => {
