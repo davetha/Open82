@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::VisibilityRange;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -1303,6 +1304,7 @@ impl StaticSbxPrototypeCache {
         root: Entity,
         meshes: &mut Assets<Mesh>,
         hardware_raytracing: bool,
+        prop_vis_max: f32,
     ) -> usize {
         let mut spawned = 0usize;
         let drained: Vec<WorldBatchBucket> = self.world_batches.drain().map(|(_, b)| b).collect();
@@ -1312,6 +1314,18 @@ impl StaticSbxPrototypeCache {
         let batch_root = commands
             .spawn((Transform::IDENTITY, Visibility::default(), ChildOf(root)))
             .id();
+        let single_end = prop_vis_max + 90.0;
+        let single_vis = VisibilityRange {
+            start_margin: 0.0..0.0,
+            end_margin: single_end..single_end,
+            use_aabb: true,
+        };
+        let chunk_end = prop_vis_max + 190.0;
+        let chunk_vis = VisibilityRange {
+            start_margin: 0.0..0.0,
+            end_margin: chunk_end..chunk_end,
+            use_aabb: true,
+        };
         for bucket in drained {
             if bucket.entries.is_empty() {
                 continue;
@@ -1341,6 +1355,7 @@ impl StaticSbxPrototypeCache {
                         Mesh3d(mesh_h),
                         MeshMaterial3d(bucket.material.clone()),
                         *tf,
+                        single_vis.clone(),
                         ChildOf(batch_root),
                     ));
                     if let Some(offsets) = bucket.uv_anim
@@ -1428,6 +1443,7 @@ impl StaticSbxPrototypeCache {
                 Mesh3d(meshes.add(bevy_mesh)),
                 MeshMaterial3d(bucket.material.clone()),
                 Transform::IDENTITY,
+                chunk_vis.clone(),
                 ChildOf(batch_root),
             ));
             if let Some(offsets) = bucket.uv_anim
@@ -1831,6 +1847,7 @@ pub fn spawn_static_sbx_cached(
     model: &SbxModel,
     is_window: bool,
     allow_world_batch: bool,
+    vis_range: Option<VisibilityRange>,
     vfs: &dyn VfsProvider,
     textures: &mut TextureCache,
     meshes: &mut Assets<Mesh>,
@@ -2187,6 +2204,9 @@ pub fn spawn_static_sbx_cached(
                 Transform::IDENTITY,
                 ChildOf(root),
             ));
+            if let Some(ref vr) = vis_range {
+                submesh.insert(vr.clone());
+            }
             if let Some(offsets) = &part.uv_anim
                 && cache.uv_anim_spawned.insert(part.material.id())
             {
@@ -3818,6 +3838,41 @@ pub fn spawn_vehicle_with_opts(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> RenderResult<Entity> {
+    spawn_vehicle_with_cockpit_opt(
+        commands,
+        parent,
+        transform,
+        vdf,
+        cdf,
+        lod,
+        paint_override,
+        active_weapons,
+        true,
+        vfs,
+        textures,
+        meshes,
+        materials,
+        images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_vehicle_with_cockpit_opt(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    vdf: &VehicleDef,
+    cdf: &ChassisDef,
+    lod: ModelLod,
+    paint_override: Option<&str>,
+    active_weapons: &[(String, String)],
+    include_cockpit: bool,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> RenderResult<Entity> {
     let variant_low = vdf.variant_name.to_ascii_lowercase();
     if lod != ModelLod::Hulk
         && (variant_low.contains("cut bike") || variant_low.contains("cut motorcycle"))
@@ -3923,6 +3978,7 @@ pub fn spawn_vehicle_with_opts(
             ChildOf(car_root),
         ))
         .id();
+    let mut regen_node_faces: StaticNodeFaces<'_> = Vec::new();
     for (node_idx, node) in body_model.nodes.iter().enumerate() {
         let Some(mesh) = &node.mesh else {
             continue;
@@ -3930,20 +3986,32 @@ pub fn spawn_vehicle_with_opts(
         if !should_render_node(&body_model, node_idx, ModelLod::Lod1) {
             continue;
         }
-        let all_faces: Vec<(usize, &SbxFace)> = mesh.faces.iter().enumerate().collect();
-        let Some(bevy_mesh) = build_submesh(mesh, &all_faces) else {
-            continue;
-        };
-        let node_tf = safe_transform_from_mat4(body_model.world_transform(node_idx));
+        let faces: Vec<&SbxFace> = mesh.faces.iter().collect();
+        if !faces.is_empty() {
+            regen_node_faces.push((body_model.world_transform(node_idx), mesh, faces));
+        }
+    }
+    if let Some(bufs) = build_merged_static_buffers(&regen_node_faces) {
+        let bevy_mesh = build_bevy_mesh_from_buffers(
+            bufs.positions,
+            bufs.normals,
+            bufs.uvs,
+            bufs.tangents,
+            bufs.colors,
+            false,
+            textures.hardware_raytracing,
+        );
         commands.spawn((
             Mesh3d(meshes.add(bevy_mesh)),
             MeshMaterial3d(regen_mat.clone()),
-            node_tf,
+            Transform::IDENTITY,
+            bevy::light::NotShadowCaster,
             ChildOf(regen_root),
         ));
     }
 
-    if (body_model.find_node("H_VPIT").is_some() || body_model.find_node("H_POV").is_some())
+    if include_cockpit
+        && (body_model.find_node("H_VPIT").is_some() || body_model.find_node("H_POV").is_some())
         && let Ok(vpit_hood_ent) = spawn_sbx_model(
             commands,
             Some(car_root),
@@ -3963,7 +4031,8 @@ pub fn spawn_vehicle_with_opts(
             .insert((VehicleCockpitVpit, Visibility::Hidden));
     }
 
-    if let Some(vpit_geom) = cdf.entity.geometry_files.get(1)
+    if include_cockpit
+        && let Some(vpit_geom) = cdf.entity.geometry_files.get(1)
         && let Ok(vpit_bytes) = resolve_sbx_bytes(vpit_geom, vfs)
         && let Ok(vpit_model) = SbxModel::parse(&vpit_bytes)
     {

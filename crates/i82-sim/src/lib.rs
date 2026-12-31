@@ -25,6 +25,7 @@ use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::ai::compute_bot_goal;
+pub use crate::cheats::{RETAIL_CHEAT_CODES, match_cheat_code_suffix};
 pub use crate::labels::WorldLabel;
 pub use crate::mission::resolve_profanity_vo_clip;
 use crate::mission::{ActorOrder, MissionAction, MissionRuntime, MissionWorldView};

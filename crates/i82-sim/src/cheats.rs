@@ -10,8 +10,21 @@ pub(super) struct PendingCheats {
     pub foot: bool,
 }
 
+/// The 9 retail `i82sim.dll` (`0x100f400e..0x100f40dd`) cheat codes.
+pub const RETAIL_CHEAT_CODES: &[&str] = &[
+    "KISS", "LOVE", "CUDDLE", "HUGS", "CARESS", "IMLAME", "SYRUP", "MRFREEZE", "NUKEME",
+];
+
+/// Matches a rolling uppercase ASCII keystroke buffer against any retail cheat suffix (`0x100f41b0`).
+pub fn match_cheat_code_suffix(buffer: &str) -> Option<&'static str> {
+    RETAIL_CHEAT_CODES
+        .iter()
+        .copied()
+        .find(|&code| buffer.ends_with(code))
+}
+
 impl SimSession {
-    fn cheat_destroy(&mut self, id: u32, attacker: Option<u32>) -> bool {
+    fn cheat_destroy(&mut self, id: u32, attacker: Option<u32>, allow_blast: bool) -> bool {
         let pending = &mut self.pending_cheats;
         if let Some(v) = self
             .vehicles
@@ -27,7 +40,7 @@ impl SimSession {
                 position: v.position,
                 message: format!("{} destroyed!", v.driver_name),
             });
-            if !v.spec.is_bunker() {
+            if allow_blast && !v.spec.is_bunker() {
                 weapons::death_blast(
                     v.position,
                     attacker,
@@ -48,13 +61,13 @@ impl SimSession {
         false
     }
 
-    /// 0x100f400e skips eight registrations online. The port also blocks
-    /// NUKEME so a local command never changes a network actor.
+    /// 0x100f400e skips the eight gameplay cheats online but keeps `NUKEME` registered
+    /// so a stuck player can self-destruct and respawn without affecting remote actors.
     pub fn apply_cheat_code(&mut self, raw_code: &str) -> String {
-        if self.local_peer_id.is_some() {
+        let code = raw_code.trim().to_ascii_uppercase();
+        if self.local_peer_id.is_some() && code != "NUKEME" {
             return "Cheats are disabled in online multiplayer.".into();
         }
-        let code = raw_code.trim().to_ascii_uppercase();
         let player = self.player_vehicle_index();
         let on_off = |on| if on { "ON" } else { "OFF" };
         let status = match code.as_str() {
@@ -62,7 +75,7 @@ impl SimSession {
                 if self
                     .target_lock
                     .targeted_vehicle_id
-                    .is_some_and(|id| self.cheat_destroy(id, None))
+                    .is_some_and(|id| self.cheat_destroy(id, None, true))
                 {
                     self.target_lock = TargetLockState::default();
                     "Target destroyed".into()
@@ -74,7 +87,7 @@ impl SimSession {
                 // 0x100f4c24 reselects *before* each KISS, with no delay.
                 let mut count = 0;
                 while let Some(id) = self.next_target(Some(false), true) {
-                    if !self.cheat_destroy(id, None) {
+                    if !self.cheat_destroy(id, None, true) {
                         break;
                     }
                     self.target_lock = TargetLockState {
@@ -144,9 +157,10 @@ impl SimSession {
                 )
             }
             "NUKEME" => {
+                let allow_blast = self.local_peer_id.is_none();
                 if let Some(i) = player {
                     let id = self.vehicles[i].id;
-                    if self.cheat_destroy(id, Some(id)) {
+                    if self.cheat_destroy(id, Some(id), allow_blast) {
                         "Your vehicle destroyed".into()
                     } else {
                         "Vehicle already destroyed".into()

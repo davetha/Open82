@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use bevy::camera::visibility::VisibilityRange;
 use bevy::prelude::*;
 use i82_formats::ascii::{
     MsaLevel, ObjectClass, ObjectDef, ObjectPlacement, decode_i82_text, parse_cdf, parse_msa,
@@ -373,6 +374,18 @@ pub fn spawn_arena(
         ..default()
     };
 
+    let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
+    let prop_vis_max = fog_max.max(clip_plane) * if cfg.realism.aerial_haze { 1.45 } else { 1.05 };
+    let breakable_vis_end = if cfg!(target_arch = "wasm32") {
+        prop_vis_max.min(380.0)
+    } else {
+        prop_vis_max + 60.0
+    };
+    let traffic_lens_vis = VisibilityRange {
+        start_margin: 0.0..0.0,
+        end_margin: 220.0..220.0,
+        use_aabb: false,
+    };
     let mut traffic_lens_assets: Option<TrafficLightLensAssets> = None;
     let mut static_prop_cache = StaticSbxPrototypeCache::default();
 
@@ -487,6 +500,17 @@ pub fn spawn_arena(
                     )
                     .map(Some)
                 } else {
+                    let vis_end = if is_breakable_prop {
+                        breakable_vis_end
+                    } else {
+                        prop_vis_max + 80.0
+                    };
+                    let vis_range =
+                        (!allow_world_batch && !is_named_actor).then_some(VisibilityRange {
+                            start_margin: 0.0..0.0,
+                            end_margin: vis_end..vis_end,
+                            use_aabb: true,
+                        });
                     spawn_static_sbx_cached(
                         commands,
                         Some(root),
@@ -495,6 +519,7 @@ pub fn spawn_arena(
                         model,
                         stf_def.window,
                         allow_world_batch,
+                        vis_range,
                         vfs,
                         &mut textures,
                         meshes,
@@ -628,6 +653,7 @@ pub fn spawn_arena(
                                     MeshMaterial3d(mat),
                                     Transform::from_translation(pos + Vec3::Z * 0.08),
                                     vis,
+                                    traffic_lens_vis.clone(),
                                     ChildOf(ent),
                                 ));
                             }
@@ -719,7 +745,13 @@ pub fn spawn_arena(
         }
     }
 
-    static_prop_cache.flush_world_batches(commands, root, meshes, textures.hardware_raytracing);
+    static_prop_cache.flush_world_batches(
+        commands,
+        root,
+        meshes,
+        textures.hardware_raytracing,
+        prop_vis_max,
+    );
 
     let mut hero_focus: Option<(Vec3, Vec3)> = None;
     if let Some(user) = &msa.user {

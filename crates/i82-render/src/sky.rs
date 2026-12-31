@@ -664,11 +664,15 @@ pub(crate) fn spawn_sky_with_fog(
             * if directional_fill { 1.16 } else { 1.38 })
         .clamp(320.0, 1300.0);
         let cascades = CascadeShadowConfigBuilder {
-            first_cascade_far_bound: 12.0,
-            maximum_distance: if cfg!(target_arch = "wasm32") {
-                64.0
+            first_cascade_far_bound: if cfg!(target_arch = "wasm32") {
+                16.0
             } else {
-                128.0
+                20.0
+            },
+            maximum_distance: if cfg!(target_arch = "wasm32") {
+                160.0
+            } else {
+                280.0
             },
             overlap_proportion: 0.16,
             ..default()

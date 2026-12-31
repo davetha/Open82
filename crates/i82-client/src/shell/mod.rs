@@ -397,6 +397,7 @@ fn send_mp_chat_message(shell: &mut ShellState, net: &ShellNetClient) {
 
 #[allow(clippy::too_many_arguments)]
 fn shell_input_system(
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut kb_events: MessageReader<KeyboardInput>,
     mut shell: Option<ResMut<ShellState>>,
@@ -577,9 +578,38 @@ fn shell_input_system(
     }
 
     let mut esc_pressed = false;
+    let capture_live_cheats =
+        !shell.open && !shell.ingame_chat_open && shell.loading_level.is_none();
+    let now_sec = time.elapsed_secs();
     for ev in kb_events.read() {
-        if ev.state == ButtonState::Pressed && !ev.repeat && ev.key_code == KeyCode::Escape {
+        if ev.state != ButtonState::Pressed || ev.repeat {
+            continue;
+        }
+        if ev.key_code == KeyCode::Escape {
             esc_pressed = true;
+            shell.live_cheat_buf.clear();
+            continue;
+        }
+        if capture_live_cheats
+            && let Some(ch) = live_cheat_ascii_letter(&ev.logical_key, ev.key_code)
+        {
+            if now_sec - shell.live_cheat_last_key_sec > 3.5 {
+                shell.live_cheat_buf.clear();
+            }
+            shell.live_cheat_last_key_sec = now_sec;
+            shell.live_cheat_buf.push(ch);
+            if shell.live_cheat_buf.len() > 16 {
+                let keep_from = shell.live_cheat_buf.len() - 16;
+                shell.live_cheat_buf.drain(..keep_from);
+            }
+            if let Some(code) = i82_sim::match_cheat_code_suffix(&shell.live_cheat_buf) {
+                shell.live_cheat_buf.clear();
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    let res = sim.session.apply_cheat_code(code);
+                    shell.status_message = Some(res);
+                    shell.dirty = true;
+                }
+            }
         }
     }
 
@@ -599,6 +629,46 @@ fn shell_input_system(
     }
     if let Some(hud) = hud_state.as_deref_mut() {
         hud.visible = !shell.open;
+    }
+}
+
+fn live_cheat_ascii_letter(logical_key: &Key, key_code: KeyCode) -> Option<char> {
+    if let Key::Character(ch) = logical_key {
+        let mut chars = ch.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && c.is_ascii_alphabetic()
+        {
+            return Some(c.to_ascii_uppercase());
+        }
+    }
+    match key_code {
+        KeyCode::KeyA => Some('A'),
+        KeyCode::KeyB => Some('B'),
+        KeyCode::KeyC => Some('C'),
+        KeyCode::KeyD => Some('D'),
+        KeyCode::KeyE => Some('E'),
+        KeyCode::KeyF => Some('F'),
+        KeyCode::KeyG => Some('G'),
+        KeyCode::KeyH => Some('H'),
+        KeyCode::KeyI => Some('I'),
+        KeyCode::KeyJ => Some('J'),
+        KeyCode::KeyK => Some('K'),
+        KeyCode::KeyL => Some('L'),
+        KeyCode::KeyM => Some('M'),
+        KeyCode::KeyN => Some('N'),
+        KeyCode::KeyO => Some('O'),
+        KeyCode::KeyP => Some('P'),
+        KeyCode::KeyQ => Some('Q'),
+        KeyCode::KeyR => Some('R'),
+        KeyCode::KeyS => Some('S'),
+        KeyCode::KeyT => Some('T'),
+        KeyCode::KeyU => Some('U'),
+        KeyCode::KeyV => Some('V'),
+        KeyCode::KeyW => Some('W'),
+        KeyCode::KeyX => Some('X'),
+        KeyCode::KeyY => Some('Y'),
+        KeyCode::KeyZ => Some('Z'),
+        _ => None,
     }
 }
 

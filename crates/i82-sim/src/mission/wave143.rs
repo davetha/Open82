@@ -87,11 +87,32 @@ fn wave143_cheats() {
     mp.set_local_peer_id(Some(7));
     assert!(!mp.vehicles[0].invincible());
     for code in [
-        "KISS", "LOVE", "CARESS", "CUDDLE", "HUGS", "IMLAME", "SYRUP", "MRFREEZE", "NUKEME",
+        "KISS", "LOVE", "CARESS", "CUDDLE", "HUGS", "IMLAME", "SYRUP", "MRFREEZE",
     ] {
         assert!(mp.apply_cheat_code(code).contains("disabled"));
     }
     assert!(!mp.vehicles[0].destroyed);
+    // Retail 0x100f400e keeps NUKEME enabled online for unsticking your own vehicle,
+    // without triggering any blast damage on nearby network peers.
+    let mut remote_peer = mp.vehicles[0].clone();
+    remote_peer.id = 99;
+    remote_peer.is_player = false;
+    remote_peer.position = mp.vehicles[0].position + Vec3::X * 2.0;
+    let peer_armor_before = remote_peer.armor;
+    mp.vehicles.push(remote_peer);
+    assert!(mp.apply_cheat_code("NUKEME").contains("destroyed"));
+    assert!(mp.vehicles[0].destroyed);
+    assert!(!mp.vehicles[1].destroyed);
+    assert_eq!(mp.vehicles[1].armor, peer_armor_before);
+    assert_eq!(
+        crate::match_cheat_code_suffix("XYZNUMNUKEME"),
+        Some("NUKEME")
+    );
+    assert_eq!(
+        crate::match_cheat_code_suffix("ABCMRFREEZE"),
+        Some("MRFREEZE")
+    );
+    assert_eq!(crate::match_cheat_code_suffix("NOTHING"), None);
     println!(
         "MISSION w143 cheats {ids:?} {}",
         mp.vehicles[0].armor.to_bits()

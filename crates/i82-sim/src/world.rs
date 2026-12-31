@@ -458,6 +458,134 @@ impl WeatherState {
     }
 }
 
+const COLLIDER_GRID_CELL: f32 = 64.0;
+const COLLIDER_GRID_PAD: f32 = 1.0;
+
+#[inline]
+fn collider_cell(coord: f32) -> i32 {
+    (coord / COLLIDER_GRID_CELL).floor() as i32
+}
+
+#[cfg_attr(test, derive(Clone))]
+struct ColliderSpatialGrid {
+    mesh_len: usize,
+    box_len: usize,
+    mesh_cells: HashMap<(i32, i32), Vec<usize>>,
+    box_cells: HashMap<(i32, i32), Vec<usize>>,
+    gate_meshes: Vec<usize>,
+}
+
+impl ColliderSpatialGrid {
+    fn build(
+        mesh_colliders: &[MeshCollider],
+        box_colliders: &[SolidBoxCollider],
+        gates: &[GateInstance],
+    ) -> Self {
+        let mut gate_meshes: Vec<usize> = Vec::new();
+        for (idx, mc) in mesh_colliders.iter().enumerate() {
+            let is_gate = gates.iter().any(|g| {
+                g.collider_idx == Some(idx)
+                    || (mc.prop_id.is_some() && mc.prop_id == Some(g.prop_id))
+            });
+            if is_gate {
+                gate_meshes.push(idx);
+            }
+        }
+        let mut mesh_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (idx, mc) in mesh_colliders.iter().enumerate() {
+            if gate_meshes.binary_search(&idx).is_ok() {
+                continue;
+            }
+            if !mc.min_x.is_finite()
+                || !mc.max_x.is_finite()
+                || !mc.min_z.is_finite()
+                || !mc.max_z.is_finite()
+            {
+                continue;
+            }
+            let x0 = collider_cell(mc.min_x - COLLIDER_GRID_PAD);
+            let x1 = collider_cell(mc.max_x + COLLIDER_GRID_PAD);
+            let z0 = collider_cell(mc.min_z - COLLIDER_GRID_PAD);
+            let z1 = collider_cell(mc.max_z + COLLIDER_GRID_PAD);
+            for cz in z0..=z1 {
+                for cx in x0..=x1 {
+                    mesh_cells.entry((cx, cz)).or_default().push(idx);
+                }
+            }
+        }
+        let mut box_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (idx, b) in box_colliders.iter().enumerate() {
+            let r = b.bounding_radius_xz.max(b.half_extents.length()) + COLLIDER_GRID_PAD;
+            if !r.is_finite() || !b.center.x.is_finite() || !b.center.z.is_finite() {
+                continue;
+            }
+            let x0 = collider_cell(b.center.x - r);
+            let x1 = collider_cell(b.center.x + r);
+            let z0 = collider_cell(b.center.z - r);
+            let z1 = collider_cell(b.center.z + r);
+            for cz in z0..=z1 {
+                for cx in x0..=x1 {
+                    box_cells.entry((cx, cz)).or_default().push(idx);
+                }
+            }
+        }
+        Self {
+            mesh_len: mesh_colliders.len(),
+            box_len: box_colliders.len(),
+            mesh_cells,
+            box_cells,
+            gate_meshes,
+        }
+    }
+
+    #[inline]
+    fn meshes_valid(&self, len: usize) -> bool {
+        len > 16 && len == self.mesh_len
+    }
+
+    #[inline]
+    fn boxes_valid(&self, len: usize) -> bool {
+        len > 16 && len == self.box_len
+    }
+}
+
+enum ColliderIdxIter<'a> {
+    All(std::ops::Range<usize>),
+    Single {
+        cell: &'a [usize],
+        extra: &'a [usize],
+        pos: usize,
+    },
+    Multi(std::vec::IntoIter<usize>),
+}
+
+impl Iterator for ColliderIdxIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::All(r) => r.next(),
+            Self::Single { cell, extra, pos } => {
+                let i = *pos;
+                if i < cell.len() {
+                    *pos = i + 1;
+                    Some(cell[i])
+                } else {
+                    let j = i - cell.len();
+                    if j < extra.len() {
+                        *pos = i + 1;
+                        Some(extra[j])
+                    } else {
+                        None
+                    }
+                }
+            }
+            Self::Multi(it) => it.next(),
+        }
+    }
+}
+
 #[cfg_attr(test, derive(Clone))]
 pub struct SimWorld {
     entity_audio: surfaces::EntityAudio,
@@ -467,6 +595,7 @@ pub struct SimWorld {
     bsp_breakaways: Vec<bool>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
+    collider_grid: ColliderSpatialGrid,
     pub level_name: String,
     pub description: String,
     pub terrain: MrmTerrain,
@@ -1336,6 +1465,7 @@ impl SimWorld {
             }
         }
 
+        let collider_grid = ColliderSpatialGrid::build(&mesh_colliders, &box_colliders, &gates);
         Self {
             prop_audio,
             probe_excluded,
@@ -1344,6 +1474,7 @@ impl SimWorld {
             entity_audio,
             texture_materials,
             road_tiles,
+            collider_grid,
             level_name: level_str,
             description: msa.world.mission_description.clone(),
             terrain,
@@ -1411,6 +1542,119 @@ impl SimWorld {
         })
     }
 
+    #[inline]
+    fn mesh_indices_aabb(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> ColliderIdxIter<'_> {
+        let len = self.mesh_colliders.len();
+        if !self.collider_grid.meshes_valid(len) {
+            return ColliderIdxIter::All(0..len);
+        }
+        let x0 = collider_cell(min_x);
+        let x1 = collider_cell(max_x);
+        let z0 = collider_cell(min_z);
+        let z1 = collider_cell(max_z);
+        if x0 == x1 && z0 == z1 {
+            let cell = self
+                .collider_grid
+                .mesh_cells
+                .get(&(x0, z0))
+                .map_or(&[][..], Vec::as_slice);
+            return ColliderIdxIter::Single {
+                cell,
+                extra: &self.collider_grid.gate_meshes,
+                pos: 0,
+            };
+        }
+        let mut idxs = Vec::with_capacity(16);
+        for cz in z0..=z1 {
+            for cx in x0..=x1 {
+                if let Some(cell) = self.collider_grid.mesh_cells.get(&(cx, cz)) {
+                    idxs.extend_from_slice(cell);
+                }
+            }
+        }
+        idxs.extend_from_slice(&self.collider_grid.gate_meshes);
+        idxs.sort_unstable();
+        idxs.dedup();
+        ColliderIdxIter::Multi(idxs.into_iter())
+    }
+
+    #[inline]
+    fn box_indices_aabb(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> ColliderIdxIter<'_> {
+        let len = self.box_colliders.len();
+        if !self.collider_grid.boxes_valid(len) {
+            return ColliderIdxIter::All(0..len);
+        }
+        let x0 = collider_cell(min_x);
+        let x1 = collider_cell(max_x);
+        let z0 = collider_cell(min_z);
+        let z1 = collider_cell(max_z);
+        if x0 == x1 && z0 == z1 {
+            let cell = self
+                .collider_grid
+                .box_cells
+                .get(&(x0, z0))
+                .map_or(&[][..], Vec::as_slice);
+            return ColliderIdxIter::Single {
+                cell,
+                extra: &[],
+                pos: 0,
+            };
+        }
+        let mut idxs = Vec::with_capacity(16);
+        for cz in z0..=z1 {
+            for cx in x0..=x1 {
+                if let Some(cell) = self.collider_grid.box_cells.get(&(cx, cz)) {
+                    idxs.extend_from_slice(cell);
+                }
+            }
+        }
+        idxs.sort_unstable();
+        idxs.dedup();
+        ColliderIdxIter::Multi(idxs.into_iter())
+    }
+
+    #[inline]
+    fn meshes_at_point(&self, x: f32, z: f32) -> impl Iterator<Item = &MeshCollider> {
+        self.mesh_indices_aabb(x, x, z, z)
+            .map(|i| &self.mesh_colliders[i])
+    }
+
+    #[inline]
+    fn meshes_in_aabb(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> impl Iterator<Item = &MeshCollider> {
+        self.mesh_indices_aabb(min_x, max_x, min_z, max_z)
+            .map(|i| &self.mesh_colliders[i])
+    }
+
+    #[inline]
+    fn boxes_in_aabb(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> impl Iterator<Item = &SolidBoxCollider> {
+        self.box_indices_aabb(min_x, max_x, min_z, max_z)
+            .map(|i| &self.box_colliders[i])
+    }
+
     pub fn sample_ground(&self, pos: Vec3) -> GroundContact {
         // 0x100e1697: support segment starts 1.50 m above the actual probe.
         self.sample_ground_below(pos, pos.y + 1.50)
@@ -1432,7 +1676,7 @@ impl SimWorld {
         let (mut contact, surface) = self.ground_in(
             full_droop_probe,
             full_droop_probe.y + 1.50,
-            self.mesh_colliders.iter(),
+            self.meshes_at_point(full_droop_probe.x, full_droop_probe.z),
         );
         if top.y > full_droop_probe.y
             && let Some(hit) = self.box_cap_hit(top, full_droop_probe)
@@ -1452,7 +1696,7 @@ impl SimWorld {
         const SEAM_PAD: f32 = 0.04;
         let mut best_y = f32::NEG_INFINITY;
         let mut best_n = Vec3::Y;
-        for mc in &self.mesh_colliders {
+        for mc in self.meshes_at_point(pos.x, pos.z) {
             if !mc.active
                 || !mc.is_support
                 || mc.floor_tris.is_empty()
@@ -1486,7 +1730,7 @@ impl SimWorld {
     }
 
     pub(crate) fn sample_ground_below(&self, pos: Vec3, max_step_up: f32) -> GroundContact {
-        self.ground_in(pos, max_step_up, self.mesh_colliders.iter())
+        self.ground_in(pos, max_step_up, self.meshes_at_point(pos.x, pos.z))
             .0
     }
 
@@ -1639,7 +1883,15 @@ impl SimWorld {
         let mut earliest = f32::INFINITY;
         let mut hit = None;
         let reach = (to - from).xz().length();
-        for col in self.solid_boxes() {
+        let lo_x = from.x.min(to.x);
+        let hi_x = from.x.max(to.x);
+        let lo_z = from.z.min(to.z);
+        let hi_z = from.z.max(to.z);
+        let boxes = self
+            .boxes_in_aabb(lo_x, hi_x, lo_z, hi_z)
+            .chain(self.breakable_boxes.values().flatten())
+            .chain(self.bunker_colliders.values());
+        for col in boxes {
             if (from - col.center).xz().length_squared() > (col.bounding_radius_xz + reach).powi(2)
             {
                 continue;
@@ -2054,7 +2306,7 @@ impl SimWorld {
                 1.0
             }
         });
-        for mc in &self.mesh_colliders {
+        for mc in self.meshes_in_aabb(lo.x, hi.x, lo.z, hi.z) {
             if !mc.active
                 || mc.is_support
                 || mc.floor_tris.is_empty()
@@ -2114,7 +2366,7 @@ impl SimWorld {
         let mut earliest = first.map_or(1.0, |hit| {
             1.0 + hit.push_out.dot(hit.normal) / (to - from).dot(hit.normal)
         });
-        for mc in &self.mesh_colliders {
+        for mc in self.meshes_in_aabb(lo.x, hi.x, lo.z, hi.z) {
             if !mc.active
                 || lo.x > mc.max_x
                 || hi.x < mc.min_x
@@ -2167,8 +2419,12 @@ impl SimWorld {
         half_height: f32,
     ) -> Option<(CollisionHit, Option<u32>)> {
         let boxes = self
-            .box_colliders
-            .iter()
+            .boxes_in_aabb(
+                pos.x - radius,
+                pos.x + radius,
+                pos.z - radius,
+                pos.z + radius,
+            )
             .map(|b| (b, None))
             .chain(
                 self.breakable_boxes
@@ -2176,7 +2432,18 @@ impl SimWorld {
                     .flat_map(|(&id, boxes)| boxes.iter().map(move |b| (b, Some(id)))),
             )
             .chain(self.bunker_colliders.values().map(|b| (b, None)));
-        Self::horizontal_in(pos, radius, half_height, self.mesh_colliders.iter(), boxes)
+        Self::horizontal_in(
+            pos,
+            radius,
+            half_height,
+            self.meshes_in_aabb(
+                pos.x - radius,
+                pos.x + radius,
+                pos.z - radius,
+                pos.z + radius,
+            ),
+            boxes,
+        )
     }
 
     // The swept leaves already have time-dependent support planes.
@@ -2187,14 +2454,31 @@ impl SimWorld {
         radius: f32,
         half_height: f32,
     ) -> Option<CollisionHit> {
-        Self::horizontal_in(
-            pos,
-            radius,
-            half_height,
-            self.fixed_meshes(),
-            self.solid_boxes().map(|b| (b, None)),
-        )
-        .map(|(hit, _)| hit)
+        let boxes = self
+            .boxes_in_aabb(
+                pos.x - radius,
+                pos.x + radius,
+                pos.z - radius,
+                pos.z + radius,
+            )
+            .chain(self.breakable_boxes.values().flatten())
+            .chain(self.bunker_colliders.values())
+            .map(|b| (b, None));
+        let fixed_meshes = self
+            .mesh_indices_aabb(
+                pos.x - radius,
+                pos.x + radius,
+                pos.z - radius,
+                pos.z + radius,
+            )
+            .filter_map(|i| {
+                let mesh = &self.mesh_colliders[i];
+                let moving = self.wall_sweeps.get(&i).is_some_and(|s| {
+                    s.activation == mesh.activation && s.prop == mesh.prop_id && !s.edges.is_empty()
+                });
+                (!moving).then_some(mesh)
+            });
+        Self::horizontal_in(pos, radius, half_height, fixed_meshes, boxes).map(|(hit, _)| hit)
     }
 
     fn fixed_meshes(&self) -> impl Iterator<Item = &MeshCollider> {
@@ -3202,4 +3486,59 @@ fn wave129_probe_edges() {
     assert_eq!(world.probe_fraction(a, b), Some(11. / 14.));
     world.terrain.tiles[0].heights.fill(0);
     assert_eq!(world.probe_fraction(a, b), None);
+}
+
+#[test]
+fn wave225_collider_spatial_grid_matches_linear_scan_on_vegas() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+    if !dir.is_dir() {
+        return;
+    }
+    let vfs = i82_vfs::LocalDirProvider::open(&dir).expect("open i82 dir");
+    let msa_bytes = vfs.read_bytes("t01.msa").expect("t01.msa");
+    let msa = i82_formats::ascii::parse_msa(&i82_formats::ascii::decode_i82_text(&msa_bytes))
+        .expect("parse t01");
+    let mrm_bytes = vfs.read_bytes(&msa.terrain_file).expect("t01 mrm");
+    let mrm = MrmTerrain::parse(&mrm_bytes).expect("parse mrm");
+    let grid_world = SimWorld::from_arena("t01.msa", &msa, mrm, &vfs);
+    assert!(
+        grid_world
+            .collider_grid
+            .meshes_valid(grid_world.mesh_colliders.len())
+    );
+
+    let mut linear_world = grid_world.clone();
+    linear_world.collider_grid.mesh_len = 0;
+    linear_world.collider_grid.box_len = 0;
+
+    let mut probes = Vec::new();
+    for sp in &grid_world.spawn_points {
+        probes.push(sp.position);
+        probes.push(sp.position + Vec3::new(3.5, 0.2, -2.5));
+    }
+    for mc in grid_world.mesh_colliders.iter().take(80) {
+        probes.push(Vec3::new(
+            0.5 * (mc.min_x + mc.max_x),
+            mc.max_y + 0.5,
+            0.5 * (mc.min_z + mc.max_z),
+        ));
+    }
+    for p in probes {
+        let g1 = grid_world.sample_ground(p);
+        let g2 = linear_world.sample_ground(p);
+        assert_eq!(
+            g1.height.to_bits(),
+            g2.height.to_bits(),
+            "ground height mismatch at {p:?}"
+        );
+        assert_eq!(g1.on_driveable_prop, g2.on_driveable_prop);
+
+        let w1 = grid_world.vehicle_wall_hit(p, 2.2, 0.8);
+        let w2 = linear_world.vehicle_wall_hit(p, 2.2, 0.8);
+        assert_eq!(
+            w1.map(|(h, id)| (h.push_out.to_array().map(f32::to_bits), id)),
+            w2.map(|(h, id)| (h.push_out.to_array().map(f32::to_bits), id)),
+            "wall hit mismatch at {p:?}"
+        );
+    }
 }

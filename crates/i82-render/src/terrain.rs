@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -1031,6 +1032,14 @@ pub(crate) fn spawn_terrain_with_baker(
     if let Some(grid) = &smooth {
         grid.prepare_mesh_heap();
     }
+    let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
+    let terrain_vis_end =
+        fog_max.max(clip_plane) * if cfg.realism.aerial_haze { 1.45 } else { 1.05 } + 220.0;
+    let terrain_vis = VisibilityRange {
+        start_margin: 0.0..0.0,
+        end_margin: terrain_vis_end..terrain_vis_end,
+        use_aabb: true,
+    };
     let mut tz = 0;
     while tz < GRID_TILES {
         let mut tx = 0;
@@ -1051,6 +1060,7 @@ pub(crate) fn spawn_terrain_with_baker(
                     Mesh3d(mesh_handle),
                     MeshMaterial3d(mat_handle),
                     Transform::IDENTITY,
+                    terrain_vis.clone(),
                     ChildOf(parent),
                 ));
             };

@@ -156,7 +156,7 @@ use i82_render::model::{
     composite_cockpit_windshield, resolve_sbx_bytes, sample_sbx_clip, sample_sbx_clip_clamped,
     sample_uv_offsets, sample_vehicle_handgun, sbx_clip_duration, spawn_sbx_animated_rig,
     spawn_sbx_damage_shards, spawn_sbx_model, spawn_vehicle, spawn_vehicle_chunks,
-    spawn_vehicle_pov_handgun, spawn_vehicle_with_lod, spawn_vehicle_with_opts,
+    spawn_vehicle_pov_handgun, spawn_vehicle_with_cockpit_opt, spawn_vehicle_with_lod,
     update_cockpit_gauge_mesh,
 };
 use i82_render::realism::{
@@ -1734,7 +1734,9 @@ impl ActiveSim {
 
     pub fn interpolated_vehicle_pose(&self, vehicle_id: u32, pos: Vec3, rot: Quat) -> (Vec3, Quat) {
         let alpha = self.interp_alpha();
-        if let Some(&(prev_pos, prev_rot)) = self.prev_vehicle_poses.get(&vehicle_id) {
+        if let Some(&(prev_pos, prev_rot)) = self.prev_vehicle_poses.get(&vehicle_id)
+            && prev_pos.distance_squared(pos) <= 25.0
+        {
             (prev_pos.lerp(pos, alpha), prev_rot.slerp(rot, alpha))
         } else {
             (pos, rot)
@@ -2479,6 +2481,7 @@ pub struct SimVehicleVisual {
     pub paint_loaded: bool,
     pub weapon_sig: String,
     pub rendered_destroyed: bool,
+    pub has_cockpit: bool,
 }
 
 fn paint_override_ready_in_vfs(paint_override: Option<&str>, vfs: &dyn VfsProvider) -> bool {
@@ -3174,6 +3177,7 @@ pub fn spawn_sim_vehicle_mesh(
     cdf_override: Option<&str>,
     paint_override: Option<&str>,
     active_weapons: &[(String, String)],
+    include_cockpit: bool,
     pos: Vec3,
     rot: Quat,
     destroyed: bool,
@@ -3217,7 +3221,7 @@ pub fn spawn_sim_vehicle_mesh(
     } else {
         ModelLod::Lod1
     };
-    let entity = spawn_vehicle_with_opts(
+    let entity = spawn_vehicle_with_cockpit_opt(
         commands,
         Some(parent),
         tf,
@@ -3226,6 +3230,7 @@ pub fn spawn_sim_vehicle_mesh(
         lod,
         paint_override,
         active_weapons,
+        include_cockpit,
         vfs,
         textures,
         meshes,
@@ -3246,6 +3251,7 @@ pub fn spawn_sim_vehicle_mesh(
         paint_loaded: paint_override_ready_in_vfs(paint_override, vfs),
         weapon_sig,
         rendered_destroyed: destroyed,
+        has_cockpit: include_cockpit && !destroyed,
     });
     Some(entity)
 }
@@ -3550,6 +3556,7 @@ pub fn spawn_playable_arena(
         SimSession::from_arena_with_mode(&msa_name, &msa, mrm, vfs, None, game_mode, bots_enabled);
 
     let mut textures = TextureCache::for_arena(render_cfg, msa.world.weather);
+    let initial_player_vid = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
     for (vi, veh) in sim.vehicles.iter().enumerate() {
         let wlist: Vec<(String, String)> = sim
             .vehicle_weapons
@@ -3570,6 +3577,7 @@ pub fn spawn_playable_arena(
             Some(&veh.spec.cdf_file),
             veh.spec.paint_override.as_deref(),
             &wlist,
+            Some(veh.id) == initial_player_vid,
             veh.position,
             veh.rotation,
             veh.destroyed,
@@ -4949,10 +4957,11 @@ pub fn step_simulation_system(
     let cam_skip_pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
     let prev_mode = sim_res.session.player_control;
     let prev_locked = sim_res.session.target_lock.locked;
-    // Wave 220: cap WebAssembly fixed-step accumulator to 3 ticks (0.0375s) so 12-car arenas
-    // like t01 never enter an 8-tick/frame CPU spiral of death on single-threaded WebGL2.
+    // Cap WebAssembly fixed-step accumulator to 6 ticks (0.075s = 13.3 FPS floor) so normal
+    // 15–60 FPS WebGL2 frames never truncate real elapsed time or stall sub-tick interpolation,
+    // while still preventing runaway catch-up spirals after tab switches or GC pauses.
     let max_accum = if cfg!(target_arch = "wasm32") {
-        FIXED_DT * 3.0 + 0.0005
+        FIXED_DT * 6.0
     } else {
         0.1
     };
@@ -7734,12 +7743,16 @@ pub fn sync_sim_visuals_system(
                     v.spec.paint_override.as_deref(),
                     vfs.provider.as_ref(),
                 );
+            let needs_player_cockpit = !v.destroyed
+                && matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id)
+                && !vis.has_cockpit;
             if vis.rendered_destroyed != v.destroyed
                 || !vis.vdf_file.eq_ignore_ascii_case(&v.spec.vdf_file)
                 || !vis.cdf_file.eq_ignore_ascii_case(&v.spec.cdf_file)
                 || vis.paint_override != v.spec.paint_override
                 || paint_now_ready
                 || vis.weapon_sig != wsig
+                || needs_player_cockpit
             {
                 let just_exploded = !vis.rendered_destroyed && v.destroyed;
                 respawn_mesh.push((entity, vi, just_exploded));
@@ -7814,6 +7827,8 @@ pub fn sync_sim_visuals_system(
                         .collect()
                 })
                 .unwrap_or_default();
+            let is_player_veh =
+                matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id);
             let _ = spawn_sim_vehicle_mesh(
                 &mut commands,
                 sim_res.arena_root,
@@ -7823,6 +7838,7 @@ pub fn sync_sim_visuals_system(
                 Some(&v.spec.cdf_file),
                 v.spec.paint_override.as_deref(),
                 &wlist,
+                is_player_veh,
                 v.position,
                 v.rotation,
                 v.destroyed,
@@ -7845,6 +7861,8 @@ pub fn sync_sim_visuals_system(
                         .collect()
                 })
                 .unwrap_or_default();
+            let is_player_veh =
+                matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id);
             let _ = spawn_sim_vehicle_mesh(
                 &mut commands,
                 sim_res.arena_root,
@@ -7854,6 +7872,7 @@ pub fn sync_sim_visuals_system(
                 Some(&v.spec.cdf_file),
                 v.spec.paint_override.as_deref(),
                 &wlist,
+                is_player_veh,
                 v.position,
                 v.rotation,
                 v.destroyed,
@@ -11772,7 +11791,7 @@ pub fn camera_controller_system(
     if let Some(ref mut sim_res) = active_sim
         && sim_res.cam_mode != CameraMode::FreeCam
     {
-        let dt = time.delta_secs().min(0.05);
+        let dt = time.delta_secs().min(0.1);
         if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let v = &sim_res.session.vehicles[pidx];
             let (_, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
@@ -11781,25 +11800,27 @@ pub fn camera_controller_system(
             let dyaw = (target_yaw - sim_res.chase_yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
-            let alpha_yaw = (dt / 0.25).clamp(0.0, 1.0);
+            // Frame-rate independent exponential yaw/pitch damping (matches retail 0x100c2de6).
+            let alpha_yaw = 1.0 - (-dt / 0.25).exp();
             sim_res.chase_yaw += dyaw * alpha_yaw;
 
             let target_pitch = 0.174_532_92_f32;
-            let alpha_pitch = (dt / 0.30).clamp(0.0, 1.0);
+            let alpha_pitch = 1.0 - (-dt / 0.30).exp();
             sim_res.chase_pitch += (target_pitch - sim_res.chase_pitch) * alpha_pitch;
         }
 
         let (desired_pos, look_target) = chase_camera_pose_from_sim(sim_res);
-        if matches!(sim_res.cam_mode, CameraMode::Hood | CameraMode::Interior) {
+        // Lock camera translation directly to the interpolated vehicle pivot (matching retail
+        // 0x100c2de6). Exponentially lagging world-space camera translation behind a moving car
+        // creates a speed- and dt-dependent rubber-band gap that jerks the vehicle up/down and
+        // fore/aft whenever browser frame times vary.
+        let desired_tf = Transform::from_translation(desired_pos).looking_at(look_target, Vec3::Y);
+        if sim_res.cam_mode == CameraMode::Target {
             tf.translation = desired_pos;
-            *tf = Transform::from_translation(desired_pos).looking_at(look_target, Vec3::Y);
+            let rot_smooth = 1.0 - (-18.0 * dt).exp();
+            tf.rotation = tf.rotation.slerp(desired_tf.rotation, rot_smooth);
         } else {
-            let pos_smooth = 1.0 - (-18.0 * dt).exp();
-            tf.translation = tf.translation.lerp(desired_pos, pos_smooth);
-            let look_tf =
-                Transform::from_translation(tf.translation).looking_at(look_target, Vec3::Y);
-            let rot_smooth = 1.0 - (-20.0 * dt).exp();
-            tf.rotation = tf.rotation.slerp(look_tf.rotation, rot_smooth);
+            *tf = desired_tf;
         }
         let (yaw, pitch, _) = tf.rotation.to_euler(EulerRot::YXZ);
         cam.yaw = yaw;

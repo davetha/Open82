@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::realism::RealismOptions;
 use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
-use i82_sim::CustomBotConfig;
 
-use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -462,6 +462,8 @@ pub struct ShellState {
     pub ingame_chat_open: bool,
     pub chat_input: String,
     pub cheat_input: String,
+    pub live_cheat_buf: String,
+    pub live_cheat_last_key_sec: f32,
     pub focused_field: Option<TextFieldId>,
     pub open_dropdown: Option<DropdownId>,
     pub dropdown_page: usize,
@@ -564,6 +566,8 @@ impl ShellState {
             ingame_chat_open: false,
             chat_input: String::new(),
             cheat_input: String::new(),
+            live_cheat_buf: String::new(),
+            live_cheat_last_key_sec: 0.0,
             focused_field: None,
             open_dropdown: None,
             dropdown_page: 0,
