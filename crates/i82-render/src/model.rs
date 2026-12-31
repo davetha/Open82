@@ -1255,34 +1255,238 @@ fn flare_color(color: Color, textures: &TextureCache) -> Color {
     }
 }
 
-/// Shared GPU asset prototype for a single submesh of a static world `.sbx` prop (Wave 221).
+/// Shared asset prototype for a single submesh of a static world `.sbx` prop (Wave 221–222).
 #[derive(Clone)]
 pub struct CachedSbxSubmesh {
-    pub mesh: Handle<Mesh>,
+    pub mesh: Option<Handle<Mesh>>,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
+    pub colors: Vec<[f32; 4]>,
     pub material: Handle<StandardMaterial>,
-    pub node_tf: Transform,
+    pub has_depth: bool,
     pub uv_anim: Option<Vec<(f32, Vec2)>>,
 }
 
+struct WorldBatchBucket {
+    material: Handle<StandardMaterial>,
+    has_depth: bool,
+    uv_anim: Option<Vec<(f32, Vec2)>>,
+    entries: Vec<(Transform, (String, bool), usize)>,
+}
+
 /// Per-arena cache sharing immutable GPU `Handle<Mesh>`, `Handle<StandardMaterial>`, and
-/// composited Vegas facade lightmap `Handle<Image>` pairs across repeated static `.sbx` props
-/// (merging static child nodes per material to slash Vegas/WebGL2 draw calls, VRAM, and spawn time).
+/// composited Vegas facade lightmap `Handle<Image>` pairs across repeated static `.sbx` props,
+/// plus adaptive 256m spatial-chunk batching (merging only buckets with >=2 instances so
+/// singletons reuse shared prototype meshes with zero extra VRAM) (Wave 221–222).
 type StaticMatKey = (Option<String>, u32, [u32; 3], bool);
 type StaticNodeFaces<'a> = Vec<(Mat4, &'a SbxMesh, Vec<&'a SbxFace>)>;
+type WorldBatchKey = (i32, i32, AssetId<StandardMaterial>);
 
 #[derive(Default)]
 pub struct StaticSbxPrototypeCache {
     prototypes: std::collections::HashMap<(String, bool), Vec<CachedSbxSubmesh>>,
     vegas_lightmaps: std::collections::HashMap<String, (Handle<Image>, Handle<Image>)>,
     shared_materials: std::collections::HashMap<StaticMatKey, (Handle<StandardMaterial>, bool)>,
+    world_batches: std::collections::HashMap<WorldBatchKey, WorldBatchBucket>,
+    uv_anim_spawned: std::collections::HashSet<AssetId<StandardMaterial>>,
 }
 
-/// Builds a single GPU `Mesh` merging all static SBX child nodes that use the same `material_index`
-/// by baking each node's `world_transform` into vertex positions and normals (Wave 221).
-fn build_merged_static_submesh(
+impl StaticSbxPrototypeCache {
+    /// Flushes all accumulated 256m spatial-chunk static scenery buckets:
+    /// - Single-instance buckets reuse the shared prototype `Handle<Mesh>` directly (zero extra VRAM).
+    /// - Multi-instance buckets (`>= 2`) merge all transforms into one GPU `Mesh` + one draw call.
+    pub fn flush_world_batches(
+        &mut self,
+        commands: &mut Commands,
+        root: Entity,
+        meshes: &mut Assets<Mesh>,
+        hardware_raytracing: bool,
+    ) -> usize {
+        let mut spawned = 0usize;
+        let drained: Vec<WorldBatchBucket> = self.world_batches.drain().map(|(_, b)| b).collect();
+        if drained.is_empty() {
+            return 0;
+        }
+        let batch_root = commands
+            .spawn((Transform::IDENTITY, Visibility::default(), ChildOf(root)))
+            .id();
+        for bucket in drained {
+            if bucket.entries.is_empty() {
+                continue;
+            }
+            let mat_id = bucket.material.id();
+            if bucket.entries.len() == 1 {
+                let (tf, proto_key, part_idx) = &bucket.entries[0];
+                if let Some(parts) = self.prototypes.get_mut(proto_key)
+                    && let Some(part) = parts.get_mut(*part_idx)
+                {
+                    let mesh_h = part
+                        .mesh
+                        .get_or_insert_with(|| {
+                            let m = build_bevy_mesh_from_buffers(
+                                part.positions.clone(),
+                                part.normals.clone(),
+                                part.uvs.clone(),
+                                part.tangents.clone(),
+                                part.colors.clone(),
+                                part.has_depth,
+                                hardware_raytracing,
+                            );
+                            meshes.add(m)
+                        })
+                        .clone();
+                    let mut ent = commands.spawn((
+                        Mesh3d(mesh_h),
+                        MeshMaterial3d(bucket.material.clone()),
+                        *tf,
+                        ChildOf(batch_root),
+                    ));
+                    if let Some(offsets) = bucket.uv_anim
+                        && self.uv_anim_spawned.insert(mat_id)
+                    {
+                        ent.insert(SbxUvAnim {
+                            offsets,
+                            material_handle: bucket.material,
+                        });
+                    }
+                    spawned += 1;
+                }
+                continue;
+            }
+
+            let mut positions: Vec<[f32; 3]> = Vec::new();
+            let mut normals: Vec<[f32; 3]> = Vec::new();
+            let mut uvs: Vec<[f32; 2]> = Vec::new();
+            let mut tangents: Vec<[f32; 4]> = Vec::new();
+            let mut colors: Vec<[f32; 4]> = Vec::new();
+            let mut any_colors = false;
+
+            for (tf, proto_key, part_idx) in &bucket.entries {
+                let Some(part) = self
+                    .prototypes
+                    .get(proto_key)
+                    .and_then(|ps| ps.get(*part_idx))
+                else {
+                    continue;
+                };
+                let world_mat = tf.to_matrix();
+                let m3 = Mat3::from_mat4(world_mat);
+                let det = m3.determinant();
+                let norm_mat = if det.abs() > 1e-8 {
+                    m3.inverse().transpose()
+                } else {
+                    Mat3::IDENTITY
+                };
+                let flip_w = if det < 0.0 { -1.0f32 } else { 1.0f32 };
+                let prev_verts = positions.len();
+                let part_has_colors = !part.colors.is_empty();
+                if part_has_colors && !any_colors {
+                    any_colors = true;
+                    colors.resize(prev_verts, [1.0, 1.0, 1.0, 1.0]);
+                }
+                positions.reserve(part.positions.len());
+                normals.reserve(part.normals.len());
+                uvs.extend_from_slice(&part.uvs);
+                tangents.reserve(part.tangents.len());
+                for &p in &part.positions {
+                    positions.push(world_mat.transform_point3(Vec3::from_array(p)).to_array());
+                }
+                for &n in &part.normals {
+                    normals.push(
+                        (norm_mat * Vec3::from_array(n))
+                            .normalize_or(Vec3::Y)
+                            .to_array(),
+                    );
+                }
+                for &t in &part.tangents {
+                    let tv = (norm_mat * Vec3::new(t[0], t[1], t[2])).normalize_or(Vec3::X);
+                    tangents.push([tv.x, tv.y, tv.z, t[3] * flip_w]);
+                }
+                if any_colors {
+                    if part_has_colors {
+                        colors.extend_from_slice(&part.colors);
+                    } else {
+                        colors.resize(positions.len(), [1.0, 1.0, 1.0, 1.0]);
+                    }
+                }
+            }
+            if positions.len() < 3 {
+                continue;
+            }
+            let bevy_mesh = build_bevy_mesh_from_buffers(
+                positions,
+                normals,
+                uvs,
+                tangents,
+                if any_colors { colors } else { Vec::new() },
+                bucket.has_depth,
+                hardware_raytracing,
+            );
+            let mut ent = commands.spawn((
+                Mesh3d(meshes.add(bevy_mesh)),
+                MeshMaterial3d(bucket.material.clone()),
+                Transform::IDENTITY,
+                ChildOf(batch_root),
+            ));
+            if let Some(offsets) = bucket.uv_anim
+                && self.uv_anim_spawned.insert(mat_id)
+            {
+                ent.insert(SbxUvAnim {
+                    offsets,
+                    material_handle: bucket.material,
+                });
+            }
+            spawned += 1;
+        }
+        spawned
+    }
+}
+
+struct MergedStaticBuffers {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    tangents: Vec<[f32; 4]>,
+    colors: Vec<[f32; 4]>,
+}
+
+fn build_bevy_mesh_from_buffers(
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    tangents: Vec<[f32; 4]>,
+    colors: Vec<[f32; 4]>,
+    has_depth: bool,
+    hardware_raytracing: bool,
+) -> Mesh {
+    let indices: Vec<u32> = (0..positions.len() as u32).collect();
+    let mut out = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
+    .with_inserted_indices(Indices::U32(indices));
+
+    if !colors.is_empty() && colors.len() == out.count_vertices() {
+        out.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
+    let mut out = prepare_mesh_for_rt(out, hardware_raytracing);
+    if has_depth {
+        flip_tangent_handedness(&mut out);
+    }
+    out
+}
+
+/// Builds merged CPU vertex buffers combining all static SBX child nodes sharing a `material_index`
+/// by baking each node's `world_transform` into vertex positions and normals (Wave 221–222).
+fn build_merged_static_buffers(
     node_faces: &[(Mat4, &SbxMesh, Vec<&SbxFace>)],
-    usage: RenderAssetUsages,
-) -> Option<Mesh> {
+) -> Option<MergedStaticBuffers> {
     let total_faces: usize = node_faces.iter().map(|(_, _, f)| f.len()).sum();
     if total_faces == 0 {
         return None;
@@ -1408,18 +1612,13 @@ fn build_merged_static_submesh(
         }
     }
 
-    let indices: Vec<u32> = (0..positions.len() as u32).collect();
-    let mut out = Mesh::new(PrimitiveTopology::TriangleList, usage)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
-        .with_inserted_indices(Indices::U32(indices));
-
-    if any_colors && colors.len() == out.count_vertices() {
-        out.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    }
-    Some(out)
+    Some(MergedStaticBuffers {
+        positions,
+        normals,
+        uvs,
+        tangents,
+        colors: if any_colors { colors } else { Vec::new() },
+    })
 }
 
 fn sbx_has_vehicle_or_cockpit_nodes(model: &SbxModel) -> bool {
@@ -1452,9 +1651,10 @@ fn sbx_has_vehicle_or_cockpit_nodes(model: &SbxModel) -> bool {
     })
 }
 
-/// Spawns a static `ModelLod::Lod1` world `.sbx` prop using `StaticSbxPrototypeCache` so
-/// repeated props (Vegas casinos, streetlamps, traffic lights, barriers, cacti, fences)
-/// share identical GPU `Mesh`, `StandardMaterial`, and Vegas facade lightmap `Image` handles.
+/// Spawns a static `ModelLod::Lod1` world `.sbx` prop using `StaticSbxPrototypeCache`.
+/// When `allow_world_batch` is `true`, non-breakable unnamed static scenery is accumulated into
+/// 128m spatial-chunk batches by material (`flush_world_batches`) instead of spawning individual
+/// per-prop draw calls (Wave 222).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_static_sbx_cached(
     commands: &mut Commands,
@@ -1463,13 +1663,14 @@ pub fn spawn_static_sbx_cached(
     geom_key: &str,
     model: &SbxModel,
     is_window: bool,
+    allow_world_batch: bool,
     vfs: &dyn VfsProvider,
     textures: &mut TextureCache,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     cache: &mut StaticSbxPrototypeCache,
-) -> RenderResult<Entity> {
+) -> RenderResult<Option<Entity>> {
     if sbx_has_vehicle_or_cockpit_nodes(model) {
         return spawn_sbx_model_opts(
             commands,
@@ -1484,19 +1685,12 @@ pub fn spawn_static_sbx_cached(
             meshes,
             materials,
             images,
-        );
+        )
+        .map(Some);
     }
 
-    let root = match parent {
-        Some(p) => commands
-            .spawn((transform, Visibility::default(), ChildOf(p)))
-            .id(),
-        None => commands.spawn((transform, Visibility::default())).id(),
-    };
-
     let cache_key = (geom_key.to_ascii_lowercase(), is_window);
-    let is_first_instance = !cache.prototypes.contains_key(&cache_key);
-    if is_first_instance {
+    if !cache.prototypes.contains_key(&cache_key) {
         let mut mat_handles: Vec<Handle<StandardMaterial>> =
             Vec::with_capacity(model.materials.len());
         let mut mat_has_depth: Vec<bool> = Vec::with_capacity(model.materials.len());
@@ -1745,45 +1939,90 @@ pub fn spawn_static_sbx_cached(
 
         let mut parts: Vec<CachedSbxSubmesh> = Vec::with_capacity(merged_by_mat.len());
         for (mat_idx, node_faces) in merged_by_mat {
-            let Some(bevy_mesh) =
-                build_merged_static_submesh(&node_faces, RenderAssetUsages::RENDER_WORLD)
-            else {
+            let Some(bufs) = build_merged_static_buffers(&node_faces) else {
                 continue;
             };
             let mat_handle = mat_handles
                 .get(mat_idx as usize)
                 .cloned()
                 .unwrap_or_else(|| fallback_mat.clone());
-            let mut bevy_mesh = prepare_mesh_for_rt(bevy_mesh, textures.hardware_raytracing);
-            if mat_has_depth
+            let has_depth = mat_has_depth
                 .get(mat_idx as usize)
                 .copied()
-                .unwrap_or(false)
-            {
-                flip_tangent_handedness(&mut bevy_mesh);
-            }
+                .unwrap_or(false);
             let uv_anim = mat_uv.get_mut(mat_idx as usize).and_then(Option::take);
             parts.push(CachedSbxSubmesh {
-                mesh: meshes.add(bevy_mesh),
+                mesh: None,
+                positions: bufs.positions,
+                normals: bufs.normals,
+                uvs: bufs.uvs,
+                tangents: bufs.tangents,
+                colors: bufs.colors,
                 material: mat_handle,
-                node_tf: Transform::IDENTITY,
+                has_depth,
                 uv_anim,
             });
         }
         cache.prototypes.insert(cache_key.clone(), parts);
     }
 
-    if let Some(parts) = cache.prototypes.get(&cache_key) {
-        for part in parts {
+    if allow_world_batch {
+        const CHUNK_SIZE: f32 = 256.0;
+        let cx = (transform.translation.x / CHUNK_SIZE).floor() as i32;
+        let cz = (transform.translation.z / CHUNK_SIZE).floor() as i32;
+        if let Some(parts) = cache.prototypes.get(&cache_key) {
+            for (part_idx, part) in parts.iter().enumerate() {
+                let bkey = (cx, cz, part.material.id());
+                let bucket = cache
+                    .world_batches
+                    .entry(bkey)
+                    .or_insert_with(|| WorldBatchBucket {
+                        material: part.material.clone(),
+                        has_depth: part.has_depth,
+                        uv_anim: part.uv_anim.clone(),
+                        entries: Vec::new(),
+                    });
+                bucket
+                    .entries
+                    .push((transform, cache_key.clone(), part_idx));
+            }
+        }
+        return Ok(None);
+    }
+
+    let root = match parent {
+        Some(p) => commands
+            .spawn((transform, Visibility::default(), ChildOf(p)))
+            .id(),
+        None => commands.spawn((transform, Visibility::default())).id(),
+    };
+
+    if let Some(parts) = cache.prototypes.get_mut(&cache_key) {
+        for part in parts.iter_mut() {
+            let mesh_h = part
+                .mesh
+                .get_or_insert_with(|| {
+                    let m = build_bevy_mesh_from_buffers(
+                        part.positions.clone(),
+                        part.normals.clone(),
+                        part.uvs.clone(),
+                        part.tangents.clone(),
+                        part.colors.clone(),
+                        part.has_depth,
+                        textures.hardware_raytracing,
+                    );
+                    meshes.add(m)
+                })
+                .clone();
             let mut submesh = commands.spawn((
-                Mesh3d(part.mesh.clone()),
+                Mesh3d(mesh_h),
                 MeshMaterial3d(part.material.clone()),
-                part.node_tf,
+                Transform::IDENTITY,
                 ChildOf(root),
             ));
-            // Attach SbxUvAnim only once on the first instance so `animate_world_props_and_uvs_system`
-            // animates the shared `Handle<StandardMaterial>` once per frame for all copies.
-            if is_first_instance && let Some(offsets) = &part.uv_anim {
+            if let Some(offsets) = &part.uv_anim
+                && cache.uv_anim_spawned.insert(part.material.id())
+            {
                 submesh.insert(SbxUvAnim {
                     offsets: offsets.clone(),
                     material_handle: part.material.clone(),
@@ -1792,7 +2031,7 @@ pub fn spawn_static_sbx_cached(
         }
     }
 
-    Ok(root)
+    Ok(Some(root))
 }
 
 #[allow(clippy::too_many_arguments)]

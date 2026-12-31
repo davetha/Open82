@@ -422,7 +422,18 @@ pub fn spawn_arena(
                     && !is_animated_switch
                     && (model.header_flags & i82_formats::sbx::HEADER_FLAG_NODE_ANIM) != 0
                     && model.nodes.iter().any(|n| !n.animations.is_empty());
-                let spawn_res = if is_animated_gate {
+                let trimmed_name = placement.name.trim();
+                let is_named_actor = !trimmed_name.is_empty()
+                    && !trimmed_name.eq_ignore_ascii_case("untitled")
+                    && !trimmed_name.eq_ignore_ascii_case("none");
+                let is_breakable_prop =
+                    stf_def.window || stf_def.breakaway || stf_def.destructible || stf_def.explodes;
+                let allow_world_batch = !is_named_actor
+                    && !is_breakable_prop
+                    && stf_def.class != ObjectClass::Gate
+                    && stf_def.class != ObjectClass::Switch
+                    && stf_def.class != ObjectClass::TrafficLight;
+                let spawn_res: RenderResult<Option<Entity>> = if is_animated_gate {
                     spawn_sbx_gate_prop(
                         commands,
                         Some(root),
@@ -436,6 +447,7 @@ pub fn spawn_arena(
                         materials,
                         images,
                     )
+                    .map(Some)
                 } else if is_animated_switch {
                     spawn_sbx_switch_prop(
                         commands,
@@ -450,6 +462,7 @@ pub fn spawn_arena(
                         materials,
                         images,
                     )
+                    .map(Some)
                 } else if is_node_animated_prop {
                     // Pedestrian NPC rigs (skye/dickie/sheriff/sss) store standing idle on clip 15,
                     // whereas clip 0 is forward run/walk. Play idle so stationary NPCs do not run
@@ -472,6 +485,7 @@ pub fn spawn_arena(
                         materials,
                         images,
                     )
+                    .map(Some)
                 } else {
                     spawn_static_sbx_cached(
                         commands,
@@ -480,6 +494,7 @@ pub fn spawn_arena(
                         geom,
                         model,
                         stf_def.window,
+                        allow_world_batch,
                         vfs,
                         &mut textures,
                         meshes,
@@ -488,73 +503,67 @@ pub fn spawn_arena(
                         &mut static_prop_cache,
                     )
                 };
-                if let Ok(ent) = spawn_res {
-                    let trimmed_name = placement.name.trim();
-                    if !trimmed_name.is_empty()
-                        && !trimmed_name.eq_ignore_ascii_case("untitled")
-                        && !trimmed_name.eq_ignore_ascii_case("none")
-                    {
-                        commands.entity(ent).insert(crate::MissionActorVisual {
-                            name: trimmed_name.to_string(),
-                        });
-                    }
-                    if stf_def.window
-                        || stf_def.breakaway
-                        || stf_def.destructible
-                        || stf_def.explodes
-                    {
-                        commands.entity(ent).insert(BreakablePropVisual {
-                            prop_id: placement_idx as u32,
-                            is_window: stf_def.window,
-                            geom_file: geom.clone(),
-                            initial_transform: tf,
-                        });
-                    }
-                    if stf_def.class == ObjectClass::Gate
-                        && !stf_def.driveable
-                        && !is_animated_gate
-                        && !file_low.contains("mldpt")
-                    {
-                        commands.entity(ent).insert(GatePropVisual {
-                            prop_id: placement_idx as u32,
-                            base_y: tf.translation.y,
-                            lift_height: 5.5,
-                        });
-                    }
-                    if stf_def.class == ObjectClass::TrafficLight {
-                        let fwd = tf.rotation * Vec3::Z;
-                        let phase_offset = if fwd.z.abs() >= fwd.x.abs() {
-                            0.0
-                        } else {
-                            18.0
-                        };
-                        commands.spawn((
-                            PointLight {
-                                color: Color::srgb(0.15, 1.0, 0.25),
-                                intensity: 180_000.0,
-                                range: 22.0,
-                                shadow_maps_enabled: false,
-                                ..default()
-                            },
-                            Transform::from_xyz(0.0, 5.2, 0.0),
-                            TrafficLightVisual { phase_offset },
-                            ChildOf(ent),
-                        ));
+                if let Ok(maybe_ent) = spawn_res {
+                    if let Some(ent) = maybe_ent {
+                        if is_named_actor {
+                            commands.entity(ent).insert(crate::MissionActorVisual {
+                                name: trimmed_name.to_string(),
+                            });
+                        }
+                        if is_breakable_prop {
+                            commands.entity(ent).insert(BreakablePropVisual {
+                                prop_id: placement_idx as u32,
+                                is_window: stf_def.window,
+                                geom_file: geom.clone(),
+                                initial_transform: tf,
+                            });
+                        }
+                        if stf_def.class == ObjectClass::Gate
+                            && !stf_def.driveable
+                            && !is_animated_gate
+                            && !file_low.contains("mldpt")
+                        {
+                            commands.entity(ent).insert(GatePropVisual {
+                                prop_id: placement_idx as u32,
+                                base_y: tf.translation.y,
+                                lift_height: 5.5,
+                            });
+                        }
+                        if stf_def.class == ObjectClass::TrafficLight {
+                            let fwd = tf.rotation * Vec3::Z;
+                            let phase_offset = if fwd.z.abs() >= fwd.x.abs() {
+                                0.0
+                            } else {
+                                18.0
+                            };
+                            commands.spawn((
+                                PointLight {
+                                    color: Color::srgb(0.15, 1.0, 0.25),
+                                    intensity: 180_000.0,
+                                    range: 22.0,
+                                    shadow_maps_enabled: false,
+                                    ..default()
+                                },
+                                Transform::from_xyz(0.0, 5.2, 0.0),
+                                TrafficLightVisual { phase_offset },
+                                ChildOf(ent),
+                            ));
 
-                        let lens_assets = traffic_lens_assets.get_or_insert_with(|| {
-                            let flare_tex = textures
-                                .load("lffwhite.tga", TextureRole::Prop, vfs, images)
-                                .or_else(|| {
-                                    textures.load("lfhhead.tga", TextureRole::Prop, vfs, images)
-                                })
-                                .map(|(h, _)| h);
-                            let red_flare_tex = textures
-                                .load("lffred.tga", TextureRole::Prop, vfs, images)
-                                .map(|(h, _)| h)
-                                .or_else(|| flare_tex.clone());
-                            let quad = meshes.add(Rectangle::new(0.95, 0.95));
-                            let make_mat =
-                                |base: Color, emissive: LinearRgba, tex: Option<Handle<Image>>| {
+                            let lens_assets = traffic_lens_assets.get_or_insert_with(|| {
+                                let flare_tex = textures
+                                    .load("lffwhite.tga", TextureRole::Prop, vfs, images)
+                                    .or_else(|| {
+                                        textures.load("lfhhead.tga", TextureRole::Prop, vfs, images)
+                                    })
+                                    .map(|(h, _)| h);
+                                let red_flare_tex = textures
+                                    .load("lffred.tga", TextureRole::Prop, vfs, images)
+                                    .map(|(h, _)| h)
+                                    .or_else(|| flare_tex.clone());
+                                let quad = meshes.add(Rectangle::new(0.95, 0.95));
+                                let make_mat = |base: Color,
+                                                emissive: LinearRgba,
+                                                tex: Option<Handle<Image>>| {
                                     StandardMaterial {
                                         base_color: base,
                                         base_color_texture: tex,
@@ -566,60 +575,62 @@ pub fn spawn_arena(
                                         ..default()
                                     }
                                 };
-                            TrafficLightLensAssets {
-                                quad,
-                                green: materials.add(make_mat(
-                                    Color::srgba(0.15, 1.0, 0.28, 0.95),
-                                    LinearRgba::rgb(0.45, 3.0, 0.85),
-                                    flare_tex.clone(),
-                                )),
-                                yellow: materials.add(make_mat(
-                                    Color::srgba(1.0, 0.85, 0.15, 0.95),
-                                    LinearRgba::rgb(3.0, 2.55, 0.45),
-                                    flare_tex,
-                                )),
-                                red: materials.add(make_mat(
-                                    Color::srgba(1.0, 0.24, 0.20, 0.96),
-                                    LinearRgba::rgb(3.2, 0.55, 0.45),
-                                    red_flare_tex,
-                                )),
-                            }
-                        });
+                                TrafficLightLensAssets {
+                                    quad,
+                                    green: materials.add(make_mat(
+                                        Color::srgba(0.15, 1.0, 0.28, 0.95),
+                                        LinearRgba::rgb(0.45, 3.0, 0.85),
+                                        flare_tex.clone(),
+                                    )),
+                                    yellow: materials.add(make_mat(
+                                        Color::srgba(1.0, 0.85, 0.15, 0.95),
+                                        LinearRgba::rgb(3.0, 2.55, 0.45),
+                                        flare_tex,
+                                    )),
+                                    red: materials.add(make_mat(
+                                        Color::srgba(1.0, 0.24, 0.20, 0.96),
+                                        LinearRgba::rgb(3.2, 0.55, 0.45),
+                                        red_flare_tex,
+                                    )),
+                                }
+                            });
 
-                        let initial_active = if phase_offset < 15.0 {
-                            0
-                        } else if phase_offset < 18.0 {
-                            1
-                        } else {
-                            2
-                        };
-
-                        for &(head_name, lens_name, signal_state, fallback) in
-                            &TRAFFIC_LIGHT_LENS_SPECS
-                        {
-                            let pos =
-                                traffic_light_lens_position(model, head_name, lens_name, fallback);
-                            let mat = match signal_state {
-                                0 => lens_assets.green.clone(),
-                                1 => lens_assets.yellow.clone(),
-                                _ => lens_assets.red.clone(),
-                            };
-                            let vis = if signal_state == initial_active {
-                                Visibility::Inherited
+                            let initial_active = if phase_offset < 15.0 {
+                                0
+                            } else if phase_offset < 18.0 {
+                                1
                             } else {
-                                Visibility::Hidden
+                                2
                             };
-                            commands.spawn((
-                                TrafficLightLens {
-                                    phase_offset,
-                                    signal_state,
-                                },
-                                Mesh3d(lens_assets.quad.clone()),
-                                MeshMaterial3d(mat),
-                                Transform::from_translation(pos + Vec3::Z * 0.08),
-                                vis,
-                                ChildOf(ent),
-                            ));
+
+                            for &(head_name, lens_name, signal_state, fallback) in
+                                &TRAFFIC_LIGHT_LENS_SPECS
+                            {
+                                let pos = traffic_light_lens_position(
+                                    model, head_name, lens_name, fallback,
+                                );
+                                let mat = match signal_state {
+                                    0 => lens_assets.green.clone(),
+                                    1 => lens_assets.yellow.clone(),
+                                    _ => lens_assets.red.clone(),
+                                };
+                                let vis = if signal_state == initial_active {
+                                    Visibility::Inherited
+                                } else {
+                                    Visibility::Hidden
+                                };
+                                commands.spawn((
+                                    TrafficLightLens {
+                                        phase_offset,
+                                        signal_state,
+                                    },
+                                    Mesh3d(lens_assets.quad.clone()),
+                                    MeshMaterial3d(mat),
+                                    Transform::from_translation(pos + Vec3::Z * 0.08),
+                                    vis,
+                                    ChildOf(ent),
+                                ));
+                            }
                         }
                     }
                     summary.static_objects_spawned += 1;
@@ -707,6 +718,8 @@ pub fn spawn_arena(
             }
         }
     }
+
+    static_prop_cache.flush_world_batches(commands, root, meshes, textures.hardware_raytracing);
 
     let mut hero_focus: Option<(Vec3, Vec3)> = None;
     if let Some(user) = &msa.user {
@@ -1503,12 +1516,16 @@ mod tests {
         eprintln!(
             "t01.msa: entities={submesh_entities} -> unique meshes={mesh_assets}, mats={mat_assets}, images={img_assets}"
         );
-        // Before Wave 221, t01 created 1,000+ unshared Mesh & StandardMaterial assets and
-        // re-uploaded Vegas facade lightmaps per building; prototype sharing must keep unique
-        // assets strictly below half the spawned submesh count.
+        // Wave 221-222: prototype sharing + adaptive 256m spatial-chunk batching slashes t01
+        // from 3,761 unshared Mesh3d draw calls / GPU meshes down to <1,500 draw calls and
+        // <800 unique GPU meshes with <450 shared StandardMaterials.
         assert!(
-            mesh_assets * 2 < submesh_entities,
-            "expected static prop instancing to cut unique meshes below half of entities ({mesh_assets} vs {submesh_entities})"
+            submesh_entities < 1500,
+            "expected adaptive 256m spatial-chunk batching on t01 to stay <1500 draw calls, got {submesh_entities}"
+        );
+        assert!(
+            mesh_assets < 850,
+            "expected adaptive singleton-sharing + batching on t01 to keep unique meshes <850, got {mesh_assets}"
         );
         assert!(
             mat_assets < 450,
