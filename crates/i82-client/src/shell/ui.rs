@@ -228,9 +228,13 @@ pub enum ShellAction {
     OptionsCycleSfxVol(i32),
     OptionsCycleMusicVol(i32),
     OptionsToggleProfanityVo,
+    OptionsToggleBailOutDive,
+    OptionsCycleParticleDetail,
+    OptionsToggleDebugOverlay,
     OptionsTestPoetry,
     OptionsStartRebind(&'static str),
     OptionsResetKeybinds,
+    OptionsRetailKeybinds,
     OptionsKeybindPage(i32),
     OptionsApplyCheat,
     PickLocalFolder,
@@ -4636,6 +4640,19 @@ fn render_options_screen(
                 ShellAction::OptionsToggleLensFlares,
                 chrome,
             );
+            let part_lbl = match (shell.particle_detail * 100.0).round() as u32 {
+                0..=35 => "25% (Low)",
+                36..=75 => "50% (Med)",
+                _ => "100% (Full)",
+            };
+            spawn_push_btn(
+                commands,
+                grid,
+                "Particle Detail",
+                part_lbl,
+                ShellAction::OptionsCycleParticleDetail,
+                chrome,
+            );
             let rbits = render_cfg.realism.bits();
             for (bit, name) in [
                 (1u32 << 0, "v5 PBR Surface Maps"),
@@ -4711,6 +4728,22 @@ fn render_options_screen(
                 "Uncensored Profanity VO",
                 on_off(shell.profanity_vo),
                 ShellAction::OptionsToggleProfanityVo,
+                chrome,
+            );
+            spawn_push_btn(
+                commands,
+                body,
+                "Bail-Out Dive (Exit at Speed)",
+                on_off(shell.bail_out_dive),
+                ShellAction::OptionsToggleBailOutDive,
+                chrome,
+            );
+            spawn_push_btn(
+                commands,
+                body,
+                "Onscreen Debug Overlay [F9]",
+                "TOGGLE",
+                ShellAction::OptionsToggleDebugOverlay,
                 chrome,
             );
             spawn_push_btn(
@@ -4812,7 +4845,15 @@ fn render_options_screen(
             spawn_small_btn(
                 commands,
                 pager,
-                "Reset Defaults",
+                "1999 Numpad Preset",
+                ShellAction::OptionsRetailKeybinds,
+                C_AMBER,
+                chrome,
+            );
+            spawn_small_btn(
+                commands,
+                pager,
+                "Reset WASD",
                 ShellAction::OptionsResetKeybinds,
                 C_RED,
                 chrome,

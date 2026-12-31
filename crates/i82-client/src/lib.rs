@@ -713,6 +713,62 @@ impl Default for KeyBindings {
     }
 }
 
+impl KeyBindings {
+    /// Retail 1999 `bindings.def` Numpad driving preset (Numpad 8/2/4/6 drive, Arrows look,
+    /// Space/Control fire & special, Delete scoreboard, PageDown chat).
+    pub fn retail_1999() -> Self {
+        Self {
+            accelerate: KeyCode::Numpad8,
+            brake: KeyCode::Numpad2,
+            steer_left: KeyCode::Numpad4,
+            steer_right: KeyCode::Numpad6,
+            handbrake: KeyCode::Numpad0,
+            fire: KeyCode::Space,
+            use_special: KeyCode::ControlLeft,
+            cycle_weapon: KeyCode::NumpadEnter,
+            cycle_special: KeyCode::NumpadAdd,
+            group_weapons: KeyCode::KeyG,
+            target_enemy: KeyCode::KeyE,
+            target_friendly: KeyCode::KeyF,
+            handgun: KeyCode::KeyK,
+            horn: KeyCode::KeyH,
+            exit_enter: KeyCode::KeyX,
+            map: KeyCode::KeyM,
+            start_engine: KeyCode::KeyI,
+            headlights: KeyCode::KeyL,
+            poetry: KeyCode::KeyP,
+            respawn: KeyCode::KeyR,
+            mute_audio: KeyCode::KeyU,
+            ped_roll_left: KeyCode::Numpad7,
+            ped_roll_right: KeyCode::Numpad9,
+            hardpoints: [
+                KeyCode::Digit1,
+                KeyCode::Digit2,
+                KeyCode::Digit3,
+                KeyCode::Digit4,
+                KeyCode::Digit5,
+                KeyCode::Digit6,
+            ],
+            specials: [
+                KeyCode::Digit7,
+                KeyCode::Digit8,
+                KeyCode::Digit9,
+                KeyCode::Digit0,
+                KeyCode::Minus,
+            ],
+            view_interior: KeyCode::F1,
+            view_chase: KeyCode::F2,
+            view_target: KeyCode::F3,
+            view_cinematic: KeyCode::F4,
+            look_left: KeyCode::ArrowLeft,
+            look_right: KeyCode::ArrowRight,
+            look_back: KeyCode::ArrowDown,
+            show_scores: KeyCode::Delete,
+            chat: KeyCode::PageDown,
+        }
+    }
+}
+
 pub fn parse_keycode_name(code: &str) -> Option<KeyCode> {
     match code.trim() {
         "KeyA" => Some(KeyCode::KeyA),
@@ -11985,6 +12041,8 @@ pub fn process_pending_reload(
     );
 
     let spawn_bots = preserved_peer_id.is_none();
+    #[cfg(target_arch = "wasm32")]
+    wasm_entry::write_last_stage(&format!("spawn_arena_start:{next_level}"));
     match spawn_playable_arena(
         &mut commands,
         &next_level,
@@ -11998,6 +12056,8 @@ pub fn process_pending_reload(
         spawn_bots,
     ) {
         Ok((_root, summary, fog, mut new_sim, art)) => {
+            #[cfg(target_arch = "wasm32")]
+            wasm_entry::write_last_stage(&format!("spawn_arena_done:{next_level}"));
             // R3: despawn the old arena ONLY after the new arena spawned successfully!
             for entity in old_roots {
                 commands.entity(entity).despawn();
@@ -12005,9 +12065,16 @@ pub fn process_pending_reload(
             commands.insert_resource(fresh_vfx);
             new_sim.mp_status = preserved_mp;
             new_sim.keybindings = preserved_keybindings;
-            new_sim.session.world.particle_detail = preserved_particle_detail;
+            new_sim.session.world.particle_detail = shell_state
+                .as_deref()
+                .map_or(preserved_particle_detail, |s| s.particle_detail);
             new_sim.session.mp_auto_respawn = preserved_auto_respawn;
-            new_sim.session.profanity_vo = preserved_profanity_vo;
+            new_sim.session.profanity_vo = shell_state
+                .as_deref()
+                .map_or(preserved_profanity_vo, |s| s.profanity_vo);
+            if let Some(sh) = shell_state.as_deref() {
+                new_sim.session.bail_out_dive = sh.bail_out_dive;
+            }
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim
                 .session
@@ -15663,6 +15730,12 @@ mod wasm_entry {
             .get()
             .map(|l| l.lock().unwrap().clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn write_last_stage(stage: &str) {
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = storage.set_item("open82_last_stage", stage);
+        }
     }
 
     pub(crate) fn queue_remote_peer_vdf_fetch(peer_id: u32, payload: String, is_custom: bool) {

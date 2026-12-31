@@ -599,6 +599,14 @@ function startHostBridgeLoop() {
         for (const act of JSON.parse(actionsRaw)) {
           if (act === "pick_folder") openLocalFolderPicker();
           else if (act === "pick_msa") msaInput?.click();
+          else if (act === "toggle_debug") {
+            debugState.enabled = !debugState.enabled;
+            try {
+              localStorage.setItem("open82_debug", debugState.enabled ? "1" : "0");
+            } catch {}
+            if (debugState.enabled) startDebugWatchdog();
+            renderDebugOverlay();
+          }
           else if (act === "pick_vdf") {
             const inp = document.createElement("input");
             inp.type = "file";
@@ -665,11 +673,59 @@ const debugState = {
   httpErrors: [],
   jsErrors: [],
   log: [],
+  prevStall: (() => {
+    try {
+      const prev = localStorage.getItem("open82_last_stage") || "";
+      if (prev && !prev.startsWith("running") && !prev.startsWith("wasm_ready")) return prev;
+    } catch {}
+    return "";
+  })(),
+  watchdog: null,
 };
+
+function saveStageBreadcrumb(stage) {
+  try {
+    localStorage.setItem("open82_last_stage", stage);
+  } catch {}
+  if (debugState.watchdog) {
+    try {
+      debugState.watchdog.postMessage({ type: "stage", stage });
+    } catch {}
+  }
+}
+
+function startDebugWatchdog() {
+  if (debugState.watchdog || typeof Worker === "undefined") return;
+  try {
+    const code = `
+      let lastPong = Date.now();
+      let stage = "boot";
+      let warned = false;
+      self.onmessage = (e) => {
+        if (e.data?.type === "pong") { lastPong = Date.now(); warned = false; }
+        if (e.data?.type === "stage") { stage = e.data.stage || stage; lastPong = Date.now(); }
+      };
+      setInterval(() => {
+        const dt = Date.now() - lastPong;
+        if (dt >= 3000 && !warned) {
+          warned = true;
+          console.error("[OPEN82 WATCHDOG] Main thread stalled " + (dt / 1000).toFixed(1) + "s at stage: " + stage);
+        }
+        self.postMessage({ type: "ping" });
+      }, 1000);
+    `;
+    const w = new Worker(URL.createObjectURL(new Blob([code], { type: "application/javascript" })));
+    w.onmessage = (e) => {
+      if (e.data?.type === "ping") w.postMessage({ type: "pong" });
+    };
+    debugState.watchdog = w;
+  } catch {}
+}
 
 function dbgLog(msg) {
   const dt = Math.round(performance.now() - bootT0);
   debugState.stage = msg;
+  saveStageBreadcrumb(msg);
   debugState.log.push(`+${dt}ms ${msg}`);
   if (debugState.log.length > 6) debugState.log.shift();
   renderDebugOverlay();
@@ -717,10 +773,11 @@ function renderDebugOverlay() {
     ...debugState.jsErrors.slice(-2).map((e) => `ERR: ${e}`),
     ...debugState.httpErrors.slice(-2).map((e) => `HTTP: ${e}`),
   ];
-  debugEl.classList.toggle("has-warn", debugState.swRender || errLines.length > 0);
+  debugEl.classList.toggle("has-warn", debugState.swRender || errLines.length > 0 || Boolean(debugState.prevStall));
+  const prevLine = debugState.prevStall ? `\nPrev session stalled at: ${debugState.prevStall}` : "";
   debugEl.textContent =
     `OPEN82 DEBUG [F9 / ?debug=1] | FPS: ${debugState.fps.toFixed(1)}\n` +
-    `GPU: ${debugState.webgl}${swWarn}\n` +
+    `GPU: ${debugState.webgl}${swWarn}${prevLine}\n` +
     `${wasmLine}\n` +
     `Trace: ${debugState.log.join(" -> ")}` +
     (errLines.length ? `\n${errLines.join("\n")}` : "");
@@ -733,6 +790,7 @@ window.addEventListener("keydown", (e) => {
     try {
       localStorage.setItem("open82_debug", debugState.enabled ? "1" : "0");
     } catch {}
+    if (debugState.enabled) startDebugWatchdog();
     renderDebugOverlay();
   }
 });
@@ -759,12 +817,15 @@ if (typeof window.fetch === "function") {
 async function main() {
   try {
     probeWebGl2();
+    if (debugState.enabled) startDebugWatchdog();
     dbgLog("boot");
     bindMobileControls();
     bootStatus.textContent = "Initializing Open82 WebAssembly...";
-    dbgLog("wasm init");
+    dbgLog("wasm_init");
+    // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
+    await new Promise((resolve) => requestAnimationFrame(resolve));
     await init();
-    dbgLog("wasm ready");
+    dbgLog("wasm_ready");
     window.__open82Wasm = wasm;
     canvas.focus();
     splash.classList.add("is-hidden");
@@ -777,6 +838,7 @@ async function main() {
         debugState.frameCount = 0;
         debugState.lastFpsT = now;
         if (debugState.enabled) renderDebugOverlay();
+        if (debugState.fps > 1) saveStageBreadcrumb("running");
       }
       requestAnimationFrame(tickDebugFps);
     };

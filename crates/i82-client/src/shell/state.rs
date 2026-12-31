@@ -456,6 +456,8 @@ pub struct ShellState {
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
     pub profanity_vo: bool,
+    pub bail_out_dive: bool,
+    pub particle_detail: f32,
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
     pub loading_level: Option<String>,
@@ -551,6 +553,8 @@ impl ShellState {
             completed_missions: Vec::new(),
             last_trip_mission: None,
             profanity_vo: false,
+            bail_out_dive: true,
+            particle_detail: 1.0,
             keybindings,
             status_message: None,
             loading_level: None,
@@ -709,6 +713,14 @@ impl ShellState {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellPersistedSettings {
     pub player_name: String,
@@ -728,6 +740,10 @@ pub struct ShellPersistedSettings {
     pub lost_features: bool,
     #[serde(default)]
     pub profanity_vo: bool,
+    #[serde(default = "default_true")]
+    pub bail_out_dive: bool,
+    #[serde(default = "default_one")]
+    pub particle_detail: f32,
     #[serde(default)]
     pub vehicle_vdf: Option<String>,
     #[serde(default)]
@@ -879,5 +895,15 @@ mod tests {
         let mut parsed = KeyBindings::default();
         parsed.apply_json(&roundtrip_json);
         assert_eq!(parsed.chat, KeyCode::KeyH);
+
+        // Wave 192: Retail 1999 Numpad preset roundtrip
+        let r99 = KeyBindings::retail_1999();
+        assert_eq!(r99.accelerate, KeyCode::Numpad8);
+        assert_eq!(r99.look_left, KeyCode::ArrowLeft);
+        assert_eq!(r99.chat, KeyCode::PageDown);
+        let mut r99_parsed = KeyBindings::default();
+        r99_parsed.apply_json(&r99.to_json());
+        assert_eq!(r99_parsed.accelerate, KeyCode::Numpad8);
+        assert_eq!(r99_parsed.use_special, KeyCode::ControlLeft);
     }
 }

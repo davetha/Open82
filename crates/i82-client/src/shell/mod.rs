@@ -231,6 +231,8 @@ fn setup_shell_system(
         }
         state.lost_features = saved.lost_features;
         state.profanity_vo = saved.profanity_vo;
+        state.bail_out_dive = saved.bail_out_dive;
+        state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
         if let Some(kb_json) = saved.keybindings_json.as_deref() {
             state.keybindings.apply_json(kb_json);
         }
@@ -316,6 +318,8 @@ fn persist_shell_settings(
         muted: audio_bank.is_some_and(|b| b.muted),
         lost_features: shell.lost_features,
         profanity_vo: shell.profanity_vo,
+        bail_out_dive: shell.bail_out_dive,
+        particle_detail: shell.particle_detail,
         vehicle_vdf: catalog.loaded.then(|| shell.garage.vehicle_vdf.clone()),
         variant_idx: catalog.loaded.then_some(shell.garage.variant_idx),
         paint: shell.garage.paint.clone(),
@@ -731,7 +735,7 @@ fn play_shell_sfx(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn shell_button_system(
     mut commands: Commands,
     time: Res<Time>,
@@ -741,9 +745,12 @@ fn shell_button_system(
     mut net: ResMut<ShellNetClient>,
     mut pending: ResMut<PendingSceneReload>,
     mut render_cfg: ResMut<I82RenderConfig>,
-    mut hud_opts: Option<ResMut<HudDisplayOptions>>,
-    mut mirror: Option<ResMut<RearViewMirrorEnabled>>,
-    mut lens_flare: Option<ResMut<LensFlareOverlayState>>,
+    (mut hud_opts, mut mirror, mut lens_flare, mut dbg_overlay): (
+        Option<ResMut<HudDisplayOptions>>,
+        Option<ResMut<RearViewMirrorEnabled>>,
+        Option<ResMut<LensFlareOverlayState>>,
+        Option<ResMut<crate::DebugOverlayState>>,
+    ),
     mut audio_bank: Option<ResMut<I82AudioBank>>,
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut active_sim: Option<ResMut<ActiveSim>>,
@@ -1941,6 +1948,48 @@ fn shell_button_system(
                 ));
                 shell.dirty = true;
             }
+            ShellAction::OptionsToggleBailOutDive => {
+                shell.bail_out_dive = !shell.bail_out_dive;
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.session.bail_out_dive = shell.bail_out_dive;
+                }
+                shell.status_message = Some(format!(
+                    "Bail-Out Dive: {}",
+                    if shell.bail_out_dive { "ON" } else { "OFF" }
+                ));
+                shell.dirty = true;
+            }
+            ShellAction::OptionsCycleParticleDetail => {
+                shell.particle_detail = if shell.particle_detail > 0.75 {
+                    0.50
+                } else if shell.particle_detail > 0.35 {
+                    0.25
+                } else {
+                    1.0
+                };
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.session.world.particle_detail = shell.particle_detail;
+                }
+                shell.status_message = Some(format!(
+                    "Particle Detail: {}%",
+                    (shell.particle_detail * 100.0).round() as u32
+                ));
+                shell.dirty = true;
+            }
+            ShellAction::OptionsToggleDebugOverlay => {
+                if let Some(dbg) = dbg_overlay.as_deref_mut() {
+                    dbg.enabled = !dbg.enabled;
+                    shell.status_message = Some(format!(
+                        "Debug Overlay [F9]: {}",
+                        if dbg.enabled { "ON" } else { "OFF" }
+                    ));
+                } else {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::wasm_request_host_action("toggle_debug");
+                    shell.status_message = Some("Toggled Debug Overlay [F9].".into());
+                }
+                shell.dirty = true;
+            }
             ShellAction::OptionsTestPoetry => {
                 if let Some(clip) = catalog.garage.poetry_clips.first() {
                     shell.status_message = Some(format!("Playing poetry clip: {clip}"));
@@ -1976,7 +2025,22 @@ fn shell_button_system(
                         .keybindings
                         .save_to_file(&dir.join("bindings_open82.json"));
                 }
-                shell.status_message = Some("Reset all 42 key bindings to 1999 defaults.".into());
+                shell.status_message = Some("Reset all 43 key bindings to WASD defaults.".into());
+                shell.dirty = true;
+            }
+            ShellAction::OptionsRetailKeybinds => {
+                shell.keybindings = KeyBindings::retail_1999();
+                if let Some(sim) = active_sim.as_deref_mut() {
+                    sim.keybindings = shell.keybindings.clone();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(dir) = &shell.game_dir {
+                    let _ = shell
+                        .keybindings
+                        .save_to_file(&dir.join("bindings_open82.json"));
+                }
+                shell.status_message =
+                    Some("Loaded 1999 Retail Numpad + Arrow Look key bindings.".into());
                 shell.dirty = true;
             }
             ShellAction::OptionsKeybindPage(d) => {
