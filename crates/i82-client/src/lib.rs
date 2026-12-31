@@ -13875,6 +13875,7 @@ mod wasm_entry {
         mut sun_q: Query<&mut DirectionalLight>,
         mut audio_bank: Option<ResMut<I82AudioBank>>,
         mut active_sim: Option<ResMut<ActiveSim>>,
+        mut shell_state: Option<ResMut<crate::shell::state::ShellState>>,
     ) {
         // Process arena switches / rematches BEFORE draining bridge commands so same-tick
         // Welcome.broken_props defer cleanly into the newly loading arena instead of hitting
@@ -15382,98 +15383,21 @@ mod wasm_entry {
 
         match loader.stage {
             WasmLoadStage::FetchingMsa => {
-                super::prune_old_arena_bound_retries(&mut loader.pending_remote_vdfs);
-                if msa_name.eq_ignore_ascii_case("m07a.msa")
-                    && !vfs.overlay.exists("m07a.msa")
-                    && vfs.overlay.exists("m07.msa")
-                {
-                    let _ =
-                        super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), &vfs.overlay);
-                    if let Some(ov) = WASM_OVERLAY.get() {
-                        let _ = super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), ov);
-                    }
-                }
-                if let Ok(bytes) = vfs.overlay.read_bytes(&msa_name)
-                    && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
-                {
-                    enqueue_fetch(&mut loader, &msa.terrain_file);
-                    enqueue_fetch(&mut loader, &msa.sky.sky_texture);
-                    enqueue_fetch(&mut loader, &msa.sky.horizon_texture);
-                    // R7: fetch water texture, reflection_map, and custom AI navmesh referenced by .msa
-                    if let Some(wt) = msa.water.texture.as_deref() {
-                        enqueue_fetch(&mut loader, wt);
-                    }
-                    if !msa.world.reflection_map.is_empty() {
-                        enqueue_fetch(&mut loader, &msa.world.reflection_map);
-                    }
-                    if !msa.world.underground_reflection_map.is_empty() {
-                        enqueue_fetch(&mut loader, &msa.world.underground_reflection_map);
-                    }
-                    for es in &msa.env_sounds {
-                        if !es.file.trim().is_empty() && !is_unshipped_retail_asset(&es.file) {
-                            enqueue_fetch(&mut loader, &es.file);
-                        }
-                    }
-                    if let Some(aim) = msa.ai_mesh.as_deref() {
-                        enqueue_fetch(&mut loader, aim);
-                    }
-                    for road in &msa.roads {
-                        enqueue_fetch(&mut loader, &road.filename);
-                    }
-                    for obj in &msa.objects {
-                        enqueue_fetch(&mut loader, &obj.file);
-                        for ss in obj.sticky_sounds() {
-                            if !is_unshipped_retail_asset(&ss.file) {
-                                enqueue_fetch(&mut loader, &ss.file);
-                            }
-                        }
-                    }
-                    // Wave 198: only the 7 Instant Action preset arenas with ais00..06.cfg use
-                    // loose va*.vdf AI variants; deferring them out of wasm_start_level_fetch cuts
-                    // ~300 unused HTTP requests & tens of MB of WASM RAM on menu boot & all other arenas.
-                    let stem_low = msa_name
-                        .trim_end_matches(".msa")
-                        .trim_end_matches(".MSA")
-                        .to_ascii_lowercase();
-                    if ["m02", "m05", "m06", "m09", "m12", "m14", "m15"]
-                        .contains(&stem_low.as_str())
-                    {
-                        for va in [
-                            "vaL_X999.vdf",
-                            "vaLal999.vdf",
-                            "vaLer999.vdf",
-                            "vaLle999.vdf",
-                            "vaLom999.vdf",
-                            "vaLon998.vdf",
-                            "vaLon999.vdf",
-                            "vaLup998.vdf",
-                            "vaLup999.vdf",
-                            "vaMAm998.vdf",
-                            "vaM_J999.vdf",
-                            "vaMeo999.vdf",
-                            "vaMna999.vdf",
-                            "vaMno999.vdf",
-                            "vaMra998.vdf",
-                            "vaMta998.vdf",
-                            "vaOan999.vdf",
-                            "vaOen999.vdf",
-                            "vaOer995.vdf",
-                            "vaOer996.vdf",
-                            "vaOer997.vdf",
-                            "vaOer998.vdf",
-                            "vaOer999.vdf",
-                            "vaS0x999.vdf",
-                            "vaS3s999.vdf",
-                            "vaSBs999.vdf",
-                            "vaSau999.vdf",
-                            "vaSht999.vdf",
-                            "vaSny999.vdf",
-                            "vaSpe999.vdf",
-                        ] {
-                            enqueue_fetch(&mut loader, va);
-                        }
-                    }
-                    loader.stage = WasmLoadStage::FetchingDependencies;
+                // Wave 200 (P0-7): All fetches finished (`remaining == 0`) yet the target `.msa`
+                // still did not arrive or failed to parse (404 or corrupt custom map). Recover
+                // cleanly back to the DynaDyne 8200 menu with a clear error banner instead of
+                // spinning forever on the Loading Screen.
+                loader.stage = WasmLoadStage::Ready;
+                WASM_LOAD_PROGRESS_PCT.store(100, std::sync::atomic::Ordering::Relaxed);
+                let msg =
+                    format!("Failed to load arena '{msa_name}' (missing 404 or invalid .msa file)");
+                write_last_stage(&format!("load_error:{msa_name}"));
+                if let Some(sh) = shell_state.as_deref_mut() {
+                    sh.loading_level = None;
+                    sh.loading_error = Some(msg.clone());
+                    sh.status_message = Some(msg);
+                    sh.open = true;
+                    sh.dirty = true;
                 }
             }
             WasmLoadStage::FetchingDependencies => {
@@ -17583,6 +17507,74 @@ mod tests {
         assert!(
             anomalies.is_empty(),
             "Retail 34-arena audit anomalies:\n{}",
+            anomalies.join("\n")
+        );
+    }
+
+    #[test]
+    fn wave200_all_19_trip_and_training_missions_run_slc_vm_120_ticks_cleanly() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        const MISSIONS: &[&str] = &[
+            "a01", "a02", "t01", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t11", "t12",
+            "t14", "t16", "t17", "t21", "t23", "t24", "t25",
+        ];
+        let mut anomalies = Vec::new();
+        for &code in MISSIONS {
+            let msa_name = format!("{code}.msa");
+            let Ok(msa_bytes) = vfs.read_bytes(&msa_name) else {
+                anomalies.push(format!("{code}: missing {msa_name}"));
+                continue;
+            };
+            let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+                anomalies.push(format!("{code}: msa parse error"));
+                continue;
+            };
+            let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+                anomalies.push(format!("{code}: missing {}", msa.terrain_file));
+                continue;
+            };
+            let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+                anomalies.push(format!("{code}: mrm parse error"));
+                continue;
+            };
+            let mut sim = SimSession::from_arena_with_mode(
+                &msa_name,
+                &msa,
+                mrm,
+                &vfs,
+                None,
+                GameMode::KillFest,
+                true,
+            );
+            if sim.mission_runtime.is_none() {
+                anomalies.push(format!("{code}: MissionRuntime failed to initialize"));
+                continue;
+            }
+            for _ in 0..120 {
+                let _ = sim.step(FIXED_DT, &PlayerCommand::default());
+            }
+            if !sim.player_position().is_finite() {
+                anomalies.push(format!("{code}: non-finite player pos after 120 SLC ticks"));
+            }
+            for v in &sim.vehicles {
+                if !v.position.is_finite() || !v.velocity.is_finite() {
+                    anomalies.push(format!(
+                        "{code}: non-finite vehicle {} after 120 ticks",
+                        v.spec.name
+                    ));
+                }
+            }
+        }
+        assert!(
+            anomalies.is_empty(),
+            "Retail 19-mission SLC VM audit anomalies:\n{}",
             anomalies.join("\n")
         );
     }
