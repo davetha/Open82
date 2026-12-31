@@ -265,7 +265,7 @@ fn eval_cubic_bezier(p: &[Vec3; 4], t: f32) -> Vec3 {
     p[0] * (u * u * u) + p[1] * (3.0 * u * u * t) + p[2] * (3.0 * u * t * t) + p[3] * (t * t * t)
 }
 
-fn road_samples(seg: &RoadSegment) -> Vec<Vec3> {
+pub(crate) fn road_samples(seg: &RoadSegment) -> Vec<Vec3> {
     match seg {
         RoadSegment::Curved(ctrl) => {
             let chord = (ctrl[1] - ctrl[0]).length()
@@ -1032,8 +1032,13 @@ pub(crate) fn spawn_terrain_with_baker(
         grid.prepare_mesh_heap();
     }
     let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
-    let terrain_vis_end =
-        fog_max.max(clip_plane) * if cfg.realism.aerial_haze { 1.45 } else { 1.05 };
+    let terrain_vis_end = fog_max.max(clip_plane) * cfg.realism.reach();
+    let mut fine_ground = crate::outdoor::surface::GroundArt::for_arena(cfg, &msa.world);
+    let skins: Vec<_> = mrm
+        .textures
+        .iter()
+        .map(|t| fine_ground.as_mut()?.skin(&t.name, None, vfs, images))
+        .collect();
     let fading = crate::ground_fade::FadingGround::for_arena(&msa.world, cfg);
     let mut tz = 0;
     while tz < GRID_TILES {
@@ -1064,6 +1069,9 @@ pub(crate) fn spawn_terrain_with_baker(
                 ));
                 if let Some(fading) = fading {
                     chunk.insert(fading);
+                }
+                if let Some(Some(skin)) = usize::try_from(tex_idx).ok().and_then(|i| skins.get(i)) {
+                    chunk.insert(skin.clone());
                 }
             };
             if let Some(grid) = &smooth {
@@ -1164,6 +1172,16 @@ pub(crate) fn spawn_terrain_with_baker(
         }
         if let Some(fading) = fading {
             road_ent.insert(fading.road());
+        }
+        if let Some(art) = &mut fine_ground
+            && let Some(skin) = art.skin(
+                &road.filename,
+                Some(road.lanes.max(1) as f32 * 5.0),
+                vfs,
+                images,
+            )
+        {
+            road_ent.insert(skin);
         }
         stats.road_count += 1;
     }

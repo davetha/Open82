@@ -1,6 +1,7 @@
 pub mod ground_fade;
 pub mod model;
 pub mod night;
+pub mod outdoor;
 pub mod realism;
 pub mod rt_bake;
 pub mod scene;

@@ -40,6 +40,9 @@ warning, turns them off, and shows "Desktop only" in the options menu.
 | 7 | `neon_lights` | `neon` | Signs, lit windows and street lamps light night arenas |
 | 8 | `wet_streets` | `wetstreets` | Damp, puddled streets in every night arena, not only rainy ones |
 | 9 | `temporal_aa` | `taa` | Temporal anti-aliasing |
+| 10 | `real_sky` | `sky` | Physically based sky, clouds, distant ranges, and the light that comes from them |
+| 11 | `fine_ground` | `ground` | Original ground colors at a natural scale with generated relief |
+| 12 | `ground_cover` | `cover` | Grass, dry shrubs and stones, without collision |
 
 How to turn them on:
 
@@ -49,6 +52,7 @@ How to turn them on:
 - **Desktop:** `--photoreal-graphics` turns on v4 plus every layer. `--realism pbr,wet` picks layers
   and overrides the Photoreal set. `night` adds `neon` and `taa`. The full look is
   `--ultra-graphics --photoreal-graphics --realism all,night`. Only `wetstreets` makes dry levels wet.
+  `world` adds `sky`, `ground`, `cover` and `taa`: `--realism all,world`. These need v4 lighting.
 
 Changing any layer except `grade` and `taa` needs an arena reload. HDR lamps only bloom when v4 lighting is on.
 
@@ -130,12 +134,36 @@ All of it is in [`night.rs`](../crates/i82-render/src/night.rs).
   so they show nothing. That is unchanged.
 - **Hardware ray tracing** turns all three off with a warning.
 
+### 9. Outdoor world (desktop, `world`)
+
+Everything is generated at map load from the original level files, in `outdoor/`.
+
+- **Sky:** the painted 1999 sky decides the mood (day, low sun, overcast, storm or night), the cloud
+  cover and part of the hue. Day skies come from single scattering plus Hillaire's multiple-scattering
+  term. Clouds are ray-marched once into a panorama and drift by crossfading, so they do not change
+  shape. Generated ranges replace the painted horizon strip, except at night. City nights keep their strip.
+- **Light:** sun color, ambient light, reflections, fog color and exposure all come from that sky.
+  The compass direction of the sun never changes. On red levels the light stands a few degrees
+  higher than the drawn sun, or no light would reach the ground between the hills.
+- **Least brightness:** `DARKEST_DAY`, `DARKEST_STORM` and `DARKEST_NIGHT` in `outdoor/sky.rs` set
+  the light on average ground, and near-black asphalt and turf art is lightened up to 1.9 times.
+  Under a roof (t03 starts in a tunnel) the ambient light rises as the eye adapts.
+- **Fog:** exponential-squared with the authored end distance, so sight lines do not grow. The
+  generated ranges start as hazy as the arena's own hills where the fog ends, in the same color.
+- **Ground:** natural tiles are drawn again every 6.5 m instead of 16 m, from two shifted copies.
+  Transition tiles keep their shape. Paving and roads keep their artwork and lose the stretched relief.
+- **Cover:** placed by ground code, slope, roads, buildings and water, from a hash of the position.
+  Plants stay under 0.62 m and stones under 0.2 m because cars drive through them.
+  Everything shrinks into the ground before the edge of its range, so nothing pops.
+
+Each layer logs why it is off: browser build, hardware ray tracing, or v4 lighting off.
+
 ## Evaluated and not included
 
 | Option | Why not |
 |---|---|
 | Volumetric sun shafts | Built and tested on desktop in m02, m03, m05, m06 and m10. No shafts were visible: the suns sit about 55 degrees up and shadow maps end at 128 m. It only darkened the image. |
-| Bevy procedural atmosphere | Replaces the original 1999 sky art, and is not available on WebGL2. |
+| Bevy procedural atmosphere | Has no clouds, and is not available on WebGL2. The `sky` layer computes its own. |
 | SSAO, SSR, contact shadows | Already in `--ultra-graphics`. |
 | Auto-exposure | Needs compute shaders, and would pump between neon and black sky. |
 | Separate clearcoat textures | Exceeds WebGL2's texture-unit limit with IBL and shadows. |

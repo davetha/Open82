@@ -144,7 +144,8 @@ mod native {
         photoreal_graphics: bool,
         /// Pick Enhanced v5 layers: all or a list of pbr,parallax,flake,wet,haze,lights,grade.
         /// Add night (or neon,taa) for neon lighting and temporal anti-aliasing. wetstreets makes
-        /// every night street wet; without it only rainy levels are
+        /// every night street wet; without it only rainy levels are. Add world (or sky,ground,cover)
+        /// for a physically based sky with matching light, natural ground and plants
         /// (overrides the --photoreal-graphics set; Enhanced v4 switches stay separate)
         #[arg(long, value_name = "LAYERS", value_parser = RealismOptions::parse_list)]
         realism: Option<RealismOptions>,
@@ -418,6 +419,7 @@ mod native {
             DrivingHudPlugin,
             i82_render::ground_fade::GroundFadePlugin,
             i82_render::night::NightFxPlugin,
+            i82_render::outdoor::OutdoorPlugin,
         ));
         if launch.start_in_menu {
             app.add_plugins(i82_client::shell::DynaDyneShellPlugin);

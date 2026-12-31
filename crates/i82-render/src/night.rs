@@ -861,7 +861,9 @@ impl Plugin for NightFxPlugin {
 fn drop_desktop_layers(mut cfg: ResMut<I82RenderConfig>) {
     let kept = cfg.realism.portable();
     if kept != cfg.realism {
-        warn!("Neon Lighting, Wet Streets and Temporal AA need the desktop build. Turned off.");
+        warn!(
+            "Neon Lighting, Wet Streets, Temporal AA, Realistic Sky, Fine Ground and Ground Cover need the desktop build. Turned off."
+        );
         cfg.realism = kept;
     }
 }

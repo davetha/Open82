@@ -1,5 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use crate::outdoor::{ArenaSky, Mood, PendingSky};
 use crate::realism::AerialHaze;
 use crate::rt_bake::linear_rgb;
 use crate::texture::unpack_two_strip_horizon;
@@ -295,7 +296,7 @@ pub(crate) fn ground_albedo(
     }
 }
 
-fn panorama(msa: &MsaLevel, vfs: &dyn VfsProvider) -> Option<DecodedImage> {
+pub(crate) fn panorama(msa: &MsaLevel, vfs: &dyn VfsProvider) -> Option<DecodedImage> {
     let name = msa.sky.horizon_texture.trim();
     if name.is_empty() || name.eq_ignore_ascii_case("hblacksl.tga") {
         return None;
@@ -430,7 +431,21 @@ pub(crate) fn arena_environment(
         }
         rgb
     };
+    let intensity = 1800.0 * (light.ambient + light.diffuse).clamp(0.1, 1.0);
+    let spec_size = if high_res_specular { 256 } else { 32 };
+    (
+        environment_from(radiance, images, spec_size, intensity),
+        fog_color,
+    )
+}
 
+/// Diffuse and roughness-filtered specular cubemaps of any sky.
+pub(crate) fn environment_from(
+    radiance: impl Fn(Vec3) -> Vec3,
+    images: &mut Assets<Image>,
+    spec_size: u32,
+    intensity: f32,
+) -> EnvironmentMapLight {
     // Integrate a cosine-weighted hemisphere over equal-solid-angle samples.
     // Convolving in world space avoids seams along cube face boundaries.
     let samples: Vec<_> = (0..192)
@@ -453,9 +468,8 @@ pub(crate) fn arena_environment(
         sum / total
     };
     let diffuse_map = images.add(cube_level(16, diffuse));
-    let spec_size: u32 = if high_res_specular { 256 } else { 32 };
     let spec_mips: u32 = spec_size.trailing_zeros();
-    let mut specular = cube_level(spec_size, radiance);
+    let mut specular = cube_level(spec_size, &radiance);
     // Pack each complete six-face level before the next. Increasing roughness
     // broadens the reflection toward the hemispherical integral.
     specular.data_order = TextureDataOrder::MipMajor;
@@ -465,13 +479,12 @@ pub(crate) fn arena_environment(
         specular.data.as_mut().unwrap().extend(mip.data.unwrap());
         specular.texture_descriptor.mip_level_count += 1;
     }
-    let env = EnvironmentMapLight {
+    EnvironmentMapLight {
         diffuse_map,
         specular_map: images.add(specular),
-        intensity: 1800.0 * (light.ambient + light.diffuse).clamp(0.1, 1.0),
+        intensity,
         ..default()
-    };
-    (env, fog_color)
+    }
 }
 
 fn sample_retail_reflection_map(image: &DecodedImage, polar_dome: bool, dir: Vec3) -> Vec3 {
@@ -569,7 +582,7 @@ pub fn spawn_sky_and_lighting(
     cfg: &I82RenderConfig,
 ) -> RenderResult<()> {
     spawn_sky_with_fog(
-        commands, parent, msa, vfs, textures, meshes, materials, images, cfg, None,
+        commands, parent, msa, vfs, textures, meshes, materials, images, cfg, None, None,
     )
     .map(|_| ())
 }
@@ -609,6 +622,9 @@ fn enhanced_daylight([r, _, b]: [u8; 3]) -> (f32, f32) {
     if r < b { (1.0, 1.0) } else { (0.25, 0.7) }
 }
 
+/// Least moonlight under the realistic sky, enough to show a road without neon.
+const NIGHT_LUX: f32 = 3_600.0;
+
 /// Returns the illuminance of the arena's key light.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_sky_with_fog(
@@ -622,6 +638,7 @@ pub(crate) fn spawn_sky_with_fog(
     images: &mut Assets<Image>,
     cfg: &I82RenderConfig,
     surface_fog: Option<Color>,
+    real_sky: Option<&ArenaSky>,
 ) -> RenderResult<f32> {
     let light = &msa.world.lighting;
 
@@ -656,6 +673,7 @@ pub(crate) fn spawn_sky_with_fog(
         // WebGL2 supports one directional light and one cascade. The client's
         // tunnel and lightning transitions also require a single mutable sun.
         let directional_fill = !cfg!(target_arch = "wasm32")
+            && !real_sky.is_some_and(|s| s.mood.is_day())
             && !lighting.enabled
             // Fog scatters every directional light, so a fill light would add a second sun glow.
             && !(cfg.realism.aerial_haze && AerialHaze::is_daylit(lighting.surface_fog_color))
@@ -671,6 +689,22 @@ pub(crate) fn spawn_sky_with_fog(
             * if directional_fill { 1.16 } else { 1.38 })
         .clamp(320.0, 1300.0)
             * ambient_scale;
+        if let Some(sky) = real_sky.filter(|s| s.mood.is_day()) {
+            // The reflection cubemap already carries the whole sky as ambient light.
+            let peak = sky.sun.max_element().max(1e-3);
+            let color = sky.sun / peak;
+            sun.color = Color::linear_rgb(color.x, color.y, color.z);
+            sun.illuminance = peak / bevy::camera::Exposure::default().exposure();
+            lighting.surface_sun_color = sun.color;
+            lighting.surface_sun_illuminance = sun.illuminance;
+            // A little on top softens the shade. Tunnels get more, see `Shelters`.
+            lighting.surface_ambient_brightness = 260.0;
+        }
+        if real_sky.is_some_and(|s| s.mood == Mood::Night) {
+            // t24 and t25 author grey light, which was dimmed above as if it were daylight.
+            sun.illuminance = sun.illuminance.max(NIGHT_LUX);
+            lighting.surface_sun_illuminance = sun.illuminance;
+        }
         let cascades = CascadeShadowConfigBuilder {
             first_cascade_far_bound: if cfg!(target_arch = "wasm32") {
                 16.0
@@ -713,7 +747,16 @@ pub(crate) fn spawn_sky_with_fog(
     commands.insert_resource(lighting);
 
     let center = Vec3::new(2048.0, 0.0, 2048.0);
-    if !msa.sky.sky_texture.is_empty() {
+    if let Some(sky) = real_sky {
+        commands.spawn((
+            Mesh3d(meshes.add(Sphere::new(3400.0).mesh().uv(48, 24))),
+            PendingSky(sky.material(images)),
+            Transform::from_translation(center),
+            SkyFollowCamera { y_offset: 0.0 },
+            bevy::light::NotShadowCaster,
+            ChildOf(parent),
+        ));
+    } else if !msa.sky.sky_texture.is_empty() {
         let sky_tex = textures
             .load(&msa.sky.sky_texture, TextureRole::Sky, vfs, images)
             .map(|(h, _)| h);
@@ -749,6 +792,7 @@ pub(crate) fn spawn_sky_with_fog(
     let hor_low = msa.sky.horizon_texture.trim().to_ascii_lowercase();
     if !hor_low.is_empty()
         && hor_low != "hblacksl.tga"
+        && !real_sky.is_some_and(ArenaSky::has_ranges)
         && let Some((hor_tex, has_alpha)) =
             textures.load(&hor_low, TextureRole::HorizonPanorama, vfs, images)
     {

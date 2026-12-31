@@ -4830,6 +4830,9 @@ fn render_options_screen(
                 (1u32 << 7, "Neon Lighting (Night)"),
                 (1u32 << 8, "Wet Streets (Always)"),
                 (1u32 << 9, "Temporal Anti-Aliasing"),
+                (1u32 << 10, "Realistic Sky & Light"),
+                (1u32 << 11, "Fine Ground Detail"),
+                (1u32 << 12, "Grass, Shrubs & Stones"),
             ] {
                 let desktop_only =
                     cfg!(target_arch = "wasm32") && bit & RealismOptions::DESKTOP_ONLY != 0;

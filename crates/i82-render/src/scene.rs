@@ -259,7 +259,7 @@ pub fn spawn_arena(
         format!("{level_name}.msa")
     };
     let msa_bytes = vfs.read_bytes(&msa_name)?;
-    let msa = parse_msa(&decode_i82_text(&msa_bytes))?;
+    let mut msa = parse_msa(&decode_i82_text(&msa_bytes))?;
 
     let mrm_bytes = vfs.read_bytes(&msa.terrain_file)?;
     let mrm = MrmTerrain::parse(&mrm_bytes)?;
@@ -276,6 +276,13 @@ pub fn spawn_arena(
 
     let mut stf_cache = HashMap::new();
     let mut sbx_cache = HashMap::new();
+    let soil =
+        (cfg.raytraced_bake || cfg.enhanced_lighting).then(|| ground_albedo(&msa, Some(&mrm), vfs));
+    let real_sky = crate::outdoor::sky_for_arena(cfg, &msa_name, &msa, vfs, soil);
+    if let Some(sky) = &real_sky {
+        // Render-side copy only: shadows and baked light follow the sun that is drawn.
+        msa.world.lighting.dir = sky.sun_dir.to_array();
+    }
     let mut fog = build_distance_fog(&msa, cfg);
     let mut surface_fog = None;
     if let Some(retail_refl) = retail_reflection_environments(&msa, vfs, images) {
@@ -283,9 +290,11 @@ pub fn spawn_arena(
     } else {
         commands.remove_resource::<crate::RetailReflectionEnvironmentMap>();
     }
-    let baker = if cfg.raytraced_bake || cfg.enhanced_lighting {
-        let ground = ground_albedo(&msa, Some(&mrm), vfs);
-        let (env_map, tint) = arena_environment(&msa, vfs, images, ground, cfg.hardware_raytracing);
+    let baker = if let Some(ground) = soil {
+        let (env_map, tint) = match &real_sky {
+            Some(sky) => (sky.environment(&msa, ground, images), Some(sky.fog_color())),
+            None => arena_environment(&msa, vfs, images, ground, cfg.hardware_raytracing),
+        };
         commands.insert_resource(crate::ArenaSkyEnvironmentMap { env_map });
         if let Some(color) = tint {
             fog.color = color;
@@ -318,6 +327,19 @@ pub fn spawn_arena(
         baker.as_ref(),
     )?;
     drop(baker);
+    let mut props = || collect_static_props(&msa, vfs, &mut stf_cache, &mut sbx_cache);
+    let shelters = real_sky
+        .as_ref()
+        .filter(|sky| sky.mood.is_day())
+        .and_then(|_| crate::outdoor::Shelters::new(&props()));
+    match shelters {
+        Some(shelters) => commands.insert_resource(shelters),
+        None => commands.remove_resource::<crate::outdoor::Shelters>(),
+    }
+    match crate::outdoor::plants::CoverField::for_arena(cfg, &msa, &mrm, vfs, props, root) {
+        Some(field) => commands.insert_resource(field),
+        None => commands.remove_resource::<crate::outdoor::plants::CoverField>(),
+    }
 
     let sun_illuminance = spawn_sky_with_fog(
         commands,
@@ -330,8 +352,12 @@ pub fn spawn_arena(
         images,
         cfg,
         surface_fog,
+        real_sky.as_ref(),
     )?;
-    if cfg.realism.aerial_haze {
+    if let Some(sky) = real_sky {
+        sky.haze.apply_to_fog(&mut fog, 0.0);
+        commands.insert_resource(sky.haze);
+    } else if cfg.realism.aerial_haze {
         let haze = AerialHaze::new(&msa, fog.color, sun_illuminance);
         haze.apply_to_fog(&mut fog, 0.0);
         spawn_haze_shell(commands, root, &haze, meshes, materials);
@@ -396,7 +422,7 @@ pub fn spawn_arena(
     };
 
     let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
-    let prop_vis_max = fog_max.max(clip_plane) * if cfg.realism.aerial_haze { 1.45 } else { 1.05 };
+    let prop_vis_max = fog_max.max(clip_plane) * cfg.realism.reach();
     let breakable_vis_end = if cfg!(target_arch = "wasm32") {
         prop_vis_max.min(380.0)
     } else {

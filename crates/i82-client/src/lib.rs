@@ -12223,7 +12223,8 @@ impl Plugin for RearViewMirrorPlugin {
         // keep OFF by default for 1:1 HUD parity, toggleable anytime with [N] / Options.
         app.insert_resource(RearViewMirrorEnabled(false))
             .add_systems(PostStartup, spawn_rear_view_mirror)
-            .add_systems(Update, sync_rear_view_mirror.after(sync_sky_to_camera));
+            .add_systems(Update, sync_rear_view_mirror.after(sync_sky_to_camera))
+            .add_systems(Update, light_rear_view_mirror);
 
         // The browser handles N alongside the Options checkbox so both persist identically.
         #[cfg(not(target_arch = "wasm32"))]
@@ -12659,6 +12660,27 @@ fn rear_view_pose(sim: &ActiveSim) -> Option<Transform> {
     })
 }
 
+/// The realistic sky keeps its ambient light in the environment map, so the mirror needs it too.
+fn light_rear_view_mirror(
+    mut commands: Commands,
+    cfg: Option<Res<I82RenderConfig>>,
+    sky: Option<Res<ArenaSkyEnvironmentMap>>,
+    mirrors: Query<(Entity, Option<&EnvironmentMapLight>), With<RearViewMirrorCamera>>,
+) {
+    let want = sky.filter(|_| cfg.is_some_and(|c| c.realism.real_sky));
+    for (mirror, lit) in &mirrors {
+        match (&want, lit) {
+            (Some(sky), _) if lit.is_none() || sky.is_changed() => {
+                commands.entity(mirror).insert(sky.env_map.clone());
+            }
+            (None, Some(_)) => {
+                commands.entity(mirror).remove::<EnvironmentMapLight>();
+            }
+            _ => {}
+        }
+    }
+}
+
 fn sync_rear_view_mirror(
     enabled: Res<RearViewMirrorEnabled>,
     sim: Option<Res<ActiveSim>>,
@@ -12925,6 +12947,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         PlanarWaterReflectionPlugin,
         i82_render::ground_fade::GroundFadePlugin,
         i82_render::night::NightFxPlugin,
+        i82_render::outdoor::OutdoorPlugin,
         MeshBindGroupCachePlugin,
         crate::shell::DynaDyneShellPlugin,
     ));
@@ -16463,6 +16486,7 @@ mod wasm_entry {
             PlanarWaterReflectionPlugin,
             i82_render::ground_fade::GroundFadePlugin,
             i82_render::night::NightFxPlugin,
+            i82_render::outdoor::OutdoorPlugin,
             MeshBindGroupCachePlugin,
             crate::shell::DynaDyneShellPlugin,
         ))
@@ -20593,5 +20617,63 @@ Vehicle_Data {
         schedule
             .initialize(&mut world)
             .expect("gameplay systems must have zero Bevy B0001 query conflicts");
+    }
+
+    #[test]
+    fn outdoor_layers_never_reach_the_simulation() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
+            return;
+        };
+        // Red sunset m12 is the level whose drawn sun moves the most.
+        for level in ["m10", "m12"] {
+            let run = |layers: &str| {
+                let cfg = I82RenderConfig {
+                    enhanced_lighting: !layers.is_empty(),
+                    raytraced_bake: !layers.is_empty(),
+                    realism: i82_render::RealismOptions::parse_list(layers).unwrap(),
+                    ..default()
+                };
+                let mut world = World::new();
+                let (_, _, _, mut sim, _) = spawn_playable_arena(
+                    &mut world.commands(),
+                    level,
+                    &vfs,
+                    &mut Assets::default(),
+                    &mut Assets::default(),
+                    &mut Assets::default(),
+                    &cfg,
+                    CameraMode::Chase,
+                    GameMode::KillFest,
+                    true,
+                )
+                .unwrap();
+                world.flush();
+                let mut trace = Vec::new();
+                for tick in 0..600 {
+                    let cmd = PlayerCommand {
+                        vehicle: i82_sim::vehicle::VehicleInput {
+                            throttle: 1.0,
+                            steer: ((tick / 90) % 3) as f32 - 1.0,
+                            fire: tick % 40 < 20,
+                            ..default()
+                        },
+                        ..default()
+                    };
+                    let events = sim.session.step(FIXED_DT, &cmd);
+                    trace.push(format!("{events:?}"));
+                    for v in &sim.session.vehicles {
+                        trace.push(format!("{:?} {:?} {:?}", v.id, v.position, v.rotation));
+                    }
+                }
+                trace
+            };
+            let (plain, full) = (run(""), run("all,world"));
+            assert!(plain.len() > 600);
+            assert!(
+                plain == full,
+                "{level}: the outdoor layers changed the simulation"
+            );
+        }
     }
 }

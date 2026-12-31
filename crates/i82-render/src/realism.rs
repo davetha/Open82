@@ -41,11 +41,18 @@ pub struct RealismOptions {
     pub wet_streets: bool,
     /// Desktop: temporal anti-aliasing.
     pub temporal_aa: bool,
+    /// Desktop: a physically based sky, volumetric clouds and distant ranges, with sunlight,
+    /// ambient light, reflections, haze and exposure taken from them.
+    pub real_sky: bool,
+    /// Desktop: ground at a natural scale, without visible tiles, from the original textures.
+    pub fine_ground: bool,
+    /// Desktop: grass, dry shrubs and stones. They have no collision.
+    pub ground_cover: bool,
 }
 
 impl RealismOptions {
     /// Flags in bridge bit order (bit 0 first). `web/app.js` `GFX_V5` mirrors this order.
-    fn flags(&mut self) -> [&mut bool; 10] {
+    fn flags(&mut self) -> [&mut bool; 13] {
         [
             &mut self.pbr_materials,
             &mut self.parallax_relief,
@@ -57,18 +64,23 @@ impl RealismOptions {
             &mut self.neon_lights,
             &mut self.wet_streets,
             &mut self.temporal_aa,
+            &mut self.real_sky,
+            &mut self.fine_ground,
+            &mut self.ground_cover,
         ]
     }
 
     /// The Photoreal set. It runs everywhere, browser included.
     const ALL: u32 = 0x7f;
     /// Layers that need the desktop build. No preset includes them.
-    pub const DESKTOP_ONLY: u32 = 0x380;
+    pub const DESKTOP_ONLY: u32 = 0x1f80;
     /// The `night` group: neon lighting on dry roads, plus temporal anti-aliasing.
     const NIGHT: u32 = 0x280;
     const TEMPORAL_AA: u32 = 0x200;
+    /// The `world` group: sky, ground and ground cover, plus temporal anti-aliasing.
+    const WORLD: u32 = 0x1e00;
     /// Command-line names in bridge bit order.
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 13] = [
         "pbr",
         "parallax",
         "flake",
@@ -79,6 +91,9 @@ impl RealismOptions {
         "neon",
         "wetstreets",
         "taa",
+        "sky",
+        "ground",
+        "cover",
     ];
 
     pub fn from_bits(bits: u32) -> Self {
@@ -111,7 +126,7 @@ impl RealismOptions {
         self.bits() & !Self::TEMPORAL_AA != 0
     }
 
-    /// Parse a comma-separated list of [`Self::NAMES`], `all` (Photoreal) or `night`.
+    /// Parse a comma-separated list of [`Self::NAMES`], `all` (Photoreal), `night` or `world`.
     pub fn parse_list(list: &str) -> Result<Self, String> {
         let mut bits = 0;
         for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -119,6 +134,8 @@ impl RealismOptions {
                 bits |= Self::ALL;
             } else if name.eq_ignore_ascii_case("night") {
                 bits |= Self::NIGHT;
+            } else if name.eq_ignore_ascii_case("world") {
+                bits |= Self::WORLD;
             } else if let Some(i) = Self::NAMES
                 .iter()
                 .position(|n| n.eq_ignore_ascii_case(name))
@@ -126,7 +143,7 @@ impl RealismOptions {
                 bits |= 1 << i;
             } else {
                 return Err(format!(
-                    "unknown layer '{name}' (expected all, night, {})",
+                    "unknown layer '{name}' (expected all, night, world, {})",
                     Self::NAMES.join(", ")
                 ));
             }
@@ -139,6 +156,15 @@ impl RealismOptions {
     pub fn needs_reload(self, next: Self) -> bool {
         let baked = |o: Self| o.bits() & !(0x40 | Self::TEMPORAL_AA);
         baked(self) != baked(next)
+    }
+
+    /// Draw distance as a multiple of the fog end. Exponential haze needs some room to close.
+    pub(crate) fn reach(self) -> f32 {
+        if self.aerial_haze || self.real_sky {
+            1.45
+        } else {
+            1.05
+        }
     }
 
     pub(crate) fn wants_surface_maps(self, wetness: f32) -> bool {
@@ -689,10 +715,15 @@ pub struct AerialHaze {
     pub fog_sun: Vec3,
     /// False for black night and storm fog, which keeps the authored 1999 linear ramp.
     pub daylit: bool,
+    /// Matched to the realistic sky: clear up close and solid just before geometry is culled.
+    pub physical: bool,
 }
 
 /// Optical depth at the authored fog end: 9% of an object's light survives.
 const HAZE_DENSITY: f32 = 2.4;
+/// Square root of the optical depth at the authored fog end under the realistic sky, which leaves
+/// about 24% of an object's light there.
+const CLEAR_AIR: f32 = 1.20;
 /// Tunnel fog is black and scatters nothing back, so it must stay thin.
 const TUNNEL_DENSITY: f32 = 0.8;
 /// Blue scatters out of the beam faster than red.
@@ -719,6 +750,7 @@ impl AerialHaze {
             exponent: 3.0 + 9.0 * low_sun,
             band: 0.25 + 0.5 * day,
             daylit: Self::is_daylit(color),
+            physical: false,
         }
     }
 
@@ -747,7 +779,14 @@ impl AerialHaze {
     /// Convert a 1999 linear fog. `underground` in `[0, 1]` removes the sun glow in tunnels.
     pub fn apply_to_fog(&self, fog: &mut DistanceFog, underground: f32) {
         let underground = underground.clamp(0.0, 1.0);
-        if self.daylit
+        if self.physical
+            && let FogFalloff::Linear { end, .. } = fog.falloff
+        {
+            let density = CLEAR_AIR + (TUNNEL_DENSITY - CLEAR_AIR) * underground;
+            fog.falloff = FogFalloff::ExponentialSquared {
+                density: density / end.max(50.0),
+            };
+        } else if self.daylit
             && let FogFalloff::Linear { end, .. } = fog.falloff
         {
             let density = HAZE_DENSITY + (TUNNEL_DENSITY - HAZE_DENSITY) * underground;
@@ -815,6 +854,10 @@ pub fn linear_fog_range(falloff: &FogFalloff) -> Option<(f32, f32)> {
         FogFalloff::Atmospheric { extinction, .. } if extinction.y > 0.0 => {
             let end = HAZE_DENSITY / extinction.y;
             Some((end * 0.12, end))
+        }
+        FogFalloff::ExponentialSquared { density } if *density > 0.0 => {
+            let end = CLEAR_AIR / density;
+            Some((end * 0.25, end))
         }
         _ => None,
     }
@@ -992,6 +1035,11 @@ mod tests {
         let night = RealismOptions::parse_list("night").unwrap();
         // Wet streets on a dry level must always be a deliberate choice.
         assert_eq!(night.bits(), one(7).bits() | one(9).bits());
+        assert!(one(10).real_sky && one(11).fine_ground && one(12).ground_cover);
+        let world = RealismOptions::parse_list("world").unwrap();
+        assert_eq!(world.bits(), 0b1111 << 9);
+        assert_eq!(world.portable(), RealismOptions::default());
+        assert!((10..13).all(|i| RealismOptions::default().needs_reload(one(i))));
         assert_eq!(night.portable(), RealismOptions::default());
         assert_eq!(one(8).portable(), RealismOptions::default());
         let preset = RealismOptions::photoreal().bits();
