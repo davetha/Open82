@@ -13,8 +13,9 @@ use crate::shell::garage::{
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
-    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, RETAIL_RESTRICT_FLAGS,
-    ShellCatalogRes, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind,
+    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE,
+    RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
+    WEIGHT_CLASS_LIMITS, get_keybind,
 };
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
@@ -3109,9 +3110,15 @@ fn render_host_mp_screen(
             ChildOf(form),
             Node {
                 width: Val::Percent(100.0),
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: Val::Px(5.0),
+                display: Display::Grid,
+                grid_template_columns: vec![
+                    GridTrack::fr(1.0),
+                    GridTrack::fr(1.0),
+                    GridTrack::fr(1.0),
+                    GridTrack::fr(1.0),
+                    GridTrack::fr(1.0),
+                ],
+                column_gap: Val::Px(4.0),
                 row_gap: Val::Px(4.0),
                 ..default()
             },
@@ -4604,7 +4611,7 @@ fn render_lost_features_screen(
             },
         ))
         .id();
-    let per_page = 7usize;
+    let per_page = LOST_AUDIO_PER_PAGE;
     let total = catalog.lost_audio_clips.len();
     let total_pages = total.div_ceil(per_page).max(1);
     let page = shell.lost_audio_page.min(total_pages - 1);

@@ -19,9 +19,9 @@ use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
-    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LaunchSpec, MatchResultSummary,
-    ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId,
-    WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
+    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LaunchSpec,
+    MatchResultSummary, ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState,
+    TextFieldId, WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -1954,7 +1954,11 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::LostAudioPage(d) => {
-                let pages = catalog.lost_audio_clips.len().div_ceil(7).max(1) as i32;
+                let pages = catalog
+                    .lost_audio_clips
+                    .len()
+                    .div_ceil(LOST_AUDIO_PER_PAGE)
+                    .max(1) as i32;
                 shell.lost_audio_page =
                     (shell.lost_audio_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
@@ -2575,6 +2579,23 @@ fn shell_net_and_art_poll_system(
     if net.ws_connected {
         for raw in outbound_packets {
             net.send_ws_json(raw);
+        }
+    }
+
+    // P3-1: Automatically expire status toast banners after 4.5 seconds so stale notices
+    // never linger permanently across menus (re-arms whenever status_message changes).
+    if let Some(sh) = shell.as_deref_mut() {
+        if sh.status_message != sh.last_status_message {
+            sh.last_status_message = sh.status_message.clone();
+            sh.status_message_ttl = if sh.status_message.is_some() { 4.5 } else { 0.0 };
+        } else if sh.status_message.is_some() {
+            sh.status_message_ttl -= time.delta_secs();
+            if sh.status_message_ttl <= 0.0 {
+                sh.status_message = None;
+                sh.last_status_message = None;
+                sh.status_message_ttl = 0.0;
+                sh.dirty = true;
+            }
         }
     }
 

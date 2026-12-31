@@ -116,6 +116,8 @@ pub const WEIGHT_CLASS_LIMITS: &[(&str, &str)] = &[
     ("large", "Large / Full-Size"),
 ];
 
+pub const LOST_AUDIO_PER_PAGE: usize = 7;
+
 pub const RETAIL_RESTRICT_FLAGS: &[(&str, &str)] = &[
     ("no_specials", "No Specials"),
     ("no_droppers", "No Droppers"),
@@ -473,6 +475,8 @@ pub struct ShellState {
     pub particle_detail: f32,
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
+    pub status_message_ttl: f32,
+    pub last_status_message: Option<String>,
     pub loading_level: Option<String>,
     pub loading_progress: f32,
     pub loading_error: Option<String>,
@@ -573,6 +577,8 @@ impl ShellState {
             particle_detail: 1.0,
             keybindings,
             status_message: None,
+            status_message_ttl: 0.0,
+            last_status_message: None,
             loading_level: if !start_in_menu && cfg!(target_arch = "wasm32") {
                 Some(initial_level.clone())
             } else {
