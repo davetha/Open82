@@ -123,7 +123,7 @@ Pre-built installers and bundles are built automatically on [GitHub Releases](ht
 2. If not found, a **native OS folder picker** opens automatically (Windows Explorer, macOS Finder, or Linux XDG Desktop Portal) — just select the folder containing `i82.zfs` once.
 3. Open82 remembers your folder in `open82_config.json` and launches straight into the native **DynaDyne 8200** interface, Tetris Garage, Trip Campaign, and Cross-Play Multiplayer (identical to the WebAssembly build).
 4. Need to switch folders later? Use the **Choose Interstate '82 Game Folder...** shortcut (or run with `--pick-dir`).
-5. **Native Desktop 3D Client (`open82`):** Supports `--enhanced-graphics` (v4 remaster), `--photoreal-graphics` (Enhanced Graphics v5 — all 7 realism layers, or `--realism pbr,parallax,flake,wet,haze,lights,grade`), `--ultra-graphics` (SSAO + SSR + Contact Shadows + Motion Blur), `--ray-tracing` (live Bevy Solari ReSTIR hardware ray tracing), and `--pathtracer` (progressive unbiased path tracing).
+5. **Native Desktop 3D Client (`open82`):** Supports `--enhanced-graphics` (v4 remaster), `--photoreal-graphics` (Enhanced Graphics v5 — all 7 realism layers, or `--realism pbr,parallax,flake,wet,haze,lights,grade`; add `night` for neon that lights the street and temporal anti-aliasing, and `wetstreets` for wet roads on dry levels), `--ultra-graphics` (SSAO + SSR + Contact Shadows + Motion Blur), `--ray-tracing` (live Bevy Solari ReSTIR hardware ray tracing), and `--pathtracer` (progressive unbiased path tracing).
 
 ---
 

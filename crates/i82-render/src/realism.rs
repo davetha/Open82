@@ -13,6 +13,7 @@ use bevy::prelude::*;
 use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 use i82_formats::ascii::{MsaLevel, WeatherKind};
 
+use crate::night::Pavement;
 use crate::rt_bake::linear_rgb;
 
 /// Opt-in Enhanced Graphics v5 layers. `default()` is all-off (strict Classic 1999).
@@ -33,11 +34,18 @@ pub struct RealismOptions {
     pub dynamic_lights: bool,
     /// Filmic color grade, vignette and slight lens fringing.
     pub cinematic_grade: bool,
+    /// Desktop: neon, lit windows and street lamps light the night arenas around them.
+    pub neon_lights: bool,
+    /// Desktop: wet, reflective streets in every night arena, rain or not. Looks only, never grip.
+    /// Rainy arenas get them from `neon_lights` alone, so no preset or group turns this on.
+    pub wet_streets: bool,
+    /// Desktop: temporal anti-aliasing.
+    pub temporal_aa: bool,
 }
 
 impl RealismOptions {
     /// Flags in bridge bit order (bit 0 first). `web/app.js` `GFX_V5` mirrors this order.
-    fn flags(&mut self) -> [&mut bool; 7] {
+    fn flags(&mut self) -> [&mut bool; 10] {
         [
             &mut self.pbr_materials,
             &mut self.parallax_relief,
@@ -46,13 +54,32 @@ impl RealismOptions {
             &mut self.aerial_haze,
             &mut self.dynamic_lights,
             &mut self.cinematic_grade,
+            &mut self.neon_lights,
+            &mut self.wet_streets,
+            &mut self.temporal_aa,
         ]
     }
 
+    /// The Photoreal set. It runs everywhere, browser included.
     const ALL: u32 = 0x7f;
+    /// Layers that need the desktop build. No preset includes them.
+    pub const DESKTOP_ONLY: u32 = 0x380;
+    /// The `night` group: neon lighting on dry roads, plus temporal anti-aliasing.
+    const NIGHT: u32 = 0x280;
+    const TEMPORAL_AA: u32 = 0x200;
     /// Command-line names in bridge bit order.
-    pub const NAMES: [&'static str; 7] =
-        ["pbr", "parallax", "flake", "wet", "haze", "lights", "grade"];
+    pub const NAMES: [&'static str; 10] = [
+        "pbr",
+        "parallax",
+        "flake",
+        "wet",
+        "haze",
+        "lights",
+        "grade",
+        "neon",
+        "wetstreets",
+        "taa",
+    ];
 
     pub fn from_bits(bits: u32) -> Self {
         let mut out = Self::default();
@@ -69,17 +96,29 @@ impl RealismOptions {
             .fold(0, |bits, (i, flag)| bits | (u32::from(*flag) << i))
     }
 
-    /// Every layer. All of them run on both WebGL2 and native.
+    /// Every preset layer. All of them run on both WebGL2 and native.
     pub fn photoreal() -> Self {
         Self::from_bits(Self::ALL)
     }
 
-    /// Parse a comma-separated list of [`Self::NAMES`], or `all`.
+    /// The layers that also run in the browser.
+    pub fn portable(self) -> Self {
+        Self::from_bits(self.bits() & Self::ALL)
+    }
+
+    /// Any layer that needs filmic tonemapping. Anti-aliasing alone keeps Classic colors.
+    pub(crate) fn changes_shading(self) -> bool {
+        self.bits() & !Self::TEMPORAL_AA != 0
+    }
+
+    /// Parse a comma-separated list of [`Self::NAMES`], `all` (Photoreal) or `night`.
     pub fn parse_list(list: &str) -> Result<Self, String> {
         let mut bits = 0;
         for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             if name.eq_ignore_ascii_case("all") {
                 bits |= Self::ALL;
+            } else if name.eq_ignore_ascii_case("night") {
+                bits |= Self::NIGHT;
             } else if let Some(i) = Self::NAMES
                 .iter()
                 .position(|n| n.eq_ignore_ascii_case(name))
@@ -87,7 +126,7 @@ impl RealismOptions {
                 bits |= 1 << i;
             } else {
                 return Err(format!(
-                    "unknown layer '{name}' (expected all, {})",
+                    "unknown layer '{name}' (expected all, night, {})",
                     Self::NAMES.join(", ")
                 ));
             }
@@ -96,9 +135,9 @@ impl RealismOptions {
     }
 
     /// True when switching to `next` changes load-time textures, meshes or materials. The
-    /// camera-only color grade applies live.
+    /// camera-only color grade and temporal anti-aliasing apply live.
     pub fn needs_reload(self, next: Self) -> bool {
-        let baked = |o: Self| o.bits() & !0x40;
+        let baked = |o: Self| o.bits() & !(0x40 | Self::TEMPORAL_AA);
         baked(self) != baked(next)
     }
 
@@ -580,6 +619,8 @@ pub struct SurfaceMaps {
     pub depth: Option<Handle<Image>>,
     pub profile: SurfaceProfile,
     pub wetness: f32,
+    /// Set on pavement whose night finish is already in `orm`.
+    pub pavement: Option<Pavement>,
 }
 
 impl SurfaceMaps {
@@ -592,7 +633,9 @@ impl SurfaceMaps {
             mat.metallic = 1.0;
             mat.reflectance = self.profile.reflectance;
         }
-        if self.wetness > 0.0 {
+        if let Some(pavement) = self.pavement {
+            pavement.apply(mat);
+        } else if self.wetness > 0.0 {
             let p = self.profile;
             let (albedo, _) = wet_response(p.roughness, p.metallic, self.wetness);
             let c = mat.base_color.to_linear();
@@ -937,7 +980,7 @@ mod tests {
 
     #[test]
     fn option_bits_round_trip_in_bridge_order() {
-        for bits in 0..=RealismOptions::ALL {
+        for bits in 0..1 << RealismOptions::NAMES.len() {
             assert_eq!(RealismOptions::from_bits(bits).bits(), bits);
         }
         // web/app.js GFX_V5 relies on this order.
@@ -945,6 +988,15 @@ mod tests {
         assert!(one(0).pbr_materials && one(1).parallax_relief && one(2).paint_flake);
         assert!(one(3).wet_surfaces && one(4).aerial_haze && one(5).dynamic_lights);
         assert!(one(6).cinematic_grade);
+        assert!(one(7).neon_lights && one(8).wet_streets && one(9).temporal_aa);
+        let night = RealismOptions::parse_list("night").unwrap();
+        // Wet streets on a dry level must always be a deliberate choice.
+        assert_eq!(night.bits(), one(7).bits() | one(9).bits());
+        assert_eq!(night.portable(), RealismOptions::default());
+        assert_eq!(one(8).portable(), RealismOptions::default());
+        let preset = RealismOptions::photoreal().bits();
+        assert_eq!(preset & RealismOptions::DESKTOP_ONLY, 0);
+        assert!(!one(9).changes_shading() && one(8).changes_shading());
         assert_eq!(RealismOptions::photoreal().bits(), RealismOptions::ALL);
         for (i, name) in RealismOptions::NAMES.iter().enumerate() {
             assert_eq!(RealismOptions::parse_list(name).unwrap(), one(i as u32));
@@ -956,7 +1008,8 @@ mod tests {
         assert!(RealismOptions::parse_list("pbr,nope").is_err());
         // Only the camera grade applies without reloading the arena.
         let classic = RealismOptions::default();
-        assert!(!classic.needs_reload(one(6)));
+        assert!(!classic.needs_reload(one(6)) && !classic.needs_reload(one(9)));
+        assert!(classic.needs_reload(one(7)) && classic.needs_reload(one(8)));
         assert!((0..6).all(|i| classic.needs_reload(one(i))));
     }
 

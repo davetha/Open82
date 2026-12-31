@@ -1,5 +1,6 @@
 pub mod ground_fade;
 pub mod model;
+pub mod night;
 pub mod realism;
 pub mod rt_bake;
 pub mod scene;
@@ -116,7 +117,7 @@ impl Default for I82RenderConfig {
 pub fn tonemapping_for_config(
     cfg: &I82RenderConfig,
 ) -> bevy::core_pipeline::tonemapping::Tonemapping {
-    if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.bits() != 0 {
+    if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.changes_shading() {
         bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted
     } else {
         bevy::core_pipeline::tonemapping::Tonemapping::None

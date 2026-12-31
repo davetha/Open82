@@ -7,9 +7,11 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use i82_formats::ascii::WeatherKind;
 use i82_formats::image_fmt::{decode_bmp, decode_texture_by_ext, decode_tga};
+use i82_formats::sbx::{MAT_FLAG_ADDITIVE, MAT_FLAG_UNLIT, SbxMaterial};
 use i82_vfs::VfsProvider;
 
 use crate::I82RenderConfig;
+use crate::night::{self, NeonArtCache, Pavement};
 use crate::realism::{
     RealismOptions, SurfaceClass, SurfaceMaps, SurfaceTiling, add_paint_flakes, append_orm_mips,
     halve_rgba, synthesize_surface,
@@ -44,6 +46,11 @@ pub struct TextureCache {
     pub realism: RealismOptions,
     /// Arena surface water in `[0, 1]`. Stays 0 unless `realism.wet_surfaces` is on.
     pub wetness: f32,
+    /// Neon Lighting applies to this arena.
+    pub(crate) neon_lights: bool,
+    /// Night finish for paved ground in this arena.
+    pub(crate) pavement: Option<Pavement>,
+    pub(crate) neon: NeonArtCache,
     pub(crate) surface_maps: HashMap<(String, TextureRole), SurfaceMaps>,
     /// Additional level-zero texels allocated by upscaling in this cache.
     pub extra_texels: usize,
@@ -64,6 +71,19 @@ impl TextureCache {
             realism: cfg.realism,
             ..Self::default()
         }
+    }
+
+    /// Vegas walls ship unlit. They must take light once there is any to take.
+    pub(crate) fn is_self_lit(&mut self, mat: &SbxMaterial, vfs: &dyn VfsProvider) -> bool {
+        mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE) != 0
+            && !(self.neon_lights && self.neon.is_unlit_wall(mat, vfs))
+    }
+
+    fn pavement(&self, name: &str, role: TextureRole) -> Option<Pavement> {
+        let class = SurfaceClass::from_ground(name, role == TextureRole::Road);
+        self.pavement.filter(|_| {
+            matches!(role, TextureRole::Terrain | TextureRole::Road) && night::is_paved(class)
+        })
     }
 
     /// Like [`Self::from_config`], plus the arena's authored weather for wet surfaces.
@@ -251,6 +271,10 @@ impl TextureCache {
                 .map(|(w, h, mask)| (*w as usize, *h as usize, mask.as_slice()));
             add_paint_flakes(w as usize, h as usize, &mut normal_rgba, rgba, shine);
         }
+        if let Some(pavement) = self.pavement(&key, role) {
+            let pinned = role == TextureRole::Terrain;
+            pavement.smooth_normals(w as usize, h as usize, &mut normal_rgba, pinned);
+        }
         let image = build_mipmapped_rgba8_image(
             w,
             h,
@@ -337,7 +361,8 @@ impl TextureCache {
         vfs: &dyn VfsProvider,
         images: &mut Assets<Image>,
     ) -> Option<SurfaceMaps> {
-        if !self.realism.wants_surface_maps(self.wetness) {
+        let pavement = self.pavement(name, role);
+        if pavement.is_none() && !self.realism.wants_surface_maps(self.wetness) {
             return None;
         }
         let key = (name.trim().replace('\\', "/").to_ascii_lowercase(), role);
@@ -371,9 +396,14 @@ impl TextureCache {
             Some((w, h, rgba, normals)) => (*w, *h, rgba.as_slice(), normals.as_deref()),
             None => (w, h, rgba, normals),
         };
-        let texels = synthesize_surface(w, h, rgba, class, tiling, self.wetness)?;
+        let mut texels = synthesize_surface(w, h, rgba, class, tiling, self.wetness)?;
+        if let Some(pavement) = pavement {
+            let (w, h) = (w as usize, h as usize);
+            let pinned = tiling.pin_all_edges;
+            pavement.finish(class, w, h, &mut texels.orm, &mut texels.depth, pinned);
+        }
         let sampler = edges.sampler(self.anisotropic_filtering);
-        let orm = (self.realism.pbr_materials || self.wetness > 0.0)
+        let orm = (self.realism.pbr_materials || self.wetness > 0.0 || pavement.is_some())
             .then(|| orm_image(w, h, texels.orm, normals, sampler.clone()));
         let profile = class.profile();
         // Solari's deferred path has no parallax, and cutouts would shear their silhouettes.
@@ -401,6 +431,7 @@ impl TextureCache {
             depth: depth.map(|image| images.add(image)),
             profile,
             wetness: self.wetness,
+            pavement,
         };
         self.surface_maps.insert(key, maps.clone());
         Some(maps)
@@ -410,6 +441,7 @@ impl TextureCache {
         self.anisotropic_filtering
             || self.texture_upscale_2x
             || self.enhanced_lighting
+            || self.pavement.is_some()
             || self.realism.wants_surface_maps(self.wetness)
     }
 

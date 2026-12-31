@@ -2,7 +2,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use i82_audio::I82AudioBank;
-use i82_render::I82RenderConfig;
+use i82_render::{I82RenderConfig, RealismOptions};
 use i82_sim::catalog::{LOST_VEHICLES, TRAINING_MISSIONS, TRIP_MISSIONS};
 use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
@@ -4827,12 +4827,21 @@ fn render_options_screen(
                 (1u32 << 4, "v5 Aerial Haze"),
                 (1u32 << 5, "v5 Dynamic Lights"),
                 (1u32 << 6, "v5 Filmic Color Grade"),
+                (1u32 << 7, "Neon Lighting (Night)"),
+                (1u32 << 8, "Wet Streets (Always)"),
+                (1u32 << 9, "Temporal Anti-Aliasing"),
             ] {
+                let desktop_only =
+                    cfg!(target_arch = "wasm32") && bit & RealismOptions::DESKTOP_ONLY != 0;
                 spawn_push_btn(
                     commands,
                     grid,
                     name,
-                    on_off((rbits & bit) != 0),
+                    if desktop_only {
+                        "Desktop only"
+                    } else {
+                        on_off((rbits & bit) != 0)
+                    },
                     ShellAction::OptionsToggleRealism(bit),
                     chrome,
                 );

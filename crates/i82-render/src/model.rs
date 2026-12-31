@@ -10,8 +10,8 @@ use i82_formats::ascii::{
 };
 use i82_formats::image_fmt::{decode_bmp, decode_tga};
 use i82_formats::sbx::{
-    MAT_FLAG_ADDITIVE, MAT_FLAG_ALPHA_TEST, MAT_FLAG_ENV_MAP, MAT_FLAG_TWO_SIDED, MAT_FLAG_UNLIT,
-    SbxFace, SbxMaterial, SbxMesh, SbxModel, SbxNodeAnim,
+    MAT_FLAG_ADDITIVE, MAT_FLAG_ALPHA_TEST, MAT_FLAG_ENV_MAP, MAT_FLAG_TWO_SIDED, SbxFace,
+    SbxMaterial, SbxMesh, SbxModel, SbxNodeAnim,
 };
 use i82_vfs::VfsProvider;
 
@@ -1126,12 +1126,16 @@ pub fn vegas_facade_lightmap(tex_name: &str) -> Option<(&'static str, &'static s
 pub fn composite_vegas_facade_lightmap(
     facade_tga: &str,
     lightmap_bmp: &str,
+    lit_rooms: bool,
     vfs: &dyn VfsProvider,
 ) -> Option<(Image, Image)> {
     let facade_bytes = vfs.read_bytes(facade_tga).ok()?;
     let light_bytes = vfs.read_bytes(lightmap_bmp).ok()?;
     let facade = decode_tga(&facade_bytes).ok()?;
-    let light = decode_bmp(&light_bytes).ok()?;
+    let mut light = decode_bmp(&light_bytes).ok()?;
+    if lit_rooms {
+        crate::night::light_rooms(&mut light);
+    }
     let fw = facade.width as usize;
     let fh = facade.height as usize;
     let lw = light.width as usize;
@@ -1229,10 +1233,14 @@ fn finish_v5_material(
     let v5 = textures.realism;
     if is_self_lit {
         // Only authored neon, lamps and arrows (additive bit) glow. Plain unlit art does not.
-        if v5.dynamic_lights && (mat.flags & MAT_FLAG_ADDITIVE) != 0 {
+        let neon = textures.neon_lights && textures.neon.is_known_sign(mat);
+        if neon || v5.dynamic_lights && (mat.flags & MAT_FLAG_ADDITIVE) != 0 {
             std_mat.base_color = hdr_lamp(std_mat.base_color, 2.4);
         }
         return;
+    }
+    if textures.neon_lights && !is_vehicle_paint {
+        crate::night::light_lamp_glass(std_mat, mat);
     }
     if is_vehicle_paint && v5.paint_flake {
         std_mat.clearcoat = 1.0;
@@ -1499,7 +1507,7 @@ impl SbxVfxPrototypeCache {
                     let mut mat_handles: Vec<Handle<StandardMaterial>> =
                         Vec::with_capacity(model.materials.len());
                     for mat in &model.materials {
-                        let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+                        let is_self_lit = self.textures.is_self_lit(mat, vfs);
                         let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
                             self.textures
                                 .load(tex_name, TextureRole::Prop, vfs, images)
@@ -1903,7 +1911,7 @@ pub fn spawn_static_sbx_cached(
             let is_env_gloss = !is_glass_mat
                 && (mat.flags & MAT_FLAG_ENV_MAP) != 0
                 && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
-            let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+            let is_self_lit = textures.is_self_lit(mat, vfs);
 
             let mut vegas_emissive: Option<Handle<Image>> = None;
             let mut mr_tex: Option<Handle<Image>> = None;
@@ -1913,9 +1921,12 @@ pub fn spawn_static_sbx_cached(
                     let lm_key = format!("{tga_name}:{light_name}");
                     let pair = if let Some(existing) = cache.vegas_lightmaps.get(&lm_key) {
                         Some(existing.clone())
-                    } else if let Some((base_img, em_img)) =
-                        composite_vegas_facade_lightmap(tga_name, light_name, vfs)
-                    {
+                    } else if let Some((base_img, em_img)) = composite_vegas_facade_lightmap(
+                        tga_name,
+                        light_name,
+                        textures.neon_lights,
+                        vfs,
+                    ) {
                         let p = (images.add(base_img), images.add(em_img));
                         cache.vegas_lightmaps.insert(lm_key, p.clone());
                         Some(p)
@@ -2291,7 +2302,7 @@ pub fn spawn_sbx_model_opts(
         let is_gloss_surface = is_vehicle_paint || is_env_gloss;
         // In SBX materials, bit 0x100 (MAT_FLAG_ADDITIVE) marks self-illuminated / fullbright
         // neon signs, lamps, and Trout Zone arrows rather than translucent additive blending.
-        let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+        let is_self_lit = textures.is_self_lit(mat, vfs);
 
         let mut vegas_emissive: Option<Handle<Image>> = None;
         let mut mr_tex: Option<Handle<Image>> = None;
@@ -2320,7 +2331,7 @@ pub fn spawn_sbx_model_opts(
         } else if let Some(tex_name) = &mat.texture_name {
             if let Some((tga_name, light_name)) = vegas_facade_lightmap(tex_name)
                 && let Some((base_img, em_img)) =
-                    composite_vegas_facade_lightmap(tga_name, light_name, vfs)
+                    composite_vegas_facade_lightmap(tga_name, light_name, textures.neon_lights, vfs)
             {
                 let base_h = images.add(base_img);
                 vegas_emissive = Some(images.add(em_img));
@@ -3409,7 +3420,7 @@ fn spawn_sbx_animated_rig_inner(
         let std_mat = if tag_ambient_prop {
             let is_env_gloss =
                 (mat.flags & MAT_FLAG_ENV_MAP) != 0 && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
-            let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+            let is_self_lit = textures.is_self_lit(mat, vfs);
             let role = if is_env_gloss {
                 TextureRole::VehiclePaint
             } else {
@@ -5831,7 +5842,7 @@ mod tests {
             return;
         };
         let (base_img, em_img) =
-            composite_vegas_facade_lightmap("lv_lfac1.tga", "dplights.bmp", &vfs)
+            composite_vegas_facade_lightmap("lv_lfac1.tga", "dplights.bmp", false, &vfs)
                 .expect("composite lv_lfac1.tga + dplights.bmp");
         assert_eq!(base_img.width(), 64);
         assert_eq!(em_img.width(), 64);

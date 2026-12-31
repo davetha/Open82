@@ -12949,6 +12949,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         RearViewMirrorPlugin,
         PlanarWaterReflectionPlugin,
         i82_render::ground_fade::GroundFadePlugin,
+        i82_render::night::NightFxPlugin,
         MeshBindGroupCachePlugin,
         crate::shell::DynaDyneShellPlugin,
     ));
@@ -16475,6 +16476,7 @@ mod wasm_entry {
             RearViewMirrorPlugin,
             PlanarWaterReflectionPlugin,
             i82_render::ground_fade::GroundFadePlugin,
+            i82_render::night::NightFxPlugin,
             MeshBindGroupCachePlugin,
             crate::shell::DynaDyneShellPlugin,
         ))

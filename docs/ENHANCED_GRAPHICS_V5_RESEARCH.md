@@ -32,15 +32,25 @@ What still looked artificial:
 
 All seven run on WebGL2 and native, so none needs a platform gate.
 
+Three more layers are desktop only and never part of Photoreal or `all`. The browser build logs a
+warning, turns them off, and shows "Desktop only" in the options menu.
+
+| Bit | `RealismOptions` field | CLI name | What it does |
+|---|---|---|---|
+| 7 | `neon_lights` | `neon` | Signs, lit windows and street lamps light night arenas |
+| 8 | `wet_streets` | `wetstreets` | Damp, puddled streets in every night arena, not only rainy ones |
+| 9 | `temporal_aa` | `taa` | Temporal anti-aliasing |
+
 How to turn them on:
 
 - **Web:** choose "Enhanced v5 (Photoreal)" or tick individual layers. Choices persist in
   `localStorage` under `i82_gfx_<name>`. The page passes them as a bit mask in the eighth argument
   of `set_graphics_options`.
 - **Desktop:** `--photoreal-graphics` turns on v4 plus every layer. `--realism pbr,wet` picks layers
-  and overrides the Photoreal set.
+  and overrides the Photoreal set. `night` adds `neon` and `taa`. The full look is
+  `--ultra-graphics --photoreal-graphics --realism all,night`. Only `wetstreets` makes dry levels wet.
 
-Changing any layer except `grade` reloads the arena. HDR lamps only bloom when v4 lighting is on.
+Changing any layer except `grade` and `taa` needs an arena reload. HDR lamps only bloom when v4 lighting is on.
 
 ### 1. Material intelligence
 
@@ -98,13 +108,34 @@ brightness over distance. Solari mode does not use the pool.
 Bevy switches its shadow, midtone and highlight sections at hard thresholds. Different values per
 section visibly posterized m05's asphalt, so v5 uses one shared curve.
 
+### 8. Neon, wet streets and temporal anti-aliasing
+
+All of it is in [`night.rs`](../crates/i82-render/src/night.rs).
+
+- **Lights:** each glowing texel of the original signs, and each lit window, adds its color and area.
+  Nearby patches of similar color merge into one point light. Street lamps use the retail
+  `h_lgtc` cone, which the game never draws. t01 gives about 4,300 lights. The 144 that matter most to
+  the camera are on, and they fade instead of popping. They cast no shadows, so light can pass
+  through walls.
+- **Walls:** Vegas walls ship unlit, so no light could reach them. Painted walls become lit; signs
+  stay self-lit. In levels with 12 or more lit buildings, moonlight and sky light are lowered.
+- **Dry streets (the default):** paved ground is rough, so lights make soft pools and no mirror
+  images. Its generated relief is also flattened, because raking light made roads look rippled.
+- **Wet streets:** with `neon` on, night levels whose authored weather is rain (m07, m15, t14) get
+  damp asphalt with patchy puddles. `wetstreets` does the same on dry levels. Grip and weather do
+  not change. Bevy's screen-space reflections only see deferred surfaces, so wet streets render
+  solid materials deferred. Car paint stays forward because the G-buffer has no clearcoat, so cars are missing from
+  reflections. Off-screen objects are missing too.
+- **`--ultra-graphics` alone** also turns on screen-space reflections, but nothing is deferred there,
+  so they show nothing. That is unchanged.
+- **Hardware ray tracing** turns all three off with a warning.
+
 ## Evaluated and not included
 
 | Option | Why not |
 |---|---|
 | Volumetric sun shafts | Built and tested on desktop in m02, m03, m05, m06 and m10. No shafts were visible: the suns sit about 55 degrees up and shadow maps end at 128 m. It only darkened the image. |
 | Bevy procedural atmosphere | Replaces the original 1999 sky art, and is not available on WebGL2. |
-| TAA | Desktop only. Particles and UV-animated art have no motion vectors, so they would ghost. |
 | SSAO, SSR, contact shadows | Already in `--ultra-graphics`. |
 | Auto-exposure | Needs compute shaders, and would pump between neon and black sky. |
 | Separate clearcoat textures | Exceeds WebGL2's texture-unit limit with IBL and shadows. |

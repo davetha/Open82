@@ -36,6 +36,10 @@ impl FadingGround {
         if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.aerial_haze {
             return None;
         }
+        // Blended ground cannot carry reflections.
+        if crate::night::Pavement::for_arena(cfg, world) == Some(crate::night::Pavement::Wet) {
+            return None;
+        }
         let (_, fog_end, clip) = crate::effective_fog_range(world, cfg);
         let scale = clip / world.clipping_plane.max(150.0);
         Some(Self {

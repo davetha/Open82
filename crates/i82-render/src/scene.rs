@@ -269,6 +269,10 @@ pub fn spawn_arena(
         .id();
 
     let mut textures = TextureCache::for_arena(cfg, msa.world.weather);
+    textures.neon_lights = crate::night::lights_arena(cfg, &msa.world);
+    textures.pavement = crate::night::Pavement::for_arena(cfg, &msa.world);
+    commands.insert_resource(crate::night::WetArena::from(textures.pavement));
+    let mut night_lights = crate::night::NightLightBuilder::new(cfg, &msa_name, &msa.world);
 
     let mut stf_cache = HashMap::new();
     let mut sbx_cache = HashMap::new();
@@ -541,6 +545,11 @@ pub fn spawn_arena(
                     )
                 };
                 if let Ok(maybe_ent) = spawn_res {
+                    if textures.neon_lights {
+                        let owner = maybe_ent.filter(|_| is_breakable_prop || is_named_actor);
+                        let neon = &mut textures.neon;
+                        night_lights.add(geom, model, stf_def, tf, owner, neon, vfs);
+                    }
                     if let Some(ent) = maybe_ent {
                         if is_named_actor {
                             commands.entity(ent).insert(crate::MissionActorVisual {
@@ -757,6 +766,9 @@ pub fn spawn_arena(
         }
     }
 
+    if textures.neon_lights {
+        summary.lights_spawned += night_lights.spawn(commands, root);
+    }
     static_prop_cache.flush_world_batches(
         commands,
         root,
