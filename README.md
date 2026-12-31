@@ -84,11 +84,12 @@ Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycl
 - **Modern WebSocket Multiplayer (`i82-server`)**:
   - All classic modes: **Capture the Trout** (2–4 teams), **Hot Potato**, **Kill Fest** (FFA & 2–4 Team Kill Fest), **Scored**, and **Race**.
   - Custom player-hosted rooms (auto-closing at 0 players), password protection, Ready/Launch staging, `editgame.ldl` + `.msa` `No_*` restrictions, host-managed AI bot slots (`0–7` bots with host migration), and live custom map/mod sharing.
-- **Unified Cross-Platform Rust DynaDyne 8200 Shell (Desktop, Web & Mobile)**: Both the native Vulkan / DX12 / Metal desktop app (`open82`) and the WebAssembly WebGL2 build (`web/`) compile the exact same Rust/Bevy DynaDyne 8200 shell (`crates/i82-client/src/shell/`) rendered with authentic 1999 `ui565.zfs` `.rim` art, pure-black retail `logload1/2.bmp` loading screen, interactive dropdown menus, responsive mobile portrait/landscape layouts, persistent settings & Trip Campaign completion, Trip (17 missions), Training Tapes 1 & 2, Instant Action, authentic top-down Tetris Vehicle Garage (`svcwbg01`/`svcwcr01`, MSB-first bitmasks, internal-upgrade cell locking, `Revert`, `Save .VDF` & `Load .VDF`), live `.tga` Paint Shop swatches, 42-key rebind, Options, Match/Mission Debriefing, and Cross-Play `ws://`/`wss://` Multiplayer (`T` in-game chat + `Tab` ALL/TEAM/WHISPER).
+- **Unified Cross-Platform Rust DynaDyne 8200 Shell (Desktop, Web & Mobile)**: Both the native Vulkan / DX12 / Metal desktop app (`open82`) and the WebAssembly WebGL2 build (`web/`) compile the exact same Rust/Bevy DynaDyne 8200 shell (`crates/i82-client/src/shell/`) rendered with authentic 1999 `ui565.zfs` `.rim` art, pure-black retail `logload1/2.bmp` loading screen, interactive dropdown menus, responsive mobile portrait/landscape layouts, persistent settings & Trip Campaign completion, Trip (17 missions), Training Tapes 1 & 2, Instant Action, authentic top-down Tetris Vehicle Garage (`svcwbg01`/`svcwcr01`, MSB-first bitmasks, internal-upgrade cell locking, `Revert`, `Save .VDF` & `Load .VDF`), live `.tga` Paint Shop swatches, 43-key rebind with automatic conflict swap & 1999 Numpad preset, Options (Particle Detail, Bail-Out Dive, Debug Overlay), pixel-aligned retail `font.met` Scoreboard, Match/Mission Debriefing, and Cross-Play `ws://`/`wss://` Multiplayer (Host time/score/potato/auto-respawn controls, paged V-Net room browser, `PgDn` in-game chat + `Tab` ALL/TEAM/WHISPER).
 - **Cross-Platform Desktop, Web & Mobile**:
   - Native Vulkan / DX12 / Metal desktop binary (`open82`) + WebAssembly WebGL2 browser build (`web/`).
   - Multi-touch mobile/tablet driving overlay with a tactile `SLIDE TO STEER` analog thumb-slider, plus Gamepad API support.
-- **Native Custom Maps, Paints & Variants**: Drop legacy Terraformer maps (`.msa`, `.mrm`/`.mr~`, `.stf`, `.sbx`), custom `.tga` skins, or `.vdf` variants into `addon/` / `paint/` / `variant/` or drag-and-drop them straight into the browser.
+  - Built-in freeze-proof onscreen diagnostic overlay (`?debug=1` on web, `--debug-overlay` on native, or **`F9`** anywhere) showing GPU/WebGL2 renderer & SwiftShader detection, FPS/frame time, stage-by-stage boot trace, and `localStorage` stall breadcrumbs.
+- **Native Custom Maps, `.zfs` Packs, Paints & Variants**: Drop legacy Terraformer maps (`.msa`, `.mrm`/`.mr~`, `.stf`, `.sbx`), `.zfs` archive packs, custom `.tga` skins, or `.vdf` variants into `addon/` / `paint/` / `variant/` or drag-and-drop them straight onto the browser window.
 
 ---
 
@@ -102,7 +103,7 @@ Unlock hidden/cut 1999 disc artifacts — including the restored **Cut Motorcycl
 | Specials & Countermeasures | `E` (Activate) · `Q` (Next Special) · `7–0` / `-` (Direct Slot) |
 | Target Lock | `T` (Next Enemy) · `Y` (Next Friendly) · `F` (Cycle Friendly) |
 | Camera & Look | `F1` Interior · `F2` Chase · `F3` Target · `F4` Cinematic · `C` Cycle Cam · `F5` / `Delete` Scoreboard · `N` Mirror · `[` / `]` / `V` Look Left / Right / Back |
-| Exit / Enter Car & Interact | `X` (Exit/Enter Car & Use Switch) · `L` (Headlights) · `R` (Respawn) · `P` (Taurus Poetry VO) · `H` (Horn / Police Siren) · `M` (Wireframe Map) · `Esc` (DynaDyne 8200 Menu) |
+| Exit / Enter Car & Interact | `X` (Exit/Enter Car & Use Switch) · `L` (Headlights) · `R` (Respawn) · `P` (Taurus Poetry VO) · `H` (Horn / Police Siren) · `M` (Wireframe Map) · `PgDn` (In-Game Chat) · `F9` (Debug Overlay) · `Esc` (DynaDyne 8200 Menu) |
 
 ---
 
