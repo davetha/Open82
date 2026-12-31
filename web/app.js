@@ -630,6 +630,19 @@ function startHostBridgeLoop() {
                 a.download = obj.filename || "custom.vdf";
                 a.click();
                 setTimeout(() => URL.revokeObjectURL(url), 2000);
+              } else if (obj.action === "gamepad_rumble" && navigator.getGamepads) {
+                for (const gp of navigator.getGamepads()) {
+                  if (gp?.vibrationActuator?.playEffect) {
+                    gp.vibrationActuator
+                      .playEffect("dual-rumble", {
+                        startDelay: 0,
+                        duration: Math.max(40, Math.min(800, Number(obj.ms) || 120)),
+                        strongMagnitude: Math.max(0, Math.min(1, Number(obj.strong) || 0.5)),
+                        weakMagnitude: Math.max(0, Math.min(1, Number(obj.weak) || 0.3)),
+                      })
+                      .catch(() => {});
+                  }
+                }
               }
             } catch {}
           }

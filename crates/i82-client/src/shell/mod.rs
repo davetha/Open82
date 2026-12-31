@@ -2589,7 +2589,11 @@ fn shell_net_and_art_poll_system(
 
     if net.ws_connected
         && let Some(sim) = active_sim.as_deref()
-        && let Some(player) = sim.session.vehicles.first()
+        && let Some((pidx, player)) = sim
+            .session
+            .player_vehicle_index()
+            .and_then(|i| sim.session.vehicles.get(i).map(|v| (i, v)))
+            .or_else(|| sim.session.vehicles.first().map(|v| (0, v)))
     {
         net.state_send_accum += time.delta_secs();
         if net.state_send_accum >= 0.05 {
@@ -2602,7 +2606,9 @@ fn shell_net_and_art_poll_system(
             let flags: u8 = (if player.braking { 1 } else { 0 })
                 | (if player.headlights_on { 2 } else { 0 })
                 | (if player.no2_timer > 0.0 { 4 } else { 0 })
-                | (if player.siren_active() { 8 } else { 0 });
+                | (if player.siren_active() { 8 } else { 0 })
+                | (if player.siren_switch() { 16 } else { 0 })
+                | (if player.siren_on { 32 } else { 0 });
             let bots = if net.is_host() {
                 sim.session.mp_bot_poses()
             } else {
@@ -2611,7 +2617,7 @@ fn shell_net_and_art_poll_system(
             let turret_yaw = sim
                 .session
                 .vehicle_weapons
-                .first()
+                .get(pidx)
                 .and_then(|ws| ws.iter().find(|w| w.turreted).map(|w| w.turret_yaw))
                 .unwrap_or(0.0);
             let wheel_blown: u8 = player

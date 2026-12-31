@@ -5017,8 +5017,8 @@ pub fn step_simulation_system(
                     }
                 }
                 if rumble_ms > 0 {
-                    wasm_entry::queue_outbound_mp_json(format!(
-                        "{{\"type\":\"gamepad_rumble\",\"strong\":{:.2},\"weak\":{:.2},\"ms\":{}}}",
+                    wasm_entry::request_host_action(&format!(
+                        "{{\"action\":\"gamepad_rumble\",\"strong\":{:.2},\"weak\":{:.2},\"ms\":{}}}",
                         rumble_strong, rumble_weak, rumble_ms
                     ));
                 }
@@ -15584,13 +15584,7 @@ mod wasm_entry {
         let mut remaining = Vec::with_capacity(session.events.len());
         for ev in session.events.drain(..) {
             if let SimEvent::MissionResult { succeeded, quip } = ev {
-                let q_json = match quip {
-                    Some(q) => format!("\"{}\"", q.replace('\\', "\\\\").replace('"', "\\\"")),
-                    None => "null".to_string(),
-                };
-                queue_outbound_mp_json(format!(
-                    "{{\"type\":\"mission_result\",\"succeeded\":{succeeded},\"quip\":{q_json}}}"
-                ));
+                super::push_mission_result(succeeded, quip);
             } else {
                 remaining.push(ev);
             }
