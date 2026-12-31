@@ -13277,6 +13277,7 @@ mod wasm_entry {
         level: String,
         queue: AssetQueue,
         in_flight: Arc<Mutex<usize>>,
+        pending_fetches: Arc<Mutex<std::collections::VecDeque<String>>>,
         requested: HashSet<String>,
         stage: WasmLoadStage,
         pending_vehicle: Option<String>,
@@ -13313,12 +13314,66 @@ mod wasm_entry {
             .unwrap_or_default()
     }
 
+    const MAX_CONCURRENT_WASM_FETCHES: usize = 16;
+
+    fn pump_pending_fetches_shared(
+        base_url: String,
+        queue: AssetQueue,
+        in_flight: Arc<Mutex<usize>>,
+        pending_fetches: Arc<Mutex<std::collections::VecDeque<String>>>,
+    ) {
+        loop {
+            let key = {
+                let mut count = in_flight.lock().unwrap();
+                if *count >= MAX_CONCURRENT_WASM_FETCHES {
+                    break;
+                }
+                let Some(next) = pending_fetches.lock().unwrap().pop_front() else {
+                    break;
+                };
+                *count += 1;
+                next
+            };
+            let url = format!("{base_url}/assets/file/{key}");
+            let base_next = base_url.clone();
+            let queue_next = queue.clone();
+            let in_flight_next = in_flight.clone();
+            let pending_next = pending_fetches.clone();
+            ehttp::fetch(ehttp::Request::get(url), move |resp| {
+                if let Ok(r) = resp
+                    && r.ok
+                {
+                    queue_next.lock().unwrap().push((key, r.bytes));
+                }
+                {
+                    let mut count = in_flight_next.lock().unwrap();
+                    *count = count.saturating_sub(1);
+                }
+                pump_pending_fetches_shared(base_next, queue_next, in_flight_next, pending_next);
+            });
+        }
+    }
+
+    fn pump_pending_fetches(loader: &WasmAssetLoader) {
+        pump_pending_fetches_shared(
+            loader.base_url.clone(),
+            loader.queue.clone(),
+            loader.in_flight.clone(),
+            loader.pending_fetches.clone(),
+        );
+    }
+
     fn enqueue_fetch(loader: &mut WasmAssetLoader, file_name: &str) {
         let key = file_name.trim().to_ascii_lowercase();
-        // B2: allow `.aim` navmesh fetches in the browser so all 9 arenas with `.aim` meshes navigate properly
+        // B2: allow `.aim` navmesh fetches in the browser so all 9 arenas with `.aim` meshes navigate properly.
+        // Wave 197: skip `.wav`/`.ogg` in WASM overlay prefetch because Bevy AudioPlugin is disabled on
+        // wasm32 and `web/app.js` streams audio lazily on demand via `/assets/file/<wav>` (saves 160+
+        // boot HTTP requests and tens of MB of unused WASM heap RAM).
         if key.is_empty()
             || key == "user.vdf"
             || key == "none"
+            || key.ends_with(".wav")
+            || key.ends_with(".ogg")
             || super::is_synthetic_runtime_vdf(&key)
             || super::is_unshipped_retail_asset(&key)
             || !loader.requested.insert(key.clone())
@@ -13333,19 +13388,8 @@ mod wasm_entry {
             loader.queue.lock().unwrap().push((key, bytes));
             return;
         }
-        let url = format!("{}/assets/file/{key}", loader.base_url);
-        let queue = loader.queue.clone();
-        let in_flight = loader.in_flight.clone();
-        *in_flight.lock().unwrap() += 1;
-        ehttp::fetch(ehttp::Request::get(url), move |resp| {
-            if let Ok(r) = resp
-                && r.ok
-            {
-                queue.lock().unwrap().push((key, r.bytes));
-            }
-            let mut count = in_flight.lock().unwrap();
-            *count = count.saturating_sub(1);
-        });
+        loader.pending_fetches.lock().unwrap().push_back(key);
+        pump_pending_fetches(loader);
     }
 
     /// Enqueues a stock `.vdf` and its `.cdf` / `.sbx` / wheel / paint dependencies when absent,
@@ -15064,7 +15108,9 @@ mod wasm_entry {
             }
         }
 
-        let remaining = *loader.in_flight.lock().unwrap();
+        pump_pending_fetches(&loader);
+        let remaining =
+            *loader.in_flight.lock().unwrap() + loader.pending_fetches.lock().unwrap().len();
         {
             let stage_str = match loader.stage {
                 WasmLoadStage::FetchingMsa => "FetchingMsa",
@@ -16240,6 +16286,7 @@ mod wasm_entry {
             level,
             queue: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(Mutex::new(0)),
+            pending_fetches: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             requested: HashSet::new(),
             stage: if start_in_menu {
                 WasmLoadStage::Ready
@@ -17378,13 +17425,17 @@ mod tests {
                 sim.pedestrian.position + Vec3::Y * 1.45
             };
             if let Some(hit) = sim.world.camera_ray_fraction(pivot, cam_pos) {
-                anomalies.push(format!("{msa_name}: center camera ray blocked at t={hit:.3}"));
+                anomalies.push(format!(
+                    "{msa_name}: center camera ray blocked at t={hit:.3}"
+                ));
             }
             if let Some(hit) = sim
                 .world
                 .camera_ray_fraction(pivot + low_off, cam_pos + low_off)
             {
-                anomalies.push(format!("{msa_name}: lower camera ray blocked at t={hit:.3}"));
+                anomalies.push(format!(
+                    "{msa_name}: lower camera ray blocked at t={hit:.3}"
+                ));
             }
             for _ in 0..60 {
                 let _ = sim.step(FIXED_DT, &PlayerCommand::default());
