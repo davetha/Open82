@@ -805,9 +805,11 @@ window.addEventListener("unhandledrejection", (e) => {
 if (typeof window.fetch === "function") {
   const origFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
+    const urlStr = typeof args[0] === "string" ? args[0] : args[0]?.url || String(args[0]);
     const resp = await origFetch(...args);
-    if (!resp.ok && !String(args[0]).includes("favicon")) {
-      debugState.httpErrors.push(`${resp.status} ${String(args[0]).slice(0, 64)}`);
+    if (!resp.ok && !urlStr.includes("favicon")) {
+      const shortUrl = urlStr.replace(/^https?:\/\/[^/]+/, "");
+      debugState.httpErrors.push(`${resp.status} ${shortUrl.slice(0, 64)}`);
       if (debugState.enabled) renderDebugOverlay();
     }
     return resp;
