@@ -5445,7 +5445,9 @@ fn render_mobile_shell(
             }
         }
         ShellScreen::Garage => {
-            render_mobile_garage(commands, body, vp, shell, catalog, art, vfs, images, chrome);
+            render_mobile_garage(
+                commands, body, vp, shell, catalog, net, art, vfs, images, chrome,
+            );
         }
         ShellScreen::Trip => render_trip_screen(commands, body, shell, chrome),
         ShellScreen::Training => render_training_screen(commands, body, chrome),
@@ -5657,6 +5659,7 @@ fn render_mobile_garage(
     vp: ViewportLayout,
     shell: &ShellState,
     catalog: &ShellCatalogRes,
+    net: &ShellNetClient,
     art: &mut ShellArtCache,
     vfs: &dyn i82_vfs::VfsProvider,
     images: &mut Assets<Image>,
@@ -5673,6 +5676,19 @@ fn render_mobile_garage(
         .active_space_idx
         .min(spaces.len().saturating_sub(1));
     let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+    let room_violations = if net.ws_connected {
+        room_rule_violations(
+            &car,
+            &totals,
+            &shell.garage.placements,
+            &all_weapons,
+            net.room_max_value,
+            &net.room_max_weight_class,
+            &net.room_restrict_flags,
+        )
+    } else {
+        Vec::new()
+    };
 
     commands.spawn((
         ChildOf(parent),
@@ -5689,6 +5705,17 @@ fn render_mobile_garage(
         },
         TextColor(C_RETAIL_GREEN),
     ));
+    if !room_violations.is_empty() {
+        commands.spawn((
+            ChildOf(parent),
+            Text::new(format!("ROOM RULE: {}", room_violations.join(" | "))),
+            TextFont {
+                font_size: FontSize::Px(11.5),
+                ..default()
+            },
+            TextColor(C_RED),
+        ));
+    }
 
     let tabs = commands
         .spawn((
@@ -5727,9 +5754,33 @@ fn render_mobile_garage(
     spawn_mobile_chip_btn(
         commands,
         tabs,
+        "Revert",
+        ShellAction::GarageRevert,
+        C_AMBER,
+        chrome,
+    );
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
         "Stock",
         ShellAction::GarageRestoreStock,
         C_AMBER,
+        chrome,
+    );
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
+        "Load .VDF",
+        ShellAction::GarageLoadVdf,
+        C_MINT,
+        chrome,
+    );
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
+        "Save .VDF",
+        ShellAction::GarageSaveVdf,
+        C_MINT,
         chrome,
     );
 
@@ -5909,16 +5960,21 @@ fn render_mobile_garage(
     let page = shell.garage.part_page.min(total_pages - 1);
     for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
         let selected = shell.garage.selected_part_idx == *orig_idx;
+        let banned = net.ws_connected && part_banned_by_room(wp, &net.room_restrict_flags);
         let row = commands
             .spawn((
                 ChildOf(parts_col),
                 ShellAction::GarageSelectPart(*orig_idx),
-                BackgroundColor(if selected {
+                BackgroundColor(if banned {
+                    Color::srgba(0.18, 0.04, 0.04, 0.90)
+                } else if selected {
                     Color::srgba(0.06, 0.25, 0.12, 0.94)
                 } else {
                     Color::srgba(0.03, 0.06, 0.09, 0.90)
                 }),
-                BorderColor::all(if selected {
+                BorderColor::all(if banned {
+                    C_RED
+                } else if selected {
                     C_RETAIL_GREEN
                 } else {
                     C_CRT_BORDER
@@ -5937,12 +5993,22 @@ fn render_mobile_garage(
             .id();
         commands.spawn((
             ChildOf(row),
-            Text::new(wp.name.clone()),
+            Text::new(if banned {
+                format!("[BANNED] {}", wp.name)
+            } else {
+                wp.name.clone()
+            }),
             TextFont {
-                font_size: FontSize::Px(13.0),
+                font_size: FontSize::Px(12.5),
                 ..default()
             },
-            TextColor(if selected { C_RETAIL_GREEN } else { C_PHOSPHOR }),
+            TextColor(if banned {
+                C_RED
+            } else if selected {
+                C_RETAIL_GREEN
+            } else {
+                C_PHOSPHOR
+            }),
         ));
         commands.spawn((
             ChildOf(row),
