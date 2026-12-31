@@ -4096,6 +4096,95 @@ pub fn clamp_camera_against_world(
     }
 }
 
+/// Ray-OBB test against every active vehicle (inflated to include roof turrets/miniguns)
+/// so an on-foot pedestrian chase camera never clips inside a nearby parked car/truck (e.g. t17).
+fn vehicles_camera_ray_hit(
+    vehicles: &[i82_sim::vehicle::VehicleState],
+    from: Vec3,
+    to: Vec3,
+) -> Option<(f32, f32)> {
+    let delta = to - from;
+    let mut best: Option<(f32, f32)> = None;
+    for v in vehicles {
+        let inv = v.rotation.inverse();
+        let center = v.position + v.rotation * Vec3::new(0.0, 0.45, 0.0);
+        let half = Vec3::new(
+            v.spec.half_width + 0.35,
+            v.spec.half_height + 0.95,
+            v.spec.half_length + 0.35,
+        );
+        let lo_local = inv * (from - center);
+        let d_local = inv * delta;
+        let mut tmin = 0.0f32;
+        let mut tmax = 1.0f32;
+        let mut hit = true;
+        for axis in 0..3 {
+            let o = lo_local[axis];
+            let d = d_local[axis];
+            let h = half[axis];
+            if d.abs() < 1e-6 {
+                if o < -h || o > h {
+                    hit = false;
+                    break;
+                }
+            } else {
+                let inv_d = 1.0 / d;
+                let mut t1 = (-h - o) * inv_d;
+                let mut t2 = (h - o) * inv_d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    hit = false;
+                    break;
+                }
+            }
+        }
+        if hit && tmax >= 0.0 && tmin <= 1.0 {
+            let roof_clear_y = v.position.y + v.spec.half_height + 2.35;
+            if best.is_none_or(|(bt, _)| tmin < bt) {
+                best = Some((tmin, roof_clear_y));
+            }
+        }
+    }
+    best
+}
+
+fn clamp_ped_camera_against_world_and_vehicles(
+    sim: &SimSession,
+    pivot: Vec3,
+    raw_pos: Vec3,
+) -> Vec3 {
+    let base = clamp_camera_against_world(&sim.world, pivot, raw_pos);
+    let Some((hit_t, roof_clear_y)) = vehicles_camera_ray_hit(&sim.vehicles, pivot, base) else {
+        return base;
+    };
+    let delta = base - pivot;
+    let dist = delta.length().max(0.01);
+    let horiz = Vec3::new(delta.x, 0.0, delta.z).normalize_or(Vec3::Z);
+    // Try progressively rotated/elevated over-the-shoulder positions until we have a completely
+    // clear sightline from Taurus's pivot to the camera with zero vehicle or world occlusion.
+    let mut candidates = Vec::with_capacity(14);
+    if hit_t > 0.45 / dist {
+        candidates.push(pivot + delta * (hit_t - 0.45 / dist).clamp(0.18, 1.0));
+    }
+    for deg in [35.0_f32, -35.0, 70.0, -70.0, 110.0, -110.0, 150.0, -150.0] {
+        let dir = Quat::from_rotation_y(deg.to_radians()) * horiz;
+        candidates.push(pivot + dir * 3.8 + Vec3::Y * 1.4);
+    }
+    candidates.push(Vec3::new(base.x, base.y.max(roof_clear_y + 2.2), base.z));
+    candidates.push(pivot + horiz * 1.8 + Vec3::Y * 2.4);
+    for cand in candidates {
+        let clamped = clamp_camera_against_world(&sim.world, pivot, cand);
+        if vehicles_camera_ray_hit(&sim.vehicles, pivot, clamped).is_none() {
+            return clamped;
+        }
+    }
+    pivot + Vec3::Y * 3.5 + horiz * 0.8
+}
+
 pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
     let mode = sim_res.cam_mode;
@@ -4214,7 +4303,7 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
             let pivot = ppos + Vec3::Y * 1.45;
             let raw_pos = ppos - fwd * 4.4 + right * 0.65 + Vec3::Y * 2.2;
             (
-                clamp_camera_against_world(&sim.world, pivot, raw_pos),
+                clamp_ped_camera_against_world_and_vehicles(sim, pivot, raw_pos),
                 ppos + fwd * 8.0 + Vec3::Y * 1.45,
             )
         }
@@ -4304,7 +4393,7 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
         let pivot = p.position + Vec3::Y * 1.45;
         let raw_pos = p.position - fwd * 4.4 + right * 0.65 + Vec3::Y * 2.2;
         (
-            clamp_camera_against_world(&sim.world, pivot, raw_pos),
+            clamp_ped_camera_against_world_and_vehicles(sim, pivot, raw_pos),
             p.position + fwd * 8.0 + Vec3::Y * 1.45,
         )
     }
@@ -17526,6 +17615,13 @@ mod tests {
             {
                 anomalies.push(format!(
                     "{msa_name}: lower camera ray blocked at t={hit:.3}"
+                ));
+            }
+            if sim.player_vehicle_index().is_none()
+                && let Some((hit, _)) = vehicles_camera_ray_hit(&sim.vehicles, pivot, cam_pos)
+            {
+                anomalies.push(format!(
+                    "{msa_name}: on-foot chase camera blocked by vehicle at t={hit:.3}"
                 ));
             }
             for _ in 0..60 {
