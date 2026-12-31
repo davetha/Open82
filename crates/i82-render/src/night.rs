@@ -174,19 +174,30 @@ pub(crate) fn light_lamp_glass(out: &mut StandardMaterial, mat: &SbxMaterial) {
 /// still need their moonlight to be playable, however many tunnel lamps they have.
 const CITY_BUILDINGS: usize = 12;
 
-/// In a lit city the neon is the brightest thing on the street, so moonlight steps back.
-fn dim_moonlight(world: &mut World, root: Entity) {
-    const MOON: f32 = 0.12;
+/// In a lit city the neon is the brightest thing on the street, so moonlight steps back. It
+/// stays strong enough to show the road and other cars where there is no neon. The level is
+/// fixed because t24 and t25 author grey light, which Enhanced takes for day and dims already.
+fn set_city_moonlight(world: &mut World, root: Entity) {
+    const MOON_LUX: f32 = 3_600.0;
+    const SKY: f32 = 0.65;
     let mut suns = world.query::<(&mut DirectionalLight, &ChildOf)>();
-    for (mut sun, _) in suns.iter_mut(world).filter(|(_, c)| c.parent() == root) {
-        sun.illuminance *= MOON;
+    let mut ours: Vec<_> = suns
+        .iter_mut(world)
+        .filter(|(_, c)| c.parent() == root)
+        .map(|(sun, _)| sun)
+        .collect();
+    let brightest = ours.iter().fold(0.0_f32, |max, s| max.max(s.illuminance));
+    if brightest > 0.0 {
+        for sun in &mut ours {
+            sun.illuminance *= MOON_LUX / brightest;
+        }
     }
     // The client restores the sun from here when the player leaves a tunnel.
     if let Some(mut lighting) = world.get_resource_mut::<UndergroundLightingConfig>() {
-        lighting.surface_sun_illuminance *= MOON;
+        lighting.surface_sun_illuminance = MOON_LUX;
     }
     if let Some(mut sky) = world.get_resource_mut::<ArenaSkyEnvironmentMap>() {
-        sky.env_map.intensity *= MOON.sqrt();
+        sky.env_map.intensity *= SKY;
     }
 }
 
@@ -610,7 +621,7 @@ impl NightLightBuilder {
             "Neon Lighting: {count} lights from the level's own signs, windows and lamps ({lamp_count} street lamps, city: {city})"
         );
         if city {
-            commands.queue(move |world: &mut World| dim_moonlight(world, root));
+            commands.queue(move |world: &mut World| set_city_moonlight(world, root));
         }
         count
     }
@@ -1353,5 +1364,30 @@ mod tests {
                 .iter()
                 .all(|l| l.direction.y < -0.7 && l.reach > 2.0)
         );
+    }
+
+    #[test]
+    fn every_neon_city_gets_the_same_moonlight_and_keeps_its_fill_ratio() {
+        for authored in [1_650.0, 9_000.0] {
+            let mut world = World::new();
+            let root = world.spawn_empty().id();
+            let mut light = |illuminance, parent| {
+                let sun = DirectionalLight {
+                    illuminance,
+                    ..default()
+                };
+                world.spawn((sun, ChildOf(parent))).id()
+            };
+            let (moon, fill) = (light(authored, root), light(authored * 0.18, root));
+            let elsewhere = world.spawn_empty().id();
+            let other = world
+                .spawn((DirectionalLight::default(), ChildOf(elsewhere)))
+                .id();
+            set_city_moonlight(&mut world, root);
+            let lux = |e| world.get::<DirectionalLight>(e).unwrap().illuminance;
+            assert!((lux(moon) - 3_600.0).abs() < 1.0);
+            assert!((lux(fill) - 648.0).abs() < 1.0);
+            assert_eq!(lux(other), DirectionalLight::default().illuminance);
+        }
     }
 }
