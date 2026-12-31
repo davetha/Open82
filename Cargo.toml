@@ -4,6 +4,7 @@ members = [
     "crates/i82-formats",
     "crates/i82-vfs",
     "crates/i82-inspect",
+    "crates/i82-remaster",
     "crates/i82-render",
     "crates/i82-sim",
     "crates/i82-ui",
@@ -72,6 +73,10 @@ console_error_panic_hook = "0.1"
 opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 3
+
+# Generates meshes and textures at load; far too slow otherwise.
+[profile.dev.package.i82-remaster]
 opt-level = 3
 
 [profile.release]

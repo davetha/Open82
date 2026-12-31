@@ -101,6 +101,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 pub mod ground_strips;
+pub mod preload;
 pub mod shell;
 pub mod storm_bolt;
 
@@ -10281,7 +10282,7 @@ impl VehiclePaintDamageState {
 
         // Ensure this vehicle entity owns a cloned paint material + image canvas.
         if let std::collections::hash_map::Entry::Vacant(slot) = self.canvases.entry(veh_entity) {
-            let Some((w, h, base_rgba)) = decode_raw_rgba_for_paint(&surface.paint_name, vfs)
+            let Some((w, h, mut base_rgba)) = decode_raw_rgba_for_paint(&surface.paint_name, vfs)
             else {
                 return false;
             };
@@ -10306,6 +10307,15 @@ impl VehiclePaintDamageState {
             }
             if painted_entities.is_empty() {
                 return false;
+            }
+            // The raw sheet still has the black arches that a detailed car cuts out for real.
+            if let Some(sheet) = &surface.detailed_sheet
+                && sheet.len() == base_rgba.len()
+            {
+                // Alpha stays: it tells the stamp which pixels are paint and which are chrome.
+                for (to, from) in base_rgba.chunks_exact_mut(4).zip(sheet.chunks_exact(4)) {
+                    to[..3].copy_from_slice(&from[..3]);
+                }
             }
             let img = build_opaque_paint_image_from_rgba(w, h, &base_rgba, anisotropic);
             let img_h = images.add(img);
@@ -12755,6 +12765,8 @@ pub fn i82_solari_lighting() -> SolariLighting {
 }
 
 pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let made_ahead = preload::preload_in_terminal(&vfs, &launch);
     let (w, h) = launch.window_size;
     let mut app = App::new();
     let hw_rt = launch.render_config.hardware_raytracing;
@@ -12848,7 +12860,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 sync_remote_pedestrians_system.after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
-                process_pending_reload,
+                process_pending_reload.run_if(preload::ready),
                 sync_enhanced_camera_fx_system,
             ),
         )
@@ -12865,9 +12877,12 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         );
     #[cfg(not(target_arch = "wasm32"))]
     {
-        app.add_systems(
+        app.insert_resource(made_ahead).add_systems(
             Update,
-            gamepad::read_gamepads.before(step_simulation_system),
+            (
+                gamepad::read_gamepads.before(step_simulation_system),
+                preload::preload_models_system.before(process_pending_reload),
+            ),
         );
         i82_audio::register_stereo_audio(&mut app);
     }
@@ -20554,5 +20569,79 @@ Vehicle_Data {
                 "{level}: the outdoor layers changed the simulation"
             );
         }
+    }
+
+    /// Loads a level the way the game does, drives and shoots, and records everything the
+    /// simulation produces. Detailed models must not change one digit of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn detailed_models_leave_the_simulation_identical() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).expect("the game files");
+        let play = |layers: &str| {
+            let config = I82RenderConfig {
+                realism: i82_render::RealismOptions::parse_list(layers).unwrap(),
+                ..default()
+            };
+            let mut world = World::new();
+            world.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            let (_, _, _, mut active, _) = spawn_playable_arena(
+                &mut Commands::new(&mut queue, &world),
+                "t03",
+                &vfs,
+                &mut Assets::default(),
+                &mut Assets::default(),
+                &mut Assets::default(),
+                &config,
+                CameraMode::Chase,
+                GameMode::KillFest,
+                true,
+            )
+            .unwrap();
+            queue.apply(&mut world);
+            let people = world
+                .query::<&bevy::mesh::skinning::SkinnedMesh>()
+                .iter(&world)
+                .count();
+            let meshes = world.query::<&Mesh3d>().iter(&world).count();
+            let sim = &mut active.session;
+            let mut log = Vec::new();
+            for tick in 0..300 {
+                let cmd = PlayerCommand {
+                    vehicle: i82_sim::vehicle::VehicleInput {
+                        throttle: 1.0,
+                        steer: (tick as f32 * 0.05).sin(),
+                        fire: tick % 40 < 20,
+                        ..default()
+                    },
+                    ..default()
+                };
+                let events = sim.step(FIXED_DT, &cmd);
+                log.push(format!(
+                    "{events:?} {:?} {:?}",
+                    sim.vehicles, sim.pedestrian
+                ));
+            }
+            // Walls and props stop shots at the same places.
+            let from = sim.player_position() + Vec3::Y;
+            for i in 0..720 {
+                let (s, c) = (i as f32 / 720.0 * std::f32::consts::TAU).sin_cos();
+                let hit = sim
+                    .world
+                    .solid_ray_fraction(from, from + Vec3::new(s, 0.0, c) * 400.0);
+                log.push(format!("{hit:?}"));
+            }
+            (log, people, meshes)
+        };
+        let ((off, no_people, few), (on, people, many)) = (play("all"), play("all,models"));
+        assert_eq!(no_people, 0);
+        assert!(people > 0 && many > few, "the layers did not run");
+        for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+            assert!(a == b, "record {i} differs");
+        }
+        assert_eq!(off.len(), on.len());
     }
 }

@@ -149,7 +149,8 @@ mod native {
         /// Pick Enhanced v5 layers: all or a list of pbr,parallax,flake,wet,haze,lights,grade.
         /// Add night (or neon,taa) for neon lighting and temporal anti-aliasing. wetstreets makes
         /// every night street wet; without it only rainy levels are. Add world (or sky,ground,cover)
-        /// for a physically based sky with matching light, natural ground and plants
+        /// for a physically based sky with matching light, natural ground and plants. Add models (or
+        /// cars,buildings,peds) for detailed models generated from the original files
         /// (overrides the --photoreal-graphics set; Enhanced v4 switches stay separate)
         #[arg(long, value_name = "LAYERS", value_parser = RealismOptions::parse_list)]
         realism: Option<RealismOptions>,

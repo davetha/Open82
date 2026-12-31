@@ -3581,11 +3581,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "i82-remaster"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "glam",
+ "i82-formats",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "i82-render"
 version = "0.1.0"
 dependencies = [
  "bevy",
  "i82-formats",
+ "i82-remaster",
  "i82-vfs",
  "serde",
  "thiserror 2.0.24",

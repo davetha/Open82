@@ -48,11 +48,18 @@ pub struct RealismOptions {
     pub fine_ground: bool,
     /// Desktop: grass, dry shrubs and stones. They have no collision.
     pub ground_cover: bool,
+    /// Desktop: smooth car bodies, round wheels, separate glass and chrome, built from the
+    /// original models at load. Looks only: physics and hits keep the original meshes.
+    pub detailed_cars: bool,
+    /// Desktop: windows, sills and ledges with real depth on original building fronts.
+    pub detailed_buildings: bool,
+    /// Desktop: one smooth skinned body per pedestrian instead of separate boxes.
+    pub detailed_peds: bool,
 }
 
 impl RealismOptions {
     /// Flags in bridge bit order (bit 0 first). `web/app.js` `GFX_V5` mirrors this order.
-    fn flags(&mut self) -> [&mut bool; 13] {
+    fn flags(&mut self) -> [&mut bool; 16] {
         [
             &mut self.pbr_materials,
             &mut self.parallax_relief,
@@ -67,20 +74,45 @@ impl RealismOptions {
             &mut self.real_sky,
             &mut self.fine_ground,
             &mut self.ground_cover,
+            &mut self.detailed_cars,
+            &mut self.detailed_buildings,
+            &mut self.detailed_peds,
         ]
     }
+
+    /// Bridge bit of each entry in [`Self::flags`]. The generated models start at bit 20.
+    const BITS: [u32; 16] = [
+        1,
+        1 << 1,
+        1 << 2,
+        1 << 3,
+        1 << 4,
+        1 << 5,
+        1 << 6,
+        1 << 7,
+        1 << 8,
+        1 << 9,
+        1 << 10,
+        1 << 11,
+        1 << 12,
+        1 << 20,
+        1 << 21,
+        1 << 22,
+    ];
 
     /// The Photoreal set. It runs everywhere, browser included.
     const ALL: u32 = 0x7f;
     /// Layers that need the desktop build. No preset includes them.
-    pub const DESKTOP_ONLY: u32 = 0x1f80;
+    pub const DESKTOP_ONLY: u32 = 0x1f80 | Self::MODELS;
+    /// The `models` group: detailed cars, buildings and pedestrians.
+    pub const MODELS: u32 = 0x70_0000;
     /// The `night` group: neon lighting on dry roads, plus temporal anti-aliasing.
     const NIGHT: u32 = 0x280;
     const TEMPORAL_AA: u32 = 0x200;
     /// The `world` group: sky, ground and ground cover, plus temporal anti-aliasing.
     const WORLD: u32 = 0x1e00;
     /// Command-line names in bridge bit order.
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 16] = [
         "pbr",
         "parallax",
         "flake",
@@ -94,12 +126,15 @@ impl RealismOptions {
         "sky",
         "ground",
         "cover",
+        "cars",
+        "buildings",
+        "peds",
     ];
 
     pub fn from_bits(bits: u32) -> Self {
         let mut out = Self::default();
-        for (i, flag) in out.flags().into_iter().enumerate() {
-            *flag = bits & (1 << i) != 0;
+        for (flag, bit) in out.flags().into_iter().zip(Self::BITS) {
+            *flag = bits & bit != 0;
         }
         out
     }
@@ -107,8 +142,8 @@ impl RealismOptions {
     pub fn bits(mut self) -> u32 {
         self.flags()
             .into_iter()
-            .enumerate()
-            .fold(0, |bits, (i, flag)| bits | (u32::from(*flag) << i))
+            .zip(Self::BITS)
+            .fold(0, |bits, (flag, bit)| if *flag { bits | bit } else { bits })
     }
 
     /// Every preset layer. All of them run on both WebGL2 and native.
@@ -126,7 +161,8 @@ impl RealismOptions {
         self.bits() & !Self::TEMPORAL_AA != 0
     }
 
-    /// Parse a comma-separated list of [`Self::NAMES`], `all` (Photoreal), `night` or `world`.
+    /// Parse a comma-separated list of [`Self::NAMES`], `all` (Photoreal), `night`, `world` or
+    /// `models`.
     pub fn parse_list(list: &str) -> Result<Self, String> {
         let mut bits = 0;
         for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -136,14 +172,16 @@ impl RealismOptions {
                 bits |= Self::NIGHT;
             } else if name.eq_ignore_ascii_case("world") {
                 bits |= Self::WORLD;
+            } else if name.eq_ignore_ascii_case("models") {
+                bits |= Self::MODELS;
             } else if let Some(i) = Self::NAMES
                 .iter()
                 .position(|n| n.eq_ignore_ascii_case(name))
             {
-                bits |= 1 << i;
+                bits |= Self::BITS[i];
             } else {
                 return Err(format!(
-                    "unknown layer '{name}' (expected all, night, world, {})",
+                    "unknown layer '{name}' (expected all, night, world, models, {})",
                     Self::NAMES.join(", ")
                 ));
             }
@@ -1023,7 +1061,9 @@ mod tests {
 
     #[test]
     fn option_bits_round_trip_in_bridge_order() {
-        for bits in 0..1 << RealismOptions::NAMES.len() {
+        for n in 0..1u32 << 16 {
+            // The generated models sit at bits 20 to 22.
+            let bits = (n & 0x1fff) | (n >> 13) << 20;
             assert_eq!(RealismOptions::from_bits(bits).bits(), bits);
         }
         // web/app.js GFX_V5 relies on this order.
@@ -1047,8 +1087,14 @@ mod tests {
         assert!(!one(9).changes_shading() && one(8).changes_shading());
         assert_eq!(RealismOptions::photoreal().bits(), RealismOptions::ALL);
         for (i, name) in RealismOptions::NAMES.iter().enumerate() {
-            assert_eq!(RealismOptions::parse_list(name).unwrap(), one(i as u32));
+            let bit = if i < 13 { i } else { i + 7 };
+            assert_eq!(RealismOptions::parse_list(name).unwrap(), one(bit as u32));
         }
+        let models = RealismOptions::parse_list("models").unwrap();
+        assert!(one(20).detailed_cars && one(21).detailed_buildings && one(22).detailed_peds);
+        assert_eq!(models.bits(), RealismOptions::MODELS);
+        assert_eq!(models.portable(), RealismOptions::default());
+        assert!(!models.wants_surface_maps(0.0));
         assert_eq!(
             RealismOptions::parse_list("all").unwrap(),
             RealismOptions::photoreal()

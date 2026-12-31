@@ -11,5 +11,8 @@ i82-vfs = { path = "../i82-vfs" }
 serde.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+i82-remaster = { path = "../i82-remaster" }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(no_game_data)"] }

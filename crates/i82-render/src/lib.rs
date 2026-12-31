@@ -3,6 +3,8 @@ pub mod model;
 pub mod night;
 pub mod outdoor;
 pub mod realism;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod remaster;
 pub mod rt_bake;
 pub mod scene;
 pub mod sky;
@@ -287,6 +289,8 @@ pub struct VehiclePaintMesh;
 pub struct VehiclePaintSurface {
     pub paint_name: String,
     pub bdy_triangles: std::sync::Arc<Vec<BdyUvTriangle>>,
+    /// RGBA sheet of a detailed car at the shipped size. Dents are stamped on it.
+    pub detailed_sheet: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 #[derive(Component, Debug, Clone, Copy)]

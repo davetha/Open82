@@ -126,6 +126,26 @@ fn cached_stf<'a>(
     cache.get(name)?.as_ref()
 }
 
+/// Models of all props placed in a level, by file name.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn placed_models(
+    msa: &MsaLevel,
+    vfs: &dyn VfsProvider,
+) -> HashMap<String, Option<SbxModel>> {
+    let (mut props, mut models) = (HashMap::new(), HashMap::new());
+    for placement in &msa.objects {
+        let file = placement.file.trim().to_ascii_lowercase();
+        if file.ends_with(".stf")
+            && let Some(stf) = cached_stf(&mut props, &file, vfs)
+            && !stf.window
+            && let Some(geom) = stf.entity.geometry_files.first()
+        {
+            cached_model(&mut models, geom, vfs);
+        }
+    }
+    models
+}
+
 /// Unplaced retail tunnels in the Lost Vault whose walls only face inwards. No shipped level
 /// uses them; without a back face you hit a solid wall you cannot see.
 const VAULT_OPEN_SHELLS: [&str; 2] = ["a_swsts1", "a_49tnst"];
@@ -270,6 +290,7 @@ pub fn spawn_arena(
 
     let mut textures = TextureCache::for_arena(cfg, msa.world.weather);
     textures.neon_lights = crate::night::lights_arena(cfg, &msa.world);
+    textures.night = crate::night::is_night(&msa.world);
     textures.pavement = crate::night::Pavement::for_arena(cfg, &msa.world);
     commands.insert_resource(crate::night::WetArena::from(textures.pavement));
     let mut night_lights = crate::night::NightLightBuilder::new(cfg, &msa_name, &msa.world);
@@ -432,6 +453,17 @@ pub fn spawn_arena(
     };
     let mut traffic_lens_assets: Option<TrafficLightLensAssets> = None;
     let mut static_prop_cache = StaticSbxPrototypeCache::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    if textures.realism.detailed_buildings && !textures.hardware_raytracing {
+        sbx_cache.extend(placed_models(&msa, vfs));
+        let models: Vec<_> = sbx_cache
+            .iter()
+            .filter_map(|(k, m)| Some((k, m.as_ref()?)))
+            .collect();
+        static_prop_cache
+            .detailed
+            .prepare(&models, vfs, &mut textures);
+    }
 
     let mut ctf_positions: Vec<Vec3> = Vec::new();
     let mut obj_positions: Vec<Vec3> = Vec::new();
@@ -478,7 +510,9 @@ pub fn spawn_arena(
                     && !is_animated_gate
                     && !is_animated_switch
                     && (model.header_flags & i82_formats::sbx::HEADER_FLAG_NODE_ANIM) != 0
-                    && model.nodes.iter().any(|n| !n.animations.is_empty());
+                    && model.nodes.iter().any(|n| !n.animations.is_empty())
+                    // Many houses carry a clip that never moves them.
+                    && !(static_prop_cache.has_detail(geom) && !sbx_has_moving_animation(model));
                 let trimmed_name = placement.name.trim();
                 let is_named_actor = !trimmed_name.is_empty()
                     && !trimmed_name.eq_ignore_ascii_case("untitled")

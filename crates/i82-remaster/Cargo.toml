@@ -1,0 +1,14 @@
+[package]
+name = "i82-remaster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generates higher-detail display models from the original game meshes and textures at load time"
+
+[dependencies]
+flate2 = "1"
+glam.workspace = true
+i82-formats = { path = "../i82-formats" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

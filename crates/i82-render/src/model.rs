@@ -1490,9 +1490,19 @@ pub struct StaticSbxPrototypeCache {
     shared_materials: std::collections::HashMap<StaticMatKey, (Handle<StandardMaterial>, bool)>,
     world_batches: std::collections::HashMap<WorldBatchKey, WorldBatchBucket>,
     uv_anim_spawned: std::collections::HashSet<AssetId<StandardMaterial>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) detailed: crate::remaster::BuildingCache,
 }
 
 impl StaticSbxPrototypeCache {
+    /// Whether [`crate::remaster`] prepared a detailed twin of this building.
+    pub(crate) fn has_detail(&self, _geom: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.detailed.has(&_geom.trim().to_ascii_lowercase());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Flushes all accumulated 256m spatial-chunk static scenery buckets:
     /// - Single-instance buckets reuse the shared prototype `Handle<Mesh>` directly (zero extra VRAM).
     /// - Multi-instance buckets (`>= 2`) merge all transforms into one GPU `Mesh` + one draw call.
@@ -1993,7 +2003,7 @@ fn build_merged_static_buffers(
     })
 }
 
-fn sbx_has_vehicle_or_cockpit_nodes(model: &SbxModel) -> bool {
+pub(crate) fn sbx_has_vehicle_or_cockpit_nodes(model: &SbxModel) -> bool {
     model.nodes.iter().any(|n| {
         let low = n.name.to_ascii_lowercase();
         matches!(
@@ -2114,7 +2124,7 @@ pub fn spawn_static_sbx_cached(
                     } else if let Some((base_img, em_img)) = composite_vegas_facade_lightmap(
                         tga_name,
                         light_name,
-                        textures.neon_lights,
+                        textures.neon_lights || textures.realism.detailed_buildings,
                         vfs,
                     ) {
                         let p = (images.add(base_img), images.add(em_img));
@@ -2340,7 +2350,28 @@ pub fn spawn_static_sbx_cached(
             });
         }
         cache.prototypes.insert(cache_key.clone(), parts);
+        #[cfg(not(target_arch = "wasm32"))]
+        if textures.realism.detailed_buildings && !is_window && !textures.hardware_raytracing {
+            cache.detailed.building(
+                &cache_key.0,
+                model,
+                &mat_handles,
+                vfs,
+                textures,
+                meshes,
+                materials,
+                images,
+            );
+        }
     }
+
+    // A broken prop sinks or goes as a whole, so its detailed twin follows as a child.
+    #[cfg(not(target_arch = "wasm32"))]
+    let detailed = (!is_window)
+        .then(|| cache.detailed.get(&cache_key.0))
+        .flatten();
+    #[cfg(not(target_arch = "wasm32"))]
+    let allow_world_batch = allow_world_batch && detailed.is_none();
 
     if allow_world_batch {
         const CHUNK_SIZE: f32 = 256.0;
@@ -2401,6 +2432,13 @@ pub fn spawn_static_sbx_cached(
                 let half = half_diagonal(part.positions.iter().copied()) * size;
                 submesh.insert(hidden_beyond(distance, half));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(detailed) = &detailed {
+                let size = transform.scale.abs().max_element();
+                let half = half_diagonal(part.positions.iter().copied()) * size;
+                submesh.remove::<crate::FogCulled>();
+                submesh.insert(detailed.beyond(vis_distance.map(|d| d + half)));
+            }
             if let Some(offsets) = &part.uv_anim
                 && cache.uv_anim_spawned.insert(part.material.id())
             {
@@ -2412,6 +2450,10 @@ pub fn spawn_static_sbx_cached(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(detailed) = &detailed {
+        detailed.spawn(commands, root);
+    }
     Ok(Some(root))
 }
 
@@ -2469,6 +2511,9 @@ pub fn spawn_sbx_model_opts(
             None
         };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let detailed =
+        crate::remaster::vehicle_pieces(model, lod, paint_override, vfs, textures, meshes, images);
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
     let mut mat_is_paint: Vec<bool> = Vec::with_capacity(model.materials.len());
     let mut mat_has_depth: Vec<bool> = Vec::with_capacity(model.materials.len());
@@ -3012,12 +3057,39 @@ pub fn spawn_sbx_model_opts(
             {
                 flip_tangent_handedness(&mut bevy_mesh);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let detailed_here = detailed.as_deref().is_some_and(|d| {
+                d.spawn_node(
+                    commands,
+                    (node_idx, mat_idx),
+                    node_tf,
+                    submesh_parent,
+                    &mat_handle,
+                    materials,
+                )
+            }) || (is_wheel_lod && detailed.is_some());
+            // The far model and small parts keep the color of the detailed ones. Dents copy the
+            // material of any of them for the whole car.
+            #[cfg(not(target_arch = "wasm32"))]
+            let painted = mat_is_paint.get(mat_idx as usize).copied().unwrap_or(false);
+            #[cfg(not(target_arch = "wasm32"))]
+            let mat_handle = if detailed_here
+                || (painted && crate::remaster::wears_detailed_paint(paint_override, textures))
+            {
+                crate::remaster::paint_look(&mat_handle, materials)
+            } else {
+                mat_handle
+            };
             let mut submesh = commands.spawn((
                 Mesh3d(meshes.add(bevy_mesh)),
                 MeshMaterial3d(mat_handle.clone()),
                 node_tf,
                 ChildOf(submesh_parent),
             ));
+            #[cfg(not(target_arch = "wasm32"))]
+            if detailed_here {
+                submesh.insert(crate::remaster::beyond_detail());
+            }
             if mat_is_paint.get(mat_idx as usize).copied().unwrap_or(false) {
                 submesh.insert(VehiclePaintMesh);
             }
@@ -3096,6 +3168,10 @@ pub fn spawn_sbx_model_opts(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(detailed), Some(blown)) = (&detailed, &blown_wheel_mats) {
+        detailed.spawn_wheel(commands, root, blown, meshes, materials, images);
+    }
     Ok(root)
 }
 
@@ -3744,6 +3820,9 @@ fn spawn_sbx_animated_rig_inner(
         ..default()
     });
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let person = crate::remaster::person(model, vfs, textures, meshes, materials, images);
+
     // An SBX child may precede its parent. In all four pedestrian rigs the
     // final Old_Lod_Object cancels skel_total's lateral and backward travel.
     let parents = rig_parents(model);
@@ -3853,6 +3932,10 @@ fn spawn_sbx_animated_rig_inner(
                     Transform::IDENTITY,
                     ChildOf(ent),
                 ));
+                #[cfg(not(target_arch = "wasm32"))]
+                if person.is_some() {
+                    submesh.insert(crate::remaster::beyond_person());
+                }
                 if let Some(offsets) = mat_uv.get_mut(mat_idx as usize).and_then(Option::take) {
                     submesh.insert(SbxUvAnim {
                         offsets,
@@ -3863,6 +3946,10 @@ fn spawn_sbx_animated_rig_inner(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(person) = &person {
+        person.spawn(commands, root, &node_entities);
+    }
     Ok((root, node_entities))
 }
 
@@ -4129,6 +4216,19 @@ pub fn spawn_vehicle_with_cockpit_opt(
             commands.entity(car_root).insert(VehiclePaintSurface {
                 paint_name: paint_name.to_string(),
                 bdy_triangles: std::sync::Arc::new(bdy_tris),
+                #[cfg(not(target_arch = "wasm32"))]
+                detailed_sheet: crate::remaster::vehicle_pieces(
+                    &body_model,
+                    ModelLod::Lod1,
+                    Some(paint_name),
+                    vfs,
+                    textures,
+                    meshes,
+                    images,
+                )
+                .and_then(|d| d.sheet.clone()),
+                #[cfg(target_arch = "wasm32")]
+                detailed_sheet: None,
             });
         }
     }

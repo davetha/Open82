@@ -48,6 +48,11 @@ pub struct TextureCache {
     pub wetness: f32,
     /// Neon Lighting applies to this arena.
     pub(crate) neon_lights: bool,
+    /// The arena plays at night, so rooms behind generated windows are lit.
+    pub(crate) night: bool,
+    /// Paint sheets replaced by those of detailed cars. The far model wears them too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) detailed_paints: std::collections::HashSet<String>,
     /// Night finish for paved ground in this arena.
     pub(crate) pavement: Option<Pavement>,
     pub(crate) neon: NeonArtCache,
@@ -75,8 +80,14 @@ impl TextureCache {
 
     /// Vegas walls ship unlit. They must take light once there is any to take.
     pub(crate) fn is_self_lit(&mut self, mat: &SbxMaterial, vfs: &dyn VfsProvider) -> bool {
+        // Detailed Vegas fronts need light for their relief. Other unlit walls are lit interiors.
+        let vegas = |m: &SbxMaterial| {
+            let name = m.texture_name.as_deref().unwrap_or_default().as_bytes();
+            name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(b"lv"))
+        };
+        let relit = self.neon_lights || (self.realism.detailed_buildings && vegas(mat));
         mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE) != 0
-            && !(self.neon_lights && self.neon.is_unlit_wall(mat, vfs))
+            && !(relit && self.neon.is_unlit_wall(mat, vfs))
     }
 
     fn pavement(&self, name: &str, role: TextureRole) -> Option<Pavement> {
@@ -656,7 +667,7 @@ fn downsample(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, srgb: bo
     }
 }
 
-fn build_mipmapped_rgba8_image(
+pub(crate) fn build_mipmapped_rgba8_image(
     width: u32,
     height: u32,
     rgba: Vec<u8>,

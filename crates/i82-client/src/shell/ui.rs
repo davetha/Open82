@@ -784,6 +784,25 @@ pub fn rebuild_shell_ui_system(
                     },
                 ));
             }
+            if let Some(note) = &shell.loading_note {
+                commands.spawn((
+                    ChildOf(load_content_ent),
+                    Text::new(note.clone()),
+                    TextFont {
+                        font_size: FontSize::Px(12.0 * s640),
+                        ..default()
+                    },
+                    TextColor(C_MINT),
+                    TextLayout::justify(Justify::Center),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(60.0 * s640),
+                        top: Val::Px(385.0 * s640),
+                        width: Val::Px(511.0 * s640),
+                        ..default()
+                    },
+                ));
+            }
             if let Some(gl) = glow {
                 let tip_x = bar_x + bar_w;
                 let tip_y = 216.5 * s640;
@@ -4864,6 +4883,9 @@ fn render_options_screen(
                 (1u32 << 10, "Realistic Sky & Light"),
                 (1u32 << 11, "Fine Ground Detail"),
                 (1u32 << 12, "Grass, Shrubs & Stones"),
+                (1u32 << 20, "Detailed Cars"),
+                (1u32 << 21, "Detailed Buildings"),
+                (1u32 << 22, "Detailed People"),
             ] {
                 let desktop_only =
                     cfg!(target_arch = "wasm32") && bit & RealismOptions::DESKTOP_ONLY != 0;

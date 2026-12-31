@@ -506,6 +506,8 @@ pub struct ShellState {
     pub loading_level: Option<String>,
     pub loading_progress: f32,
     pub loading_error: Option<String>,
+    /// What the loading screen is busy with, below its bar.
+    pub loading_note: Option<String>,
     pub load_generation: u64,
     pub completed_load_generation: u64,
     pub last_launch: Option<LaunchSpec>,
@@ -621,6 +623,7 @@ impl ShellState {
                 0.0
             },
             loading_error: None,
+            loading_note: None,
             load_generation: 0,
             completed_load_generation: 0,
             last_launch: None,
