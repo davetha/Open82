@@ -534,7 +534,59 @@ window.addEventListener("drop", async (e) => {
   }
 });
 
-const touch = { steer: 0, gas: 0, brake: 0, fire: false, spec: false, active: false };
+const touch = { steer: 0, gas: 0, brake: 0, handbrake: false, fire: false, spec: false, active: false };
+const gpPrevButtons = new Map();
+let gpWasDriving = false;
+
+function pollPhysicalGamepad(menuOpen) {
+  if (!navigator.getGamepads) return false;
+  const pads = navigator.getGamepads();
+  let pad = null;
+  for (const p of pads) {
+    if (p && p.connected) {
+      pad = p;
+      break;
+    }
+  }
+  if (!pad) {
+    if (gpWasDriving) {
+      gpWasDriving = false;
+      wasm.set_gamepad_input?.(0, 0, 0, false, false, false, false);
+    }
+    return false;
+  }
+  const btn = (i) => Boolean(pad.buttons?.[i]?.pressed);
+  const val = (i) => Number(pad.buttons?.[i]?.value || 0);
+  const prev = gpPrevButtons.get(pad.index) || [];
+  const justPressed = (i) => btn(i) && !prev[i];
+
+  // Start button (9) toggles menu anytime
+  if (justPressed(9)) {
+    wasm.open_shell_menu?.();
+  }
+  if (!menuOpen) {
+    const rawSteer = Number(pad.axes?.[0] || 0);
+    const steer = Math.abs(rawSteer) < 0.12 ? 0 : Math.max(-1, Math.min(1, rawSteer));
+    const gas = Math.max(0, Math.min(1, val(7)));
+    const brake = Math.max(0, Math.min(1, val(6)));
+    const handbrake = btn(2);
+    const fire = btn(0) || btn(5);
+    const spec = btn(1) || btn(4);
+    const anyInput = Math.abs(steer) > 0.01 || gas > 0.01 || brake > 0.01 || handbrake || fire || spec;
+    if (anyInput || gpWasDriving) {
+      wasm.set_gamepad_input?.(gas, brake, steer, handbrake, fire, spec, Math.abs(steer) > 0.01);
+      gpWasDriving = anyInput;
+    }
+    if (justPressed(3)) wasm.trigger_action?.("exit_enter");
+    if (justPressed(15)) wasm.trigger_action?.("cycle_weapon");
+    if (justPressed(14)) wasm.trigger_action?.("cycle_special");
+    if (justPressed(12)) wasm.trigger_action?.("cycle_camera");
+    if (justPressed(13)) wasm.trigger_action?.("horn");
+    if (justPressed(8)) wasm.trigger_action?.("scoreboard");
+  }
+  gpPrevButtons.set(pad.index, pad.buttons.map((b) => Boolean(b?.pressed)));
+  return gpWasDriving;
+}
 
 function bindMobileControls() {
   if (!isTouchDevice) return;
@@ -568,6 +620,7 @@ function bindMobileControls() {
 
   const bindHold = (id, onChange) => {
     const el = document.getElementById(id);
+    if (!el) return;
     const set = (v) => {
       el.classList.toggle("is-active", v);
       onChange(v);
@@ -583,10 +636,26 @@ function bindMobileControls() {
   };
   bindHold("mc-gas", (v) => (touch.gas = v ? 1 : 0));
   bindHold("mc-brake", (v) => (touch.brake = v ? 1 : 0));
+  bindHold("mc-drift", (v) => (touch.handbrake = v));
   bindHold("mc-fire", (v) => (touch.fire = v));
   bindHold("mc-spec", (v) => (touch.spec = v));
 
-  document.getElementById("mc-menu").addEventListener("click", () => {
+  const bindTap = (id, action) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      wasm.trigger_action?.(action);
+    });
+  };
+  bindTap("mc-cam", "cycle_camera");
+  bindTap("mc-wep", "cycle_weapon");
+  bindTap("mc-exit", "exit_enter");
+  bindTap("mc-horn", "horn");
+  bindTap("mc-score", "scoreboard");
+  bindTap("mc-respawn", "respawn");
+
+  document.getElementById("mc-menu")?.addEventListener("click", () => {
     wasm.open_shell_menu?.();
   });
 }
@@ -650,12 +719,13 @@ function startHostBridgeLoop() {
       }
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;
       mobileOverlay.classList.toggle("is-visible", isTouchDevice && !menuOpen);
-      if (isTouchDevice && !menuOpen && touch.active) {
+      const gpDriving = pollPhysicalGamepad(menuOpen);
+      if (!gpDriving && isTouchDevice && !menuOpen && touch.active) {
         wasm.set_gamepad_input?.(
           touch.gas,
           touch.brake,
           touch.steer,
-          false,
+          touch.handbrake,
           touch.fire,
           touch.spec,
           true,
