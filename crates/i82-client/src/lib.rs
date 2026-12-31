@@ -17580,6 +17580,107 @@ mod tests {
     }
 
     #[test]
+    fn wave201_all_42_retail_wdfs_load_mount_and_fire_cleanly() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let garage = i82_sim::catalog::build_garage_catalog(&vfs, Some(&game_dir));
+        assert!(
+            garage.weapons.len() >= 42,
+            "expected all 42 shipped retail .wdf items, got {}",
+            garage.weapons.len()
+        );
+        let Ok(msa_bytes) = vfs.read_bytes("m10.msa") else {
+            return;
+        };
+        let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+            return;
+        };
+        let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+            return;
+        };
+        let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+            return;
+        };
+        let mut sim = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            Some("litstock.vdf"),
+            GameMode::KillFest,
+            true,
+        );
+        let mut anomalies = Vec::new();
+        let lightning = garage
+            .vehicles
+            .iter()
+            .find(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
+            .unwrap_or(&garage.vehicles[0]);
+        for w in &garage.weapons {
+            let wdf_name = format!("{}.wdf", w.file_stem);
+            if !vfs.exists(&wdf_name) {
+                anomalies.push(format!("{wdf_name}: missing from VFS"));
+                continue;
+            }
+            let mut editor = crate::shell::garage::GarageEditorState::default();
+            editor.load_vehicle(lightning, &garage, false);
+            editor.placements.clear();
+            let space_name = match w.item_type {
+                0 => "FrontSpace",
+                1 => "IntSpace1",
+                _ => "IntSpace1",
+            };
+            editor.placements.push(crate::shell::garage::PlacedPart {
+                space_name: space_name.to_string(),
+                part_id: w.id.clone(),
+                x: 0,
+                y: 0,
+            });
+            let vdf_text = editor.build_vdf_text(lightning, &garage.vehicles, &garage, false);
+            if !sim.set_player_custom_vdf(&vdf_text, &vfs) {
+                anomalies.push(format!("{wdf_name}: set_player_custom_vdf returned false"));
+                continue;
+            }
+            let cmd = PlayerCommand {
+                vehicle: i82_sim::vehicle::VehicleInput {
+                    throttle: 0.4,
+                    fire: true,
+                    use_special: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for _ in 0..12 {
+                let _ = sim.step(FIXED_DT, &cmd);
+            }
+            if !sim.player_position().is_finite() {
+                anomalies.push(format!("{wdf_name}: non-finite player pos after firing"));
+            }
+            for p in &sim.projectiles {
+                if !p.position.is_finite() || !p.velocity.is_finite() {
+                    anomalies.push(format!("{wdf_name}: non-finite projectile"));
+                }
+            }
+            for h in &sim.hazards {
+                if !h.position.is_finite() {
+                    anomalies.push(format!("{wdf_name}: non-finite hazard"));
+                }
+            }
+        }
+        assert!(
+            anomalies.is_empty(),
+            "Retail 42-.wdf weapon/special audit anomalies:\n{}",
+            anomalies.join("\n")
+        );
+    }
+
+    #[test]
     fn wave77_paint_loaded_tracks_late_vfs_arrival() {
         let overlay = i82_vfs::MemoryOverlayProvider::new();
         assert!(paint_override_ready_in_vfs(None, &overlay));

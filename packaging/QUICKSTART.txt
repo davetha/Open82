@@ -12,14 +12,15 @@ HOW TO PLAY:
      - Automatically detects GOG/retail installs or opens a native folder picker (saved automatically).
      - Press `ESC` anytime to pause or return to the DynaDyne 8200 console (Trip, Training, Instant
        Action, Tetris Vehicle Garage, Chassis Showroom, Paint Shop, Lost Features Vault, Options &
-       42 Key Bindings, and Cross-Platform V-Net Multiplayer).
-     - Optional graphics flags:
+       43 Key Bindings with 1999 Numpad Preset, and Cross-Platform V-Net Multiplayer).
+     - Optional flags:
        - `--enhanced-graphics` : Enhanced Graphics v4 (baked RT GI/AO, smooth terrain, rounded peds, IBL)
        - `--photoreal-graphics`: Enhanced Graphics v5 Photoreal (v4 + 7 opt-in realism layers from original art)
        - `--realism pbr,wet`   : Pick individual v5 layers (pbr,parallax,flake,wet,haze,lights,grade)
        - `--ultra-graphics`    : Native ULTRA (+ SSAO, SSR, Contact Shadows, Motion Blur)
        - `--ray-tracing`       : Live Hardware Ray Tracing via Bevy Solari (ReSTIR DI+GI)
        - `--pathtracer`        : Progressive Unbiased Hardware Path Tracer
+       - `--debug-overlay`     : Show live FPS/GPU/arena diagnostic overlay (or press `F9` / `?debug=1` on web)
        - `--pick-dir`          : Choose a different Interstate '82 game folder
 
   2. Web Browser & Multiplayer Server (`open82-server`):
