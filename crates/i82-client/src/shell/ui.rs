@@ -6237,19 +6237,18 @@ fn render_match_result_screen(
                     TextColor(C_MINT),
                 ));
             }
-            for (rank, (name, score, kills, deaths)) in rows.iter().take(8).enumerate() {
+            for (rank, row) in rows.iter().take(8).enumerate() {
                 commands.spawn((
                     ChildOf(card),
                     Text::new(format!(
-                        "#{}  {:<22}  SCORE {:>4}  |  K {} / D {}",
+                        "#{}  {:<18}  [{}]  {}",
                         rank + 1,
-                        name,
-                        score,
-                        kills,
-                        deaths
+                        row.player_name,
+                        row.vehicle_name,
+                        row.stats_text
                     )),
                     TextFont {
-                        font_size: FontSize::Px(12.0),
+                        font_size: FontSize::Px(11.5),
                         ..default()
                     },
                     TextColor(if rank == 0 { C_AMBER } else { C_PHOSPHOR }),

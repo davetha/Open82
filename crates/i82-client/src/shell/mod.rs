@@ -19,9 +19,9 @@ use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
-    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LaunchSpec,
-    MatchResultSummary, ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState,
-    TextFieldId, WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
+    ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, KEYBIND_LABELS,
+    LOST_AUDIO_PER_PAGE, LaunchSpec, MatchResultSummary, ShellCatalogRes, ShellPersistedSettings,
+    ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -2571,16 +2571,12 @@ fn shell_net_and_art_poll_system(
     if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref())
         && sh.loading_level.is_none()
     {
-        let now_over = sim.session.mission_runtime.is_none() && sim.session.mode_runtime.match_over;
-        if now_over && !sh.prev_match_over {
-            let mut rows: Vec<(String, i32, u32, u32)> = sim
-                .session
-                .mode_runtime
-                .scores
-                .iter()
-                .map(|s| (s.player_name.clone(), s.score, s.kills, s.deaths))
-                .collect();
-            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        // Retail 0x100d8768..0x100d9881: honor the 20.0 s post-match celebration window
+        // (skippable anytime with [Enter]) by opening MatchResult on `match_exit_due()`.
+        let exit_due =
+            sim.session.mission_runtime.is_none() && sim.session.mode_runtime.match_exit_due();
+        if exit_due && !sh.prev_match_over {
+            let rows = build_arena_result_rows(&sim.session);
             sh.match_result = Some(MatchResultSummary::Arena {
                 level: sh.active_level.clone(),
                 mode_label: sim.session.mode_runtime.mode.label().to_string(),
@@ -2593,7 +2589,7 @@ fn shell_net_and_art_poll_system(
             sh.open = true;
             sh.dirty = true;
         }
-        sh.prev_match_over = now_over;
+        sh.prev_match_over = exit_due;
     }
 
     let outbound_packets = crate::drain_outbound_mp_json();
@@ -2608,7 +2604,11 @@ fn shell_net_and_art_poll_system(
     if let Some(sh) = shell.as_deref_mut() {
         if sh.status_message != sh.last_status_message {
             sh.last_status_message = sh.status_message.clone();
-            sh.status_message_ttl = if sh.status_message.is_some() { 4.5 } else { 0.0 };
+            sh.status_message_ttl = if sh.status_message.is_some() {
+                4.5
+            } else {
+                0.0
+            };
         } else if sh.status_message.is_some() {
             sh.status_message_ttl -= time.delta_secs();
             if sh.status_message_ttl <= 0.0 {
@@ -3095,7 +3095,8 @@ fn handle_ws_packet(
                         None => {
                             // Stripped unchanged 20 Hz pose tick: never clear an active custom VDF!
                             if !crate::is_synthetic_runtime_vdf(&vehicle) {
-                                let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                                let _ =
+                                    sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
                             }
                         }
                     }
@@ -3428,6 +3429,92 @@ fn mount_i82_dir_into_overlay(
     count
 }
 
+fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow> {
+    let mr = &session.mode_runtime;
+    let mut rows: Vec<ArenaResultRow> = mr
+        .scores
+        .iter()
+        .filter(|s| {
+            // Exclude unmanned/parked arena cars from final standings (matches retail result.ldl)
+            session
+                .vehicles
+                .iter()
+                .find(|v| v.id == s.vehicle_id)
+                .is_none_or(|v| v.occupied)
+        })
+        .map(|s| {
+            let (net_kills, net_saves) = mr.net_kills_and_saves(s);
+            let (stats_text, sort_primary, sort_secondary) = match mr.mode {
+                GameMode::CaptureTheTrout => (
+                    format!(
+                        "T{}  |  CATCH {}  SAVES {} (NET {:+})  |  K {} / D {}",
+                        s.team.max(1),
+                        s.catches,
+                        s.saves,
+                        net_saves,
+                        s.kills,
+                        s.deaths
+                    ),
+                    s.score,
+                    s.catches as i32,
+                ),
+                GameMode::Race => {
+                    let lap_str = if s.last_lap_secs > 0.01 {
+                        format!("{:.1}s", s.last_lap_secs)
+                    } else {
+                        "--".to_string()
+                    };
+                    (
+                        format!(
+                            "LAPS {}  |  CP {}  |  LAST LAP {lap_str}",
+                            s.laps, s.next_checkpoint
+                        ),
+                        s.laps as i32,
+                        s.next_checkpoint as i32,
+                    )
+                }
+                GameMode::Scored => (
+                    format!(
+                        "${:<7}  |  SCORE {:>4}  |  K {} / D {}",
+                        s.cash, s.score, s.kills, s.deaths
+                    ),
+                    s.cash,
+                    s.kills as i32,
+                ),
+                GameMode::HotPotato => (
+                    format!(
+                        "CARRIES {}  |  W {} / L {}  |  K {} / D {}",
+                        s.carries, s.wins, s.losses, s.kills, s.deaths
+                    ),
+                    s.score,
+                    s.wins as i32,
+                ),
+                GameMode::KillFest => (
+                    format!(
+                        "SCORE {:>4} (NET {:+})  |  K {} / D {}",
+                        s.score, net_kills, s.kills, s.deaths
+                    ),
+                    s.score,
+                    s.kills as i32,
+                ),
+            };
+            ArenaResultRow {
+                player_name: s.player_name.clone(),
+                vehicle_name: s.vehicle_name.clone(),
+                stats_text,
+                sort_primary,
+                sort_secondary,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.sort_primary
+            .cmp(&a.sort_primary)
+            .then_with(|| b.sort_secondary.cmp(&a.sort_secondary))
+    });
+    rows
+}
+
 fn next_outbound_custom_vdf<'a>(
     current: Option<&'a str>,
     last_sent: Option<&str>,
@@ -3581,5 +3668,59 @@ mod tests {
             next_outbound_custom_vdf(None, None, 3, 3, 0.10),
             (None, false)
         );
+    }
+
+    #[test]
+    fn wave208_arena_result_rows_exclude_parked_cars_and_format_all_5_modes() {
+        let terrain = i82_formats::mrm::MrmTerrain {
+            version: 1,
+            bounds: i82_formats::mrm::MrmBounds {
+                x0: 0,
+                z0: 0,
+                x1: 4096,
+                z1: 4096,
+            },
+            textures: vec![],
+            tiles: vec![],
+            normal_count: 0,
+            normal_table: vec![],
+            splines: vec![],
+            spline_flags: vec![],
+        };
+        let overlay = i82_vfs::MemoryOverlayProvider::new();
+        for (mode, expected_token) in [
+            (GameMode::KillFest, "SCORE"),
+            (GameMode::CaptureTheTrout, "CATCH"),
+            (GameMode::HotPotato, "CARRIES"),
+            (GameMode::Scored, "$"),
+            (GameMode::Race, "LAPS"),
+        ] {
+            let mut sim = i82_sim::SimSession::from_arena_with_mode(
+                "flat",
+                &Default::default(),
+                terrain.clone(),
+                &overlay,
+                None,
+                mode,
+                true,
+            );
+            sim.mode_runtime.mode = mode;
+            // Mark vehicle 1 (if present) as unmanned parked car so it must be excluded
+            if sim.vehicles.len() > 1 {
+                sim.vehicles[1].occupied = false;
+            }
+            let occupied_count = sim.vehicles.iter().filter(|v| v.occupied).count();
+            let rows = build_arena_result_rows(&sim);
+            assert_eq!(
+                rows.len(),
+                occupied_count,
+                "mode {mode:?} must exclude unmanned parked cars"
+            );
+            assert!(
+                rows.iter().all(|r| r.stats_text.contains(expected_token)),
+                "mode {mode:?} result row must contain '{expected_token}', got {:?}",
+                rows
+            );
+        }
     }
 }

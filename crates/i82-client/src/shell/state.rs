@@ -43,6 +43,15 @@ pub struct LaunchSpec {
     pub custom_ai_roster: Option<Vec<CustomBotConfig>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaResultRow {
+    pub player_name: String,
+    pub vehicle_name: String,
+    pub stats_text: String,
+    pub sort_primary: i32,
+    pub sort_secondary: i32,
+}
+
 #[derive(Debug, Clone)]
 pub enum MatchResultSummary {
     Mission {
@@ -55,7 +64,7 @@ pub enum MatchResultSummary {
         level: String,
         mode_label: String,
         banner: String,
-        rows: Vec<(String, i32, u32, u32)>,
+        rows: Vec<ArenaResultRow>,
         is_mp: bool,
         is_host: bool,
     },
