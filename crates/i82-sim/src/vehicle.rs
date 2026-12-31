@@ -282,24 +282,10 @@ fn extract_sbx_vehicle_geometry(
         .filter(|p| p.is_finite() && p.length_squared() > 0.01)
         .unwrap_or(Vec3::new(0.35, 1.35, -0.15));
 
-    // Retail cvpitdef.sbx H_camera Position & Interest transformed through H_VPITHANDLE*
-    const CVPIT_CAM_POS: Vec3 = Vec3::new(0.5932, 1.8239, 0.4061);
-    const CVPIT_CAM_LOOK: Vec3 = Vec3::new(0.6075, 2.2305, 2.2361);
-    let (cockpit_eye, cockpit_look) = model
-        .nodes
-        .iter()
-        .position(|n| n.name.to_ascii_lowercase().starts_with("h_vpithandle"))
-        .map(|i| {
-            let m = model.world_transform(i);
-            let eye = m.transform_point3(CVPIT_CAM_POS);
-            let look = m.transform_point3(CVPIT_CAM_LOOK);
-            (eye, look)
-        })
-        .filter(|(e, l)| e.is_finite() && l.is_finite() && (*l - *e).length_squared() > 1e-4)
-        .unwrap_or((
-            pov + Vec3::new(0.0, 0.10, -0.06),
-            pov + Vec3::new(0.0, 0.30, 2.0),
-        ));
+    // Retail's interior view sits at H_POV and looks level along the car (measured in the live
+    // game). The DLL never reads the camera stored in cvpitdef.sbx, which tilts 12.5 degrees up.
+    let cockpit_eye = pov;
+    let cockpit_look = pov + Vec3::Z;
 
     let ped_door = model
         .find_node("H_PED")
@@ -793,7 +779,7 @@ impl VehiclePhysicsSpec {
             inertia_col,
             pov_local: Vec3::new(0.35, 1.35, -0.15),
             cockpit_eye: Vec3::new(0.35, 1.45, -0.21),
-            cockpit_look: Vec3::new(0.35, 1.65, 1.85),
+            cockpit_look: Vec3::new(0.35, 1.45, 0.79),
             ped_door_local: Vec3::new(1.10, 0.0, -0.31),
             weapon_hardpoints: Vec::new(),
             has_front_bumper: false,
@@ -2339,6 +2325,15 @@ fn resolve_pill_world_collision(
     // Shift pill spine by bbox_center so asymmetric trailers (cxmilkn -3.19m, cmcargon -2.16m) align!
     let center = pos + fwd * spec.bbox_center.z + right * spec.bbox_center.x;
     let radius = spec.half_width;
+    // Retail tests the hull box, whose underside clears low slabs and kerbs: a live car
+    // drove over 0.42 m and stopped at 0.60 m.
+    let (lo, hi) = spec.contact_bounds();
+    let underside = lo.y;
+    let clearance = crate::world::Clearance {
+        mesh: underside,
+        solid_box: underside,
+        hull_top: Some(hi.y),
+    };
     let nose_tail = (spec.half_length - radius).max(0.5);
     // max_by keeps the last equal maximum. On a flush side scrape prefer
     // the midpoint, or equal penetration along an entire wall creates an
@@ -2355,7 +2350,7 @@ fn resolve_pill_world_collision(
         .iter()
         .filter_map(|&fraction| {
             let sample = center + fwd * (fraction * nose_tail);
-            let (hit, prop) = world.vehicle_wall_hit(sample, radius, spec.half_height)?;
+            let (hit, prop) = world.wall_hit(sample, radius, spec.half_height, clearance)?;
             let point = sample - hit.normal * radius;
             Some((hit, point, prop))
         })
@@ -3713,8 +3708,17 @@ fn integrate_vehicle(
     v.position.z = v.position.z.clamp(32.0, 4064.0);
 
     if up_world.y > 0.0 {
+        // Swept at tyre level, a low building slab held the car up with no wheel grip.
+        // Retail settles through it until the hull underside or the ground stops it.
+        let belly = Vec3::Y * v.spec.contact_bounds().0.y;
         if previous_position.y > v.position.y
-            && let Some(hit) = world.roof_landing_hit(previous_position, v.position)
+            && let Some(hit) = world.roof_landing_hit(
+                (previous_position, v.position),
+                (
+                    previous_position + previous_rotation * belly,
+                    v.position + v.rotation * belly,
+                ),
+            )
         {
             v.position += hit.push_out;
             v.velocity -= hit.normal * v.velocity.dot(hit.normal).min(0.0);
@@ -3852,7 +3856,16 @@ fn integrate_vehicle(
         }
     }
 
+    let raised = v.position.y;
     v.resolve_roof(world);
+    // Never press a car under the ground beneath a low overhang: it was buried over a
+    // metre deep, with no way to drive out.
+    if v.position.y < raised {
+        let ground = world.sample_ground_below(v.position.with_y(raised), raised + 0.35);
+        if v.position.y < ground.height - 0.25 {
+            v.position.y = raised;
+        }
+    }
     v.speed_mps = Vec3::new(v.velocity.x, 0.0, v.velocity.z).length();
     if !v.destroyed {
         let signed_spd = v.velocity.dot(v.forward());
@@ -6436,8 +6449,10 @@ mod tests {
         v.velocity = Vec3::new(0.0, -8.0, 0.0);
         for _ in 0..90 {
             step_vehicle(&mut v, VehicleInput::default(), &world, 1.0 / 60.0);
+            // Retail rests the hull underside on the cap, with the tyres sunk below it.
+            let underside = v.position.y + v.spec.contact_bounds().0.y;
             assert!(
-                v.position.y >= roof_y - 0.15,
+                underside >= roof_y - 0.15,
                 "car fell through non-driveable solid building roof (y={} roof={})",
                 v.position.y,
                 roof_y
@@ -6447,6 +6462,79 @@ mod tests {
             v.body_support_only,
             "building roof must give body-only support"
         );
+    }
+
+    /// Measured in the original game: a car drives over 0.30 m and 0.42 m building slabs
+    /// without rising, drops through them onto the ground, and is stopped by 0.60 m.
+    #[test]
+    fn wave228_low_slab_passes_under_the_hull_and_never_traps_a_car() {
+        let ground = audit_world()
+            .terrain
+            .sample_height(110.0, 110.0)
+            .unwrap_or(0.0);
+        let slab_world = |height: f32| {
+            let mut world = audit_world();
+            let tri = crate::mission::wave66::triangle;
+            let (lo, top) = (ground - 0.6, ground + height);
+            let ring = [(100., 110.), (100., 124.), (118., 124.), (118., 110.)];
+            let at = |i: usize, y| Vec3::new(ring[i % 4].0, y, ring[i % 4].1);
+            let walls = (0..4)
+                .flat_map(|i| {
+                    [
+                        tri(at(i, lo), at(i + 1, top), at(i, top)),
+                        tri(at(i, lo), at(i + 1, lo), at(i + 1, top)),
+                    ]
+                })
+                .collect();
+            let caps = vec![
+                tri(at(0, top), at(1, top), at(2, top)),
+                tri(at(0, top), at(2, top), at(3, top)),
+            ];
+            assert!(caps.iter().all(|t| t.faces_up));
+            world.mesh_colliders.push(
+                crate::world::make_mesh_collider(None, "slab".into(), false, caps, walls).unwrap(),
+            );
+            world
+        };
+        let car = |position| {
+            let mut v = VehicleState::spawn(
+                3,
+                3,
+                "Slab",
+                true,
+                true,
+                VehiclePhysicsSpec::fallback_muscle(),
+                position,
+                Quat::IDENTITY,
+            );
+            v.engine_running = true;
+            v
+        };
+        let drive = |v: &mut VehicleState, world: &SimWorld, input: VehicleInput| {
+            for _ in 0..240 {
+                step_vehicle(v, input, world, 1.0 / 80.0);
+            }
+        };
+        let throttle = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        for (height, passes) in [(0.30, true), (0.42, true), (0.60, false)] {
+            let world = slab_world(height);
+            let mut v = car(Vec3::new(109.0, ground + 0.03, 98.0));
+            drive(&mut v, &world, throttle);
+            assert_eq!(v.position.z > 124.0, passes, "{height} m: {}", v.position);
+        }
+        let world = slab_world(0.42);
+        let mut v = car(Vec3::new(109.0, ground + 2.5, 117.0));
+        drive(&mut v, &world, VehicleInput::default());
+        assert!(
+            (v.position.y - ground).abs() < 0.1,
+            "rests at {}",
+            v.position
+        );
+        drive(&mut v, &world, throttle);
+        assert!(v.position.z > 124.0, "trapped at {}", v.position);
     }
 
     #[test]

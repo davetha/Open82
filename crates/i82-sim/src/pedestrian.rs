@@ -110,6 +110,9 @@ pub struct PedestrianState {
     pub handgun_cooldown: f32,
     pub roll_timer: f32,
     pub roll_dir: f32,
+    /// Outward normal of the parked vehicle just walked into, else zero.
+    #[serde(default)]
+    pub(crate) shove: Vec3,
     #[serde(skip)]
     pub(crate) detour: Vec<Vec3>,
     #[serde(skip)]
@@ -167,6 +170,7 @@ impl Default for PedestrianState {
             handgun_cooldown: 0.0,
             roll_timer: 0.0,
             roll_dir: 0.0,
+            shove: Vec3::ZERO,
             detour: Vec::new(),
             detour_goal: Vec3::ZERO,
             detour_retry: 0.,
@@ -203,6 +207,10 @@ const ROLL_SPEEDS: [f32; 2] = [3.754_583 / 1.511_111, 4.576_651 / 1.511_111];
 // PEDO advances the clip clock as a stored float at 0x10097889.
 pub const HANDGUN_INTERVAL: f32 = 0.45;
 const PED_GRAVITY: f32 = 9.8;
+// Reach past the chassis box. The running game stops a walker 2.03 m from the
+// center line of a Dover, whose half width is 1.15 m.
+const TOUCH_RADIUS: f32 = 0.88;
+const TOUCH_HEIGHT: f32 = 0.904;
 
 // 0x1007b1e0..0x1007b295 plays the last part of each side's clip.
 // One update starts recoil and another returns the arm to ready.
@@ -338,6 +346,7 @@ impl PedestrianState {
     }
 
     /// Start outside the body, facing the car for the first interaction.
+    #[cfg(test)]
     pub(crate) fn start_at_parked_car(car: &VehicleState, world: &SimWorld) -> Option<Self> {
         let door = car.spec.ped_door_local;
         let side = (car.spec.half_width + 2. * RADIUS).max(door.x.abs());
@@ -430,6 +439,7 @@ impl PedestrianState {
     }
 
     // A parked start needs space for the whole standing pedestrian.
+    #[cfg(test)]
     fn exit_at(center: Vec3, rotation: Quat, local: Vec3, world: &SimWorld) -> Option<Self> {
         let forward = rotation * Vec3::Z;
         let door = center + rotation * local;
@@ -544,14 +554,59 @@ impl PedestrianState {
         car.angular_velocity = Vec3::Z * (3. * sign);
     }
 
+    // 0x10095bd0: touching a vehicle replaces the pedestrian velocity with
+    // 2 m/s (plus 1.3 x closing speed) along the contact normal. The car
+    // keeps its own motion. Measured the same against a parked retail car.
+    pub(crate) fn vehicle_touch(&mut self, car: &VehicleState) {
+        // Scripted walkers have no path around chassis, so they still overlap.
+        if !self.grounded
+            || self.script_controlled
+            || car.mission_hidden
+            || car.velocity.length_squared() >= 1.
+        {
+            return;
+        }
+        let center = self.position + Vec3::Y * TOUCH_HEIGHT;
+        let local = car.rotation.inverse() * (center - car.position);
+        let delta = local - local.clamp(car.spec.bbox_min, car.spec.bbox_max);
+        if delta.length_squared() > TOUCH_RADIUS * TOUCH_RADIUS {
+            return;
+        }
+        // Door exits can start inside the box. Use the nearest side there.
+        let side = if delta.with_y(0.).length_squared() > 1e-6 {
+            delta
+        } else {
+            let mid = (car.spec.bbox_min + car.spec.bbox_max) * 0.5;
+            let half = (car.spec.bbox_max - car.spec.bbox_min) * 0.5;
+            let p = local - mid;
+            if half.x - p.x.abs() < half.z - p.z.abs() {
+                Vec3::X * p.x.signum()
+            } else {
+                Vec3::Z * p.z.signum()
+            }
+        };
+        let n = (car.rotation * side).with_y(0.).normalize_or(car.forward());
+        // They also face along the car. Only bounce when walking in, and
+        // slide when running alongside.
+        let relative = self.velocity - car.velocity;
+        let inward = relative.dot(n);
+        if inward >= -0.1 * relative.length() {
+            self.velocity -= n * inward.min(0.);
+            return;
+        }
+        let push = 1.3 * car.velocity.dot(n).max(0.) + 2.;
+        self.velocity = n * push;
+        self.shove = n;
+        self.roll_timer = 0.;
+    }
+
     // 0x100932c9 supplies a 100 kg PEDO body. Use the same contact
     // impulse as a moving vehicle pair, with the walker as a point mass.
     pub(crate) fn car_impact(&mut self, car: &mut VehicleState) -> Option<(f32, bool)> {
         if !car.is_active() {
             return None;
         }
-        // Grounded walking and door spawns can overlap parked chassis
-        // in the port. Leave those to the pedestrian movement solver.
+        // vehicle_touch handles walking into a parked chassis.
         let moving = car.velocity.length_squared() >= 1.;
         if !moving && self.grounded {
             return None;
@@ -947,6 +1002,9 @@ impl PedestrianState {
                 self.jog_speed
             };
             let target = direction * speed;
+            if !self.grounded || target.dot(self.shove) >= 0. {
+                self.shove = Vec3::ZERO;
+            }
             // A short ground response (~0.09 s to jog) and weaker air control
             // preserve momentum from jumps and blast impulses.
             let acceleration = if self.grounded { 52.0 } else { 7.0 };
@@ -955,9 +1013,13 @@ impl PedestrianState {
             } else {
                 self.velocity.with_y(0.0)
             };
-            self.velocity = (horizontal
-                + (target - horizontal).clamp_length_max(acceleration * dt))
-            .with_y(self.velocity.y);
+            let change = if self.shove == Vec3::ZERO {
+                (target - horizontal).clamp_length_max(acceleration * dt)
+            } else {
+                // Retail regains speed at about 1/s while pressing into a car.
+                (target - horizontal) * (1. - (-dt).exp())
+            };
+            self.velocity = (horizontal + change).with_y(self.velocity.y);
             if self.grounded && input.jump {
                 self.velocity.y = (2.0 * PED_GRAVITY * self.jump_height).sqrt();
                 self.grounded = false;
@@ -2015,6 +2077,62 @@ mod tests {
         assert!((apex - 1.961).abs() < 0.001);
         assert_eq!(ped.health, ped.max_health);
         assert!(ped.grounded && ped.position.y == 0.0 && ped.velocity.y == 0.0);
+    }
+
+    #[test]
+    fn walking_into_a_parked_car_bounces_off_like_retail() {
+        let world = flat_world();
+        let mut car = VehicleState::spawn(
+            2,
+            2,
+            "Parked",
+            false,
+            false,
+            crate::vehicle::VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::new(100., 1., 100.),
+            Quat::IDENTITY,
+        );
+        let edge = car.spec.bbox_max.x;
+        for destroyed in [false, true] {
+            car.destroyed = destroyed;
+            for sprint in [false, true] {
+                let mut ped = PedestrianState {
+                    position: Vec3::new(105., 0., 100.),
+                    yaw: -std::f32::consts::FRAC_PI_2,
+                    ..standing()
+                };
+                let input = PedestrianInput {
+                    move_forward: 1.,
+                    sprint,
+                    ..Default::default()
+                };
+                let (mut nearest, mut bounce) = (f32::MAX, 0_f32);
+                for _ in 0..400 {
+                    ped.step(input, &world, FIXED_DT);
+                    ped.vehicle_touch(&car);
+                    nearest = nearest.min(ped.position.x - 100.);
+                    bounce = bounce.max(ped.velocity.x);
+                }
+                assert!(nearest > edge + 0.75, "reached {nearest}, side at {edge}");
+                assert!((bounce - 2.).abs() < 1e-3, "bounced at {bounce}");
+                assert!(ped.position.x < 103., "kept away at {}", ped.position);
+                // Turning away restores the normal response at once.
+                ped.yaw = std::f32::consts::FRAC_PI_2;
+                for _ in 0..20 {
+                    ped.step(input, &world, FIXED_DT);
+                    ped.vehicle_touch(&car);
+                }
+                assert!(ped.velocity.x > 4.);
+            }
+        }
+        // A door exit starts inside the contact radius and must stay put.
+        let mut ped = PedestrianState {
+            position: Vec3::new(100. + edge + 0.3, 0., 100.),
+            ..standing()
+        };
+        ped.step(PedestrianInput::default(), &world, FIXED_DT);
+        ped.vehicle_touch(&car);
+        assert_eq!(ped.velocity, Vec3::ZERO);
     }
 
     #[test]

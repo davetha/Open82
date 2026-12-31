@@ -1,4 +1,5 @@
-import init, * as wasm from "./pkg/i82_client.js";
+// Bumping this makes browsers that cached an older build fetch the new one.
+import init, * as wasm from "./pkg/i82_client.js?v=228";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -1102,7 +1103,9 @@ async function main() {
     dbgLog("wasm_init");
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
-    const wasmExports = await init();
+    const wasmExports = await init({
+      module_or_path: new URL("./pkg/i82_client_bg.wasm?v=228", import.meta.url),
+    });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
     window.__open82Wasm = wasm;

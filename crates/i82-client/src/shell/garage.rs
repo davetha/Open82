@@ -674,6 +674,31 @@ impl GarageEditorState {
         true
     }
 
+    /// Mounts `part` for a click on cell (`x`, `y`): there if it fits, else in the nearest
+    /// position covering that cell. Odd shapes such as the L.A.R.S. Up-link have no square in
+    /// their top-left corner, so their only position cannot be clicked directly.
+    pub fn try_place_under_click(
+        &mut self,
+        spaces: &[GridSpace],
+        space: &GridSpace,
+        part: &WeaponCatalogEntry,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        if self.try_place_in_grid(spaces, space, part, x, y, weapons) {
+            return true;
+        }
+        let mut offsets: Vec<(u32, u32)> = (0..part.height.min(y + 1))
+            .flat_map(|dy| (0..part.width.min(x + 1)).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| part_cell_filled(part, dx, dy))
+            .collect();
+        offsets.sort_by_key(|&(dx, dy)| dx + dy);
+        offsets
+            .into_iter()
+            .any(|(dx, dy)| self.try_place_in_grid(spaces, space, part, x - dx, y - dy, weapons))
+    }
+
     pub fn try_auto_place_in_grid(
         &mut self,
         spaces: &[GridSpace],
@@ -1428,6 +1453,81 @@ mod tests {
         default_brakes_tiers, default_engine_tiers, default_suspension_tiers,
         default_transmission_tiers,
     };
+
+    /// Every shipped part mounts on some vehicle, and wherever it fits, a click on any square it
+    /// would cover mounts it.
+    #[test]
+    fn every_shipped_part_can_be_mounted_by_clicking_a_square_it_covers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&dir).expect("open vfs");
+        let catalog = i82_sim::catalog::build_garage_catalog(&vfs, Some(&dir));
+        let empty = || GarageEditorState {
+            placements: Vec::new(),
+            ..Default::default()
+        };
+        let mut nowhere = Vec::new();
+        for part in &catalog.weapons {
+            let mut fits = Vec::new();
+            for car in &catalog.vehicles {
+                let grid = grid_for_vehicle(&catalog, car).unwrap();
+                for space in &grid.spaces {
+                    for (y, x) in
+                        (0..space.height).flat_map(|y| (0..space.width).map(move |x| (y, x)))
+                    {
+                        let mut state = empty();
+                        if !state.try_place_in_grid(
+                            &grid.spaces,
+                            space,
+                            part,
+                            x,
+                            y,
+                            &catalog.weapons,
+                        ) {
+                            continue;
+                        }
+                        fits.push(format!("{}/{}", car.name, space.name));
+                        for (dy, dx) in
+                            (0..part.height).flat_map(|b| (0..part.width).map(move |a| (b, a)))
+                        {
+                            if part_cell_filled(part, dx, dy) {
+                                let mut clicked = empty();
+                                assert!(
+                                    clicked.try_place_under_click(
+                                        &grid.spaces,
+                                        space,
+                                        part,
+                                        x + dx,
+                                        y + dy,
+                                        &catalog.weapons
+                                    ),
+                                    "{} on {} {}: click ({},{})",
+                                    part.name,
+                                    car.name,
+                                    space.name,
+                                    x + dx,
+                                    y + dy
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            fits.dedup();
+            if part.file_stem == "guplink" {
+                assert!(
+                    fits.iter().any(|f| f == "'82 Moth Loadmaster/RoofSpace"),
+                    "{fits:?}"
+                );
+            }
+            if fits.is_empty() {
+                nowhere.push(part.name.clone());
+            }
+        }
+        assert!(nowhere.is_empty(), "mount nowhere: {nowhere:?}");
+    }
 
     #[test]
     fn wave162_rust_tetris_garage_places_validates_and_roundtrips_vdf() {

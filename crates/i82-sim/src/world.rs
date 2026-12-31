@@ -750,6 +750,21 @@ pub(crate) fn make_mesh_collider(
     })
 }
 
+/// Height above the feet below which a wall or box is passed over.
+#[derive(Clone, Copy)]
+pub(crate) struct Clearance {
+    pub mesh: f32,
+    pub solid_box: f32,
+    /// Real hull top. Walls are then measured from the middle of the hull itself.
+    pub hull_top: Option<f32>,
+}
+
+pub(crate) const WALKER_CLEARANCE: Clearance = Clearance {
+    mesh: 0.35,
+    solid_box: 0.1,
+    hull_top: None,
+};
+
 // A pole is a zero-width segment at 0x101d3230; keep just enough width for a box.
 const POLE_HALF_WIDTH: f32 = 0.05;
 
@@ -2374,8 +2389,15 @@ impl SimWorld {
     /// Descending body-contact sweep against solid box caps AND up-facing roof triangles
     /// of non-driveable solid buildings (`!mc.is_support && tri.faces_up`). Keeps cars
     /// resting on solid roofs without granting wheel grip (retail 0x100e17f5).
-    pub(crate) fn roof_landing_hit(&self, from: Vec3, to: Vec3) -> Option<CollisionHit> {
-        let mut best = self.box_cap_hit(from, to);
+    /// `tyres` and `belly` are (from, to) sweeps: tyres stand on box caps, but only the
+    /// hull underside meets a building's slab.
+    pub(crate) fn roof_landing_hit(
+        &self,
+        tyres: (Vec3, Vec3),
+        belly: (Vec3, Vec3),
+    ) -> Option<CollisionHit> {
+        let mut best = self.box_cap_hit(tyres.0, tyres.1);
+        let (from, to) = belly;
         if to.y >= from.y {
             return best;
         }
@@ -2489,17 +2511,18 @@ impl SimWorld {
         radius: f32,
         half_height: f32,
     ) -> Option<CollisionHit> {
-        self.vehicle_wall_hit(pos, radius, half_height)
+        self.wall_hit(pos, radius, half_height, WALKER_CLEARANCE)
             .map(|(hit, _)| hit)
     }
 
     // Keep the winning placement with the normal. Looking it up from
     // the displaced car position could hit a different adjacent panel.
-    pub(crate) fn vehicle_wall_hit(
+    pub(crate) fn wall_hit(
         &self,
         pos: Vec3,
         radius: f32,
         half_height: f32,
+        clearance: Clearance,
     ) -> Option<(CollisionHit, Option<u32>)> {
         let boxes = self
             .boxes_in_aabb(
@@ -2519,6 +2542,7 @@ impl SimWorld {
             pos,
             radius,
             half_height,
+            clearance,
             self.meshes_in_aabb(
                 pos.x - radius,
                 pos.x + radius,
@@ -2561,7 +2585,15 @@ impl SimWorld {
                 });
                 (!moving).then_some(mesh)
             });
-        Self::horizontal_in(pos, radius, half_height, fixed_meshes, boxes).map(|(hit, _)| hit)
+        Self::horizontal_in(
+            pos,
+            radius,
+            half_height,
+            WALKER_CLEARANCE,
+            fixed_meshes,
+            boxes,
+        )
+        .map(|(hit, _)| hit)
     }
 
     fn fixed_meshes(&self) -> impl Iterator<Item = &MeshCollider> {
@@ -2685,6 +2717,7 @@ impl SimWorld {
                 feet,
                 radius,
                 half_height,
+                WALKER_CLEARANCE,
                 meshes.iter().copied(),
                 boxes.iter().map(|&b| (b, None)),
             )
@@ -2720,6 +2753,7 @@ impl SimWorld {
         pos: Vec3,
         radius: f32,
         half_height: f32,
+        clearance: Clearance,
         meshes: impl Iterator<Item = &'a MeshCollider>,
         boxes: impl Iterator<Item = (&'a SolidBoxCollider, Option<u32>)>,
     ) -> Option<(CollisionHit, Option<u32>)> {
@@ -2728,8 +2762,11 @@ impl SimWorld {
         let mut owner = None;
 
         let sphere_center = pos + Vec3::Y * half_height;
-        let min_y = pos.y + 0.35;
-        let max_y = pos.y + half_height * 2.0;
+        let min_y = pos.y + clearance.mesh;
+        let (max_y, wall_center) = match clearance.hull_top {
+            Some(top) => (pos.y + top, pos + Vec3::Y * ((clearance.mesh + top) * 0.5)),
+            None => (pos.y + half_height * 2.0, sphere_center),
+        };
 
         for mc in meshes {
             if !mc.active
@@ -2753,15 +2790,27 @@ impl SimWorld {
                 {
                     continue;
                 }
-                let closest = closest_point_on_triangle(sphere_center, tri.a, tri.b, tri.c);
+                // A car already straddling a low slab dips below its edge as it pitches. The
+                // edge must not then push it further in and trap it.
+                if clearance.hull_top.is_some() && tri.max_y < min_y + 0.15 {
+                    let outward = if tri.faces_up || tri.normal.y == 0. {
+                        tri.normal
+                    } else {
+                        -tri.normal
+                    };
+                    if (wall_center - tri.a).with_y(0.).dot(outward) < 0. {
+                        continue;
+                    }
+                }
+                let closest = closest_point_on_triangle(wall_center, tri.a, tri.b, tri.c);
                 if closest.y <= min_y {
                     continue;
                 }
-                let delta = sphere_center - closest;
+                let delta = wall_center - closest;
                 let horiz = Vec3::new(delta.x, 0.0, delta.z);
                 let dist_sq = horiz.length_squared();
                 if dist_sq < radius * radius
-                    && (sphere_center.y - closest.y).abs() <= half_height + 0.35
+                    && (wall_center.y - closest.y).abs() <= half_height + 0.35
                 {
                     // A long ramp skirt may rise well above the car at the far
                     // end. Check deck height at the actual wall contact.
@@ -2803,7 +2852,7 @@ impl SimWorld {
 
             let local = col.inv_rotation * (sphere_center - col.center);
             if local.y + half_height < -col.half_extents.y + 0.1
-                || local.y - half_height > col.half_extents.y - 0.1
+                || local.y - half_height > col.half_extents.y - clearance.solid_box
             {
                 continue;
             }
@@ -3616,8 +3665,8 @@ fn wave225_collider_spatial_grid_matches_linear_scan_on_vegas() {
         );
         assert_eq!(g1.on_driveable_prop, g2.on_driveable_prop);
 
-        let w1 = grid_world.vehicle_wall_hit(p, 2.2, 0.8);
-        let w2 = linear_world.vehicle_wall_hit(p, 2.2, 0.8);
+        let w1 = grid_world.wall_hit(p, 2.2, 0.8, WALKER_CLEARANCE);
+        let w2 = linear_world.wall_hit(p, 2.2, 0.8, WALKER_CLEARANCE);
         assert_eq!(
             w1.map(|(h, id)| (h.push_out.to_array().map(f32::to_bits), id)),
             w2.map(|(h, id)| (h.push_out.to_array().map(f32::to_bits), id)),

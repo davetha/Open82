@@ -942,18 +942,12 @@ impl SimSession {
         let p_ground = world.sample_ground(p_veh.position);
         p_veh.position.y = p_ground.height + 0.04;
         let pedestrian = if parked.is_some() {
-            // Tape 1 asks the player to walk to USERcar. Trip missions
-            // place the pedestrian beside the selected car when possible.
-            let beside = if parked_vdf.is_some() {
-                None
-            } else {
-                PedestrianState::start_at_parked_car(&p_veh, &world)
-            };
-            beside.unwrap_or_else(|| PedestrianState {
+            // Retail starts USER at User_Header and leaves the walk to the car.
+            PedestrianState {
                 position: player_pos.with_y(world.sample_ground(player_pos).height),
                 yaw: player_rot.to_euler(glam::EulerRot::YXZ).0,
                 ..Default::default()
-            })
+            }
         } else {
             PedestrianState::default()
         };
@@ -4645,6 +4639,7 @@ impl SimSession {
                 });
             }
             for v in &mut self.vehicles {
+                self.pedestrian.vehicle_touch(v);
                 if let Some((damage, bumper)) = self.pedestrian.car_impact(v) {
                     self.events.push(if bumper {
                         SimEvent::GateSound {
@@ -8511,7 +8506,8 @@ mod tests {
         assert!(!rv.braking && !rv.headlights_on && rv.no2_timer == 0.0);
         assert_eq!(rv.wheel_blown, [false; 4]);
 
-        // K1/K3: H_VPITHANDLE* eye aligns within 0.15m of H_POV on Lightning, Lisbon, Camera, Bus
+        // Retail's interior camera sits at H_POV and looks level, so the crosshair is on the
+        // horizon when the car is.
         let catalog = WeaponCatalog::load_from_vfs(&vfs);
         for vdf_name in [
             "litstock.vdf",
@@ -8520,17 +8516,9 @@ mod tests {
             "busstock.vdf",
         ] {
             let (spec, _, _, _) = load_vehicle_spec_and_loadout(vdf_name, &vfs, &catalog, false);
-            let delta = (spec.cockpit_eye - spec.pov_local).length();
-            assert!(
-                delta < 0.15,
-                "{vdf_name}: cockpit_eye {:?} diverged from H_POV {:?} by {delta:.3}m",
-                spec.cockpit_eye,
-                spec.pov_local
-            );
-            assert!(
-                (spec.cockpit_look.z - spec.cockpit_eye.z) > 0.5,
-                "{vdf_name}: cockpit_look should look forward from cockpit_eye"
-            );
+            assert_eq!(spec.cockpit_eye, spec.pov_local, "{vdf_name}");
+            let look = spec.cockpit_look - spec.cockpit_eye;
+            assert!(look.y.abs() < 1e-4 && look.z > 0.5, "{vdf_name}: {look:?}");
         }
     }
 

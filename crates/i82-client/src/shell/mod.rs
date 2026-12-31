@@ -1598,10 +1598,14 @@ fn shell_button_system(
                         );
                         shell.status_message = Some(format!("Removed part at ({x},{y})"));
                     } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
-                        if shell
-                            .garage
-                            .try_place_in_grid(&grid.spaces, sp, wp, x, y, &all_weapons)
-                        {
+                        if shell.garage.try_place_under_click(
+                            &grid.spaces,
+                            sp,
+                            wp,
+                            x,
+                            y,
+                            &all_weapons,
+                        ) {
                             let fit_wav =
                                 ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
                             play_shell_sfx(
@@ -1653,10 +1657,14 @@ fn shell_button_system(
                         );
                         shell.status_message = Some(format!("Removed part from {}", sp.name));
                     } else if let Some(wp) = all_weapons.get(shell.garage.selected_part_idx) {
-                        if shell
-                            .garage
-                            .try_place_in_grid(&grid.spaces, sp, wp, x, y, &all_weapons)
-                        {
+                        if shell.garage.try_place_under_click(
+                            &grid.spaces,
+                            sp,
+                            wp,
+                            x,
+                            y,
+                            &all_weapons,
+                        ) {
                             let fit_wav =
                                 ["fit0.wav", "fit1.wav", "fit2.wav"][((x + y) as usize) % 3];
                             play_shell_sfx(

@@ -31,8 +31,8 @@ fn wave66_continuous_parked_starts() {
         };
         assert_eq!(sim.player_control, ControlMode::OnFoot);
         assert!(!sim.vehicles[0].occupied);
-        assert_eq!(sim.entry_target(), Some(0));
-        for t in 0..520 {
+        // t17 starts 73 m from the car, as in retail.
+        for t in 0..1200 {
             if t >= 60 && sim.entry_target() == Some(0) {
                 break;
             }

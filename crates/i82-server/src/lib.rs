@@ -171,10 +171,22 @@ pub fn build_router(state: AppState, serve_assets: bool, web_dir: Option<&Path>)
     }
 
     if let Some(web_dir) = web_dir.filter(|dir| dir.is_dir()) {
-        router = router.fallback_service(ServeDir::new(web_dir));
+        let site = Router::new()
+            .fallback_service(ServeDir::new(web_dir))
+            .layer(axum::middleware::map_response(revalidate_site));
+        router = router.fallback_service(site);
     }
 
     router.layer(CorsLayer::permissive())
+}
+
+/// File names in the web build never change, so without this browsers keep running an old build
+/// after a deploy. Unchanged files still answer 304.
+async fn revalidate_site(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
 }
 
 async fn health(State((state, assets_hosted)): State<(AppState, bool)>) -> Json<HealthReport> {
@@ -1373,6 +1385,8 @@ mod tests {
         );
         let script = get(server.addr, "/pkg/app.js").await;
         assert_eq!(script.body, app_js);
+        assert_eq!(script.header("cache-control"), Some("no-cache"));
+        assert_eq!(index.header("cache-control"), Some("no-cache"));
         assert_eq!(get(server.addr, "/missing.js").await.status, 404);
         assert_eq!(
             get(server.addr, "/health").await.status,

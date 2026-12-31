@@ -23,7 +23,11 @@ pub(super) fn parked_session() -> SimSession {
     let vfs = MemoryOverlayProvider::new();
     // Empty script with seven zero-length sections.
     vfs.insert("test.slc", vec![0u8; 28]);
-    SimSession::from_arena("test.msa", &msa, crate::tests::flat_terrain(), &vfs, None)
+    let mut sim =
+        SimSession::from_arena("test.msa", &msa, crate::tests::flat_terrain(), &vfs, None);
+    // Sessions start USER at User_Header. These tests begin at the door.
+    sim.pedestrian = PedestrianState::start_at_parked_car(&sim.vehicles[0], &sim.world).unwrap();
+    sim
 }
 
 #[test]
