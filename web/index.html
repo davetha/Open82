@@ -25,21 +25,37 @@
       height: 100vh;
       outline: none;
     }
+    /* Retail loading screen (0x100eee6d): 640x480 layout on black, in percent. */
     #boot-splash {
       position: fixed;
       inset: 0;
       display: flex;
-      flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 10px;
-      background: radial-gradient(circle at center, #0e1d30 0%, #050a14 80%);
+      background: #000;
       z-index: 50;
       transition: opacity 0.25s ease;
     }
     #boot-splash.is-hidden { opacity: 0; pointer-events: none; }
-    #boot-splash h1 { color: #f8b83c; font-size: 22px; letter-spacing: 2px; }
-    #boot-status { color: #7be89a; font-size: 13px; }
+    #boot-stage { position: relative; width: min(100vw, 133.333vh, 960px); aspect-ratio: 4 / 3; }
+    #boot-stage img { position: absolute; top: 23.333%; width: 40%; height: 53.333%; }
+    #boot-stage.no-art img { display: none; }
+    #boot-title { display: none; position: absolute; top: 32%; width: 100%; text-align: center; color: #f8b83c; font-size: 22px; letter-spacing: 2px; }
+    #boot-stage.no-art #boot-title { display: block; }
+    #boot-track { position: absolute; left: 22.969%; top: 44.583%; width: 54.219%; height: 1.042%; }
+    #boot-bar { position: relative; width: 6%; height: 100%; background: #2380ff; transition: width 0.2s linear; }
+    #boot-bar::after {
+      content: "";
+      position: absolute;
+      right: 0;
+      top: 50%;
+      width: 64px;
+      height: 64px;
+      transform: translate(50%, -50%);
+      background: radial-gradient(circle, rgba(35, 255, 128, 0.85) 0%, rgba(35, 255, 128, 0.3) 25%, transparent 65%);
+    }
+    #boot-status { position: absolute; top: 81%; width: 100%; padding: 0 12px; text-align: center; color: #7be89a; font-size: 14px; }
+    #boot-status.is-error { color: #ff7a6b; }
     #mobile-controls {
       position: fixed;
       inset: 0;
@@ -163,8 +179,13 @@
     <button id="audio-notice-close" type="button" aria-label="Dismiss audio notice">x</button>
   </div>
   <div id="boot-splash">
-    <h1>OPEN82 — DYNADYNE 8200</h1>
-    <div id="boot-status">Loading unified Rust/WebAssembly engine...</div>
+    <div id="boot-stage">
+      <h1 id="boot-title">OPEN82 — INTERSTATE '82</h1>
+      <img src="/assets/ui/logload1.bmp" alt="" style="left: 9.375%" onerror="this.parentNode.classList.add('no-art')">
+      <img src="/assets/ui/logload2.bmp" alt="" style="left: 49.219%" onerror="this.parentNode.classList.add('no-art')">
+      <div id="boot-track"><div id="boot-bar"></div></div>
+      <div id="boot-status" role="status">Starting...</div>
+    </div>
   </div>
   <div id="mobile-controls">
     <button id="mc-menu" class="mc-btn" type="button">8200 MENU</button>
@@ -190,6 +211,6 @@
   </div>
   <input id="file-picker-dir" type="file" webkitdirectory multiple hidden>
   <input id="file-picker-msa" type="file" accept=".msa,.MSA" hidden>
-  <script type="module" src="./app.js?v=228"></script>
+  <script type="module" src="./app.js?v=229"></script>
 </body>
 </html>

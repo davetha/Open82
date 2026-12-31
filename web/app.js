@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=228";
+import init, * as wasm from "./pkg/i82_client.js?v=229";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -1093,24 +1093,87 @@ if (typeof window.fetch === "function") {
   };
 }
 
+const bootBar = document.getElementById("boot-bar");
+let bootFrac = 0.06;
+function bootProgress(frac, text) {
+  bootFrac = Math.max(bootFrac, Math.min(frac, 1));
+  bootBar.style.width = `${bootFrac * 100}%`;
+  bootStatus.textContent = text;
+}
+
+// The engine is 0-80% of the bar. The browser still compiles it while it streams in.
+async function fetchEngine(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Game engine download failed (HTTP ${resp.status})`);
+  if (!resp.body) return resp;
+  // A compressing proxy drops Content-Length; the server repeats it in its own header.
+  const total = Number(resp.headers.get("x-file-size") || 0);
+  const mb = (n) => (n / 1048576).toFixed(1);
+  let got = 0;
+  const counted = resp.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, out) {
+        got += chunk.byteLength;
+        bootProgress(
+          total ? 0.8 * (got / total) : 0,
+          `Downloading game engine... ${mb(got)}${total ? ` of ${mb(total)}` : ""} MB`,
+        );
+        out.enqueue(chunk);
+      },
+      flush() {
+        bootProgress(0.8, "Starting game engine...");
+      },
+    }),
+  );
+  return new Response(counted, { headers: { "Content-Type": "application/wasm" } });
+}
+
+// The menu's artwork is 80-100%. A level started directly has its own loading screen.
+function hideSplashWhenReady() {
+  let idle = 0;
+  let last = "";
+  let lastChange = performance.now();
+  const timer = setInterval(() => {
+    let info = null;
+    try {
+      info = JSON.parse(wasm.get_debug_info_json() || "null");
+    } catch {}
+    const key = `${info?.in_flight}/${info?.requested}`;
+    if (key !== last) {
+      last = key;
+      lastChange = performance.now();
+    }
+    if (info?.requested > 0) {
+      const done = info.requested - info.in_flight;
+      bootProgress(0.8 + 0.2 * (done / info.requested), `Loading game files... ${done} of ${info.requested}`);
+      idle = info.in_flight === 0 ? idle + 1 : 0;
+    }
+    const stalled = performance.now() - lastChange > 15000;
+    if (stalled) console.warn(`[open82] Loading stalled at ${key} files; showing the game anyway`);
+    if (stalled || idle >= 3 || (info && !info.menu_open)) {
+      clearInterval(timer);
+      splash.classList.add("is-hidden");
+    }
+  }, 100);
+}
+
 async function main() {
   try {
     probeWebGl2();
     if (debugState.enabled) startDebugWatchdog();
     dbgLog("boot");
     bindMobileControls();
-    bootStatus.textContent = "Initializing Open82 WebAssembly...";
     dbgLog("wasm_init");
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: new URL("./pkg/i82_client_bg.wasm?v=228", import.meta.url),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=229", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
     window.__open82Wasm = wasm;
     canvas.focus();
-    splash.classList.add("is-hidden");
+    hideSplashWhenReady();
     const tickDebugFps = () => {
       debugState.frameCount += 1;
       const now = performance.now();
@@ -1131,6 +1194,7 @@ async function main() {
     debugState.jsErrors.push(err?.message || String(err));
     debugState.enabled = true;
     renderDebugOverlay();
+    bootStatus.classList.add("is-error");
     bootStatus.textContent = `Boot error: ${err?.message || err}`;
     console.error(err);
   }

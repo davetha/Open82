@@ -182,10 +182,14 @@ pub fn build_router(state: AppState, serve_assets: bool, web_dir: Option<&Path>)
 
 /// File names in the web build never change, so without this browsers keep running an old build
 /// after a deploy. Unchanged files still answer 304.
+/// The size is repeated because a compressing proxy drops `Content-Length`, which the loading
+/// bar needs.
 async fn revalidate_site(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Some(size) = headers.get(header::CONTENT_LENGTH).cloned() {
+        headers.insert("x-file-size", size);
+    }
     response
 }
 
@@ -1387,6 +1391,10 @@ mod tests {
         assert_eq!(script.body, app_js);
         assert_eq!(script.header("cache-control"), Some("no-cache"));
         assert_eq!(index.header("cache-control"), Some("no-cache"));
+        assert_eq!(
+            script.header("x-file-size"),
+            Some(app_js.len().to_string().as_str())
+        );
         assert_eq!(get(server.addr, "/missing.js").await.status, 404);
         assert_eq!(
             get(server.addr, "/health").await.status,
