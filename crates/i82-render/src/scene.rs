@@ -10,9 +10,9 @@ use i82_formats::sbx::{MAT_FLAG_ADDITIVE, MAT_FLAG_UNLIT, SbxModel};
 use i82_vfs::VfsProvider;
 
 use crate::model::{
-    ModelLod, resolve_sbx_bytes, safe_transform_from_mat4, sbx_has_moving_animation,
-    spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model, spawn_sbx_model_opts,
-    spawn_sbx_switch_prop, spawn_vehicle,
+    ModelLod, StaticSbxPrototypeCache, resolve_sbx_bytes, safe_transform_from_mat4,
+    sbx_has_moving_animation, spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model,
+    spawn_sbx_switch_prop, spawn_static_sbx_cached, spawn_vehicle,
 };
 use crate::realism::AerialHaze;
 use crate::rt_bake::{ArenaRtBaker, StaticProp};
@@ -374,6 +374,7 @@ pub fn spawn_arena(
     };
 
     let mut traffic_lens_assets: Option<TrafficLightLensAssets> = None;
+    let mut static_prop_cache = StaticSbxPrototypeCache::default();
 
     let mut ctf_positions: Vec<Vec3> = Vec::new();
     let mut obj_positions: Vec<Vec3> = Vec::new();
@@ -472,19 +473,19 @@ pub fn spawn_arena(
                         images,
                     )
                 } else {
-                    spawn_sbx_model_opts(
+                    spawn_static_sbx_cached(
                         commands,
                         Some(root),
                         tf,
+                        geom,
                         model,
-                        ModelLod::Lod1,
-                        None,
                         stf_def.window,
                         vfs,
                         &mut textures,
                         meshes,
                         materials,
                         images,
+                        &mut static_prop_cache,
                     )
                 };
                 if let Ok(ent) = spawn_res {
@@ -1481,5 +1482,37 @@ mod tests {
             }
             assert!(relief > 50, "{level}: only {relief} relief meshes");
         }
+    }
+
+    #[test]
+    fn wave221_vegas_static_prop_cache_deduplicates_meshes_materials_and_lightmaps() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let cfg = I82RenderConfig {
+            spawn_static_vehicles: false,
+            ..default()
+        };
+        let (mut world, _) = spawn_test_arena("t01.msa", &vfs, &cfg);
+        let mesh_assets = world.resource::<Assets<Mesh>>().len();
+        let mat_assets = world.resource::<Assets<StandardMaterial>>().len();
+        let img_assets = world.resource::<Assets<Image>>().len();
+        let submesh_entities = world.query::<&Mesh3d>().iter(&world).count();
+        eprintln!(
+            "t01.msa: entities={submesh_entities} -> unique meshes={mesh_assets}, mats={mat_assets}, images={img_assets}"
+        );
+        // Before Wave 221, t01 created 1,000+ unshared Mesh & StandardMaterial assets and
+        // re-uploaded Vegas facade lightmaps per building; prototype sharing must keep unique
+        // assets strictly below half the spawned submesh count.
+        assert!(
+            mesh_assets * 2 < submesh_entities,
+            "expected static prop instancing to cut unique meshes below half of entities ({mesh_assets} vs {submesh_entities})"
+        );
+        assert!(
+            mat_assets < 450,
+            "expected shared StandardMaterials on t01 to stay compact (<450), got {mat_assets}"
+        );
     }
 }

@@ -1255,6 +1255,546 @@ fn flare_color(color: Color, textures: &TextureCache) -> Color {
     }
 }
 
+/// Shared GPU asset prototype for a single submesh of a static world `.sbx` prop (Wave 221).
+#[derive(Clone)]
+pub struct CachedSbxSubmesh {
+    pub mesh: Handle<Mesh>,
+    pub material: Handle<StandardMaterial>,
+    pub node_tf: Transform,
+    pub uv_anim: Option<Vec<(f32, Vec2)>>,
+}
+
+/// Per-arena cache sharing immutable GPU `Handle<Mesh>`, `Handle<StandardMaterial>`, and
+/// composited Vegas facade lightmap `Handle<Image>` pairs across repeated static `.sbx` props
+/// (merging static child nodes per material to slash Vegas/WebGL2 draw calls, VRAM, and spawn time).
+type StaticMatKey = (Option<String>, u32, [u32; 3], bool);
+type StaticNodeFaces<'a> = Vec<(Mat4, &'a SbxMesh, Vec<&'a SbxFace>)>;
+
+#[derive(Default)]
+pub struct StaticSbxPrototypeCache {
+    prototypes: std::collections::HashMap<(String, bool), Vec<CachedSbxSubmesh>>,
+    vegas_lightmaps: std::collections::HashMap<String, (Handle<Image>, Handle<Image>)>,
+    shared_materials: std::collections::HashMap<StaticMatKey, (Handle<StandardMaterial>, bool)>,
+}
+
+/// Builds a single GPU `Mesh` merging all static SBX child nodes that use the same `material_index`
+/// by baking each node's `world_transform` into vertex positions and normals (Wave 221).
+fn build_merged_static_submesh(
+    node_faces: &[(Mat4, &SbxMesh, Vec<&SbxFace>)],
+    usage: RenderAssetUsages,
+) -> Option<Mesh> {
+    let total_faces: usize = node_faces.iter().map(|(_, _, f)| f.len()).sum();
+    if total_faces == 0 {
+        return None;
+    }
+    let any_colors = node_faces
+        .iter()
+        .any(|(_, m, _)| !m.vertex_colors.is_empty());
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(total_faces * 3);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(total_faces * 3);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(total_faces * 3);
+    let mut colors: Vec<[f32; 4]> = if any_colors {
+        Vec::with_capacity(total_faces * 3)
+    } else {
+        Vec::new()
+    };
+
+    for (node_world, mesh, faces) in node_faces {
+        let m3 = Mat3::from_mat4(*node_world);
+        let det = m3.determinant();
+        let norm_mat = if det.abs() > 1e-8 {
+            m3.inverse().transpose()
+        } else {
+            Mat3::IDENTITY
+        };
+        let corners: [usize; 3] = if det < 0.0 { [0, 2, 1] } else { [0, 1, 2] };
+        let has_cols = !mesh.vertex_colors.is_empty();
+
+        for face in faces {
+            let mut tri_pos = [[0.0f32; 3]; 3];
+            let mut tri_norm = [[0.0f32; 3]; 3];
+            let mut tri_uv = [[0.0f32; 2]; 3];
+            let mut tri_col = [[1.0f32; 4]; 3];
+            let mut valid = true;
+            for (slot, &corner) in corners.iter().enumerate() {
+                let vi = face.vertex_indices[corner] as usize;
+                let ni = face.normal_indices[corner] as usize;
+                let uvi = face.uv_indices[corner] as usize;
+                let Some(&raw_pos) = mesh.vertices.get(vi) else {
+                    valid = false;
+                    break;
+                };
+                let raw_n = mesh
+                    .normals
+                    .get(ni)
+                    .copied()
+                    .map(Vec3::from_array)
+                    .unwrap_or(Vec3::Y);
+                let wp = node_world.transform_point3(Vec3::from_array(raw_pos));
+                let wn = (norm_mat * raw_n).normalize_or(Vec3::Y);
+                tri_pos[slot] = wp.to_array();
+                tri_norm[slot] = wn.to_array();
+                tri_uv[slot] = mesh.uvs.get(uvi).copied().unwrap_or([0.0, 0.0]);
+                if any_colors && has_cols {
+                    let c = mesh
+                        .vertex_colors
+                        .get(vi)
+                        .copied()
+                        .unwrap_or([255, 255, 255]);
+                    tri_col[slot] = [
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                        1.0,
+                    ];
+                }
+            }
+            if valid {
+                positions.extend_from_slice(&tri_pos);
+                normals.extend_from_slice(&tri_norm);
+                uvs.extend_from_slice(&tri_uv);
+                if any_colors {
+                    colors.extend_from_slice(&tri_col);
+                }
+            }
+        }
+    }
+
+    if positions.len() < 3 {
+        return None;
+    }
+
+    let mut tangents: Vec<[f32; 4]> = vec![[1.0, 0.0, 0.0, 1.0]; positions.len()];
+    for tri in (0..positions.len()).step_by(3) {
+        if tri + 2 >= positions.len() {
+            break;
+        }
+        let p0 = Vec3::from_array(positions[tri]);
+        let p1 = Vec3::from_array(positions[tri + 1]);
+        let p2 = Vec3::from_array(positions[tri + 2]);
+        let uv0 = Vec2::from_array(uvs[tri]);
+        let uv1 = Vec2::from_array(uvs[tri + 1]);
+        let uv2 = Vec2::from_array(uvs[tri + 2]);
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let duv1 = uv1 - uv0;
+        let duv2 = uv2 - uv0;
+        let det = duv1.x * duv2.y - duv1.y * duv2.x;
+        let raw_t = if det.abs() > 1e-6 {
+            (e1 * duv2.y - e2 * duv1.y) / det
+        } else {
+            Vec3::X
+        };
+        let raw_b = if det.abs() > 1e-6 {
+            (e2 * duv1.x - e1 * duv2.x) / det
+        } else {
+            Vec3::Z
+        };
+        for k in 0..3 {
+            let n = Vec3::from_array(normals[tri + k]).normalize_or(Vec3::Y);
+            let t = (raw_t - n * n.dot(raw_t)).normalize_or_zero();
+            let t = if t.length_squared() > 0.25 {
+                t
+            } else {
+                let fb = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+                (fb - n * n.dot(fb)).normalize_or(Vec3::X)
+            };
+            let w = if n.cross(t).dot(raw_b) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            tangents[tri + k] = [t.x, t.y, t.z, w];
+        }
+    }
+
+    let indices: Vec<u32> = (0..positions.len() as u32).collect();
+    let mut out = Mesh::new(PrimitiveTopology::TriangleList, usage)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
+        .with_inserted_indices(Indices::U32(indices));
+
+    if any_colors && colors.len() == out.count_vertices() {
+        out.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
+    Some(out)
+}
+
+fn sbx_has_vehicle_or_cockpit_nodes(model: &SbxModel) -> bool {
+    model.nodes.iter().any(|n| {
+        let low = n.name.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "blade1"
+                | "blade2"
+                | "l_leg11"
+                | "r_leg11"
+                | "l_arm11"
+                | "r_arm11"
+                | "g_alacid"
+                | "g_alfire"
+                | "g_alheat"
+                | "g_alradar"
+                | "g_dabrake"
+                | "g_daengine"
+                | "g_dasusp"
+                | "g_datrans"
+                | "g_dammeter"
+                | "g_speed"
+                | "g_tachometer"
+                | "g_weapons"
+                | "g_radar"
+                | "g_arrow"
+                | "windshield"
+        )
+    })
+}
+
+/// Spawns a static `ModelLod::Lod1` world `.sbx` prop using `StaticSbxPrototypeCache` so
+/// repeated props (Vegas casinos, streetlamps, traffic lights, barriers, cacti, fences)
+/// share identical GPU `Mesh`, `StandardMaterial`, and Vegas facade lightmap `Image` handles.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_static_sbx_cached(
+    commands: &mut Commands,
+    parent: Option<Entity>,
+    transform: Transform,
+    geom_key: &str,
+    model: &SbxModel,
+    is_window: bool,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    cache: &mut StaticSbxPrototypeCache,
+) -> RenderResult<Entity> {
+    if sbx_has_vehicle_or_cockpit_nodes(model) {
+        return spawn_sbx_model_opts(
+            commands,
+            parent,
+            transform,
+            model,
+            ModelLod::Lod1,
+            None,
+            is_window,
+            vfs,
+            textures,
+            meshes,
+            materials,
+            images,
+        );
+    }
+
+    let root = match parent {
+        Some(p) => commands
+            .spawn((transform, Visibility::default(), ChildOf(p)))
+            .id(),
+        None => commands.spawn((transform, Visibility::default())).id(),
+    };
+
+    let cache_key = (geom_key.to_ascii_lowercase(), is_window);
+    let is_first_instance = !cache.prototypes.contains_key(&cache_key);
+    if is_first_instance {
+        let mut mat_handles: Vec<Handle<StandardMaterial>> =
+            Vec::with_capacity(model.materials.len());
+        let mut mat_has_depth: Vec<bool> = Vec::with_capacity(model.materials.len());
+        let mut mat_uv = Vec::with_capacity(model.materials.len());
+
+        for mat in &model.materials {
+            let uv_anim_opt = uv_offsets(mat);
+            let mat_dedup_key = if uv_anim_opt.is_none() {
+                Some((
+                    mat.texture_name.as_ref().map(|s| s.to_ascii_lowercase()),
+                    mat.flags,
+                    [
+                        mat.diffuse[0].to_bits(),
+                        mat.diffuse[1].to_bits(),
+                        mat.diffuse[2].to_bits(),
+                    ],
+                    is_window,
+                ))
+            } else {
+                None
+            };
+            if let Some(ref key) = mat_dedup_key
+                && let Some((existing_mat, existing_depth)) = cache.shared_materials.get(key)
+            {
+                mat_has_depth.push(*existing_depth);
+                mat_handles.push(existing_mat.clone());
+                mat_uv.push(None);
+                continue;
+            }
+            let is_windshield = mat
+                .texture_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("wndsh"));
+            let is_glass_mat = is_window || is_windshield;
+            let is_env_gloss = !is_glass_mat
+                && (mat.flags & MAT_FLAG_ENV_MAP) != 0
+                && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
+            let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+
+            let mut vegas_emissive: Option<Handle<Image>> = None;
+            let mut mr_tex: Option<Handle<Image>> = None;
+            let mut surface: Option<SurfaceMaps> = None;
+            let (tex_handle, has_alpha, normal_tex) = if let Some(tex_name) = &mat.texture_name {
+                if let Some((tga_name, light_name)) = vegas_facade_lightmap(tex_name) {
+                    let lm_key = format!("{tga_name}:{light_name}");
+                    let pair = if let Some(existing) = cache.vegas_lightmaps.get(&lm_key) {
+                        Some(existing.clone())
+                    } else if let Some((base_img, em_img)) =
+                        composite_vegas_facade_lightmap(tga_name, light_name, vfs)
+                    {
+                        let p = (images.add(base_img), images.add(em_img));
+                        cache.vegas_lightmaps.insert(lm_key, p.clone());
+                        Some(p)
+                    } else {
+                        None
+                    };
+                    if let Some((base_h, em_h)) = pair {
+                        vegas_emissive = Some(em_h);
+                        let nm =
+                            textures.load_normal_map(tex_name, TextureRole::Prop, 1.5, vfs, images);
+                        surface = textures.load_surface_maps(
+                            tex_name,
+                            TextureRole::Prop,
+                            SurfaceClass::Facade,
+                            vfs,
+                            images,
+                        );
+                        (Some(base_h), false, nm)
+                    } else {
+                        (None, false, None)
+                    }
+                } else {
+                    let role = if is_env_gloss {
+                        TextureRole::VehiclePaint
+                    } else {
+                        TextureRole::Prop
+                    };
+                    let (h, a) = textures
+                        .load(tex_name, role, vfs, images)
+                        .map(|(h, a)| (Some(h), a))
+                        .unwrap_or((None, false));
+                    let nm = if !is_self_lit && !is_glass_mat {
+                        let strength = if is_env_gloss { 0.85 } else { 1.85 };
+                        textures.load_normal_map(tex_name, role, strength, vfs, images)
+                    } else {
+                        None
+                    };
+                    if !is_self_lit && !is_glass_mat && !is_env_gloss {
+                        surface = textures.load_surface_maps(
+                            tex_name,
+                            role,
+                            SurfaceClass::from_prop(tex_name),
+                            vfs,
+                            images,
+                        );
+                    }
+                    if !is_self_lit && !is_glass_mat && surface.is_none() {
+                        mr_tex = textures.load_metallic_roughness_map(
+                            tex_name,
+                            role,
+                            is_env_gloss,
+                            vfs,
+                            images,
+                        );
+                    }
+                    (h, a, nm)
+                }
+            } else {
+                (None, false, None)
+            };
+
+            let diffuse_sum = mat.diffuse[0] + mat.diffuse[1] + mat.diffuse[2];
+            let base_color = if tex_handle.is_some() && diffuse_sum < 0.05 {
+                Color::WHITE
+            } else if diffuse_sum < 0.05 {
+                Color::srgb(0.6, 0.6, 0.6)
+            } else {
+                Color::srgb(
+                    mat.diffuse[0].clamp(0.0, 1.0),
+                    mat.diffuse[1].clamp(0.0, 1.0),
+                    mat.diffuse[2].clamp(0.0, 1.0),
+                )
+            };
+
+            let alpha_mode = if is_glass_mat && has_alpha {
+                AlphaMode::Blend
+            } else if !is_env_gloss && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
+                AlphaMode::Mask(0.45)
+            } else {
+                AlphaMode::Opaque
+            };
+
+            let double_sided = is_glass_mat || (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
+            let enhanced = textures.enhanced_lighting || textures.realism.pbr_materials;
+            let has_mr = mr_tex.is_some();
+            let mut std_mat = StandardMaterial {
+                base_color,
+                base_color_texture: tex_handle,
+                normal_map_texture: normal_tex,
+                metallic_roughness_texture: mr_tex,
+                emissive: if vegas_emissive.is_some() {
+                    LinearRgba::new(2.2, 1.95, 1.55, 1.0)
+                } else {
+                    LinearRgba::BLACK
+                },
+                emissive_texture: vegas_emissive,
+                perceptual_roughness: if has_mr {
+                    1.0
+                } else if is_glass_mat {
+                    if enhanced { 0.10 } else { 0.18 }
+                } else if is_env_gloss {
+                    if enhanced { 0.20 } else { 0.34 }
+                } else if enhanced {
+                    prop_roughness(mat)
+                } else {
+                    1.0
+                },
+                metallic: if has_mr {
+                    1.0
+                } else if is_glass_mat {
+                    if enhanced { 0.22 } else { 0.15 }
+                } else if is_env_gloss {
+                    if enhanced { 0.42 } else { 0.22 }
+                } else {
+                    0.0
+                },
+                clearcoat: if enhanced && is_env_gloss && !is_self_lit {
+                    0.85
+                } else if enhanced && is_glass_mat {
+                    0.90
+                } else {
+                    0.0
+                },
+                clearcoat_perceptual_roughness: if enhanced && (is_env_gloss || is_glass_mat) {
+                    0.08
+                } else {
+                    0.5
+                },
+                reflectance: if enhanced && (is_env_gloss || is_glass_mat) {
+                    0.78
+                } else if is_env_gloss || is_glass_mat {
+                    0.50
+                } else if enhanced {
+                    0.35
+                } else {
+                    0.0
+                },
+                unlit: is_self_lit,
+                alpha_mode,
+                double_sided,
+                cull_mode: if double_sided {
+                    None
+                } else {
+                    Some(bevy::render::render_resource::Face::Back)
+                },
+                ..default()
+            };
+            let has_depth = surface.is_some_and(|maps| {
+                let has_depth = maps.apply(&mut std_mat);
+                if maps.orm.is_some() {
+                    std_mat.perceptual_roughness = prop_roughness(mat) / 0.82;
+                }
+                has_depth
+            });
+            finish_v5_material(&mut std_mat, textures, false, is_self_lit, mat);
+            let handle = materials.add(std_mat);
+            if let Some(key) = mat_dedup_key {
+                cache
+                    .shared_materials
+                    .insert(key, (handle.clone(), has_depth));
+            }
+            mat_has_depth.push(has_depth);
+            mat_handles.push(handle);
+            mat_uv.push(uv_anim_opt);
+        }
+
+        let fallback_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.7, 0.7, 0.7),
+            perceptual_roughness: 0.8,
+            ..default()
+        });
+
+        // Merge all static child nodes of this `.sbx` that share the same `material_index`
+        // into ONE GPU mesh so multi-part buildings/streetlamps render in 1-4 draw calls
+        // instead of 15-40 separate entities.
+        let mut merged_by_mat: BTreeMap<u16, StaticNodeFaces<'_>> = BTreeMap::new();
+        for (node_idx, node) in model.nodes.iter().enumerate() {
+            if !should_render_node(model, node_idx, ModelLod::Lod1) {
+                continue;
+            }
+            let Some(mesh) = &node.mesh else {
+                continue;
+            };
+            let node_world = model.world_transform(node_idx);
+            let mut by_mat: BTreeMap<u16, Vec<&SbxFace>> = BTreeMap::new();
+            for face in &mesh.faces {
+                by_mat.entry(face.material_index).or_default().push(face);
+            }
+            for (mat_idx, faces) in by_mat {
+                merged_by_mat
+                    .entry(mat_idx)
+                    .or_default()
+                    .push((node_world, mesh, faces));
+            }
+        }
+
+        let mut parts: Vec<CachedSbxSubmesh> = Vec::with_capacity(merged_by_mat.len());
+        for (mat_idx, node_faces) in merged_by_mat {
+            let Some(bevy_mesh) =
+                build_merged_static_submesh(&node_faces, RenderAssetUsages::RENDER_WORLD)
+            else {
+                continue;
+            };
+            let mat_handle = mat_handles
+                .get(mat_idx as usize)
+                .cloned()
+                .unwrap_or_else(|| fallback_mat.clone());
+            let mut bevy_mesh = prepare_mesh_for_rt(bevy_mesh, textures.hardware_raytracing);
+            if mat_has_depth
+                .get(mat_idx as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                flip_tangent_handedness(&mut bevy_mesh);
+            }
+            let uv_anim = mat_uv.get_mut(mat_idx as usize).and_then(Option::take);
+            parts.push(CachedSbxSubmesh {
+                mesh: meshes.add(bevy_mesh),
+                material: mat_handle,
+                node_tf: Transform::IDENTITY,
+                uv_anim,
+            });
+        }
+        cache.prototypes.insert(cache_key.clone(), parts);
+    }
+
+    if let Some(parts) = cache.prototypes.get(&cache_key) {
+        for part in parts {
+            let mut submesh = commands.spawn((
+                Mesh3d(part.mesh.clone()),
+                MeshMaterial3d(part.material.clone()),
+                part.node_tf,
+                ChildOf(root),
+            ));
+            // Attach SbxUvAnim only once on the first instance so `animate_world_props_and_uvs_system`
+            // animates the shared `Handle<StandardMaterial>` once per frame for all copies.
+            if is_first_instance && let Some(offsets) = &part.uv_anim {
+                submesh.insert(SbxUvAnim {
+                    offsets: offsets.clone(),
+                    material_handle: part.material.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(root)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sbx_model_opts(
     commands: &mut Commands,
