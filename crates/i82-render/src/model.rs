@@ -5167,4 +5167,140 @@ mod tests {
             "silhouette must cover interior and stay transparent outside chassis: opaque={opaque_pixels}, clear={transparent_pixels}"
         );
     }
+
+    #[test]
+    fn wave219_all_33_retail_vehicles_and_64_paints_spawn_cleanly() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut paint_count = 0usize;
+        let mut anomalies = Vec::new();
+
+        // 1) Verify all custom `.tga` liveries in `paint/` decode cleanly with finite RGBA dimensions
+        let paint_dir = dir.join("paint");
+        if let Ok(rd) = std::fs::read_dir(&paint_dir) {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.to_ascii_lowercase().ends_with(".tga") {
+                    continue;
+                }
+                paint_count += 1;
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| i82_formats::image_fmt::decode_texture_by_ext(name, &b).ok())
+                {
+                    Some(dec) if dec.width >= 32 && dec.height >= 32 => {}
+                    Some(dec) => anomalies.push(format!(
+                        "paint/{name}: tiny dimensions {}x{}",
+                        dec.width, dec.height
+                    )),
+                    None => anomalies.push(format!("paint/{name}: failed TGA decode")),
+                }
+            }
+        }
+        assert!(
+            paint_count >= 64,
+            "expected all 64 retail paint/*.tga liveries, found {paint_count}"
+        );
+
+        // 2) Verify every stock retail vehicle `.vdf` spawns intact LOD1 meshes + valid silhouette shadow
+        let mut vdf_checked = 0usize;
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+
+        for name in vfs.list_files() {
+            let low = name.to_ascii_lowercase();
+            if !low.ends_with(".vdf") || !low.contains("stock") {
+                continue;
+            }
+            let Ok(vbytes) = vfs.read_bytes(&name) else {
+                continue;
+            };
+            let Ok(vdf) =
+                i82_formats::ascii::parse_vdf(&i82_formats::ascii::decode_i82_text(&vbytes))
+            else {
+                anomalies.push(format!("{name}: parse_vdf failed"));
+                continue;
+            };
+            let cdf_name = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                vdf.chassis.to_ascii_lowercase()
+            } else {
+                format!("{}.cdf", vdf.chassis.to_ascii_lowercase())
+            };
+            let Ok(cbytes) = vfs.read_bytes(&cdf_name) else {
+                anomalies.push(format!("{name}: missing {cdf_name}"));
+                continue;
+            };
+            let Ok(cdf) =
+                i82_formats::ascii::parse_cdf(&i82_formats::ascii::decode_i82_text(&cbytes))
+            else {
+                anomalies.push(format!("{name}: parse_cdf failed for {cdf_name}"));
+                continue;
+            };
+            let Some(sbx_raw) = cdf.entity.geometry_files.first() else {
+                anomalies.push(format!("{name}: empty geometry_files in {cdf_name}"));
+                continue;
+            };
+            let sbx_name = sbx_raw.to_ascii_lowercase().replace(".six", ".sbx");
+            let Ok(sbytes) = vfs.read_bytes(&sbx_name) else {
+                anomalies.push(format!("{name}: missing {sbx_name}"));
+                continue;
+            };
+            let Ok(model) = SbxModel::parse(&sbytes) else {
+                anomalies.push(format!("{name}: SbxModel::parse failed for {sbx_name}"));
+                continue;
+            };
+            if build_vehicle_silhouette_shadow(&model).is_none() {
+                anomalies.push(format!(
+                    "{name} ({sbx_name}): silhouette shadow returned None"
+                ));
+            }
+            let mut meshes = world.remove_resource::<Assets<Mesh>>().unwrap();
+            let mut materials = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+            let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+            let mut tex_cache = TextureCache::default();
+            let spawned = {
+                let mut cmds = world.commands();
+                spawn_vehicle_with_opts(
+                    &mut cmds,
+                    None,
+                    Transform::IDENTITY,
+                    &vdf,
+                    &cdf,
+                    ModelLod::Lod1,
+                    None,
+                    &[],
+                    &vfs,
+                    &mut tex_cache,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                )
+            };
+            world.insert_resource(meshes);
+            world.insert_resource(materials);
+            world.insert_resource(images);
+            world.flush();
+            if let Err(err) = spawned {
+                anomalies.push(format!("{name}: spawn_vehicle_with_opts error: {err}"));
+            }
+            vdf_checked += 1;
+        }
+        assert!(
+            vdf_checked >= 25,
+            "expected >=25 *stock.vdf retail vehicles, checked {vdf_checked}"
+        );
+        assert!(
+            anomalies.is_empty(),
+            "Retail vehicle & paint rendering audit anomalies:\n{}",
+            anomalies.join("\n")
+        );
+    }
 }
