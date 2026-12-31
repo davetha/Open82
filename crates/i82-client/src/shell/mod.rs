@@ -239,6 +239,9 @@ fn setup_shell_system(
         }
         state.completed_missions = saved.completed_missions;
         state.last_trip_mission = saved.last_trip_mission;
+        for (i, slot) in saved.trip_save_slots.into_iter().take(6).enumerate() {
+            state.trip_save_slots[i] = slot;
+        }
         if let Some(vdf) = saved.vehicle_vdf
             && !vdf.is_empty()
         {
@@ -328,6 +331,7 @@ fn persist_shell_settings(
         keybindings_json: Some(shell.keybindings.to_json()),
         completed_missions: shell.completed_missions.clone(),
         last_trip_mission: shell.last_trip_mission.clone(),
+        trip_save_slots: shell.trip_save_slots.to_vec(),
     };
     settings.save(shell.game_dir.as_ref());
 }
@@ -915,6 +919,45 @@ fn shell_button_system(
                     None,
                 );
             }
+            ShellAction::TripSaveToSlot(idx) => {
+                if let Some(slot) = shell.trip_save_slots.get_mut(idx) {
+                    let cur_mission = shell.last_trip_mission.clone().unwrap_or_else(|| {
+                        if shell.active_level.to_ascii_lowercase().starts_with('t') {
+                            shell.active_level.to_ascii_lowercase()
+                        } else {
+                            "t01".to_string()
+                        }
+                    });
+                    *slot = Some(crate::shell::state::TripSaveSlot {
+                        mission: cur_mission.clone(),
+                        completed: shell.completed_missions.clone(),
+                    });
+                    shell.status_message = Some(format!(
+                        "Saved Trip progress ({}, {}/17 cleared) to Slot {}",
+                        cur_mission.to_ascii_uppercase(),
+                        shell.completed_missions.len(),
+                        idx + 1
+                    ));
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::TripLoadFromSlot(idx) => {
+                if let Some(Some(slot)) = shell.trip_save_slots.get(idx).cloned() {
+                    shell.completed_missions = slot.completed;
+                    shell.last_trip_mission = Some(slot.mission.clone());
+                    let mission = slot.mission;
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        &mission,
+                        GameMode::KillFest,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
             ShellAction::LaunchTraining(code) => {
                 queue_arena_launch(
                     shell,
@@ -1386,6 +1429,19 @@ fn shell_button_system(
             ShellAction::GarageSelectSpace(idx) => {
                 shell.garage.active_space_idx = idx;
                 shell.garage.part_page = 0;
+                // P1-17: keep selected part aligned with the active bay's compatible parts
+                let car = shell.current_vehicle(&catalog);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
+                    && let Some(space) = grid.spaces.get(idx)
+                {
+                    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+                    if let Some((widx, _)) = all_weapons.iter().enumerate().find(|(_, w)| {
+                        w.item_type == u32::from(shell.garage.part_filter.min(2))
+                            && crate::shell::garage::part_allowed_in_space(w, space)
+                    }) {
+                        shell.garage.selected_part_idx = widx;
+                    }
+                }
                 shell.dirty = true;
             }
             ShellAction::GarageSetPartFilter(f) => {

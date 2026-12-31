@@ -145,6 +145,8 @@ pub enum ShellAction {
     RestartCurrent,
     ExitToMainMenu,
     LaunchTrip(&'static str),
+    TripSaveToSlot(usize),
+    TripLoadFromSlot(usize),
     LaunchTraining(&'static str),
     LaunchInstantPreset(usize),
     LaunchInstantAction,
@@ -1529,8 +1531,96 @@ fn render_trip_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
-    _chrome: &ShellChromeSprites,
+    chrome: &ShellChromeSprites,
 ) {
+    // P1-20: 6 persistent Trip Campaign Save/Load slots above the 17-mission grid
+    let slots_bar = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(Color::srgba(0.025, 0.05, 0.08, 0.92)),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                margin: UiRect::bottom(Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                display: Display::Grid,
+                grid_template_columns: vec![
+                    GridTrack::fr(1.0),
+                    GridTrack::fr(1.0),
+                    GridTrack::fr(1.0),
+                ],
+                row_gap: Val::Px(4.0),
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+    for (idx, slot) in shell.trip_save_slots.iter().enumerate() {
+        let row = commands
+            .spawn((
+                ChildOf(slots_bar),
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: Val::Px(4.0),
+                    ..default()
+                },
+            ))
+            .id();
+        let label = match slot {
+            Some(s) => format!(
+                "S{}: {} ({}/17)",
+                idx + 1,
+                s.mission.to_ascii_uppercase(),
+                s.completed.len()
+            ),
+            None => format!("S{}: EMPTY", idx + 1),
+        };
+        commands.spawn((
+            ChildOf(row),
+            Text::new(label),
+            TextFont {
+                font_size: FontSize::Px(10.0),
+                ..default()
+            },
+            TextColor(if slot.is_some() {
+                C_RETAIL_GREEN
+            } else {
+                C_DIM
+            }),
+        ));
+        let btns = commands
+            .spawn((
+                ChildOf(row),
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(3.0),
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_small_btn(
+            commands,
+            btns,
+            "SAVE",
+            ShellAction::TripSaveToSlot(idx),
+            C_AMBER,
+            chrome,
+        );
+        if slot.is_some() {
+            spawn_small_btn(
+                commands,
+                btns,
+                "LOAD",
+                ShellAction::TripLoadFromSlot(idx),
+                C_MINT,
+                chrome,
+            );
+        }
+    }
+
     let grid = commands
         .spawn((
             ChildOf(parent),

@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
-use i82_render::realism::RealismOptions;
 use i82_render::I82RenderConfig;
+use i82_render::realism::RealismOptions;
+use i82_sim::CustomBotConfig;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
-use i82_sim::CustomBotConfig;
 
-use crate::shell::garage::{vehicles_with_lost, GarageEditorState};
 use crate::KeyBindings;
+use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -402,6 +402,12 @@ pub struct ShellCatalogRes {
     pub loaded: bool,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TripSaveSlot {
+    pub mission: String,
+    pub completed: Vec<String>,
+}
+
 #[derive(Resource, Debug, Clone)]
 pub struct ShellState {
     pub open: bool,
@@ -455,6 +461,7 @@ pub struct ShellState {
     pub garage_snapshot: Option<GarageEditorState>,
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
+    pub trip_save_slots: [Option<TripSaveSlot>; 6],
     pub profanity_vo: bool,
     pub subtitles_enabled: bool,
     pub poetry_idx: usize,
@@ -554,6 +561,7 @@ impl ShellState {
             garage_snapshot: None,
             completed_missions: Vec::new(),
             last_trip_mission: None,
+            trip_save_slots: std::array::from_fn(|_| None),
             profanity_vo: false,
             subtitles_enabled: true,
             poetry_idx: 0,
@@ -762,6 +770,8 @@ pub struct ShellPersistedSettings {
     pub completed_missions: Vec<String>,
     #[serde(default)]
     pub last_trip_mission: Option<String>,
+    #[serde(default)]
+    pub trip_save_slots: Vec<Option<TripSaveSlot>>,
 }
 
 impl ShellPersistedSettings {
@@ -911,5 +921,14 @@ mod tests {
         r99_parsed.apply_json(&r99.to_json());
         assert_eq!(r99_parsed.accelerate, KeyCode::Numpad8);
         assert_eq!(r99_parsed.use_special, KeyCode::ControlLeft);
+
+        // Wave 194: 6-slot Trip Campaign save/load serialization roundtrip
+        let slot = TripSaveSlot {
+            mission: "t06".to_string(),
+            completed: vec!["t01".into(), "t03".into(), "t04".into(), "t05".into()],
+        };
+        let raw = serde_json::to_string(&slot).unwrap();
+        let back: TripSaveSlot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, slot);
     }
 }
