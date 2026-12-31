@@ -13515,37 +13515,6 @@ mod wasm_entry {
             "ais04.cfg",
             "ais05.cfg",
             "ais06.cfg",
-            // Retail loose variant/*.vdf AI driver vehicles referenced by ais00..ais06.cfg (A1).
-            "vaL_X999.vdf",
-            "vaLal999.vdf",
-            "vaLer999.vdf",
-            "vaLle999.vdf",
-            "vaLom999.vdf",
-            "vaLon998.vdf",
-            "vaLon999.vdf",
-            "vaLup998.vdf",
-            "vaLup999.vdf",
-            "vaMAm998.vdf",
-            "vaM_J999.vdf",
-            "vaMeo999.vdf",
-            "vaMna999.vdf",
-            "vaMno999.vdf",
-            "vaMra998.vdf",
-            "vaMta998.vdf",
-            "vaOan999.vdf",
-            "vaOen999.vdf",
-            "vaOer995.vdf",
-            "vaOer996.vdf",
-            "vaOer997.vdf",
-            "vaOer998.vdf",
-            "vaOer999.vdf",
-            "vaS0x999.vdf",
-            "vaS3s999.vdf",
-            "vaSBs999.vdf",
-            "vaSau999.vdf",
-            "vaSht999.vdf",
-            "vaSny999.vdf",
-            "vaSpe999.vdf",
             "mhakarpo.sbx",
             "fptaurus.sbx",
             "l_vshtta.sbx",
@@ -13568,12 +13537,6 @@ mod wasm_entry {
             "camstock.vdf",
             "panstock.vdf",
             "copstock.vdf",
-            "fiastock.vdf",
-            "delstock.vdf",
-            "polstock.vdf",
-            "busstock.vdf",
-            "cusstock.vdf",
-            "manstock.vdf",
             "a_cptflb.sbx",
             "a_cptflr.sbx",
             "a_potato.sbx",
@@ -15112,6 +15075,15 @@ mod wasm_entry {
         let remaining =
             *loader.in_flight.lock().unwrap() + loader.pending_fetches.lock().unwrap().len();
         {
+            if loader.stage != WasmLoadStage::Ready {
+                let cur_total = loader.requested.len().max(1);
+                let cur_done = cur_total.saturating_sub(remaining);
+                let pct = ((cur_done as f32 / cur_total as f32) * 86.0).round() as u32 + 6;
+                let prev = WASM_LOAD_PROGRESS_PCT.load(std::sync::atomic::Ordering::Relaxed);
+                if pct > prev {
+                    WASM_LOAD_PROGRESS_PCT.store(pct.min(95), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let stage_str = match loader.stage {
                 WasmLoadStage::FetchingMsa => "FetchingMsa",
                 WasmLoadStage::FetchingDependencies => "FetchingDeps",
@@ -15348,11 +15320,57 @@ mod wasm_entry {
                             }
                         }
                     }
+                    // Wave 198: only the 7 Instant Action preset arenas with ais00..06.cfg use
+                    // loose va*.vdf AI variants; deferring them out of wasm_start_level_fetch cuts
+                    // ~300 unused HTTP requests & tens of MB of WASM RAM on menu boot & all other arenas.
+                    let stem_low = msa_name
+                        .trim_end_matches(".msa")
+                        .trim_end_matches(".MSA")
+                        .to_ascii_lowercase();
+                    if ["m02", "m05", "m06", "m09", "m12", "m14", "m15"]
+                        .contains(&stem_low.as_str())
+                    {
+                        for va in [
+                            "vaL_X999.vdf",
+                            "vaLal999.vdf",
+                            "vaLer999.vdf",
+                            "vaLle999.vdf",
+                            "vaLom999.vdf",
+                            "vaLon998.vdf",
+                            "vaLon999.vdf",
+                            "vaLup998.vdf",
+                            "vaLup999.vdf",
+                            "vaMAm998.vdf",
+                            "vaM_J999.vdf",
+                            "vaMeo999.vdf",
+                            "vaMna999.vdf",
+                            "vaMno999.vdf",
+                            "vaMra998.vdf",
+                            "vaMta998.vdf",
+                            "vaOan999.vdf",
+                            "vaOen999.vdf",
+                            "vaOer995.vdf",
+                            "vaOer996.vdf",
+                            "vaOer997.vdf",
+                            "vaOer998.vdf",
+                            "vaOer999.vdf",
+                            "vaS0x999.vdf",
+                            "vaS3s999.vdf",
+                            "vaSBs999.vdf",
+                            "vaSau999.vdf",
+                            "vaSht999.vdf",
+                            "vaSny999.vdf",
+                            "vaSpe999.vdf",
+                        ] {
+                            enqueue_fetch(&mut loader, va);
+                        }
+                    }
                     loader.stage = WasmLoadStage::FetchingDependencies;
                 }
             }
             WasmLoadStage::FetchingDependencies => {
-                let cur_in_flight = *loader.in_flight.lock().unwrap();
+                let cur_in_flight = *loader.in_flight.lock().unwrap()
+                    + loader.pending_fetches.lock().unwrap().len();
                 let cur_total = loader.requested.len().max(1);
                 let cur_done = cur_total.saturating_sub(cur_in_flight);
                 let pct = ((cur_done as f32 / cur_total as f32) * 86.0).round() as u32 + 6;

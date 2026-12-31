@@ -494,7 +494,7 @@ impl ShellState {
             open: start_in_menu,
             has_launched_game: !start_in_menu,
             screen: ShellScreen::Main,
-            active_level: initial_level,
+            active_level: initial_level.clone(),
             active_mode: initial_mode,
             player_name: "Taurus".to_string(),
             ia_arena_idx: 0,
@@ -569,8 +569,16 @@ impl ShellState {
             particle_detail: 1.0,
             keybindings,
             status_message: None,
-            loading_level: None,
-            loading_progress: 0.0,
+            loading_level: if !start_in_menu && cfg!(target_arch = "wasm32") {
+                Some(initial_level.clone())
+            } else {
+                None
+            },
+            loading_progress: if !start_in_menu && cfg!(target_arch = "wasm32") {
+                0.08
+            } else {
+                0.0
+            },
             loading_error: None,
             load_generation: 0,
             completed_load_generation: 0,
