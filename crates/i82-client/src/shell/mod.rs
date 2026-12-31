@@ -1789,17 +1789,26 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::GarageEquipAndDrive => {
-                // Enforce active multiplayer room rules before equipping mid-match (P1-13)
-                if net.ws_connected && !net.room_restrict_flags.is_empty() {
+                // Enforce all active multiplayer room rules (budget, weight class, weapon bans)
+                // using the single shared `room_rule_violations` validator (Wave 210).
+                if net.ws_connected {
+                    let car = shell.current_vehicle(&catalog);
                     let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
-                    if let Some(banned) = shell.garage.placements.iter().find_map(|p| {
-                        let wp = all_weapons.iter().find(|w| w.id == p.part_id)?;
-                        crate::shell::garage::part_banned_by_room(wp, &net.room_restrict_flags)
-                            .then_some(wp.name.clone())
-                    }) {
-                        shell.status_message = Some(format!(
-                            "ROOM RULE: remove banned part '{banned}' before equipping."
-                        ));
+                    let totals =
+                        shell
+                            .garage
+                            .compute_totals(&car, &catalog.garage, shell.lost_features);
+                    let errs = crate::shell::garage::room_rule_violations(
+                        &car,
+                        &totals,
+                        &shell.garage.placements,
+                        &all_weapons,
+                        net.room_max_value,
+                        &net.room_max_weight_class,
+                        &net.room_restrict_flags,
+                    );
+                    if let Some(first_err) = errs.first() {
+                        shell.status_message = Some(format!("ROOM RULE: {first_err}"));
                         shell.dirty = true;
                         continue;
                     }
