@@ -61,6 +61,18 @@
     }
     .mc-btn.is-active { background: rgba(248, 154, 40, 0.85); color: #050a14; }
     #mc-menu { position: absolute; top: 12px; right: 12px; padding: 8px 14px; border-color: #f8b83c; color: #f8b83c; }
+    #mc-top-actions {
+      position: absolute;
+      top: 12px;
+      right: 126px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 6px;
+      max-width: calc(100vw - 290px);
+    }
+    #mc-top-actions .mc-btn { padding: 7px 9px; font-size: 11px; }
+    #mc-drift { position: absolute; left: 18px; bottom: 96px; padding: 7px 14px; font-size: 11px; }
     #mc-steer-track {
       pointer-events: auto;
       position: absolute;
@@ -126,6 +138,15 @@
   </div>
   <div id="mobile-controls">
     <button id="mc-menu" class="mc-btn" type="button">8200 MENU</button>
+    <div id="mc-top-actions">
+      <button id="mc-cam" class="mc-btn" type="button">CAM</button>
+      <button id="mc-wep" class="mc-btn" type="button">WEP</button>
+      <button id="mc-exit" class="mc-btn" type="button">EXIT/CAR</button>
+      <button id="mc-horn" class="mc-btn" type="button">HORN</button>
+      <button id="mc-score" class="mc-btn" type="button">SCORE</button>
+      <button id="mc-respawn" class="mc-btn" type="button">RESPAWN</button>
+    </div>
+    <button id="mc-drift" class="mc-btn" type="button">DRIFT</button>
     <div id="mc-steer-track">
       <span id="mc-steer-label">SLIDE TO STEER</span>
       <div id="mc-steer-knob"></div>
