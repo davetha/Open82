@@ -3813,7 +3813,7 @@ pub fn setup_initial_scene(
             ..default()
         },
         Projection::Perspective(PerspectiveProjection {
-            fov: 65.0_f32.to_radians(),
+            fov: RETAIL_VERTICAL_FOV,
             near: 0.2,
             far: 8000.0,
             ..default()
@@ -4081,6 +4081,24 @@ pub fn clamp_camera_against_world(
     }
 }
 
+/// Chase view of `0x100c2dd0`, checked against the live game: from the middle of the car, back
+/// along a 10 degree downward line and up a little, looking parallel to that line.
+fn retail_chase_view(
+    spec: &i82_sim::vehicle::VehiclePhysicsSpec,
+    pos: Vec3,
+    rot: Quat,
+    yaw: f32,
+    pitch: f32,
+) -> (Vec3, Vec3) {
+    let d = (1.5 * spec.view_radius).min(5.5);
+    // Our own oversized bodies (UFO, helicopter, robot) would otherwise swallow the camera.
+    let back = (1.57 * d).max(spec.half_length + 2.0);
+    let pivot = pos + rot * spec.bbox_center;
+    let look = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch) * Vec3::Z;
+    let eye = pivot - look * back + Vec3::Y * (0.5 * d);
+    (eye, look)
+}
+
 /// On-foot chase view measured in the running 1999 game: 2.11 m behind, 2.16 m up, pitched
 /// down 10 degrees. Retail ignores vehicles here, so a car never moves the camera.
 fn ped_chase_camera(world: &i82_sim::world::SimWorld, ppos: Vec3, fwd: Vec3) -> (Vec3, Vec3) {
@@ -4144,38 +4162,14 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
                 (pos + offset, pos + Vec3::Y * 1.1)
             }
             CameraMode::Chase | CameraMode::FreeCam => {
-                // Exact 1999 retail DLL CameraController (0x100c2de6): dist_base = min(1.5*R_b, 5.5),
-                // pullback = 1.57 * dist_base (~6.0–6.5 m for standard cars, keeping spawns like a02
-                // strictly clear of the mobile-home carport behind the start line). Scale out only
-                // for oversized chassis (Bus, Semi, UFO, Helicopter, '82rina Giant Robot: span > 3.6 m).
-                let span = v
-                    .spec
-                    .half_length
-                    .max(v.spec.half_width)
-                    .max(v.spec.half_height);
-                let (pullback, cam_lift) = if span > 3.6 {
-                    let dist_base = (1.35 * v.spec.bounding_radius).clamp(4.5, 24.0);
-                    (
-                        (1.38 * dist_base)
-                            .max(v.spec.half_length + 3.4)
-                            .max(span * 2.15 + 3.5),
-                        (0.42 * dist_base)
-                            .max(v.spec.bbox_max.y * 0.55)
-                            .max(v.spec.half_height * 0.95 + 1.2),
-                    )
-                } else {
-                    let dist_base = (1.5 * v.spec.bounding_radius).clamp(3.2, 4.15);
-                    (
-                        (1.57 * dist_base).max(v.spec.half_length + 3.2),
-                        (0.50 * dist_base).max(v.spec.half_height * 0.95 + 1.0),
-                    )
-                };
-                let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
-                let cam_rot = Quat::from_rotation_y(sim_res.chase_yaw + sim_res.look_yaw_offset)
-                    * Quat::from_rotation_x(sim_res.chase_pitch);
-                let cam_fwd = (cam_rot * Vec3::Z).normalize_or(Vec3::Z);
-                let p = pivot - cam_fwd * pullback + Vec3::Y * cam_lift;
-                (p, pivot + cam_fwd * (6.0_f32.max(span * 1.1)))
+                let (eye, look) = retail_chase_view(
+                    &v.spec,
+                    pos,
+                    rot,
+                    sim_res.chase_yaw + sim_res.look_yaw_offset,
+                    sim_res.chase_pitch,
+                );
+                (eye, eye + look)
             }
         };
         if effective_mode == CameraMode::Interior {
@@ -4188,10 +4182,12 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
             )
         } else {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
-            (
-                clamp_camera_against_world(&sim.world, pivot, raw_pos),
-                target,
-            )
+            let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
+            if matches!(effective_mode, CameraMode::Chase | CameraMode::FreeCam) {
+                (eye, eye + (target - raw_pos))
+            } else {
+                (eye, target)
+            }
         }
     } else {
         let (ppos, pyaw) = sim_res.interpolated_pedestrian_pose();
@@ -4242,24 +4238,10 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
                 (v.position + offset, v.position + Vec3::Y * 1.1)
             }
             CameraMode::Chase | CameraMode::FreeCam => {
-                let span = v
-                    .spec
-                    .half_length
-                    .max(v.spec.half_width)
-                    .max(v.spec.half_height);
-                let dist_base = (1.35 * v.spec.bounding_radius).clamp(3.2, 24.0);
-                let pullback = (1.38 * dist_base)
-                    .max(v.spec.half_length + 3.4)
-                    .max(span * 2.15 + 3.5);
-                let cam_lift = (0.42 * dist_base)
-                    .max(v.spec.bbox_max.y * 0.55)
-                    .max(v.spec.half_height * 0.95 + 1.2);
-                let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
                 let yaw = fwd.x.atan2(fwd.z);
-                let cam_rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(0.14);
-                let cam_fwd = (cam_rot * Vec3::Z).normalize_or(Vec3::Z);
-                let p = pivot - cam_fwd * pullback + Vec3::Y * cam_lift;
-                (p, pivot + cam_fwd * (6.0_f32.max(span * 1.1)))
+                let (eye, look) =
+                    retail_chase_view(&v.spec, v.position, v.rotation, yaw, 0.174_532_92);
+                (eye, eye + look)
             }
         };
         if mode == CameraMode::Interior {
@@ -4273,10 +4255,12 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
             );
         }
         let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
-        (
-            clamp_camera_against_world(&sim.world, pivot, raw_pos),
-            target,
-        )
+        let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
+        if matches!(mode, CameraMode::Chase | CameraMode::FreeCam) {
+            (eye, eye + (target - raw_pos))
+        } else {
+            (eye, target)
+        }
     } else {
         let p = &sim.pedestrian;
         let fwd = Vec3::new(p.yaw.sin(), 0.0, p.yaw.cos());
@@ -11499,6 +11483,9 @@ pub fn sync_remote_pedestrians_system(
     }
 }
 
+/// Retail's 90 degree view (`0x100c2948`) on its 4:3 screen. Wider windows show more at the sides.
+const RETAIL_VERTICAL_FOV: f32 = 1.287_002_2;
+
 pub fn resolve_camera_fov_rad(in_interior: bool, mission_fov_degrees: Option<f32>) -> f32 {
     resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, 1.0)
 }
@@ -11525,7 +11512,7 @@ pub fn resolve_camera_fov_rad_for_aspect(
     if in_interior {
         75.0_f32.to_radians()
     } else {
-        65.0_f32.to_radians()
+        RETAIL_VERTICAL_FOV
     }
 }
 
@@ -11572,20 +11559,8 @@ pub fn camera_controller_system(
     });
     if let Projection::Perspective(ref mut persp) = *proj {
         let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
-        // Retail's 90 x 73.74 degree frustum. The close on-foot camera needs it to show the legs.
-        let on_foot_chase = mission_fov_degrees.is_none()
-            && active_sim.as_ref().is_some_and(|s| {
-                s.session.player_control == ControlMode::OnFoot
-                    && !matches!(
-                        s.cam_mode,
-                        CameraMode::Interior | CameraMode::Hood | CameraMode::FreeCam
-                    )
-            });
-        let target_fov = if on_foot_chase {
-            73.74_f32.to_radians()
-        } else {
-            resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, persp.aspect_ratio)
-        };
+        let target_fov =
+            resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, persp.aspect_ratio);
         if (persp.near - target_near).abs() > 1e-4 {
             persp.near = target_near;
         }
@@ -16632,7 +16607,7 @@ mod wasm_entry {
                 dynamic_resizing: true,
             },
             Projection::Perspective(PerspectiveProjection {
-                fov: 65.0_f32.to_radians(),
+                fov: RETAIL_VERTICAL_FOV,
                 near: 0.2,
                 far: 8000.0,
                 ..default()
@@ -20257,15 +20232,13 @@ Vehicle_Data {
 
     #[test]
     fn wave124_mission_presentation_fov_and_music_resolution() {
-        assert!((resolve_camera_fov_rad(false, None) - 65.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(false, None) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(true, None) - 75.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(false, Some(45.0)) - 45.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(false, Some(15.0)) - 15.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(false, Some(5.0)) - 10.0_f32.to_radians()).abs() < 1e-5);
         assert!((resolve_camera_fov_rad(false, Some(180.0)) - 120.0_f32.to_radians()).abs() < 1e-5);
-        assert!(
-            (resolve_camera_fov_rad(false, Some(f32::NAN)) - 65.0_f32.to_radians()).abs() < 1e-5
-        );
+        assert!((resolve_camera_fov_rad(false, Some(f32::NAN)) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
 
         let mut pres = i82_sim::mission::MissionPresentation::default();
         assert_eq!(
@@ -20416,6 +20389,19 @@ Vehicle_Data {
         );
     }
 
+    /// Camera offset from the car's origin read from the running 1999 game (stock Dover).
+    #[test]
+    fn chase_view_matches_live_retail_measurement() {
+        let mut spec = i82_sim::vehicle::VehiclePhysicsSpec::fallback_muscle();
+        spec.view_radius = 2.914;
+        spec.bbox_center = Vec3::new(0.0, 0.929, 0.0);
+        let yaw = 0.5;
+        let rot = Quat::from_rotation_y(yaw);
+        let (eye, look) = retail_chase_view(&spec, Vec3::ZERO, rot, yaw, 10f32.to_radians());
+        assert!((eye.xz().length() - 6.759).abs() < 0.01 && (eye.y - 4.306).abs() < 0.01);
+        assert!((look.y + 0.1736).abs() < 1e-3);
+    }
+
     #[test]
     fn wave139_snapped_look_priority_and_horizontal_fov_conversion() {
         // Retail 0x100c2d40..0x100c2dbf: side look (+90°/-90°) overrides simultaneous back (180°).
@@ -20441,7 +20427,7 @@ Vehicle_Data {
         );
         // Non-positive or NaN horizontal FOV falls back to safe default projection.
         assert!(
-            (resolve_camera_fov_rad_for_aspect(false, Some(-10.0), aspect) - 65.0_f32.to_radians())
+            (resolve_camera_fov_rad_for_aspect(false, Some(-10.0), aspect) - RETAIL_VERTICAL_FOV)
                 .abs()
                 < 1e-5
         );

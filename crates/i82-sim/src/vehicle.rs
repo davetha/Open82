@@ -152,6 +152,8 @@ pub struct VehiclePhysicsSpec {
     pub half_length: f32,
     pub half_height: f32,
     pub bounding_radius: f32,
+    /// Farthest body vertex from `bbox_center`. Sets the chase camera distance.
+    pub view_radius: f32,
     pub collision_radius: f32,
     pub inertia_dyn: Vec3,
     pub inertia_col: Vec3,
@@ -193,7 +195,7 @@ fn pick_tier(values: &[f32], tier: u32, fallback: f32) -> f32 {
 fn extract_sbx_vehicle_geometry(
     model: &SbxModel,
     robot: bool,
-) -> ([Vec3; 4], f32, Vec3, Vec3, Vec3, Vec3, Vec3, Vec3) {
+) -> ([Vec3; 4], f32, Vec3, Vec3, Vec3, Vec3, Vec3, Vec3, f32) {
     let mut fl = Vec3::new(0.72, 0.43, 1.60);
     let mut fr = Vec3::new(-0.72, 0.43, 1.60);
     let mut rl = Vec3::new(0.72, 0.43, -1.45);
@@ -225,6 +227,7 @@ fn extract_sbx_vehicle_geometry(
 
     let mut min_pt = Vec3::splat(f32::INFINITY);
     let mut max_pt = Vec3::splat(f32::NEG_INFINITY);
+    let mut points = Vec::new();
     let has_lod1 = model.find_node("H_LOD1").is_some();
     for (ni, node) in model.nodes.iter().enumerate() {
         let Some(mesh) = &node.mesh else {
@@ -268,13 +271,20 @@ fn extract_sbx_vehicle_geometry(
             if p.is_finite() {
                 min_pt = min_pt.min(p);
                 max_pt = max_pt.max(p);
+                points.push(p);
             }
         }
     }
     if !min_pt.is_finite() || !max_pt.is_finite() {
         min_pt = Vec3::new(-1.12, 0.25, -2.65);
         max_pt = Vec3::new(1.12, 1.56, 2.65);
+        points = vec![min_pt, max_pt];
     }
+    let center = (min_pt + max_pt) * 0.5;
+    let view_radius = points
+        .iter()
+        .map(|p| p.distance(center))
+        .fold(0.0, f32::max);
 
     let pov = model
         .find_node("H_POV")
@@ -302,6 +312,7 @@ fn extract_sbx_vehicle_geometry(
         cockpit_eye,
         cockpit_look,
         ped_door,
+        view_radius,
     )
 }
 
@@ -491,6 +502,7 @@ impl VehiclePhysicsSpec {
             cockpit_eye,
             cockpit_look,
             ped_door_local,
+            view_radius,
         ) = sbx
             .map(|model| extract_sbx_vehicle_geometry(model, robot))
             .unwrap_or((
@@ -507,6 +519,7 @@ impl VehiclePhysicsSpec {
                 Vec3::new(0.35, 1.45, -0.21),
                 Vec3::new(0.35, 1.65, 1.85),
                 Vec3::new(1.55, 0.0, -0.3),
+                2.95,
             ));
         // BUNK initializes +0x350 before loading its model and only copies
         // H_PED's local translation if found (0x1004c2f7, 0x1004c51a).
@@ -687,6 +700,7 @@ impl VehiclePhysicsSpec {
             half_length: he.z,
             half_height: he.y,
             bounding_radius,
+            view_radius,
             collision_radius: he.x,
             inertia_dyn,
             inertia_col,
@@ -774,6 +788,7 @@ impl VehiclePhysicsSpec {
             half_length: he.z,
             half_height: he.y,
             bounding_radius: he.length(),
+            view_radius: he.length(),
             collision_radius: he.x,
             inertia_dyn,
             inertia_col,

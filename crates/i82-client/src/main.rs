@@ -682,9 +682,9 @@ mod native {
             );
 
             let (cam_fov, cam_near) = if matches!(mode, CliMode::Interior) {
-                (75.0_f32.to_radians(), 0.05)
+                (i82_client::resolve_camera_fov_rad(true, None), 0.05)
             } else {
-                (65.0_f32.to_radians(), 0.2)
+                (i82_client::resolve_camera_fov_rad(false, None), 0.2)
             };
             let sky_ibl = world
                 .get_resource::<ArenaSkyEnvironmentMap>()
