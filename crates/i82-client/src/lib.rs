@@ -98,6 +98,8 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
     .to_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod gamepad;
 pub mod ground_strips;
 pub mod shell;
 pub mod storm_bolt;
@@ -603,6 +605,9 @@ pub struct ActiveSim {
     pub look_yaw_offset: f32,
     handgun: PovHandgun,
     pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool, bool)>,
+    /// Controller shake wanted by the last tick: strong motor, weak motor, milliseconds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) rumble: Option<(f32, f32, u32)>,
     /// Eased keyboard `[throttle, brake]`, see [`ease_key_pedal`].
     pub key_pedals: [f32; 2],
     pub pending_actions: Vec<String>,
@@ -3672,6 +3677,8 @@ pub fn spawn_playable_arena(
             look_yaw_offset: 0.0,
             handgun: default(),
             gamepad_input: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            rumble: None,
             key_pedals: [0.0; 2],
             pending_actions: Vec::new(),
             env_sound_timers: init_env_timers,
@@ -4921,7 +4928,6 @@ pub fn step_simulation_system(
                 ControlMode::OnFoot => None,
             };
             let sim_now = sim_res.session.sim_time;
-            #[cfg(target_arch = "wasm32")]
             {
                 let mut rumble_strong: f32 = 0.0;
                 let mut rumble_weak: f32 = 0.0;
@@ -4988,6 +4994,11 @@ pub fn step_simulation_system(
                         _ => {}
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if rumble_ms > 0 {
+                    sim_res.rumble = Some((rumble_strong, rumble_weak, rumble_ms));
+                }
+                #[cfg(target_arch = "wasm32")]
                 if rumble_ms > 0 {
                     wasm_entry::request_host_action(&format!(
                         "{{\"action\":\"gamepad_rumble\",\"strong\":{:.2},\"weak\":{:.2},\"ms\":{}}}",
@@ -13045,7 +13056,13 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             ),
         );
     #[cfg(not(target_arch = "wasm32"))]
-    i82_audio::register_stereo_audio(&mut app);
+    {
+        app.add_systems(
+            Update,
+            gamepad::read_gamepads.before(step_simulation_system),
+        );
+        i82_audio::register_stereo_audio(&mut app);
+    }
     app.run();
 }
 

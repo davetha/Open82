@@ -29,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { workspace = true, features = ["bevy_gilrs"] }
 clap.workspace = true
 rfd.workspace = true
 tungstenite.workspace = true
