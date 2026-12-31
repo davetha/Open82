@@ -23,6 +23,7 @@ use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
@@ -160,7 +161,7 @@ pub fn build_router(state: AppState, serve_assets: bool, web_dir: Option<&Path>)
             .route("/assets/vo/{*name}", get(asset_vo_file));
     }
     let compressible = compressible
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(worth_compressing()))
         .with_state(state.clone());
 
     let mut router = health.merge(ws_routes).merge(compressible);
@@ -173,11 +174,19 @@ pub fn build_router(state: AppState, serve_assets: bool, web_dir: Option<&Path>)
     if let Some(web_dir) = web_dir.filter(|dir| dir.is_dir()) {
         let site = Router::new()
             .fallback_service(ServeDir::new(web_dir))
-            .layer(axum::middleware::map_response(revalidate_site));
+            .layer(axum::middleware::map_response(revalidate_site))
+            .layer(CompressionLayer::new().compress_when(worth_compressing()));
         router = router.fallback_service(site);
     }
 
     router.layer(CorsLayer::permissive())
+}
+
+/// The default rule skips every `image/*`, but the game's TGA and BMP files are uncompressed.
+fn worth_compressing() -> impl Predicate {
+    SizeAbove::new(32)
+        .and(NotForContentType::const_new("image/png"))
+        .and(NotForContentType::const_new("image/jpeg"))
 }
 
 /// File names in the web build never change, so without this browsers keep running an old build
@@ -1395,6 +1404,14 @@ mod tests {
             script.header("x-file-size"),
             Some(app_js.len().to_string().as_str())
         );
+        // Compressing drops Content-Length, so the loading bar relies on x-file-size.
+        for (name, encoding) in [("art.bmp", Some("gzip")), ("art.png", None)] {
+            fs::write(web.path.join(name), [7u8; 500]).unwrap();
+            let path = format!("/{name}");
+            let art = get_with(server.addr, &path, &[("Accept-Encoding", "gzip")]).await;
+            assert_eq!(art.header("content-encoding"), encoding, "{name}");
+            assert_eq!(art.header("x-file-size"), Some("500"), "{name}");
+        }
         assert_eq!(get(server.addr, "/missing.js").await.status, 404);
         assert_eq!(
             get(server.addr, "/health").await.status,

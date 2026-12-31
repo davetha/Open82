@@ -1079,11 +1079,17 @@ window.addEventListener("unhandledrejection", (e) => {
   debugState.jsErrors.push(e?.reason?.message || String(e?.reason || e));
   renderDebugOverlay();
 });
+// What the main menu draws with. The rest (car paints, effects) can arrive behind it.
+const menuFiles = { asked: 0, done: 0 };
 if (typeof window.fetch === "function") {
   const origFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
     const urlStr = typeof args[0] === "string" ? args[0] : args[0]?.url || String(args[0]);
-    const resp = await origFetch(...args);
+    const forMenu = /\/assets\/(ui\/|file\/font\.tga)/.test(urlStr);
+    if (forMenu) menuFiles.asked += 1;
+    const resp = await origFetch(...args).finally(() => {
+      if (forMenu) menuFiles.done += 1;
+    });
     if (!resp.ok && !urlStr.includes("favicon")) {
       const shortUrl = urlStr.replace(/^https?:\/\/[^/]+/, "");
       debugState.httpErrors.push(`${resp.status} ${shortUrl.slice(0, 64)}`);
@@ -1138,19 +1144,19 @@ function hideSplashWhenReady() {
     try {
       info = JSON.parse(wasm.get_debug_info_json() || "null");
     } catch {}
-    const key = `${info?.in_flight}/${info?.requested}`;
+    const { asked, done } = menuFiles;
+    const key = `${done}/${asked}`;
     if (key !== last) {
       last = key;
       lastChange = performance.now();
     }
-    if (info?.requested > 0) {
-      const done = info.requested - info.in_flight;
-      bootProgress(0.8 + 0.2 * (done / info.requested), `Loading game files... ${done} of ${info.requested}`);
-      idle = info.in_flight === 0 ? idle + 1 : 0;
+    if (asked > 0) {
+      bootProgress(0.8 + 0.2 * (done / asked), `Loading menu artwork... ${done} of ${asked}`);
+      idle = done === asked ? idle + 1 : 0;
     }
     const stalled = performance.now() - lastChange > 15000;
     if (stalled) console.warn(`[open82] Loading stalled at ${key} files; showing the game anyway`);
-    if (stalled || idle >= 3 || (info && !info.menu_open)) {
+    if (stalled || idle >= 5 || (info && !info.menu_open)) {
       clearInterval(timer);
       splash.classList.add("is-hidden");
     }
