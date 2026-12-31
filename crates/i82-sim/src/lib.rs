@@ -2,6 +2,7 @@ mod ai;
 pub mod catalog;
 mod cheats;
 mod difficulty;
+mod fence;
 mod labels;
 mod messages;
 pub mod mission;
@@ -450,6 +451,7 @@ pub struct SimSession {
     weather_state: world::WeatherState,
     wind: Vec3,
     pub remote_vehicle_ids: Vec<u32>,
+    pub(crate) arena_fence: fence::ArenaFence,
     remote_generations: std::collections::HashMap<u32, u64>,
     pub remote_smoothing_enabled: bool,
     remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
@@ -1158,6 +1160,7 @@ impl SimSession {
             weather_state: Default::default(),
             wind: Vec3::ZERO,
             remote_vehicle_ids: Vec::new(),
+            arena_fence: Default::default(),
             remote_generations: Default::default(),
             remote_smoothing_enabled: false,
             remote_pose_targets: Default::default(),
@@ -1692,6 +1695,18 @@ impl SimSession {
             &mut contact,
         );
         (spec, weapons, specials, contact)
+    }
+
+    /// Names the local player's car, as other players already see it.
+    pub fn set_local_driver_name(&mut self, name: &str) {
+        for car in self.vehicles.iter_mut().filter(|v| v.is_player) {
+            car.driver_name = name.trim().to_string();
+            let id = car.id;
+            let rows = &mut self.mode_runtime.scores;
+            if let Some(row) = rows.iter_mut().find(|r| r.vehicle_id == id) {
+                row.player_name.clone_from(&car.driver_name);
+            }
+        }
     }
 
     pub fn set_local_peer_id(&mut self, peer_id: Option<u32>) {
@@ -3846,7 +3861,14 @@ impl SimSession {
             }
         } else if !dead_on_foot && !pending.foot {
             let health = self.pedestrian.health;
+            let before = self.pedestrian.position;
             self.pedestrian.step(cmd.pedestrian, &self.world, dt);
+            // 0x10097809: a walker is put back where it stood.
+            let fences = &self.world.terrain.splines;
+            let at = self.pedestrian.position;
+            if self.arena_fence.track(fences, None, at, dt).is_some() {
+                self.pedestrian.position = before.with_y(at.y);
+            }
             if health > 0. && self.pedestrian.health <= 0. {
                 if self.user_invincible() {
                     self.pedestrian.survive_landing(health);
@@ -4321,6 +4343,13 @@ impl SimSession {
                     living_positions.push((veh.id, self.world.spawn_points[i].position));
                 }
                 continue;
+            }
+            if Some(veh.id) == p_vid
+                && let Some(push) =
+                    self.arena_fence
+                        .track(&self.world.terrain.splines, p_vid, veh.position, dt)
+            {
+                veh.velocity += push * dt;
             }
             let ev = vehicle::step_chassis(veh, bot_inputs[vi], &self.world, dt);
             if let Some((id, damage, normal)) = ev.structure_hit {
@@ -6321,6 +6350,11 @@ mod tests {
         };
         assert_eq!(sim.vehicles.iter().filter(|v| !v.occupied).count(), 9);
         check(&sim, 6);
+        sim.set_local_driver_name(" Night Writer ");
+        for rows in [&sim.mode_runtime.scores, &sim.hud_snapshot().scores] {
+            assert_eq!(rows[0].player_name, "Night Writer");
+        }
+        sim.set_local_driver_name("You");
         sim.set_solo_bot_count(3, &vfs);
         check(&sim, 3);
         sim.set_solo_bot_count(7, &vfs);
@@ -8520,7 +8554,10 @@ mod tests {
             let (spec, _, _, _) = load_vehicle_spec_and_loadout(vdf_name, &vfs, &catalog, false);
             assert_eq!(spec.cockpit_eye, spec.pov_local, "{vdf_name}");
             let look = spec.cockpit_look - spec.cockpit_eye;
-            assert!(look.y.abs() < 1e-4 && look.z > 0.5, "{vdf_name}: {look:?}");
+            assert!(
+                look.abs_diff_eq(crate::vehicle::COCKPIT_LOOK, 1e-4),
+                "{vdf_name}: {look:?}"
+            );
         }
     }
 

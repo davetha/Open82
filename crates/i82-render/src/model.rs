@@ -18,10 +18,10 @@ use i82_vfs::VfsProvider;
 use crate::realism::{SurfaceClass, SurfaceMaps, flip_tangent_handedness, hdr_lamp};
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
-    AmbientPropAnimNode, BdyUvTriangle, CockpitGaugeKind, CockpitLampKind, GateAnimNode,
-    HandgunSide, LampKind, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
-    SwitchAnimNode, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
-    VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
+    AmbientPropAnimNode, BdyUvTriangle, CockpitGaugeKind, CockpitLampKind, CockpitReadoutKind,
+    GateAnimNode, HandgunSide, LampKind, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode,
+    SbxUvAnim, SwitchAnimNode, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
+    VehicleCockpitRadarPanel, VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
     VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
     VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
     VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
@@ -56,6 +56,134 @@ fn ancestor_names(model: &SbxModel, mut idx: usize) -> Vec<&str> {
         guard += 1;
     }
     names
+}
+
+/// Black backs and live numbers for the dash windows, placed as in 1999 preview shots of the
+/// cockpit. The shipped cvpitdef.sbx leaves the windows open.
+fn spawn_cockpit_readouts(
+    commands: &mut Commands,
+    vpit: Entity,
+    vfs: &dyn VfsProvider,
+    textures: &mut TextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
+    let mut unlit = |color: Color, image: Option<Handle<Image>>| {
+        materials.add(StandardMaterial {
+            base_color: color,
+            alpha_mode: if image.is_some() {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
+            base_color_texture: image,
+            unlit: true,
+            fog_enabled: false,
+            ..default()
+        })
+    };
+    // Facing the driver, who looks along +Z with +X on the left.
+    let at = |x: f32, y: f32, z: f32| {
+        Transform::from_xyz(x, y, z).with_rotation(Quat::from_rotation_y(std::f32::consts::PI))
+    };
+    commands.spawn((
+        Mesh3d(meshes.add(Rectangle::new(0.815, 0.137))),
+        MeshMaterial3d(unlit(Color::BLACK, None)),
+        at(0.5175, 1.5235, 1.206),
+        ChildOf(vpit),
+    ));
+    commands.spawn((
+        VehicleCockpitReadout {
+            kind: CockpitReadoutKind::Internal,
+            digits: std::sync::Arc::from([]),
+        },
+        Mesh3d(meshes.add(Rectangle::new(crate::COCKPIT_BAR_WIDTH, 0.032))),
+        MeshMaterial3d({
+            let bar = textures
+                .load("life_bar.bmp", TextureRole::Prop, vfs, images)
+                .map(|(h, _)| h);
+            unlit(Color::srgb(0.95, 0.85, 0.14), bar)
+        }),
+        at(0.546, 1.613, 1.2015),
+        Visibility::Hidden,
+        ChildOf(vpit),
+    ));
+
+    let digits: std::sync::Arc<[_]> = (0..10)
+        .filter_map(|d| {
+            let name = format!("zlogtfn{d}.tga");
+            let (image, _) = textures.load(&name, TextureRole::Prop, vfs, images)?;
+            Some(unlit(Color::WHITE, Some(image)))
+        })
+        .collect();
+    if digits.len() == 10 {
+        let quad = meshes.add(Rectangle::new(0.034, 0.034));
+        let places = [
+            (CockpitReadoutKind::Mph(2), 0.888),
+            (CockpitReadoutKind::Mph(1), 0.858),
+            (CockpitReadoutKind::Mph(0), 0.828),
+            (CockpitReadoutKind::Rpm(1), 0.695),
+            (CockpitReadoutKind::Rpm(0), 0.665),
+        ];
+        for (kind, x) in places {
+            commands.spawn((
+                VehicleCockpitReadout {
+                    kind,
+                    digits: digits.clone(),
+                },
+                Mesh3d(quad.clone()),
+                MeshMaterial3d(digits[0].clone()),
+                at(x, 1.566, 1.2),
+                Visibility::Hidden,
+                ChildOf(vpit),
+            ));
+        }
+    } else {
+        warn!("cockpit speed and RPM digits are missing");
+    }
+    let Some(sheet) = vfs
+        .read_bytes("wpnicon2.bmp")
+        .ok()
+        .and_then(|b| decode_bmp(&b).ok())
+    else {
+        warn!("cannot read wpnicon2.bmp: the cockpit gauges have no labels");
+        return;
+    };
+    for ([x0, y0, w, h], x, y) in [
+        ([65usize, 101usize, 28usize, 11usize], 0.873, 1.535),
+        ([65, 116, 23, 10], 0.68, 1.535),
+        ([91, 116, 25, 10], 0.625, 1.566),
+    ] {
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for row in y0..y0 + h {
+            let from = (row * sheet.width as usize + x0) * 4;
+            let Some(px) = sheet.rgba8.get(from..from + w * 4) else {
+                warn!("wpnicon2.bmp is too small for the cockpit gauge labels");
+                return;
+            };
+            for p in px.chunks_exact(4) {
+                rgba.extend([255, 255, 255, p[0].max(p[1]).max(p[2])]);
+            }
+        }
+        let image = images.add(Image::new(
+            Extent3d {
+                width: w as u32,
+                height: h as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        ));
+        commands.spawn((
+            Mesh3d(meshes.add(Rectangle::new(w as f32 * 0.0015, h as f32 * 0.0015))),
+            MeshMaterial3d(unlit(Color::WHITE, Some(image))),
+            at(x, y, 1.2),
+            ChildOf(vpit),
+        ));
+    }
 }
 
 pub fn find_vpit_handle(model: &SbxModel) -> Option<usize> {
@@ -4121,6 +4249,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
             commands
                 .entity(vpit_ent)
                 .insert((VehicleCockpitVpit, Visibility::Hidden));
+            spawn_cockpit_readouts(commands, vpit_ent, vfs, textures, meshes, materials, images);
             // cvpitdef.sbx supplies an empty mount under H_MOUNTS. The
             // flattened cockpit path otherwise never spawns a steering wheel.
             if let Some(i) = vpit_model.find_node("steeringwheel")

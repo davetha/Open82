@@ -1489,6 +1489,9 @@ pub fn format_gear_glyph(gear: i8) -> &'static str {
     }
 }
 
+/// Retail's 90 degree view across a 4:3 screen, as half the height at unit distance.
+pub const RETAIL_TAN_HALF_FOV: f32 = 0.75;
+
 /// Target box in HUD px: 1.2r x 0.8r (`0x10153c40..0x10153ed8`).
 fn target_box_px(overlay: Option<&RetailTargetOverlay>) -> Vec2 {
     let r = overlay
@@ -4782,6 +4785,18 @@ fn update_driving_hud_images_and_radar(
                     } else {
                         Display::None
                     },
+                );
+                // The cockpit camera looks up, so the gunsight sits below the middle of the screen.
+                let in_cockpit = state.cam_mode == CameraMode::Interior
+                    && snap.control_mode != ControlMode::OnFoot;
+                let look = i82_sim::vehicle::COCKPIT_LOOK;
+                set_top(
+                    &mut node,
+                    Val::Percent(if in_cockpit {
+                        50.0 * look.y / look.z / RETAIL_TAN_HALF_FOV
+                    } else {
+                        0.0
+                    }),
                 );
                 // Retail NH13: plain white reticle (no cream tint or red lock pulse).
                 set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.85));

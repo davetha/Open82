@@ -225,6 +225,7 @@ pub enum ShellAction {
     OptionsCyclePreset,
     OptionsToggleRealism(u32),
     OptionsToggleFog,
+    OptionsToggleLongView,
     OptionsToggleMirror,
     OptionsToggleCarShine,
     OptionsToggleWaterReflections,
@@ -4779,6 +4780,18 @@ fn render_options_screen(
                 "Authentic 1999 Fog",
                 on_off(render_cfg.authentic_1999_fog),
                 ShellAction::OptionsToggleFog,
+                chrome,
+            );
+            spawn_push_btn(
+                commands,
+                grid,
+                "Longer View Distance",
+                if render_cfg.authentic_1999_fog {
+                    "Needs 1999 fog off"
+                } else {
+                    on_off(render_cfg.long_view)
+                },
+                ShellAction::OptionsToggleLongView,
                 chrome,
             );
             spawn_push_btn(

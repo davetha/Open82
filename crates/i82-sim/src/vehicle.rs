@@ -7,6 +7,9 @@ use crate::world::SimWorld;
 
 pub const GRAVITY: f32 = 19.6;
 
+/// Cockpit camera direction from `H_camera` in cvpitdef.sbx, 12.5 degrees up.
+pub const COCKPIT_LOOK: Vec3 = Vec3::new(0.0, 0.2219, 1.0);
+
 // Different atan2f implementations round the same steering sample a ULP
 // apart. Evaluate in double precision before rounding back to simulation
 // precision, including the yaw fed back into the next AI tick.
@@ -292,10 +295,10 @@ fn extract_sbx_vehicle_geometry(
         .filter(|p| p.is_finite() && p.length_squared() > 0.01)
         .unwrap_or(Vec3::new(0.35, 1.35, -0.15));
 
-    // Retail's interior view sits at H_POV and looks level along the car (measured in the live
-    // game). The DLL never reads the camera stored in cvpitdef.sbx, which tilts 12.5 degrees up.
+    // Retail's interior view sits at H_POV and looks level, but draws no cockpit. Ours restores
+    // the cut one, so it looks up as the camera in cvpitdef.sbx does, to fit the overhead panel.
     let cockpit_eye = pov;
-    let cockpit_look = pov + Vec3::Z;
+    let cockpit_look = pov + COCKPIT_LOOK;
 
     let ped_door = model
         .find_node("H_PED")
@@ -794,7 +797,7 @@ impl VehiclePhysicsSpec {
             inertia_col,
             pov_local: Vec3::new(0.35, 1.35, -0.15),
             cockpit_eye: Vec3::new(0.35, 1.45, -0.21),
-            cockpit_look: Vec3::new(0.35, 1.45, 0.79),
+            cockpit_look: Vec3::new(0.35, 1.45, -0.21) + COCKPIT_LOOK,
             ped_door_local: Vec3::new(1.10, 0.0, -0.31),
             weapon_hardpoints: Vec::new(),
             has_front_bumper: false,

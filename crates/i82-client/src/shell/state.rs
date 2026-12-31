@@ -747,6 +747,14 @@ impl ShellState {
         }
     }
 
+    /// The server keeps the first 32 characters of a name.
+    pub fn focused_text_limit(&self) -> usize {
+        match self.focused_field {
+            Some(TextFieldId::PlayerName) => 32,
+            _ => 80,
+        }
+    }
+
     pub fn focused_text_mut<'a>(
         &'a mut self,
         server_url: &'a mut String,
@@ -858,6 +866,8 @@ pub struct ShellPersistedSettings {
     pub realism_bits: u32,
     #[serde(deserialize_with = "deserialize_or_true")]
     pub fog_1999: bool,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub long_view: bool,
     #[serde(deserialize_with = "deserialize_or_true")]
     pub car_shine: bool,
     #[serde(deserialize_with = "deserialize_or_true")]
@@ -908,6 +918,7 @@ impl Default for ShellPersistedSettings {
             graphics_preset: 0,
             realism_bits: 0,
             fog_1999: true,
+            long_view: false,
             car_shine: true,
             water_reflections: true,
             lens_flares: true,

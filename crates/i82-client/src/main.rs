@@ -132,6 +132,10 @@ mod native {
         #[arg(long)]
         authentic_fog: bool,
 
+        /// Doubles the enhanced modes' view distance.
+        #[arg(long)]
+        long_view: bool,
+
         #[arg(long)]
         enhanced_graphics: bool,
 
@@ -685,9 +689,9 @@ mod native {
             );
 
             let (cam_fov, cam_near) = if matches!(mode, CliMode::Interior) {
-                (i82_client::resolve_camera_fov_rad(true, None), 0.05)
+                (i82_client::resolve_camera_fov_rad(None), 0.05)
             } else {
-                (i82_client::resolve_camera_fov_rad(false, None), 0.2)
+                (i82_client::resolve_camera_fov_rad(None), 0.2)
             };
             let sky_ibl = world
                 .get_resource::<ArenaSkyEnvironmentMap>()
@@ -1010,6 +1014,7 @@ mod native {
             render_config: I82RenderConfig {
                 // The Classic 1999 preset is what the menu shows without an enhanced flag.
                 authentic_1999_fog: cli.authentic_fog || !enhanced,
+                long_view: cli.long_view,
                 show_markers: cli.markers,
                 spawn_static_vehicles: false,
                 texture_upscale_2x: enhanced,

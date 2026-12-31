@@ -49,6 +49,8 @@ pub struct I82RenderConfig {
     pub fog_scale: f32,
     pub clip_scale: f32,
     pub authentic_1999_fog: bool,
+    /// Doubles the extended view distance. No effect while `authentic_1999_fog` is on.
+    pub long_view: bool,
     pub show_markers: bool,
     pub terrain_chunk_tiles: usize,
     pub spawn_static_vehicles: bool,
@@ -95,6 +97,7 @@ impl Default for I82RenderConfig {
             clip_scale: 3.5,
             // Retail R7: Classic 1999 uses each arena's authentic Fog_Min/Max/Clipping_Plane by default.
             authentic_1999_fog: true,
+            long_view: false,
             show_markers: false,
             terrain_chunk_tiles: 32,
             spawn_static_vehicles: true,
@@ -321,6 +324,27 @@ pub struct VehicleCockpitGauge {
     pub last_quant: i16,
 }
 
+/// A live part of the dash that cvpitdef.sbx has no node for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CockpitReadoutKind {
+    /// Digit of the speed or RPM readout, by power of ten.
+    Mph(u32),
+    Rpm(u32),
+    /// Yellow start of the damage bar.
+    Internal,
+}
+
+#[derive(Component, Debug, Clone)]
+pub struct VehicleCockpitReadout {
+    pub kind: CockpitReadoutKind,
+    /// Materials for 0 to 9. Empty for the bar.
+    pub digits: std::sync::Arc<[Handle<StandardMaterial>]>,
+}
+
+/// Screen-left end and width of the dash damage bar.
+pub const COCKPIT_BAR_LEFT: f32 = 0.918;
+pub const COCKPIT_BAR_WIDTH: f32 = 0.744;
+
 #[derive(Component, Debug, Clone)]
 pub struct VehicleCockpitWeaponPanel {
     pub image: Handle<Image>,
@@ -545,10 +569,11 @@ pub fn effective_fog_range(
     if cfg.authentic_1999_fog {
         (base_min, base_max, base_clip)
     } else {
+        let reach = if cfg.long_view { 2.0 } else { 1.0 };
         (
-            base_min * cfg.fog_scale,
-            base_max * cfg.fog_scale,
-            base_clip * cfg.clip_scale,
+            base_min * cfg.fog_scale * reach,
+            base_max * cfg.fog_scale * reach,
+            base_clip * cfg.clip_scale * reach,
         )
     }
 }
@@ -582,11 +607,25 @@ fn cull_range(distance: f32, half_diagonal: f32) -> VisibilityRange {
     }
 }
 
-/// The spawned arena's fog data and the fog mode its culling distances were built for.
+/// The spawned arena's fog data and the view distance its culling was built for.
 #[derive(Resource, Clone, Debug)]
 pub struct ArenaFogReach {
     pub world: i82_formats::ascii::WorldData,
-    pub authentic: bool,
+    pub far: f32,
+}
+
+impl ArenaFogReach {
+    pub(crate) fn new(world: &i82_formats::ascii::WorldData, cfg: &I82RenderConfig) -> Self {
+        Self {
+            world: world.clone(),
+            far: Self::far(world, cfg),
+        }
+    }
+
+    pub(crate) fn far(world: &i82_formats::ascii::WorldData, cfg: &I82RenderConfig) -> f32 {
+        let (_, fog_end, clip) = effective_fog_range(world, cfg);
+        fog_end.max(clip)
+    }
 }
 
 /// Redoes culling distances when the fog option changes without an arena reload.
@@ -595,23 +634,19 @@ pub(crate) fn follow_fog_option(
     reach: Option<ResMut<ArenaFogReach>>,
     mut culled: Query<(&mut VisibilityRange, &mut FogCulled)>,
 ) {
-    let Some(mut reach) = reach.filter(|r| r.authentic != cfg.authentic_1999_fog) else {
+    let Some(mut reach) = reach else {
         return;
     };
-    let far = |authentic| {
-        let mode = I82RenderConfig {
-            authentic_1999_fog: authentic,
-            ..cfg.clone()
-        };
-        let (_, fog_end, clip) = effective_fog_range(&reach.world, &mode);
-        fog_end.max(clip)
-    };
-    let scale = far(cfg.authentic_1999_fog) / far(reach.authentic);
+    let far = ArenaFogReach::far(&reach.world, &cfg);
+    if far == reach.far {
+        return;
+    }
+    let scale = far / reach.far;
     for (mut range, mut cull) in &mut culled {
         cull.distance *= scale;
         *range = cull_range(cull.distance, cull.half_diagonal);
     }
-    reach.authentic = cfg.authentic_1999_fog;
+    reach.far = far;
 }
 
 pub(crate) fn half_diagonal(positions: impl IntoIterator<Item = [f32; 3]>) -> f32 {

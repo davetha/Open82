@@ -119,7 +119,7 @@ fn refit_ground_fade(
     mut fading: ResMut<Assets<FadingGroundMaterial>>,
 ) {
     let Some(fresh) = reach
-        .filter(|r| r.authentic != cfg.authentic_1999_fog)
+        .filter(|r| r.far != ArenaFogReach::far(&r.world, &cfg))
         .and_then(|r| FadingGround::for_arena(&r.world, &cfg))
     else {
         return;
@@ -180,10 +180,7 @@ mod tests {
         let fade = FadingGround::for_arena(&world, &cfg).unwrap();
         let mut app = App::new();
         app.init_resource::<Assets<FadingGroundMaterial>>()
-            .insert_resource(ArenaFogReach {
-                world: world.clone(),
-                authentic: false,
-            })
+            .insert_resource(ArenaFogReach::new(&world, &cfg))
             .insert_resource(I82RenderConfig {
                 authentic_1999_fog: true,
                 ..cfg.clone()
@@ -202,6 +199,20 @@ mod tests {
             app.world().get::<FadingGround>(chunk).copied(),
             FadingGround::for_arena(&world, authentic)
         );
+
+        // The longer view doubles the extended one, and changes nothing under 1999 fog.
+        app.world_mut().resource_mut::<I82RenderConfig>().long_view = true;
+        app.update();
+        let end = |app: &App| {
+            let range = app.world().get::<VisibilityRange>(chunk).unwrap();
+            range.end_margin.end
+        };
+        assert_eq!(end(&app), 256.0);
+        app.world_mut()
+            .resource_mut::<I82RenderConfig>()
+            .authentic_1999_fog = false;
+        app.update();
+        assert_eq!(end(&app), 1408.0);
     }
 
     #[test]

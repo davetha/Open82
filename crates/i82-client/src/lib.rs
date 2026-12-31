@@ -8170,8 +8170,13 @@ pub fn sync_cockpit_lamps_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut lamp_q: Query<
-        (&i82_render::VehicleCockpitLamp, &mut Visibility),
         (
+            &i82_render::VehicleCockpitLamp,
+            &MeshMaterial3d<StandardMaterial>,
+            &mut Visibility,
+        ),
+        (
+            Without<i82_render::VehicleCockpitReadout>,
             Without<i82_render::VehicleCockpitGauge>,
             Without<i82_render::VehicleCockpitArrow>,
         ),
@@ -8200,6 +8205,19 @@ pub fn sync_cockpit_lamps_system(
             Without<i82_render::VehicleCockpitGauge>,
         ),
     >,
+    mut readout_q: Query<
+        (
+            &i82_render::VehicleCockpitReadout,
+            &mut MeshMaterial3d<StandardMaterial>,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (
+            Without<i82_render::VehicleCockpitLamp>,
+            Without<i82_render::VehicleCockpitGauge>,
+            Without<i82_render::VehicleCockpitArrow>,
+        ),
+    >,
     mut wpn_panel_q: Query<&mut i82_render::VehicleCockpitWeaponPanel>,
     rdr_panel_q: Query<&i82_render::VehicleCockpitRadarPanel>,
     mut wnd_panel_q: Query<&mut i82_render::VehicleCockpitWindshield>,
@@ -8213,7 +8231,7 @@ pub fn sync_cockpit_lamps_system(
     let pv = sim.vehicles.iter().find(|v| v.is_player && !v.destroyed);
     let t = time.elapsed_secs();
 
-    for (lamp, mut vis) in &mut lamp_q {
+    for (lamp, mat_handle, mut vis) in &mut lamp_q {
         if !in_cockpit {
             vis.set_if_neq(Visibility::Hidden);
             continue;
@@ -8252,11 +8270,59 @@ pub fn sync_cockpit_lamps_system(
                 d > 0.2 && (d > 0.85 || ((t * (2.0 + d * 6.0)) as u32).is_multiple_of(2))
             }
         };
-        vis.set_if_neq(if lit {
-            Visibility::Inherited
+        // Preview shots of this cockpit show every lamp in place, so an idle one is only dim.
+        vis.set_if_neq(Visibility::Inherited);
+        let color = if lit {
+            Color::WHITE
         } else {
-            Visibility::Hidden
-        });
+            Color::srgb(0.38, 0.38, 0.38)
+        };
+        if materials
+            .get(&mat_handle.0)
+            .is_some_and(|m| !m.unlit || m.base_color != color)
+            && let Some(mut mat) = materials.get_mut(&mat_handle.0)
+        {
+            mat.unlit = true;
+            mat.base_color = color;
+        }
+    }
+
+    for (readout, mut mat, mut tf, mut vis) in &mut readout_q {
+        let Some(v) = pv.filter(|_| in_cockpit) else {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        let (value, place) = match readout.kind {
+            i82_render::CockpitReadoutKind::Mph(p) => (v.speed_mps * 2.236_936, p),
+            i82_render::CockpitReadoutKind::Rpm(p) => (v.rpm / 100.0, p),
+            i82_render::CockpitReadoutKind::Internal => {
+                let total = (v.spec.max_internal + v.spec.max_armor).max(1.0);
+                let share = (v.internal / total).clamp(0.0, 1.0);
+                if share > 0.0 {
+                    vis.set_if_neq(Visibility::Inherited);
+                    let x =
+                        i82_render::COCKPIT_BAR_LEFT - i82_render::COCKPIT_BAR_WIDTH * share * 0.5;
+                    if tf.scale.x != share {
+                        tf.scale.x = share;
+                        tf.translation.x = x;
+                    }
+                } else {
+                    vis.set_if_neq(Visibility::Hidden);
+                }
+                continue;
+            }
+        };
+        let shown = value.abs().round() as u32 / 10_u32.pow(place);
+        if shown == 0 && place > 0 {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        vis.set_if_neq(Visibility::Inherited);
+        if let Some(digit) = readout.digits.get((shown % 10) as usize)
+            && mat.0 != *digit
+        {
+            mat.0 = digit.clone();
+        }
     }
 
     // K2 & K4: animate cockpit damage bar (G_dammeter) and 8-segment speed/tach meters
@@ -8270,7 +8336,8 @@ pub fn sync_cockpit_lamps_system(
         };
         let (quant, q_frac) = match gauge.kind {
             i82_render::CockpitGaugeKind::Damage => {
-                let f = v.condition_fraction().clamp(0.0, 1.0);
+                let total = (v.spec.max_internal + v.spec.max_armor).max(1.0);
+                let f = ((v.internal + v.armor) / total).clamp(0.0, 1.0);
                 let q = (f * 100.0).round() as i16;
                 (q, q as f32 / 100.0)
             }
@@ -8299,13 +8366,7 @@ pub fn sync_cockpit_lamps_system(
             if gauge.kind == i82_render::CockpitGaugeKind::Damage
                 && let Some(mut mat) = materials.get_mut(&mat_handle.0)
             {
-                mat.base_color = if q_frac > 0.6 {
-                    Color::srgb(0.18, 0.92, 0.25)
-                } else if q_frac > 0.3 {
-                    Color::srgb(0.95, 0.85, 0.14)
-                } else {
-                    Color::srgb(0.95, 0.18, 0.14)
-                };
+                mat.base_color = Color::srgb(0.18, 0.92, 0.25);
             }
         }
     }
@@ -11441,14 +11502,13 @@ pub fn sync_remote_pedestrians_system(
 /// Retail's 90 degree view (`0x100c2948`) on its 4:3 screen. Wider windows show more at the sides.
 const RETAIL_VERTICAL_FOV: f32 = 1.287_002_2;
 
-pub fn resolve_camera_fov_rad(in_interior: bool, mission_fov_degrees: Option<f32>) -> f32 {
-    resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, 1.0)
+pub fn resolve_camera_fov_rad(mission_fov_degrees: Option<f32>) -> f32 {
+    resolve_camera_fov_rad_for_aspect(mission_fov_degrees, 1.0)
 }
 
 /// Retail 0x10169cb0..0x10169d27: `camSetFOV` supplies horizontal degrees; convert to Bevy's
 /// vertical FOV via `2 * atan(tan(horizontal / 2) / aspect)` with invalid-projection guards.
 pub fn resolve_camera_fov_rad_for_aspect(
-    in_interior: bool,
     mission_fov_degrees: Option<f32>,
     aspect_ratio: f32,
 ) -> f32 {
@@ -11464,11 +11524,7 @@ pub fn resolve_camera_fov_rad_for_aspect(
         };
         return (2.0 * ((h_rad * 0.5).tan() / aspect).atan()).clamp(0.1, 2.6);
     }
-    if in_interior {
-        75.0_f32.to_radians()
-    } else {
-        RETAIL_VERTICAL_FOV
-    }
+    RETAIL_VERTICAL_FOV
 }
 
 pub fn resolve_mission_music_state(
@@ -11514,8 +11570,7 @@ pub fn camera_controller_system(
     });
     if let Projection::Perspective(ref mut persp) = *proj {
         let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
-        let target_fov =
-            resolve_camera_fov_rad_for_aspect(in_interior, mission_fov_degrees, persp.aspect_ratio);
+        let target_fov = resolve_camera_fov_rad_for_aspect(mission_fov_degrees, persp.aspect_ratio);
         if (persp.near - target_near).abs() > 1e-4 {
             persp.near = target_near;
         }
@@ -20211,13 +20266,12 @@ Vehicle_Data {
 
     #[test]
     fn wave124_mission_presentation_fov_and_music_resolution() {
-        assert!((resolve_camera_fov_rad(false, None) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(true, None) - 75.0_f32.to_radians()).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(false, Some(45.0)) - 45.0_f32.to_radians()).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(false, Some(15.0)) - 15.0_f32.to_radians()).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(false, Some(5.0)) - 10.0_f32.to_radians()).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(false, Some(180.0)) - 120.0_f32.to_radians()).abs() < 1e-5);
-        assert!((resolve_camera_fov_rad(false, Some(f32::NAN)) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(None) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(Some(45.0)) - 45.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(Some(15.0)) - 15.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(Some(5.0)) - 10.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(Some(180.0)) - 120.0_f32.to_radians()).abs() < 1e-5);
+        assert!((resolve_camera_fov_rad(Some(f32::NAN)) - RETAIL_VERTICAL_FOV).abs() < 1e-5);
 
         let mut pres = i82_sim::mission::MissionPresentation::default();
         assert_eq!(
@@ -20400,19 +20454,14 @@ Vehicle_Data {
         // Retail 0x10169cb0..0x10169d27: horizontal camSetFOV converts to vertical FOV for 16:9.
         let aspect = 16.0_f32 / 9.0;
         let expected_v = 2.0 * ((90.0_f32.to_radians() * 0.5).tan() / aspect).atan();
-        assert!(
-            (resolve_camera_fov_rad_for_aspect(false, Some(90.0), aspect) - expected_v).abs()
-                < 1e-5
-        );
+        assert!((resolve_camera_fov_rad_for_aspect(Some(90.0), aspect) - expected_v).abs() < 1e-5);
         // Non-positive or NaN horizontal FOV falls back to safe default projection.
         assert!(
-            (resolve_camera_fov_rad_for_aspect(false, Some(-10.0), aspect) - RETAIL_VERTICAL_FOV)
-                .abs()
+            (resolve_camera_fov_rad_for_aspect(Some(-10.0), aspect) - RETAIL_VERTICAL_FOV).abs()
                 < 1e-5
         );
         assert!(
-            (resolve_camera_fov_rad_for_aspect(true, Some(0.0), aspect) - 75.0_f32.to_radians())
-                .abs()
+            (resolve_camera_fov_rad_for_aspect(Some(0.0), aspect) - RETAIL_VERTICAL_FOV).abs()
                 < 1e-5
         );
     }

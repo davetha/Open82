@@ -217,6 +217,7 @@ fn setup_shell_system(
             render_cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
             render_cfg.authentic_1999_fog = saved.fog_1999;
         }
+        render_cfg.long_view |= saved.long_view;
         render_cfg.car_shine = saved.car_shine;
         render_cfg.water_reflections = saved.water_reflections;
         if let Some(ho) = hud_opts.as_deref_mut() {
@@ -317,6 +318,7 @@ fn persist_shell_settings(
         )),
         realism_bits: render_cfg.realism.bits(),
         fog_1999: render_cfg.authentic_1999_fog,
+        long_view: render_cfg.long_view,
         car_shine: render_cfg.car_shine,
         water_reflections: render_cfg.water_reflections,
         lens_flares: lens_flare.is_none_or(|l| l.enabled),
@@ -515,17 +517,19 @@ fn shell_input_system(
                     }
                 }
                 Key::Space => {
+                    let limit = shell.focused_text_limit();
                     if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url)
-                        && buf.chars().count() < 80
+                        && buf.chars().count() < limit
                     {
                         buf.push(' ');
                         shell.dirty = true;
                     }
                 }
                 Key::Character(ch) => {
+                    let limit = shell.focused_text_limit();
                     if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url) {
                         for c in ch.chars() {
-                            if !c.is_control() && buf.chars().count() < 80 {
+                            if !c.is_control() && buf.chars().count() < limit {
                                 buf.push(c);
                             }
                         }
@@ -677,10 +681,13 @@ fn live_cheat_ascii_letter(logical_key: &Key, key_code: KeyCode) -> Option<char>
     }
 }
 
+const UNNAMED_PLAYER: &str = "This player has no name. Please give this player a name.";
+
 fn leave_multiplayer(net: &mut ShellNetClient, active_sim: Option<&mut ActiveSim>) {
     net.disconnect_ws();
     if let Some(sim) = active_sim {
         sim.session.set_local_peer_id(None);
+        sim.session.set_local_driver_name("You");
         sim.mp_status = "SOLO + BOTS".to_string();
     }
 }
@@ -1316,6 +1323,13 @@ fn shell_button_system(
             ShellAction::MpRoomPageDelta(d) => {
                 let pages = net.rooms.len().div_ceil(8).max(1) as i32;
                 shell.mp_room_page = (shell.mp_room_page as i32 + d).rem_euclid(pages) as usize;
+                shell.dirty = true;
+            }
+            // Retail strings.ldl `badplayersetup/unnamed`.
+            ShellAction::MpJoinRoom { .. } | ShellAction::HostCreateAndJoin
+                if shell.player_name.trim().is_empty() =>
+            {
+                shell.status_message = Some(UNNAMED_PLAYER.to_string());
                 shell.dirty = true;
             }
             ShellAction::MpJoinRoom {
@@ -2137,6 +2151,10 @@ fn shell_button_system(
                 ));
                 shell.dirty = true;
             }
+            ShellAction::OptionsToggleLongView => {
+                render_cfg.long_view = !render_cfg.long_view;
+                shell.dirty = true;
+            }
             ShellAction::OptionsToggleMirror => {
                 if let Some(m) = mirror.as_deref_mut() {
                     m.0 = !m.0;
@@ -2637,6 +2655,7 @@ fn shell_net_and_art_poll_system(
         sh.dirty = true;
         if let Some(pid) = net.local_peer_id {
             sim.session.set_local_peer_id(Some(pid));
+            sim.session.set_local_driver_name(&sh.player_name);
             sim.mp_status = format!("MP: {}", net.current_room_name);
             sim.session.mp_auto_respawn = net.room_auto_respawn;
             sim.session
@@ -2985,6 +3004,7 @@ fn handle_ws_packet(
                     net.pending_hazards.push((owner, kind, pos, radius, damage));
                 }
             }
+            let player_name = shell.as_deref().map(|sh| sh.player_name.clone());
             if let Some(sh) = shell {
                 sh.status_message =
                     Some(format!("Joined room '{room_name}' ({arena} / {mode_str})"));
@@ -3005,6 +3025,9 @@ fn handle_ws_packet(
             }
             if let Some(sim) = active_sim {
                 sim.session.set_local_peer_id(Some(pid));
+                if let Some(name) = player_name {
+                    sim.session.set_local_driver_name(&name);
+                }
                 sim.mp_status = format!("MP: {room_name}");
                 sim.session.mp_auto_respawn = net.room_auto_respawn;
                 sim.session

@@ -309,10 +309,7 @@ pub fn spawn_arena(
         commands.remove_resource::<crate::ArenaSkyEnvironmentMap>();
         None
     };
-    commands.insert_resource(crate::ArenaFogReach {
-        world: msa.world.clone(),
-        authentic: cfg.authentic_1999_fog,
-    });
+    commands.insert_resource(crate::ArenaFogReach::new(&msa.world, cfg));
     let terrain_stats = spawn_terrain_with_baker(
         commands,
         root,
