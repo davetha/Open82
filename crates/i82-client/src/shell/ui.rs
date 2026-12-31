@@ -5370,8 +5370,9 @@ fn render_mobile_shell(
                 TextColor(C_RETAIL_GREEN),
             ));
 
-            // 2-column (portrait) or 4-column (landscape) large touch button grid (>=46px tall)
+            // 2-column (portrait) or 4-column (landscape) large touch button grid (>=50px tall)
             let cols = if vp.portrait { 2 } else { 4 };
+            let btn_h = if vp.portrait { 62.0 } else { 50.0 };
             let grid = commands
                 .spawn((
                     ChildOf(body),
@@ -5380,7 +5381,9 @@ fn render_mobile_shell(
                         flex_grow: 1.0,
                         display: Display::Grid,
                         grid_template_columns: (0..cols).map(|_| GridTrack::fr(1.0)).collect(),
-                        row_gap: Val::Px(8.0),
+                        grid_auto_rows: vec![GridTrack::px(btn_h)],
+                        align_content: AlignContent::Center,
+                        row_gap: Val::Px(if vp.portrait { 12.0 } else { 8.0 }),
                         column_gap: Val::Px(8.0),
                         ..default()
                     },
@@ -5399,7 +5402,6 @@ fn render_mobile_shell(
                 ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
                 ("OPEN82 / LOST", ShellAction::Nav(ShellScreen::Open82Extras)),
             ];
-            let btn_h = if vp.portrait { 52.0 } else { 46.0 };
             for (lbl, act) in items {
                 let btn = commands
                     .spawn((
@@ -5418,10 +5420,10 @@ fn render_mobile_shell(
                         },
                         Node {
                             width: Val::Percent(100.0),
-                            min_height: Val::Px(btn_h),
+                            height: Val::Px(btn_h),
                             padding: UiRect {
-                                left: Val::Px(if vp.portrait { 34.0 } else { 32.0 }),
-                                right: Val::Px(8.0),
+                                left: Val::Px(36.0),
+                                right: Val::Px(10.0),
                                 top: Val::Px(4.0),
                                 bottom: Val::Px(4.0),
                             },
@@ -5435,7 +5437,7 @@ fn render_mobile_shell(
                     ChildOf(btn),
                     Text::new(lbl),
                     TextFont {
-                        font_size: FontSize::Px(if vp.portrait { 12.5 } else { 13.5 }),
+                        font_size: FontSize::Px(if vp.portrait { 10.5 } else { 11.5 }),
                         ..default()
                     },
                     TextColor(C_PHOSPHOR),
