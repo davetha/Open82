@@ -7411,6 +7411,8 @@ pub fn sync_decoy_visuals_system(
     sim_res: Option<Res<ActiveSim>>,
     vfs: Res<ActiveVfs>,
     vfx_assets: Option<Res<VfxAssets>>,
+    render_cfg: Option<Res<I82RenderConfig>>,
+    mut vfx_cache: Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -7436,24 +7438,23 @@ pub fn sync_decoy_visuals_system(
         }
     }
 
-    let mut textures = TextureCache::new();
+    let lit = render_cfg.is_some_and(|c| c.realism.dynamic_lights);
+    let mut fallback_cache = i82_render::model::SbxVfxPrototypeCache::default();
+    let cache = vfx_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
     for (idx, d) in decoys.iter().enumerate() {
         if matched.contains_key(&(idx, d.is_flare)) {
             continue;
         }
         let tf = decoy_visual_transform(d, cam_pos, elapsed);
         if d.is_flare
-            && let Ok(bytes) = resolve_sbx_bytes("mflare1.sbx", vfs.provider.as_ref())
-            && let Ok(model) = SbxModel::parse(&bytes)
-            && let Ok(ent) = spawn_sbx_model(
+            && let Some(ent) = cache.spawn(
                 &mut commands,
                 Some(sim_res.arena_root),
                 tf,
-                &model,
+                "mflare1.sbx",
                 ModelLod::All,
-                None,
+                lit,
                 vfs.provider.as_ref(),
-                &mut textures,
                 &mut meshes,
                 &mut materials,
                 &mut images,
@@ -7679,8 +7680,9 @@ pub fn sync_sim_visuals_system(
             Without<HotPotatoVisual>,
         ),
     >,
-    (render_cfg, mut meshes, mut materials, mut images): (
+    (render_cfg, mut vfx_cache, mut meshes, mut materials, mut images): (
         Option<Res<I82RenderConfig>>,
+        Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
         ResMut<Assets<Mesh>>,
         ResMut<Assets<StandardMaterial>>,
         ResMut<Assets<Image>>,
@@ -7929,7 +7931,11 @@ pub fn sync_sim_visuals_system(
     }
 
     if let Some(vfx) = vfx {
-        let mut textures = TextureCache::new();
+        let lit = render_cfg
+            .as_deref()
+            .is_some_and(|c| c.realism.dynamic_lights);
+        let mut fallback_cache = i82_render::model::SbxVfxPrototypeCache::default();
+        let cache = vfx_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
         let mut existing_proj: HashMap<u64, Entity> = HashMap::new();
         for (e, pv, mut tf) in &mut proj_q {
             if let Some(p) = sim.projectiles.iter().find(|p| p.id == pv.projectile_id) {
@@ -7968,22 +7974,33 @@ pub fn sync_sim_visuals_system(
             };
             let mut spawned_sbx = false;
             if let Some(name) = sbx_name
-                && let Ok(bytes) = resolve_sbx_bytes(name, vfs.provider.as_ref())
-                    .or_else(|_| resolve_sbx_bytes("missile1.sbx", vfs.provider.as_ref()))
-                && let Ok(model) = SbxModel::parse(&bytes)
-                && let Ok(ent) = spawn_sbx_model(
-                    &mut commands,
-                    Some(sim_res.arena_root),
-                    tf,
-                    &model,
-                    ModelLod::All,
-                    None,
-                    vfs.provider.as_ref(),
-                    &mut textures,
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                )
+                && let Some(ent) = cache
+                    .spawn(
+                        &mut commands,
+                        Some(sim_res.arena_root),
+                        tf,
+                        name,
+                        ModelLod::All,
+                        lit,
+                        vfs.provider.as_ref(),
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    )
+                    .or_else(|| {
+                        cache.spawn(
+                            &mut commands,
+                            Some(sim_res.arena_root),
+                            tf,
+                            "missile1.sbx",
+                            ModelLod::All,
+                            lit,
+                            vfs.provider.as_ref(),
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                        )
+                    })
             {
                 commands.entity(ent).insert(ProjectileVisual {
                     projectile_id: p.id,
@@ -8043,17 +8060,14 @@ pub fn sync_sim_visuals_system(
                 continue;
             }
             if h.kind == HazardKind::ProximityMine
-                && let Ok(bytes) = resolve_sbx_bytes("mdmine.sbx", vfs.provider.as_ref())
-                && let Ok(model) = SbxModel::parse(&bytes)
-                && let Ok(ent) = spawn_sbx_model(
+                && let Some(ent) = cache.spawn(
                     &mut commands,
                     Some(sim_res.arena_root),
                     Transform::from_translation(h.position + Vec3::Y * 0.14),
-                    &model,
+                    "mdmine.sbx",
                     ModelLod::Lod1,
-                    None,
+                    lit,
                     vfs.provider.as_ref(),
-                    &mut textures,
                     &mut meshes,
                     &mut materials,
                     &mut images,
@@ -9388,10 +9402,12 @@ pub fn sync_dynamic_lights_system(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_sbx_vfx_system(
     mut commands: Commands,
     active_sim: Option<ResMut<ActiveSim>>,
     vfs: Res<ActiveVfs>,
+    mut vfx_cache: Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -9410,9 +9426,9 @@ pub fn spawn_sbx_vfx_system(
     let explosions = std::mem::take(&mut sim_res.pending_sbx_explosions);
     let flashes = std::mem::take(&mut sim_res.pending_muzzle_flashes);
     let extra_props = std::mem::take(&mut sim_res.pending_sbx_props);
-    let mut textures = TextureCache::new();
     let lit = render_cfg.is_some_and(|c| c.realism.dynamic_lights);
-    textures.realism.dynamic_lights = lit;
+    let mut fallback_cache = i82_render::model::SbxVfxPrototypeCache::default();
+    let cache = vfx_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
 
     for (pos, radius) in explosions {
         if lit {
@@ -9424,22 +9440,18 @@ pub fn spawn_sbx_vfx_system(
             ("xblastsph.sbx", 0.36_f32, 0.48_f32),
             ("xfirsph1.sbx", 0.50_f32, 0.42_f32),
         ] {
-            if let Ok(bytes) = resolve_sbx_bytes(model_name, vfs.provider.as_ref())
-                && let Ok(model) = SbxModel::parse(&bytes)
-                && let Ok(ent) = spawn_sbx_model(
-                    &mut commands,
-                    Some(root),
-                    Transform::from_translation(pos).with_scale(Vec3::splat(0.45)),
-                    &model,
-                    ModelLod::All,
-                    None,
-                    vfs.provider.as_ref(),
-                    &mut textures,
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                )
-            {
+            if let Some(ent) = cache.spawn(
+                &mut commands,
+                Some(root),
+                Transform::from_translation(pos).with_scale(Vec3::splat(0.45)),
+                model_name,
+                ModelLod::All,
+                lit,
+                vfs.provider.as_ref(),
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            ) {
                 commands.entity(ent).insert(ExplosionFlash {
                     age: 0.0,
                     max_age,
@@ -9458,22 +9470,18 @@ pub fn spawn_sbx_vfx_system(
             1 => "mfrocket.sbx",
             _ => "mfmachgn.sbx",
         };
-        if let Ok(bytes) = resolve_sbx_bytes(model_name, vfs.provider.as_ref())
-            && let Ok(model) = SbxModel::parse(&bytes)
-            && let Ok(ent) = spawn_sbx_model(
-                &mut commands,
-                Some(root),
-                Transform::from_translation(pos).with_rotation(rot),
-                &model,
-                ModelLod::All,
-                None,
-                vfs.provider.as_ref(),
-                &mut textures,
-                &mut meshes,
-                &mut materials,
-                &mut images,
-            )
-        {
+        if let Some(ent) = cache.spawn(
+            &mut commands,
+            Some(root),
+            Transform::from_translation(pos).with_rotation(rot),
+            model_name,
+            ModelLod::All,
+            lit,
+            vfs.provider.as_ref(),
+            &mut meshes,
+            &mut materials,
+            &mut images,
+        ) {
             commands.entity(ent).insert(ExplosionFlash {
                 age: 0.0,
                 max_age: 0.085,
@@ -9487,22 +9495,18 @@ pub fn spawn_sbx_vfx_system(
     }
 
     for (model_name, pos, max_age, scale) in extra_props {
-        if let Ok(bytes) = resolve_sbx_bytes(model_name, vfs.provider.as_ref())
-            && let Ok(model) = SbxModel::parse(&bytes)
-            && let Ok(ent) = spawn_sbx_model(
-                &mut commands,
-                Some(root),
-                Transform::from_translation(pos),
-                &model,
-                ModelLod::All,
-                None,
-                vfs.provider.as_ref(),
-                &mut textures,
-                &mut meshes,
-                &mut materials,
-                &mut images,
-            )
-        {
+        if let Some(ent) = cache.spawn(
+            &mut commands,
+            Some(root),
+            Transform::from_translation(pos),
+            model_name,
+            ModelLod::All,
+            lit,
+            vfs.provider.as_ref(),
+            &mut meshes,
+            &mut materials,
+            &mut images,
+        ) {
             commands.entity(ent).insert(ExplosionFlash {
                 age: 0.0,
                 max_age,
@@ -10822,7 +10826,12 @@ pub fn step_vfx_and_extras_system(
         ),
     >,
     mut traffic_light_q: Query<
-        (&TrafficLightVisual, &mut PointLight, &GlobalTransform, &mut Visibility),
+        (
+            &TrafficLightVisual,
+            &mut PointLight,
+            &GlobalTransform,
+            &mut Visibility,
+        ),
         (
             Without<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
@@ -10880,7 +10889,11 @@ pub fn step_vfx_and_extras_system(
     let arena_root_opt = active_sim.as_ref().map(|s| s.arena_root);
     // Wave 220: enforce a hard global ParticleVfx cap (160 on WebGL2 wasm32, 480 on Native) so
     // long 12-car firefights on Vegas/t01 never balloon draw calls or exhaust browser memory.
-    let max_particles: usize = if cfg!(target_arch = "wasm32") { 160 } else { 480 };
+    let max_particles: usize = if cfg!(target_arch = "wasm32") {
+        160
+    } else {
+        480
+    };
     let mut live_particles: usize = 0;
     for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_fire_col, maybe_radial, mut maybe_mat) in
         &mut part_q
@@ -12036,10 +12049,14 @@ pub fn process_pending_reload(
     mut clear_color: ResMut<ClearColor>,
     mut audio_bank: Option<ResMut<I82AudioBank>>,
     mut shell_state: Option<ResMut<crate::shell::state::ShellState>>,
+    mut vfx_cache: Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
 ) {
     let Some(next_level) = pending.next_level.take() else {
         return;
     };
+    if let Some(cache) = vfx_cache.as_deref_mut() {
+        cache.clear();
+    }
 
     // M1: preserve MP identity, team, match options, custom VDF, and vehicle across arena reloads/rematches!
     let (
@@ -13011,6 +13028,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         .insert_resource(launch.render_config)
         .insert_resource(PendingSceneReload::default())
         .init_resource::<No2FlameState>()
+        .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, setup_initial_scene)
         .add_systems(
             Update,
@@ -16549,6 +16567,7 @@ mod wasm_entry {
             pending_bail_out_dive: None,
         })
         .init_resource::<No2FlameState>()
+        .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
         .add_systems(
             Update,

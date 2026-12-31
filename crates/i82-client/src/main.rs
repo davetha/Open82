@@ -434,6 +434,7 @@ mod native {
             .insert_resource(launch.render_config.clone())
             .insert_resource(i82_client::PendingSceneReload::default())
             .init_resource::<No2FlameState>()
+            .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
             .add_systems(
                 Update,
                 (

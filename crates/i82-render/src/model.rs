@@ -28,7 +28,7 @@ use crate::{
     VehicleWheelRimMesh,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelLod {
     Lod1,
     Lod2,
@@ -1441,6 +1441,173 @@ impl StaticSbxPrototypeCache {
             spawned += 1;
         }
         spawned
+    }
+}
+
+/// Persistent GPU prototype cache for transient & dynamic VFX/projectile `.sbx` models
+/// (bullets, rockets, missiles, mortars, cannon shells, karpoons, flares, proximity mines,
+/// muzzle flashes, and explosion spheres/clouds). Parses and uploads each `.sbx` model
+/// and its textures ONCE, then spawns every subsequent shot/blast by cloning GPU handles
+/// with `NotShadowCaster` — eliminating the per-shot VRAM/GC leak in heavy combat (Wave 223).
+type VfxSbxKey = (String, ModelLod, bool);
+type VfxSbxParts = Vec<(Handle<Mesh>, Handle<StandardMaterial>)>;
+
+#[derive(Resource, Default)]
+pub struct SbxVfxPrototypeCache {
+    textures: TextureCache,
+    prototypes: std::collections::HashMap<VfxSbxKey, Option<VfxSbxParts>>,
+}
+
+impl SbxVfxPrototypeCache {
+    pub fn clear(&mut self) {
+        self.textures = TextureCache::new();
+        self.prototypes.clear();
+    }
+
+    pub fn cached_prototype_count(&self) -> usize {
+        self.prototypes.values().filter(|v| v.is_some()).count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        &mut self,
+        commands: &mut Commands,
+        parent: Option<Entity>,
+        transform: Transform,
+        model_name: &str,
+        lod: ModelLod,
+        dynamic_lights: bool,
+        vfs: &dyn VfsProvider,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Entity> {
+        let key = (model_name.to_ascii_lowercase(), lod, dynamic_lights);
+        if !self.prototypes.contains_key(&key) {
+            self.textures.realism.dynamic_lights = dynamic_lights;
+            let built = resolve_sbx_bytes(model_name, vfs)
+                .ok()
+                .and_then(|bytes| SbxModel::parse(&bytes).ok())
+                .and_then(|model| {
+                    let mut mat_handles: Vec<Handle<StandardMaterial>> =
+                        Vec::with_capacity(model.materials.len());
+                    for mat in &model.materials {
+                        let is_self_lit = (mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE)) != 0;
+                        let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
+                            self.textures
+                                .load(tex_name, TextureRole::Prop, vfs, images)
+                                .map(|(h, a)| (Some(h), a))
+                                .unwrap_or((None, false))
+                        } else {
+                            (None, false)
+                        };
+                        let diffuse_sum = mat.diffuse[0] + mat.diffuse[1] + mat.diffuse[2];
+                        let base_color = if tex_handle.is_some() && diffuse_sum < 0.05 {
+                            Color::WHITE
+                        } else if diffuse_sum < 0.05 {
+                            Color::srgb(0.6, 0.6, 0.6)
+                        } else {
+                            Color::srgb(
+                                mat.diffuse[0].clamp(0.0, 1.0),
+                                mat.diffuse[1].clamp(0.0, 1.0),
+                                mat.diffuse[2].clamp(0.0, 1.0),
+                            )
+                        };
+                        let alpha_mode = if (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha {
+                            AlphaMode::Mask(0.45)
+                        } else {
+                            AlphaMode::Opaque
+                        };
+                        let double_sided = (mat.flags & MAT_FLAG_TWO_SIDED) != 0;
+                        let mut std_mat = StandardMaterial {
+                            base_color,
+                            base_color_texture: tex_handle,
+                            perceptual_roughness: 1.0,
+                            metallic: 0.0,
+                            reflectance: 0.0,
+                            unlit: is_self_lit,
+                            alpha_mode,
+                            double_sided,
+                            cull_mode: if double_sided {
+                                None
+                            } else {
+                                Some(bevy::render::render_resource::Face::Back)
+                            },
+                            ..default()
+                        };
+                        finish_v5_material(&mut std_mat, &self.textures, false, is_self_lit, mat);
+                        mat_handles.push(materials.add(std_mat));
+                    }
+                    let fallback_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.7, 0.7, 0.7),
+                        perceptual_roughness: 0.8,
+                        ..default()
+                    });
+                    let mut merged_by_mat: BTreeMap<u16, StaticNodeFaces<'_>> = BTreeMap::new();
+                    for (node_idx, node) in model.nodes.iter().enumerate() {
+                        if !should_render_node(&model, node_idx, lod) {
+                            continue;
+                        }
+                        let Some(mesh) = &node.mesh else {
+                            continue;
+                        };
+                        if mesh.faces.is_empty() || mesh.vertices.is_empty() {
+                            continue;
+                        }
+                        let node_world = model.world_transform(node_idx);
+                        let mut by_mat: BTreeMap<u16, Vec<&SbxFace>> = BTreeMap::new();
+                        for face in &mesh.faces {
+                            by_mat.entry(face.material_index).or_default().push(face);
+                        }
+                        for (mat_idx, faces) in by_mat {
+                            merged_by_mat
+                                .entry(mat_idx)
+                                .or_default()
+                                .push((node_world, mesh, faces));
+                        }
+                    }
+                    let mut parts = Vec::with_capacity(merged_by_mat.len());
+                    for (mat_idx, node_faces) in merged_by_mat {
+                        let Some(bufs) = build_merged_static_buffers(&node_faces) else {
+                            continue;
+                        };
+                        let mesh_h = meshes.add(build_bevy_mesh_from_buffers(
+                            bufs.positions,
+                            bufs.normals,
+                            bufs.uvs,
+                            bufs.tangents,
+                            bufs.colors,
+                            false,
+                            false,
+                        ));
+                        let mat_h = mat_handles
+                            .get(mat_idx as usize)
+                            .cloned()
+                            .unwrap_or_else(|| fallback_mat.clone());
+                        parts.push((mesh_h, mat_h));
+                    }
+                    (!parts.is_empty()).then_some(parts)
+                });
+            self.prototypes.insert(key.clone(), built);
+        }
+
+        let parts = self.prototypes.get(&key)?.as_ref()?;
+        let root = match parent {
+            Some(p) => commands
+                .spawn((transform, Visibility::default(), ChildOf(p)))
+                .id(),
+            None => commands.spawn((transform, Visibility::default())).id(),
+        };
+        for (mesh_h, mat_h) in parts {
+            commands.spawn((
+                Mesh3d(mesh_h.clone()),
+                MeshMaterial3d(mat_h.clone()),
+                Transform::IDENTITY,
+                bevy::light::NotShadowCaster,
+                ChildOf(root),
+            ));
+        }
+        Some(root)
     }
 }
 
@@ -6084,5 +6251,86 @@ mod tests {
             "Retail vehicle & paint rendering audit anomalies:\n{}",
             anomalies.join("\n")
         );
+    }
+
+    #[test]
+    fn wave223_vfx_prototype_cache_reuses_gpu_meshes_materials_and_textures() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let mut cache = SbxVfxPrototypeCache::default();
+
+        let models = [
+            ("mbullet3.sbx", ModelLod::All),
+            ("missile1.sbx", ModelLod::All),
+            ("mfmachgn.sbx", ModelLod::All),
+            ("exbd_fbl.sbx", ModelLod::All),
+            ("mflare1.sbx", ModelLod::All),
+            ("mdmine.sbx", ModelLod::Lod1),
+        ];
+
+        // First wave warms the cache.
+        for &(name, lod) in &models {
+            let mut cmds = world.commands();
+            let ent = cache.spawn(
+                &mut cmds,
+                None,
+                Transform::IDENTITY,
+                name,
+                lod,
+                false,
+                &vfs,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+            assert!(ent.is_some(), "expected {name} to spawn from retail VFS");
+        }
+        world.flush();
+        let meshes_after_first = meshes.len();
+        let mats_after_first = materials.len();
+        let imgs_after_first = images.len();
+
+        // Spawning 50 more shots/blasts/flares/mines must allocate ZERO new GPU assets.
+        for i in 0..50 {
+            let (name, lod) = models[i % models.len()];
+            let mut cmds = world.commands();
+            let ent = cache.spawn(
+                &mut cmds,
+                None,
+                Transform::from_xyz(i as f32, 0.0, 0.0),
+                name,
+                lod,
+                false,
+                &vfs,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+            assert!(ent.is_some());
+        }
+        world.flush();
+        assert_eq!(
+            meshes.len(),
+            meshes_after_first,
+            "VFX cache leaked GPU meshes"
+        );
+        assert_eq!(
+            materials.len(),
+            mats_after_first,
+            "VFX cache leaked GPU materials"
+        );
+        assert_eq!(
+            images.len(),
+            imgs_after_first,
+            "VFX cache leaked GPU images"
+        );
+        assert_eq!(cache.cached_prototype_count(), models.len());
     }
 }

@@ -1083,55 +1083,64 @@ pub(crate) fn spawn_terrain_with_baker(
         tz += chunk_tiles;
     }
 
+    let mut road_mat_cache: std::collections::HashMap<String, (Handle<StandardMaterial>, bool)> =
+        std::collections::HashMap::new();
     for road in &msa.roads {
         let Some(mut road_mesh) = build_road_mesh(road, mrm) else {
             continue;
         };
-        let finish = if textured_relief {
-            GroundFinish::from_texture(&road.filename, true)
+        let road_key = road.filename.to_ascii_lowercase();
+        let (mat, flip) = if let Some(cached) = road_mat_cache.get(&road_key) {
+            cached.clone()
         } else {
-            GroundFinish {
-                roughness: 1.0,
-                reflectance: 0.0,
-                relief: 0.0,
-            }
-        };
-        let role = if textures.world_filtering() {
-            TextureRole::Road
-        } else {
-            TextureRole::Terrain
-        };
-        let road_tex = textures
-            .load(&road.filename, role, vfs, images)
-            .map(|(h, _)| h);
-        let road_normal =
-            textures.load_normal_map(&road.filename, role, finish.relief, vfs, images);
-        let mut mat = StandardMaterial {
-            base_color: if road_tex.is_some() {
-                Color::WHITE
+            let finish = if textured_relief {
+                GroundFinish::from_texture(&road.filename, true)
             } else {
-                Color::srgb(0.24, 0.24, 0.26)
-            },
-            base_color_texture: road_tex,
-            normal_map_texture: road_normal,
-            perceptual_roughness: finish.roughness,
-            reflectance: finish.reflectance,
-            metallic: 0.0,
-            ..default()
+                GroundFinish {
+                    roughness: 1.0,
+                    reflectance: 0.0,
+                    relief: 0.0,
+                }
+            };
+            let role = if textures.world_filtering() {
+                TextureRole::Road
+            } else {
+                TextureRole::Terrain
+            };
+            let road_tex = textures
+                .load(&road.filename, role, vfs, images)
+                .map(|(h, _)| h);
+            let road_normal =
+                textures.load_normal_map(&road.filename, role, finish.relief, vfs, images);
+            let mut mat = StandardMaterial {
+                base_color: if road_tex.is_some() {
+                    Color::WHITE
+                } else {
+                    Color::srgb(0.24, 0.24, 0.26)
+                },
+                base_color_texture: road_tex,
+                normal_map_texture: road_normal,
+                perceptual_roughness: finish.roughness,
+                reflectance: finish.reflectance,
+                metallic: 0.0,
+                ..default()
+            };
+            let flip = textures
+                .load_surface_maps(
+                    &road.filename,
+                    role,
+                    SurfaceClass::from_ground(&road.filename, true),
+                    vfs,
+                    images,
+                )
+                .is_some_and(|maps| maps.apply(&mut mat));
+            let entry = (materials.add(mat), flip);
+            road_mat_cache.insert(road_key, entry.clone());
+            entry
         };
-        if textures
-            .load_surface_maps(
-                &road.filename,
-                role,
-                SurfaceClass::from_ground(&road.filename, true),
-                vfs,
-                images,
-            )
-            .is_some_and(|maps| maps.apply(&mut mat))
-        {
+        if flip {
             flip_tangent_handedness(&mut road_mesh);
         }
-        let mat = materials.add(mat);
         let mut road_ent = commands.spawn((
             Mesh3d(meshes.add(road_mesh)),
             MeshMaterial3d(mat),

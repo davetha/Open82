@@ -91,7 +91,7 @@ impl Default for I82RenderConfig {
             // Retail R7: Classic 1999 uses each arena's authentic Fog_Min/Max/Clipping_Plane by default.
             authentic_1999_fog: true,
             show_markers: false,
-            terrain_chunk_tiles: 16,
+            terrain_chunk_tiles: 32,
             spawn_static_vehicles: true,
             texture_upscale_2x: false,
             anisotropic_filtering: false,

@@ -1493,7 +1493,7 @@ mod tests {
                 assert_eq!(mat.alpha_mode, AlphaMode::Opaque);
                 assert!((0.001..=0.02).contains(&mat.parallax_depth_scale));
             }
-            assert!(relief > 50, "{level}: only {relief} relief meshes");
+            assert!(relief > 20, "{level}: only {relief} relief meshes");
         }
     }
 
