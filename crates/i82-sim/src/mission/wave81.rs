@@ -87,6 +87,7 @@ fn wave81_two_anchors() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave81_t17_borrowed() {
     use super::{
         wave67::{actor, shot},

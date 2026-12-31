@@ -19,6 +19,7 @@ pub(super) fn disable_survivor(car: &mut VehicleState) {
 // Supply slug contacts, leaving death events, counts, the survivor
 // selection and both teleports to the unmodified startup threads.
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave68_t11_interrogation() {
     let Some(mut sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
         return;
@@ -125,6 +126,7 @@ fn wave68_t11_interrogation() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave68_t11_parked_van_approach() {
     let Some(sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
         return;

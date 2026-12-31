@@ -2,6 +2,7 @@ use super::*;
 use crate::tests::load_test_session_mode;
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave142_roster() {
     let mut out = Vec::new();
     for (level, n, first, file) in [
@@ -51,6 +52,7 @@ fn wave142_roster() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave142_ticker() {
     let Some(mut sim) = load_test_session_mode("m02", GameMode::KillFest, false) else {
         return;
@@ -91,6 +93,7 @@ fn wave142_ticker() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave142_salvage() {
     let Some(mut sim) = load_test_session_mode("t17", GameMode::Scored, true) else {
         return;
@@ -129,6 +132,7 @@ fn wave142_salvage() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave142_paint() {
     let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
         return;

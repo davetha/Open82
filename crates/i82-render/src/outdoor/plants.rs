@@ -798,6 +798,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn nothing_grows_on_roads_and_nothing_stands_taller_than_a_car_can_hide() {
         for level in ["m10", "t11", "t06", "m13"] {
             let Some((msa, field)) = field(level) else {
@@ -837,6 +838,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn the_same_place_always_grows_the_same_things() {
         let (Some((_, a)), Some((_, b))) = (field("m10"), field("m10")) else {
             return;
@@ -849,6 +851,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn city_paving_stays_bare() {
         let Some((_, field)) = field("t25") else {
             return;

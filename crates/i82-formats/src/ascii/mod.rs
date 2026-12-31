@@ -6,22 +6,22 @@ pub mod stf;
 pub mod vdf;
 pub mod wdf;
 
-pub use cdf::{parse_cdf, BBoxOffsets, ChassisData, ChassisDef, PaintOption};
-pub use common::{decode_i82_text, EntityData};
+pub use cdf::{BBoxOffsets, ChassisData, ChassisDef, PaintOption, parse_cdf};
+pub use common::{EntityData, decode_i82_text};
 pub use def::{
-    parse_carlist, parse_chassis_grid, parse_dlevel_cfg, parse_map_radar, parse_netgame_cfg,
-    parse_paint_chart, parse_simtext, parse_subtitle_txt, CarListDef, ChassisGridDef, DLevelCfg,
-    DifficultyScale, GridSpace, MapRadarDef, NetGameCfg, PaintChart, PaintChartEntry, SimTextTable,
-    SubtitleTable, UpgradeTier,
+    CarListDef, ChassisGridDef, DLevelCfg, DifficultyScale, GridSpace, MapRadarDef, NetGameCfg,
+    PaintChart, PaintChartEntry, SimTextTable, SubtitleTable, UpgradeTier, parse_carlist,
+    parse_chassis_grid, parse_dlevel_cfg, parse_map_radar, parse_netgame_cfg, parse_paint_chart,
+    parse_simtext, parse_subtitle_txt,
 };
 pub use msa::{
-    parse_msa, EnvSound, FogConfig, LightConfig, LightObject, MapWeaponRestrictions, MsaLevel,
+    EnvSound, FogConfig, LightConfig, LightObject, MapWeaponRestrictions, MsaLevel,
     ObjectPlacement, PathDef, RoadDef, RoadSegment, SkyConfig, StickySound, SurfaceDef, WaterFile,
-    WeatherKind, WorldData,
+    WeatherKind, WorldData, parse_msa,
 };
-pub use stf::{parse_stf, ObjectClass, ObjectDef, PedestrianData};
-pub use vdf::{parse_vdf, MountedItem, VehicleDef, VehicleObjectKind};
-pub use wdf::{parse_wdf, WeaponDef};
+pub use stf::{ObjectClass, ObjectDef, PedestrianData, parse_stf};
+pub use vdf::{MountedItem, VehicleDef, VehicleObjectKind, parse_vdf};
+pub use wdf::{WeaponDef, parse_wdf};
 
 #[cfg(test)]
 mod tests {
@@ -83,6 +83,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_shipped_msa_files() {
         let entries = read_zfs_entries(&game_data_dir().join("i82.zfs"));
         let files = entries_with_ext(&entries, "msa");
@@ -145,10 +146,11 @@ mod tests {
         assert_eq!(m05.world.mission_description, "Vegas, Baby");
 
         let t05 = t05.expect("t05.msa present");
-        assert!(t05
-            .objects
-            .iter()
-            .any(|o| o.extra_fields.iter().any(|(k, _)| k == "Sticky_Sound")));
+        assert!(
+            t05.objects
+                .iter()
+                .any(|o| o.extra_fields.iter().any(|(k, _)| k == "Sticky_Sound"))
+        );
         let t05_sticky: Vec<StickySound> =
             t05.objects.iter().flat_map(|o| o.sticky_sounds()).collect();
         assert_eq!(t05_sticky.len(), 1);
@@ -159,6 +161,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_shipped_cdf_files() {
         let entries = read_zfs_entries(&game_data_dir().join("i82.zfs"));
         let files = entries_with_ext(&entries, "cdf");
@@ -226,6 +229,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_shipped_vdf_files() {
         let entries = read_zfs_entries(&game_data_dir().join("i82.zfs"));
         let zfs_vdfs = entries_with_ext(&entries, "vdf");
@@ -297,6 +301,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_shipped_wdf_files() {
         let entries = read_zfs_entries(&game_data_dir().join("i82.zfs"));
         let files = entries_with_ext(&entries, "wdf");
@@ -340,6 +345,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_shipped_stf_files() {
         let entries = read_zfs_entries(&game_data_dir().join("i82.zfs"));
         let files = entries_with_ext(&entries, "stf");
@@ -388,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_shipped_def_map_simtext_paint_netgame() {
         let gdir = game_data_dir();
         let entries = read_zfs_entries(&gdir.join("i82.zfs"));

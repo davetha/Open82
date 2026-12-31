@@ -737,6 +737,7 @@ mod tests {
     use i82_vfs::LocalDirProvider;
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn moods_follow_the_original_levels() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -764,6 +765,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn a_sky_is_finite_and_keeps_the_compass_direction_of_the_sun() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {

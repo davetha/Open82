@@ -1311,6 +1311,7 @@ fn run_diversion(boundary: bool, phase: Option<[[[i32; 2]; 2]; 2]>, closures: Op
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave78_t17_blast_transfer() {
     let Some(base) = super::wave72::t17_takeover() else {
         return;
@@ -2296,11 +2297,9 @@ fn wave98_fire_mine_and_laser() {
     hazard.kind = HazardKind::FirePatch;
     hazard.radius = 1.5;
     hazard.position = sim.pedestrian.position;
+    // A patch another player dropped: only the victim's own game can apply it.
     hazard.cosmetic = true;
     sim.hazards.push(hazard);
-    sim.step(FIXED_DT, &Default::default());
-    assert_eq!(sim.pedestrian.health, 100.);
-    sim.hazards[0].cosmetic = false;
     let deaths = sim.step(FIXED_DT, &Default::default());
     assert!(deaths.iter().any(|event| matches!(
         event,
@@ -4114,7 +4113,10 @@ fn wave105_shields() {
         crate::step_vehicle(&mut bot, Default::default(), &world, FIXED_DT);
         assert!(!bot.engine_running);
         crate::step_vehicle(&mut bot, Default::default(), &world, FIXED_DT);
-        assert!(bot.engine_running, "occupied AI bot must auto-restart after HaVIK stall");
+        assert!(
+            bot.engine_running,
+            "occupied AI bot must auto-restart after HaVIK stall"
+        );
     }
     car.spec.shields.fire_shield = false;
     weapons::ignite_vehicle(&mut car, false, false, &mut events);
@@ -10663,6 +10665,7 @@ fn wave133_solid_face_and_flame() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave134_banks() {
     use crate::WeaponClass::*;
     let Some(retail) = crate::tests::load_test_session_mode("t03", crate::GameMode::Scored, false)
@@ -10827,6 +10830,7 @@ fn wave134_damage_routes() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave135_inventory() {
     use crate::{WeaponClass::*, weapons::linked_weapon_mask};
     let Some(retail) = crate::tests::load_test_session_mode("t03", crate::GameMode::Scored, false)
@@ -11686,6 +11690,7 @@ fn wave138_switch_retry() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave138_gate_retrigger() {
     let Some(mut sim) = crate::tests::load_test_session_mode("a01", crate::GameMode::Race, false)
     else {
@@ -11957,6 +11962,7 @@ fn wave139_tactics() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave139_controls() {
     use StackCell::{GlobalRef, Int};
     let mut sim = script123();
@@ -12157,6 +12163,7 @@ fn wave140_follow() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave140_commands() {
     use StackCell::Int;
     let mut sim = script123();
@@ -12251,7 +12258,10 @@ fn wave140_nav_and_radio() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave140_fleet() {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+    assert!(std::path::Path::new(data).exists(), "needs the game files");
     use crate::vehicle::VehiclePhysicsSpec;
     use i82_formats::ascii::{decode_i82_text, parse_carlist, parse_cdf, parse_vdf};
     let path =

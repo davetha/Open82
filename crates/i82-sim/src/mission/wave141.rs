@@ -74,6 +74,7 @@ fn wave141_regen() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave141_bunker() {
     let Some(mut trip) = load_test_session_mode("t14", GameMode::KillFest, true) else {
         return;
@@ -199,6 +200,7 @@ fn wave141_fleet_edges() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave141_messages() {
     let Some(mut sim) = load_test_session_mode("t14", GameMode::KillFest, true) else {
         return;
@@ -258,6 +260,7 @@ fn wave141_messages() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave141_objectives() {
     let Some(sim) = load_test_session_mode("m02", GameMode::CaptureTheTrout, false) else {
         return;

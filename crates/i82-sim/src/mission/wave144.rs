@@ -127,6 +127,7 @@ fn wave144_ricochet() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave144_clown_town() {
     let Some(sim) = load_test_session_mode("m06", GameMode::KillFest, true) else {
         return;

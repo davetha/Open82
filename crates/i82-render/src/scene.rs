@@ -960,6 +960,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn retail_rt_bake_and_headless_spawn_are_deterministic() {
         use bevy::mesh::VertexAttributeValues;
         use std::time::Instant;
@@ -1092,6 +1093,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn enhanced_lighting_alone_matches_horizon_and_preserves_black_tunnels() {
         use crate::sky::UndergroundLightingConfig;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -1166,6 +1168,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn mortar_rigs_attach_to_their_slots_and_reload_once() {
         use crate::model::{sample_sbx_clip_clamped, spawn_vehicle_with_opts};
         use crate::{SbxAnimatedNode, VehicleMortar};
@@ -1222,6 +1225,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn spawn_arena_m10_and_m01_headless() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -1294,6 +1298,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn spawn_arena_m05_tags_traffic_lights_and_m02_tints_four_ctf_bases() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -1528,6 +1533,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn photoreal_layers_stay_out_of_classic_and_reach_retail_arenas() {
         use bevy::pbr::FogFalloff;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -1584,6 +1590,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave221_vegas_static_prop_cache_deduplicates_meshes_materials_and_lightmaps() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {

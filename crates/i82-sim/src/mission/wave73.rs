@@ -2,6 +2,7 @@ use super::*;
 use crate::{FIXED_DT, PlayerCommand, modes::GameMode, tests::load_test_session_mode};
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave73_race_start() {
     for level in ["a01", "a02"] {
         let Some(mut race) = load_test_session_mode(level, GameMode::Race, true) else {
@@ -36,6 +37,7 @@ fn wave73_race_start() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave73_t09_staggered() {
     staggered(false);
 }
@@ -427,6 +429,7 @@ pub(super) fn command(sim: &mut crate::SimSession, builtin: &str, args: &[i32]) 
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave73_t17_displaced_driver() {
     use super::wave67::{actor, shot};
     let Some(mut sim) = super::wave72::t17_takeover() else {

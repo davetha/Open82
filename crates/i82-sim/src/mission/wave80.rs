@@ -104,6 +104,7 @@ fn wave80_two_anchors() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave80_t17_separate_attackers() {
     use super::{
         wave67::{actor, shot},

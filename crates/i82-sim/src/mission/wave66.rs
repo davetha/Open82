@@ -1,9 +1,9 @@
 use super::wave64::parked_session;
 use super::*;
-use crate::world::{make_mesh_collider, GateInstance, MeshTri, SolidBoxCollider};
+use crate::world::{GateInstance, MeshTri, SolidBoxCollider, make_mesh_collider};
 use crate::{
-    modes::GameMode, step_vehicle, tests::load_test_session_mode, PlayerCommand, SimSession,
-    VehicleInput, FIXED_DT,
+    FIXED_DT, PlayerCommand, SimSession, VehicleInput, modes::GameMode, step_vehicle,
+    tests::load_test_session_mode,
 };
 
 fn interact(sim: &mut SimSession) {
@@ -24,6 +24,7 @@ fn interact(sim: &mut SimSession) {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave66_continuous_parked_starts() {
     for level in ["t04", "t17", "t25"] {
         let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
@@ -100,6 +101,7 @@ fn wave66_continuous_parked_starts() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave66_t11_replacement_walk_from_front() {
     let Some(mut sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
         return;
@@ -198,6 +200,7 @@ pub(crate) fn wall(p: Vec3, x: f32, z: f32) -> SolidBoxCollider {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave66_banked_deck_obstructed_exit_and_reentry() {
     check_banked_deck(parked_session());
     if let Some(sim) = load_test_session_mode("t25", GameMode::KillFest, true) {
@@ -330,10 +333,11 @@ fn wave66_half_cell_gap_and_deep_pocket() {
         let mut crossed = false;
         for _ in 0..720 {
             ped.walk_to(goal, &sim.world, FIXED_DT);
-            assert!(sim
-                .world
-                .resolve_horizontal_collision(ped.position, 0.54, 0.85)
-                .is_none());
+            assert!(
+                sim.world
+                    .resolve_horizontal_collision(ped.position, 0.54, 0.85)
+                    .is_none()
+            );
             if (ped.position.z - start.z - 6.).abs() < 0.05 {
                 assert!(
                     (ped.position.x - start.x - x).abs() < 0.06,
@@ -534,8 +538,8 @@ fn wave66_irregular_prop_blast_and_late_join() {
 
 #[test]
 fn wave66_camera_interruption_skip_and_early_reveal() {
-    use i82_formats::slc::{SlcInstruction, SlcThreadInit};
     use SlcOpcode::*;
+    use i82_formats::slc::{SlcInstruction, SlcThreadInit};
     for skip in [false, true] {
         let mut sim = parked_session();
         let script = SlcScript {
@@ -618,11 +622,12 @@ fn wave66_camera_interruption_skip_and_early_reveal() {
             cmd.vehicle.brake = 1.;
             sim.step(FIXED_DT, &cmd);
         } else {
-            assert!(sim
-                .mission_runtime
-                .as_mut()
-                .unwrap()
-                .complete_camera_transition(second));
+            assert!(
+                sim.mission_runtime
+                    .as_mut()
+                    .unwrap()
+                    .complete_camera_transition(second)
+            );
             tick(&mut sim);
         }
         let rt = sim.mission_runtime.as_mut().unwrap();
@@ -633,6 +638,7 @@ fn wave66_camera_interruption_skip_and_early_reveal() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave66_retail_bridge_surface_splash() {
     let Some(mut sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
         return;

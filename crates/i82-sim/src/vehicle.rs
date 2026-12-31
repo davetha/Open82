@@ -4758,11 +4758,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave82_braking_seam() {
         braking_seam(0.);
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave83_diagonal_braking_seam() {
         braking_seam(0.36);
         braking_seam(-0.36);
@@ -4839,11 +4841,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave87_airborne_right_front_audio() {
         crest_audio(false);
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave88_oil_slick_crest_audio() {
         crest_audio(true);
     }
@@ -5350,6 +5354,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave90_oil_audio_transition() {
         let Some((world, origin)) = aligned_material_ramp(false, "tOL_test.bmp") else {
             return;
@@ -5404,6 +5409,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave89_mapped_oil_at_right_front() {
         let Some((world, origin)) = aligned_material_ramp(false, "tOL_test.bmp") else {
             return;
@@ -5562,6 +5568,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave86_both_rears_rebound_at_seam() {
         for (swap, speed, crossing) in [(false, 36., 8), (true, 40., 7)] {
             let Some((world, origin)) = aligned_ramp(swap) else {
@@ -5648,11 +5655,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave84_downhill_braking_seam() {
         downhill_braking_seam(false);
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave85_mirrored_downhill_braking_seam() {
         downhill_braking_seam(true);
     }
@@ -5971,6 +5980,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave81_ramp_seam() {
         let Some(world) = split_ramp(false, "tAS_test.bmp") else {
             return;
@@ -6042,6 +6052,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave80_ramp_wheel_material() {
         let trial = |id: &str, mu, rr, audio| {
             let world = ramp_world(|terrain| {
@@ -6640,6 +6651,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave196_all_33_retail_vehicles_drive_steer_and_stay_upright() {
         use i82_vfs::VfsProvider;
         let game_dir =

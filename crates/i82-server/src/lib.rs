@@ -1429,6 +1429,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn real_game_health_and_arena_list() {
         let Some(state) = real_game() else {
             return;
@@ -1482,7 +1483,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn real_game_index_json_matches_vfs_index() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let Some(state) = real_game() else {
             return;
         };
@@ -1499,6 +1503,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn real_game_server_index_provider_reads_assets() {
         let Some(state) = real_game() else {
             return;
@@ -1564,6 +1569,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn real_game_static_dir_provider_reads_through_partial_content() {
         let Some(state) = real_game() else {
             return;
@@ -1670,6 +1676,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn real_game_serves_spointr0_cursor_png() {
         let Some(state) = real_game() else {
             return;
@@ -1698,6 +1705,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn wave66_vo_endpoint_serves_data_vo_and_wav_zfs_mission_sfx() {
         let Some(state) = real_game() else {
             return;
@@ -1729,6 +1737,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave78_retail_igames_cfg_binary_presets_match_exact_disc_fields() {
         let Some(state) = real_game() else {
             return;
@@ -1759,6 +1768,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave83_garage_exposes_all_64_retail_paint_dir_custom_skins() {
         let Some(state) = real_game() else {
             return;
@@ -1787,6 +1797,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     async fn wave102_retail_loading_screen_assets_serve_exact_dimensions() {
         let Some(state) = real_game() else {
             return;

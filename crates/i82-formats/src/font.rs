@@ -117,7 +117,10 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parses_retail_font_met_with_dll_fixups() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82/font.met");
         if !path.is_file() {
             return;

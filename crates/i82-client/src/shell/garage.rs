@@ -1078,6 +1078,8 @@ pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -
             }
             "no_missiles"
                 if low_id.contains("mis")
+                    || low_name.contains("rocket")
+                    || low_name.contains("mortar")
                     || low_name.contains("missile")
                     || low_name.contains("aim-nein")
                     || low_name.contains("dr. radar") =>
@@ -1457,7 +1459,10 @@ mod tests {
     /// Every shipped part mounts on some vehicle, and wherever it fits, a click on any square it
     /// would cover mounts it.
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn every_shipped_part_can_be_mounted_by_clicking_a_square_it_covers() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
             return;

@@ -45,6 +45,7 @@ pub(super) fn actor(sim: &SimSession, name: &str) -> usize {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave67_t11_single_frame_skip_starts_convoy() {
     let Some(mut sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
         return;
@@ -62,6 +63,7 @@ fn wave67_t11_single_frame_skip_starts_convoy() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave67_t11_chip_ejection_and_replacement_from_startup() {
     let Some(mut sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
         return;
@@ -218,6 +220,7 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave67_t17_interrupted_intro_handoff_and_finale() {
     for skip in [false, true] {
         let Some(mut sim) = load_test_session_mode("t17", GameMode::KillFest, true) else {
@@ -386,6 +389,7 @@ fn wave67_overlapping_span_salvo() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave67_retail_bridge_salvo() {
     let Some(mut sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
         return;
@@ -433,6 +437,7 @@ fn wave67_retail_bridge_salvo() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave67_heavy_brakes() {
     use i82_formats::ascii::SurfaceDef;
     let Some(retail) = load_test_session_mode("m03", GameMode::KillFest, false) else {
@@ -588,6 +593,7 @@ fn wave67_moving_goal_around_wall() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave67_dense_map_search_profile() {
     for level in ["m05", "m03", "t14"] {
         let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, false) else {

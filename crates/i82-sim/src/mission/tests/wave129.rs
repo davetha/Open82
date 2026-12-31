@@ -234,6 +234,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_training_laps() {
     run(
         "a01",
@@ -244,6 +245,7 @@ fn wave129_training_laps() {
     )
 }
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_training_racers() {
     run(
         "a02",
@@ -254,6 +256,7 @@ fn wave129_training_racers() {
     )
 }
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t05_escape() {
     run(
         "t05",
@@ -276,14 +279,17 @@ fn wave129_t05_escape() {
     )
 }
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t08_timeout() {
     run("t08", &[&[1], &[]], 21011, 21251, false)
 }
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t21_lars() {
     run("t21", &[&[1], &[1, 2], &[]], 601, 1082, false)
 }
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t25_fall() {
     run("t25", &[&[1], &[]], 462, 703, false)
 }

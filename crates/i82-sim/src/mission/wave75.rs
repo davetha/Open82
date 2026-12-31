@@ -469,6 +469,7 @@ pub(super) fn score(sim: &SimSession, i: usize) -> (i32, u32, i32) {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave75_successive_drivers() {
     let Some(mut sim) = super::wave72::t17_takeover() else {
         return;
@@ -543,6 +544,7 @@ fn wave75_successive_drivers() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave75_delayed_splash() {
     let Some(mut sim) = super::wave72::t17_takeover() else {
         return;

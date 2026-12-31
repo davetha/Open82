@@ -127,6 +127,7 @@ fn wave79_bunker_chain() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave79_t17_shared_victim() {
     let Some(mut sim) = super::wave72::t17_takeover() else {
         return;

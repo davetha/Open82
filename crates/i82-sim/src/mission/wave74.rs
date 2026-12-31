@@ -2,6 +2,7 @@ use super::*;
 use crate::{FIXED_DT, PlayerCommand};
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave74_t09_reverse_wave75_depth() {
     super::wave73::staggered(true);
 }
@@ -245,6 +246,7 @@ fn probe(
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave74_delayed_takeover() {
     use super::{wave67::actor, wave73::command};
     let Some(mut sim) = super::wave72::t17_takeover() else {

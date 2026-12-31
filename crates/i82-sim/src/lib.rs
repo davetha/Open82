@@ -894,6 +894,14 @@ impl SimSession {
         // Tape 1 names a specific VDF for USERcar instead of user.vdf.
         let parked_vdf = parked
             .map(|i| msa.objects[i].file.as_str())
+            // t01 names the starting car (usercar.vdf) in User_Header itself.
+            .or(msa
+                .user
+                .as_ref()
+                .filter(|user| {
+                    mission_runtime.is_some() && user.file.to_ascii_lowercase().ends_with(".vdf")
+                })
+                .map(|user| user.file.as_str()))
             .filter(|file| !file.eq_ignore_ascii_case("user.vdf"));
         let player_vdf_name = player_vdf_override.or(parked_vdf).unwrap_or("litstock.vdf");
         let (mut p_spec, mut p_wpns, mut p_specs, mut p_contact) = load_session_vehicle(
@@ -5162,8 +5170,9 @@ impl SimSession {
         // Solo FFA uses team zero for all drivers, including opponents.
         let solo_ffa =
             love && self.mission_runtime.is_none() && team == 0 && self.match_team_count <= 1;
+        // Without teams the original puts every player on team 1, where all are enemies (0x100b6f50).
         let friendly =
-            |v: &VehicleState| !solo_ffa && (v.team == 0 || (!free_for_all && v.team == team));
+            |v: &VehicleState| !solo_ffa && !free_for_all && (v.team == 0 || v.team == team);
         let matches = |v: &VehicleState| friendly_only.is_none_or(|side| friendly(v) == side);
         let current = self.target_lock.targeted_vehicle_id;
         let same_side = targets.clone().any(|v| Some(v.id) == current && matches(v));
@@ -6300,6 +6309,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave104_t17_driver_cash() {
         let Some(mut sim) = load_test_session_mode("t17", GameMode::Scored, true) else {
             return;
@@ -6317,6 +6327,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave80_golf_party_scores() {
         let Some(mut sim) = load_test_session_mode("m02", GameMode::KillFest, true) else {
             return;
@@ -6414,6 +6425,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave79_arena_rosters() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6596,6 +6608,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn vehicle_accelerates_steers_handbrakes_and_stays_grounded_on_m10() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -6636,6 +6649,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn weapons_fire_damage_and_destroy_target_vehicle() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -6665,6 +6679,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn pedestrian_exit_walk_and_reenter_vehicle() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -6699,6 +6714,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn capture_the_trout_pickup_and_score_cycle() {
         let Some(mut sim) = load_test_session_mode("m10", GameMode::CaptureTheTrout, false) else {
             return;
@@ -6736,6 +6752,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn hot_potato_handoff_and_detonation() {
         let Some(mut sim) = load_test_session_mode("m10", GameMode::HotPotato, false) else {
             return;
@@ -6764,6 +6781,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn loads_all_42_weapons_into_catalog() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6779,6 +6797,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn m01_tarmac_is_not_blocked_and_hangars_use_mesh_collision() {
         let Some(sim) = load_test_session("m01") else {
             return;
@@ -6799,6 +6818,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn remote_peer_vehicle_swap_and_respawn_clears_destroyed_hulk() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -6839,6 +6859,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn m03_mall_glass_windows_are_smashable_breakables() {
         let Some(mut sim) = load_test_session("m03") else {
             return;
@@ -6862,6 +6883,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn vehicle_specs_differ_by_chassis_sbx_and_drag() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6892,6 +6914,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn benchmark_five_iconic_vehicles_against_1999_physics_expectations() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -7057,6 +7080,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn audit_all_33_retail_vehicles_drive_and_corner_cleanly() {
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {
@@ -7172,6 +7196,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn audit_all_15_mp_arenas_spawn_and_simulate_cleanly() {
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {
@@ -7233,6 +7258,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave21_fixed_roof_gun_and_special_cooldowns_and_mine_expiry() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -7323,6 +7349,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave21_mp_wire_id_translation_cosmetic_no_double_damage_and_status_effects() {
         let Some(mut client) = load_test_session("m10") else {
             return;
@@ -7402,6 +7429,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave23_dll_lock_on_lars_missiles_and_succler() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -7498,6 +7526,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave24_dll_shields_drop_missiles_and_potato_spin_and_ctt_saves() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -7606,6 +7635,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave26_mp_no_phantom_remote_mines_respawn_resets_hp_and_non_host_kill_scored() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -7683,6 +7713,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave27_handgun_mp_damage_no_remote_carjack_and_ped_regen() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -7848,6 +7879,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave91_rollback_idle_floor_and_tire_loops() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -7992,6 +8024,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave91_peer_and_bot_reconnect_generations() {
         let (_, vfs, custom) = remote_vdf_fixture();
         let peers = [100, 102, 103];
@@ -8134,6 +8167,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave90_interleaved_migration_and_arena_generations() {
         let (_, vfs, custom) = remote_vdf_fixture();
         let bots = [FIRST_BOT_ID, FIRST_BOT_ID + 1];
@@ -8484,6 +8518,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave28_remote_visuals_and_cockpit_eye_alignment() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -8562,6 +8597,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave29_bots_rear_guns_laser_recharge_and_retail_race_checkpoints() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -8750,6 +8786,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave30_zero_engine_braking_and_kill_condition_limit() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -8794,6 +8831,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave31_collision_20mps_shield_flash_and_mp_mode_preservation() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -8927,6 +8965,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave32_transmission_caps_switches_parked_cars_and_headshot_curve() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -9114,6 +9153,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave33_skid_latch_slope_landing_laser_beam_and_ai_controls() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -9310,6 +9350,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave34_fire_oil_droppers_blasts_death_chain_and_audio() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -9565,6 +9606,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave35_magma_surge_firex_delay_decoy_detonate_and_team_killfest() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -9729,6 +9771,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave36_mp_single_death_count_hazard_parity_and_ffa_team_zero() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -9863,6 +9906,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave37_m12_ctf_team_spawns_ped_combat_45_and_weapons() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -10021,6 +10065,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave38_sbx_weapon_hardpoint_muzzles_match_chassis_length() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -10068,6 +10113,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave39_pair_overlap_escalation_imported_wheels_and_low_hp_fallback() {
         // P2: pass two adds 2.9 m/s to each body in opposite directions.
         let spec = VehiclePhysicsSpec::fallback_muscle();
@@ -10159,6 +10205,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave40_remote_no2_rising_edge_full_5s_boost() {
         let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
             return;
@@ -10204,6 +10251,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave42_occupied_car_mode_parity_disconnect_and_race_victory() {
         // 1. Hot Potato ignores unoccupied parked cars on collision handoff & round-robin
         let Some(mut hp_sim) = load_test_session_mode("m02", GameMode::HotPotato, true) else {
@@ -10352,6 +10400,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave51_glancing_contact_across_flush_wall_panels() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -10380,6 +10429,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave51_mortar_arc_swept_impact_and_fuse() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -10625,6 +10675,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave51_all_arenas_regen_pads_driveable_and_replace() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -10772,6 +10823,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave51_regen_remote_pose_and_pedestrian_height() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -10809,6 +10861,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave51_regen_handbrake_holds_and_contact_requires_reentry() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -10859,6 +10912,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave45_regen_pad_and_jump_ramp_physics() {
         let Some(m10) = load_test_session_mode("m10", GameMode::KillFest, false) else {
             return;
@@ -11056,6 +11110,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave46_is_flipped_overlap_and_special_damage() {
         let spec = VehiclePhysicsSpec::fallback_muscle();
 
@@ -11223,6 +11278,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave46_open_gate_drive_through_and_solid_side_ramps() {
         // 1. a01.msa has aaedrjp1 (driveable jump-ramp gate) and a_strge1 (swinging barn doors)
         let Some(mut a01) = load_test_session_mode("a01", GameMode::Race, false) else {
@@ -11315,6 +11371,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave47_codex_p0_physics_surface_traction_support_and_retries() {
         use crate::vehicle::saturate_longitudinal;
 
@@ -11557,6 +11614,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave49_operable_hidden_disc_chassis_physics() {
         use ChassisLocomotion::{GiantRobot, HoverAircraft, TurretBunker, Wheeled};
         let Some(mut sim) = wave49_test_strip() else {
@@ -11724,6 +11782,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave49_wheel_travel_steering_skid_and_idle_release() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -11820,6 +11879,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave49_wall_spin_air_arc_and_water_drag() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -11982,6 +12042,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_fleet_inertia_steering_and_hill_starts() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -12062,6 +12123,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_hill_start_on_each_retail_arena_material() {
         // Interior points of 16 m MRM triangles with 27-29% uphill
         // grades. Isolate terrain and road grip from buildings and water.
@@ -12113,6 +12175,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_box_cap_landing_and_rotating_roof() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -12153,6 +12216,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_mortar_mount_rocket_and_karpoon_launch() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -12254,6 +12318,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_seeker_change_and_countermeasure_guidance() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -12367,6 +12432,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_droppers_sample_one_row_and_respect_vertical_clearance() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -12457,6 +12523,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave53_bot_point_blank_fire_and_regen_seeking() {
         let Some(mut sim) = wave53_bot_strip() else {
             return;
@@ -12534,6 +12601,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave53_bot_rocket_lock_lob_and_mines() {
         let Some(mut sim) = wave53_bot_strip() else {
             return;
@@ -12598,6 +12666,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave53_bot_corner_braking_and_pin_recovery() {
         let Some(mut sim) = wave53_bot_strip() else {
             return;
@@ -12632,6 +12701,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave53_self_destruct_feed_and_team_penalty_once() {
         let Some(mut sim) = wave53_bot_strip() else {
             return;
@@ -12709,6 +12779,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave55_in_car_handgun_side_window_aim() {
         let Some(mut session) = load_test_session("m10") else {
             return;
@@ -12750,6 +12821,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave55_a01_slc_executes_first_objective() {
         let Some(mut session) = load_test_session_mode("a01", GameMode::KillFest, true) else {
             return;
@@ -12863,6 +12935,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave138_retail_gate_inventory_and_destruction() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -12936,6 +13009,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave55_corpus_parses_all_21_retail_slc_and_23_obx_files() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -12977,6 +13051,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave56_all_19_trip_and_training_arenas_spawn_and_drive() {
         let arenas = [
             "a01", "a02", "t01", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t11", "t12",
@@ -13022,6 +13097,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave56_a01_mission_beacon_projects_on_radar_and_map() {
         let Some(mut sim) = load_test_session_mode("a01", GameMode::KillFest, true) else {
             return;
@@ -13044,6 +13120,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave57_tunnel_and_bridge_trip_physics_audit() {
         for level in ["t07", "t08", "t09", "t23"] {
             let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
@@ -13075,11 +13152,18 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave57_a02_and_t01_slc_mission_progression() {
         for (level, min_vo) in [("a02", 1usize), ("t01", 1usize)] {
             let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
                 return;
             };
+            let car = if level == "t01" {
+                "usercar.vdf"
+            } else {
+                "a02car.vdf"
+            };
+            assert_eq!(sim.vehicles[0].spec.vdf_file, car);
             let mut vo_count = 0usize;
             let mut obj_count = 0usize;
             let idle = PlayerCommand::default();
@@ -13102,6 +13186,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave60_remote_prop_break_removes_bridge_deck_support_once() {
         let Some(mut sim) = load_test_session("t09") else {
             return;
@@ -13160,6 +13245,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave58_t09_bridge_breakables_linked_to_slc() {
         let Some(sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
             return;
@@ -13178,6 +13264,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave58_heavy_vehicle_bumpstop_and_hill_hold() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -13252,6 +13339,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave60_shoreline_crossing_and_wake_threshold() {
         let Some(sim) = load_test_session("t09") else {
             return;
@@ -13337,6 +13425,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave59_snow_ice_and_water_physics_audit() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -13453,6 +13542,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave113_regen_works_in_instant_action_and_emits_dll_glow_curve() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -13501,6 +13591,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave113_lost_cut_arsenal_and_nine_classic_cheats() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -13562,6 +13653,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave150_remote_smoothing_and_extended_state() {
         let Some(mut sim) = load_test_session("m10") else {
             return;
@@ -13644,6 +13736,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn swapping_to_a_police_car_starts_its_siren() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Some(mut sim) = load_test_session("m10") else {
@@ -13658,6 +13751,7 @@ Springs = 0
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave151_hud_snapshot_feed_expiry_and_weapon_states() {
         let Some(mut sim) = load_test_session("m10") else {
             return;

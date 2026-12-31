@@ -8,3 +8,6 @@ license.workspace = true
 bevy.workspace = true
 i82-sim = { path = "../i82-sim" }
 i82-vfs = { path = "../i82-vfs" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(no_game_data)"] }

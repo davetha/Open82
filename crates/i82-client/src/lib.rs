@@ -668,6 +668,7 @@ pub struct KeyBindings {
     pub look_back: KeyCode,
     pub show_scores: KeyCode,
     pub chat: KeyCode,
+    pub team_chat: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -720,6 +721,7 @@ impl Default for KeyBindings {
             look_back: KeyCode::KeyV,
             show_scores: KeyCode::Delete,
             chat: KeyCode::PageDown,
+            team_chat: KeyCode::End,
         }
     }
 }
@@ -776,98 +778,40 @@ impl KeyBindings {
             look_back: KeyCode::ArrowDown,
             show_scores: KeyCode::Delete,
             chat: KeyCode::PageDown,
+            team_chat: KeyCode::End,
         }
     }
 }
 
-pub fn parse_keycode_name(code: &str) -> Option<KeyCode> {
-    match code.trim() {
-        "KeyA" => Some(KeyCode::KeyA),
-        "KeyB" => Some(KeyCode::KeyB),
-        "KeyC" => Some(KeyCode::KeyC),
-        "KeyD" => Some(KeyCode::KeyD),
-        "KeyE" => Some(KeyCode::KeyE),
-        "KeyF" => Some(KeyCode::KeyF),
-        "KeyG" => Some(KeyCode::KeyG),
-        "KeyH" => Some(KeyCode::KeyH),
-        "KeyI" => Some(KeyCode::KeyI),
-        "KeyJ" => Some(KeyCode::KeyJ),
-        "KeyK" => Some(KeyCode::KeyK),
-        "KeyL" => Some(KeyCode::KeyL),
-        "KeyM" => Some(KeyCode::KeyM),
-        "KeyN" => Some(KeyCode::KeyN),
-        "KeyO" => Some(KeyCode::KeyO),
-        "KeyP" => Some(KeyCode::KeyP),
-        "KeyQ" => Some(KeyCode::KeyQ),
-        "KeyR" => Some(KeyCode::KeyR),
-        "KeyS" => Some(KeyCode::KeyS),
-        "KeyT" => Some(KeyCode::KeyT),
-        "KeyU" => Some(KeyCode::KeyU),
-        "KeyV" => Some(KeyCode::KeyV),
-        "KeyW" => Some(KeyCode::KeyW),
-        "KeyX" => Some(KeyCode::KeyX),
-        "KeyY" => Some(KeyCode::KeyY),
-        "KeyZ" => Some(KeyCode::KeyZ),
-        "Space" => Some(KeyCode::Space),
-        "Tab" => Some(KeyCode::Tab),
-        "Enter" => Some(KeyCode::Enter),
-        "ShiftLeft" => Some(KeyCode::ShiftLeft),
-        "ShiftRight" => Some(KeyCode::ShiftRight),
-        "ControlLeft" => Some(KeyCode::ControlLeft),
-        "ControlRight" => Some(KeyCode::ControlRight),
-        "AltLeft" => Some(KeyCode::AltLeft),
-        "AltRight" => Some(KeyCode::AltRight),
-        "ArrowUp" => Some(KeyCode::ArrowUp),
-        "ArrowDown" => Some(KeyCode::ArrowDown),
-        "ArrowLeft" => Some(KeyCode::ArrowLeft),
-        "ArrowRight" => Some(KeyCode::ArrowRight),
-        "BracketLeft" => Some(KeyCode::BracketLeft),
-        "BracketRight" => Some(KeyCode::BracketRight),
-        "Numpad0" => Some(KeyCode::Numpad0),
-        "Numpad1" => Some(KeyCode::Numpad1),
-        "Numpad2" => Some(KeyCode::Numpad2),
-        "Numpad3" => Some(KeyCode::Numpad3),
-        "Numpad4" => Some(KeyCode::Numpad4),
-        "Numpad5" => Some(KeyCode::Numpad5),
-        "Numpad6" => Some(KeyCode::Numpad6),
-        "Numpad7" => Some(KeyCode::Numpad7),
-        "Numpad8" => Some(KeyCode::Numpad8),
-        "Numpad9" => Some(KeyCode::Numpad9),
-        "NumpadEnter" => Some(KeyCode::NumpadEnter),
-        "NumpadAdd" => Some(KeyCode::NumpadAdd),
-        "NumpadSubtract" => Some(KeyCode::NumpadSubtract),
-        "NumpadDecimal" => Some(KeyCode::NumpadDecimal),
-        "Semicolon" => Some(KeyCode::Semicolon),
-        "Quote" => Some(KeyCode::Quote),
-        "Comma" => Some(KeyCode::Comma),
-        "Period" => Some(KeyCode::Period),
-        "Slash" => Some(KeyCode::Slash),
-        "Backslash" => Some(KeyCode::Backslash),
-        "Digit0" => Some(KeyCode::Digit0),
-        "Digit1" => Some(KeyCode::Digit1),
-        "Digit2" => Some(KeyCode::Digit2),
-        "Digit3" => Some(KeyCode::Digit3),
-        "Digit4" => Some(KeyCode::Digit4),
-        "Digit5" => Some(KeyCode::Digit5),
-        "Digit6" => Some(KeyCode::Digit6),
-        "Digit7" => Some(KeyCode::Digit7),
-        "Digit8" => Some(KeyCode::Digit8),
-        "Digit9" => Some(KeyCode::Digit9),
-        "Minus" => Some(KeyCode::Minus),
-        "Equal" => Some(KeyCode::Equal),
-        "F1" => Some(KeyCode::F1),
-        "F2" => Some(KeyCode::F2),
-        "F3" => Some(KeyCode::F3),
-        "F4" => Some(KeyCode::F4),
-        "F5" => Some(KeyCode::F5),
-        "F6" => Some(KeyCode::F6),
-        "F7" => Some(KeyCode::F7),
-        "Delete" => Some(KeyCode::Delete),
-        "End" => Some(KeyCode::End),
-        "PageDown" => Some(KeyCode::PageDown),
-        "Escape" => Some(KeyCode::Escape),
-        _ => None,
-    }
+macro_rules! key_names {
+    ($($key:ident)*) => {
+        pub fn parse_keycode_name(code: &str) -> Option<KeyCode> {
+            match code.trim() {
+                $(stringify!($key) => Some(KeyCode::$key),)*
+                _ => None,
+            }
+        }
+
+        /// `None` for a key which cannot be saved, and so cannot be bound.
+        pub fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
+            match code {
+                $(KeyCode::$key => Some(stringify!($key)),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+key_names! {
+    KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM KeyN KeyO KeyP KeyQ KeyR
+    KeyS KeyT KeyU KeyV KeyW KeyX KeyY KeyZ Space Tab Enter ShiftLeft ShiftRight ControlLeft
+    ControlRight AltLeft AltRight ArrowUp ArrowDown ArrowLeft ArrowRight BracketLeft
+    BracketRight Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9
+    NumpadEnter NumpadAdd NumpadSubtract NumpadDecimal Semicolon Quote Comma Period Slash
+    Backslash Digit0 Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Minus Equal
+    F1 F2 F3 F4 F5 F6 F7 Delete End PageDown Escape F8 F9 F10 F11 F12 Insert Home PageUp
+    Backspace CapsLock NumLock ScrollLock Pause PrintScreen NumpadMultiply NumpadDivide
+    NumpadEqual NumpadComma Backquote IntlBackslash SuperLeft SuperRight ContextMenu
 }
 
 impl KeyBindings {
@@ -1007,12 +951,15 @@ impl KeyBindings {
         if let Some(k) = get("chat") {
             self.chat = k;
         }
+        if let Some(k) = get("team_chat") {
+            self.team_chat = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -1056,6 +1003,7 @@ impl KeyBindings {
             f(self.look_back),
             f(self.show_scores),
             f(self.chat),
+            f(self.team_chat),
         )
     }
 
@@ -1070,96 +1018,6 @@ impl KeyBindings {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
         std::fs::write(path, self.to_json())
-    }
-}
-
-pub fn keycode_to_name(code: KeyCode) -> Option<&'static str> {
-    match code {
-        KeyCode::KeyA => Some("KeyA"),
-        KeyCode::KeyB => Some("KeyB"),
-        KeyCode::KeyC => Some("KeyC"),
-        KeyCode::KeyD => Some("KeyD"),
-        KeyCode::KeyE => Some("KeyE"),
-        KeyCode::KeyF => Some("KeyF"),
-        KeyCode::KeyG => Some("KeyG"),
-        KeyCode::KeyH => Some("KeyH"),
-        KeyCode::KeyI => Some("KeyI"),
-        KeyCode::KeyJ => Some("KeyJ"),
-        KeyCode::KeyK => Some("KeyK"),
-        KeyCode::KeyL => Some("KeyL"),
-        KeyCode::KeyM => Some("KeyM"),
-        KeyCode::KeyN => Some("KeyN"),
-        KeyCode::KeyO => Some("KeyO"),
-        KeyCode::KeyP => Some("KeyP"),
-        KeyCode::KeyQ => Some("KeyQ"),
-        KeyCode::KeyR => Some("KeyR"),
-        KeyCode::KeyS => Some("KeyS"),
-        KeyCode::KeyT => Some("KeyT"),
-        KeyCode::KeyU => Some("KeyU"),
-        KeyCode::KeyV => Some("KeyV"),
-        KeyCode::KeyW => Some("KeyW"),
-        KeyCode::KeyX => Some("KeyX"),
-        KeyCode::KeyY => Some("KeyY"),
-        KeyCode::KeyZ => Some("KeyZ"),
-        KeyCode::Space => Some("Space"),
-        KeyCode::Tab => Some("Tab"),
-        KeyCode::Enter => Some("Enter"),
-        KeyCode::ShiftLeft => Some("ShiftLeft"),
-        KeyCode::ShiftRight => Some("ShiftRight"),
-        KeyCode::ControlLeft => Some("ControlLeft"),
-        KeyCode::ControlRight => Some("ControlRight"),
-        KeyCode::AltLeft => Some("AltLeft"),
-        KeyCode::AltRight => Some("AltRight"),
-        KeyCode::ArrowUp => Some("ArrowUp"),
-        KeyCode::ArrowDown => Some("ArrowDown"),
-        KeyCode::ArrowLeft => Some("ArrowLeft"),
-        KeyCode::ArrowRight => Some("ArrowRight"),
-        KeyCode::BracketLeft => Some("BracketLeft"),
-        KeyCode::BracketRight => Some("BracketRight"),
-        KeyCode::Numpad0 => Some("Numpad0"),
-        KeyCode::Numpad1 => Some("Numpad1"),
-        KeyCode::Numpad2 => Some("Numpad2"),
-        KeyCode::Numpad3 => Some("Numpad3"),
-        KeyCode::Numpad4 => Some("Numpad4"),
-        KeyCode::Numpad5 => Some("Numpad5"),
-        KeyCode::Numpad6 => Some("Numpad6"),
-        KeyCode::Numpad7 => Some("Numpad7"),
-        KeyCode::Numpad8 => Some("Numpad8"),
-        KeyCode::Numpad9 => Some("Numpad9"),
-        KeyCode::NumpadEnter => Some("NumpadEnter"),
-        KeyCode::NumpadAdd => Some("NumpadAdd"),
-        KeyCode::NumpadSubtract => Some("NumpadSubtract"),
-        KeyCode::NumpadDecimal => Some("NumpadDecimal"),
-        KeyCode::Semicolon => Some("Semicolon"),
-        KeyCode::Quote => Some("Quote"),
-        KeyCode::Comma => Some("Comma"),
-        KeyCode::Period => Some("Period"),
-        KeyCode::Slash => Some("Slash"),
-        KeyCode::Backslash => Some("Backslash"),
-        KeyCode::Digit0 => Some("Digit0"),
-        KeyCode::Digit1 => Some("Digit1"),
-        KeyCode::Digit2 => Some("Digit2"),
-        KeyCode::Digit3 => Some("Digit3"),
-        KeyCode::Digit4 => Some("Digit4"),
-        KeyCode::Digit5 => Some("Digit5"),
-        KeyCode::Digit6 => Some("Digit6"),
-        KeyCode::Digit7 => Some("Digit7"),
-        KeyCode::Digit8 => Some("Digit8"),
-        KeyCode::Digit9 => Some("Digit9"),
-        KeyCode::Minus => Some("Minus"),
-        KeyCode::Equal => Some("Equal"),
-        KeyCode::F1 => Some("F1"),
-        KeyCode::F2 => Some("F2"),
-        KeyCode::F3 => Some("F3"),
-        KeyCode::F4 => Some("F4"),
-        KeyCode::F5 => Some("F5"),
-        KeyCode::F6 => Some("F6"),
-        KeyCode::F7 => Some("F7"),
-        KeyCode::Delete => Some("Delete"),
-        KeyCode::End => Some("End"),
-        KeyCode::PageDown => Some("PageDown"),
-        KeyCode::Escape => Some("Escape"),
-        _ => None,
     }
 }
 
@@ -4547,14 +4405,6 @@ pub fn step_simulation_system(
     {
         sim_res.show_scoreboard = !sim_res.show_scoreboard;
     }
-    if keys.just_pressed(KeyCode::F6) {
-        let next = sim_res.session.mode_runtime.mode.next();
-        sim_res.session.set_game_mode(next);
-        queue_outbound_mp_json(format!(
-            "{{\"type\":\"mode_changed\",\"mode\":\"{}\"}}",
-            next.slug()
-        ));
-    }
     if keys.just_pressed(kb.respawn) || act("respawn") {
         let carrying_obj = sim_res.session.player_vehicle_index().is_some_and(|pidx| {
             let pv = &sim_res.session.vehicles[pidx];
@@ -4576,6 +4426,11 @@ pub fn step_simulation_system(
             sim_res
                 .session
                 .push_feed("Arena respawn is Melee-only (use ESC -> Restart Mission).".to_string());
+        } else if sim_res.session.local_peer_id.is_some() {
+            // Online this would be a free repair. The original only has the cheat, which costs a kill.
+            sim_res
+                .session
+                .push_feed("Stuck? Type NUKEME to blow up your car.".to_string());
         } else if carrying_obj {
             sim_res
                 .session
@@ -11832,52 +11687,6 @@ pub fn sync_sky_to_camera(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handle_viewer_hotkeys(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut render_cfg: ResMut<I82RenderConfig>,
-    mut pending: ResMut<PendingSceneReload>,
-    summary: Option<Res<LoadedArenaSummary>>,
-    vfs: Res<ActiveVfs>,
-    haze: Option<Res<AerialHaze>>,
-    shell_state: Option<Res<crate::shell::state::ShellState>>,
-    mut fog_q: Query<&mut DistanceFog, With<FlyCamera>>,
-) {
-    if shell_state
-        .as_deref()
-        .is_some_and(|s| s.open || s.ingame_chat_open)
-    {
-        return;
-    }
-    if keys.just_pressed(KeyCode::KeyF) {
-        render_cfg.authentic_1999_fog = !render_cfg.authentic_1999_fog;
-        if let Some(sum) = &summary
-            && let Ok(bytes) = vfs.provider.read_bytes(&sum.level_name)
-            && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
-            && let Ok(mut fog) = fog_q.single_mut()
-        {
-            fog.falloff = build_distance_fog(&msa, &render_cfg).falloff;
-            if let Some(haze) = haze.as_deref() {
-                haze.apply_to_fog(&mut fog, 0.0);
-            }
-        }
-    }
-
-    if keys.just_pressed(KeyCode::BracketRight) || keys.just_pressed(KeyCode::BracketLeft) {
-        let cur = summary
-            .as_ref()
-            .map(|s| s.level_name.trim_end_matches(".msa").to_ascii_lowercase())
-            .unwrap_or_else(|| "m10".to_string());
-        let idx = SHIPPED_ARENAS.iter().position(|a| *a == cur).unwrap_or(9);
-        let next_idx = if keys.just_pressed(KeyCode::BracketRight) {
-            (idx + 1) % SHIPPED_ARENAS.len()
-        } else {
-            (idx + SHIPPED_ARENAS.len() - 1) % SHIPPED_ARENAS.len()
-        };
-        pending.next_level = Some(SHIPPED_ARENAS[next_idx].to_string());
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn process_pending_reload(
     mut commands: Commands,
     mut pending: ResMut<PendingSceneReload>,
@@ -13039,8 +12848,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 sync_remote_pedestrians_system.after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
-                handle_viewer_hotkeys,
-                process_pending_reload.after(handle_viewer_hotkeys),
+                process_pending_reload,
                 sync_enhanced_camera_fx_system,
             ),
         )
@@ -16609,8 +16417,7 @@ mod wasm_entry {
                 sync_remote_pedestrians_system.after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
-                handle_viewer_hotkeys,
-                process_pending_reload.after(handle_viewer_hotkeys),
+                process_pending_reload,
                 sync_enhanced_camera_fx_system,
             ),
         )
@@ -17303,6 +17110,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave226_chase_camera_does_not_collapse_on_m10_ramps() {
         use i82_formats::mrm::MrmTerrain;
         use i82_sim::modes::GameMode;
@@ -17377,7 +17185,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave68_chase_camera_pulls_in_front_of_obstructing_wall_and_a02_canopy() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         use i82_formats::mrm::{MrmBounds, MrmTerrain};
         use i82_sim::world::{SimWorld, SolidBoxCollider};
 
@@ -17461,7 +17272,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave68_client_t17_camera_host_replay_and_live_teleport_beacon() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -17548,6 +17362,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave71_unshipped_retail_assets_guarded_and_all_other_msa_deps_exist_in_vfs() {
         assert!(is_unshipped_retail_asset("bdesertc.wav"));
         assert!(is_unshipped_retail_asset("ASEWERAM.WAV"));
@@ -17601,7 +17416,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave74_race_restart_and_return_to_tape1_reload_parity() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         // Switching a01 between Race and KillFest in solo requires a clean reload so
         // MissionRuntime + on-foot spawn match the target mode; m10 and MP rooms do not.
         assert!(mode_switch_requires_mission_reload(
@@ -17718,6 +17536,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave195_all_34_retail_arenas_spawn_stable_with_clear_camera() {
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -17821,6 +17640,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave200_all_19_trip_and_training_missions_run_slc_vm_120_ticks_cleanly() {
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -17889,6 +17709,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave201_all_42_retail_wdfs_load_mount_and_fire_cleanly() {
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -18017,7 +17838,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave81_pending_mp_welcome_buffer_replays_peers_and_bots_after_arena_switch() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -18193,7 +18017,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave82_remote_vdf_updates_scoreboard_vehicle_name_and_cdf_remesh_trigger() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -18312,7 +18139,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave85_custom_vdf_peers_guard_prevents_stock_vdf_weapon_clobber() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -18408,7 +18238,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave86_custom_to_stock_peer_switch_replaces_remote_vdf_after_clear() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -18543,7 +18376,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave87_out_of_order_custom_vdf_and_remote_on_foot_scoreboard_label() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -18758,7 +18594,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave88_stale_same_id_vdf_callback_from_prior_conn_gen_is_rejected() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -18899,6 +18738,7 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave89_sim_generation_mismatch_and_retail_surface_vfx_textures() {
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -19045,7 +18885,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave90_simultaneous_host_migration_and_arena_change_retry_safety() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -19256,7 +19099,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave91_player_tire_loop_mix_tracks_dll_skid_and_road_noise_independently() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {
@@ -19372,7 +19218,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave92_multi_peer_delayed_retries_across_reconnects_migrations_and_arenas() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
@@ -19652,6 +19501,7 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave93_t05_sticky_sound_attenuates_over_35m_radius_and_exists_in_vfs() {
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -19693,6 +19543,7 @@ Vehicle_Data {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave95_native_mixer_captures_exact_tire_handles_across_wet_carjack_swap_wreck_and_respawn() {
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
@@ -19981,6 +19832,7 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave100_retail_lightning_electric_and_textbg_assets_exist_in_vfs() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -20014,6 +19866,7 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave103_match_result_json_tracks_retail_20s_exit_deadline_and_excludes_parked_cars() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
@@ -20093,6 +19946,7 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave108_decoy_visual_transform_tracks_flare_velocity_and_chaff_descent_burst() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
@@ -20309,7 +20163,10 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave128_mp_team_assignment_relocates_to_team_base_spawn() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let game_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.exists() {
@@ -20641,6 +20498,7 @@ Vehicle_Data {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn outdoor_layers_never_reach_the_simulation() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {

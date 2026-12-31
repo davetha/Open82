@@ -3054,6 +3054,7 @@ mod tests {
     // Stage positions, input and low-HP targets. The retail threads own every change to
     // objectives, globals, control, timers and verdicts.
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave128_trip_progression() {
         use crate::PlayerCommand;
 
@@ -3326,6 +3327,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave128_t06_no_survivors() {
         let Some(mut sim) = load_test_session_mode("t06", GameMode::KillFest, true) else {
             return;
@@ -3367,6 +3369,7 @@ mod tests {
     // Keep every retail thread and the live clock. Stage the approach
     // outside each trigger, then cross it under normal physics and input.
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave126_trip_progression() {
         use crate::PlayerCommand;
 
@@ -3549,6 +3552,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave125_trip_chapters() {
         for (
             level,
@@ -3780,6 +3784,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave124_trip_chapters() {
         for (level, cars, track, fov, entry, locals, win, death, lose, quip) in [
             (
@@ -3937,6 +3942,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave124_t16_square_patrol_and_t03_notify() {
         let Some(mut sim) = load_test_session_mode("t16", GameMode::KillFest, true) else {
             return;
@@ -3986,6 +3992,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave63_trip_vehicle_ownership_setid_and_objfrom() {
         let Some(mut sim) = load_test_session_mode("t05", GameMode::KillFest, true) else {
             return;
@@ -4150,6 +4157,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave63_t21_scripted_lars_and_t25_exact_path_target() {
         use crate::{PlayerCommand, WeaponClass};
         let Some(mut sim) = load_test_session_mode("t21", GameMode::KillFest, true) else {
@@ -4312,6 +4320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave63_scripted_lights_siren_and_bunker_visual_states() {
         let Some(mut sim) = load_test_session_mode("t07", GameMode::KillFest, true) else {
             return;
@@ -4417,6 +4426,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave62_live_ai_t09_convoy_and_t14_escort_routes() {
         use crate::PlayerCommand;
         let Some(mut sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
@@ -4608,6 +4618,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave62_bunk_moving_vehicle_and_pedestrian_lead_and_destruction() {
         use crate::{ControlMode, PlayerCommand, WeaponClass};
         let Some(mut sim) = load_test_session_mode("t14", GameMode::KillFest, true) else {
@@ -4804,6 +4815,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave61_t14_bunk_artillery_fires_and_shuts_down_on_tower_loss() {
         use crate::WeaponClass;
         let Some(mut sim) = load_test_session_mode("t14", GameMode::KillFest, true) else {
@@ -5024,6 +5036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave61_t09_full_demolition_victory_and_t14_phase_six() {
         let Some(mut sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
             return;
@@ -5174,6 +5187,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave60_t09_and_t14_mission_progression_and_beacon_lifecycle() {
         // Run every shipped thread, advancing only the VM clock. Keypress
         // skips the intro without changing any PCs, locals or globals.
@@ -5287,6 +5301,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave59_slc_nearest_blg_and_group_dead() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {

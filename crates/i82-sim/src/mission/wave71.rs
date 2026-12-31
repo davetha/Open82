@@ -9,6 +9,7 @@ use crate::{
 };
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave71_scripted_teams() {
     for arena in ["a02", "t11"] {
         let Some(mut sim) = load_test_session_mode(arena, GameMode::KillFest, true) else {
@@ -59,6 +60,7 @@ fn wave71_scripted_teams() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave71_t11_autonomous_escape() {
     let Some((mut sim, i)) = survivor_session() else {
         return;
@@ -147,6 +149,7 @@ fn wave71_t11_autonomous_escape() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave71_t09_delayed_break() {
     for front_first in [true, false] {
         let Some((mut sim, i, bi)) = on_bridge() else {
@@ -272,6 +275,7 @@ fn wave71_t09_delayed_break() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave71_reverse_brake() {
     let Some(retail) = load_test_session_mode("m03", GameMode::KillFest, false) else {
         return;

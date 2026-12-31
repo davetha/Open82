@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
 use i82_sim::catalog::{ArenaInfo, GarageCatalog};
+use i82_sim::modes::GameMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,7 +88,14 @@ pub struct ShellNetClient {
     pub peers: Vec<LobbyPeerInfo>,
     pub chat_log: Vec<String>,
     pub pending_broken_props: Vec<u32>,
-    pub pending_hazards: Vec<(u32, i82_sim::weapons::HazardKind, Vec3, f32, f32)>,
+    pub pending_hazards: Vec<(
+        u32,
+        i82_sim::weapons::HazardKind,
+        Vec3,
+        f32,
+        f32,
+        Option<f32>,
+    )>,
     pub pending_remote_custom_vdfs: std::collections::HashMap<u32, String>,
     pub last_rtt_ms: u32,
     pub rtt_ping_accum: f32,
@@ -150,6 +158,26 @@ impl ShellNetClient {
 
     pub fn is_host(&self) -> bool {
         self.local_peer_id.is_some() && self.local_peer_id == self.host_peer_id
+    }
+
+    /// Teams in the current game: two for the trout, the host's choice for Kill Fest, else none.
+    pub fn team_count(&self) -> i32 {
+        match GameMode::from_str_lossy(&self.current_mode) {
+            GameMode::CaptureTheTrout => 2,
+            GameMode::KillFest if self.room_team_count >= 2 => i32::from(self.room_team_count),
+            _ => 0,
+        }
+    }
+
+    /// Shows a line in the lobby chat and on the HUD.
+    pub fn announce(&mut self, sim: Option<&mut crate::ActiveSim>, line: String) {
+        self.chat_log.push(line.clone());
+        if self.chat_log.len() > 64 {
+            self.chat_log.remove(0);
+        }
+        if let Some(sim) = sim {
+            sim.session.push_feed(line);
+        }
     }
 
     pub fn ws_url(&self) -> String {
@@ -228,12 +256,14 @@ impl ShellNetClient {
         ehttp::fetch(req2, move |res| {
             let mut q = events2.lock().unwrap();
             match res {
-                Ok(resp) if resp.ok => match serde_json::from_slice::<Vec<ArenaInfo>>(&resp.bytes) {
-                    Ok(arenas) => q.push_back(NetEvent::ArenasLoaded(arenas)),
-                    Err(e) => q.push_back(NetEvent::CatalogError(format!(
-                        "Arenas list parse error: {e}"
-                    ))),
-                },
+                Ok(resp) if resp.ok => {
+                    match serde_json::from_slice::<Vec<ArenaInfo>>(&resp.bytes) {
+                        Ok(arenas) => q.push_back(NetEvent::ArenasLoaded(arenas)),
+                        Err(e) => q.push_back(NetEvent::CatalogError(format!(
+                            "Arenas list parse error: {e}"
+                        ))),
+                    }
+                }
                 Ok(resp) => q.push_back(NetEvent::CatalogError(format!(
                     "Arenas list HTTP {}",
                     resp.status
@@ -416,11 +446,12 @@ impl PlatformWs {
                                 .unwrap()
                                 .push_back(NetEvent::WsMessage(txt.to_string()));
                         }
-                        Ok(tungstenite::Message::Close(_)) => {
-                            events
-                                .lock()
-                                .unwrap()
-                                .push_back(NetEvent::WsClosed("Disconnected by server".into()));
+                        Ok(tungstenite::Message::Close(frame)) => {
+                            let reason = frame
+                                .map(|f| f.reason.to_string())
+                                .filter(|r| !r.is_empty())
+                                .unwrap_or_else(|| "Disconnected by server".into());
+                            events.lock().unwrap().push_back(NetEvent::WsClosed(reason));
                             return;
                         }
                         Ok(_) => {}

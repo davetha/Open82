@@ -10,3 +10,6 @@ i82-formats = { path = "../i82-formats" }
 i82-vfs = { path = "../i82-vfs" }
 serde.workspace = true
 thiserror.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(no_game_data)"] }

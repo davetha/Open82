@@ -2157,6 +2157,7 @@ mod tests {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_evade_portals() {
     assert!(!evade_destination(Vec3::Y * 24., 2));
     assert!(evade_destination(Vec3::Y * 24.1, 2));
@@ -2192,6 +2193,7 @@ fn wave129_evade_portals() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave130_attack_search() {
     for (flags, expected) in [
         (0x38, (15., 3.)),

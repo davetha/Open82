@@ -1,0 +1,50 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The retail game files are not in the repository: tests that need them are listed as "ignored".
+  RUSTFLAGS: --cfg no_game_data
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: All tests except collision sweeps
+            run: cargo test --locked --release --workspace -- --skip mission::wave78 --skip mission::wave82
+          - name: Collision sweeps (people)
+            run: cargo test --locked --release -p i82-sim --lib -- mission::wave78
+          - name: Collision sweeps (vehicles)
+            run: cargo test --locked --release -p i82-sim --lib -- mission::wave82
+          - name: Browser build
+            run: cargo build --locked --release --target wasm32-unknown-unknown -p i82-client --lib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Install Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev \
+            libxrandr-dev libwayland-dev libxkbcommon-dev pkg-config
+      - run: ${{ matrix.run }}

@@ -42,6 +42,7 @@ pub(super) fn survivor_session() -> Option<(SimSession, usize)> {
 // Stage an eastbound car inside the radius. The vehicle step takes it across
 // the boundary while the survivor's exit timer is still running.
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave69_t11_distant_ending() {
     let Some((mut sim, i)) = survivor_session() else {
         return;
@@ -94,6 +95,7 @@ fn wave69_t11_distant_ending() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave69_t11_survivor_killed() {
     let Some((mut sim, i)) = survivor_session() else {
         return;
@@ -184,6 +186,7 @@ fn fall_step(sim: &mut SimSession, i: usize) {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave69_bridge11_moving_convoy_and_delayed_break() {
     let Some((mut host, i, bi)) = on_bridge() else {
         return;
@@ -293,6 +296,7 @@ pub(super) fn stop_in_first(car: &VehicleState) -> VehicleInput {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave69_heavy_worn_brakes_and_powered_reverse() {
     let Some(retail) = load_test_session_mode("m03", GameMode::KillFest, false) else {
         return;

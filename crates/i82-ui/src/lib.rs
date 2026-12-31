@@ -3809,7 +3809,7 @@ fn format_scoreboard_with_helpers(
     // Retail H3/H10: hide non-retail key-legend footer in Classic 1999 mode.
     if show_helpers {
         out.push_str(
-            "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [F6] Mode  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit/Switch  [R] Respawn",
+            "\n[F1-F4/C] Cam  [F5/B/Del] Scores  [Z] E-Brake  [V] Look Back  [N] Mirror  [M] Map  [L] Lights  [P] Poetry  [X] Exit/Switch  [R] Respawn",
         );
     }
     out
@@ -5387,6 +5387,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn hud_artwork_loads_unflipped_dial_lockgraf_paint_splat_and_target_shield_from_vfs() {
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {
@@ -6335,6 +6336,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave100_retail_textbg_and_textbg2_load_from_vfs_and_attach_to_hud_panels() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.exists() {
@@ -6545,6 +6547,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave119_weapon_hud_icon_slots_match_retail_dll_table() {
         use i82_formats::ascii::{decode_i82_text, parse_wdf};
         use i82_sim::weapons::WeaponSlot;
@@ -6771,6 +6774,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave141_retail_font_rasterizer_and_world_name_labels() {
         assert_eq!(ctt_base_label(1).map(|(s, _)| s), Some("Blue Base"));
         assert_eq!(ctt_base_label(2).map(|(s, _)| s), Some("Red Base"));

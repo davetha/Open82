@@ -1310,7 +1310,6 @@ pub(crate) fn fire_contact(hazards: &[Hazard], position: Vec3) -> Option<&Hazard
         .iter()
         .filter(|h| {
             h.kind == HazardKind::FirePatch
-                && !h.cosmetic
                 && h.arm_delay <= 0.
                 && position.distance_squared(h.position) < h.radius * h.radius
         })

@@ -818,6 +818,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_corpus_sbx_files_zero_errors_exact_eof() {
         let path = zfs_path();
         assert!(
@@ -934,6 +935,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn structural_checks_key_models() {
         let sbx_files = read_zfs_sbx_entries(&zfs_path());
 

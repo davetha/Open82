@@ -77,6 +77,7 @@ mod tests {
     use i82_vfs::{LocalDirProvider, VfsProvider};
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn t03_has_tunnels_and_open_desert_is_not_covered() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {

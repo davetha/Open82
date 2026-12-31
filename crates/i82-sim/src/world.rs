@@ -3659,6 +3659,7 @@ fn wave129_probe_edges() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave225_collider_spatial_grid_matches_linear_scan_on_vegas() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
     if !dir.is_dir() {
@@ -3772,6 +3773,7 @@ mod scenery_box_tests {
     /// The spot from the Vegas bug report: the pole is inside a building and its arm
     /// hangs over the pavement. The original game drives straight through.
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn vegas_pavement_under_street_light_is_clear() {
         let mode = crate::modes::GameMode::KillFest;
         let Some(sim) = crate::tests::load_test_session_mode("t01", mode, false) else {
@@ -3795,6 +3797,7 @@ mod scenery_box_tests {
     /// Cars that came down across the t17 tunnel parapet or an m04 street block were held
     /// between its two faces for good.
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn car_straddling_a_slab_drives_off_it() {
         let mode = crate::modes::GameMode::KillFest;
         for (level, start, heading) in [

@@ -5246,6 +5246,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn retail_vehicle_handguns_mount_under_the_car_and_kick_at_the_muzzle() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5305,6 +5306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn retail_rigs_keep_the_late_parent_and_match_d3d_bind_rotation() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5356,6 +5358,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn colightn_lod1_skips_lod2_lod3_hulk_chunk_vpit() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5371,6 +5374,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn colightn_vpit_hood_renders_only_h_vpit_hood() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5435,6 +5439,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn aaeptwr1_dead_lod_renders_h_dead_ruins() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5461,6 +5466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn a_vctlr1_excludes_h_chunks_from_intact_lod1() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5485,6 +5491,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn a_vslip1_dead_lod_excludes_h_lod3alt_when_h_lod1alt_exists() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5552,6 +5559,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn lisbon_camera_vpit_handle_prefix_and_csx420xn_hood() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5620,6 +5628,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn aastsw00_switch_spawns_switch_anim_node_not_ambient() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5702,6 +5711,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn cvpitdef_tags_g_arrow_as_vehicle_cockpit_arrow() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -5797,6 +5807,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn cut_motorcycle_spawns_original_cce_bik1_five_meshes_plus_rear_wheel() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
@@ -5850,6 +5861,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn vegas_facade_lightmap_matches_all_14_dll_textures_and_composites_emissive_windows() {
         for name in [
             "lv_lfac1.bmp",
@@ -5906,6 +5918,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wheel_lod_spawns_blown_rim_materials_from_whl_side_and_whl_edge() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
@@ -5961,6 +5974,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn pn_triangle_subdivision_rounds_organic_box_and_preserves_creases_and_ped_head() {
         let cube_verts = vec![
             [-1.0, -1.0, -1.0],
@@ -6119,6 +6133,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave142_bdy_uv_raycast_hits_retail_lightning_body_panel() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6151,6 +6166,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave147_headlight_projector_anchors_at_sbx_hlgtl_with_retail_cone() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6225,6 +6241,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave152_vehicle_silhouette_shadow_projects_real_sbx_footprint() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6247,6 +6264,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave219_all_33_retail_vehicles_and_64_paints_spawn_cleanly() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -6383,6 +6401,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave223_vfx_prototype_cache_reuses_gpu_meshes_materials_and_textures() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {

@@ -190,6 +190,7 @@ fn memory_overlay_and_layered_vfs_shadowing() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn real_fixture_archives_where_and_vfs() {
     let Some(root) = game_data_root() else {
         return;
@@ -448,15 +449,24 @@ mod http_tests {
             ZFS3_MAGIC,
             4,
             &[
-                ("custom01.msa", b"World_Data { Mission_Description: \"Custom\" }"),
+                (
+                    "custom01.msa",
+                    b"World_Data { Mission_Description: \"Custom\" }",
+                ),
                 ("custom01.mrm", b"MRM_PAYLOAD_1234"),
             ],
         );
         let overlay = MemoryOverlayProvider::new();
         let count = overlay.insert_or_mount_zfs("my_map_pack.zfs", zfs_bytes);
-        assert_eq!(count, 2, "must unpack every member inside .zfs into overlay");
+        assert_eq!(
+            count, 2,
+            "must unpack every member inside .zfs into overlay"
+        );
         assert!(overlay.exists("CUSTOM01.MSA"));
-        assert_eq!(overlay.read_bytes("custom01.mrm").unwrap(), b"MRM_PAYLOAD_1234");
+        assert_eq!(
+            overlay.read_bytes("custom01.mrm").unwrap(),
+            b"MRM_PAYLOAD_1234"
+        );
     }
 
     #[test]

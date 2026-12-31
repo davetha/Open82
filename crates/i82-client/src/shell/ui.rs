@@ -4,6 +4,7 @@ use bevy::window::PrimaryWindow;
 use i82_audio::I82AudioBank;
 use i82_render::{I82RenderConfig, RealismOptions};
 use i82_sim::catalog::{LOST_VEHICLES, TRAINING_MISSIONS, TRIP_MISSIONS};
+use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
 use crate::shell::art::ShellArtCache;
@@ -189,6 +190,7 @@ pub enum ShellAction {
     HostCycleMode(i32),
     HostCycleMaxPlayers(i32),
     HostCycleBots(i32),
+    HostCycleTeams,
     HostCycleSkill(i32),
     HostCycleWeightClass(i32),
     HostCycleMaxValue(i32),
@@ -234,6 +236,7 @@ pub enum ShellAction {
     OptionsToggleMute,
     OptionsCycleSfxVol(i32),
     OptionsCycleMusicVol(i32),
+    OptionsCycleTripSkill(i32),
     OptionsToggleProfanityVo,
     OptionsToggleSubtitles,
     OptionsToggleBailOutDive,
@@ -3161,6 +3164,21 @@ fn render_host_mp_screen(
             chrome,
         );
     }
+    if ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()] == GameMode::KillFest {
+        spawn_push_btn(
+            commands,
+            form,
+            "Teams",
+            match shell.host_team_count {
+                2 => "2 TEAMS",
+                3 => "3 TEAMS",
+                4 => "4 TEAMS",
+                _ => "OFF",
+            },
+            ShellAction::HostCycleTeams,
+            chrome,
+        );
+    }
     spawn_push_btn(
         commands,
         form,
@@ -4894,6 +4912,15 @@ fn render_options_screen(
                 &format!("{mus_pct}%"),
                 ShellAction::OptionsCycleMusicVol(-10),
                 ShellAction::OptionsCycleMusicVol(10),
+                chrome,
+            );
+            spawn_cycle_row(
+                commands,
+                body,
+                "TRIP DIFFICULTY",
+                ["Low", "Medium", "High"][usize::from(shell.trip_skill.min(2))],
+                ShellAction::OptionsCycleTripSkill(-1),
+                ShellAction::OptionsCycleTripSkill(1),
                 chrome,
             );
             spawn_push_btn(
@@ -6809,7 +6836,7 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::HostMaxPlayers => {
-            const MAXP: [usize; 6] = [2, 4, 6, 8, 12, 16];
+            const MAXP: [usize; 4] = [2, 4, 6, 8];
             let sel = MAXP
                 .iter()
                 .position(|&p| p == shell.host_max_players)

@@ -1105,21 +1105,13 @@ pub fn synthesize_vehicle_shine_metallic_roughness_map(
             };
             let is_chrome = shine > 0.72 && max_c > 0.55 && sat < 0.22;
             let rough = if is_chrome {
-                if enhanced {
-                    0.10
-                } else {
-                    0.16
-                }
+                if enhanced { 0.10 } else { 0.16 }
             } else {
                 let min_r = if enhanced { 0.14 } else { 0.20 };
                 (0.92 - shine * (0.92 - min_r)).clamp(min_r, 0.95)
             };
             let metal = if is_chrome {
-                if enhanced {
-                    0.88
-                } else {
-                    0.72
-                }
+                if enhanced { 0.88 } else { 0.72 }
             } else {
                 let max_m = if enhanced { 0.58 } else { 0.42 };
                 (0.04 + shine * max_m).clamp(0.04, 0.85)
@@ -1345,6 +1337,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn vehicle_shine_mask_maps_alpha_to_roughness_and_metallic() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -1465,11 +1458,12 @@ mod tests {
             rgba,
             upscale_world(64, 64, &src, edges, TextureRole::Terrain, true).2
         );
-        assert!(rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|p| p[3] == 255 && p[0].abs_diff(100) <= 6));
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255 && p[0].abs_diff(100) <= 6)
+        );
         assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[0] != 100));
         for i in 0..256 {
             assert_eq!(grain(i, 0, 256, 128, 92), grain(i + 256, 128, 256, 128, 92));
@@ -1516,6 +1510,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn retail_tile_classic_and_enhanced_uploads() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -1535,9 +1530,11 @@ mod tests {
             img.data.as_deref().map(|d| &d[..raw.rgba8.len()]),
             Some(raw.rgba8.as_slice())
         );
-        assert!(classic
-            .load_normal_map(name, role, 2.6, &vfs, &mut images)
-            .is_none());
+        assert!(
+            classic
+                .load_normal_map(name, role, 2.6, &vfs, &mut images)
+                .is_none()
+        );
         for (upscale, aniso, lighting) in [
             (false, true, false),
             (false, false, true),
@@ -1618,6 +1615,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn loads_vehicle_paint_opaque_and_prop_alpha() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !dir.is_dir() {
@@ -1632,14 +1630,16 @@ mod tests {
             .expect("colightn.tga should load");
         assert!(!paint_alpha, "vehicle paint diffuse must be opaque");
         let paint_img = images.get(&paint_h).unwrap();
-        assert!(paint_img
-            .data
-            .as_ref()
-            .unwrap()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|p| p[3] == 255));
+        assert!(
+            paint_img
+                .data
+                .as_ref()
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
 
         let (_fence_h, fence_alpha) = cache
             .load("atclfnc1.tga", TextureRole::Prop, &vfs, &mut images)
@@ -1648,6 +1648,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave142_stamp_paint_damage_matches_dll_0x1017d520() {
         // 4x4 destination paint: left half painted steel (alpha=64), right half chrome (alpha=200).
         let mut dst = vec![0u8; 4 * 4 * 4];

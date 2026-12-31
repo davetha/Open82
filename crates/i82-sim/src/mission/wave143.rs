@@ -203,6 +203,7 @@ fn wave143_motion() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave143_bunkers() {
     let Some(mut sim) = load_test_session_mode("t14", GameMode::KillFest, true) else {
         return;
@@ -366,6 +367,7 @@ fn wave143_voice() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave143_garage() {
     let Some(sim) = load_test_session_mode("m03", GameMode::KillFest, true) else {
         return;

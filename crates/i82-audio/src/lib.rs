@@ -2135,6 +2135,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn mapped_surface_footstep_and_announcement_wavs_exist_in_vfs() {
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {
@@ -2192,7 +2193,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn transcodes_retail_ima_adpcm_vo_wav_to_pcm16() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let vo =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82/Data/VO/antrav00.wav");
         if !vo.is_file() {
@@ -2246,6 +2250,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave9b_audio_helper_wavs_exist_in_vfs() {
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {
@@ -2293,6 +2298,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave10b_combat_and_world_wav_helpers_exist_in_vfs() {
         let expected = [
             (
@@ -2332,7 +2338,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn mode_announcer_vo_clips_exist_and_decode_from_ima_adpcm() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let events = [
             AnnouncerEvent::MatchStart,
             AnnouncerEvent::TroutTaken,
@@ -2384,6 +2393,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave34_missing_retail_audio_cues_map_and_exist() {
         // Shipped retail WAV (`wgrdbnc.wav`) always plays in stock mode
         let bounce = SimEvent::MineBounce {
@@ -2453,6 +2463,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave78_master_and_chapter_vol_sound_volumes_parse_from_vfs() {
         let parsed = parse_vol_sound_volumes(
             "// comment\nSound_Data {\n  SoundName: wmacfire.wav\n  SoundVolume: 50\n  SoundName: clockon3.wav\n  SoundVolume: 40\n}\nPoetry_Data {\n  SoundName: ignored.wav\n}\n",
@@ -2774,6 +2785,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave92_countermeasure_and_special_wdf_firing_sounds_match_retail() {
         let flare = SimEvent::CountermeasureDeployed {
             vehicle_id: 1,

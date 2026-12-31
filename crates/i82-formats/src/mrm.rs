@@ -696,7 +696,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_35_shipped_mrm_files_to_eof() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let mrm_zfs = game_data_path("mrm.zfs");
         if !mrm_zfs.exists() {
             return;
@@ -739,7 +742,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn m01_and_m10_object_positions_match_terrain_height() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let mrm_zfs = game_data_path("mrm.zfs");
         let i82_zfs = game_data_path("i82.zfs");
         if !mrm_zfs.exists() || !i82_zfs.exists() {

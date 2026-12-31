@@ -1077,7 +1077,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn parse_all_corpus_aim_files_exact_eof() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let path = zfs_path();
         if !path.is_file() {
             return;
@@ -1121,7 +1124,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn find_path_on_m01_and_m03_distant_centroids() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let path = zfs_path();
         if !path.is_file() {
             return;

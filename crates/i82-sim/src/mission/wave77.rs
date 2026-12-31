@@ -172,6 +172,7 @@ fn wave77_stepped_gap() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave77_t17_three_shooters() {
     let Some(base) = super::wave72::t17_takeover() else {
         return;

@@ -245,6 +245,7 @@ fn setup_shell_system(
         }
         state.completed_missions = saved.completed_missions;
         state.last_trip_mission = saved.last_trip_mission;
+        state.trip_skill = saved.trip_skill.unwrap_or(1).min(2);
         for (i, slot) in saved.trip_save_slots.into_iter().take(6).enumerate() {
             state.trip_save_slots[i] = slot;
         }
@@ -338,6 +339,7 @@ fn persist_shell_settings(
         keybindings_json: Some(shell.keybindings.to_json()),
         completed_missions: shell.completed_missions.clone(),
         last_trip_mission: shell.last_trip_mission.clone(),
+        trip_skill: Some(shell.trip_skill),
         trip_save_slots: shell.trip_save_slots.to_vec(),
     };
     settings.save(shell.game_dir.as_ref());
@@ -425,6 +427,11 @@ fn shell_input_system(
                 shell.rebinding_key = None;
                 shell.dirty = true;
                 break;
+            }
+            if crate::keycode_to_name(ev.key_code).is_none() {
+                shell.status_message = Some("That key cannot be used.".to_string());
+                shell.dirty = true;
+                continue;
             }
             let swapped = set_keybind(&mut shell.keybindings, bind_id, ev.key_code);
             if let Some(sim) = active_sim.as_deref_mut() {
@@ -587,8 +594,10 @@ fn shell_input_system(
     }
 
     let mut esc_pressed = false;
-    let capture_live_cheats =
-        !shell.open && !shell.ingame_chat_open && shell.loading_level.is_none();
+    // The original's readme has a stuck player type NUKEME in the Escape menu.
+    let capture_live_cheats = (!shell.open || shell.has_launched_game)
+        && !shell.ingame_chat_open
+        && shell.loading_level.is_none();
     let now_sec = time.elapsed_secs();
     for ev in kb_events.read() {
         if ev.state != ButtonState::Pressed || ev.repeat {
@@ -625,8 +634,10 @@ fn shell_input_system(
     if !shell.open
         && shell.loading_level.is_none()
         && net.ws_connected
-        && keys.just_pressed(shell.keybindings.chat)
+        && (keys.just_pressed(shell.keybindings.chat)
+            || keys.just_pressed(shell.keybindings.team_chat))
     {
+        shell.mp_chat_channel = u8::from(keys.just_pressed(shell.keybindings.team_chat));
         shell.ingame_chat_open = true;
         shell.chat_input.clear();
         shell.dirty = true;
@@ -718,7 +729,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
         pending.clear_custom_vdf = true;
         pending.next_custom_vdf = None;
         pending.next_solo_bots = None;
-        pending.next_ai_skill = None;
+        pending.next_ai_skill = Some(shell.trip_skill);
         pending.next_time_limit_min = Some(0);
         pending.next_condition_limit = Some(0);
         pending.next_low_gravity = Some(false);
@@ -1271,7 +1282,7 @@ fn shell_button_system(
                         shell.host_mode_idx = idx.min(ALL_GAME_MODES.len() - 1);
                     }
                     DropdownId::HostMaxPlayers => {
-                        const MAXP: [usize; 6] = [2, 4, 6, 8, 12, 16];
+                        const MAXP: [usize; 4] = [2, 4, 6, 8];
                         shell.host_max_players = MAXP[idx.min(MAXP.len() - 1)];
                     }
                     DropdownId::HostBots => {
@@ -1356,10 +1367,16 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::MpCycleTeam => {
-                net.local_team = (net.local_team + 1) % 5;
-                net.send_ws_json(
-                    serde_json::json!({ "type": "set_team", "team": net.local_team }).to_string(),
-                );
+                let teams = net.team_count();
+                if teams < 2 {
+                    shell.status_message = Some("There are no teams in this game.".to_string());
+                } else {
+                    net.local_team = net.local_team.max(0) % teams + 1;
+                    net.send_ws_json(
+                        serde_json::json!({ "type": "set_team", "team": net.local_team })
+                            .to_string(),
+                    );
+                }
                 shell.dirty = true;
             }
             ShellAction::MpLaunchMatch => {
@@ -1483,6 +1500,14 @@ fn shell_button_system(
                 }
                 shell.dirty = true;
             }
+            ShellAction::HostCycleTeams => {
+                shell.host_team_count = match shell.host_team_count {
+                    0 | 1 => 2,
+                    2 | 3 => shell.host_team_count + 1,
+                    _ => 0,
+                };
+                shell.dirty = true;
+            }
             ShellAction::HostToggleSyncLaunch => {
                 shell.host_sync_launch = !shell.host_sync_launch;
                 shell.dirty = true;
@@ -1513,6 +1538,7 @@ fn shell_button_system(
                     "ai_difficulty": shell.host_ai_skill,
                     "time_limit_min": shell.host_time_limit_min,
                     "condition_limit": shell.host_condition_limit,
+                    "team_count": shell.host_team_count,
                     "potato_timer_sec": shell.host_potato_timer_sec,
                     "max_weight_class": max_weight_class,
                     "max_value": shell.host_max_value,
@@ -2227,6 +2253,10 @@ fn shell_button_system(
                 ));
                 shell.dirty = true;
             }
+            ShellAction::OptionsCycleTripSkill(d) => {
+                shell.trip_skill = (shell.trip_skill as i32 + d).rem_euclid(3) as u8;
+                shell.dirty = true;
+            }
             ShellAction::OptionsToggleSubtitles => {
                 shell.subtitles_enabled = !shell.subtitles_enabled;
                 shell.status_message = Some(format!(
@@ -2674,9 +2704,9 @@ fn shell_net_and_art_poll_system(
         for prop_id in net.pending_broken_props.drain(..) {
             sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
         }
-        for (owner, kind, pos, radius, damage) in net.pending_hazards.drain(..) {
+        for (owner, kind, pos, radius, damage, life) in net.pending_hazards.drain(..) {
             sim.session
-                .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, None);
+                .spawn_remote_hazard_with_ttl(owner, kind, pos, radius, damage, life);
         }
         let pending_vdfs: Vec<(u32, String)> = net.pending_remote_custom_vdfs.drain().collect();
         for (peer_id, vdf_text) in pending_vdfs {
@@ -3001,7 +3031,12 @@ fn handle_ws_packet(
                     let pos = json_vec3(h.get("pos"));
                     let radius = h.get("radius").and_then(|x| x.as_f64()).unwrap_or(3.0) as f32;
                     let damage = h.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                    net.pending_hazards.push((owner, kind, pos, radius, damage));
+                    let life = h
+                        .get("remaining_life_sec")
+                        .and_then(|x| x.as_f64())
+                        .map(|x| x as f32);
+                    net.pending_hazards
+                        .push((owner, kind, pos, radius, damage, life));
                 }
             }
             let player_name = shell.as_deref().map(|sh| sh.player_name.clone());
@@ -3043,10 +3078,11 @@ fn handle_ws_packet(
         "peer_joined" => {
             if let Some(p) = v.get("peer") {
                 let info = parse_lobby_peer(p);
+                let mut active_sim = active_sim;
                 if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
                     && !cv.trim().is_empty()
                 {
-                    if let Some(sim) = active_sim {
+                    if let Some(sim) = active_sim.as_deref_mut() {
                         let _ = sim.session.set_remote_custom_vdf(info.peer_id, cv, vfs);
                     } else {
                         net.pending_remote_custom_vdfs
@@ -3054,14 +3090,21 @@ fn handle_ws_packet(
                     }
                 }
                 net.peers.retain(|x| x.peer_id != info.peer_id);
+                net.announce(active_sim, format!("{} entered the game", info.name));
                 net.peers.push(info);
             }
         }
         "peer_left" => {
             let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let name = net.peers.iter().find(|x| x.peer_id == pid);
+            let line = name.map(|p| format!("{} left the game", p.name));
             net.peers.retain(|x| x.peer_id != pid);
-            if let Some(sim) = active_sim {
+            let mut active_sim = active_sim;
+            if let Some(sim) = active_sim.as_deref_mut() {
                 sim.session.remove_remote_vehicle(pid);
+            }
+            if let Some(line) = line {
+                net.announce(active_sim, line);
             }
         }
         "peer_ready_changed" => {
@@ -3089,13 +3132,17 @@ fn handle_ws_packet(
                 .get("host_peer_id")
                 .and_then(|x| x.as_u64())
                 .map(|x| x as u32);
-            if let Some(sim) = active_sim {
+            let mut active_sim = active_sim;
+            if let Some(sim) = active_sim.as_deref_mut() {
                 sim.session.set_mp_ai_config(
                     net.room_ai_bots,
                     net.room_ai_difficulty,
                     net.is_host(),
                     vfs,
                 );
+            }
+            if net.is_host() {
+                net.announce(active_sim, "You have become the host of this game".into());
             }
         }
         "pong" => {
@@ -3155,6 +3202,15 @@ fn handle_ws_packet(
             }
             if let Some(sl) = v.get("sync_launch").and_then(|b| b.as_bool()) {
                 net.sync_launch = sl;
+            }
+            if let Some(tc) = v.get("team_count").and_then(|x| x.as_u64()) {
+                net.room_team_count = tc as u8;
+            }
+            if let Some(flags) = v.get("restrict_flags").and_then(|a| a.as_array()) {
+                net.room_restrict_flags = flags
+                    .iter()
+                    .filter_map(|f| f.as_str().map(str::to_string))
+                    .collect();
             }
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
@@ -3287,54 +3343,7 @@ fn handle_ws_packet(
                     if !net.is_host()
                         && let Some(bots) = p.get("bots").and_then(|b| b.as_array())
                     {
-                        for b in bots {
-                            let bid = b.get("id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            if bid == 0 {
-                                continue;
-                            }
-                            let bname = b
-                                .get("name")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("Bot")
-                                .to_string();
-                            let bteam = b.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-                            let bveh = b
-                                .get("vehicle")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("litstock.vdf")
-                                .to_string();
-                            let bpos = json_vec3(b.get("pos"));
-                            let brot = json_quat(b.get("rot"));
-                            let bvel = json_vec3(b.get("vel"));
-                            let bdest = b
-                                .get("destroyed")
-                                .and_then(|x| x.as_bool())
-                                .unwrap_or(false);
-                            sim.session.upsert_remote_peer_state(
-                                bid,
-                                bname,
-                                bteam,
-                                bveh.clone(),
-                                None,
-                                bpos,
-                                brot,
-                                bvel,
-                                bdest,
-                                false,
-                                Vec3::ZERO,
-                                0.0,
-                                Vec3::ZERO,
-                                true,
-                            );
-                            let _ = sim.session.try_apply_remote_vdf_by_name(bid, &bveh, vfs);
-                            let bsteer =
-                                b.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                            let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-                            let bwb =
-                                b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-                            sim.session
-                                .set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, 0);
-                        }
+                        apply_host_bots(&mut sim.session, bots, vfs);
                     }
                 }
             }
@@ -3418,79 +3427,7 @@ fn handle_ws_packet(
                     .and_then(|x| x.as_u64())
                     .map(|x| x as u32);
                 if from != net.local_peer_id {
-                    let mut team_scores = [0i32; 5];
-                    if let Some(arr) = v.get("team_scores").and_then(|a| a.as_array()) {
-                        for (i, val) in arr.iter().take(5).enumerate() {
-                            team_scores[i] = val.as_i64().unwrap_or(0) as i32;
-                        }
-                    }
-                    let mut trouts = Vec::new();
-                    if let Some(arr) = v.get("trouts").and_then(|a| a.as_array()) {
-                        for t in arr {
-                            let team = t.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-                            let carrier =
-                                t.get("carrier").and_then(|x| x.as_u64()).map(|x| x as u32);
-                            let p = json_vec3(t.get("pos"));
-                            let at_home =
-                                t.get("at_home").and_then(|b| b.as_bool()).unwrap_or(true);
-                            trouts.push((team, carrier, [p.x, p.y, p.z], at_home));
-                        }
-                    }
-                    let potato_carrier = v
-                        .get("potato")
-                        .and_then(|p| p.get("carrier"))
-                        .and_then(|x| x.as_u64())
-                        .map(|x| x as u32);
-                    let potato_timer = v
-                        .get("potato")
-                        .and_then(|p| p.get("timer"))
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(0.0) as f32;
-                    let match_over = v
-                        .get("match_over")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false);
-                    let match_time = v
-                        .get("match_time")
-                        .and_then(|x| x.as_f64())
-                        .map(|x| x as f32);
-                    let mut scores = Vec::new();
-                    if let Some(arr) = v.get("scores").and_then(|a| a.as_array()) {
-                        for s in arr {
-                            let vid = s.get("vid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let sc = s.get("score").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-                            let kills = s.get("kills").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let deaths =
-                                s.get("deaths").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let catches =
-                                s.get("catches").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let saves = s.get("saves").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let laps = s.get("laps").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let cp = s
-                                .get("next_checkpoint")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0) as usize;
-                            let cash = s.get("cash").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-                            let wins = s.get("wins").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let losses =
-                                s.get("losses").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let carries =
-                                s.get("carries").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            scores.push((
-                                vid, sc, kills, deaths, catches, saves, laps, cp, cash, wins,
-                                losses, carries,
-                            ));
-                        }
-                    }
-                    sim.session.apply_authoritative_mode_sync(
-                        team_scores,
-                        &trouts,
-                        potato_carrier,
-                        potato_timer,
-                        match_over,
-                        match_time,
-                        &scores,
-                    );
+                    apply_mode_sync(&mut sim.session, v);
                 }
             }
         }
@@ -3524,6 +3461,141 @@ fn handle_ws_packet(
             }
         }
         _ => {}
+    }
+}
+
+/// Shows the computer drivers which the host steers.
+fn apply_host_bots(
+    session: &mut i82_sim::SimSession,
+    bots: &[serde_json::Value],
+    vfs: &dyn i82_vfs::VfsProvider,
+) {
+    for b in bots {
+        let bid = b.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        if bid == 0 {
+            continue;
+        }
+        let bname = b
+            .get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Bot")
+            .to_string();
+        let bteam = b.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+        let bveh = b
+            .get("vehicle")
+            .and_then(|s| s.as_str())
+            .unwrap_or("litstock.vdf")
+            .to_string();
+        let bpos = json_vec3(b.get("pos"));
+        let brot = json_quat(b.get("rot"));
+        let bvel = json_vec3(b.get("vel"));
+        let bdest = b
+            .get("destroyed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        session.upsert_remote_peer_state(
+            bid,
+            bname,
+            bteam,
+            bveh.clone(),
+            None,
+            bpos,
+            brot,
+            bvel,
+            bdest,
+            false,
+            Vec3::ZERO,
+            0.0,
+            Vec3::ZERO,
+            true,
+        );
+        let _ = session.try_apply_remote_vdf_by_name(bid, &bveh, vfs);
+        let bsteer = b.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, 0);
+    }
+}
+
+/// Takes over the host's scores, clock and match end.
+fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
+    let mut team_scores = [0i32; 5];
+    if let Some(arr) = v.get("team_scores").and_then(|a| a.as_array()) {
+        for (i, val) in arr.iter().take(5).enumerate() {
+            team_scores[i] = val.as_i64().unwrap_or(0) as i32;
+        }
+    }
+    let mut trouts = Vec::new();
+    if let Some(arr) = v.get("trouts").and_then(|a| a.as_array()) {
+        for t in arr {
+            let team = t.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let carrier = t.get("carrier").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let p = json_vec3(t.get("pos"));
+            let at_home = t.get("at_home").and_then(|b| b.as_bool()).unwrap_or(true);
+            trouts.push((team, carrier, [p.x, p.y, p.z], at_home));
+        }
+    }
+    let potato_carrier = v
+        .get("potato")
+        .and_then(|p| p.get("carrier"))
+        .and_then(|x| x.as_u64())
+        .map(|x| x as u32);
+    let potato_timer = v
+        .get("potato")
+        .and_then(|p| p.get("timer"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0) as f32;
+    let match_over = v
+        .get("match_over")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let match_time = v
+        .get("match_time")
+        .and_then(|x| x.as_f64())
+        .map(|x| x as f32);
+    let mut scores = Vec::new();
+    if let Some(arr) = v.get("scores").and_then(|a| a.as_array()) {
+        for s in arr {
+            let vid = s.get("vid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let sc = s.get("score").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let kills = s.get("kills").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let deaths = s.get("deaths").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let catches = s.get("catches").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let saves = s.get("saves").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let laps = s.get("laps").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let cp = s
+                .get("next_checkpoint")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize;
+            let cash = s.get("cash").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let wins = s.get("wins").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let losses = s.get("losses").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let carries = s.get("carries").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            scores.push((
+                vid, sc, kills, deaths, catches, saves, laps, cp, cash, wins, losses, carries,
+            ));
+        }
+    }
+    session.apply_authoritative_mode_sync(
+        team_scores,
+        &trouts,
+        potato_carrier,
+        potato_timer,
+        match_over,
+        match_time,
+        &scores,
+    );
+    if match_over {
+        // Results open 20 s after the end, on the host's clock.
+        let mr = &mut session.mode_runtime;
+        let due = v.get("match_exit_due").and_then(|b| b.as_bool()) == Some(true);
+        mr.match_exit_deadline = v
+            .get("match_exit_remaining_sec")
+            .and_then(|x| x.as_f64())
+            .map(|left| f64::from(mr.match_time) + if due { -1. } else { left });
+        if let Some(banner) = v.get("banner").and_then(|s| s.as_str()) {
+            mr.status_banner = banner.to_string();
+        }
     }
 }
 
@@ -3717,6 +3789,80 @@ fn json_quat(v: Option<&serde_json::Value>) -> Quat {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn melee(vfs: &i82_vfs::LocalDirProvider) -> i82_sim::SimSession {
+        use i82_vfs::VfsProvider;
+        let text = i82_formats::ascii::decode_i82_text(&vfs.read_bytes("m10.msa").unwrap());
+        let msa = i82_formats::ascii::parse_msa(&text).unwrap();
+        let bytes = vfs.read_bytes(&msa.terrain_file).unwrap();
+        let terrain = i82_formats::mrm::MrmTerrain::parse(&bytes).unwrap();
+        i82_sim::SimSession::from_arena_with_mode(
+            "m10",
+            &msa,
+            terrain,
+            vfs,
+            None,
+            GameMode::KillFest,
+            false,
+        )
+    }
+
+    /// Feeds the host's own packets to a joining player's game.
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn joiners_see_target_and_finish_with_the_hosts_bots() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        let vfs = i82_vfs::LocalDirProvider::open(dir).unwrap();
+        let mut host = melee(&vfs);
+        host.set_local_peer_id(Some(100));
+        host.set_mp_ai_config(2, 1, true, &vfs);
+        let mut guest = melee(&vfs);
+        guest.set_local_peer_id(Some(101));
+        guest.set_mp_ai_config(2, 1, false, &vfs);
+
+        let bots = serde_json::to_value(host.mp_bot_poses()).unwrap();
+        let bots = bots.as_array().unwrap();
+        assert_eq!(bots.len(), 2);
+        apply_host_bots(&mut guest, bots, &vfs);
+        for b in bots {
+            let id = b["peer_id"].as_u64().unwrap() as u32;
+            assert!(guest.vehicles.iter().any(|v| v.id == id), "bot {id}");
+        }
+
+        // Without teams everybody is an enemy.
+        let at = guest.vehicles[0].position;
+        for v in guest.vehicles.iter_mut().skip(1) {
+            v.position = at + Vec3::new(20., 0., 0.);
+            v.engine_running = true;
+        }
+        assert!(guest.ensure_enemy_target());
+
+        let sync = |over: bool, due: bool, left: Option<f64>| {
+            serde_json::json!({
+                "team_scores": [0, 0, 0, 0, 0], "trouts": [], "scores": [],
+                "banner": "Someone won", "match_time": 60.0,
+                "match_over": over, "match_exit_due": due, "match_exit_remaining_sec": left,
+            })
+        };
+        apply_mode_sync(&mut guest, &sync(false, false, None));
+        assert!(!guest.mode_runtime.match_exit_due());
+        apply_mode_sync(&mut guest, &sync(true, false, Some(20.)));
+        assert!(!guest.mode_runtime.match_exit_due(), "20 s of celebration");
+        assert_eq!(guest.mode_runtime.status_banner, "Someone won");
+        apply_mode_sync(&mut guest, &sync(true, true, Some(0.)));
+        assert!(guest.mode_runtime.match_exit_due());
+    }
+
+    #[test]
+    fn every_bindable_key_survives_saving() {
+        for key in [KeyCode::Insert, KeyCode::CapsLock, KeyCode::NumpadMultiply] {
+            let mut kb = KeyBindings::default();
+            set_keybind(&mut kb, "horn", key);
+            let mut loaded = KeyBindings::default();
+            loaded.apply_json(&kb.to_json());
+            assert_eq!(loaded.horn, key);
+        }
+    }
 
     #[test]
     fn wave188_credits_audio_spawns_once_and_despawns_on_leave() {

@@ -32,8 +32,36 @@ const MAX_FIRE_SPLASH: f32 = 80.0;
 const MIN_HAZARD_RADIUS: f32 = 0.5;
 const MAX_HAZARD_RADIUS: f32 = 25.0;
 const MAX_HAZARD_DAMAGE: f32 = 25_000.0;
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A peer which answers no ping for this long is dropped, so a lost host cannot freeze a game.
+const PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// WebSocket close status sent to a kicked socket: 1008, policy violation.
 const KICKED_CLOSE_CODE: u16 = 1008;
+
+/// Key, name, description, arena and mode of the rooms which are always open.
+const OFFICIAL_ROOMS: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "official-circle-trout",
+        "Circle of Death - Trout",
+        "Official 24/7 Capture the Trout lobby on m10 Circle of Death.",
+        "m10",
+        "ctt",
+    ),
+    (
+        "official-mall-killfest",
+        "Mall Brawl - Kill Fest",
+        "Official 24/7 plate-glass demolition derby in Desert Hills Mall (m03).",
+        "m03",
+        "killfest",
+    ),
+    (
+        "official-vegas-potato",
+        "Vegas Strip - Hot Potato",
+        "Official 24/7 Hot Potato showdown on Las Vegas Strip (m05).",
+        "m05",
+        "potato",
+    ),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotPose {
@@ -1088,7 +1116,10 @@ fn validate_custom_vdf_for_room_with_classes(
             "no_missiles" => {
                 if let Some(w) = def.weapons.iter().find(|w| {
                     let low = w.name.to_ascii_lowercase();
-                    low.contains("missile") || low.contains("aim-nein") || low.contains("dr. radar")
+                    // The original's readme: mortars are in the rocket/missile family.
+                    ["missile", "rocket", "mortar", "aim-nein", "dr. radar"]
+                        .iter()
+                        .any(|n| low.contains(n))
                 }) {
                     return Err(format!(
                         "Vehicle violates room rule no_missiles ({})",
@@ -1407,29 +1438,7 @@ impl MpHub {
         map_rules: HashMap<String, MapWeaponRestrictions>,
     ) -> Arc<Self> {
         let mut initial = HashMap::new();
-        for (id, name, desc, arena, mode) in [
-            (
-                "official-circle-trout",
-                "Circle of Death - Trout",
-                "Official 24/7 Capture the Trout lobby on m10 Circle of Death.",
-                "m10",
-                "ctt",
-            ),
-            (
-                "official-mall-killfest",
-                "Mall Brawl - Kill Fest",
-                "Official 24/7 plate-glass demolition derby in Desert Hills Mall (m03).",
-                "m03",
-                "killfest",
-            ),
-            (
-                "official-vegas-potato",
-                "Vegas Strip - Hot Potato",
-                "Official 24/7 Hot Potato showdown on Las Vegas Strip (m05).",
-                "m05",
-                "potato",
-            ),
-        ] {
+        for (id, name, desc, arena, mode) in OFFICIAL_ROOMS {
             let (tx, _) = broadcast::channel(256);
             initial.insert(
                 id.to_string(),
@@ -1730,6 +1739,16 @@ impl MpHub {
                     r.ai_difficulty = default_ai_difficulty();
                     r.broken_props.clear();
                     r.active_hazards.clear();
+                    if let Some(&(_, _, _, arena, mode)) =
+                        OFFICIAL_ROOMS.iter().find(|o| o.0 == room_key)
+                    {
+                        r.arena = arena.to_string();
+                        r.mode = mode.to_string();
+                        r.team_count = 0;
+                        r.sync_launch = false;
+                        r.host_flags.clear();
+                        self.refresh_map_rules(r);
+                    }
                 } else {
                     rooms.remove(room_key);
                 }
@@ -1855,13 +1874,27 @@ impl MpHub {
         let mut rx: Option<broadcast::Receiver<RoomMessage>> = None;
         let mut limiter = PacketRateLimiter::new(Instant::now());
         let mut logged_invalid_packet = false;
+        // Browsers and tungstenite answer pings themselves, even while a game loads or its tab is
+        // hidden, so silence means the connection is gone.
+        let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        let mut last_heard = Instant::now();
 
         loop {
             tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_heard.elapsed() > PEER_TIMEOUT {
+                        eprintln!("[mp] peer {peer_id} timed out");
+                        break;
+                    }
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
                 incoming = socket.recv() => {
                     let Some(Ok(msg)) = incoming else {
                         break;
                     };
+                    last_heard = Instant::now();
                     let Message::Text(text) = msg else {
                         if matches!(msg, Message::Close(_)) {
                             break;
@@ -2021,7 +2054,12 @@ impl MpHub {
                                     // M6 + N2: CTT (2 teams) and Team Kill Fest (2-4 teams) assign balanced teams; FFA uses team 0
                                     let tc = effective_team_count(&r.mode, r.team_count);
                                     let team = if tc >= 2 {
-                                        (r.peers.len() % tc) as i32 + 1
+                                        // Retail readme: the team with the fewest players.
+                                        (1..=tc as i32)
+                                            .min_by_key(|t| {
+                                                r.peers.values().filter(|p| p.team == *t).count()
+                                            })
+                                            .unwrap_or(1)
                                     } else {
                                         0
                                     };
@@ -2640,9 +2678,10 @@ impl MpHub {
                         }
                         ClientPacket::SetTeam { team } => {
                             if let Some(rk) = &joined_room {
-                                let team = team.clamp(0, 4);
                                 let mut rooms = self.rooms.write().await;
                                 if let Some(r) = rooms.get_mut(rk)
+                                    && let teams = effective_team_count(&r.mode, r.team_count)
+                                    && let team = team.clamp(teams.min(1) as i32, teams as i32)
                                     && let Some(peer) = r.peers.get_mut(&peer_id)
                                 {
                                     peer.team = team;
@@ -2965,13 +3004,20 @@ mod tests {
         let after_create = hub.list_rooms().await;
         assert_eq!(after_create.len(), 4);
 
+        // An official room forgets what its last host changed.
+        hub.rooms
+            .write()
+            .await
+            .get_mut("official-circle-trout")
+            .expect("official room")
+            .arena = "m05".to_string();
         hub.remove_peer_from_room("official-circle-trout", 101)
             .await;
         assert!(
             hub.list_rooms()
                 .await
                 .iter()
-                .any(|r| r.room == "official-circle-trout")
+                .any(|r| r.room == "official-circle-trout" && r.arena == "m10")
         );
 
         hub.remove_peer_from_room(&created.room, 102).await;
@@ -3818,6 +3864,13 @@ Vehicle_Data {
         assert!(
             validate_custom_vdf_for_room(Some(lmg_vdf), &make_room(vec!["no_weapons"])).is_err()
         );
+        for name in ["Fire-Rite_Rocket", "Mortar"] {
+            let vdf = lmg_vdf.replace("Light_Machine_Gun", name);
+            assert!(
+                validate_custom_vdf_for_room(Some(&vdf), &make_room(vec!["no_missiles"])).is_err(),
+                "{name}"
+            );
+        }
         let bumper_vdf = "Vehicle_Object\nVehicle_Data {\n Variant_Name = T\n Chassis = colightn.cdf\n Weapons {\n  FrontBumper {\n   Name = Structo_Bumper\n   X = 0\n   Y = 0\n  }\n }\n}";
         assert!(
             validate_custom_vdf_for_room(Some(bumper_vdf), &make_room(vec!["no_bumpers"])).is_err()
@@ -4481,6 +4534,12 @@ Vehicle_Data {
             }
             loop {
                 if let Some((opcode, payload)) = self.take_frame() {
+                    if opcode == 0x9 {
+                        // An empty masked pong, as browsers send by themselves.
+                        let pong = [0x8A, 0x80, 0, 0, 0, 0];
+                        self.stream.write_all(&pong).await.expect("write a pong");
+                        continue;
+                    }
                     return match opcode {
                         0x1 => {
                             let text =

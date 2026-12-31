@@ -1230,6 +1230,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn haze_is_finite_on_every_reference_arena_and_leaves_night_fog_linear() {
         let Some(vfs) = retail() else { return };
         for (level, daylit) in [("m10", true), ("m05", false), ("m01", true), ("m07", false)] {
@@ -1273,6 +1274,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn retail_ground_textures_produce_valid_gpu_maps_in_reference_arenas() {
         let Some(vfs) = retail() else { return };
         let cfg = I82RenderConfig {

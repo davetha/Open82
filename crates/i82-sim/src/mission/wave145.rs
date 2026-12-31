@@ -36,6 +36,7 @@ fn wave145_handgun() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave145_messages() {
     let Some(archive) = load_test_session_mode("m02", GameMode::KillFest, false) else {
         return;

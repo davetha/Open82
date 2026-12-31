@@ -187,6 +187,7 @@ fn wave76_driving_overhang() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave76_shared_victim() {
     for splash_first in [false, true] {
         for reverse in [false, true] {

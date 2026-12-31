@@ -11,6 +11,7 @@ use crate::{
 };
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave70_t11_ground_zero_boundary() {
     for (offset, phase) in [(-1, 4), (0, 5), (1, 5)] {
         let Some((mut sim, i)) = survivor_session() else {
@@ -50,6 +51,7 @@ fn wave70_t11_ground_zero_boundary() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave70_t11_survivor_escape() {
     let Some((mut sim, i)) = survivor_session() else {
         return;
@@ -108,6 +110,7 @@ fn wave70_t11_survivor_escape() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave70_t09_adjacent_span_landings() {
     for front_first in [true, false] {
         let Some((mut sim, i, bi)) = on_bridge() else {
@@ -339,6 +342,7 @@ fn wave70_rotated_gate_walkers() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave70_heavy_reverse_flat_and_service_brake() {
     let Some(retail) = load_test_session_mode("m03", GameMode::KillFest, false) else {
         return;

@@ -129,13 +129,14 @@ pub const WEIGHT_CLASS_LIMITS: &[(&str, &str)] = &[
 pub const LOST_AUDIO_PER_PAGE: usize = 7;
 
 pub const RETAIL_RESTRICT_FLAGS: &[(&str, &str)] = &[
+    ("no_weapons", "No Weapons"),
     ("no_specials", "No Specials"),
     ("no_droppers", "No Droppers"),
     ("no_mortars", "No Mortars"),
     ("no_shields", "No Shields"),
     ("no_armor", "No Armor"),
     ("no_bumpers", "No Bumpers"),
-    ("no_missiles", "No Missiles"),
+    ("no_missiles", "No Rockets/Missiles"),
     ("no_energy_weapons", "No Energy"),
     ("no_liquid_throwers", "No Liquid/Flame"),
     ("no_slug", "No Slug/MG"),
@@ -297,6 +298,7 @@ pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("look_back", "Look Back"),
     ("show_scores", "Scoreboard"),
     ("chat", "In-Game Chat"),
+    ("team_chat", "Team Chat"),
 ];
 
 pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
@@ -344,6 +346,7 @@ pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
         "look_back" => kb.look_back,
         "show_scores" => kb.show_scores,
         "chat" => kb.chat,
+        "team_chat" => kb.team_chat,
         _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
     }
 }
@@ -393,6 +396,7 @@ fn assign_keybind_raw(kb: &mut KeyBindings, id: &str, code: KeyCode) {
         "look_back" => kb.look_back = code,
         "show_scores" => kb.show_scores = code,
         "chat" => kb.chat = code,
+        "team_chat" => kb.team_chat = code,
         _ => {}
     }
 }
@@ -463,6 +467,10 @@ pub struct ShellState {
     pub host_max_value: u32,
     pub host_restrict_flags: Vec<String>,
     pub host_sync_launch: bool,
+    /// Kill Fest teams: 0 for everyone against everyone, or 2 to 4.
+    pub host_team_count: u8,
+    /// Driver Level for the trip: 0 low, 1 medium, 2 high.
+    pub trip_skill: u8,
     pub host_auto_respawn: bool,
     pub mp_chat_channel: u8,
     pub mp_whisper_peer_idx: usize,
@@ -568,6 +576,8 @@ impl ShellState {
             host_max_value: 0,
             host_restrict_flags: Vec::new(),
             host_sync_launch: false,
+            host_team_count: 0,
+            trip_skill: 1,
             host_auto_respawn: false,
             mp_chat_channel: 0,
             mp_whisper_peer_idx: 0,
@@ -907,6 +917,8 @@ pub struct ShellPersistedSettings {
     #[serde(deserialize_with = "deserialize_or_default")]
     pub last_trip_mission: Option<String>,
     #[serde(deserialize_with = "deserialize_or_default")]
+    pub trip_skill: Option<u8>,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub trip_save_slots: Vec<Option<TripSaveSlot>>,
 }
 
@@ -938,6 +950,7 @@ impl Default for ShellPersistedSettings {
             keybindings_json: None,
             completed_missions: Vec::new(),
             last_trip_mission: None,
+            trip_skill: None,
             trip_save_slots: Vec::new(),
         }
     }

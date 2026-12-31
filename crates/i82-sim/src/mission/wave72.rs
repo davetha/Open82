@@ -35,6 +35,7 @@ pub(crate) fn trace_vehicle(v: &VehicleState, input: VehicleInput) {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave72_t11_recording() {
     let Some(mut sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
         return;
@@ -99,6 +100,7 @@ fn wave72_heading_rounding() {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave72_t09_sweep() {
     let Some((base, i, bi)) = on_bridge() else {
         return;
@@ -410,6 +412,7 @@ pub(super) fn t17_takeover() -> Option<crate::SimSession> {
 }
 
 #[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave72_t17_team_swap() {
     let Some(mut sim) = t17_takeover() else {
         return;

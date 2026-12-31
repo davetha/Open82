@@ -403,7 +403,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn decode_all_shipped_ui555_and_ui565_rims() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let p555 = game_data_path("Data/Shell/ui555.zfs");
         let p565 = game_data_path("Data/Shell/ui565.zfs");
         if !p555.exists() || !p565.exists() {
@@ -458,7 +461,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn decode_all_shipped_bmps_tgas_and_paintjobs() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        assert!(std::path::Path::new(data).exists(), "needs the game files");
         let bmp_zfs = game_data_path("bmp.zfs");
         let tga_zfs = game_data_path("tga.zfs");
         let paint_dir = game_data_path("paint");
