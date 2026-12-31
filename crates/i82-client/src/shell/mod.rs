@@ -231,6 +231,7 @@ fn setup_shell_system(
         }
         state.lost_features = saved.lost_features;
         state.profanity_vo = saved.profanity_vo;
+        state.subtitles_enabled = saved.subtitles_enabled;
         state.bail_out_dive = saved.bail_out_dive;
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
         if let Some(kb_json) = saved.keybindings_json.as_deref() {
@@ -318,6 +319,7 @@ fn persist_shell_settings(
         muted: audio_bank.is_some_and(|b| b.muted),
         lost_features: shell.lost_features,
         profanity_vo: shell.profanity_vo,
+        subtitles_enabled: shell.subtitles_enabled,
         bail_out_dive: shell.bail_out_dive,
         particle_detail: shell.particle_detail,
         vehicle_vdf: catalog.loaded.then(|| shell.garage.vehicle_vdf.clone()),
@@ -473,6 +475,29 @@ fn shell_input_system(
                     }
                     shell.dirty = true;
                 }
+                Key::Tab => {
+                    let screen_fields: &[TextFieldId] = match shell.screen {
+                        ShellScreen::Multiplayer => &[
+                            TextFieldId::PlayerName,
+                            TextFieldId::ServerUrl,
+                            TextFieldId::JoinPassword,
+                            TextFieldId::ChatInput,
+                        ],
+                        ShellScreen::HostMp => &[
+                            TextFieldId::HostRoomName,
+                            TextFieldId::HostPassword,
+                            TextFieldId::HostRoomDesc,
+                        ],
+                        ShellScreen::Options => &[TextFieldId::CheatCode],
+                        _ => &[],
+                    };
+                    if let Some(cur) = shell.focused_field
+                        && let Some(pos) = screen_fields.iter().position(|&f| f == cur)
+                    {
+                        shell.focused_field = Some(screen_fields[(pos + 1) % screen_fields.len()]);
+                        shell.dirty = true;
+                    }
+                }
                 Key::Backspace => {
                     if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url) {
                         buf.pop();
@@ -481,7 +506,7 @@ fn shell_input_system(
                 }
                 Key::Space => {
                     if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url)
-                        && buf.len() < 80
+                        && buf.chars().count() < 80
                     {
                         buf.push(' ');
                         shell.dirty = true;
@@ -490,7 +515,7 @@ fn shell_input_system(
                 Key::Character(ch) => {
                     if let Some(buf) = shell.focused_text_mut(&mut net.server_base_url) {
                         for c in ch.chars() {
-                            if !c.is_control() && buf.len() < 80 {
+                            if !c.is_control() && buf.chars().count() < 80 {
                                 buf.push(c);
                             }
                         }
@@ -999,6 +1024,32 @@ fn shell_button_system(
             ShellAction::CycleCustomBotLevel(idx, d) => {
                 if let Some(bot) = shell.ia_custom_roster.get_mut(idx) {
                     bot.aggression = (bot.aggression as i32 + d).rem_euclid(5) as u8;
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::CycleCustomBotVehicle(idx) => {
+                let vehicles = shell.available_vehicles(&catalog);
+                if !vehicles.is_empty()
+                    && let Some(bot) = shell.ia_custom_roster.get_mut(idx)
+                {
+                    let cur = vehicles
+                        .iter()
+                        .position(|v| v.vdf.eq_ignore_ascii_case(&bot.vdf_file))
+                        .unwrap_or(0);
+                    let next = &vehicles[(cur + 1) % vehicles.len()];
+                    bot.vdf_file = next.vdf.clone();
+                    shell.status_message =
+                        Some(format!("Bot {} ({}) car: {}", idx + 1, bot.name, next.name));
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::CycleCustomBotTeam(idx) => {
+                if let Some(bot) = shell.ia_custom_roster.get_mut(idx) {
+                    bot.team = if bot.team >= 4 {
+                        1
+                    } else {
+                        bot.team.max(1) + 1
+                    };
                     shell.dirty = true;
                 }
             }
@@ -1948,6 +1999,14 @@ fn shell_button_system(
                 ));
                 shell.dirty = true;
             }
+            ShellAction::OptionsToggleSubtitles => {
+                shell.subtitles_enabled = !shell.subtitles_enabled;
+                shell.status_message = Some(format!(
+                    "Mission Subtitles / Captions: {}",
+                    if shell.subtitles_enabled { "ON" } else { "OFF" }
+                ));
+                shell.dirty = true;
+            }
             ShellAction::OptionsToggleBailOutDive => {
                 shell.bail_out_dive = !shell.bail_out_dive;
                 if let Some(sim) = active_sim.as_deref_mut() {
@@ -1991,10 +2050,17 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::OptionsTestPoetry => {
-                if let Some(clip) = catalog.garage.poetry_clips.first() {
-                    shell.status_message = Some(format!("Playing poetry clip: {clip}"));
+                if !catalog.garage.poetry_clips.is_empty() {
+                    let idx = shell.poetry_idx % catalog.garage.poetry_clips.len();
+                    let clip = catalog.garage.poetry_clips[idx].clone();
+                    shell.poetry_idx = (idx + 1) % catalog.garage.poetry_clips.len();
+                    shell.status_message = Some(format!(
+                        "Playing Taurus poetry #{}/{}: {clip}",
+                        idx + 1,
+                        catalog.garage.poetry_clips.len()
+                    ));
                     #[cfg(target_arch = "wasm32")]
-                    crate::wasm_push_vo_event(clip, 0.85);
+                    crate::wasm_push_vo_event(&clip, 0.85);
                     #[cfg(not(target_arch = "wasm32"))]
                     play_shell_sfx(
                         &mut commands,

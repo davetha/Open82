@@ -6695,21 +6695,6 @@ pub fn step_simulation_system(
             now_secs,
             local_player_vid,
         );
-        if !sim_res.subtitles.entries.is_empty() {
-            for ev in &step_events {
-                if let SimEvent::MissionVo { clip } = ev {
-                    let key = clip
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(clip)
-                        .trim()
-                        .to_ascii_lowercase();
-                    if let Some(caption) = sim_res.subtitles.entries.get(&key).cloned() {
-                        sim_res.session.push_feed(caption);
-                    }
-                }
-            }
-        }
         for &(wav, vol, min_int) in &extra_one_shots {
             play_one_shot(
                 &mut commands,
@@ -6864,6 +6849,26 @@ pub fn step_simulation_system(
                         now_secs,
                         stride_dt,
                     );
+                }
+            }
+        }
+    }
+
+    // P1-21: Emit authentic retail subtitle.txt captions on BOTH Native Desktop and WebAssembly
+    // whenever Mission Subtitles are enabled (even if audio is muted or AudioPlugin is disabled).
+    if shell_state.as_deref().is_none_or(|s| s.subtitles_enabled)
+        && !sim_res.subtitles.entries.is_empty()
+    {
+        for ev in &step_events {
+            if let SimEvent::MissionVo { clip } = ev {
+                let key = clip
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(clip)
+                    .trim()
+                    .to_ascii_lowercase();
+                if let Some(caption) = sim_res.subtitles.entries.get(&key).cloned() {
+                    sim_res.session.push_feed(caption);
                 }
             }
         }

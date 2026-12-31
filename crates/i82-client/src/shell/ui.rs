@@ -157,6 +157,8 @@ pub enum ShellAction {
     CycleIaCondition(i32),
     ToggleIaCustomRoster,
     CycleCustomBotLevel(usize, i32),
+    CycleCustomBotVehicle(usize),
+    CycleCustomBotTeam(usize),
     FocusField(TextFieldId),
     ToggleDropdown(DropdownId),
     CloseDropdown,
@@ -228,6 +230,7 @@ pub enum ShellAction {
     OptionsCycleSfxVol(i32),
     OptionsCycleMusicVol(i32),
     OptionsToggleProfanityVo,
+    OptionsToggleSubtitles,
     OptionsToggleBailOutDive,
     OptionsCycleParticleDetail,
     OptionsToggleDebugOverlay,
@@ -373,6 +376,8 @@ pub fn shell_pointer_hit_test_system(
     }
     if let Some(act) = fired_action {
         pending.actions.push(act);
+    } else if clicked && shell.focused_field.is_some() {
+        pending.actions.push(ShellAction::CloseDropdown);
     }
     if now_hovered_key.is_some() && now_hovered_key != pending.last_hovered_key {
         pending.hover_entered = true;
@@ -1911,13 +1916,51 @@ fn render_instant_action_screen(
     );
     if shell.ia_use_custom_roster {
         for (idx, bot) in shell.ia_custom_roster.iter().enumerate() {
+            let row = commands
+                .spawn((
+                    ChildOf(left),
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(4.0),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                ))
+                .id();
+            let skill_wrap = commands
+                .spawn((
+                    ChildOf(row),
+                    Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    },
+                ))
+                .id();
             spawn_cycle_row(
                 commands,
-                left,
-                &format!("BOT {}: {}", idx + 1, bot.name),
-                &format!("Lvl {}/5 ({})", bot.aggression + 1, bot.vdf_file),
+                skill_wrap,
+                &format!("B{} {}", idx + 1, bot.name),
+                &format!("L{}", bot.aggression + 1),
                 ShellAction::CycleCustomBotLevel(idx, -1),
                 ShellAction::CycleCustomBotLevel(idx, 1),
+                chrome,
+            );
+            let car_short = bot.vdf_file.trim_end_matches(".vdf");
+            spawn_small_btn(
+                commands,
+                row,
+                car_short,
+                ShellAction::CycleCustomBotVehicle(idx),
+                C_MINT,
+                chrome,
+            );
+            spawn_small_btn(
+                commands,
+                row,
+                &format!("T{}", bot.team.clamp(1, 4)),
+                ShellAction::CycleCustomBotTeam(idx),
+                C_AMBER,
                 chrome,
             );
         }
@@ -4728,6 +4771,14 @@ fn render_options_screen(
                 "Uncensored Profanity VO",
                 on_off(shell.profanity_vo),
                 ShellAction::OptionsToggleProfanityVo,
+                chrome,
+            );
+            spawn_push_btn(
+                commands,
+                body,
+                "Mission Subtitles / Captions",
+                on_off(shell.subtitles_enabled),
+                ShellAction::OptionsToggleSubtitles,
                 chrome,
             );
             spawn_push_btn(
