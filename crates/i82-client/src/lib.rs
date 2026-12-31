@@ -15059,6 +15059,28 @@ mod wasm_entry {
                     if let Some(snd) = cdf.chassis.engine_stock {
                         more.push(snd);
                     }
+                } else if name.ends_with(".stf")
+                    && let Ok(bytes) = vfs.overlay.read_bytes(name)
+                    && let Ok(stf) = i82_formats::ascii::parse_stf(&decode_i82_text(&bytes))
+                {
+                    for geom in &stf.entity.geometry_files {
+                        more.push(geom.to_ascii_lowercase().replace(".six", ".sbx"));
+                    }
+                } else if (name.ends_with(".mrm") || name.ends_with(".mr~"))
+                    && let Ok(raw_bytes) = vfs.overlay.read_bytes(name)
+                {
+                    let mrm_bytes: Option<Vec<u8>> = if name.ends_with(".mr~") {
+                        i82_vfs::lzb::decompress_lzb(&raw_bytes).ok()
+                    } else {
+                        Some(raw_bytes)
+                    };
+                    if let Some(bytes) = mrm_bytes
+                        && let Ok(mrm) = MrmTerrain::parse(&bytes)
+                    {
+                        for tex in &mrm.textures {
+                            more.push(tex.name.clone());
+                        }
+                    }
                 } else if name.ends_with(".sbx")
                     && let Ok(bytes) = vfs.overlay.read_bytes(name)
                     && let Ok(model) = SbxModel::parse(&bytes)
@@ -15068,6 +15090,92 @@ mod wasm_entry {
             }
             for dep in more {
                 enqueue_fetch(&mut loader, &dep);
+            }
+        }
+
+        // Wave 199: parse the arena `.msa` immediately on arrival (overlapping `.mrm`/`.stf`/sky
+        // fetches with the starter pack instead of serializing behind all starter downloads).
+        let msa_name_early = if loader.level.to_ascii_lowercase().ends_with(".msa") {
+            loader.level.clone()
+        } else {
+            format!("{}.msa", loader.level)
+        };
+        if loader.stage == WasmLoadStage::FetchingMsa {
+            super::prune_old_arena_bound_retries(&mut loader.pending_remote_vdfs);
+            if msa_name_early.eq_ignore_ascii_case("m07a.msa")
+                && !vfs.overlay.exists("m07a.msa")
+                && vfs.overlay.exists("m07.msa")
+            {
+                let _ = super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), &vfs.overlay);
+                if let Some(ov) = WASM_OVERLAY.get() {
+                    let _ = super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), ov);
+                }
+            }
+            if let Ok(bytes) = vfs.overlay.read_bytes(&msa_name_early)
+                && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
+            {
+                enqueue_fetch(&mut loader, &msa.terrain_file);
+                enqueue_fetch(&mut loader, &msa.sky.sky_texture);
+                enqueue_fetch(&mut loader, &msa.sky.horizon_texture);
+                if let Some(wt) = msa.water.texture.as_deref() {
+                    enqueue_fetch(&mut loader, wt);
+                }
+                if !msa.world.reflection_map.is_empty() {
+                    enqueue_fetch(&mut loader, &msa.world.reflection_map);
+                }
+                if !msa.world.underground_reflection_map.is_empty() {
+                    enqueue_fetch(&mut loader, &msa.world.underground_reflection_map);
+                }
+                if let Some(aim) = msa.ai_mesh.as_deref() {
+                    enqueue_fetch(&mut loader, aim);
+                }
+                for road in &msa.roads {
+                    enqueue_fetch(&mut loader, &road.filename);
+                }
+                for obj in &msa.objects {
+                    enqueue_fetch(&mut loader, &obj.file);
+                }
+                let stem_low = msa_name_early
+                    .trim_end_matches(".msa")
+                    .trim_end_matches(".MSA")
+                    .to_ascii_lowercase();
+                if ["m02", "m05", "m06", "m09", "m12", "m14", "m15"].contains(&stem_low.as_str()) {
+                    for va in [
+                        "vaL_X999.vdf",
+                        "vaLal999.vdf",
+                        "vaLer999.vdf",
+                        "vaLle999.vdf",
+                        "vaLom999.vdf",
+                        "vaLon998.vdf",
+                        "vaLon999.vdf",
+                        "vaLup998.vdf",
+                        "vaLup999.vdf",
+                        "vaMAm998.vdf",
+                        "vaM_J999.vdf",
+                        "vaMeo999.vdf",
+                        "vaMna999.vdf",
+                        "vaMno999.vdf",
+                        "vaMra998.vdf",
+                        "vaMta998.vdf",
+                        "vaOan999.vdf",
+                        "vaOen999.vdf",
+                        "vaOer995.vdf",
+                        "vaOer996.vdf",
+                        "vaOer997.vdf",
+                        "vaOer998.vdf",
+                        "vaOer999.vdf",
+                        "vaS0x999.vdf",
+                        "vaS3s999.vdf",
+                        "vaSBs999.vdf",
+                        "vaSau999.vdf",
+                        "vaSht999.vdf",
+                        "vaSny999.vdf",
+                        "vaSpe999.vdf",
+                    ] {
+                        enqueue_fetch(&mut loader, va);
+                    }
+                }
+                loader.stage = WasmLoadStage::FetchingDependencies;
             }
         }
 
