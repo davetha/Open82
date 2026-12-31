@@ -5,10 +5,10 @@ use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use i82_formats::ascii::{MsaLevel, RoadDef, RoadSegment};
-use i82_formats::mrm::{MrmTerrain, MrmTile, GRID_TILES, HEIGHT_SCALE, TILE_SIZE};
+use i82_formats::mrm::{GRID_TILES, HEIGHT_SCALE, MrmTerrain, MrmTile, TILE_SIZE};
 use i82_vfs::VfsProvider;
 
-use crate::realism::{flip_tangent_handedness, SurfaceClass};
+use crate::realism::{SurfaceClass, flip_tangent_handedness};
 use crate::rt_bake::ArenaRtBaker;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult};
@@ -271,14 +271,14 @@ fn road_samples(seg: &RoadSegment) -> Vec<Vec3> {
             let chord = (ctrl[1] - ctrl[0]).length()
                 + (ctrl[2] - ctrl[1]).length()
                 + (ctrl[3] - ctrl[2]).length();
-            let steps = ((chord / 2.0).ceil() as usize).clamp(16, 192);
+            let steps = ((chord / 1.25).ceil() as usize).clamp(16, 256);
             (0..=steps)
                 .map(|i| eval_cubic_bezier(ctrl, i as f32 / steps as f32))
                 .collect()
         }
         RoadSegment::Straight(pts) => {
             let len = (pts[1] - pts[0]).length();
-            let steps = ((len / 2.0).ceil() as usize).clamp(4, 192);
+            let steps = ((len / 1.25).ceil() as usize).clamp(4, 256);
             (0..=steps)
                 .map(|i| pts[0].lerp(pts[1], i as f32 / steps as f32))
                 .collect()
@@ -290,7 +290,7 @@ fn build_road_mesh(road: &RoadDef, mrm: &MrmTerrain) -> Option<Mesh> {
     // Retail DLL 0x100a5975: full road width is lanes * 5.0 m
     let half_width = (road.lanes.max(1) as f32 * 5.0) * 0.5;
     let width = half_width * 2.0;
-    const CROSS_STEPS: usize = 4; // 4 cross-width strips hug banked slopes & tile diagonals
+    const CROSS_STEPS: usize = 8; // 8 cross-width strips hug banked slopes & tile diagonals
     const ROAD_CLEARANCE_Y: f32 = 0.04;
     type RoadSample = (Vec3, Vec3, f32);
     type RoadRow = (Vec<RoadSample>, f32);
@@ -346,52 +346,110 @@ fn build_road_mesh(road: &RoadDef, mrm: &MrmTerrain) -> Option<Mesh> {
                     let (pr, prn, ur) = prow[k + 1];
                     let (cl, cln, _) = row[k];
                     let (cr, crn, _) = row[k + 1];
-                    let tri_n = (cl - pl).cross(pr - pl);
-                    if tri_n.y >= 0.0 {
-                        acc.push_triangle(
+                    let mid_xz = (pl + pr + cl + cr) * 0.25;
+                    let mid_gh = mrm
+                        .sample_height(mid_xz.x, mid_xz.z)
+                        .unwrap_or(mid_xz.y - ROAD_CLEARANCE_Y);
+                    let mid_y = mid_gh + ROAD_CLEARANCE_Y;
+                    let push_up = |acc: &mut MeshAccumulator,
+                                   a: Vec3,
+                                   an: Vec3,
+                                   auv: [f32; 2],
+                                   b: Vec3,
+                                   bn: Vec3,
+                                   buv: [f32; 2],
+                                   c: Vec3,
+                                   cn: Vec3,
+                                   cuv: [f32; 2]| {
+                        if (b - a).cross(c - a).y >= 0.0 {
+                            acc.push_triangle(a, an, auv, b, bn, buv, c, cn, cuv);
+                        } else {
+                            acc.push_triangle(a, an, auv, c, cn, cuv, b, bn, buv);
+                        }
+                    };
+                    // Wave 215: when a terrain ridge/diagonal bulges above a road quad's planar
+                    // midpoint (e.g. hilly curves on m08 Rank's Pit), split the quad at its exact
+                    // terrain-hugging center so zero ground triangles poke through the road surface
+                    // while every vertex stays locked to exact +0.04 m clearance.
+                    if mid_y > mid_xz.y + 0.003 {
+                        let mid = Vec3::new(mid_xz.x, mid_y, mid_xz.z);
+                        let mid_n = mrm
+                            .sample(mid.x, mid.z)
+                            .map(|s| Vec3::from_array(s.normal))
+                            .unwrap_or(Vec3::Y);
+                        let mid_uv = [(ul + ur) * 0.5, (pv + v_coord) * 0.5];
+                        push_up(
+                            &mut acc,
                             pl,
                             pln,
                             [ul, pv],
                             cl,
                             cln,
                             [ul, v_coord],
-                            pr,
-                            prn,
-                            [ur, pv],
+                            mid,
+                            mid_n,
+                            mid_uv,
                         );
-                        acc.push_triangle(
-                            pr,
-                            prn,
-                            [ur, pv],
+                        push_up(
+                            &mut acc,
                             cl,
                             cln,
                             [ul, v_coord],
                             cr,
                             crn,
                             [ur, v_coord],
+                            mid,
+                            mid_n,
+                            mid_uv,
+                        );
+                        push_up(
+                            &mut acc,
+                            cr,
+                            crn,
+                            [ur, v_coord],
+                            pr,
+                            prn,
+                            [ur, pv],
+                            mid,
+                            mid_n,
+                            mid_uv,
+                        );
+                        push_up(
+                            &mut acc,
+                            pr,
+                            prn,
+                            [ur, pv],
+                            pl,
+                            pln,
+                            [ul, pv],
+                            mid,
+                            mid_n,
+                            mid_uv,
                         );
                     } else {
-                        acc.push_triangle(
+                        push_up(
+                            &mut acc,
                             pl,
                             pln,
                             [ul, pv],
+                            cl,
+                            cln,
+                            [ul, v_coord],
+                            pr,
+                            prn,
+                            [ur, pv],
+                        );
+                        push_up(
+                            &mut acc,
                             pr,
                             prn,
                             [ur, pv],
                             cl,
                             cln,
                             [ul, v_coord],
-                        );
-                        acc.push_triangle(
-                            pr,
-                            prn,
-                            [ur, pv],
                             cr,
                             crn,
                             [ur, v_coord],
-                            cl,
-                            cln,
-                            [ul, v_coord],
                         );
                     }
                 }
