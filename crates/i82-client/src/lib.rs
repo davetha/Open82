@@ -8827,7 +8827,8 @@ pub fn sync_vehicle_lights_system(
         (
             &ChildOf,
             &BillboardLightFlare,
-            &Visibility,
+            Option<&VehicleBrakeLight>,
+            Option<&VehicleHeadlightFlare>,
             &mut Transform,
             &GlobalTransform,
         ),
@@ -8875,14 +8876,17 @@ pub fn sync_vehicle_lights_system(
     // from any angle or range. Skip hidden flares to avoid unnecessary Transform updates.
     if let Ok(cam_gtf) = cam_q.single() {
         let (_, cam_rot, cam_pos) = cam_gtf.to_scale_rotation_translation();
-        for (parent, flare, flare_vis, mut tf, gtf) in &mut billboard_q {
-            if *flare_vis == Visibility::Hidden {
+        for (parent, flare, is_brake, is_headlight, mut tf, gtf) in &mut billboard_q {
+            let entry = light_map.get(&parent.parent());
+            let lit = match (is_brake, is_headlight, entry) {
+                (Some(_), _, Some(&(braking, _, _))) => braking,
+                (_, Some(_), Some(&(_, lights_on, _))) => lights_on,
+                _ => true,
+            };
+            if !lit {
                 continue;
             }
-            let parent_rot = light_map
-                .get(&parent.parent())
-                .map(|v| v.2)
-                .unwrap_or(Quat::IDENTITY);
+            let parent_rot = entry.map(|v| v.2).unwrap_or(Quat::IDENTITY);
             tf.rotation = parent_rot.inverse() * cam_rot;
             let dist = (gtf.translation() - cam_pos).length();
             let scale = flare.base_scale * (1.0 + dist * 0.022).clamp(1.0, 4.2);
@@ -20518,5 +20522,30 @@ Vehicle_Data {
         assert!(msa_txt.contains("m07a.mrm"));
         assert!(msa_txt.contains("LostVault_mfcannon"));
         assert!(msa_txt.contains("LostVault_aabngsgn"));
+    }
+
+    #[test]
+    fn wave224_gameplay_update_systems_initialize_without_b0001_conflicts() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((
+            sync_sim_visuals_system,
+            sync_no2_flames_system,
+            sync_decoy_visuals_system,
+            sync_cockpit_lamps_system,
+            sync_regen_glow_system,
+            sync_blown_wheel_materials_system,
+            sync_vehicle_lights_system,
+            animate_world_props_and_uvs_system,
+            step_vfx_and_extras_system,
+            sync_world_name_labels_system,
+            sync_retail_hud_overlays_system,
+            sync_vehicle_paint_damage_system,
+            spawn_sbx_vfx_system,
+            sync_dynamic_lights_system,
+        ));
+        schedule
+            .initialize(&mut world)
+            .expect("gameplay systems must have zero Bevy B0001 query conflicts");
     }
 }
