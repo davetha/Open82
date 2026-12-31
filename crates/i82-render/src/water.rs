@@ -1,6 +1,6 @@
-use bevy::asset::{embedded_asset, embedded_path, AssetPath};
-use bevy::camera::visibility::RenderLayers;
+use bevy::asset::{AssetPath, embedded_asset, embedded_path};
 use bevy::camera::RenderTarget;
+use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
@@ -42,7 +42,7 @@ pub struct PlanarWaterMaterial {
 impl Material for PlanarWaterMaterial {
     fn fragment_shader() -> ShaderRef {
         ShaderRef::Path(
-            AssetPath::from_path_buf(embedded_path!("planar_water.wgsl")).with_source("embedded"),
+            AssetPath::from_path_buf(embedded_path!("planar_water.wesl")).with_source("embedded"),
         )
     }
 
@@ -59,7 +59,7 @@ pub struct PlanarWaterPlugin;
 
 impl Plugin for PlanarWaterPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "planar_water.wgsl");
+        embedded_asset!(app, "planar_water.wesl");
         app.add_plugins(MaterialPlugin::<PlanarWaterMaterial>::default());
     }
 }

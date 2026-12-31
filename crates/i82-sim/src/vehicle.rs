@@ -6459,6 +6459,146 @@ mod tests {
             "wedged car between opposing railings must settle without ping-pong jitter (max dx={max_step_dx})"
         );
     }
+
+    #[test]
+    fn wave196_all_33_retail_vehicles_drive_steer_and_stay_upright() {
+        use i82_vfs::VfsProvider;
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let cat = crate::catalog::build_garage_catalog(&vfs, Some(&game_dir));
+        assert!(
+            cat.vehicles.len() >= 33,
+            "expected at least 33 retail vehicles, got {}",
+            cat.vehicles.len()
+        );
+        let world = audit_world();
+        let ground_y = world.terrain.sample_height(100.0, 100.0).unwrap_or(0.0);
+        let mut anomalies = Vec::new();
+        for entry in &cat.vehicles {
+            let Ok(vbytes) = vfs.read_bytes(&entry.vdf) else {
+                anomalies.push(format!("{}: missing vdf", entry.vdf));
+                continue;
+            };
+            let Ok(vdf) =
+                i82_formats::ascii::parse_vdf(&i82_formats::ascii::decode_i82_text(&vbytes))
+            else {
+                anomalies.push(format!("{}: vdf parse error", entry.vdf));
+                continue;
+            };
+            let cdf_file = if vdf.chassis.to_ascii_lowercase().ends_with(".cdf") {
+                vdf.chassis.to_ascii_lowercase()
+            } else {
+                format!("{}.cdf", vdf.chassis.to_ascii_lowercase())
+            };
+            let Ok(cbytes) = vfs.read_bytes(&cdf_file) else {
+                anomalies.push(format!("{}: missing cdf {cdf_file}", entry.vdf));
+                continue;
+            };
+            let Ok(cdf) =
+                i82_formats::ascii::parse_cdf(&i82_formats::ascii::decode_i82_text(&cbytes))
+            else {
+                anomalies.push(format!("{}: cdf parse error {cdf_file}", entry.vdf));
+                continue;
+            };
+            let sbx = cdf.entity.geometry_files.first().and_then(|g| {
+                let sbx_name = g.to_ascii_lowercase().replace(".six", ".sbx");
+                vfs.read_bytes(&sbx_name)
+                    .ok()
+                    .and_then(|b| i82_formats::sbx::SbxModel::parse(&b).ok())
+            });
+            let spec = VehiclePhysicsSpec::from_vdf_cdf_sbx(
+                &entry.vdf,
+                &vdf,
+                &cdf_file,
+                &cdf,
+                sbx.as_ref(),
+            );
+            if spec.mass_kg <= 0.0 || !spec.mass_kg.is_finite() || spec.wheel_radius <= 0.05 {
+                anomalies.push(format!(
+                    "{}: invalid mass={} wheel_r={}",
+                    entry.vdf, spec.mass_kg, spec.wheel_radius
+                ));
+                continue;
+            }
+            let spawn_pos = Vec3::new(100.0, ground_y + 1.0, 100.0);
+            let mut v = VehicleState::spawn(
+                1,
+                1,
+                &entry.name,
+                true,
+                true,
+                spec,
+                spawn_pos,
+                Quat::IDENTITY,
+            );
+            // Settle 30 ticks at idle
+            for _ in 0..30 {
+                step_vehicle(&mut v, VehicleInput::default(), &world, crate::FIXED_DT);
+            }
+            let idle_dx = v.position.x - spawn_pos.x;
+            let idle_dz = v.position.z - spawn_pos.z;
+            let idle_drift = (idle_dx * idle_dx + idle_dz * idle_dz).sqrt();
+            if idle_drift > 1.5 {
+                anomalies.push(format!("{}: idle drift {idle_drift:.2}m", entry.vdf));
+            }
+            // Drive straight 180 ticks (2.25s at 80 Hz)
+            let drive = VehicleInput {
+                throttle: 1.0,
+                ..Default::default()
+            };
+            let mut max_fwd = 0.0f32;
+            let mut min_up_y = 1.0f32;
+            for _ in 0..180 {
+                step_vehicle(&mut v, drive, &world, crate::FIXED_DT);
+                let fwd_spd = v.velocity.dot(v.forward());
+                max_fwd = max_fwd.max(fwd_spd);
+                min_up_y = min_up_y.min((v.rotation * Vec3::Y).y);
+            }
+            // Moderate 40% steer turn for 120 ticks (1.5s) — must NOT roll over on flat asphalt!
+            let turn = VehicleInput {
+                throttle: 0.75,
+                steer: 0.40,
+                ..Default::default()
+            };
+            for _ in 0..120 {
+                step_vehicle(&mut v, turn, &world, crate::FIXED_DT);
+                min_up_y = min_up_y.min((v.rotation * Vec3::Y).y);
+            }
+            if !v.position.is_finite() || !v.velocity.is_finite() {
+                anomalies.push(format!("{}: NaN/infinite state", entry.vdf));
+            } else {
+                // Hovercraft / non-car boss chassis may behave differently; regular road cars must accelerate cleanly
+                let is_special_boss = entry.vdf.contains("ufo")
+                    || entry.vdf.contains("hel")
+                    || entry.vdf.contains("rbt")
+                    || entry.vdf.contains("bnk");
+                let min_speed = if entry.vdf.contains("drl") { 4.0 } else { 8.0 };
+                if !is_special_boss && max_fwd < min_speed {
+                    anomalies.push(format!(
+                        "{} ({}): too slow max_fwd={max_fwd:.2} m/s",
+                        entry.vdf, entry.name
+                    ));
+                }
+                if !is_special_boss && min_up_y < 0.55 {
+                    anomalies.push(format!(
+                        "{} ({}): rolled/tipped during moderate turn min_up_y={min_up_y:.2}",
+                        entry.vdf, entry.name
+                    ));
+                }
+            }
+        }
+        assert!(
+            anomalies.is_empty(),
+            "Retail 33-vehicle physics audit anomalies:\n{}",
+            anomalies.join("\n")
+        );
+    }
 }
 
 #[cfg(test)]

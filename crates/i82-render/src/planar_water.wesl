@@ -1,5 +1,5 @@
-#import bevy_pbr::forward_io::VertexOutput
-#import bevy_pbr::mesh_view_bindings::view
+import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 
 struct PlanarWaterUniform {
     refl_view_proj: mat4x4<f32>,
@@ -7,13 +7,13 @@ struct PlanarWaterUniform {
     tint_alpha: vec4<f32>,
     fog_color_start: vec4<f32>,
     fog_end_refl_strength: vec4<f32>,
-};
+}
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> water: PlanarWaterUniform;
-@group(#{MATERIAL_BIND_GROUP}) @binding(1) var water_tex: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(2) var water_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(3) var refl_tex: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(4) var refl_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> water: PlanarWaterUniform;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var water_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var water_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var refl_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var refl_sampler: sampler;
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
