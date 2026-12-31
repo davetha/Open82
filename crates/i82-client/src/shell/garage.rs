@@ -1037,7 +1037,7 @@ pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -
     let low_name = wp.name.to_ascii_lowercase();
     let low_mount = wp.mount_point.to_ascii_lowercase();
     for flag in restrict_flags {
-        match flag.as_str() {
+        match flag.trim().to_ascii_lowercase().as_str() {
             "no_specials" if wp.item_type == 1 => return true,
             "no_droppers" if low_mount.contains("dropper") => return true,
             "no_mortars" if low_id.contains("mort") || low_name.contains("mortar") => return true,
@@ -1051,6 +1051,54 @@ pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -
             {
                 return true;
             }
+            "no_missiles"
+                if low_id.contains("mis")
+                    || low_name.contains("missile")
+                    || low_name.contains("aim-nein")
+                    || low_name.contains("dr. radar") =>
+            {
+                return true;
+            }
+            "no_energy_weapons" | "no_lasers"
+                if low_id.contains("laser")
+                    || low_id == "guplink"
+                    || low_name.contains("laser")
+                    || low_name.contains("uplink")
+                    || low_name.contains("l.a.r.s")
+                    || (flag.eq_ignore_ascii_case("no_energy_weapons")
+                        && matches!(low_id.as_str(), "ghakarpo" | "gmakarpo")) =>
+            {
+                return true;
+            }
+            "no_liquid_throwers"
+                if low_id.starts_with("gflthro")
+                    || low_id == "gchipkpo"
+                    || low_name.contains("flame")
+                    || low_name.contains("fire-fry")
+                    || low_name.contains("chip") =>
+            {
+                return true;
+            }
+            "no_slug"
+                if low_id.starts_with("gmlight")
+                    || low_id.starts_with("gmheavy")
+                    || low_id.starts_with("gccanno")
+                    || low_name.contains("machine")
+                    || low_name.contains("cannon")
+                    || low_name.contains("mg")
+                    || low_name.contains("karpoon") =>
+            {
+                return true;
+            }
+            "no_flame_mortar"
+                if low_id.starts_with("gflthro")
+                    || low_id.contains("mort")
+                    || low_name.contains("flame")
+                    || low_name.contains("mortar") =>
+            {
+                return true;
+            }
+            "no_weapons" if wp.item_type == 0 => return true,
             _ => {}
         }
     }
@@ -1509,5 +1557,31 @@ mod tests {
         assert_eq!(loaded_name, "Lightning");
         assert_eq!(loaded.placements.len(), 2);
         assert_eq!(loaded.engine, g.engine);
+
+        // Wave 204: verify all 4 extended editgame.ldl flags ban matching weapons in Garage
+        let base_w = catalog.weapons[0].clone();
+        let mk_w = |stem: &str, name: &str| {
+            let mut w = base_w.clone();
+            w.id = stem.into();
+            w.file_stem = stem.into();
+            w.name = name.into();
+            w
+        };
+        assert!(part_banned_by_room(
+            &mk_w("grlirmis", "AIM-NEIN IR Missile"),
+            &["no_missiles".into()]
+        ));
+        assert!(part_banned_by_room(
+            &mk_w("glaser", "Laser"),
+            &["no_energy_weapons".into()]
+        ));
+        assert!(part_banned_by_room(
+            &mk_w("gflthro", "Fire-Fry Flamethrower"),
+            &["no_liquid_throwers".into()]
+        ));
+        assert!(part_banned_by_room(
+            &mk_w("gmlight1", "Light Machine Gun"),
+            &["no_slug".into()]
+        ));
     }
 }

@@ -12211,11 +12211,7 @@ pub fn process_pending_reload(
             }
             #[cfg(target_arch = "wasm32")]
             {
-                let escaped_lvl = next_level.replace('\\', "\\\\").replace('"', "\\\"");
-                let escaped_err = err.replace('\\', "\\\\").replace('"', "\\\"");
-                wasm_entry::queue_outbound_mp_json(format!(
-                    "{{\"type\":\"arena_error\",\"level\":\"{escaped_lvl}\",\"error\":\"{escaped_err}\"}}"
-                ));
+                wasm_entry::write_last_stage(&format!("arena_error:{next_level}"));
             }
         }
     }
