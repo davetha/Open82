@@ -4045,13 +4045,15 @@ pub fn clamp_camera_against_world(
     let delta = desired - pivot;
     let dist = delta.length();
     let mut best = desired;
+    let low_off = Vec3::Y * -0.65;
     if dist > 1.5 {
         // Exact retail two-sided solid/mesh/canopy raycast along both the center sightline and a
         // lower frustum ray (-0.65m Y) so ledges, awnings, and canopies right beneath the
         // camera lens (e.g. a02 mobile home awning behind spawn) cannot occlude the car body.
-        let low_off = Vec3::Y * -0.65;
+        // Both rays start at the pivot: 0.65 m lower is at deck height on ramps, where the ray
+        // hits the ramp under the car and collapses the camera into the chassis.
         let hit_center = world.camera_ray_fraction(pivot, desired);
-        let hit_lower = world.camera_ray_fraction(pivot + low_off, desired + low_off);
+        let hit_lower = world.camera_ray_fraction(pivot, desired + low_off);
         let earliest = match (hit_center, hit_lower) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -4086,10 +4088,11 @@ pub fn clamp_camera_against_world(
             .unwrap_or(pivot.y - 1.5)
     };
     let clamped = Vec3::new(best.x, best.y.max(floor_y + 0.9), best.z);
-    let low_off = Vec3::Y * -0.65;
+    // Shorten the drop with the arm so the re-check stays on the same sightline.
+    let low_off = low_off * ((clamped - pivot).length() / dist.max(0.01)).min(1.0);
     let post_hit = match (
         world.camera_ray_fraction(pivot, clamped),
-        world.camera_ray_fraction(pivot + low_off, clamped + low_off),
+        world.camera_ray_fraction(pivot, clamped + low_off),
     ) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -17331,6 +17334,80 @@ mod tests {
             .expect("camTransDir pending");
         assert_eq!(host_skip.sync(&mut rt_skip, 0.0125, true), Some(gen_id));
         assert!(rt_skip.pending_camera_transition().is_none());
+    }
+
+    #[test]
+    fn wave226_chase_camera_does_not_collapse_on_m10_ramps() {
+        use i82_formats::mrm::MrmTerrain;
+        use i82_sim::modes::GameMode;
+
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).unwrap();
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m10.msa").unwrap())).unwrap();
+        let mrm = MrmTerrain::parse(&vfs.read_bytes(&msa.terrain_file).unwrap()).unwrap();
+        let mut sim = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            Some("litstock.vdf"),
+            GameMode::KillFest,
+            true,
+        );
+        let pidx = sim.player_vehicle_index().unwrap();
+        let ramps: Vec<_> = sim
+            .world
+            .mesh_colliders
+            .iter()
+            .filter(|m| m.is_support && m.max_y - m.min_y > 8.0 && !m.floor_tris.is_empty())
+            .map(|m| {
+                let mid = |t: &i82_sim::world::MeshTri| (t.a + t.b + t.c) / 3.0;
+                let by_y = |a: &Vec3, b: &Vec3| a.y.total_cmp(&b.y);
+                let lo = m.floor_tris.iter().map(mid).min_by(by_y).unwrap();
+                let hi = m.floor_tris.iter().map(mid).max_by(by_y).unwrap();
+                (m.name.clone(), lo, hi)
+            })
+            .collect();
+        assert!(!ramps.is_empty(), "m10 must have driveable ramps");
+        let mut bad = Vec::new();
+        for (name, lo, hi) in ramps {
+            let dir = Vec3::new(hi.x - lo.x, 0.0, hi.z - lo.z).normalize_or(Vec3::Z);
+            for (speed, side) in [20.0, 30.0, 40.0]
+                .into_iter()
+                .flat_map(|speed| [-4.0, 0.0, 4.0].map(|side| (speed, side)))
+            {
+                let mut start = lo - dir * 20.0 + dir.cross(Vec3::Y) * side;
+                start.y = sim.world.sample_ground(start + Vec3::Y * 4.0).height + 1.0;
+                let v = &mut sim.vehicles[pidx];
+                v.position = start;
+                v.rotation = Quat::from_rotation_y(dir.x.atan2(dir.z));
+                v.velocity = dir * speed;
+                for tick in 0..150 {
+                    let _ = sim.step(FIXED_DT, &PlayerCommand::default());
+                    let v = &sim.vehicles[pidx];
+                    let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+                    let (cam, _) = chase_camera_pose(&sim, CameraMode::Chase);
+                    let arm = cam - pivot;
+                    // A blocked centre sightline is a real obstruction and may pull the camera in.
+                    let clear = sim
+                        .world
+                        .camera_ray_fraction(pivot, pivot + arm.normalize_or_zero() * 6.5)
+                        .is_none();
+                    if arm.length() < 1.5 && clear {
+                        bad.push(format!(
+                            "{name} speed {speed} side {side} tick {tick}: {:.2} m at {:?}",
+                            arm.length(),
+                            v.position
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "camera collapsed:\n{}", bad.join("\n"));
     }
 
     #[test]
