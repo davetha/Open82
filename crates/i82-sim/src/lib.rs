@@ -1371,6 +1371,7 @@ impl SimSession {
             self.vehicles[pidx].spec = spec;
             self.vehicles[pidx].contact_damage_bonus = contact;
             self.vehicles[pidx].reset_at(pos, rot);
+            self.vehicles[pidx].reset_siren();
             self.vehicle_weapons[pidx] = wpns;
             self.vehicle_specials[pidx] = specs;
             self.vehicles[pidx].special_banks = Default::default();
@@ -1451,6 +1452,7 @@ impl SimSession {
             self.vehicles[pidx].spec = spec;
             self.vehicles[pidx].contact_damage_bonus = contact;
             self.vehicles[pidx].reset_at(pos, rot);
+            self.vehicles[pidx].reset_siren();
             self.vehicle_weapons[pidx] = wpns;
             self.vehicle_specials[pidx] = specs;
             self.vehicles[pidx].special_banks = Default::default();
@@ -13602,6 +13604,20 @@ Springs = 0
             !snap.radar_blips.iter().any(|b| b.vehicle_id == 55),
             "NM2 engine-off remote vehicle must disappear from radar"
         );
+    }
+
+    #[test]
+    fn swapping_to_a_police_car_starts_its_siren() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let Some(mut sim) = load_test_session("m10") else {
+            return;
+        };
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        assert!(!sim.player_siren().active);
+        sim.set_player_vehicle("polstock.vdf", &vfs);
+        assert!(sim.player_siren().active && sim.player_siren().switch);
+        sim.set_player_vehicle("camstock.vdf", &vfs);
+        assert!(!sim.player_siren().active);
     }
 
     #[test]

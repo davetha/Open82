@@ -460,6 +460,7 @@ mod native {
                     step_vfx_and_extras_system.after(sync_sim_visuals_system),
                     sync_sky_to_camera,
                     sync_dynamic_lights_system.after(sync_sim_visuals_system),
+                    i82_client::sync_vehicle_lights_system.after(sync_sim_visuals_system),
                 ),
             );
 

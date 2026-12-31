@@ -171,14 +171,13 @@ use i82_render::scene::spawn_arena;
 use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
 use i82_render::texture::TextureCache;
 use i82_render::{
-    AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BillboardLightFlare,
-    BreakablePropVisual, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual,
-    HandgunSide, I82RenderConfig, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
-    PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
-    SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
-    VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
-    VehicleHeadlightProjector, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
-    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
+    AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
+    BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
+    LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial, PlanarWaterPlugin,
+    PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode, SbxUvAnim,
+    SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual, VehicleCockpitVpit,
+    VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh,
+    VehiclePaintSurface, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
     VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel, WaterBlocks,
     WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
     compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
@@ -8621,95 +8620,79 @@ pub fn sync_race_checkpoints_system(
     }
 }
 
+/// Retail lamp glows (`0x1008c510`): size on screen follows distance, brightness follows the
+/// angle to the camera, and they end between 72 and 88 m.
 #[allow(clippy::type_complexity)]
 pub fn sync_vehicle_lights_system(
     active_sim: Option<Res<ActiveSim>>,
     cam_q: Query<
-        &GlobalTransform,
+        (&Camera, &GlobalTransform),
         (
             With<Camera3d>,
             Without<RearViewMirrorCamera>,
             Without<WaterReflectionCamera>,
         ),
     >,
-    veh_q: Query<(Entity, &SimVehicleVisual, &GlobalTransform)>,
-    mut brake_light_q: Query<
-        (&ChildOf, &mut Visibility),
-        (With<VehicleBrakeLight>, Without<VehicleHeadlightFlare>),
-    >,
-    mut flare_q: Query<
-        (&ChildOf, &mut Visibility),
-        (With<VehicleHeadlightFlare>, Without<VehicleBrakeLight>),
-    >,
-    mut billboard_q: Query<
+    veh_q: Query<(&SimVehicleVisual, &GlobalTransform)>,
+    mut lamps: Query<
         (
             &ChildOf,
-            &BillboardLightFlare,
-            Option<&VehicleBrakeLight>,
-            Option<&VehicleHeadlightFlare>,
+            &VehicleLamp,
             &mut Transform,
-            &GlobalTransform,
+            &mut Visibility,
+            &mut Mesh3d,
         ),
-        (Without<Camera3d>, Without<SimVehicleVisual>),
+        Without<Camera3d>,
     >,
 ) {
-    let Some(sim_res) = active_sim else {
+    let (Some(sim_res), Ok((camera, cam_gtf))) = (active_sim, cam_q.single()) else {
         return;
     };
-    let mut light_map: HashMap<Entity, (bool, bool, Quat)> = HashMap::new();
-    for (ent, vis, gtf) in &veh_q {
-        if let Some(v) = sim_res
-            .session
-            .vehicles
-            .iter()
-            .find(|v| v.id == vis.vehicle_id)
-        {
-            let parent_rot = gtf.to_scale_rotation_translation().1;
-            light_map.insert(
-                ent,
-                (v.braking && !v.destroyed, v.headlights_lit(), parent_rot),
-            );
-        }
-    }
-    for (parent, mut vis) in &mut brake_light_q {
-        if let Some(&(braking, _, _)) = light_map.get(&parent.parent()) {
-            vis.set_if_neq(if braking {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-        }
-    }
-    for (parent, mut vis) in &mut flare_q {
-        if let Some(&(_, lights_on, _)) = light_map.get(&parent.parent()) {
-            vis.set_if_neq(if lights_on {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-        }
-    }
-    // Retail DLL 0x100573c5..0x100575ed (R5): orient vehicle light flares toward the active camera
-    // and hold a subtle distance-scaled screen presence so headlights/taillights read as star flares
-    // from any angle or range. Skip hidden flares to avoid unnecessary Transform updates.
-    if let Ok(cam_gtf) = cam_q.single() {
-        let (_, cam_rot, cam_pos) = cam_gtf.to_scale_rotation_translation();
-        for (parent, flare, is_brake, is_headlight, mut tf, gtf) in &mut billboard_q {
-            let entry = light_map.get(&parent.parent());
-            let lit = match (is_brake, is_headlight, entry) {
-                (Some(_), _, Some(&(braking, _, _))) => braking,
-                (_, Some(_), Some(&(_, lights_on, _))) => lights_on,
-                _ => true,
+    let sim = &sim_res.session;
+    let by_id: HashMap<_, _> = sim.vehicles.iter().map(|v| (v.id, v)).collect();
+    // One turn takes 0.8 s, and the blue lamp points away from the red one (0x1006a9ef).
+    let (sin, cos) = (sim.sim_time * 7.85).sin_cos();
+    let siren = Vec3::new(cos, 0.0, sin);
+    let (_, cam_rot, cam_pos) = cam_gtf.to_scale_rotation_translation();
+    for (parent, lamp, mut tf, mut vis, mut mesh) in &mut lamps {
+        let glow = veh_q.get(parent.parent()).ok().and_then(|(visual, car)| {
+            let v = by_id.get(&visual.vehicle_id)?;
+            let (lit, facing) = match lamp.kind {
+                LampKind::Headlight | LampKind::Tail => (v.headlights_lit(), lamp.facing),
+                LampKind::Brake => (v.brake_lamps_lit(), lamp.facing),
+                LampKind::SirenRed => (v.siren_active(), siren),
+                LampKind::SirenBlue => (v.siren_active(), -siren),
             };
-            if !lit {
-                continue;
+            let (_, car_rot, _) = car.to_scale_rotation_translation();
+            let pos = car.transform_point(lamp.anchor);
+            let to_cam = cam_pos - pos;
+            let depth = -(to_cam.dot(cam_gtf.forward().into()));
+            if !lit || !(2.0..88.0).contains(&depth) {
+                return None;
             }
-            let parent_rot = entry.map(|v| v.2).unwrap_or(Quat::IDENTITY);
-            tf.rotation = parent_rot.inverse() * cam_rot;
-            let dist = (gtf.translation() - cam_pos).length();
-            let scale = flare.base_scale * (1.0 + dist * 0.022).clamp(1.0, 4.2);
-            tf.scale = Vec3::splat(scale);
+            let shine = (car_rot * facing).dot(to_cam.normalize_or_zero())
+                * ((88.0 - depth) / 16.0).min(1.0);
+            (shine > 0.0).then_some((car, car_rot, pos, to_cam, shine))
+        });
+        let Some((car, car_rot, pos, to_cam, shine)) = glow else {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        };
+        vis.set_if_neq(Visibility::Inherited);
+        let levels = lamp.quads.len();
+        let quad = &lamp.quads[((shine * levels as f32) as usize).min(levels - 1)];
+        if mesh.0 != *quad {
+            mesh.0 = quad.clone();
         }
+        // Half a meter nearer and smaller to match, so the bodywork does not cut the glow.
+        let near = 0.5 / to_cam.length();
+        let ndc_x = camera
+            .world_to_ndc(cam_gtf, pos)
+            .map_or(0.0, |p| p.x.clamp(-1.0, 1.0));
+        let roll = Quat::from_rotation_z(-ndc_x * std::f32::consts::PI);
+        tf.translation = car.affine().inverse().transform_point3(pos + to_cam * near);
+        tf.rotation = car_rot.inverse() * cam_rot * roll;
+        tf.scale = Vec3::splat(lamp.kind.size() * (1.0 - near));
     }
 }
 
@@ -10646,7 +10629,6 @@ pub fn step_vfx_and_extras_system(
             With<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
             Without<TrafficLightLens>,
-            Without<VehiclePoliceLight>,
         ),
     >,
     mut ext_body_q: Query<
@@ -10655,7 +10637,6 @@ pub fn step_vfx_and_extras_system(
             With<VehicleExteriorBody>,
             Without<VehicleCockpitVpit>,
             Without<TrafficLightLens>,
-            Without<VehiclePoliceLight>,
         ),
     >,
     mut traffic_light_q: Query<
@@ -10669,7 +10650,6 @@ pub fn step_vfx_and_extras_system(
             Without<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
             Without<TrafficLightLens>,
-            Without<VehiclePoliceLight>,
             Without<VehicleHeadlightProjector>,
         ),
     >,
@@ -10678,17 +10658,6 @@ pub fn step_vfx_and_extras_system(
         (
             Without<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
-            Without<VehiclePoliceLight>,
-            Without<TrafficLightVisual>,
-            Without<VehicleHeadlightProjector>,
-        ),
-    >,
-    mut police_light_q: Query<
-        (&ChildOf, &VehiclePoliceLight, &mut Visibility),
-        (
-            Without<VehicleCockpitVpit>,
-            Without<VehicleExteriorBody>,
-            Without<TrafficLightLens>,
             Without<TrafficLightVisual>,
             Without<VehicleHeadlightProjector>,
         ),
@@ -10701,7 +10670,6 @@ pub fn step_vfx_and_extras_system(
             Without<VehicleExteriorBody>,
             Without<TrafficLightLens>,
             Without<TrafficLightVisual>,
-            Without<VehiclePoliceLight>,
         ),
     >,
     mut turret_q: Query<
@@ -10912,20 +10880,6 @@ pub fn step_vfx_and_extras_system(
             Visibility::Hidden
         });
     }
-    let red_phase = ((sim.sim_time * 6.0) as u32).is_multiple_of(2);
-    for (parent, pl, mut vis) in &mut police_light_q {
-        let active = veh_vis_q
-            .get(parent.parent())
-            .ok()
-            .and_then(|(_, sv)| sim.vehicles.iter().find(|v| v.id == sv.vehicle_id))
-            .is_some_and(|v| v.siren_active());
-        vis.set_if_neq(if active && (pl.is_red == red_phase) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
-    }
-
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
     for (parent, mut spot, mut svis) in &mut light_q {
         // Retail DLL 0x1006a63e / 0x1006a767 / 0x10110018 (R4): projected beam at SBX HLGTL is

@@ -223,15 +223,36 @@ pub struct VehicleWheelRimMesh {
     pub is_blown: bool,
 }
 
-#[derive(Component, Debug, Clone, Copy)]
-pub struct VehicleBrakeLight;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LampKind {
+    Headlight,
+    Tail,
+    Brake,
+    SirenRed,
+    SirenBlue,
+}
 
-#[derive(Component, Debug, Clone, Copy)]
-pub struct VehicleHeadlightFlare;
+impl LampKind {
+    /// Width of the glow in meters (`0x1008b7db`, `0x10057889`, `0x10057d72`).
+    pub fn size(self) -> f32 {
+        match self {
+            Self::Headlight => 2.0,
+            Self::Tail | Self::Brake => 1.0,
+            Self::SirenRed | Self::SirenBlue => 4.0,
+        }
+    }
+}
 
-#[derive(Component, Debug, Clone, Copy)]
-pub struct VehiclePoliceLight {
-    pub is_red: bool,
+/// Retail lamp glow (`0x1008c510`): faces the camera and shines brightest straight ahead of the
+/// lamp. The client picks the brightness and position every frame.
+#[derive(Component, Debug, Clone)]
+pub struct VehicleLamp {
+    pub kind: LampKind,
+    /// Lamp position and direction in vehicle space.
+    pub anchor: Vec3,
+    pub facing: Vec3,
+    /// One meter quads from dim to full brightness.
+    pub quads: std::sync::Arc<[Handle<Mesh>]>,
 }
 
 /// Retail DLL `0x10057668` / `0x10113bba` (R4): single white projected headlight `SpotLight`
@@ -239,14 +260,6 @@ pub struct VehiclePoliceLight {
 /// local player vehicle when `v.headlights_lit()` is true.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleHeadlightProjector;
-
-/// Retail camera-facing light flare billboard (DLL `0x100573c5..0x100575ed`, `0x1008c895`).
-/// Attached to headlight, brake light, tail light, and police lightbar quads so the client
-/// orients them toward the active camera with distance-scaled visibility.
-#[derive(Component, Debug, Clone, Copy)]
-pub struct BillboardLightFlare {
-    pub base_scale: f32,
-}
 
 /// One vehicle-local triangle + paint UV from the `BDY` LOD1 mesh for retail `paintdmg.tga`
 /// dent stamping (`0x1006b6b0` -> `0x100eba20`, R2).

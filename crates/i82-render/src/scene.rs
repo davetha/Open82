@@ -1543,14 +1543,20 @@ mod tests {
             ..default()
         };
         for level in ["m10", "m05", "m01"] {
-            let (world, fog) = spawn_test_arena(level, &vfs, &I82RenderConfig::default());
+            let (mut world, fog) = spawn_test_arena(level, &vfs, &I82RenderConfig::default());
+            // Lamp glows are over-bright on purpose, to match retail's blend on screen colors.
+            let lamps: Vec<_> = world
+                .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<crate::VehicleLamp>>()
+                .iter(&world)
+                .map(|m| m.0.id())
+                .collect();
             assert!(!world.contains_resource::<AerialHaze>());
             assert!(matches!(fog.falloff, FogFalloff::Linear { .. }));
-            for (_, m) in world.resource::<Assets<StandardMaterial>>().iter() {
+            for (id, m) in world.resource::<Assets<StandardMaterial>>().iter() {
                 assert!(m.depth_map.is_none() && m.occlusion_texture.is_none());
                 assert!(!m.flip_normal_map_y && m.clearcoat == 0.0 && m.depth_bias == 0.0);
                 assert!(
-                    m.base_color.to_linear().red <= 1.0,
+                    lamps.contains(&id) || m.base_color.to_linear().red <= 1.0,
                     "Classic colors stay in SDR"
                 );
             }

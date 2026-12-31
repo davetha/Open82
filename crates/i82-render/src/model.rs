@@ -18,14 +18,13 @@ use i82_vfs::VfsProvider;
 use crate::realism::{SurfaceClass, SurfaceMaps, flip_tangent_handedness, hdr_lamp};
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
-    AmbientPropAnimNode, BdyUvTriangle, BillboardLightFlare, CockpitGaugeKind, CockpitLampKind,
-    GateAnimNode, HandgunSide, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
-    SwitchAnimNode, VehicleBrakeLight, VehicleCockpitArrow, VehicleCockpitGauge,
-    VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
-    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightFlare,
-    VehicleHeadlightProjector, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
-    VehiclePoliceLight, VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    AmbientPropAnimNode, BdyUvTriangle, CockpitGaugeKind, CockpitLampKind, GateAnimNode,
+    HandgunSide, LampKind, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim,
+    SwitchAnimNode, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
+    VehicleCockpitRadarPanel, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
+    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
+    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
     VehicleWheelRimMesh,
 };
 
@@ -1254,13 +1253,76 @@ fn finish_v5_material(
         std_mat.emissive *= 2.0;
     }
 }
+/// Shared quads and materials for the lamps of one vehicle.
+struct LampArt {
+    quads: std::sync::Arc<[Handle<Mesh>]>,
+}
 
-/// Unlit lamp flare color, pushed into HDR when v5 dynamic lights are on.
-fn flare_color(color: Color, textures: &TextureCache) -> Color {
-    if textures.realism.dynamic_lights {
-        hdr_lamp(color, 2.6)
-    } else {
-        color
+impl LampArt {
+    fn new(meshes: &mut Assets<Mesh>) -> Self {
+        const LEVELS: usize = 8;
+        let quads = (1..=LEVELS)
+            .map(|level| {
+                let shine = level as f32 / LEVELS as f32;
+                let quad = Mesh::from(Rectangle::new(1.0, 1.0)).with_inserted_attribute(
+                    Mesh::ATTRIBUTE_COLOR,
+                    vec![[shine, shine, shine, 1.0]; 4],
+                );
+                meshes.add(quad)
+            })
+            .collect();
+        Self { quads }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        &self,
+        commands: &mut Commands,
+        parent: Entity,
+        kind: LampKind,
+        anchor: Vec3,
+        facing: Vec3,
+        vfs: &dyn VfsProvider,
+        textures: &mut TextureCache,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) {
+        let (texture, color) = match kind {
+            LampKind::Headlight => ("lfhhead.tga", Color::WHITE),
+            LampKind::Tail => ("lfhtail.tga", Color::WHITE),
+            LampKind::Brake => ("lfhbrake.tga", Color::WHITE),
+            LampKind::SirenRed => ("lfhhead.tga", Color::srgb(1.0, 0.0, 0.0)),
+            LampKind::SirenBlue => ("lfhhead.tga", Color::srgb(0.0, 0.5, 1.0)),
+        };
+        let Some((image, _)) = textures.load(texture, TextureRole::Prop, vfs, images) else {
+            warn!("cannot read {texture}: {kind:?} lamps have no glow");
+            return;
+        };
+        let material = materials.add(StandardMaterial {
+            // Retail added the glow to finished screen colors, which shows more of its faint halo.
+            base_color: hdr_lamp(color, 2.6),
+            base_color_texture: Some(image),
+            alpha_mode: AlphaMode::Add,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            fog_enabled: false,
+            ..default()
+        });
+        commands.spawn((
+            VehicleLamp {
+                kind,
+                anchor,
+                facing,
+                quads: self.quads.clone(),
+            },
+            Mesh3d(self.quads[0].clone()),
+            MeshMaterial3d(material),
+            Transform::from_translation(anchor),
+            Visibility::Hidden,
+            bevy::light::NotShadowCaster,
+            ChildOf(parent),
+        ));
     }
 }
 
@@ -4265,170 +4327,57 @@ pub fn spawn_vehicle_with_cockpit_opt(
         }
     }
 
-    // Real .sbx H_LOD1 / H_LIGHTS hardpoints:
-    // *BLGTL/*BLGTR -> lfhbrake.tga, *TLGTL/*TLGTR -> lfhtail.tga, *HLGTL/*HLGTR -> lfhhead.tga
+    // Retail lamps (0x100573c5..0x10058692). Tail and brake glows share the TLGT nodes, and the
+    // BLGT nodes in the models are never read.
     let mut light_nodes: Vec<usize> = Vec::new();
     for group_name in ["H_LOD1", "H_LIGHTS"] {
         if let Some(grp) = body_model.find_node(group_name) {
-            for ci in body_model.children(grp) {
-                let nl = body_model.nodes[ci].name.to_ascii_lowercase();
-                if nl.contains("blgt")
-                    || nl.contains("tlgt")
-                    || nl.contains("hlgt")
-                    || nl.contains("clgt")
-                {
-                    light_nodes.push(ci);
-                }
-            }
+            light_nodes.extend(body_model.children(grp));
         }
     }
-    if !light_nodes.is_empty() {
-        let brake_tex = textures
-            .load("lfhbrake.tga", TextureRole::Prop, vfs, images)
-            .map(|(h, _)| h);
-        let tail_tex = textures
-            .load("lfhtail.tga", TextureRole::Prop, vfs, images)
-            .map(|(h, _)| h);
-        let head_tex = textures
-            .load("lfhhead.tga", TextureRole::Prop, vfs, images)
-            .map(|(h, _)| h);
-        let red_flare_tex = textures
-            .load("lffred.tga", TextureRole::Prop, vfs, images)
-            .map(|(h, _)| h)
-            .or_else(|| head_tex.clone());
-        let white_flare_tex = textures
-            .load("lffwhite.tga", TextureRole::Prop, vfs, images)
-            .map(|(h, _)| h)
-            .or_else(|| head_tex.clone());
-
-        let brake_quad = meshes.add(Rectangle::new(0.46, 0.46));
-        let tail_quad = meshes.add(Rectangle::new(0.32, 0.32));
-        let head_quad = meshes.add(Rectangle::new(0.54, 0.54));
-
-        let brake_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(1.0, 0.85, 0.75, 0.95), textures),
-            base_color_texture: brake_tex,
-            emissive: LinearRgba::rgb(3.2, 0.45, 0.15),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-        let tail_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(0.95, 0.35, 0.30, 0.55), textures),
-            base_color_texture: tail_tex,
-            emissive: LinearRgba::rgb(0.85, 0.08, 0.05),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-        let head_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(1.0, 0.98, 0.90, 0.95), textures),
-            base_color_texture: head_tex.clone(),
-            emissive: LinearRgba::rgb(3.5, 3.3, 2.8),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-        let cop_red_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(1.0, 0.22, 0.18, 0.96), textures),
-            base_color_texture: red_flare_tex,
-            emissive: LinearRgba::rgb(8.0, 0.6, 0.4),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-        let cop_blue_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(0.18, 0.45, 1.0, 0.96), textures),
-            base_color_texture: white_flare_tex,
-            emissive: LinearRgba::rgb(0.5, 2.2, 8.5),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-
-        let mut spawned_hlgt_projector = false;
-        for child_idx in light_nodes {
-            let name_low = body_model.nodes[child_idx].name.to_ascii_lowercase();
-            let pos = body_model.world_transform(child_idx).w_axis.truncate();
-            if !pos.is_finite() {
-                continue;
-            }
-            if name_low.contains("blgt") {
-                commands.spawn((
-                    VehicleBrakeLight,
-                    BillboardLightFlare { base_scale: 1.0 },
-                    Mesh3d(brake_quad.clone()),
-                    MeshMaterial3d(brake_mat.clone()),
-                    Transform::from_translation(pos - Vec3::Z * 0.05),
-                    Visibility::Hidden,
-                    ChildOf(car_root),
-                ));
-            } else if name_low.contains("tlgt") {
-                commands.spawn((
-                    BillboardLightFlare { base_scale: 1.0 },
-                    Mesh3d(tail_quad.clone()),
-                    MeshMaterial3d(tail_mat.clone()),
-                    Transform::from_translation(pos - Vec3::Z * 0.04),
-                    ChildOf(car_root),
-                ));
-            } else if name_low.contains("hlgt") {
-                // Retail DLL 0x100573c5..0x100575ed: headlights render as camera-facing star flares
-                // plus a single white projector strictly anchored at HLGTL (0x10057642..0x10057668,
-                // aimed along chassis forward +Z, 60 m range, cos(25 deg) inner / cos(37.5 deg)
-                // outer radial falloff at 0x10113bba).
-                commands.spawn((
-                    VehicleHeadlightFlare,
-                    BillboardLightFlare { base_scale: 1.15 },
-                    Mesh3d(head_quad.clone()),
-                    MeshMaterial3d(head_mat.clone()),
-                    Transform::from_translation(pos + Vec3::Z * 0.05),
-                    Visibility::Hidden,
-                    ChildOf(car_root),
-                ));
-                if !spawned_hlgt_projector && name_low.contains("hlgtl") {
-                    spawned_hlgt_projector = true;
-                    commands.spawn((
-                        VehicleHeadlightProjector,
-                        SpotLight {
-                            color: Color::WHITE,
-                            intensity: 0.0,
-                            range: 60.0,
-                            inner_angle: 25.0_f32.to_radians(),
-                            outer_angle: 37.5_f32.to_radians(),
-                            shadow_maps_enabled: false,
-                            ..default()
-                        },
-                        Visibility::Hidden,
-                        Transform::from_translation(pos).looking_to(Vec3::Z, Vec3::Y),
-                        ChildOf(car_root),
-                    ));
-                }
-            } else if name_low.contains("clgt") {
-                let is_red = name_low.ends_with('r');
-                commands.spawn((
-                    VehiclePoliceLight { is_red },
-                    BillboardLightFlare { base_scale: 1.25 },
-                    Mesh3d(head_quad.clone()),
-                    MeshMaterial3d(if is_red {
-                        cop_red_mat.clone()
-                    } else {
-                        cop_blue_mat.clone()
-                    }),
-                    Transform::from_translation(pos + Vec3::Y * 0.08),
-                    Visibility::Hidden,
-                    ChildOf(car_root),
-                ));
-            }
+    let lamps = LampArt::new(meshes);
+    for (name, kinds) in [
+        ("HLGTL", &[LampKind::Headlight][..]),
+        ("HLGTR", &[LampKind::Headlight]),
+        ("CLGTR", &[LampKind::SirenRed]),
+        ("CLGTB", &[LampKind::SirenBlue]),
+        ("TLGTL", &[LampKind::Tail, LampKind::Brake]),
+        ("TLGTR", &[LampKind::Tail, LampKind::Brake]),
+    ] {
+        let Some(&node) = light_nodes
+            .iter()
+            .find(|&&i| body_model.nodes[i].name.to_ascii_uppercase().contains(name))
+        else {
+            continue;
+        };
+        let place = body_model.world_transform(node);
+        let pos = place.w_axis.truncate();
+        if !pos.is_finite() {
+            continue;
+        }
+        let facing = place.z_axis.truncate().normalize_or(Vec3::Z);
+        for &kind in kinds {
+            lamps.spawn(
+                commands, car_root, kind, pos, facing, vfs, textures, materials, images,
+            );
+        }
+        if name == "HLGTL" {
+            // One white beam from the left lamp: 60 m, 25 degrees inner, 37.5 outer (0x10113bba).
+            commands.spawn((
+                VehicleHeadlightProjector,
+                SpotLight {
+                    color: Color::WHITE,
+                    intensity: 0.0,
+                    range: 60.0,
+                    inner_angle: 25.0_f32.to_radians(),
+                    outer_angle: 37.5_f32.to_radians(),
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Visibility::Hidden,
+                Transform::from_translation(pos).looking_to(Vec3::Z, Vec3::Y),
+                ChildOf(car_root),
+            ));
         }
     }
 
@@ -4877,49 +4826,15 @@ pub fn spawn_cut_motorcycle(
         }
     }
 
-    // Authentic lfhhead.tga headlight & lfhbrake.tga taillight flares
-    let flare_quad = meshes.add(Rectangle::new(0.45, 0.45));
-    if let Some((head_tex, _)) = textures.load("lfhhead.tga", TextureRole::Prop, vfs, images) {
-        let head_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(1.0, 0.96, 0.82, 0.95), textures),
-            base_color_texture: Some(head_tex),
-            emissive: LinearRgba::new(3.2, 3.0, 2.2, 1.0),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-        commands.spawn((
-            Mesh3d(flare_quad.clone()),
-            MeshMaterial3d(head_mat),
-            Transform::from_xyz(0.0, 1.22, 1.38),
-            Visibility::Hidden,
-            VehicleHeadlightFlare,
-            BillboardLightFlare { base_scale: 1.15 },
-            ChildOf(bike_root),
-        ));
-    }
-    if let Some((brake_tex, _)) = textures.load("lfhbrake.tga", TextureRole::Prop, vfs, images) {
-        let brake_mat = materials.add(StandardMaterial {
-            base_color: flare_color(Color::srgba(1.0, 0.16, 0.08, 0.95), textures),
-            base_color_texture: Some(brake_tex),
-            emissive: LinearRgba::new(4.2, 0.45, 0.12, 1.0),
-            alpha_mode: AlphaMode::Add,
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        });
-        commands.spawn((
-            Mesh3d(flare_quad),
-            MeshMaterial3d(brake_mat),
-            Transform::from_xyz(0.0, 0.96, -0.92),
-            Visibility::Hidden,
-            VehicleBrakeLight,
-            BillboardLightFlare { base_scale: 1.0 },
-            ChildOf(bike_root),
-        ));
+    let lamps = LampArt::new(meshes);
+    for (kind, pos, facing) in [
+        (LampKind::Headlight, Vec3::new(0.0, 1.22, 1.38), Vec3::Z),
+        (LampKind::Tail, Vec3::new(0.0, 0.96, -0.92), Vec3::NEG_Z),
+        (LampKind::Brake, Vec3::new(0.0, 0.96, -0.92), Vec3::NEG_Z),
+    ] {
+        lamps.spawn(
+            commands, bike_root, kind, pos, facing, vfs, textures, materials, images,
+        );
     }
 
     Ok(bike_root)
@@ -6161,11 +6076,23 @@ mod tests {
         assert!((spot.range - 60.0).abs() < 1e-3);
         assert!((spot.inner_angle - 25.0_f32.to_radians()).abs() < 1e-4);
         assert!((spot.outer_angle - 37.5_f32.to_radians()).abs() < 1e-4);
-        let flares = world
-            .query_filtered::<Entity, With<VehicleHeadlightFlare>>()
-            .iter(&world)
-            .count();
-        assert_eq!(flares, 2, "both HLGTL and HLGTR must still spawn flares");
+        let mut query = world.query::<&VehicleLamp>();
+        let lamps: Vec<_> = query.iter(&world).collect();
+        for kind in [LampKind::Headlight, LampKind::Tail, LampKind::Brake] {
+            // Tail and brake lamps shine backwards from the rear of the car.
+            let forward = if kind == LampKind::Headlight {
+                1.0
+            } else {
+                -1.0
+            };
+            let found: Vec<_> = lamps.iter().filter(|l| l.kind == kind).collect();
+            assert_eq!(found.len(), 2, "{kind:?}");
+            assert!(
+                found
+                    .iter()
+                    .all(|l| l.facing.z * forward > 0.9 && l.anchor.z * forward > 2.0)
+            );
+        }
     }
 
     #[test]

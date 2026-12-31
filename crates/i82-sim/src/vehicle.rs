@@ -1257,6 +1257,13 @@ impl VehicleState {
         self.headlights_on && self.engine_powered() && !self.destroyed
     }
 
+    /// 0x1005f610. A driver with a dead engine holds the brake fully on (0x1005f963).
+    pub fn brake_lamps_lit(&self) -> bool {
+        !self.destroyed
+            && self.occupied
+            && (self.braking || (self.is_player && !self.engine_powered()))
+    }
+
     // A replacement driver inherits the chassis, not the previous driver's
     // cached route, recovery maneuver or missile lock.
     pub(crate) fn seat_driver(&mut self, player: bool, mission_driver: Option<String>) {
@@ -1720,6 +1727,14 @@ impl VehicleState {
         }
     }
 
+    /// Player police cars start with the siren on.
+    pub(crate) fn reset_siren(&mut self) {
+        self.siren_switch = self.spec.has_siren;
+        self.horn_down = false;
+        self.siren_on = self.spec.has_siren && self.is_player && self.occupied;
+        self.siren_active = self.siren_on && self.engine_running && self.ignition_delay == 0.;
+    }
+
     fn switch_siren(&mut self, on: bool, delayed: bool) {
         if !self.spec.has_siren {
             return;
@@ -2084,10 +2099,7 @@ impl VehicleState {
         // A new -1 stamp is relative to the session clock (0x101c4f47).
         self.special_banks.update(specials, now, 0.);
         self.target_age = 3.;
-        self.siren_switch = self.spec.has_siren;
-        self.horn_down = false;
-        self.siren_on = self.spec.has_siren && self.is_player && self.occupied;
-        self.siren_active = self.siren_on && self.engine_running && self.ignition_delay == 0.;
+        self.reset_siren();
         self.headlights_on = false;
         self.shield_flash_timers.fill(0.);
         self.bot_path.clear();
