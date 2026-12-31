@@ -7380,14 +7380,15 @@ pub fn sync_no2_flames_system(
 
     for frame in 0..16 {
         let has_quads = !buckets_idx[frame].is_empty();
+        let want_vis = if has_quads {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
         if let Some(ent) = state.batch_entities.get(frame).copied()
             && let Ok(mut vis) = vis_q.get_mut(ent)
         {
-            *vis = if has_quads {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
+            vis.set_if_neq(want_vis);
         }
         if has_quads && let Some(mut mesh) = meshes.get_mut(&state.batch_meshes[frame]) {
             let n = buckets_pos[frame].len();
@@ -7703,11 +7704,11 @@ pub fn sync_sim_visuals_system(
             .enumerate()
             .find(|(_, v)| v.id == vis.vehicle_id)
         {
-            *visibility = if v.mission_hidden {
+            visibility.set_if_neq(if v.mission_hidden {
                 Visibility::Hidden
             } else {
                 Visibility::Inherited
-            };
+            });
             let (interp_pos, interp_rot) =
                 sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
             tf.translation = interp_pos;
@@ -7895,11 +7896,11 @@ pub fn sync_sim_visuals_system(
             && !trout.at_home
             && trout.carrier_vehicle_id.is_some()
         {
-            *vis = Visibility::Inherited;
+            vis.set_if_neq(Visibility::Inherited);
             tf.translation = trout.position;
             tf.rotation = Quat::from_rotation_y(sim.sim_time * 2.2);
         } else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
         }
     }
 
@@ -7907,11 +7908,11 @@ pub fn sync_sim_visuals_system(
         if let Some(potato) = &sim.mode_runtime.potato
             && potato.carrier_vehicle_id.is_some()
         {
-            *vis = Visibility::Inherited;
+            vis.set_if_neq(Visibility::Inherited);
             tf.translation = potato.position;
             tf.rotation = Quat::from_rotation_y(potato.spin_angle);
         } else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
         }
     }
 
@@ -7921,12 +7922,12 @@ pub fn sync_sim_visuals_system(
             && !collapsing
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
         if sim.player_control == ControlMode::OnFoot && !fp_ped {
-            *pvis = Visibility::Inherited;
+            pvis.set_if_neq(Visibility::Inherited);
             let (ppos, pyaw) = sim_res.interpolated_pedestrian_pose();
             ptf.translation = ppos;
             ptf.rotation = Quat::from_rotation_y(pyaw);
         } else {
-            *pvis = Visibility::Hidden;
+            pvis.set_if_neq(Visibility::Hidden);
         }
     }
 
@@ -8397,11 +8398,11 @@ pub fn sync_cockpit_lamps_system(
 
     for (lamp, mut vis) in &mut lamp_q {
         if !in_cockpit {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
         let Some(v) = pv.filter(|v| v.is_active()) else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         };
         let lit = match lamp.kind {
@@ -8434,11 +8435,11 @@ pub fn sync_cockpit_lamps_system(
                 d > 0.2 && (d > 0.85 || ((t * (2.0 + d * 6.0)) as u32).is_multiple_of(2))
             }
         };
-        *vis = if lit {
+        vis.set_if_neq(if lit {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
 
     // K2 & K4: animate cockpit damage bar (G_dammeter) and 8-segment speed/tach meters
@@ -8447,7 +8448,7 @@ pub fn sync_cockpit_lamps_system(
             continue;
         }
         let Some(v) = pv else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         };
         let (quant, q_frac) = match gauge.kind {
@@ -8468,11 +8469,11 @@ pub fn sync_cockpit_lamps_system(
                 (q, q as f32 / 8.0)
             }
         };
-        *vis = if quant <= 0 {
+        vis.set_if_neq(if quant <= 0 {
             Visibility::Hidden
         } else {
             Visibility::Inherited
-        };
+        });
         if quant != gauge.last_quant {
             gauge.last_quant = quant;
             if let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) {
@@ -8629,9 +8630,9 @@ pub fn sync_cockpit_lamps_system(
             0
         };
         if dir == 0 {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
         } else {
-            *vis = Visibility::Inherited;
+            vis.set_if_neq(Visibility::Inherited);
             tf.scale.x = arrow.base_scale.x.abs() * f32::from(dir);
             if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
                 let scroll = (t * 1.8).fract();
@@ -8707,19 +8708,21 @@ pub fn sync_regen_glow_system(
             .map(i82_sim::vehicle::VehicleState::regen_glow_fraction)
             .unwrap_or(0.0);
         if frac > 0.001 {
-            *vis = Visibility::Inherited;
+            vis.set_if_neq(Visibility::Inherited);
             if let Some(mut mat) = materials.get_mut(&glow.material) {
                 mat.base_color = Color::srgb(frac, (207.0 / 255.0) * frac, (239.0 / 255.0) * frac);
             }
             if let Ok((mut pl, mut lvis)) = light_q.get_mut(glow.light) {
                 pl.intensity = 180_000.0 * frac;
-                *lvis = Visibility::Inherited;
+                lvis.set_if_neq(Visibility::Inherited);
             }
         } else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             if let Ok((mut pl, mut lvis)) = light_q.get_mut(glow.light) {
-                pl.intensity = 0.0;
-                *lvis = Visibility::Hidden;
+                if pl.intensity != 0.0 {
+                    pl.intensity = 0.0;
+                }
+                lvis.set_if_neq(Visibility::Hidden);
             }
         }
     }
@@ -8824,6 +8827,7 @@ pub fn sync_vehicle_lights_system(
         (
             &ChildOf,
             &BillboardLightFlare,
+            &Visibility,
             &mut Transform,
             &GlobalTransform,
         ),
@@ -8850,28 +8854,31 @@ pub fn sync_vehicle_lights_system(
     }
     for (parent, mut vis) in &mut brake_light_q {
         if let Some(&(braking, _, _)) = light_map.get(&parent.parent()) {
-            *vis = if braking {
+            vis.set_if_neq(if braking {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
-            };
+            });
         }
     }
     for (parent, mut vis) in &mut flare_q {
         if let Some(&(_, lights_on, _)) = light_map.get(&parent.parent()) {
-            *vis = if lights_on {
+            vis.set_if_neq(if lights_on {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
-            };
+            });
         }
     }
     // Retail DLL 0x100573c5..0x100575ed (R5): orient vehicle light flares toward the active camera
     // and hold a subtle distance-scaled screen presence so headlights/taillights read as star flares
-    // from any angle or range.
+    // from any angle or range. Skip hidden flares to avoid unnecessary Transform updates.
     if let Ok(cam_gtf) = cam_q.single() {
         let (_, cam_rot, cam_pos) = cam_gtf.to_scale_rotation_translation();
-        for (parent, flare, mut tf, gtf) in &mut billboard_q {
+        for (parent, flare, flare_vis, mut tf, gtf) in &mut billboard_q {
+            if *flare_vis == Visibility::Hidden {
+                continue;
+            }
             let parent_rot = light_map
                 .get(&parent.parent())
                 .map(|v| v.2)
@@ -8918,8 +8925,11 @@ pub fn animate_world_props_and_uvs_system(
         }
     }
     for uv in &uv_q {
-        if let Some(mut mat) = materials.get_mut(&uv.material_handle) {
-            let offset = sample_uv_offsets(&uv.offsets, t);
+        let offset = sample_uv_offsets(&uv.offsets, t);
+        let needs_update = materials
+            .get(&uv.material_handle)
+            .is_some_and(|m| (m.uv_transform.translation - offset).length_squared() > 1e-6);
+        if needs_update && let Some(mut mat) = materials.get_mut(&uv.material_handle) {
             mat.uv_transform = bevy::math::Affine2::from_translation(offset);
         }
     }
@@ -11025,41 +11035,44 @@ pub fn step_vfx_and_extras_system(
                 .map(|(e, _)| e)
         });
     for (parent, mut vis) in &mut vpit_q {
-        *vis = if show_vpit && Some(parent.parent()) == player_veh_ent {
+        vis.set_if_neq(if show_vpit && Some(parent.parent()) == player_veh_ent {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
     for (parent, mut vis) in &mut ext_body_q {
-        *vis = if show_vpit && Some(parent.parent()) == player_veh_ent {
+        vis.set_if_neq(if show_vpit && Some(parent.parent()) == player_veh_ent {
             Visibility::Hidden
         } else {
             Visibility::Inherited
-        };
+        });
     }
     // Retail m05 Vegas 36.0s traffic signal cycle: 15s Green -> 3s Yellow -> 18s Red (0x100b9124).
-    // Wave 220: cull distant (>65m) traffic-signal PointLights on WebGL2/Native so Vegas maps
-    // only cluster the nearest 1-4 intersections instead of all 29+ across the entire strip.
+    // Wave 220/224: cull distant (>65m) traffic-signal PointLights and avoid spurious Changed
+    // writes when neither visibility nor signal color changed this frame.
     const TRAFFIC_LIGHT_CULL_DIST_SQ: f32 = 65.0 * 65.0;
     for (tl, mut pl, gtf, mut lvis) in &mut traffic_light_q {
         let near = gtf.translation().distance_squared(cam_pos) <= TRAFFIC_LIGHT_CULL_DIST_SQ;
-        *lvis = if near {
+        lvis.set_if_neq(if near {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
         if !near {
             continue;
         }
         let phase = (sim.sim_time + tl.phase_offset) % 36.0;
-        pl.color = if phase < 15.0 {
+        let want_color = if phase < 15.0 {
             Color::srgb(0.15, 1.0, 0.25)
         } else if phase < 18.0 {
             Color::srgb(1.0, 0.85, 0.12)
         } else {
             Color::srgb(1.0, 0.14, 0.12)
         };
+        if pl.color != want_color {
+            pl.color = want_color;
+        }
     }
     for (lens, mut vis) in &mut traffic_lens_q {
         let phase = (sim.sim_time + lens.phase_offset) % 36.0;
@@ -11070,11 +11083,11 @@ pub fn step_vfx_and_extras_system(
         } else {
             2
         };
-        *vis = if lens.signal_state == active_state {
+        vis.set_if_neq(if lens.signal_state == active_state {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
     let red_phase = ((sim.sim_time * 6.0) as u32).is_multiple_of(2);
     for (parent, pl, mut vis) in &mut police_light_q {
@@ -11083,11 +11096,11 @@ pub fn step_vfx_and_extras_system(
             .ok()
             .and_then(|(_, sv)| sim.vehicles.iter().find(|v| v.id == sv.vehicle_id))
             .is_some_and(|v| v.siren_active());
-        *vis = if active && (pl.is_red == red_phase) {
+        vis.set_if_neq(if active && (pl.is_red == red_phase) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
 
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
@@ -11095,7 +11108,7 @@ pub fn step_vfx_and_extras_system(
         // Retail DLL 0x1006a63e / 0x1006a767 / 0x10110018 (R4): projected beam at SBX HLGTL is
         // active ONLY on the local player vehicle when v.headlights_lit() is true; when switched
         // off, RGB cools asymmetrically at retail filament rates (R -= 8*dt, G -= 10*dt, B -= 12*dt).
-        // Wave 220: hide inactive SpotLights so WebGL2 never CPU-clusters 11 dead AI lights.
+        // Wave 220/224: hide inactive SpotLights and only mark Changed when values move.
         let on = veh_vis_q.get(parent.parent()).ok().is_some_and(|(_, sv)| {
             Some(sv.vehicle_id) == local_veh_id
                 && sim
@@ -11105,9 +11118,13 @@ pub fn step_vfx_and_extras_system(
                     .is_some_and(|v| v.headlights_lit())
         });
         if on {
-            spot.color = Color::WHITE;
-            spot.intensity = 2_800_000.0;
-            *svis = Visibility::Inherited;
+            if spot.color != Color::WHITE {
+                spot.color = Color::WHITE;
+            }
+            if spot.intensity != 2_800_000.0 {
+                spot.intensity = 2_800_000.0;
+            }
+            svis.set_if_neq(Visibility::Inherited);
         } else if spot.intensity > 0.0 {
             let srgba = spot.color.to_srgba();
             let r = (srgba.red - 8.0 * dt).max(0.0);
@@ -11117,14 +11134,14 @@ pub fn step_vfx_and_extras_system(
             if peak <= 0.001 {
                 spot.color = Color::WHITE;
                 spot.intensity = 0.0;
-                *svis = Visibility::Hidden;
+                svis.set_if_neq(Visibility::Hidden);
             } else {
                 spot.color = Color::srgb(r, g, b);
                 spot.intensity = 2_800_000.0 * peak;
-                *svis = Visibility::Inherited;
+                svis.set_if_neq(Visibility::Inherited);
             }
         } else {
-            *svis = Visibility::Hidden;
+            svis.set_if_neq(Visibility::Hidden);
         }
     }
 

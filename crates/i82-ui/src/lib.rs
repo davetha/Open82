@@ -971,9 +971,9 @@ pub fn retail_hud_ui_scale(width: f32, height: f32) -> f32 {
 fn sync_compact_hud_scale_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     scale_override: Option<Res<UiScaleOverride>>,
-    mut ui_scale: Option<ResMut<UiScale>>,
+    ui_scale: Option<ResMut<UiScale>>,
 ) {
-    let Some(ui_scale) = ui_scale.as_deref_mut() else {
+    let Some(mut ui_scale) = ui_scale else {
         return;
     };
     let Ok(win) = windows.single() else {
@@ -1001,10 +1001,13 @@ enum MirrorHud {
     Scoreboard,
 }
 
+type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool);
+
 fn sync_mirror_hud(
     cameras: Query<&Camera, With<RearViewMirrorCamera>>,
     ui_scale: Option<Res<UiScale>>,
     state: Option<Res<HudState>>,
+    mut last_key: Local<Option<MirrorHudLayoutKey>>,
     mut panels: Query<(&MirrorHud, &mut Node)>,
 ) {
     let scale = ui_scale.as_deref().map_or(1.0, |s| s.0);
@@ -1021,12 +1024,30 @@ fn sync_mirror_hud(
             min: r.min / scale,
             max: r.max / scale,
         });
+    let key: MirrorHudLayoutKey = (
+        rect.map(|r| {
+            [
+                r.min.x.round() as i32,
+                r.min.y.round() as i32,
+                r.max.x.round() as i32,
+                r.max.y.round() as i32,
+            ]
+        }),
+        show_map,
+        in_interior_cockpit,
+    );
+    if *last_key == Some(key) {
+        return;
+    }
+    *last_key = Some(key);
     let below = rect.map_or(0.0, |r| r.max.y + 10.0);
     for (part, mut node) in &mut panels {
         match part {
             MirrorHud::Bezel => {
                 let Some(r) = rect else {
-                    node.display = Display::None;
+                    if node.display != Display::None {
+                        node.display = Display::None;
+                    }
                     continue;
                 };
                 // The later camera blits over the dark backing, leaving a rubber
@@ -3442,7 +3463,9 @@ fn sync_lens_flare_ghosts_system(
             .is_none_or(|s| s.visible && !s.show_scoreboard);
     let Some(ghost_img) = art.lens_flare_ghost.as_ref() else {
         for (_, _, mut node) in &mut ghosts {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
         }
         return;
     };
@@ -3454,17 +3477,23 @@ fn sync_lens_flare_ghosts_system(
 
     for (LensFlareGhostSprite(idx), mut img, mut node) in &mut ghosts {
         let Some(sun_pos) = sun else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         let Some(([gx, gy], size_px, [r, g, b])) =
             retail_lens_flare_ghost_rect(*idx, sun_pos, min_dim)
         else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         if !(-0.15..=1.15).contains(&gx) || !(-0.15..=1.15).contains(&gy) {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         }
         if img.image != *ghost_img {
