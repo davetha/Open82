@@ -1789,30 +1789,55 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::GarageEquipAndDrive => {
+                // Enforce active multiplayer room rules before equipping mid-match (P1-13)
+                if net.ws_connected && !net.room_restrict_flags.is_empty() {
+                    let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+                    if let Some(banned) = shell.garage.placements.iter().find_map(|p| {
+                        let wp = all_weapons.iter().find(|w| w.id == p.part_id)?;
+                        crate::shell::garage::part_banned_by_room(wp, &net.room_restrict_flags)
+                            .then_some(wp.name.clone())
+                    }) {
+                        shell.status_message = Some(format!(
+                            "ROOM RULE: remove banned part '{banned}' before equipping."
+                        ));
+                        shell.dirty = true;
+                        continue;
+                    }
+                }
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
-                if shell.has_launched_game
-                    && let Some(sim) = active_sim.as_deref_mut()
-                {
-                    if sim
-                        .session
-                        .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref())
+                if shell.has_launched_game && active_sim.is_some() {
+                    #[cfg(target_arch = "wasm32")]
                     {
-                        sim.persisted_custom_vdf = Some(vdf_text);
+                        // Wave 209 (P1-18): always route mid-game WebAssembly Garage/Paint/Chassis
+                        // equips through `wasm_apply_custom_vdf` so missing `.cdf`/`.sbx`/`.tga`
+                        // paint assets fetch on demand and hot-swap in place without reloading the arena.
+                        crate::wasm_apply_custom_vdf(&vdf_text);
                         shell.open = false;
                         shell.dirty = true;
-                    } else {
-                        let lvl = shell.active_level.clone();
-                        let mode = shell.active_mode;
-                        queue_arena_launch(
-                            shell,
-                            &mut pending,
-                            &lvl,
-                            mode,
-                            Some(car_vdf),
-                            Some(vdf_text),
-                            Some(shell.ia_bots),
-                            Some(shell.ia_skill),
-                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(sim) = active_sim.as_deref_mut() {
+                        if sim
+                            .session
+                            .set_player_custom_vdf(&vdf_text, vfs.provider.as_ref())
+                        {
+                            sim.persisted_custom_vdf = Some(vdf_text);
+                            shell.open = false;
+                            shell.dirty = true;
+                        } else {
+                            let lvl = shell.active_level.clone();
+                            let mode = shell.active_mode;
+                            queue_arena_launch(
+                                shell,
+                                &mut pending,
+                                &lvl,
+                                mode,
+                                Some(car_vdf),
+                                Some(vdf_text),
+                                Some(shell.ia_bots),
+                                Some(shell.ia_skill),
+                            );
+                        }
                     }
                 } else {
                     let lvl = shell.active_level.clone();

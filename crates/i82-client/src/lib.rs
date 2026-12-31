@@ -14114,6 +14114,7 @@ mod wasm_entry {
                             let applied = sim_is_ready
                                 && !waiting_for_assets
                                 && *loader.in_flight.lock().unwrap() == 0
+                                && loader.pending_fetches.lock().unwrap().is_empty()
                                 && active_sim.as_deref_mut().is_some_and(|sim| {
                                     sim.session.catalog =
                                         i82_sim::weapons::WeaponCatalog::load_from_vfs(
@@ -16572,6 +16573,11 @@ pub(crate) fn wasm_take_custom_map_launch() -> Option<String> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_queue_remote_peer_vdf(peer_id: u32, payload: String, is_custom: bool) {
     wasm_entry::queue_remote_peer_vdf_fetch(peer_id, payload, is_custom);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_apply_custom_vdf(vdf_text: &str) {
+    wasm_entry::apply_custom_vdf(vdf_text);
 }
 
 #[cfg(target_arch = "wasm32")]
