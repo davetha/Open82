@@ -1504,7 +1504,7 @@ fn render_main_screen(
                     width: lx(161.0),
                     height: lx(42.0),
                     padding: UiRect {
-                        left: lx(28.0),
+                        left: lx(32.0),
                         right: lx(8.0),
                         top: Val::Px(0.0),
                         bottom: Val::Px(0.0),
@@ -1519,7 +1519,7 @@ fn render_main_screen(
             ChildOf(btn),
             Text::new(label.to_string()),
             TextFont {
-                font_size: FontSize::Px(13.0),
+                font_size: FontSize::Px(12.2),
                 ..default()
             },
             TextColor(C_RETAIL_LABEL),

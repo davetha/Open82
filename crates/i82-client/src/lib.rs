@@ -17323,6 +17323,94 @@ mod tests {
     }
 
     #[test]
+    fn wave195_all_34_retail_arenas_spawn_stable_with_clear_camera() {
+        let game_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !game_dir.exists() {
+            return;
+        }
+        let Ok(vfs) = i82_vfs::LocalDirProvider::open(&game_dir) else {
+            return;
+        };
+        let arenas = i82_sim::catalog::scan_arenas(&vfs);
+        assert!(
+            arenas.len() >= 34,
+            "expected all 34 retail arenas, found {}",
+            arenas.len()
+        );
+        let low_off = Vec3::Y * -0.65;
+        let mut anomalies = Vec::new();
+        for arena in &arenas {
+            let msa_name = format!("{}.msa", arena.id);
+            let Ok(msa_bytes) = vfs.read_bytes(&msa_name) else {
+                anomalies.push(format!("{msa_name}: missing msa"));
+                continue;
+            };
+            let Ok(msa) = parse_msa(&decode_i82_text(&msa_bytes)) else {
+                anomalies.push(format!("{msa_name}: msa parse error"));
+                continue;
+            };
+            let Ok(mrm_bytes) = vfs.read_bytes(&msa.terrain_file) else {
+                anomalies.push(format!("{msa_name}: missing mrm {}", msa.terrain_file));
+                continue;
+            };
+            let Ok(mrm) = MrmTerrain::parse(&mrm_bytes) else {
+                anomalies.push(format!("{msa_name}: mrm parse error"));
+                continue;
+            };
+            let mut sim = SimSession::from_arena_with_mode(
+                &msa_name,
+                &msa,
+                mrm,
+                &vfs,
+                None,
+                GameMode::KillFest,
+                true,
+            );
+            let (cam_pos, cam_target) = chase_camera_pose(&sim, CameraMode::Chase);
+            if !cam_pos.is_finite() || !cam_target.is_finite() {
+                anomalies.push(format!("{msa_name}: non-finite chase camera"));
+            }
+            let pivot = if let Some(pidx) = sim.player_vehicle_index() {
+                let v = &sim.vehicles[pidx];
+                v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30)
+            } else {
+                sim.pedestrian.position + Vec3::Y * 1.45
+            };
+            if let Some(hit) = sim.world.camera_ray_fraction(pivot, cam_pos) {
+                anomalies.push(format!("{msa_name}: center camera ray blocked at t={hit:.3}"));
+            }
+            if let Some(hit) = sim
+                .world
+                .camera_ray_fraction(pivot + low_off, cam_pos + low_off)
+            {
+                anomalies.push(format!("{msa_name}: lower camera ray blocked at t={hit:.3}"));
+            }
+            for _ in 0..60 {
+                let _ = sim.step(FIXED_DT, &PlayerCommand::default());
+            }
+            let ppos = sim.player_position();
+            if !ppos.is_finite() {
+                anomalies.push(format!("{msa_name}: non-finite player pos after 60 ticks"));
+                continue;
+            }
+            if let Some(th) = sim.world.terrain.sample_height(ppos.x, ppos.z)
+                && ppos.y < th - 25.0
+            {
+                anomalies.push(format!(
+                    "{msa_name}: player fell below terrain (y={:.1} vs terrain={th:.1})",
+                    ppos.y
+                ));
+            }
+        }
+        assert!(
+            anomalies.is_empty(),
+            "Retail 34-arena audit anomalies:\n{}",
+            anomalies.join("\n")
+        );
+    }
+
+    #[test]
     fn wave77_paint_loaded_tracks_late_vfs_arrival() {
         let overlay = i82_vfs::MemoryOverlayProvider::new();
         assert!(paint_override_ready_in_vfs(None, &overlay));
