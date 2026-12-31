@@ -858,8 +858,14 @@ function renderDebugOverlay() {
   ];
   debugEl.classList.toggle("has-warn", debugState.swRender || errLines.length > 0 || Boolean(debugState.prevStall));
   const prevLine = debugState.prevStall ? `\nPrev session stalled at: ${debugState.prevStall}` : "";
+  const memMb = performance?.memory?.usedJSHeapSize
+    ? ` | JS Heap: ${(performance.memory.usedJSHeapSize / 1048576).toFixed(0)}MB`
+    : "";
+  const wasmMb = window.__open82WasmExports?.memory?.buffer?.byteLength
+    ? ` | WASM RAM: ${(window.__open82WasmExports.memory.buffer.byteLength / 1048576).toFixed(0)}MB`
+    : "";
   debugEl.textContent =
-    `OPEN82 DEBUG [F9 / ?debug=1] | FPS: ${debugState.fps.toFixed(1)}\n` +
+    `OPEN82 DEBUG [F9 / ?debug=1] | FPS: ${debugState.fps.toFixed(1)}${wasmMb}${memMb}\n` +
     `GPU: ${debugState.webgl}${swWarn}${prevLine}\n` +
     `${wasmLine}\n` +
     `Trace: ${debugState.log.join(" -> ")}` +
@@ -909,7 +915,8 @@ async function main() {
     dbgLog("wasm_init");
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
-    await init();
+    const wasmExports = await init();
+    window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
     window.__open82Wasm = wasm;
     canvas.focus();

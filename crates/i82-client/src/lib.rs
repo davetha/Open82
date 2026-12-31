@@ -4949,7 +4949,14 @@ pub fn step_simulation_system(
     let cam_skip_pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
     let prev_mode = sim_res.session.player_control;
     let prev_locked = sim_res.session.target_lock.locked;
-    sim_res.accumulator = (sim_res.accumulator + time.delta_secs()).min(0.1);
+    // Wave 220: cap WebAssembly fixed-step accumulator to 3 ticks (0.0375s) so 12-car arenas
+    // like t01 never enter an 8-tick/frame CPU spiral of death on single-threaded WebGL2.
+    let max_accum = if cfg!(target_arch = "wasm32") {
+        FIXED_DT * 3.0 + 0.0005
+    } else {
+        0.1
+    };
+    sim_res.accumulator = (sim_res.accumulator + time.delta_secs()).min(max_accum);
     let mut step_events: Vec<SimEvent> = Vec::new();
     let mut first_substep = true;
     while sim_res.accumulator >= FIXED_DT {
@@ -8671,7 +8678,7 @@ pub fn sync_regen_glow_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     veh_vis_q: Query<(Entity, &SimVehicleVisual)>,
     mut glow_q: Query<(&ChildOf, &i82_render::VehicleRegenGlow, &mut Visibility)>,
-    mut light_q: Query<&mut PointLight>,
+    mut light_q: Query<(&mut PointLight, &mut Visibility), Without<i82_render::VehicleRegenGlow>>,
 ) {
     let Some(sim_res) = active_sim else {
         return;
@@ -8690,13 +8697,15 @@ pub fn sync_regen_glow_system(
             if let Some(mut mat) = materials.get_mut(&glow.material) {
                 mat.base_color = Color::srgb(frac, (207.0 / 255.0) * frac, (239.0 / 255.0) * frac);
             }
-            if let Ok(mut pl) = light_q.get_mut(glow.light) {
+            if let Ok((mut pl, mut lvis)) = light_q.get_mut(glow.light) {
                 pl.intensity = 180_000.0 * frac;
+                *lvis = Visibility::Inherited;
             }
         } else {
             *vis = Visibility::Hidden;
-            if let Ok(mut pl) = light_q.get_mut(glow.light) {
+            if let Ok((mut pl, mut lvis)) = light_q.get_mut(glow.light) {
                 pl.intensity = 0.0;
+                *lvis = Visibility::Hidden;
             }
         }
     }
@@ -10812,13 +10821,24 @@ pub fn step_vfx_and_extras_system(
             Without<VehiclePoliceLight>,
         ),
     >,
-    mut traffic_light_q: Query<(&TrafficLightVisual, &mut PointLight)>,
+    mut traffic_light_q: Query<
+        (&TrafficLightVisual, &mut PointLight, &GlobalTransform, &mut Visibility),
+        (
+            Without<VehicleCockpitVpit>,
+            Without<VehicleExteriorBody>,
+            Without<TrafficLightLens>,
+            Without<VehiclePoliceLight>,
+            Without<VehicleHeadlightProjector>,
+        ),
+    >,
     mut traffic_lens_q: Query<
         (&TrafficLightLens, &mut Visibility),
         (
             Without<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
             Without<VehiclePoliceLight>,
+            Without<TrafficLightVisual>,
+            Without<VehicleHeadlightProjector>,
         ),
     >,
     mut police_light_q: Query<
@@ -10827,9 +10847,21 @@ pub fn step_vfx_and_extras_system(
             Without<VehicleCockpitVpit>,
             Without<VehicleExteriorBody>,
             Without<TrafficLightLens>,
+            Without<TrafficLightVisual>,
+            Without<VehicleHeadlightProjector>,
         ),
     >,
-    mut light_q: Query<(&ChildOf, &mut SpotLight), With<VehicleHeadlightProjector>>,
+    mut light_q: Query<
+        (&ChildOf, &mut SpotLight, &mut Visibility),
+        (
+            With<VehicleHeadlightProjector>,
+            Without<VehicleCockpitVpit>,
+            Without<VehicleExteriorBody>,
+            Without<TrafficLightLens>,
+            Without<TrafficLightVisual>,
+            Without<VehiclePoliceLight>,
+        ),
+    >,
     mut turret_q: Query<
         (&ChildOf, &VehicleWeaponTurret, &mut Transform),
         (Without<ParticleVfx>, Without<ScorchDecalVfx>),
@@ -10837,20 +10869,28 @@ pub fn step_vfx_and_extras_system(
     veh_vis_q: Query<(Entity, &SimVehicleVisual)>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    let cam_rot = cam_q
+    let (cam_rot, cam_pos) = cam_q
         .single()
         .ok()
-        .map(|(_, gtf)| gtf.to_scale_rotation_translation().1)
-        .unwrap_or(Quat::IDENTITY);
+        .map(|(_, gtf)| {
+            let (_, r, t) = gtf.to_scale_rotation_translation();
+            (r, t)
+        })
+        .unwrap_or((Quat::IDENTITY, Vec3::ZERO));
     let arena_root_opt = active_sim.as_ref().map(|s| s.arena_root);
+    // Wave 220: enforce a hard global ParticleVfx cap (160 on WebGL2 wasm32, 480 on Native) so
+    // long 12-car firefights on Vegas/t01 never balloon draw calls or exhaust browser memory.
+    let max_particles: usize = if cfg!(target_arch = "wasm32") { 160 } else { 480 };
+    let mut live_particles: usize = 0;
     for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_fire_col, maybe_radial, mut maybe_mat) in
         &mut part_q
     {
         p.age += dt;
-        if p.age >= p.max_age {
+        if p.age >= p.max_age || live_particles >= max_particles {
             commands.entity(e).despawn();
             continue;
         }
+        live_particles += 1;
         if let Some(ref radial) = maybe_radial {
             let max_age = p.max_age.max(0.01);
             p.velocity -= (radial.initial_velocity / max_age) * dt;
@@ -10985,8 +11025,20 @@ pub fn step_vfx_and_extras_system(
             Visibility::Inherited
         };
     }
-    // Retail m05 Vegas 36.0s traffic signal cycle: 15s Green -> 3s Yellow -> 18s Red (0x100b9124)
-    for (tl, mut pl) in &mut traffic_light_q {
+    // Retail m05 Vegas 36.0s traffic signal cycle: 15s Green -> 3s Yellow -> 18s Red (0x100b9124).
+    // Wave 220: cull distant (>65m) traffic-signal PointLights on WebGL2/Native so Vegas maps
+    // only cluster the nearest 1-4 intersections instead of all 29+ across the entire strip.
+    const TRAFFIC_LIGHT_CULL_DIST_SQ: f32 = 65.0 * 65.0;
+    for (tl, mut pl, gtf, mut lvis) in &mut traffic_light_q {
+        let near = gtf.translation().distance_squared(cam_pos) <= TRAFFIC_LIGHT_CULL_DIST_SQ;
+        *lvis = if near {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if !near {
+            continue;
+        }
         let phase = (sim.sim_time + tl.phase_offset) % 36.0;
         pl.color = if phase < 15.0 {
             Color::srgb(0.15, 1.0, 0.25)
@@ -11026,10 +11078,11 @@ pub fn step_vfx_and_extras_system(
     }
 
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
-    for (parent, mut spot) in &mut light_q {
+    for (parent, mut spot, mut svis) in &mut light_q {
         // Retail DLL 0x1006a63e / 0x1006a767 / 0x10110018 (R4): projected beam at SBX HLGTL is
         // active ONLY on the local player vehicle when v.headlights_lit() is true; when switched
         // off, RGB cools asymmetrically at retail filament rates (R -= 8*dt, G -= 10*dt, B -= 12*dt).
+        // Wave 220: hide inactive SpotLights so WebGL2 never CPU-clusters 11 dead AI lights.
         let on = veh_vis_q.get(parent.parent()).ok().is_some_and(|(_, sv)| {
             Some(sv.vehicle_id) == local_veh_id
                 && sim
@@ -11041,6 +11094,7 @@ pub fn step_vfx_and_extras_system(
         if on {
             spot.color = Color::WHITE;
             spot.intensity = 2_800_000.0;
+            *svis = Visibility::Inherited;
         } else if spot.intensity > 0.0 {
             let srgba = spot.color.to_srgba();
             let r = (srgba.red - 8.0 * dt).max(0.0);
@@ -11050,10 +11104,14 @@ pub fn step_vfx_and_extras_system(
             if peak <= 0.001 {
                 spot.color = Color::WHITE;
                 spot.intensity = 0.0;
+                *svis = Visibility::Hidden;
             } else {
                 spot.color = Color::srgb(r, g, b);
                 spot.intensity = 2_800_000.0 * peak;
+                *svis = Visibility::Inherited;
             }
+        } else {
+            *svis = Visibility::Hidden;
         }
     }
 
@@ -15245,6 +15303,12 @@ mod wasm_entry {
             if let Ok(bytes) = vfs.overlay.read_bytes(&msa_name_early)
                 && let Ok(msa) = parse_msa(&decode_i82_text(&bytes))
             {
+                // Wave 220: evict previous arenas' multi-MB `.mrm`/`.mr~` terrain buffers before
+                // fetching the new arena's terrain to keep 32-bit WASM linear memory lean.
+                vfs.overlay.evict_other_terrains(&msa.terrain_file);
+                if let Some(ov) = WASM_OVERLAY.get() {
+                    ov.evict_other_terrains(&msa.terrain_file);
+                }
                 enqueue_fetch(&mut loader, &msa.terrain_file);
                 enqueue_fetch(&mut loader, &msa.sky.sky_texture);
                 enqueue_fetch(&mut loader, &msa.sky.horizon_texture);

@@ -530,6 +530,21 @@ impl MemoryOverlayProvider {
         Self::default()
     }
 
+    /// Evicts stale `.mrm` / `.mr~` terrain buffers other than `keep_key` to keep 32-bit
+    /// WebAssembly linear memory bounded across arena switches (Wave 220).
+    pub fn evict_other_terrains(&self, keep_key: &str) -> usize {
+        let keep = normalize_lookup_key(keep_key);
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|k, _| {
+            if k == &keep {
+                return true;
+            }
+            !(k.ends_with(".mrm") || k.ends_with(".mr~"))
+        });
+        before.saturating_sub(guard.len())
+    }
+
     pub fn insert(&self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) {
         let name = name.into();
         let key = normalize_lookup_key(&name);

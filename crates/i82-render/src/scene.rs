@@ -319,19 +319,24 @@ pub fn spawn_arena(
     }
 
     // Retail A1 (PARITY_AUDIT_WAVE34.md): spawn `.msa` `Light_Object_Header` point lights
-    // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap at
-    // 64 unshadowed lights so WebGL2 clustered forward stays fast while dark sewer tunnels glow.
-    const MAX_ARENA_POINT_LIGHTS: usize = 64;
-    let mut placed_lights: Vec<Vec3> = Vec::with_capacity(MAX_ARENA_POINT_LIGHTS);
+    // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap
+    // unshadowed lights (16 on WebGL2 CPU-clustered wasm32, 64 on Native) so dark tunnels glow
+    // without crushing WebGL2 fragment/cluster performance (Wave 220).
+    let max_arena_point_lights: usize = if cfg!(target_arch = "wasm32") { 16 } else { 64 };
+    let mut placed_lights: Vec<Vec3> = Vec::with_capacity(max_arena_point_lights);
     for light in &msa.lights {
-        if placed_lights.len() >= MAX_ARENA_POINT_LIGHTS {
+        if placed_lights.len() >= max_arena_point_lights {
             break;
         }
         let pos = Vec3::from_array(light.position);
         if !pos.is_finite() || light.color_rgb == [0, 0, 0] {
             continue;
         }
-        let range = light.radius.max(light.distance).clamp(8.0, 90.0);
+        let range = if cfg.enhanced_lighting {
+            light.radius.max(light.distance).clamp(25.0, 90.0)
+        } else {
+            light.radius.max(light.distance).clamp(8.0, 90.0)
+        };
         if placed_lights
             .iter()
             .any(|p| p.distance_squared(pos) < 8.0 * 8.0)
@@ -339,14 +344,14 @@ pub fn spawn_arena(
             continue;
         }
         placed_lights.push(pos);
-        let [r, g, b] = light.color_rgb;
-        let max_c = (r.max(g).max(b) as f32).max(1.0);
-        let color = Color::srgb(r as f32 / max_c, g as f32 / max_c, b as f32 / max_c);
-        let brightness = ((r as f32 + g as f32 + b as f32) / (3.0 * 255.0)).clamp(0.25, 1.0);
-        let intensity = brightness * 55_000.0 * (range / 25.0).clamp(0.6, 2.5);
+        let intensity = if cfg.enhanced_lighting || cfg.hardware_raytracing {
+            140_000.0
+        } else {
+            (range * range * 45.0).clamp(4_000.0, 45_000.0)
+        };
         commands.spawn((
             PointLight {
-                color,
+                color: Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]),
                 intensity,
                 range,
                 shadow_maps_enabled: false,
@@ -364,6 +369,7 @@ pub fn spawn_arena(
         terrain_chunks: terrain_stats.chunk_count,
         terrain_triangles: terrain_stats.triangle_count,
         road_meshes: terrain_stats.road_count,
+        lights_spawned: placed_lights.len(),
         ..default()
     };
 
@@ -815,33 +821,6 @@ pub fn spawn_arena(
         if cfg.enhanced_lighting {
             water.insert(bevy::light::NotShadowCaster);
         }
-    }
-
-    for light in &msa.lights {
-        let range = if cfg.enhanced_lighting {
-            light.radius.max(light.distance).max(25.0)
-        } else {
-            // Retail NR6: derive range and intensity directly from `.msa` light records
-            // rather than flooding Classic scenes with 140,000 cd lights.
-            light.radius.max(light.distance).max(8.0)
-        };
-        let intensity = if cfg.enhanced_lighting || cfg.hardware_raytracing {
-            140_000.0
-        } else {
-            (range * range * 45.0).clamp(4_000.0, 45_000.0)
-        };
-        commands.spawn((
-            PointLight {
-                color: Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]),
-                intensity,
-                range,
-                shadow_maps_enabled: false,
-                ..default()
-            },
-            Transform::from_translation(Vec3::from_array(light.position)),
-            ChildOf(root),
-        ));
-        summary.lights_spawned += 1;
     }
 
     let centroid = if !obj_positions.is_empty() {

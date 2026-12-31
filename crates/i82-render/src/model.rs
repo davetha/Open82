@@ -2961,6 +2961,7 @@ pub fn spawn_vehicle_with_opts(
                 shadow_maps_enabled: false,
                 ..default()
             },
+            Visibility::Hidden,
             Transform::from_xyz(0.0, 1.4, 0.0),
             ChildOf(car_root),
         ))
@@ -3388,6 +3389,7 @@ pub fn spawn_vehicle_with_opts(
                             shadow_maps_enabled: false,
                             ..default()
                         },
+                        Visibility::Hidden,
                         Transform::from_translation(pos).looking_to(Vec3::Z, Vec3::Y),
                         ChildOf(car_root),
                     ));
@@ -3680,6 +3682,7 @@ pub fn spawn_cut_motorcycle(
                 shadow_maps_enabled: false,
                 ..default()
             },
+            Visibility::Hidden,
             Transform::from_xyz(0.0, 1.2, 0.0),
             ChildOf(bike_root),
         ))
