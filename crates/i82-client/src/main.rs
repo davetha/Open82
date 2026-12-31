@@ -182,6 +182,10 @@ mod native {
 
         #[arg(long)]
         menu: bool,
+
+        /// Show the live onscreen diagnostic/FPS debug overlay (also toggleable in-game via F9).
+        #[arg(long)]
+        debug_overlay: bool,
     }
 
     fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -423,12 +427,17 @@ mod native {
         let _ = (hw_rt, hw_pt);
         app.insert_resource(vfs)
             .insert_resource(LaunchConfigRes(launch.clone()))
+            .insert_resource(i82_client::DebugOverlayState {
+                enabled: launch.debug_overlay,
+                ..default()
+            })
             .insert_resource(launch.render_config.clone())
             .insert_resource(i82_client::PendingSceneReload::default())
             .init_resource::<No2FlameState>()
             .add_systems(
                 Update,
                 (
+                    i82_client::sync_debug_overlay_system,
                     sync_sim_visuals_system,
                     sync_no2_flames_system.after(sync_sim_visuals_system),
                     sync_decoy_visuals_system.after(sync_sim_visuals_system),
@@ -1007,6 +1016,7 @@ mod native {
             },
             window_size: cli.size,
             start_in_menu,
+            debug_overlay: cli.debug_overlay,
             resolved_game_dir,
         };
 

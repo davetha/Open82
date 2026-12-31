@@ -97,10 +97,29 @@
       gap: 10px;
     }
     #mc-right-pad .mc-btn { height: 58px; }
+    #debug-overlay {
+      position: fixed;
+      top: 8px;
+      left: 176px;
+      z-index: 90;
+      max-width: min(460px, calc(100vw - 190px));
+      padding: 8px 10px;
+      background: rgba(5, 10, 18, 0.86);
+      border: 1px solid rgba(112, 232, 154, 0.78);
+      color: #9bf5ba;
+      font: 11px/1.38 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap;
+      word-break: break-word;
+      pointer-events: none;
+      display: none;
+    }
+    #debug-overlay.is-visible { display: block; }
+    #debug-overlay.has-warn { border-color: #f8b83c; }
   </style>
 </head>
 <body>
   <canvas id="i82-canvas" tabindex="0"></canvas>
+  <pre id="debug-overlay"></pre>
   <div id="boot-splash">
     <h1>OPEN82 — DYNADYNE 8200</h1>
     <div id="boot-status">Loading unified Rust/WebAssembly engine...</div>

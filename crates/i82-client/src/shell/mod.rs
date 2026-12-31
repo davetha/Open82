@@ -867,6 +867,7 @@ fn shell_button_system(
             }
             ShellAction::ExitToMainMenu => {
                 leave_multiplayer(&mut net, active_sim.as_deref_mut());
+                shell.has_launched_game = false;
                 shell.screen = ShellScreen::Main;
                 shell.dirty = true;
             }
@@ -2433,6 +2434,20 @@ fn shell_net_and_art_poll_system(
                 .enumerate()
                 .fold(0u8, |acc, (i, &b)| acc | if b { 1 << i } else { 0 });
             let ped_anim = crate::ped_animation_code(ped);
+            // P1-19: Only attach the full multi-KB custom_vdf payload when it changed, when
+            // room peer membership changed, or every 5 seconds as a lightweight keepalive.
+            net.vdf_keepalive_accum += 0.05;
+            let send_vdf = sim.persisted_custom_vdf != net.last_sent_custom_vdf
+                || net.peers.len() != net.last_sent_vdf_peer_count
+                || net.vdf_keepalive_accum >= 5.0;
+            let custom_vdf_wire: Option<&str> = if send_vdf {
+                net.last_sent_custom_vdf = sim.persisted_custom_vdf.clone();
+                net.last_sent_vdf_peer_count = net.peers.len();
+                net.vdf_keepalive_accum = 0.0;
+                sim.persisted_custom_vdf.as_deref()
+            } else {
+                None
+            };
             let pkt = serde_json::json!({
                 "type": "state",
                 "pos": [pos.x, pos.y, pos.z],
@@ -2440,7 +2455,7 @@ fn shell_net_and_art_poll_system(
                 "vel": [vel.x, vel.y, vel.z],
                 "destroyed": player.destroyed,
                 "vehicle": player.spec.vdf_file,
-                "custom_vdf": sim.persisted_custom_vdf,
+                "custom_vdf": custom_vdf_wire,
                 "on_foot": on_foot,
                 "ped_pos": [ped.position.x, ped.position.y, ped.position.z],
                 "ped_yaw": ped.yaw,
@@ -2831,9 +2846,13 @@ fn handle_ws_packet(
                     if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
                         && !cv.trim().is_empty()
                     {
-                        let _ = sim.session.set_remote_custom_vdf(pid, cv, vfs);
-                    } else {
-                        let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                        if !sim.session.set_remote_custom_vdf(pid, cv, vfs) {
+                            #[cfg(target_arch = "wasm32")]
+                            crate::wasm_queue_remote_peer_vdf(pid, cv.to_string(), true);
+                        }
+                    } else if !sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs) {
+                        #[cfg(target_arch = "wasm32")]
+                        crate::wasm_queue_remote_peer_vdf(pid, vehicle.clone(), false);
                     }
                     if let Some(pm) = p.get("ping_ms").and_then(|x| x.as_u64())
                         && let Some(lp) = net.peers.iter_mut().find(|x| x.peer_id == pid)

@@ -644,17 +644,149 @@ function startHostBridgeLoop() {
   }, 60);
 }
 
+const debugEl = document.getElementById("debug-overlay");
+const bootT0 = performance.now();
+const debugState = {
+  enabled:
+    new URLSearchParams(location.search).get("debug") === "1" ||
+    (() => {
+      try {
+        return localStorage.getItem("open82_debug") === "1";
+      } catch {
+        return false;
+      }
+    })(),
+  webgl: "probing...",
+  swRender: false,
+  stage: "boot",
+  fps: 0,
+  frameCount: 0,
+  lastFpsT: performance.now(),
+  httpErrors: [],
+  jsErrors: [],
+  log: [],
+};
+
+function dbgLog(msg) {
+  const dt = Math.round(performance.now() - bootT0);
+  debugState.stage = msg;
+  debugState.log.push(`+${dt}ms ${msg}`);
+  if (debugState.log.length > 6) debugState.log.shift();
+  renderDebugOverlay();
+}
+
+function probeWebGl2() {
+  try {
+    const c = document.createElement("canvas");
+    const gl = c.getContext("webgl2");
+    if (!gl) {
+      debugState.webgl = "NO WEBGL2 CONTEXT";
+      debugState.swRender = true;
+      return;
+    }
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = ext
+      ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+      : gl.getParameter(gl.RENDERER);
+    const vendor = ext
+      ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL)
+      : gl.getParameter(gl.VENDOR);
+    debugState.webgl = `${renderer} (${vendor})`;
+    debugState.swRender = /swiftshader|llvmpipe|software|basic render/i.test(String(renderer || ""));
+  } catch (e) {
+    debugState.webgl = `probe err: ${e?.message || e}`;
+  }
+}
+
+function renderDebugOverlay() {
+  if (!debugEl) return;
+  debugEl.classList.toggle("is-visible", debugState.enabled);
+  if (!debugState.enabled) return;
+  let wasmLine = "WASM: initializing...";
+  try {
+    const raw = wasm.get_debug_info_json?.();
+    if (raw) {
+      const d = JSON.parse(raw);
+      wasmLine = `Stage: ${d.stage} | Arena: ${d.level} (${d.mode}) | GFX: ${d.gfx}\nFetch: ${d.in_flight} in-flight / ${d.requested} req | Veh: ${d.vehicles} | t=${d.sim_time}s | Menu: ${d.menu_open}`;
+    }
+  } catch {}
+  const swWarn = debugState.swRender
+    ? "\n!! WARNING: Software WebGL2 detected (enable Chrome Hardware Acceleration) !!"
+    : "";
+  const errLines = [
+    ...debugState.jsErrors.slice(-2).map((e) => `ERR: ${e}`),
+    ...debugState.httpErrors.slice(-2).map((e) => `HTTP: ${e}`),
+  ];
+  debugEl.classList.toggle("has-warn", debugState.swRender || errLines.length > 0);
+  debugEl.textContent =
+    `OPEN82 DEBUG [F9 / ?debug=1] | FPS: ${debugState.fps.toFixed(1)}\n` +
+    `GPU: ${debugState.webgl}${swWarn}\n` +
+    `${wasmLine}\n` +
+    `Trace: ${debugState.log.join(" -> ")}` +
+    (errLines.length ? `\n${errLines.join("\n")}` : "");
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "F9") {
+    e.preventDefault();
+    debugState.enabled = !debugState.enabled;
+    try {
+      localStorage.setItem("open82_debug", debugState.enabled ? "1" : "0");
+    } catch {}
+    renderDebugOverlay();
+  }
+});
+window.addEventListener("error", (e) => {
+  debugState.jsErrors.push(e?.message || String(e));
+  renderDebugOverlay();
+});
+window.addEventListener("unhandledrejection", (e) => {
+  debugState.jsErrors.push(e?.reason?.message || String(e?.reason || e));
+  renderDebugOverlay();
+});
+if (typeof window.fetch === "function") {
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async (...args) => {
+    const resp = await origFetch(...args);
+    if (!resp.ok && !String(args[0]).includes("favicon")) {
+      debugState.httpErrors.push(`${resp.status} ${String(args[0]).slice(0, 64)}`);
+      if (debugState.enabled) renderDebugOverlay();
+    }
+    return resp;
+  };
+}
+
 async function main() {
   try {
+    probeWebGl2();
+    dbgLog("boot");
     bindMobileControls();
     bootStatus.textContent = "Initializing Open82 WebAssembly...";
+    dbgLog("wasm init");
     await init();
+    dbgLog("wasm ready");
     window.__open82Wasm = wasm;
     canvas.focus();
     splash.classList.add("is-hidden");
+    const tickDebugFps = () => {
+      debugState.frameCount += 1;
+      const now = performance.now();
+      const dt = now - debugState.lastFpsT;
+      if (dt >= 500) {
+        debugState.fps = (debugState.frameCount * 1000) / dt;
+        debugState.frameCount = 0;
+        debugState.lastFpsT = now;
+        if (debugState.enabled) renderDebugOverlay();
+      }
+      requestAnimationFrame(tickDebugFps);
+    };
+    requestAnimationFrame(tickDebugFps);
     requestAnimationFrame(tickAudioFrame);
     startHostBridgeLoop();
   } catch (err) {
+    debugState.jsErrors.push(err?.message || String(err));
+    debugState.enabled = true;
+    renderDebugOverlay();
     bootStatus.textContent = `Boot error: ${err?.message || err}`;
     console.error(err);
   }

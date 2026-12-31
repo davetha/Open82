@@ -93,6 +93,9 @@ pub struct ShellNetClient {
     pub rtt_ping_accum: f32,
     pub state_send_accum: f32,
     pub ping_accum: f32,
+    pub last_sent_custom_vdf: Option<String>,
+    pub last_sent_vdf_peer_count: usize,
+    pub vdf_keepalive_accum: f32,
 }
 
 impl ShellNetClient {
@@ -133,6 +136,9 @@ impl ShellNetClient {
             rtt_ping_accum: 0.0,
             state_send_accum: 0.0,
             ping_accum: 0.0,
+            last_sent_custom_vdf: None,
+            last_sent_vdf_peer_count: 0,
+            vdf_keepalive_accum: 0.0,
         }
     }
 
@@ -292,6 +298,9 @@ impl ShellNetClient {
             ws.close();
         }
         self.ws_connected = false;
+        self.last_sent_custom_vdf = None;
+        self.last_sent_vdf_peer_count = 0;
+        self.vdf_keepalive_accum = 0.0;
         self.local_peer_id = None;
         self.host_peer_id = None;
         self.current_room_id = None;

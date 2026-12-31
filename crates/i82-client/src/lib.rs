@@ -218,6 +218,7 @@ pub struct ClientLaunchConfig {
     pub render_config: I82RenderConfig,
     pub window_size: (u32, u32),
     pub start_in_menu: bool,
+    pub debug_overlay: bool,
     pub resolved_game_dir: Option<std::path::PathBuf>,
 }
 
@@ -238,7 +239,154 @@ impl Default for ClientLaunchConfig {
             },
             window_size: (1280, 720),
             start_in_menu: false,
+            debug_overlay: false,
             resolved_game_dir: None,
+        }
+    }
+}
+
+#[derive(Resource, Debug, Clone)]
+pub struct DebugOverlayState {
+    pub enabled: bool,
+    pub fps_ema: f32,
+}
+
+impl Default for DebugOverlayState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fps_ema: 60.0,
+        }
+    }
+}
+
+#[derive(Component)]
+pub struct DebugOverlayRoot;
+
+#[derive(Component)]
+pub struct DebugOverlayText;
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_debug_overlay_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut dbg: ResMut<DebugOverlayState>,
+    active_sim: Option<Res<ActiveSim>>,
+    render_cfg: Res<I82RenderConfig>,
+    shell: Option<Res<crate::shell::state::ShellState>>,
+    mut root_q: Query<(Entity, &mut Visibility), With<DebugOverlayRoot>>,
+    mut text_q: Query<&mut Text, With<DebugOverlayText>>,
+) {
+    if keys.just_pressed(KeyCode::F9) {
+        dbg.enabled = !dbg.enabled;
+    }
+    let dt = time.delta_secs();
+    if dt > 0.0001 {
+        let inst_fps = (1.0 / dt).clamp(1.0, 999.0);
+        dbg.fps_ema = dbg.fps_ema * 0.90 + inst_fps * 0.10;
+    }
+
+    if !dbg.enabled {
+        for (_, mut vis) in &mut root_q {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    }
+
+    let preset = crate::shell::state::GraphicsPreset::from_config(&render_cfg).short_label();
+    let backend = if cfg!(target_arch = "wasm32") {
+        "WASM/WebGL2"
+    } else if render_cfg.hardware_raytracing {
+        "Native/Vulkan-RT"
+    } else {
+        "Native/WGPU"
+    };
+    let status_line = shell
+        .as_deref()
+        .and_then(|s| s.loading_error.as_deref().or(s.status_message.as_deref()))
+        .unwrap_or("OK");
+    let sim_line = if let Some(sim) = active_sim.as_deref() {
+        let mode = sim.session.mode_runtime.mode.label();
+        let veh_count = sim.session.vehicles.len();
+        if let Some(pidx) = sim.session.player_vehicle_index() {
+            let v = &sim.session.vehicles[pidx];
+            let mph = v.velocity.length() * 2.23694;
+            format!(
+                "Arena: {} | Mode: {mode} | Cam: {:?}\nCar: {} ({:.1} MPH, gnd={}) | Pos: ({:.1}, {:.1}, {:.1})\nVehicles: {veh_count} | SimTime: {:.1}s",
+                sim.session.world.level_name,
+                sim.cam_mode,
+                v.spec.vdf_file,
+                mph,
+                v.grounded,
+                v.position.x,
+                v.position.y,
+                v.position.z,
+                sim.session.sim_time
+            )
+        } else {
+            let p = &sim.session.pedestrian;
+            format!(
+                "Arena: {} | Mode: {mode} | Cam: {:?}\nOn Foot (gnd={}) | Pos: ({:.1}, {:.1}, {:.1})\nVehicles: {veh_count} | SimTime: {:.1}s",
+                sim.session.world.level_name,
+                sim.cam_mode,
+                p.grounded,
+                p.position.x,
+                p.position.y,
+                p.position.z,
+                sim.session.sim_time
+            )
+        }
+    } else {
+        let menu = shell
+            .as_deref()
+            .map(|s| format!("{:?}", s.screen))
+            .unwrap_or_else(|| "Boot".to_string());
+        format!("Arena: none (Menu: {menu})")
+    };
+    let frame_ms = if dbg.fps_ema > 0.1 {
+        1000.0 / dbg.fps_ema
+    } else {
+        0.0
+    };
+    let body = format!(
+        "OPEN82 DEBUG [F9 toggle] | {backend} | GFX: {preset}\nFPS: {:.1} ({:.1} ms)\n{sim_line}\nStatus: {status_line}",
+        dbg.fps_ema, frame_ms
+    );
+
+    if root_q.is_empty() {
+        commands
+            .spawn((
+                DebugOverlayRoot,
+                GlobalZIndex(999),
+                BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.84)),
+                BorderColor::all(Color::srgba(0.32, 0.90, 0.56, 0.85)),
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(8.0),
+                    left: Val::Px(176.0),
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    DebugOverlayText,
+                    Text::new(body),
+                    TextFont {
+                        font_size: FontSize::Px(11.5),
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.55, 0.98, 0.68)),
+                ));
+            });
+    } else {
+        for (_, mut vis) in &mut root_q {
+            *vis = Visibility::Visible;
+        }
+        for mut txt in &mut text_q {
+            txt.0 = body.clone();
         }
     }
 }
@@ -12597,6 +12745,10 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
     let _ = (hw_rt, hw_pt);
     app.insert_resource(vfs)
         .insert_resource(LaunchConfigRes(launch.clone()))
+        .insert_resource(DebugOverlayState {
+            enabled: launch.debug_overlay,
+            ..default()
+        })
         .insert_resource(launch.render_config)
         .insert_resource(PendingSceneReload::default())
         .init_resource::<No2FlameState>()
@@ -12607,6 +12759,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
+                sync_debug_overlay_system,
             ),
         )
         .add_systems(
@@ -12898,6 +13051,7 @@ mod wasm_entry {
     static WASM_MATCH_RESULT_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_OUTBOUND_MP: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_AUDIO_STATE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
+    static WASM_DEBUG_INFO_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_AUDIO_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_SHELL_HOST_ACTIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_IMPORTED_VDF: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
@@ -14839,6 +14993,31 @@ mod wasm_entry {
         }
 
         let remaining = *loader.in_flight.lock().unwrap();
+        {
+            let stage_str = match loader.stage {
+                WasmLoadStage::FetchingMsa => "FetchingMsa",
+                WasmLoadStage::FetchingDependencies => "FetchingDeps",
+                WasmLoadStage::Ready => "Ready",
+            };
+            let (mode_str, veh_count, sim_t) =
+                active_sim.as_deref().map_or(("Menu", 0usize, 0.0f32), |s| {
+                    (
+                        s.session.mode_runtime.mode.slug(),
+                        s.session.vehicles.len(),
+                        s.session.sim_time,
+                    )
+                });
+            let preset =
+                crate::shell::state::GraphicsPreset::from_config(&render_cfg).short_label();
+            let menu_open = WASM_SHELL_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let dbg_json = format!(
+                "{{\"stage\":\"{stage_str}\",\"level\":\"{}\",\"in_flight\":{remaining},\"requested\":{},\"mode\":\"{mode_str}\",\"vehicles\":{veh_count},\"sim_time\":{sim_t:.1},\"gfx\":\"{preset}\",\"menu_open\":{menu_open}}}",
+                loader.level,
+                loader.requested.len(),
+            );
+            let lock = WASM_DEBUG_INFO_JSON.get_or_init(|| Mutex::new(String::new()));
+            *lock.lock().unwrap() = dbg_json;
+        }
         if remaining > 0 {
             return;
         }
@@ -15476,6 +15655,29 @@ mod wasm_entry {
             .get()
             .map(|l| l.lock().unwrap().clone())
             .unwrap_or_default()
+    }
+
+    #[wasm_bindgen]
+    pub fn get_debug_info_json() -> String {
+        WASM_DEBUG_INFO_JSON
+            .get()
+            .map(|l| l.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn queue_remote_peer_vdf_fetch(peer_id: u32, payload: String, is_custom: bool) {
+        if is_custom {
+            push_bridge_cmd(WasmBridgeCmd::RemoteCustomVdf {
+                peer_id,
+                conn_gen: 0,
+                vdf_text: payload,
+            });
+        } else {
+            push_bridge_cmd(WasmBridgeCmd::ClearRemoteCustomVdf {
+                peer_id,
+                conn_gen: 0,
+            });
+        }
     }
 
     #[wasm_bindgen]
@@ -16155,6 +16357,11 @@ pub(crate) fn wasm_take_imported_vdf() -> Option<(String, String)> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_take_custom_map_launch() -> Option<String> {
     wasm_entry::take_custom_map_launch()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_queue_remote_peer_vdf(peer_id: u32, payload: String, is_custom: bool) {
+    wasm_entry::queue_remote_peer_vdf_fetch(peer_id, payload, is_custom);
 }
 
 #[cfg(target_arch = "wasm32")]
