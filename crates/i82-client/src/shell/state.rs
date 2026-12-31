@@ -594,7 +594,7 @@ impl ShellState {
             profanity_vo: false,
             subtitles_enabled: true,
             poetry_idx: 0,
-            bail_out_dive: true,
+            bail_out_dive: false,
             particle_detail: 1.0,
             keybindings,
             status_message: None,
@@ -880,7 +880,7 @@ pub struct ShellPersistedSettings {
     pub profanity_vo: bool,
     #[serde(deserialize_with = "deserialize_or_true")]
     pub subtitles_enabled: bool,
-    #[serde(deserialize_with = "deserialize_or_true")]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub bail_out_dive: bool,
     #[serde(deserialize_with = "deserialize_or_one")]
     pub particle_detail: f32,
@@ -919,7 +919,7 @@ impl Default for ShellPersistedSettings {
             lost_features: false,
             profanity_vo: false,
             subtitles_enabled: true,
-            bail_out_dive: true,
+            bail_out_dive: false,
             particle_detail: 1.0,
             vehicle_vdf: None,
             variant_idx: None,

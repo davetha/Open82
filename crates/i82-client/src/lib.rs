@@ -10929,8 +10929,8 @@ pub fn step_vfx_and_extras_system(
             hud.target_internal_frac =
                 (tgt.internal / tgt.spec.max_internal.max(1.0)).clamp(0.0, 1.0);
             hud.target_armor_frac = (tgt.armor / tgt.spec.max_armor.max(1.0)).clamp(0.0, 1.0);
-            // Retail 0x10153b6e: project target hull center (not 0.9 m above the roof).
-            let world_pt = tgt.position + tgt.rotation * (Vec3::Y * tgt.spec.half_height);
+            // Retail 0x10153b6e projects the body's bounding sphere.
+            let world_pt = tgt.position + tgt.rotation * tgt.spec.bbox_center;
             if let Some(ndc) = camera.world_to_ndc(cam_gtf, world_pt)
                 && ndc.z > 0.0
                 && ndc.x.abs() <= 0.96
@@ -10940,14 +10940,15 @@ pub fn step_vfx_and_extras_system(
                 hud.target_offscreen_dir = None;
                 // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px,
                 // normalized by UiScale so high-DPI / 1080p viewports do not double-scale.
-                let depth = (tgt.position - cam_gtf.translation()).length().max(1.5);
-                let size_m = tgt.spec.half_width.max(tgt.spec.half_length).max(2.0);
+                let depth = (world_pt - cam_gtf.translation())
+                    .dot(cam_gtf.forward().into())
+                    .max(0.1);
                 let vp_sz = camera
                     .logical_viewport_size()
                     .unwrap_or(Vec2::new(1280.0, 720.0));
                 let ui_s = i82_ui::retail_hud_ui_scale(vp_sz.x, vp_sz.y).max(0.38);
-                let focal_px = vp_sz.y * 0.78;
-                let proj_r = (focal_px * size_m / (depth * ui_s)).clamp(23.0, 150.0);
+                let focal_px = vp_sz.y * 0.5 * camera.clip_from_view().y_axis.y;
+                let proj_r = (focal_px * tgt.spec.view_radius / (depth * ui_s)).clamp(23.0, 150.0);
                 if let Some(tov) = target_overlay.as_deref_mut() {
                     tov.projected_radius_px = proj_r;
                     tov.label_y_offset_px = -(16.0 + 0.5333 * proj_r);

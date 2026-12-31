@@ -344,7 +344,7 @@ impl HudArtwork {
             for slot in 0..16u8 {
                 let x0 = ((slot / 8) as usize) * 64;
                 let y0 = ((slot % 8) as usize) * 16;
-                if let Some(h) = slice_bmp_icon(&d1.rgba8, (sw, sh), [x0, y0, 64, 16], images) {
+                if let Some(h) = slice_bmp_icon(&d1.rgba8, (sw, sh), [x0 + 1, y0, 62, 15], images) {
                     weapon_icons.insert(slot, h);
                 }
             }
@@ -362,7 +362,7 @@ impl HudArtwork {
                 let local = slot - 16;
                 let x0 = ((local / 8) as usize) * 64;
                 let y0 = ((local % 8) as usize) * 16;
-                if let Some(h) = slice_bmp_icon(&d2.rgba8, (sw, sh), [x0, y0, 64, 16], images) {
+                if let Some(h) = slice_bmp_icon(&d2.rgba8, (sw, sh), [x0 + 1, y0, 62, 15], images) {
                     weapon_icons.insert(slot, h);
                 }
             }
@@ -378,10 +378,10 @@ impl HudArtwork {
         {
             let sw = ds.width as usize;
             let sh = ds.height as usize;
-            // Right column of shldicon.bmp holds the 5 orange special icons (~64x24 each)
+            // Right column of shldicon.bmp holds the 5 orange special icons, inside a black edge.
             for idx in 0..5u8 {
                 let y0 = (idx as usize) * 25;
-                if let Some(h) = slice_bmp_icon(&ds.rgba8, (sw, sh), [64, y0, 64, 24], images) {
+                if let Some(h) = slice_bmp_icon(&ds.rgba8, (sw, sh), [65, y0 + 1, 49, 25], images) {
                     special_icons.insert(idx, h);
                 }
             }
@@ -858,6 +858,12 @@ impl HudCameraFadeState {
         }
     }
 
+    /// Weapon panel power fade, slower than the gauges (`0x101552c0`).
+    fn panel_alpha(&self) -> f32 {
+        let off = (-10.0 * self.elapsed.max(0.0)).exp();
+        if self.engine_on { 1.0 - off } else { off }
+    }
+
     pub fn advance(&mut self, cam: CameraMode, dt: f32) -> f32 {
         if self.last_cam.is_some_and(|prev| prev != cam) {
             self.elapsed = 0.0;
@@ -883,10 +889,29 @@ impl HudCameraFadeState {
     }
 }
 
-/// Retail DLL `0x101528f9..0x101529d6` (H9): `zlogtmtr.tga` is already colored in the archive,
-/// so render it untinted modulated only by engine power-fade alpha.
-pub fn retail_gauge_arc_color(_frac: f32, fade_alpha: f32) -> Color {
-    Color::srgba(1.0, 1.0, 1.0, (0.90 * fade_alpha).clamp(0.0, 1.0))
+/// `zlogtmtr.tga` carries its own colors, so only the engine power fade changes it.
+pub fn retail_gauge_arc_color(fade_alpha: f32) -> Color {
+    hud_blend(Color::WHITE, BLEND_ARC, fade_alpha.clamp(0.0, 1.0))
+}
+
+/// Bevy keeps an image's own shape unless told to fill its node.
+fn stretched_image() -> ImageNode {
+    ImageNode {
+        image_mode: NodeImageMode::Stretch,
+        ..default()
+    }
+}
+
+/// Grey for the part of a condition bar that has been shot away (`0x90707070`).
+fn condition_lost() -> impl Bundle {
+    (
+        BackgroundColor(hud_blend(Color::srgb(0.439, 0.439, 0.439), BLEND_90, 1.0)),
+        Node {
+            flex_grow: 1.0,
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    )
 }
 
 fn is_non_retail_helper_feed(line: &str) -> bool {
@@ -1086,7 +1111,7 @@ fn sync_mirror_hud(
                 node.top = Val::Px(if rect.is_some_and(|r| r.min.x < 280.0) {
                     below
                 } else {
-                    12.0
+                    18.75
                 });
             }
         }
@@ -1164,18 +1189,6 @@ fn set_right(node: &mut Mut<'_, Node>, right: Val) {
 fn set_margin(node: &mut Mut<'_, Node>, margin: UiRect) {
     if node.margin != margin {
         node.margin = margin;
-    }
-}
-
-fn set_border(node: &mut Mut<'_, Node>, border: UiRect) {
-    if node.border != border {
-        node.border = border;
-    }
-}
-
-fn set_padding(node: &mut Mut<'_, Node>, padding: UiRect) {
-    if node.padding != padding {
-        node.padding = padding;
     }
 }
 
@@ -1288,11 +1301,13 @@ enum HudBarRole {
     RedStubCondFill,
     InternalCondFill,
     ArmorCondFill,
+    WeaponDivider(usize),
     WeaponAmmo(usize),
     WeaponReload(usize),
     WeaponChargeClip(usize),
     SpecialAmmo(usize),
     SpecialChargeClip(usize),
+    TargetRedStub,
     TargetInternalBar,
     TargetArmorBar,
 }
@@ -1306,9 +1321,8 @@ enum HudImageRole {
     MapPlayerBlip,
     Reticle,
     LockCorner(usize),
-    TachDialBackdrop,
+    LockPiece(usize),
     TachDial,
-    SpeedDialBackdrop,
     SpeedDial,
     RpmCaptionSprite,
     X100CaptionSprite,
@@ -1475,8 +1489,44 @@ pub fn format_gear_glyph(gear: i8) -> &'static str {
     }
 }
 
-pub fn lock_box_size_px(lock_progress: f32) -> f32 {
-    140.0 - lock_progress.clamp(0.0, 1.0) * (140.0 - 48.0)
+/// Target box in HUD px: 1.2r x 0.8r (`0x10153c40..0x10153ed8`).
+fn target_box_px(overlay: Option<&RetailTargetOverlay>) -> Vec2 {
+    let r = overlay
+        .map(|o| o.projected_radius_px)
+        .filter(|r| *r > 0.0)
+        .unwrap_or(53.0)
+        .clamp(23.0, 150.0);
+    Vec2::new(r * 1.2, r * 0.8)
+}
+
+/// Offset of lock-on piece `idx`, in percent of the target box. The four pieces, up, down, left
+/// and right, meet when the lock completes (`0x101542a0..0x101544fc`).
+pub fn lock_piece_offset_pct(idx: usize, lock_progress: f32) -> Vec2 {
+    let slide = 75.0 * (1.0 - lock_progress.clamp(0.0, 1.0));
+    match idx {
+        0 => Vec2::new(0.0, -slide),
+        1 => Vec2::new(0.0, slide),
+        2 => Vec2::new(-slide, 0.0),
+        _ => Vec2::new(slide, 0.0),
+    }
+}
+
+/// Retail blends HUD art on the finished screen colors, while Bevy blends in linear light. These
+/// (alpha, brightness) pairs were fitted to give the same look for each retail alpha.
+const BLEND_40: (f32, f32) = (0.34, 0.50);
+const BLEND_44: (f32, f32) = (0.32, 0.53);
+const BLEND_66: (f32, f32) = (0.54, 0.59);
+const BLEND_90: (f32, f32) = (0.78, 0.65);
+const BLEND_AA: (f32, f32) = (0.88, 0.71);
+/// Lays over a `BLEND_40` icon to give `BLEND_90`.
+const BLEND_40_TO_90: (f32, f32) = (0.64, 0.75);
+
+/// Gauge arcs: the art added on at 0x58/0xff brightness (`0x101527a8`).
+const BLEND_ARC: (f32, f32) = (0.30, 1.0);
+
+fn hud_blend(color: Color, (alpha, light): (f32, f32), fade: f32) -> Color {
+    let c = color.to_linear();
+    Color::linear_rgba(c.red * light, c.green * light, c.blue * light, alpha * fade)
 }
 
 /// Exact retail DLL `0x100888ab` Hot Potato countdown color:
@@ -1937,11 +1987,11 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             HudCockpitDuplicate,
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(12.0),
-                right: Val::Px(14.0),
+                top: Val::Px(18.75),
+                right: Val::Px(24.0),
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::FlexStart,
-                column_gap: Val::Px(10.0),
+                column_gap: Val::Px(12.0),
                 ..default()
             },
         ))
@@ -2012,8 +2062,6 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             .spawn((
                 ChildOf(wpn_col),
                 WeaponRowContainer(idx),
-                // Retail H7 (`0x10155900..0x10155dc0`): amber-brown weapon divider `0x99663300`.
-                BorderColor::all(Color::srgba(0.40, 0.20, 0.0, 0.60)),
                 Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(2.0),
@@ -2023,13 +2071,27 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             ))
             .id();
 
+        // Amber bar over the first rear weapon, as wide as the icon (`0x10155900..0x10155dc0`).
+        commands.spawn((
+            ChildOf(row),
+            HudBarRole::WeaponDivider(idx),
+            BackgroundColor(Color::NONE),
+            Node {
+                margin: UiRect::new(Val::Px(30.0), Val::Px(0.0), Val::Px(-3.0), Val::Px(4.0)),
+                width: Val::Px(108.0),
+                height: Val::Px(6.0),
+                display: Display::None,
+                ..default()
+            },
+        ));
         let top_line = commands
             .spawn((
                 ChildOf(row),
                 Node {
+                    height: Val::Px(22.5),
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: Val::Px(5.0),
+                    column_gap: Val::Px(6.0),
                     ..default()
                 },
             ))
@@ -2044,8 +2106,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             },
             BackgroundColor(Color::NONE),
             Node {
-                width: Val::Px(18.0),
-                height: Val::Px(18.0),
+                width: Val::Px(24.0),
+                height: Val::Px(24.0),
                 border_radius: BorderRadius::MAX,
                 ..default()
             },
@@ -2080,7 +2142,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(wpn_icon_wrap),
             HudImageRole::WeaponIcon(idx),
-            ImageNode::default(),
+            stretched_image(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -2109,7 +2171,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(wpn_lit_clip),
             HudImageRole::WeaponIconLit(idx),
-            ImageNode::default(),
+            stretched_image(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -2144,10 +2206,9 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         let ammo_track = commands
             .spawn((
                 ChildOf(top_line),
-                BackgroundColor(Color::srgba(0.08, 0.18, 0.10, 0.42)),
                 Node {
-                    width: Val::Px(36.0),
-                    height: Val::Px(18.0),
+                    width: Val::Px(30.0),
+                    height: Val::Px(22.5),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                     overflow: Overflow::clip(),
@@ -2158,7 +2219,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(ammo_track),
             HudBarRole::WeaponAmmo(idx),
-            BackgroundColor(Color::srgba(0.0, 1.0, 0.0, 0.55)),
+            BackgroundColor(Color::NONE),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -2189,8 +2250,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 ChildOf(row),
                 BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
                 Node {
-                    margin: UiRect::left(Val::Px(19.0)),
-                    width: Val::Px(188.0),
+                    margin: UiRect::left(Val::Px(30.0)),
+                    width: Val::Px(144.0),
                     height: Val::Px(3.0),
                     ..default()
                 },
@@ -2213,7 +2274,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             ChildOf(top_right),
             Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(4.0),
+                row_gap: Val::Px(9.0),
                 ..default()
             },
         ))
@@ -2225,9 +2286,10 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 ChildOf(spec_col),
                 SpecialRowContainer(idx),
                 Node {
+                    height: Val::Px(22.5),
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: Val::Px(5.0),
+                    column_gap: Val::Px(6.0),
                     display: Display::None,
                     ..default()
                 },
@@ -2243,8 +2305,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             },
             BackgroundColor(Color::NONE),
             Node {
-                width: Val::Px(18.0),
-                height: Val::Px(18.0),
+                width: Val::Px(24.0),
+                height: Val::Px(24.0),
                 border_radius: BorderRadius::MAX,
                 ..default()
             },
@@ -2253,14 +2315,9 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         let sbox = commands
             .spawn((
                 ChildOf(row),
-                BackgroundColor(Color::srgba(0.76, 0.36, 0.06, 0.58)),
-                BorderColor::all(Color::srgba(0.98, 0.62, 0.18, 0.55)),
                 Node {
-                    width: Val::Px(58.0),
-                    height: Val::Px(22.0),
-                    border: UiRect::all(Val::Px(1.0)),
-                    padding: UiRect::horizontal(Val::Px(4.0)),
-                    column_gap: Val::Px(3.0),
+                    width: Val::Px(45.0),
+                    height: Val::Px(22.5),
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::Center,
                     overflow: Overflow::clip(),
@@ -2272,8 +2329,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             .spawn((
                 ChildOf(sbox),
                 Node {
-                    width: Val::Px(48.0),
-                    height: Val::Px(18.0),
+                    width: Val::Px(45.0),
+                    height: Val::Px(22.5),
                     flex_shrink: 0.0,
                     overflow: Overflow::clip(),
                     ..default()
@@ -2283,13 +2340,13 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(spc_icon_wrap),
             HudImageRole::SpecialIcon(idx),
-            ImageNode::default(),
+            stretched_image(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
                 top: Val::Px(0.0),
-                width: Val::Px(48.0),
-                height: Val::Px(18.0),
+                width: Val::Px(45.0),
+                height: Val::Px(22.5),
                 ..default()
             },
         ));
@@ -2311,13 +2368,13 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(spc_lit_clip),
             HudImageRole::SpecialIconLit(idx),
-            ImageNode::default(),
+            stretched_image(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
                 top: Val::Px(0.0),
-                width: Val::Px(48.0),
-                height: Val::Px(18.0),
+                width: Val::Px(45.0),
+                height: Val::Px(22.5),
                 ..default()
             },
         ));
@@ -2346,10 +2403,9 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         let sammo = commands
             .spawn((
                 ChildOf(row),
-                BackgroundColor(Color::srgba(0.08, 0.18, 0.10, 0.42)),
                 Node {
                     width: Val::Px(30.0),
-                    height: Val::Px(18.0),
+                    height: Val::Px(22.5),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                     overflow: Overflow::clip(),
@@ -2360,7 +2416,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(sammo),
             HudBarRole::SpecialAmmo(idx),
-            BackgroundColor(Color::srgba(0.0, 1.0, 0.0, 0.55)),
+            BackgroundColor(Color::NONE),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -2436,12 +2492,10 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
     let oh_bar = commands
         .spawn((
             ChildOf(oh_row),
-            BackgroundColor(Color::srgba(0.08, 0.08, 0.08, 0.65)),
-            BorderColor::all(Color::srgba(0.25, 0.25, 0.25, 0.85)),
+            // Same bar as the player's: red stub, yellow, green, grey for what is gone (0x10142880).
             Node {
                 width: Val::Px(76.0),
                 height: Val::Px(9.0),
-                border: UiRect::all(Val::Px(1.0)),
                 flex_direction: FlexDirection::Row,
                 overflow: Overflow::clip(),
                 ..default()
@@ -2450,14 +2504,23 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .id();
     commands.spawn((
         ChildOf(oh_bar),
+        HudBarRole::TargetRedStub,
+        BackgroundColor(hud_blend(Color::srgb(1.0, 0.0, 0.0), BLEND_90, 1.0)),
+        Node {
+            width: Val::Percent(5.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(oh_bar),
         HudBarRole::TargetInternalBar,
         HudImageRole::LifeBarInternal,
         ImageNode {
-            color: Color::srgba(0.95, 0.90, 0.16, 0.94),
+            color: hud_blend(Color::srgb(1.0, 1.0, 0.0), BLEND_90, 1.0),
             image_mode: NodeImageMode::Stretch,
             ..default()
         },
-        BackgroundColor(Color::srgba(0.92, 0.88, 0.14, 0.28)),
         Node {
             width: Val::Percent(30.0),
             height: Val::Percent(100.0),
@@ -2469,31 +2532,18 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         HudBarRole::TargetArmorBar,
         HudImageRole::LifeBarArmor,
         ImageNode {
-            color: Color::srgba(0.16, 0.96, 0.26, 0.94),
+            color: hud_blend(Color::srgb(0.0, 1.0, 0.0), BLEND_90, 1.0),
             image_mode: NodeImageMode::Stretch,
             ..default()
         },
-        BackgroundColor(Color::srgba(0.12, 0.88, 0.22, 0.28)),
         Node {
             width: Val::Percent(70.0),
             height: Val::Percent(100.0),
             ..default()
         },
     ));
-    commands.spawn((
-        ChildOf(oh_row),
-        HudImageRole::TargetShield,
-        ImageNode {
-            color: Color::srgba(0.85, 0.96, 1.0, 0.94),
-            ..default()
-        },
-        Node {
-            width: Val::Px(14.0),
-            height: Val::Px(14.0),
-            display: Display::None,
-            ..default()
-        },
-    ));
+    commands.spawn((ChildOf(oh_bar), condition_lost()));
+
     commands.spawn((
         ChildOf(overhead),
         HudImageRole::TargetBracket,
@@ -2566,60 +2616,77 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             LockOnContainer,
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Percent(50.0),
-                top: Val::Percent(50.0),
-                margin: UiRect {
-                    left: Val::Px(-70.0),
-                    top: Val::Px(-70.0),
-                    ..default()
-                },
-                width: Val::Px(140.0),
-                height: Val::Px(140.0),
                 display: Display::None,
                 ..default()
             },
         ))
         .id();
-
-    for corner_idx in 0..4usize {
-        let mut corner_node = Node {
-            position_type: PositionType::Absolute,
-            width: Val::Px(22.0),
-            height: Val::Px(22.0),
-            ..default()
+    // Four red brackets hug the target box, each a quarter of its size (0x10154060).
+    for (corner_idx, (right, bottom)) in
+        [(false, false), (true, false), (true, true), (false, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let side = |far: bool| {
+            if far {
+                Val::Percent(75.0)
+            } else {
+                Val::Px(0.0)
+            }
         };
-        match corner_idx {
-            0 => {
-                corner_node.left = Val::Px(0.0);
-                corner_node.top = Val::Px(0.0);
-            }
-            1 => {
-                corner_node.right = Val::Px(0.0);
-                corner_node.top = Val::Px(0.0);
-            }
-            2 => {
-                corner_node.right = Val::Px(0.0);
-                corner_node.bottom = Val::Px(0.0);
-            }
-            _ => {
-                corner_node.left = Val::Px(0.0);
-                corner_node.bottom = Val::Px(0.0);
-            }
-        }
         commands.spawn((
             ChildOf(lock_container),
             HudImageRole::LockCorner(corner_idx),
             ImageNode {
-                color: Color::srgba(1.0, 0.85, 0.16, 0.85),
+                flip_x: right,
+                flip_y: bottom,
+                rect: Some(Rect::new(0.0, 0.0, 6.0, 6.0)),
+                image_mode: NodeImageMode::Stretch,
                 ..default()
             },
-            UiTransform {
-                rotation: Rot2::radians(corner_idx as f32 * std::f32::consts::FRAC_PI_2),
+            Node {
+                position_type: PositionType::Absolute,
+                left: side(right),
+                top: side(bottom),
+                width: Val::Percent(25.0),
+                height: Val::Percent(25.0),
                 ..default()
             },
-            corner_node,
         ));
     }
+    for piece in 0..4usize {
+        commands.spawn((
+            ChildOf(lock_container),
+            HudImageRole::LockPiece(piece),
+            ImageNode {
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(150.0),
+                height: Val::Percent(150.0),
+                display: Display::None,
+                ..default()
+            },
+        ));
+    }
+    commands.spawn((
+        ChildOf(lock_container),
+        HudImageRole::TargetShield,
+        ImageNode {
+            color: Color::srgb(1.0, 1.0, 0.0),
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            display: Display::None,
+            ..default()
+        },
+    ));
 
     commands.spawn((
         ChildOf(root),
@@ -2687,7 +2754,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(1.2),
-                bottom: Val::Percent(6.2),
+                bottom: Val::Percent(8.1),
                 flex_direction: FlexDirection::Row,
                 column_gap: Val::Px(6.0),
                 ..default()
@@ -2704,155 +2771,124 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 ..default()
             },
             Node {
-                width: Val::Px(46.0),
-                height: Val::Px(46.0),
+                width: Val::Px(45.0),
+                height: Val::Px(45.0),
                 ..default()
             },
         ));
     }
 
-    let tach_box = commands
-        .spawn((
-            ChildOf(root),
-            HudCockpitDuplicate,
-            HudVehicleOnly,
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Percent(22.8),
-                bottom: Val::Percent(5.8),
-                width: Val::Px(168.0),
-                height: Val::Px(64.0),
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::FlexEnd,
+    // Gauge boxes and everything in them sit where 0x101524d6 and 0x101526d0 put them.
+    let gauge_box = |commands: &mut Commands, left_pct: f32| {
+        commands
+            .spawn((
+                ChildOf(root),
+                HudCockpitDuplicate,
+                HudVehicleOnly,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Percent(left_pct),
+                    bottom: Val::Percent(6.04),
+                    width: Val::Px(135.0),
+                    height: Val::Px(66.0),
+                    ..default()
+                },
+            ))
+            .id()
+    };
+    let gauge_part = |left: f32, top: f32, width: f32, height: f32| Node {
+        position_type: PositionType::Absolute,
+        left: Val::Px(left),
+        top: Val::Px(top),
+        width: Val::Px(width),
+        height: Val::Px(height),
+        ..default()
+    };
+    let gauge_arc = |commands: &mut Commands, parent, clip, dial| {
+        let clip = commands
+            .spawn((
+                ChildOf(parent),
+                clip,
+                Node {
+                    width: Val::Percent(0.0),
+                    overflow: Overflow::clip(),
+                    ..gauge_part(0.0, 0.0, 0.0, 66.0)
+                },
+            ))
+            .id();
+        commands.spawn((
+            ChildOf(clip),
+            dial,
+            stretched_image(),
+            gauge_part(0.0, 0.0, 135.0, 66.0),
+        ));
+    };
+    let caption_text = |label: &str| {
+        (
+            Text::new(label),
+            TextFont {
+                font_size: FontSize::Px(10.5),
                 ..default()
             },
-        ))
-        .id();
+            TextColor(label_silver),
+            TextShadow {
+                offset: Vec2::new(1.0, 1.0),
+                color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+            },
+        )
+    };
 
+    let tach_box = gauge_box(commands, 22.97);
+    gauge_arc(
+        commands,
+        tach_box,
+        HudBarRole::TachArcClip,
+        HudImageRole::TachDial,
+    );
     commands.spawn((
         ChildOf(tach_box),
-        HudImageRole::TachDialBackdrop,
-        ImageNode {
-            color: Color::srgba(0.345, 0.345, 0.345, 0.72),
-            ..default()
-        },
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            bottom: Val::Px(0.0),
-            width: Val::Px(168.0),
-            height: Val::Px(54.0),
-            ..default()
-        },
-    ));
-
-    let tach_arc_clip = commands
-        .spawn((
-            ChildOf(tach_box),
-            HudBarRole::TachArcClip,
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                bottom: Val::Px(0.0),
-                width: Val::Percent(30.0),
-                height: Val::Px(54.0),
-                overflow: Overflow::clip(),
-                ..default()
-            },
-        ))
-        .id();
-    commands.spawn((
-        ChildOf(tach_arc_clip),
-        HudImageRole::TachDial,
-        ImageNode {
-            color: Color::srgba(1.0, 0.90, 0.72, 0.84),
-            ..default()
-        },
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            bottom: Val::Px(0.0),
-            width: Val::Px(168.0),
-            height: Val::Px(54.0),
-            ..default()
-        },
-    ));
-
-    let tach_top = commands
-        .spawn((
-            ChildOf(tach_box),
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(18.0),
-                top: Val::Px(4.0),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(5.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    commands.spawn((
-        ChildOf(tach_top),
         HudTextRole::RpmCaption,
-        Text::new("RPM\nx100"),
-        TextFont {
-            font_size: FontSize::Px(10.5),
+        caption_text("RPM\nx100"),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(19.2),
+            top: Val::Px(8.0),
             ..default()
         },
-        TextColor(label_silver),
-        TextShadow {
-            offset: Vec2::new(1.0, 1.0),
-            color: Color::srgba(0.0, 0.0, 0.0, 0.85),
-        },
     ));
-
     let rpm_caption_box = commands
         .spawn((
-            ChildOf(tach_top),
+            ChildOf(tach_box),
             RpmCaptionContainer,
             Node {
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::FlexEnd,
-                row_gap: Val::Px(1.0),
                 display: Display::None,
-                ..default()
+                ..gauge_part(0.0, 0.0, 135.0, 66.0)
             },
         ))
         .id();
+    for (role, at) in [
+        (
+            HudImageRole::RpmCaptionSprite,
+            gauge_part(19.2, 10.8, 28.8, 14.4),
+        ),
+        (
+            HudImageRole::X100CaptionSprite,
+            gauge_part(22.8, 27.6, 24.0, 12.0),
+        ),
+    ] {
+        commands.spawn((
+            ChildOf(rpm_caption_box),
+            role,
+            stretched_image(),
+            Node {
+                display: Display::None,
+                ..at
+            },
+        ));
+    }
+    // Our own gear readout, shown only with the helper overlays.
     commands.spawn((
-        ChildOf(rpm_caption_box),
-        HudImageRole::RpmCaptionSprite,
-        ImageNode {
-            color: Color::srgba(0.96, 0.96, 0.96, 0.92),
-            ..default()
-        },
-        Node {
-            width: Val::Px(27.6),
-            height: Val::Px(12.0),
-            display: Display::None,
-            ..default()
-        },
-    ));
-    commands.spawn((
-        ChildOf(rpm_caption_box),
-        HudImageRole::X100CaptionSprite,
-        ImageNode {
-            color: Color::srgba(0.96, 0.96, 0.96, 0.92),
-            ..default()
-        },
-        Node {
-            width: Val::Px(30.0),
-            height: Val::Px(12.0),
-            display: Display::None,
-            ..default()
-        },
-    ));
-
-    // H2 (DLL PHYSICS_RE.md §11.2): retail gear glyph on the tach dial (R / N / 1..5)
-    commands.spawn((
-        ChildOf(tach_top),
+        ChildOf(tach_box),
         HudTextRole::GearGlyph,
         Text::new("1"),
         TextFont {
@@ -2865,166 +2901,55 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             color: Color::srgba(0.0, 0.0, 0.0, 0.92),
         },
         Node {
-            margin: UiRect::right(Val::Px(3.0)),
+            position_type: PositionType::Absolute,
+            left: Val::Px(2.0),
+            top: Val::Px(10.0),
             ..default()
         },
     ));
-
-    let tach_digits = commands
-        .spawn((
-            ChildOf(tach_top),
-            Node {
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(2.0),
-                align_items: AlignItems::Center,
-                ..default()
-            },
-        ))
-        .id();
     for i in 0..2 {
         commands.spawn((
-            ChildOf(tach_digits),
+            ChildOf(tach_box),
             HudImageRole::TachDigit(i),
-            ImageNode::default(),
-            Node {
-                width: Val::Px(20.0),
-                height: Val::Px(24.0),
-                ..default()
-            },
+            stretched_image(),
+            gauge_part(50.9 + 24.0 * i as f32, 7.2, 24.0, 24.0),
         ));
     }
 
-    let speed_box = commands
-        .spawn((
-            ChildOf(root),
-            HudCockpitDuplicate,
-            HudVehicleOnly,
-            Node {
-                position_type: PositionType::Absolute,
-                right: Val::Percent(22.8),
-                bottom: Val::Percent(5.8),
-                width: Val::Px(168.0),
-                height: Val::Px(64.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    commands.spawn((
-        ChildOf(speed_box),
-        HudImageRole::SpeedDialBackdrop,
-        ImageNode {
-            color: Color::srgba(0.345, 0.345, 0.345, 0.72),
-            ..default()
-        },
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            bottom: Val::Px(0.0),
-            width: Val::Px(168.0),
-            height: Val::Px(54.0),
-            ..default()
-        },
-    ));
-
-    let speed_arc_clip = commands
-        .spawn((
-            ChildOf(speed_box),
-            HudBarRole::SpeedArcClip,
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                bottom: Val::Px(0.0),
-                width: Val::Percent(10.0),
-                height: Val::Px(54.0),
-                overflow: Overflow::clip(),
-                ..default()
-            },
-        ))
-        .id();
-    commands.spawn((
-        ChildOf(speed_arc_clip),
+    let speed_box = gauge_box(commands, 62.97);
+    gauge_arc(
+        commands,
+        speed_box,
+        HudBarRole::SpeedArcClip,
         HudImageRole::SpeedDial,
-        ImageNode {
-            color: Color::srgba(1.0, 0.90, 0.72, 0.84),
-            ..default()
-        },
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            bottom: Val::Px(0.0),
-            width: Val::Px(168.0),
-            height: Val::Px(54.0),
-            ..default()
-        },
-    ));
-
-    let speed_top = commands
-        .spawn((
-            ChildOf(speed_box),
-            Node {
-                position_type: PositionType::Absolute,
-                right: Val::Px(12.0),
-                top: Val::Px(4.0),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(5.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    let speed_digits = commands
-        .spawn((
-            ChildOf(speed_top),
-            Node {
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(2.0),
-                align_items: AlignItems::Center,
-                ..default()
-            },
-        ))
-        .id();
+    );
+    // Retail has room for four digits. Ours never needs the first.
     for i in 0..3 {
         commands.spawn((
-            ChildOf(speed_digits),
+            ChildOf(speed_box),
             HudImageRole::SpeedDigit(i),
-            ImageNode::default(),
-            Node {
-                width: Val::Px(20.0),
-                height: Val::Px(24.0),
-                ..default()
-            },
+            stretched_image(),
+            gauge_part(26.9 + 24.0 * i as f32, 7.2, 24.0, 24.0),
         ));
     }
-
     commands.spawn((
-        ChildOf(speed_top),
+        ChildOf(speed_box),
         HudTextRole::SpeedCaption,
-        Text::new("MPH"),
-        TextFont {
-            font_size: FontSize::Px(11.5),
+        caption_text("MPH"),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(103.2),
+            top: Val::Px(10.8),
             ..default()
-        },
-        TextColor(label_silver),
-        TextShadow {
-            offset: Vec2::new(1.0, 1.0),
-            color: Color::srgba(0.0, 0.0, 0.0, 0.85),
         },
     ));
-
     commands.spawn((
-        ChildOf(speed_top),
+        ChildOf(speed_box),
         HudImageRole::MphCaptionSprite,
-        ImageNode {
-            color: Color::srgba(0.96, 0.96, 0.96, 0.92),
-            ..default()
-        },
+        stretched_image(),
         Node {
-            width: Val::Px(33.6),
-            height: Val::Px(13.2),
             display: Display::None,
-            ..default()
+            ..gauge_part(103.2, 10.8, 28.8, 14.4)
         },
     ));
 
@@ -3035,8 +2960,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             HudVehicleOnly,
             Node {
                 position_type: PositionType::Absolute,
-                right: Val::Percent(1.2),
-                bottom: Val::Percent(6.2),
+                right: Val::Percent(1.1),
+                bottom: Val::Percent(8.1),
                 flex_direction: FlexDirection::Row,
                 column_gap: Val::Px(6.0),
                 ..default()
@@ -3053,8 +2978,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 ..default()
             },
             Node {
-                width: Val::Px(46.0),
-                height: Val::Px(46.0),
+                width: Val::Px(45.0),
+                height: Val::Px(45.0),
                 ..default()
             },
         ));
@@ -3064,16 +2989,12 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
-            // Retail NH10 (`0x101428ec..0x10142a80`): depleted condition backing grey `0x90707070`.
-            BackgroundColor(Color::srgba(0.439, 0.439, 0.439, 0.565)),
-            BorderColor::all(Color::srgba(0.08, 0.08, 0.08, 0.72)),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(11.56),
-                bottom: Val::Percent(1.2),
+                bottom: Val::Percent(1.1),
                 width: Val::Percent(76.88),
-                height: Val::Percent(3.6),
-                border: UiRect::all(Val::Px(1.5)),
+                height: Val::Percent(4.0),
                 flex_direction: FlexDirection::Row,
                 overflow: Overflow::clip(),
                 ..default()
@@ -3085,7 +3006,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
     commands.spawn((
         ChildOf(cond_frame),
         HudBarRole::RedStubCondFill,
-        BackgroundColor(Color::srgba(1.0, 0.0, 0.0, 0.72)),
+        BackgroundColor(hud_blend(Color::srgb(1.0, 0.0, 0.0), BLEND_90, 1.0)),
         Node {
             width: Val::Percent(5.0),
             height: Val::Percent(100.0),
@@ -3098,11 +3019,10 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         HudBarRole::InternalCondFill,
         HudImageRole::LifeBarInternal,
         ImageNode {
-            color: Color::srgba(1.0, 1.0, 0.0, 0.90),
+            color: hud_blend(Color::srgb(1.0, 1.0, 0.0), BLEND_90, 1.0),
             image_mode: NodeImageMode::Stretch,
             ..default()
         },
-        BackgroundColor(Color::srgba(1.0, 1.0, 0.0, 0.25)),
         Node {
             width: Val::Percent(30.0),
             height: Val::Percent(100.0),
@@ -3115,17 +3035,17 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         HudBarRole::ArmorCondFill,
         HudImageRole::LifeBarArmor,
         ImageNode {
-            color: Color::srgba(0.0, 1.0, 0.0, 0.90),
+            color: hud_blend(Color::srgb(0.0, 1.0, 0.0), BLEND_90, 1.0),
             image_mode: NodeImageMode::Stretch,
             ..default()
         },
-        BackgroundColor(Color::srgba(0.0, 1.0, 0.0, 0.25)),
         Node {
             width: Val::Percent(65.0),
             height: Val::Percent(100.0),
             ..default()
         },
     ));
+    commands.spawn((ChildOf(cond_frame), condition_lost()));
 
     let scoreboard_panel = commands
         .spawn((
@@ -3902,12 +3822,13 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_driving_hud_panels_and_bars(
-    (time, state, art, hud_opts, target_overlay, mut reload_peaks): (
+    (time, state, art, hud_opts, target_overlay, cam_fade, mut reload_peaks): (
         Res<Time>,
         Option<Res<HudState>>,
         Res<HudArtwork>,
         Res<HudDisplayOptions>,
         Option<Res<RetailTargetOverlay>>,
+        Res<HudCameraFadeState>,
         Local<[f32; 8]>,
     ),
     mut root_q: Query<&mut Visibility, With<I82HudRoot>>,
@@ -3926,8 +3847,10 @@ fn update_driving_hud_panels_and_bars(
         ),
     >,
     mut bar_q: Query<
-        (&HudBarRole, &mut Node),
+        (&HudBarRole, &mut Node, Option<&mut BackgroundColor>),
         (
+            Without<WeaponDot>,
+            Without<SpecialDot>,
             Without<HudTextRole>,
             Without<ScoreboardPanel>,
             Without<MapOverlayPanel>,
@@ -4149,35 +4072,19 @@ fn update_driving_hud_panels_and_bars(
         }
     }
     if let Ok(mut lnode) = lock_box_q.single_mut() {
-        let show_lock = snap.lock_state.lock_progress > 0.02
-            || snap.lock_state.locked
-            || state.target_screen_norm.is_some();
-        if show_lock {
-            let (box_w, box_h) = if snap.lock_state.lock_progress > 0.02 || snap.lock_state.locked {
-                let b = lock_box_size_px(snap.lock_state.lock_progress);
-                (b, b)
-            } else if let Some(r) = target_overlay
-                .as_deref()
-                .map(|o| o.projected_radius_px)
-                .filter(|&r| r > 0.0)
-            {
-                // Retail NH5 (`0x10153c40..0x10153ed8`): half-extents 0.6r x 0.4r -> 1.2r x 0.8r.
-                let cr = r.clamp(23.0, 150.0);
-                (cr * 1.2, cr * 0.8)
-            } else {
-                (64.0, 44.0)
-            };
-            let [sx, sy] = state.target_screen_norm.unwrap_or([0.5, 0.5]);
+        if let Some([sx, sy]) = state.target_screen_norm {
+            let size = target_box_px(target_overlay.as_deref());
             set_display(&mut lnode, Display::Flex);
             set_left(&mut lnode, quantise_pct((sx * 100.0).clamp(4.0, 96.0)));
             set_top(&mut lnode, quantise_pct((sy * 100.0).clamp(4.0, 96.0)));
-            set_width(&mut lnode, quantise_px(box_w));
-            set_height(&mut lnode, quantise_px(box_h));
+            set_width(&mut lnode, quantise_px(size.x));
+            set_height(&mut lnode, quantise_px(size.y));
             set_margin(
                 &mut lnode,
                 UiRect {
-                    left: quantise_px(-box_w * 0.5),
-                    top: quantise_px(-box_h * 0.5),
+                    left: quantise_px(-size.x * 0.5),
+                    // Retail lifts the box by a third of its half height.
+                    top: quantise_px(-size.y * (0.5 + 1.0 / 6.0)),
                     ..default()
                 },
             );
@@ -4199,21 +4106,6 @@ fn update_driving_hud_panels_and_bars(
                 Display::None
             },
         );
-        // Retail DLL 0x10155900..0x10155dc0 (H7): horizontal bar between front/turret and rear/dropper weapons.
-        let show_divider = snap.control_mode != ControlMode::OnFoot
-            && idx > 0
-            && snap.weapons.get(idx).is_some_and(is_rear_or_dropper_weapon)
-            && snap
-                .weapons
-                .get(idx - 1)
-                .is_some_and(|prev| !is_rear_or_dropper_weapon(prev));
-        if show_divider {
-            set_border(&mut node, UiRect::top(Val::Px(3.0)));
-            set_padding(&mut node, UiRect::top(Val::Px(3.0)));
-        } else {
-            set_border(&mut node, UiRect::ZERO);
-            set_padding(&mut node, UiRect::ZERO);
-        }
     }
 
     // H8 (DLL PHYSICS_RE.md §11.2): active weapon lamp blinks at 0.10s period with 1 - exp(-10t) fade
@@ -4262,7 +4154,7 @@ fn update_driving_hud_panels_and_bars(
         let tint = if active {
             Color::srgba(1.0, 0.92, 0.16, 0.98)
         } else {
-            Color::srgba(0.55, 0.48, 0.12, 0.28)
+            Color::NONE
         };
         if let Some(h) = &art.weapon_select {
             set_image_handle(&mut img, h);
@@ -4542,7 +4434,15 @@ fn update_driving_hud_panels_and_bars(
             (5.0, 28.0, 67.0)
         };
 
-    for (role, mut node) in &mut bar_q {
+    let panel_fade = cam_fade.panel_alpha();
+    let ammo_green = BackgroundColor(hud_blend(Color::srgb(0.0, 1.0, 0.0), BLEND_44, panel_fade));
+    let target_units = (20.0 + snap.target_max_armor + snap.target_max_internal).max(1.0);
+    for (role, mut node, mut bar_color) in &mut bar_q {
+        if matches!(role, HudBarRole::WeaponAmmo(_) | HudBarRole::SpecialAmmo(_))
+            && let Some(color) = &mut bar_color
+        {
+            color.set_if_neq(ammo_green);
+        }
         match *role {
             HudBarRole::TachArcClip => {
                 let frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
@@ -4569,6 +4469,29 @@ fn update_driving_hud_panels_and_bars(
                     &mut node,
                     quantise_pct(snap.armor_frac.clamp(0.0, 1.0) * arm_max_pct),
                 );
+            }
+            HudBarRole::WeaponDivider(idx) => {
+                let first_rear = snap.control_mode != ControlMode::OnFoot
+                    && idx > 0
+                    && snap.weapons.get(idx).is_some_and(is_rear_or_dropper_weapon)
+                    && !is_rear_or_dropper_weapon(&snap.weapons[idx - 1]);
+                set_display(
+                    &mut node,
+                    if first_rear {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                );
+                if let Some(mut color) = bar_color {
+                    // Retail adds this amber to the picture. Fitted by eye to the same look.
+                    color.set_if_neq(BackgroundColor(Color::linear_rgba(
+                        1.0,
+                        0.61,
+                        0.13,
+                        0.40 * panel_fade,
+                    )));
+                }
             }
             HudBarRole::WeaponAmmo(idx) => {
                 // Retail NH2 (`0x10156a24..0x10156a44`): bottom-anchored vertical bar shrinking downward.
@@ -4679,16 +4602,27 @@ fn update_driving_hud_panels_and_bars(
                 set_width(&mut node, Val::Percent(100.0));
                 set_height(&mut node, quantise_pct(frac * 100.0));
             }
+            HudBarRole::TargetRedStub => {
+                set_width(&mut node, quantise_pct(20.0 / target_units * 100.0));
+            }
             HudBarRole::TargetInternalBar => {
                 set_width(
                     &mut node,
-                    quantise_pct(state.target_internal_frac.clamp(0.0, 1.0) * 30.0),
+                    quantise_pct(
+                        state.target_internal_frac.clamp(0.0, 1.0) * snap.target_max_internal
+                            / target_units
+                            * 100.0,
+                    ),
                 );
             }
             HudBarRole::TargetArmorBar => {
                 set_width(
                     &mut node,
-                    quantise_pct(state.target_armor_frac.clamp(0.0, 1.0) * 70.0),
+                    quantise_pct(
+                        state.target_armor_frac.clamp(0.0, 1.0) * snap.target_max_armor
+                            / target_units
+                            * 100.0,
+                    ),
                 );
             }
         }
@@ -4701,7 +4635,6 @@ fn update_driving_hud_images_and_radar(
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
     hud_opts: Option<Res<HudDisplayOptions>>,
-    target_overlay: Option<Res<RetailTargetOverlay>>,
     mut cam_fade: ResMut<HudCameraFadeState>,
     mut img_q: Query<
         (
@@ -4733,14 +4666,12 @@ fn update_driving_hud_images_and_radar(
     let t_now = time.elapsed_secs();
     // Retail NH4 (`0x10152758`): gauge & radar power fade follows engine on/off state.
     let engine_on = snap.engine_running && snap.control_mode != ControlMode::OnFoot;
-    let fade_alpha = if cam_fade.last_engine_on == Some(engine_on) && cam_fade.elapsed >= 2.0 {
+    let gauge_fade = if cam_fade.last_engine_on == Some(engine_on) && cam_fade.elapsed >= 2.0 {
         cam_fade.alpha()
     } else {
         cam_fade.advance_engine(engine_on, time.delta_secs())
     };
-    let tach_frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
-    let speed_frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
-
+    let panel_fade = cam_fade.panel_alpha();
     let speed_int = (snap.speed_mph.round().clamp(0.0, 999.0)) as usize;
     let speed_digits = [
         (speed_int / 100) % 10,
@@ -4855,69 +4786,45 @@ fn update_driving_hud_images_and_radar(
                 // Retail NH13: plain white reticle (no cream tint or red lock pulse).
                 set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.85));
             }
-            HudImageRole::LockCorner(idx) => {
-                // Retail DLL 0x10153650: 4 rotated red L-brackets from t_rect3.tga (not lockgraf.tga full squares)
-                if let Some(h) = art.target_rect.as_ref().or(art.lock_graf.as_ref()) {
+            HudImageRole::LockCorner(_) => {
+                if let Some(h) = &art.target_rect {
                     set_image_handle(&mut img_node, h);
                 }
-                if let Some(mut tf) = maybe_tf {
-                    set_ui_rotation(
-                        &mut tf,
-                        Rot2::radians(idx as f32 * std::f32::consts::FRAC_PI_2),
-                    );
-                }
-                // P2-5: scale corners proportionally so minimum-size target boxes never overlap into an "H".
-                let (box_w, box_h) =
-                    if snap.lock_state.lock_progress > 0.02 || snap.lock_state.locked {
-                        let b = lock_box_size_px(snap.lock_state.lock_progress);
-                        (b, b)
-                    } else if let Some(r) = target_overlay
-                        .as_deref()
-                        .map(|o| o.projected_radius_px)
-                        .filter(|&r| r > 0.0)
-                    {
-                        let cr = r.clamp(23.0, 150.0);
-                        (cr * 1.2, cr * 0.8)
-                    } else {
-                        (64.0, 44.0)
-                    };
-                let c = quantise_px((box_w.min(box_h) * 0.40).clamp(8.0, 22.0));
-                set_width(&mut node, c);
-                set_height(&mut node, c);
-                set_image_color(
-                    &mut img_node,
-                    if snap.lock_state.locked {
-                        if snap.lock_state.shielded {
-                            Color::srgba(1.0, 0.90, 0.14, 0.95)
-                        } else {
-                            Color::srgba(0.18, 1.0, 0.24, 0.96)
-                        }
-                    } else if snap.lock_state.lock_progress > 0.01 {
-                        Color::srgba(1.0, 0.92, 0.16, 0.92)
-                    } else {
-                        Color::srgba(1.0, 0.22, 0.16, 0.88)
-                    },
-                );
             }
-            HudImageRole::TachDialBackdrop | HudImageRole::SpeedDialBackdrop => {
-                // H9 (og_08.jpg / og_45.jpg): retail gauge arcs hide unlit segments instead of
-                // drawing a permanent dark silhouette underneath the lit arc.
-                set_display(&mut node, Display::None);
+            HudImageRole::LockPiece(idx) => {
+                let lock = &snap.lock_state;
+                let progress = if lock.locked { 1.0 } else { lock.lock_progress };
+                if let Some(h) = &art.lock_graf
+                    && progress > 0.0
+                {
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
+                    let at = lock_piece_offset_pct(idx, progress) - Vec2::splat(25.0);
+                    set_left(&mut node, quantise_pct(at.x));
+                    set_top(&mut node, quantise_pct(at.y));
+                    set_image_color(
+                        &mut img_node,
+                        if progress >= 1.0 && !lock.shielded {
+                            Color::srgb(0.0, 1.0, 0.0)
+                        } else {
+                            Color::srgb(1.0, 1.0, 0.0)
+                        },
+                    );
+                } else {
+                    set_display(&mut node, Display::None);
+                }
             }
             HudImageRole::TachDial => {
                 if let Some(h) = &art.gauge_dial {
                     set_image_handle(&mut img_node, h);
                 }
-                set_image_color(&mut img_node, retail_gauge_arc_color(tach_frac, fade_alpha));
+                set_image_color(&mut img_node, retail_gauge_arc_color(gauge_fade));
             }
             HudImageRole::SpeedDial => {
                 if let Some(h) = &art.gauge_dial {
                     set_image_handle(&mut img_node, h);
                 }
-                set_image_color(
-                    &mut img_node,
-                    retail_gauge_arc_color(speed_frac, fade_alpha),
-                );
+                set_image_color(&mut img_node, retail_gauge_arc_color(gauge_fade));
             }
             HudImageRole::RpmCaptionSprite => {
                 if let Some(h) = &art.rpm_caption
@@ -5063,7 +4970,10 @@ fn update_driving_hud_images_and_radar(
                 }
                 set_display(
                     &mut node,
-                    if snap.carrying_trout {
+                    // Retail has no such badge.
+                    if snap.carrying_trout
+                        && hud_opts.as_deref().is_some_and(|h| h.show_helper_banners)
+                    {
                         Display::Flex
                     } else {
                         Display::None
@@ -5079,9 +4989,9 @@ fn update_driving_hud_images_and_radar(
                 set_image_color(
                     &mut img_node,
                     if d > 0.12 {
-                        Color::srgba(1.0, 0.0, 0.0, 0.67)
+                        hud_blend(Color::srgb(1.0, 0.0, 0.0), BLEND_AA, 1.0)
                     } else {
-                        Color::srgba(0.333, 0.0, 0.0, 0.40)
+                        hud_blend(Color::srgb(0.333, 0.0, 0.0), BLEND_66, 1.0)
                     },
                 );
             }
@@ -5100,7 +5010,7 @@ fn update_driving_hud_images_and_radar(
                     set_image_color(
                         &mut img_node,
                         if usable {
-                            Color::srgba(1.0, 1.0, 1.0, 0.25)
+                            hud_blend(Color::WHITE, BLEND_40, 1.0)
                         } else {
                             Color::srgba(0.45, 0.45, 0.45, 0.42)
                         },
@@ -5116,7 +5026,10 @@ fn update_driving_hud_images_and_radar(
                     set_image_handle(&mut img_node, h);
                     set_display(&mut node, Display::Flex);
                     // Retail NH3: bright charged portion (`0x90ffffff`) clipped left-to-right.
-                    set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.90));
+                    set_image_color(
+                        &mut img_node,
+                        hud_blend(Color::WHITE, BLEND_40_TO_90, panel_fade),
+                    );
                 } else {
                     set_display(&mut node, Display::None);
                 }
@@ -5135,7 +5048,7 @@ fn update_driving_hud_images_and_radar(
                     set_image_color(
                         &mut img_node,
                         if usable {
-                            Color::srgba(1.0, 1.0, 1.0, 0.25)
+                            hud_blend(Color::WHITE, BLEND_40, 1.0)
                         } else {
                             Color::srgba(0.45, 0.45, 0.45, 0.42)
                         },
@@ -5150,7 +5063,10 @@ fn update_driving_hud_images_and_radar(
                 {
                     set_image_handle(&mut img_node, h);
                     set_display(&mut node, Display::Flex);
-                    set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.90));
+                    set_image_color(
+                        &mut img_node,
+                        hud_blend(Color::WHITE, BLEND_40_TO_90, panel_fade),
+                    );
                 } else {
                     set_display(&mut node, Display::None);
                 }
@@ -5203,9 +5119,9 @@ fn update_driving_hud_images_and_radar(
                 set_image_color(
                     &mut img_node,
                     if active {
-                        Color::srgba(1.0, 1.0, 0.0, 0.67)
+                        hud_blend(Color::srgb(1.0, 1.0, 0.0), BLEND_AA, 1.0)
                     } else {
-                        Color::srgba(0.333, 0.333, 0.0, 0.40)
+                        hud_blend(Color::srgb(0.333, 0.333, 0.0), BLEND_66, 1.0)
                     },
                 );
             }
@@ -5437,12 +5353,22 @@ mod tests {
     }
 
     #[test]
-    fn lock_box_size_converges_from_140_to_48_px() {
-        assert!((lock_box_size_px(0.0) - 140.0).abs() < 1e-4);
-        assert!((lock_box_size_px(0.5) - 94.0).abs() < 1e-4);
-        assert!((lock_box_size_px(1.0) - 48.0).abs() < 1e-4);
-        assert!((lock_box_size_px(-0.2) - 140.0).abs() < 1e-4);
-        assert!((lock_box_size_px(1.5) - 48.0).abs() < 1e-4);
+    fn lock_pieces_slide_in_and_meet_on_the_target_box() {
+        for idx in 0..4 {
+            assert_eq!(lock_piece_offset_pct(idx, 1.0), Vec2::ZERO);
+            assert_eq!(lock_piece_offset_pct(idx, 0.0).length(), 75.0);
+            assert_eq!(
+                lock_piece_offset_pct(idx, -0.2),
+                lock_piece_offset_pct(idx, 0.0)
+            );
+        }
+        assert_eq!(lock_piece_offset_pct(0, 0.5), Vec2::new(0.0, -37.5));
+        let overlay = |r| RetailTargetOverlay {
+            projected_radius_px: r,
+            ..default()
+        };
+        let near = |r, w, h| target_box_px(Some(&overlay(r))).abs_diff_eq(Vec2::new(w, h), 0.01);
+        assert!(near(100.0, 120.0, 80.0) && near(900.0, 180.0, 120.0));
     }
 
     #[test]
@@ -5740,7 +5666,7 @@ mod tests {
     }
 
     #[test]
-    fn driving_hud_spawns_backdrops_and_4_lock_corners_without_query_conflict() {
+    fn driving_hud_spawns_4_lock_corners_without_query_conflict() {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
         app.add_plugins(DrivingHudPlugin);
@@ -5820,26 +5746,20 @@ mod tests {
         app.update();
 
         let world = app.world_mut();
-        let mut backdrop_count = 0usize;
         let mut corner_count = 0usize;
         let mut role_q = world.query::<&HudImageRole>();
         for role in role_q.iter(world) {
-            match role {
-                HudImageRole::TachDialBackdrop | HudImageRole::SpeedDialBackdrop => {
-                    backdrop_count += 1;
-                }
-                HudImageRole::LockCorner(_) => corner_count += 1,
-                _ => {}
+            if matches!(role, HudImageRole::LockCorner(_)) {
+                corner_count += 1;
             }
         }
-        assert_eq!(backdrop_count, 2);
         assert_eq!(corner_count, 4);
 
         let mut lock_q = world.query_filtered::<&Node, With<LockOnContainer>>();
         let lock_node = lock_q.single(world).expect("LockOnContainer present");
         assert_eq!(lock_node.display, Display::Flex);
-        assert_eq!(lock_node.width, Val::Px(94.0));
-        assert_eq!(lock_node.height, Val::Px(94.0));
+        assert_eq!(lock_node.width, quantise_px(53.0 * 1.2));
+        assert_eq!(lock_node.height, quantise_px(53.0 * 0.8));
 
         // Wave 33A: Interior 3D cockpit view hides every HudCockpitDuplicate 2D bar (radar, weapons, tach, speed, armor/internal, threats)
         app.world_mut().resource_mut::<HudState>().cam_mode = CameraMode::Interior;
@@ -6755,7 +6675,7 @@ mod tests {
         for (role, img) in threat_q.iter(app.world()) {
             if matches!(role, HudImageRole::ThreatIcon(1)) {
                 assert!(
-                    img.color.alpha() <= 0.45,
+                    img.color == hud_blend(Color::srgb(0.333, 0.333, 0.0), BLEND_66, 1.0),
                     "fire threat warning must stay suppressed while pending respawn, got alpha {}",
                     img.color.alpha()
                 );
@@ -6920,11 +6840,10 @@ mod tests {
         let on_settled = fade.advance_engine(true, 0.5);
         assert!(on_settled > 0.99);
 
-        // Retail H9: gauge arc texture is untinted (white modulated only by fade alpha).
-        let low = retail_gauge_arc_color(0.1, 1.0).to_srgba();
-        let high = retail_gauge_arc_color(0.95, 1.0).to_srgba();
-        assert!((low.red - 1.0).abs() < 1e-4 && (high.red - 1.0).abs() < 1e-4);
-        assert!((low.green - 1.0).abs() < 1e-4 && (high.blue - 1.0).abs() < 1e-4);
+        // The arc keeps the art's own colors and vanishes with the engine.
+        let arc = retail_gauge_arc_color(1.0).to_linear();
+        assert!(arc.red == arc.green && arc.green == arc.blue);
+        assert_eq!(retail_gauge_arc_color(0.0).alpha(), 0.0);
 
         // Retail NH1: HUD scales proportionally above 1.0 at 1080p and 4K.
         assert!((retail_hud_ui_scale(1280.0, 720.0) - 1.0).abs() < 0.01);
