@@ -12260,13 +12260,19 @@ impl Plugin for PlanarWaterReflectionPlugin {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn sync_camera_tonemapping_system(
     render_cfg: Res<I82RenderConfig>,
+    summary: Option<Res<LoadedArenaSummary>>,
+    vfs: Option<Res<ActiveVfs>>,
+    haze: Option<Res<AerialHaze>>,
+    mut ug_cfg: Option<ResMut<UndergroundLightingConfig>>,
+    mut hud_state: Option<ResMut<HudState>>,
     mut cams: Query<
         (
             &mut Tonemapping,
             Option<&mut bevy::core_pipeline::tonemapping::DebandDither>,
+            Option<&mut DistanceFog>,
         ),
         (
             Or<(With<FlyCamera>, With<RearViewMirrorCamera>)>,
@@ -12279,10 +12285,34 @@ fn sync_camera_tonemapping_system(
     }
     let desired = i82_render::tonemapping_for_config(&render_cfg);
     let desired_dither = i82_render::deband_dither_for_config(&render_cfg);
-    for (mut tm, dither) in &mut cams {
+    let updated_fog = summary
+        .as_deref()
+        .zip(vfs.as_deref())
+        .and_then(|(sum, vfs)| vfs.provider.read_bytes(&sum.level_name).ok())
+        .and_then(|bytes| parse_msa(&decode_i82_text(&bytes)).ok())
+        .map(|msa| {
+            let mut fog = build_distance_fog(&msa, &render_cfg);
+            if let Some(haze) = haze.as_deref() {
+                haze.apply_to_fog(&mut fog, 0.0);
+            }
+            fog
+        });
+    if let (Some(fog), Some(ug)) = (&updated_fog, ug_cfg.as_deref_mut())
+        && let FogFalloff::Linear { start, end } = fog.falloff
+    {
+        ug.surface_fog_range = (start, end);
+    }
+    if let Some(hud) = hud_state.as_deref_mut() {
+        hud.fog_1999 = render_cfg.authentic_1999_fog;
+    }
+    for (mut tm, dither, fog_opt) in &mut cams {
         *tm = desired;
         if let Some(mut d) = dither {
             *d = desired_dither;
+        }
+        if let (Some(new_fog), Some(mut cam_fog)) = (&updated_fog, fog_opt) {
+            cam_fog.falloff = new_fog.falloff.clone();
+            cam_fog.color = new_fog.color;
         }
     }
 }

@@ -1998,6 +1998,14 @@ fn shell_button_system(
             }
             ShellAction::OptionsToggleFog => {
                 render_cfg.authentic_1999_fog = !render_cfg.authentic_1999_fog;
+                shell.status_message = Some(format!(
+                    "Authentic 1999 Fog: {}",
+                    if render_cfg.authentic_1999_fog {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ));
                 shell.dirty = true;
             }
             ShellAction::OptionsToggleMirror => {
@@ -2008,6 +2016,19 @@ fn shell_button_system(
             }
             ShellAction::OptionsToggleCarShine => {
                 render_cfg.car_shine = !render_cfg.car_shine;
+                if shell.has_launched_game {
+                    let lvl = shell.active_level.clone();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        pending.next_level = Some(lvl);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    crate::wasm_request_level_switch(&lvl);
+                }
+                shell.status_message = Some(format!(
+                    "Vehicle Shine: {}",
+                    if render_cfg.car_shine { "ON" } else { "OFF" }
+                ));
                 shell.dirty = true;
             }
             ShellAction::OptionsToggleWaterReflections => {
