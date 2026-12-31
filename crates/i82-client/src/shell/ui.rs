@@ -5783,6 +5783,51 @@ fn render_mobile_garage(
         C_MINT,
         chrome,
     );
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
+        "Chassis",
+        ShellAction::Nav(ShellScreen::Chassis),
+        C_PHOSPHOR,
+        chrome,
+    );
+    spawn_mobile_chip_btn(
+        commands,
+        tabs,
+        "Paint",
+        ShellAction::Nav(ShellScreen::Repaint),
+        C_PHOSPHOR,
+        chrome,
+    );
+    // Wave 214: Mobile internal upgrade cycling (Engine / Trans / Susp / Brakes) matching Desktop Garage
+    let upg_row = commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ))
+        .id();
+    for (short_lbl, tier, slot) in [
+        ("ENG", shell.garage.engine, 0u8),
+        ("TRN", shell.garage.transmission, 1),
+        ("SUS", shell.garage.suspension, 2),
+        ("BRK", shell.garage.brakes, 3),
+    ] {
+        let lbl = format!("{short_lbl} T{}", tier + 1);
+        spawn_mobile_chip_btn(
+            commands,
+            upg_row,
+            &lbl,
+            ShellAction::GarageCycleUpgrade(slot, 1),
+            if tier > 0 { C_RETAIL_GREEN } else { C_PHOSPHOR },
+            chrome,
+        );
+    }
 
     let split = commands
         .spawn((
