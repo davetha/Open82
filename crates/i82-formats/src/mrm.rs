@@ -524,6 +524,45 @@ impl MrmTerrain {
     pub fn sample_height(&self, world_x: f32, world_z: f32) -> Option<f32> {
         self.sample(world_x, world_z).map(|s| s.height)
     }
+
+    /// World XZ corners `[min_x, min_z, max_x, max_z]` of every terrain block that has
+    /// ground below `level`, i.e. where a water plane at `level` can be seen.
+    pub fn blocks_below(&self, level: f32) -> Vec<[f32; 4]> {
+        const BLOCK: f32 = 64.0;
+        let mut blocks = std::collections::BTreeSet::new();
+        for tz in 0..GRID_TILES {
+            for tx in 0..GRID_TILES {
+                let Some(tile) = self.tile_at(tx, tz) else {
+                    continue;
+                };
+                let dim = tile.grid_dim as usize;
+                if dim < 2 {
+                    continue;
+                }
+                let step = TILE_SIZE / (dim - 1) as f32;
+                for (i, &h) in tile.heights.iter().enumerate().take(dim * dim) {
+                    if h as f32 * HEIGHT_SCALE >= level {
+                        continue;
+                    }
+                    // A low vertex wets every cell that touches it.
+                    let x = tx as f32 * TILE_SIZE + (i % dim) as f32 * step;
+                    let z = tz as f32 * TILE_SIZE + (i / dim) as f32 * step;
+                    for (dx, dz) in [(-step, -step), (step, -step), (-step, step), (step, step)] {
+                        let block = |v: f32| (v.max(0.0) / BLOCK).floor() as i32;
+                        blocks.insert((block(z + dz * 0.99), block(x + dx * 0.99)));
+                    }
+                }
+            }
+        }
+        let (x0, z0) = (self.bounds.x0 as f32, self.bounds.z0 as f32);
+        blocks
+            .into_iter()
+            .map(|(bz, bx)| {
+                let (x, z) = (x0 + bx as f32 * BLOCK, z0 + bz as f32 * BLOCK);
+                [x, z, x + BLOCK, z + BLOCK]
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

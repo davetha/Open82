@@ -1322,6 +1322,30 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             cost: 3495,
             weight: 950,
         },
+        // Unreachable retail projectile 0x101ac910. No icon shipped, so it
+        // borrows the IR missile's; name and stats are ours.
+        WeaponCatalogEntry {
+            id: "Bouncing_Missile".into(),
+            file_stem: "bouncing_missile".into(),
+            name: "[LOST] Bouncing Ground Missile".into(),
+            manuf: "1999 Disc Vault".into(),
+            description: "Unused missile found in i82sim.dll. Ricochets off the ground at half speed each time and explodes on contact or when its fuse runs out. Stats and icon are Open82's.".into(),
+            kind: "Weapon_Name".into(),
+            mount_point: "Weapon".into(),
+            width: 3,
+            height: 4,
+            mask: 0x3ffe_0000,
+            item_type: 0,
+            turreted: false,
+            sprite_file: "grlirmis.rim".into(),
+            image_width: 67,
+            image_height: 89,
+            damage: 5000,
+            ammo: 12,
+            armor_points: 0,
+            cost: 3995,
+            weight: 1800,
+        },
     ]
 }
 

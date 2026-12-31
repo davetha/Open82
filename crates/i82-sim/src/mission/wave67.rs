@@ -114,14 +114,14 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
                 .dot(sim.vehicles[0].rotation * Vec3::Z);
             // Reverse gently onto the open road behind the player so Back1 aligns dead-center
             // with SSS1 without nosing into the parked vehicles ahead of spawn.
-            if d < 150.0 && d > 20.0 && rear_dot < 0.9992 {
+            if d < 150.0 && d > 20.0 && rear_dot < 0.9999 {
                 if speed_fwd > -5.0 {
                     cmd.vehicle.brake = 0.55;
                 }
                 cmd.vehicle.steer_is_analog = true;
                 // Without wreck pushes (0x1006844f), gain 1.5 leaves
-                // the shot over two metres off axis at 33 m.
-                cmd.vehicle.steer = (-lateral * 2.5).clamp(-0.75, 0.75);
+                // the shot over two metres off axis at 33 m; 6 holds it under one.
+                cmd.vehicle.steer = (-lateral * 6.).clamp(-0.75, 0.75);
             } else {
                 cmd.vehicle.handbrake = true;
             }
@@ -151,11 +151,11 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
             }
         }
         // With the retail inventory order the later .998 alignment leaves
-        // the player exposed until mission failure. Fire on the first
-        // close pass within ~5 degrees and still require the full handoff.
+        // the player exposed until mission failure, and Groove can kill SSS1
+        // before the chip's 2.5 s delay. Fire early, within a degree or so.
         if !fired
-            && d < 33.
-            && rear_dot > 0.996
+            && d < 50.
+            && rear_dot > 0.9998
             && sim.vehicles[0].is_player
             && sim.vehicle_weapons[0]
                 .last()

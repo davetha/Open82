@@ -157,6 +157,8 @@ fn split_braces_into_lines(s: &str, line_no: usize, out: &mut Vec<LogicalLine>) 
     }
 }
 
+const MAX_BLOCK_DEPTH: usize = 64;
+
 pub(crate) fn parse_tree(
     input: &str,
     format: &'static str,
@@ -187,6 +189,14 @@ fn parse_nodes(
         }
         if cur.text == "{" {
             let line_no = cur.line_no;
+            if depth >= MAX_BLOCK_DEPTH {
+                return Err(parse_err(
+                    format,
+                    format!(
+                        "line {line_no}: maximum block nesting depth ({MAX_BLOCK_DEPTH}) exceeded"
+                    ),
+                ));
+            }
             *pos += 1;
             let children = parse_nodes(lines, pos, depth + 1, format)?;
             nodes.push(Node::Block {
@@ -198,6 +208,15 @@ fn parse_nodes(
         }
         if *pos + 1 < lines.len() && lines[*pos + 1].text == "{" {
             let line_no = cur.line_no;
+            let brace_line_no = lines[*pos + 1].line_no;
+            if depth >= MAX_BLOCK_DEPTH {
+                return Err(parse_err(
+                    format,
+                    format!(
+                        "line {brace_line_no}: maximum block nesting depth ({MAX_BLOCK_DEPTH}) exceeded"
+                    ),
+                ));
+            }
             let header = cur.text.clone();
             *pos += 2;
             let children = parse_nodes(lines, pos, depth + 1, format)?;
@@ -420,4 +439,67 @@ pub(crate) fn parse_entity_data(children: &[Node], format: &'static str) -> Resu
         geometry_files,
         surface_audio_type,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tree_rejects_200k_opening_braces_without_stack_overflow() {
+        let input = "{".repeat(200_000);
+        let err = parse_tree(&input, "vdf", false).expect_err("deeply nested braces must fail");
+        match err {
+            FormatError::Parse { format, message } => {
+                assert_eq!(format, "vdf");
+                assert!(
+                    message.contains("line 1"),
+                    "error should include line number, got: {message}"
+                );
+            }
+            other => panic!("expected FormatError::Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_tree_allows_10_levels_and_enforces_depth_64_limit() {
+        let mut nested_10 = String::new();
+        for i in 0..10 {
+            nested_10.push_str(&format!("Block{i} {{\n"));
+        }
+        nested_10.push_str("Key = Value\n");
+        for _ in 0..10 {
+            nested_10.push_str("}\n");
+        }
+        let nodes = parse_tree(&nested_10, "test", false).expect("10 nested levels should parse");
+        assert_eq!(nodes.len(), 1);
+
+        let mut nested_64 = String::new();
+        for _ in 0..64 {
+            nested_64.push_str("{\n");
+        }
+        for _ in 0..64 {
+            nested_64.push_str("}\n");
+        }
+        parse_tree(&nested_64, "test", false).expect("64 nested levels should parse");
+
+        let mut nested_65 = String::new();
+        for _ in 0..65 {
+            nested_65.push_str("{\n");
+        }
+        for _ in 0..65 {
+            nested_65.push_str("}\n");
+        }
+        let err = parse_tree(&nested_65, "test", false).expect_err("65 nested levels must fail");
+        match err {
+            FormatError::Parse { format, message } => {
+                assert_eq!(format, "test");
+                assert!(
+                    message.contains("line 65"),
+                    "error should report line 65, got: {message}"
+                );
+            }
+            other => panic!("expected FormatError::Parse, got {other:?}"),
+        }
+    }
 }

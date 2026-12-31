@@ -603,6 +603,12 @@ pub(crate) fn spawn_haze_shell(
     ));
 }
 
+/// `(sun, ambient)` scale that brings Enhanced daytime ground to about Classic's
+/// brightness. Night maps, the only ones with blue-tinted light, stay as they are.
+fn enhanced_daylight([r, _, b]: [u8; 3]) -> (f32, f32) {
+    if r < b { (1.0, 1.0) } else { (0.25, 0.7) }
+}
+
 /// Returns the illuminance of the arena's key light.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_sky_with_fog(
@@ -644,7 +650,8 @@ pub(crate) fn spawn_sky_with_fog(
         sun.shadow_maps_enabled = true;
         sun.shadow_depth_bias = 0.025;
         sun.shadow_normal_bias = 1.6;
-        sun.illuminance *= 1.18;
+        let (sun_scale, ambient_scale) = enhanced_daylight(light.color_rgb);
+        sun.illuminance *= 1.18 * sun_scale;
         lighting.surface_sun_illuminance = sun.illuminance;
         // WebGL2 supports one directional light and one cascade. The client's
         // tunnel and lightning transitions also require a single mutable sun.
@@ -662,7 +669,8 @@ pub(crate) fn spawn_sky_with_fog(
         );
         lighting.surface_ambient_brightness = (lighting.surface_ambient_brightness
             * if directional_fill { 1.16 } else { 1.38 })
-        .clamp(320.0, 1300.0);
+        .clamp(320.0, 1300.0)
+            * ambient_scale;
         let cascades = CascadeShadowConfigBuilder {
             first_cascade_far_bound: if cfg!(target_arch = "wasm32") {
                 16.0
@@ -1094,5 +1102,21 @@ mod tests {
             has_masked_horizon,
             "m10 horizon panorama must use AlphaMode::Mask(0.5) in raster mode (R9)"
         );
+    }
+
+    #[test]
+    fn enhanced_dims_daytime_but_not_blue_tinted_night_maps() {
+        // m10, t03, m07 and m12 are day; m04, t01 and t09 are night.
+        for day in [
+            [255, 255, 255],
+            [255, 245, 255],
+            [200, 200, 200],
+            [234, 119, 43],
+        ] {
+            assert_eq!(enhanced_daylight(day), (0.25, 0.7));
+        }
+        for night in [[230, 240, 255], [170, 190, 225], [75, 75, 255]] {
+            assert_eq!(enhanced_daylight(night), (1.0, 1.0));
+        }
     }
 }

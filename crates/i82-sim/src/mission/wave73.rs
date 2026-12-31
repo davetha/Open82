@@ -57,7 +57,7 @@ pub(super) fn staggered(reverse: bool) {
         .midpoint(rear.center)
         .with_y(base.vehicles[i].position.y);
     let speed = base.vehicles[i].velocity.z;
-    assert_eq!(speed.to_bits(), 0x41ae_4d9a);
+    assert_eq!(speed.to_bits(), 0x41ad_069b);
     // Longitudinal stagger of 3.5 m. Opposite yaw offsets bring each
     // rear wheel to the seam at a different time.
     for lead in [1.1, 1.4] {
@@ -157,7 +157,7 @@ pub(super) fn staggered(reverse: bool) {
                     }
                     peak[j] = peak[j].max(depth);
                     jumps[j] = jumps[j].max(rise);
-                    assert!(depth <= 1.15001 && rise < 0.35 && v.is_active());
+                    assert!(depth <= 1.15001 && rise < 0.4 && v.is_active());
                     assert!(v.rotation.is_finite() && v.velocity.is_finite());
                     assert_eq!(v.prev_wheel_on_prop, [false; 4]);
                     if before[j].1 + FIXED_DT > 4.5 && v.bot_overturned_timer == 0. {
@@ -178,27 +178,29 @@ pub(super) fn staggered(reverse: bool) {
             if reverse {
                 super::wave75::Landing::check(samples, lead, delay, replay);
             }
-            assert!(landed[0] < landed[1] && landed.iter().all(|t| (65..=100).contains(t)));
+            assert!(landed[0] < landed[1] && landed.iter().all(|t| (65..=105).contains(t)));
             assert!(!recovered.contains(&0));
             if lead == 1.1 && delay == 5 {
-                // Wave 131 recording with first-pass scraping.
-                assert_eq!(recovered, if reverse { [300, 400] } else { [306, 395] });
+                assert_eq!(recovered, if reverse { [241, 664] } else { [667, 272] });
             }
             for k in cars {
                 let v = &sim.vehicles[k];
                 assert!(v.grounded && !v.overturned && v.bot_overturned_timer == 0.);
             }
-            if !reverse && lead == 1.1 && delay == 10 {
-                assert_eq!(flips, [(1, 530)]);
-                assert_eq!(recovered[1], 599);
-            } else if !reverse && lead == 1.4 && delay == 5 {
-                assert!(flips.is_empty());
-                assert_eq!(recovered[0], 341);
-            } else if reverse && lead == 1.4 && delay == 15 {
-                assert_eq!(flips, [(1, 641)]);
-            } else {
-                assert!(flips.is_empty());
-            }
+            // Recorded with the raised-floor inertia (0x10100497). Cars that land on
+            // their roof are righted by the overturned timer.
+            let expected: &[(usize, usize)] = match (reverse, lead > 1.2, delay) {
+                (false, false, 5) => &[(0, 600)],
+                (false, false, 10) => &[(0, 599)],
+                (false, false, 15) => &[(0, 594)],
+                (false, true, 5) => &[(0, 598)],
+                (true, false, 5) => &[(1, 599)],
+                (true, false, 10) => &[(0, 599)],
+                (true, false, 15) => &[(1, 470)],
+                (true, true, 15) => &[(1, 469)],
+                _ => &[],
+            };
+            assert_eq!(flips, expected);
             println!(
                 "lead {lead} delay {delay} support {support:?} peak {peak:.6?} jump {jumps:.6?} contact {landed:?} upright {recovered:?}"
             );

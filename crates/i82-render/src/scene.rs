@@ -25,7 +25,7 @@ use crate::terrain::spawn_terrain_with_baker;
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AnimatedWater, ArenaRoot, BreakablePropVisual, BunkerVisual, GatePropVisual, I82RenderConfig,
-    LoadedArenaSummary, RenderResult, TrafficLightLens, TrafficLightVisual,
+    LoadedArenaSummary, RenderResult, TrafficLightLens, TrafficLightVisual, WaterBlocks,
 };
 
 struct TrafficLightLensAssets {
@@ -126,18 +126,31 @@ fn cached_stf<'a>(
     cache.get(name)?.as_ref()
 }
 
+/// Unplaced retail tunnels in the Lost Vault whose walls only face inwards. No shipped level
+/// uses them; without a back face you hit a solid wall you cannot see.
+const VAULT_OPEN_SHELLS: [&str; 2] = ["a_swsts1", "a_49tnst"];
+
 fn cached_model<'a>(
     cache: &'a mut HashMap<String, Option<SbxModel>>,
     geom: &str,
     vfs: &dyn VfsProvider,
 ) -> Option<&'a SbxModel> {
     let key = geom.trim().to_ascii_lowercase();
+    let open_shell = VAULT_OPEN_SHELLS.contains(&key.trim_end_matches(".six"));
     cache
         .entry(key)
         .or_insert_with(|| {
             resolve_sbx_bytes(geom, vfs)
                 .ok()
                 .and_then(|b| SbxModel::parse(&b).ok())
+                .map(|mut model| {
+                    if open_shell {
+                        for mat in &mut model.materials {
+                            mat.flags |= i82_formats::sbx::MAT_FLAG_TWO_SIDED;
+                        }
+                    }
+                    model
+                })
         })
         .as_ref()
 }
@@ -283,6 +296,10 @@ pub fn spawn_arena(
         commands.remove_resource::<crate::ArenaSkyEnvironmentMap>();
         None
     };
+    commands.insert_resource(crate::ArenaFogReach {
+        world: msa.world.clone(),
+        authentic: cfg.authentic_1999_fog,
+    });
     let terrain_stats = spawn_terrain_with_baker(
         commands,
         root,
@@ -503,14 +520,9 @@ pub fn spawn_arena(
                     let vis_end = if is_breakable_prop {
                         breakable_vis_end
                     } else {
-                        prop_vis_max + 80.0
+                        prop_vis_max
                     };
-                    let vis_range =
-                        (!allow_world_batch && !is_named_actor).then_some(VisibilityRange {
-                            start_margin: 0.0..0.0,
-                            end_margin: vis_end..vis_end,
-                            use_aabb: true,
-                        });
+                    let vis_distance = (!allow_world_batch && !is_named_actor).then_some(vis_end);
                     spawn_static_sbx_cached(
                         commands,
                         Some(root),
@@ -519,7 +531,7 @@ pub fn spawn_arena(
                         model,
                         stf_def.window,
                         allow_world_batch,
-                        vis_range,
+                        vis_distance,
                         vfs,
                         &mut textures,
                         meshes,
@@ -859,6 +871,7 @@ pub fn spawn_arena(
         );
         let mut water = commands.spawn((
             motion,
+            WaterBlocks(mrm.blocks_below(msa.water.level)),
             Mesh3d(meshes.add(water_mesh)),
             MeshMaterial3d(water_mat),
             Transform::from_xyz(span * 0.5, motion.base_y, span * 0.5),

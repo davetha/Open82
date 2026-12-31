@@ -4,6 +4,8 @@ Extracted directly from `.game-data/re/i82sim.unpacked.dll` (PE image base `0x10
 
 ## 1. Architecture & Tick Rate
 - **Tick rate (`0x10054fe0`)**: `dt = 1.0 / 40.0` (`0.025 s`, 40 Hz fixed step).
+  - **Correction (Wave 227, measured on the retail build under Wine)**: the simulation actually steps every 4-5 ms (12 ms at most), so the "40 Hz tick" wording below is wrong. The port steps every 12.5 ms.
+  - The player tire gain (grip x 12, uncapped) is stable at 4-5 ms but flips sign every tick at 12.5 ms. The port therefore limits each tire's force to what stops its slip within one tick; cornering then matches a 4 ms reference run (yaw rate 0.264 vs 0.264, lateral 7.10 vs 7.13 m/s^2).
 - **Gravity (`0x1026c860`)**: `19.6 m/s^2` (`2.0 * 9.8`; `Gravity_Scale` in `.msa` divides by `9.8` at `0x100726da`).
 - **Simulation structure (`Vehicle::UpdatePhysics` around `0x10062780..0x10062efa`)**:
   - True **6-DOF Rigid Body** (`this + 0x1e4`): position, orientation matrix, linear velocity, angular velocity, mass (`Weight * 0.45359237 kg`), inertia tensor.

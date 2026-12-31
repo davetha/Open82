@@ -205,7 +205,7 @@ pub fn retail_weapon_icon_slot(slot: &i82_sim::weapons::WeaponSlot) -> u8 {
                 4
             }
         } // gccannon / gccannot -> wpnicon1 (0, 64/80)
-        WeaponClass::Rocket => {
+        WeaponClass::Rocket | WeaponClass::BouncingMissile => {
             if tur {
                 7
             } else {
@@ -1105,6 +1105,105 @@ struct ShieldHudSlot(usize);
 #[derive(Component)]
 struct ShieldHudIcon(usize);
 
+// Quantise continuous bar/position percentages to 1/32% (< 1 physical px even at 4K) so float noise does not dirty Node layout.
+fn quantise_pct(pct: f32) -> Val {
+    let q = if pct.is_finite() {
+        (pct * 32.0).round() * (1.0 / 32.0)
+    } else {
+        0.0
+    };
+    Val::Percent(q)
+}
+
+// Quantise continuous pixel positions/sizes to 0.25 logical px (< 1 physical px up to 3x UI scale) while keeping integers exact.
+fn quantise_px(px: f32) -> Val {
+    let q = if px.is_finite() {
+        (px * 4.0).round() * 0.25
+    } else {
+        0.0
+    };
+    Val::Px(q)
+}
+
+fn set_display(node: &mut Mut<'_, Node>, display: Display) {
+    if node.display != display {
+        node.display = display;
+    }
+}
+
+fn set_width(node: &mut Mut<'_, Node>, width: Val) {
+    if node.width != width {
+        node.width = width;
+    }
+}
+
+fn set_height(node: &mut Mut<'_, Node>, height: Val) {
+    if node.height != height {
+        node.height = height;
+    }
+}
+
+fn set_left(node: &mut Mut<'_, Node>, left: Val) {
+    if node.left != left {
+        node.left = left;
+    }
+}
+
+fn set_top(node: &mut Mut<'_, Node>, top: Val) {
+    if node.top != top {
+        node.top = top;
+    }
+}
+
+fn set_right(node: &mut Mut<'_, Node>, right: Val) {
+    if node.right != right {
+        node.right = right;
+    }
+}
+
+fn set_margin(node: &mut Mut<'_, Node>, margin: UiRect) {
+    if node.margin != margin {
+        node.margin = margin;
+    }
+}
+
+fn set_border(node: &mut Mut<'_, Node>, border: UiRect) {
+    if node.border != border {
+        node.border = border;
+    }
+}
+
+fn set_padding(node: &mut Mut<'_, Node>, padding: UiRect) {
+    if node.padding != padding {
+        node.padding = padding;
+    }
+}
+
+fn set_text(text: &mut Mut<'_, Text>, value: &str) {
+    if text.0 != value {
+        text.0.clear();
+        text.0.push_str(value);
+    }
+}
+
+fn set_image_handle(img: &mut Mut<'_, ImageNode>, handle: &Handle<Image>) {
+    if img.image != *handle {
+        img.image = handle.clone();
+    }
+}
+
+fn set_image_color(img: &mut Mut<'_, ImageNode>, color: Color) {
+    if img.color != color {
+        img.color = color;
+    }
+}
+
+fn set_ui_rotation(tf: &mut Mut<'_, UiTransform>, rotation: Rot2) {
+    if tf.rotation != rotation {
+        tf.rotation = rotation;
+    }
+}
+
 fn sync_shield_hud_icons_system(
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
@@ -1119,22 +1218,22 @@ fn sync_shield_hud_icons_system(
         snap.control_mode != ControlMode::OnFoot && !snap.equipped_shields.is_empty();
     for (slot, mut node, mut border) in &mut slot_q {
         if show_shields && let Some(&(_, flash_h)) = snap.equipped_shields.get(slot.0) {
-            node.display = Display::Flex;
+            set_display(&mut node, Display::Flex);
             let h = flash_h.clamp(0.0, 1.0);
             let frame_a = (0x20 as f32 + (0x90 - 0x20) as f32 * h) / 255.0;
-            *border = BorderColor::all(Color::srgba(0.0, 0.0, 0.0, frame_a));
+            border.set_if_neq(BorderColor::all(Color::srgba(0.0, 0.0, 0.0, frame_a)));
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
     for (icon, mut img_node) in &mut icon_q {
         if show_shields && let Some(&(sidx, flash_h)) = snap.equipped_shields.get(icon.0) {
             if let Some(h_img) = art.shield_icons.get(&sidx) {
-                img_node.image = h_img.clone();
+                set_image_handle(&mut img_node, h_img);
             }
             let h = flash_h.clamp(0.0, 1.0);
             let a = 0.25 + 0.75 * h;
-            img_node.color = Color::srgba(1.0, 1.0, 1.0, a);
+            set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, a));
         }
     }
 }
@@ -3234,39 +3333,28 @@ fn sync_retail_bitmap_hud_system(
     let mut timer_badge_val: Option<(String, Color)> = None;
     let mut prompt_banner_val: Option<(String, Color)> = None;
     let mut scoreboard_lines: Vec<String> = Vec::new();
+    let fallback_display = if font_ready {
+        Display::None
+    } else {
+        Display::Flex
+    };
     for (role, text, color, mut node) in &mut banner_text_q {
         match role {
             HudTextRole::FeedTop => {
                 feed_top_val = Some((text.0.clone(), color.0));
-                node.display = if font_ready {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(&mut node, fallback_display);
             }
             HudTextRole::ModeSub => {
                 mode_sub_val = Some((text.0.clone(), color.0));
-                node.display = if font_ready {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(&mut node, fallback_display);
             }
             HudTextRole::TimerBadge => {
                 timer_badge_val = Some((text.0.clone(), color.0));
-                node.display = if font_ready {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(&mut node, fallback_display);
             }
             HudTextRole::PromptBanner => {
                 prompt_banner_val = Some((text.0.clone(), color.0));
-                node.display = if font_ready {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(&mut node, fallback_display);
             }
             HudTextRole::ScoreboardBody => {
                 if state.show_scoreboard {
@@ -3278,11 +3366,7 @@ fn sync_retail_bitmap_hud_system(
                         .map(|l| l.to_string())
                         .collect();
                 }
-                node.display = if font_ready {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(&mut node, fallback_display);
             }
             _ => {}
         }
@@ -3374,13 +3458,13 @@ fn sync_retail_bitmap_hud_system(
         };
         let is_tabular = matches!(kind, HudBitmapBanner::ScoreboardLine(r) if *r >= 1);
         if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw, is_tabular) {
-            img_node.image = handle;
-            img_node.color = tint;
-            node.width = Val::Px(w * scale);
-            node.height = Val::Px(h * scale);
-            node.display = Display::Flex;
+            set_image_handle(&mut img_node, &handle);
+            set_image_color(&mut img_node, tint);
+            set_width(&mut node, Val::Px(w * scale));
+            set_height(&mut node, Val::Px(h * scale));
+            set_display(&mut node, Display::Flex);
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
 
@@ -3388,11 +3472,17 @@ fn sync_retail_bitmap_hud_system(
     let show_world = state.visible && !state.show_scoreboard;
     for (HudWorldLabelRoot(idx), mut node) in &mut wl_root_q {
         if show_world && let Some(lbl) = world_labels.labels.get(*idx) {
-            node.left = Val::Percent((lbl.screen_norm[0] * 100.0).clamp(2.0, 96.0));
-            node.top = Val::Percent((lbl.screen_norm[1] * 100.0).clamp(2.0, 94.0));
-            node.display = Display::Flex;
+            set_left(
+                &mut node,
+                quantise_pct((lbl.screen_norm[0] * 100.0).clamp(2.0, 96.0)),
+            );
+            set_top(
+                &mut node,
+                quantise_pct((lbl.screen_norm[1] * 100.0).clamp(2.0, 94.0)),
+            );
+            set_display(&mut node, Display::Flex);
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
     for (HudWorldLabelImage(idx), mut img_node, mut node) in &mut wl_img_q {
@@ -3404,18 +3494,21 @@ fn sync_retail_bitmap_hud_system(
             // Retail M1 (`0x100c08d0`): fixed retail bitmap font size; only vertical offset changes.
             let sw = w;
             let sh = h;
-            img_node.image = handle;
-            img_node.color = lbl.color;
-            node.width = Val::Px(sw);
-            node.height = Val::Px(sh);
-            node.margin = UiRect {
-                left: Val::Px(-sw * 0.5),
-                top: Val::Px(lbl.y_offset_px),
-                ..default()
-            };
-            node.display = Display::Flex;
+            set_image_handle(&mut img_node, &handle);
+            set_image_color(&mut img_node, lbl.color);
+            set_width(&mut node, Val::Px(sw));
+            set_height(&mut node, Val::Px(sh));
+            set_margin(
+                &mut node,
+                UiRect {
+                    left: Val::Px(-sw * 0.5),
+                    top: quantise_px(lbl.y_offset_px),
+                    ..default()
+                },
+            );
+            set_display(&mut node, Display::Flex);
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
     for (HudWorldLabelText(idx), mut text, mut color, mut font, mut node) in &mut wl_txt_q {
@@ -3423,12 +3516,16 @@ fn sync_retail_bitmap_hud_system(
             && !font_ready
             && let Some(lbl) = world_labels.labels.get(*idx)
         {
-            text.0 = sanitize_hud_ascii(&lbl.text);
-            color.0 = lbl.color;
-            font.font_size = FontSize::Px(lbl.font_size);
-            node.display = Display::Flex;
+            let sanitized = sanitize_hud_ascii(&lbl.text);
+            set_text(&mut text, &sanitized);
+            color.set_if_neq(TextColor(lbl.color));
+            let fs = FontSize::Px(lbl.font_size);
+            if font.font_size != fs {
+                font.font_size = fs;
+            }
+            set_display(&mut node, Display::Flex);
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
 }
@@ -3463,9 +3560,7 @@ fn sync_lens_flare_ghosts_system(
             .is_none_or(|s| s.visible && !s.show_scoreboard);
     let Some(ghost_img) = art.lens_flare_ghost.as_ref() else {
         for (_, _, mut node) in &mut ghosts {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
+            set_display(&mut node, Display::None);
         }
         return;
     };
@@ -3477,45 +3572,45 @@ fn sync_lens_flare_ghosts_system(
 
     for (LensFlareGhostSprite(idx), mut img, mut node) in &mut ghosts {
         let Some(sun_pos) = sun else {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
+            set_display(&mut node, Display::None);
             continue;
         };
         let Some(([gx, gy], size_px, [r, g, b])) =
             retail_lens_flare_ghost_rect(*idx, sun_pos, min_dim)
         else {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
+            set_display(&mut node, Display::None);
             continue;
         };
         if !(-0.15..=1.15).contains(&gx) || !(-0.15..=1.15).contains(&gy) {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
+            set_display(&mut node, Display::None);
             continue;
         }
-        if img.image != *ghost_img {
-            img.image = ghost_img.clone();
-        }
+        set_image_handle(&mut img, ghost_img);
         let alpha = (active_intensity * 0.42).clamp(0.0, 0.55);
-        img.color = Color::srgba(
-            (r * tint_mul[0]).clamp(0.0, 1.0),
-            (g * tint_mul[1]).clamp(0.0, 1.0),
-            (b * tint_mul[2]).clamp(0.0, 1.0),
-            alpha,
+        set_image_color(
+            &mut img,
+            Color::srgba(
+                (r * tint_mul[0]).clamp(0.0, 1.0),
+                (g * tint_mul[1]).clamp(0.0, 1.0),
+                (b * tint_mul[2]).clamp(0.0, 1.0),
+                alpha,
+            ),
         );
-        node.left = Val::Percent(gx * 100.0);
-        node.top = Val::Percent(gy * 100.0);
-        node.width = Val::Px(size_px);
-        node.height = Val::Px(size_px);
-        node.margin = UiRect {
-            left: Val::Px(-size_px * 0.5),
-            top: Val::Px(-size_px * 0.5),
-            ..default()
-        };
-        node.display = Display::Flex;
+        set_left(&mut node, quantise_pct(gx * 100.0));
+        set_top(&mut node, quantise_pct(gy * 100.0));
+        let sz = quantise_px(size_px);
+        let half = quantise_px(-size_px * 0.5);
+        set_width(&mut node, sz);
+        set_height(&mut node, sz);
+        set_margin(
+            &mut node,
+            UiRect {
+                left: half,
+                top: half,
+                ..default()
+            },
+        );
+        set_display(&mut node, Display::Flex);
     }
 }
 
@@ -3967,17 +4062,17 @@ fn update_driving_hud_panels_and_bars(
 ) {
     let Some(state) = state else {
         if let Ok(mut vis) = root_q.single_mut() {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
         }
         return;
     };
 
     if let Ok(mut vis) = root_q.single_mut() {
-        *vis = if state.visible {
+        vis.set_if_neq(if state.visible {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
 
     let snap = &state.snapshot;
@@ -4002,40 +4097,55 @@ fn update_driving_hud_panels_and_bars(
         && (!snap.skidding || !hud_opts.show_helper_banners);
 
     if let Ok(mut snode) = score_panel_q.single_mut() {
-        snode.display = if state.show_scoreboard {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display(
+            &mut snode,
+            if state.show_scoreboard {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut mnode) = map_panel_q.single_mut() {
-        mnode.display = if state.show_wireframe_map {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display(
+            &mut mnode,
+            if state.show_wireframe_map {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut tnode) = timer_badge_q.single_mut() {
-        tnode.display = if timer_badge_text.is_some() {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display(
+            &mut tnode,
+            if timer_badge_text.is_some() {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut rnode) = rpm_caption_box_q.single_mut() {
-        rnode.display = if show_rpm_bitmap {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display(
+            &mut rnode,
+            if show_rpm_bitmap {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
     if let Ok(mut onode) = overhead_q.single_mut() {
         if let Some([sx, sy]) = state.target_screen_norm {
-            onode.display = Display::Flex;
-            onode.left = Val::Percent((sx * 100.0).clamp(4.0, 96.0));
-            onode.top = Val::Percent(((sy * 100.0) - 5.0).clamp(4.0, 86.0));
+            set_display(&mut onode, Display::Flex);
+            set_left(&mut onode, quantise_pct((sx * 100.0).clamp(4.0, 96.0)));
+            set_top(
+                &mut onode,
+                quantise_pct(((sy * 100.0) - 5.0).clamp(4.0, 86.0)),
+            );
         } else {
-            onode.display = Display::None;
+            set_display(&mut onode, Display::None);
         }
     }
     if let Ok(mut lnode) = lock_box_q.single_mut() {
@@ -4058,31 +4168,37 @@ fn update_driving_hud_panels_and_bars(
                 (64.0, 44.0)
             };
             let [sx, sy] = state.target_screen_norm.unwrap_or([0.5, 0.5]);
-            lnode.display = Display::Flex;
-            lnode.left = Val::Percent((sx * 100.0).clamp(4.0, 96.0));
-            lnode.top = Val::Percent((sy * 100.0).clamp(4.0, 96.0));
-            lnode.width = Val::Px(box_w);
-            lnode.height = Val::Px(box_h);
-            lnode.margin = UiRect {
-                left: Val::Px(-box_w * 0.5),
-                top: Val::Px(-box_h * 0.5),
-                ..default()
-            };
+            set_display(&mut lnode, Display::Flex);
+            set_left(&mut lnode, quantise_pct((sx * 100.0).clamp(4.0, 96.0)));
+            set_top(&mut lnode, quantise_pct((sy * 100.0).clamp(4.0, 96.0)));
+            set_width(&mut lnode, quantise_px(box_w));
+            set_height(&mut lnode, quantise_px(box_h));
+            set_margin(
+                &mut lnode,
+                UiRect {
+                    left: quantise_px(-box_w * 0.5),
+                    top: quantise_px(-box_h * 0.5),
+                    ..default()
+                },
+            );
         } else {
-            lnode.display = Display::None;
+            set_display(&mut lnode, Display::None);
         }
     }
 
     for (row, mut node) in &mut wpn_row_q {
         let idx = row.0;
         // Retail NH6 (`0x101552ec`): hide vehicle weapon panel completely while on foot.
-        node.display = if snap.control_mode == ControlMode::OnFoot {
-            Display::None
-        } else if idx < snap.weapons.len() {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display(
+            &mut node,
+            if snap.control_mode == ControlMode::OnFoot {
+                Display::None
+            } else if idx < snap.weapons.len() {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
         // Retail DLL 0x10155900..0x10155dc0 (H7): horizontal bar between front/turret and rear/dropper weapons.
         let show_divider = snap.control_mode != ControlMode::OnFoot
             && idx > 0
@@ -4092,11 +4208,11 @@ fn update_driving_hud_panels_and_bars(
                 .get(idx - 1)
                 .is_some_and(|prev| !is_rear_or_dropper_weapon(prev));
         if show_divider {
-            node.border = UiRect::top(Val::Px(3.0));
-            node.padding = UiRect::top(Val::Px(3.0));
+            set_border(&mut node, UiRect::top(Val::Px(3.0)));
+            set_padding(&mut node, UiRect::top(Val::Px(3.0)));
         } else {
-            node.border = UiRect::ZERO;
-            node.padding = UiRect::ZERO;
+            set_border(&mut node, UiRect::ZERO);
+            set_padding(&mut node, UiRect::ZERO);
         }
     }
 
@@ -4120,24 +4236,25 @@ fn update_driving_hud_panels_and_bars(
             Color::NONE
         };
         if let Some(h) = &art.weapon_select {
-            if img.image != *h {
-                img.image = h.clone();
-            }
-            img.color = tint;
-            *bg = BackgroundColor(Color::NONE);
+            set_image_handle(&mut img, h);
+            set_image_color(&mut img, tint);
+            bg.set_if_neq(BackgroundColor(Color::NONE));
         } else {
-            img.color = Color::NONE;
-            *bg = BackgroundColor(tint);
+            set_image_color(&mut img, Color::NONE);
+            bg.set_if_neq(BackgroundColor(tint));
         }
     }
 
     for (row, mut node) in &mut spec_row_q {
         let idx = row.0;
-        node.display = if snap.control_mode != ControlMode::OnFoot && idx < snap.specials.len() {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        set_display(
+            &mut node,
+            if snap.control_mode != ControlMode::OnFoot && idx < snap.specials.len() {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
     }
 
     for (dot, mut img, mut bg) in &mut spec_dot_q {
@@ -4148,14 +4265,12 @@ fn update_driving_hud_panels_and_bars(
             Color::srgba(0.55, 0.48, 0.12, 0.28)
         };
         if let Some(h) = &art.weapon_select {
-            if img.image != *h {
-                img.image = h.clone();
-            }
-            img.color = tint;
-            *bg = BackgroundColor(Color::NONE);
+            set_image_handle(&mut img, h);
+            set_image_color(&mut img, tint);
+            bg.set_if_neq(BackgroundColor(Color::NONE));
         } else {
-            img.color = Color::NONE;
-            *bg = BackgroundColor(tint);
+            set_image_color(&mut img, Color::NONE);
+            bg.set_if_neq(BackgroundColor(tint));
         }
     }
 
@@ -4193,7 +4308,7 @@ fn update_driving_hud_panels_and_bars(
                         .cloned()
                         .unwrap_or_default()
                 };
-                **text = sanitize_hud_ascii(&top_feed);
+                set_text(&mut text, &sanitize_hud_ascii(&top_feed));
             }
             HudTextRole::ModeSub => {
                 let mut line = if snap.game_mode == GameMode::Race {
@@ -4244,35 +4359,40 @@ fn update_driving_hud_panels_and_bars(
                         line.push_str("[MUTED]");
                     }
                 }
-                **text = sanitize_hud_ascii(&line);
+                set_text(&mut text, &sanitize_hud_ascii(&line));
             }
             HudTextRole::TimerBadge => {
-                **text = timer_badge_text
+                let badge = timer_badge_text
                     .as_deref()
                     .map(|t| format!("TIME {t}"))
                     .unwrap_or_default();
-                if let Some(secs) = timer_badge_text
+                set_text(&mut text, &badge);
+                let color = if let Some(secs) = timer_badge_text
                     .as_deref()
                     .and_then(|t| t.strip_suffix('s'))
                     .and_then(|n| n.parse::<f32>().ok())
                 {
-                    text_color.0 = hot_potato_timer_color(secs, time.elapsed_secs());
+                    hot_potato_timer_color(secs, time.elapsed_secs())
                 } else {
-                    text_color.0 = Color::srgb(1.0, 0.90, 0.28);
-                }
+                    Color::srgb(1.0, 0.90, 0.28)
+                };
+                text_color.set_if_neq(TextColor(color));
             }
             HudTextRole::RpmCaption => {
-                text_node.display = if show_rpm_bitmap || snap.control_mode == ControlMode::OnFoot {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
-                // Retail H8: Classic mode shows only "RPM x100" (no ENG OFF / CRANK / START).
-                **text = if show_crank_status {
-                    if snap.engine_running {
-                        "START".to_string()
+                set_display(
+                    &mut text_node,
+                    if show_rpm_bitmap || snap.control_mode == ControlMode::OnFoot {
+                        Display::None
                     } else {
-                        "CRANK".to_string()
+                        Display::Flex
+                    },
+                );
+                // Retail H8: Classic mode shows only "RPM x100" (no ENG OFF / CRANK / START).
+                let caption = if show_crank_status {
+                    if snap.engine_running {
+                        "START"
+                    } else {
+                        "CRANK"
                     }
                 } else if hud_opts.show_helper_banners
                     && !snap.engine_running
@@ -4280,81 +4400,92 @@ fn update_driving_hud_panels_and_bars(
                     && !snap.respawn_pending
                     && snap.control_mode != ControlMode::OnFoot
                 {
-                    "ENG\nOFF".to_string()
+                    "ENG\nOFF"
                 } else {
-                    "RPM\nx100".to_string()
+                    "RPM\nx100"
                 };
+                set_text(&mut text, caption);
             }
             HudTextRole::GearGlyph => {
                 // H8: retail 1999 tach shows only caption, arc, and two digits (0x10152410..0x10152e63).
                 // Extra gear glyph is hidden in Classic 1999 mode unless HUD Helper Text is enabled.
-                text_node.display =
+                set_display(
+                    &mut text_node,
                     if hud_opts.show_helper_banners && snap.control_mode != ControlMode::OnFoot {
                         Display::Flex
                     } else {
                         Display::None
-                    };
-                **text = format_gear_glyph(snap.gear).to_string();
+                    },
+                );
+                set_text(&mut text, format_gear_glyph(snap.gear));
             }
             HudTextRole::SpeedCaption => {
-                text_node.display = if show_mph_bitmap || snap.control_mode == ControlMode::OnFoot {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(
+                    &mut text_node,
+                    if show_mph_bitmap || snap.control_mode == ControlMode::OnFoot {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    },
+                );
                 // Retail H8: Classic mode shows only "MPH" (no "SKID" replacement).
-                **text = if hud_opts.show_helper_banners && snap.skidding {
-                    "SKID".to_string()
-                } else {
-                    "MPH".to_string()
-                };
+                set_text(
+                    &mut text,
+                    if hud_opts.show_helper_banners && snap.skidding {
+                        "SKID"
+                    } else {
+                        "MPH"
+                    },
+                );
             }
             HudTextRole::WeaponLabel(idx) => {
                 if snap.control_mode == ControlMode::OnFoot {
-                    text_node.display = Display::None;
-                    **text = String::new();
+                    set_display(&mut text_node, Display::None);
+                    set_text(&mut text, "");
                 } else if let Some(slot) = snap.weapons.get(idx) {
                     // H2: retail 2D weapon rows show icons only (no truncated prose names) when icons exist
                     if !art.weapon_icons.is_empty() {
-                        text_node.display = Display::None;
-                        **text = String::new();
+                        set_display(&mut text_node, Display::None);
+                        set_text(&mut text, "");
                     } else {
-                        text_node.display = Display::Flex;
-                        **text = truncate(&slot.display_name, 10);
+                        set_display(&mut text_node, Display::Flex);
+                        let label = truncate(&slot.display_name, 10);
+                        set_text(&mut text, &label);
                     }
                 } else {
-                    text_node.display = Display::None;
-                    **text = String::new();
+                    set_display(&mut text_node, Display::None);
+                    set_text(&mut text, "");
                 }
             }
             HudTextRole::WeaponAmmoCount(_idx) => {
                 // Retail DLL 0x101552c0..0x10156aa7 (H2): weapon ammo is a plain shrinking green
                 // bar box with no numeric digits printed over it (matching og_00/04/08/25.jpg).
-                text_node.display = Display::None;
-                **text = String::new();
+                set_display(&mut text_node, Display::None);
+                set_text(&mut text, "");
             }
             HudTextRole::SpecialLabel(idx) => {
                 if let Some(slot) = snap.specials.get(idx) {
                     if !art.special_icons.is_empty() {
-                        text_node.display = Display::None;
-                        **text = String::new();
+                        set_display(&mut text_node, Display::None);
+                        set_text(&mut text, "");
                     } else {
-                        text_node.display = Display::Flex;
-                        **text = truncate(&slot.display_name, 8);
+                        set_display(&mut text_node, Display::Flex);
+                        let label = truncate(&slot.display_name, 8);
+                        set_text(&mut text, &label);
                     }
                 } else {
-                    text_node.display = Display::None;
-                    **text = String::new();
+                    set_display(&mut text_node, Display::None);
+                    set_text(&mut text, "");
                 }
             }
             HudTextRole::SpecialAmmoCount(_idx) => {
                 // Retail DLL 0x101552c0..0x10156aa7 (H2): specials use shrinking green bars only.
-                text_node.display = Display::None;
-                **text = String::new();
+                set_display(&mut text_node, Display::None);
+                set_text(&mut text, "");
             }
             HudTextRole::ReticleStatus => {
                 // Retail H3: suppress non-retail respawn/lock helper captions in Classic mode.
-                **text = if !hud_opts.show_helper_banners {
+                let status = if !hud_opts.show_helper_banners {
                     String::new()
                 } else if snap.respawn_pending {
                     "RESPAWNING...".to_string()
@@ -4371,6 +4502,7 @@ fn update_driving_hud_panels_and_bars(
                 } else {
                     String::new()
                 };
+                set_text(&mut text, &status);
             }
             HudTextRole::PromptBanner => {
                 let prompt = if hud_opts.show_helper_banners {
@@ -4380,15 +4512,17 @@ fn update_driving_hud_panels_and_bars(
                 } else {
                     state.mission_notification.as_deref()
                 };
-                **text = prompt.map(sanitize_hud_ascii).unwrap_or_default();
+                let sanitized = prompt.map(sanitize_hud_ascii).unwrap_or_default();
+                set_text(&mut text, &sanitized);
             }
             HudTextRole::ScoreboardBody => {
                 if state.show_scoreboard {
-                    **text = sanitize_hud_ascii(&format_scoreboard_with_helpers(
+                    let body = sanitize_hud_ascii(&format_scoreboard_with_helpers(
                         snap,
                         &state.mp_status,
                         hud_opts.show_helper_banners,
                     ));
+                    set_text(&mut text, &body);
                 }
             }
         }
@@ -4412,20 +4546,29 @@ fn update_driving_hud_panels_and_bars(
         match *role {
             HudBarRole::TachArcClip => {
                 let frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
-                node.width = Val::Percent(frac * 100.0);
+                set_width(&mut node, quantise_pct(frac * 100.0));
             }
             HudBarRole::SpeedArcClip => {
                 let frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
-                node.width = Val::Percent(frac * 100.0);
+                set_width(&mut node, quantise_pct(frac * 100.0));
             }
             HudBarRole::RedStubCondFill => {
-                node.width = Val::Percent(if snap.destroyed { 0.0 } else { red_stub_pct });
+                set_width(
+                    &mut node,
+                    quantise_pct(if snap.destroyed { 0.0 } else { red_stub_pct }),
+                );
             }
             HudBarRole::InternalCondFill => {
-                node.width = Val::Percent(snap.internal_frac.clamp(0.0, 1.0) * int_max_pct);
+                set_width(
+                    &mut node,
+                    quantise_pct(snap.internal_frac.clamp(0.0, 1.0) * int_max_pct),
+                );
             }
             HudBarRole::ArmorCondFill => {
-                node.width = Val::Percent(snap.armor_frac.clamp(0.0, 1.0) * arm_max_pct);
+                set_width(
+                    &mut node,
+                    quantise_pct(snap.armor_frac.clamp(0.0, 1.0) * arm_max_pct),
+                );
             }
             HudBarRole::WeaponAmmo(idx) => {
                 // Retail NH2 (`0x10156a24..0x10156a44`): bottom-anchored vertical bar shrinking downward.
@@ -4443,14 +4586,14 @@ fn update_driving_hud_panels_and_bars(
                         })
                         .unwrap_or(0.0)
                 };
-                node.width = Val::Percent(100.0);
-                node.height = Val::Percent(frac * 100.0);
+                set_width(&mut node, Val::Percent(100.0));
+                set_height(&mut node, quantise_pct(frac * 100.0));
             }
             HudBarRole::WeaponReload(idx) => {
                 // Retail NH3 (`0x10155fd9..0x101561ee`): Classic mode shows cooldown recharge directly
                 // on the weapon icon tint rather than an invented yellow bar underneath.
                 if !hud_opts.show_helper_banners {
-                    node.width = Val::Percent(0.0);
+                    set_width(&mut node, Val::Percent(0.0));
                     continue;
                 }
                 let frac = snap
@@ -4476,7 +4619,7 @@ fn update_driving_hud_panels_and_bars(
                         }
                     })
                     .unwrap_or(0.0);
-                node.width = Val::Percent(frac * 100.0);
+                set_width(&mut node, quantise_pct(frac * 100.0));
             }
             HudBarRole::WeaponChargeClip(idx) => {
                 // Retail NH3 (`0x10155fd9..0x101561ee`): horizontal left-to-right charge wipe.
@@ -4496,7 +4639,7 @@ fn update_driving_hud_panels_and_bars(
                         })
                     })
                     .unwrap_or(0.0);
-                node.width = Val::Percent(frac.clamp(0.0, 1.0) * 100.0);
+                set_width(&mut node, quantise_pct(frac.clamp(0.0, 1.0) * 100.0));
             }
             HudBarRole::SpecialChargeClip(idx) => {
                 let frac = snap
@@ -4515,7 +4658,7 @@ fn update_driving_hud_panels_and_bars(
                         })
                     })
                     .unwrap_or(0.0);
-                node.width = Val::Percent(frac.clamp(0.0, 1.0) * 100.0);
+                set_width(&mut node, quantise_pct(frac.clamp(0.0, 1.0) * 100.0));
             }
             HudBarRole::SpecialAmmo(idx) => {
                 // Retail NH2 (`0x10156a24..0x10156a44`): bottom-anchored vertical bar shrinking downward.
@@ -4533,14 +4676,20 @@ fn update_driving_hud_panels_and_bars(
                         })
                         .unwrap_or(0.0)
                 };
-                node.width = Val::Percent(100.0);
-                node.height = Val::Percent(frac * 100.0);
+                set_width(&mut node, Val::Percent(100.0));
+                set_height(&mut node, quantise_pct(frac * 100.0));
             }
             HudBarRole::TargetInternalBar => {
-                node.width = Val::Percent(state.target_internal_frac.clamp(0.0, 1.0) * 30.0);
+                set_width(
+                    &mut node,
+                    quantise_pct(state.target_internal_frac.clamp(0.0, 1.0) * 30.0),
+                );
             }
             HudBarRole::TargetArmorBar => {
-                node.width = Val::Percent(state.target_armor_frac.clamp(0.0, 1.0) * 70.0);
+                set_width(
+                    &mut node,
+                    quantise_pct(state.target_armor_frac.clamp(0.0, 1.0) * 70.0),
+                );
             }
         }
     }
@@ -4583,10 +4732,12 @@ fn update_driving_hud_images_and_radar(
     let snap = &state.snapshot;
     let t_now = time.elapsed_secs();
     // Retail NH4 (`0x10152758`): gauge & radar power fade follows engine on/off state.
-    let fade_alpha = cam_fade.advance_engine(
-        snap.engine_running && snap.control_mode != ControlMode::OnFoot,
-        time.delta_secs(),
-    );
+    let engine_on = snap.engine_running && snap.control_mode != ControlMode::OnFoot;
+    let fade_alpha = if cam_fade.last_engine_on == Some(engine_on) && cam_fade.elapsed >= 2.0 {
+        cam_fade.alpha()
+    } else {
+        cam_fade.advance_engine(engine_on, time.delta_secs())
+    };
     let tach_frac = (snap.rpm / 6000.0).clamp(0.0, 1.0);
     let speed_frac = (snap.speed_mph / 120.0).clamp(0.0, 1.0);
 
@@ -4629,74 +4780,91 @@ fn update_driving_hud_images_and_radar(
         match *role {
             HudImageRole::RadarRing => {
                 if let Some(h) = &art.radar_ring {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
                 // Retail NH6 (`0x1014e34d`) & NH4 (`0x1014e3d1`): hide radar on foot; grey when engine off.
-                node.display = if snap.control_mode == ControlMode::OnFoot {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
-                img_node.color = if snap.engine_running {
-                    Color::WHITE
-                } else {
-                    Color::srgba(0.502, 0.502, 0.502, 0.72)
-                };
+                set_display(
+                    &mut node,
+                    if snap.control_mode == ControlMode::OnFoot {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    },
+                );
+                set_image_color(
+                    &mut img_node,
+                    if snap.engine_running {
+                        Color::WHITE
+                    } else {
+                        Color::srgba(0.502, 0.502, 0.502, 0.72)
+                    },
+                );
             }
             HudImageRole::RadarSweep => {
                 if let Some(h) = &art.radar_sweep {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                node.display = if snap.control_mode == ControlMode::OnFoot || !snap.engine_running {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
-                if let Some(mut tf) = maybe_tf {
+                let sweep_display =
+                    if snap.control_mode == ControlMode::OnFoot || !snap.engine_running {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    };
+                set_display(&mut node, sweep_display);
+                if sweep_display != Display::None
+                    && let Some(mut tf) = maybe_tf
+                {
                     // H1 (DLL PHYSICS_RE.md §11.2): retail radar sweep is 5.0 s/rev (TAU / 5 rad/s)
-                    tf.rotation = Rot2::radians(
+                    let rot = Rot2::radians(
                         (t_now * (std::f32::consts::TAU / 5.0)) % std::f32::consts::TAU,
                     );
+                    set_ui_rotation(&mut tf, rot);
                 }
             }
             HudImageRole::RadarPlayerBlip => {
                 // Retail NH9 (`0x10149b82`): player arrow belongs ONLY on the [M] full map, not circular radar.
-                node.display = Display::None;
+                set_display(&mut node, Display::None);
             }
             HudImageRole::MapOverlayBg => {
                 if let Some(h) = &art.radar_map {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
             }
             HudImageRole::MapPlayerBlip => {
                 if let Some(h) = &art.user_blip {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
                 if let Some([u, v]) = snap.player_radar_uv {
                     let (cx, cy, _) = map_overlay_blip_pos(u, v);
-                    node.left = Val::Px(cx - 6.0);
-                    node.top = Val::Px(cy - 6.0);
+                    set_left(&mut node, quantise_px(cx - 6.0));
+                    set_top(&mut node, quantise_px(cy - 6.0));
                 }
             }
             HudImageRole::Reticle => {
                 if let Some(h) = &art.reticle {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                node.display = if should_show_reticle(state.cam_mode, state.look_yaw_offset, snap) {
-                    Display::Flex
-                } else {
-                    Display::None
-                };
+                set_display(
+                    &mut node,
+                    if should_show_reticle(state.cam_mode, state.look_yaw_offset, snap) {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                );
                 // Retail NH13: plain white reticle (no cream tint or red lock pulse).
-                img_node.color = Color::srgba(1.0, 1.0, 1.0, 0.85);
+                set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.85));
             }
             HudImageRole::LockCorner(idx) => {
                 // Retail DLL 0x10153650: 4 rotated red L-brackets from t_rect3.tga (not lockgraf.tga full squares)
                 if let Some(h) = art.target_rect.as_ref().or(art.lock_graf.as_ref()) {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
                 if let Some(mut tf) = maybe_tf {
-                    tf.rotation = Rot2::radians(idx as f32 * std::f32::consts::FRAC_PI_2);
+                    set_ui_rotation(
+                        &mut tf,
+                        Rot2::radians(idx as f32 * std::f32::consts::FRAC_PI_2),
+                    );
                 }
                 // P2-5: scale corners proportionally so minimum-size target boxes never overlap into an "H".
                 let (box_w, box_h) =
@@ -4713,47 +4881,53 @@ fn update_driving_hud_images_and_radar(
                     } else {
                         (64.0, 44.0)
                     };
-                let c = (box_w.min(box_h) * 0.40).clamp(8.0, 22.0);
-                node.width = Val::Px(c);
-                node.height = Val::Px(c);
-                img_node.color = if snap.lock_state.locked {
-                    if snap.lock_state.shielded {
-                        Color::srgba(1.0, 0.90, 0.14, 0.95)
+                let c = quantise_px((box_w.min(box_h) * 0.40).clamp(8.0, 22.0));
+                set_width(&mut node, c);
+                set_height(&mut node, c);
+                set_image_color(
+                    &mut img_node,
+                    if snap.lock_state.locked {
+                        if snap.lock_state.shielded {
+                            Color::srgba(1.0, 0.90, 0.14, 0.95)
+                        } else {
+                            Color::srgba(0.18, 1.0, 0.24, 0.96)
+                        }
+                    } else if snap.lock_state.lock_progress > 0.01 {
+                        Color::srgba(1.0, 0.92, 0.16, 0.92)
                     } else {
-                        Color::srgba(0.18, 1.0, 0.24, 0.96)
-                    }
-                } else if snap.lock_state.lock_progress > 0.01 {
-                    Color::srgba(1.0, 0.92, 0.16, 0.92)
-                } else {
-                    Color::srgba(1.0, 0.22, 0.16, 0.88)
-                };
+                        Color::srgba(1.0, 0.22, 0.16, 0.88)
+                    },
+                );
             }
             HudImageRole::TachDialBackdrop | HudImageRole::SpeedDialBackdrop => {
                 // H9 (og_08.jpg / og_45.jpg): retail gauge arcs hide unlit segments instead of
                 // drawing a permanent dark silhouette underneath the lit arc.
-                node.display = Display::None;
+                set_display(&mut node, Display::None);
             }
             HudImageRole::TachDial => {
                 if let Some(h) = &art.gauge_dial {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                img_node.color = retail_gauge_arc_color(tach_frac, fade_alpha);
+                set_image_color(&mut img_node, retail_gauge_arc_color(tach_frac, fade_alpha));
             }
             HudImageRole::SpeedDial => {
                 if let Some(h) = &art.gauge_dial {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                img_node.color = retail_gauge_arc_color(speed_frac, fade_alpha);
+                set_image_color(
+                    &mut img_node,
+                    retail_gauge_arc_color(speed_frac, fade_alpha),
+                );
             }
             HudImageRole::RpmCaptionSprite => {
                 if let Some(h) = &art.rpm_caption
                     && !show_crank_status
                     && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::X100CaptionSprite => {
@@ -4761,197 +4935,224 @@ fn update_driving_hud_images_and_radar(
                     && !show_crank_status
                     && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::MphCaptionSprite => {
                 if let Some(h) = &art.mph_caption
                     && !snap.skidding
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::PaintSplatter => {
                 let alpha = paint_splatter_alpha(snap.threats.paint_blind_timer);
                 if alpha > 0.0 {
-                    node.display = Display::Flex;
+                    set_display(&mut node, Display::Flex);
                     if let Some(h) = &art.paint_splat {
-                        img_node.image = h.clone();
-                        img_node.color = Color::srgba(1.0, 1.0, 1.0, alpha);
+                        set_image_handle(&mut img_node, h);
+                        set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, alpha));
                     } else {
-                        img_node.color = Color::srgba(0.95, 0.16, 0.62, alpha * 0.65);
+                        set_image_color(
+                            &mut img_node,
+                            Color::srgba(0.95, 0.16, 0.62, alpha * 0.65),
+                        );
                     }
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::LifeBarInternal | HudImageRole::LifeBarArmor => {
                 if let Some(h) = &art.life_bar {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
             }
             HudImageRole::TargetBracket => {
                 if let Some(h) = &art.target_rect {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
             }
             HudImageRole::TargetShield => {
                 if let Some(h) = &art.target_shield {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                     // Exact DLL 0x10154251: show struck-through targshld.tga only when locked onto a shielded target
-                    node.display = if snap.lock_state.locked && snap.lock_state.shielded {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    };
+                    set_display(
+                        &mut node,
+                        if snap.lock_state.locked && snap.lock_state.shielded {
+                            Display::Flex
+                        } else {
+                            Display::None
+                        },
+                    );
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::TargetEdgeArrow => {
                 if let Some(h) = &art.target_arrow {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
                 if let Some([dx, dy]) = state.target_offscreen_dir {
                     // Retail DLL 0x10153dc1..0x10154224:
                     // Clamp strictly to the left (`x = 0..20`) or right (`x = W-27..W-7`) viewport
                     // border, untinted (`0xffffffff`), with `t_arrow.tga` (pointing up in texture
                     // space) rotated straight left (-90 deg) or straight right (+90 deg).
-                    node.display = Display::Flex;
-                    img_node.color = Color::WHITE;
+                    set_display(&mut node, Display::Flex);
+                    set_image_color(&mut img_node, Color::WHITE);
                     let on_left = dx < 0.0;
                     if on_left {
-                        node.left = Val::Px(0.0);
-                        node.right = Val::Auto;
+                        set_left(&mut node, Val::Px(0.0));
+                        set_right(&mut node, Val::Auto);
                     } else {
-                        node.left = Val::Auto;
-                        node.right = Val::Px(7.0);
+                        set_left(&mut node, Val::Auto);
+                        set_right(&mut node, Val::Px(7.0));
                     }
                     let edge_y = (50.0 + dy * 42.0).clamp(8.0, 86.0);
-                    node.top = Val::Percent(edge_y);
+                    set_top(&mut node, quantise_pct(edge_y));
                     if let Some(mut tf) = maybe_tf {
-                        tf.rotation = Rot2::radians(if on_left {
-                            -std::f32::consts::FRAC_PI_2
-                        } else {
-                            std::f32::consts::FRAC_PI_2
-                        });
+                        set_ui_rotation(
+                            &mut tf,
+                            Rot2::radians(if on_left {
+                                -std::f32::consts::FRAC_PI_2
+                            } else {
+                                std::f32::consts::FRAC_PI_2
+                            }),
+                        );
                     }
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::TachDigit(i) => {
                 let d = tach_digits[i.min(1)];
                 if let Some(h) = &art.digits[d] {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                node.display = if i == 0 && rpm_hundreds < 10 {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(
+                    &mut node,
+                    if i == 0 && rpm_hundreds < 10 {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    },
+                );
             }
             HudImageRole::SpeedDigit(i) => {
                 let d = speed_digits[i.min(2)];
                 if let Some(h) = &art.digits[d] {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                node.display = if (i == 0 && speed_int < 100) || (i == 1 && speed_int < 10) {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                set_display(
+                    &mut node,
+                    if (i == 0 && speed_int < 100) || (i == 1 && speed_int < 10) {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    },
+                );
             }
             HudImageRole::TroutBadge => {
                 if let Some(h) = &art.trout_icon {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
-                node.display = if snap.carrying_trout {
-                    Display::Flex
-                } else {
-                    Display::None
-                };
+                set_display(
+                    &mut node,
+                    if snap.carrying_trout {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                );
             }
             HudImageRole::InternalIcon(idx) => {
                 if let Some(h) = art.internal_icons.get(idx).and_then(|o| o.as_ref()) {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
                 let d = dmg[idx.min(3)];
                 // Retail NH8 (`0x10140f09..0x101412d8`): two-state red damage lamps (idle 0x66550000, lit 0xaaff0000).
-                img_node.color = if d > 0.12 {
-                    Color::srgba(1.0, 0.0, 0.0, 0.67)
-                } else {
-                    Color::srgba(0.333, 0.0, 0.0, 0.40)
-                };
+                set_image_color(
+                    &mut img_node,
+                    if d > 0.12 {
+                        Color::srgba(1.0, 0.0, 0.0, 0.67)
+                    } else {
+                        Color::srgba(0.333, 0.0, 0.0, 0.40)
+                    },
+                );
             }
             HudImageRole::WeaponIcon(idx) => {
                 if let Some(slot) = snap.weapons.get(idx)
                     && let Some(h) = art.weapon_icons.get(&retail_weapon_icon_slot(slot))
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                     let usable = snap
                         .weapon_states
                         .get(idx)
                         .map(|s| s.usable)
                         .unwrap_or(slot.ammo > 0 || slot.max_ammo == 0);
                     // Retail NH3 + NH11: dim base layer (`0x40ffffff`), grey when empty.
-                    img_node.color = if usable {
-                        Color::srgba(1.0, 1.0, 1.0, 0.25)
-                    } else {
-                        Color::srgba(0.45, 0.45, 0.45, 0.42)
-                    };
+                    set_image_color(
+                        &mut img_node,
+                        if usable {
+                            Color::srgba(1.0, 1.0, 1.0, 0.25)
+                        } else {
+                            Color::srgba(0.45, 0.45, 0.45, 0.42)
+                        },
+                    );
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::WeaponIconLit(idx) => {
                 if let Some(slot) = snap.weapons.get(idx)
                     && let Some(h) = art.weapon_icons.get(&retail_weapon_icon_slot(slot))
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                     // Retail NH3: bright charged portion (`0x90ffffff`) clipped left-to-right.
-                    img_node.color = Color::srgba(1.0, 1.0, 1.0, 0.90);
+                    set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.90));
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::SpecialIcon(idx) => {
                 if let Some(slot) = snap.specials.get(idx)
                     && let Some(h) = art.special_icons.get(&special_icon_key(slot.class))
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                     let usable = snap
                         .special_states
                         .get(idx)
                         .map(|s| s.usable)
                         .unwrap_or(slot.ammo > 0 || slot.max_ammo == 0);
-                    img_node.color = if usable {
-                        Color::srgba(1.0, 1.0, 1.0, 0.25)
-                    } else {
-                        Color::srgba(0.45, 0.45, 0.45, 0.42)
-                    };
+                    set_image_color(
+                        &mut img_node,
+                        if usable {
+                            Color::srgba(1.0, 1.0, 1.0, 0.25)
+                        } else {
+                            Color::srgba(0.45, 0.45, 0.45, 0.42)
+                        },
+                    );
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::SpecialIconLit(idx) => {
                 if let Some(slot) = snap.specials.get(idx)
                     && let Some(h) = art.special_icons.get(&special_icon_key(slot.class))
                 {
-                    img_node.image = h.clone();
-                    node.display = Display::Flex;
-                    img_node.color = Color::srgba(1.0, 1.0, 1.0, 0.90);
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
+                    set_image_color(&mut img_node, Color::srgba(1.0, 1.0, 1.0, 0.90));
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::ObjectiveCheck => {
@@ -4975,41 +5176,38 @@ fn update_driving_hud_images_and_radar(
                     art.obj_check_off.as_ref()
                 };
                 if scripted && let Some(h) = handle {
-                    if img_node.image != *h {
-                        img_node.image = h.clone();
-                    }
-                    node.display = Display::Flex;
+                    set_image_handle(&mut img_node, h);
+                    set_display(&mut node, Display::Flex);
                 } else {
-                    node.display = Display::None;
+                    set_display(&mut node, Display::None);
                 }
             }
             HudImageRole::MapFrameBg => {
                 // Retail DLL 0x10149b4d: textbg2.tga frames the [M] wireframe map panel.
-                if let Some(h) = &art.text_bg2
-                    && img_node.image != *h
-                {
-                    img_node.image = h.clone();
+                if let Some(h) = &art.text_bg2 {
+                    set_image_handle(&mut img_node, h);
                 }
             }
             HudImageRole::ScoreboardBg => {
                 // Retail DLL 0x1014801d / 0x10149b68: textbg.tga backs HUD text/scoreboard overlays.
-                if let Some(h) = &art.text_bg
-                    && img_node.image != *h
-                {
-                    img_node.image = h.clone();
+                if let Some(h) = &art.text_bg {
+                    set_image_handle(&mut img_node, h);
                 }
             }
             HudImageRole::ThreatIcon(idx) => {
                 if let Some(h) = art.threat_icons.get(idx).and_then(|o| o.as_ref()) {
-                    img_node.image = h.clone();
+                    set_image_handle(&mut img_node, h);
                 }
                 let active = threats[idx.min(3)];
                 // Retail NH8 (`0x10140f09..0x101412d8`): two-state yellow threat lamps (idle 0x66555500, lit 0xaaffff00).
-                img_node.color = if active {
-                    Color::srgba(1.0, 1.0, 0.0, 0.67)
-                } else {
-                    Color::srgba(0.333, 0.333, 0.0, 0.40)
-                };
+                set_image_color(
+                    &mut img_node,
+                    if active {
+                        Color::srgba(1.0, 1.0, 0.0, 0.67)
+                    } else {
+                        Color::srgba(0.333, 0.333, 0.0, 0.40)
+                    },
+                );
             }
         }
     }
@@ -5037,25 +5235,28 @@ fn update_driving_hud_images_and_radar(
                 px = px / dist * MAX_RADAR_RADIUS_PCT;
                 py = py / dist * MAX_RADAR_RADIUS_PCT;
             }
-            node.display = if is_blinking_obj && !blink_4hz_on {
-                Display::None
-            } else {
-                Display::Flex
-            };
+            set_display(
+                &mut node,
+                if is_blinking_obj && !blink_4hz_on {
+                    Display::None
+                } else {
+                    Display::Flex
+                },
+            );
             let sz_px = if blip.targeted { 8.0 } else { 4.0 };
             let half_pct = if blip.targeted { 2.8 } else { 1.6 };
-            node.width = Val::Px(sz_px);
-            node.height = Val::Px(sz_px);
-            node.left = Val::Percent(50.0 + px - half_pct);
-            node.top = Val::Percent(50.0 + py - half_pct);
-            *bg = blip_color(blip.kind);
-            *border = if blip.targeted {
+            set_width(&mut node, Val::Px(sz_px));
+            set_height(&mut node, Val::Px(sz_px));
+            set_left(&mut node, quantise_pct(50.0 + px - half_pct));
+            set_top(&mut node, quantise_pct(50.0 + py - half_pct));
+            bg.set_if_neq(blip_color(blip.kind));
+            border.set_if_neq(if blip.targeted {
                 BorderColor::all(Color::srgb(1.0, 0.96, 0.16))
             } else {
                 BorderColor::all(Color::NONE)
-            };
+            });
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
 
@@ -5064,14 +5265,14 @@ fn update_driving_hud_images_and_radar(
             && let Some([u, v]) = blip.map_uv
         {
             let (cx, cy, sz) = map_overlay_blip_pos(u, v);
-            node.display = Display::Flex;
-            node.width = Val::Px(sz);
-            node.height = Val::Px(sz);
-            node.left = Val::Px(cx - sz * 0.5);
-            node.top = Val::Px(cy - sz * 0.5);
-            *bg = blip_color(blip.kind);
+            set_display(&mut node, Display::Flex);
+            set_width(&mut node, quantise_px(sz));
+            set_height(&mut node, quantise_px(sz));
+            set_left(&mut node, quantise_px(cx - sz * 0.5));
+            set_top(&mut node, quantise_px(cy - sz * 0.5));
+            bg.set_if_neq(blip_color(blip.kind));
         } else {
-            node.display = Display::None;
+            set_display(&mut node, Display::None);
         }
     }
 }
@@ -6830,5 +7031,227 @@ mod tests {
             split_tabular_tail("   12        3      1      4    18"),
             vec!["12", "3", "1", "4", "18"]
         );
+    }
+
+    #[test]
+    fn driving_hud_skips_redundant_writes_when_snapshot_unchanged() {
+        #[derive(Resource, Default)]
+        struct HudDirtyCounts {
+            nodes: usize,
+            texts: usize,
+            text_colors: usize,
+            bg_colors: usize,
+            border_colors: usize,
+            image_nodes: usize,
+            visibilities: usize,
+        }
+
+        fn count_dirty_hud_components(
+            mut counts: ResMut<HudDirtyCounts>,
+            nodes: Query<(), Changed<Node>>,
+            texts: Query<(), Changed<Text>>,
+            text_colors: Query<(), Changed<TextColor>>,
+            bg_colors: Query<(), Changed<BackgroundColor>>,
+            border_colors: Query<(), Changed<BorderColor>>,
+            (image_nodes, visibilities): (
+                Query<(), Changed<ImageNode>>,
+                Query<(), Changed<Visibility>>,
+            ),
+        ) {
+            counts.nodes = nodes.iter().count();
+            counts.texts = texts.iter().count();
+            counts.text_colors = text_colors.iter().count();
+            counts.bg_colors = bg_colors.iter().count();
+            counts.border_colors = border_colors.iter().count();
+            counts.image_nodes = image_nodes.iter().count();
+            counts.visibilities = visibilities.iter().count();
+        }
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.add_plugins(DrivingHudPlugin);
+        app.init_resource::<HudDirtyCounts>();
+        app.add_systems(
+            PostUpdate,
+            count_dirty_hud_components
+                .after(update_driving_hud_panels_and_bars)
+                .after(update_driving_hud_images_and_radar)
+                .after(sync_retail_bitmap_hud_system)
+                .after(sync_lens_flare_ghosts_system)
+                .after(sync_cockpit_duplicate_visibility)
+                .after(sync_shield_hud_icons_system)
+                .after(sync_mirror_hud),
+        );
+
+        let mut snap = test_hud_snapshot();
+        snap.speed_mph = 72.0;
+        snap.rpm = 5400.0;
+        snap.armor_frac = 0.8;
+        snap.internal_frac = 0.9;
+        snap.max_armor = 100.0;
+        snap.max_internal = 80.0;
+        snap.equipped_shields = vec![(0, 0.5)];
+        snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            id: "glmg".to_string(),
+            display_name: "Light MG".to_string(),
+            mount: "Front".to_string(),
+            turreted: false,
+            yaw_rate: 1.0,
+            pitch_rate: 1.0,
+            turret_yaw: 0.0,
+            turret_pitch: 0.0,
+            class: WeaponClass::Slug,
+            ammo: 120,
+            max_ammo: 200,
+            bullet_velocity: 400.0,
+            max_range: 300.0,
+            fire_rate: 10.0,
+            damage: 50.0,
+            deviation: 0.01,
+            cooldown: 0.0,
+            recharge_accum: 0.0,
+            firing_sound: "wlmgun.wav".to_string(),
+        });
+        snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            id: "dmines".to_string(),
+            display_name: "Mines".to_string(),
+            mount: "Rear".to_string(),
+            turreted: false,
+            yaw_rate: 0.0,
+            pitch_rate: 0.0,
+            turret_yaw: 0.0,
+            turret_pitch: 0.0,
+            class: WeaponClass::DropperMine,
+            ammo: 4,
+            max_ammo: 5,
+            bullet_velocity: 0.0,
+            max_range: 0.0,
+            fire_rate: 1.0,
+            damage: 200.0,
+            deviation: 0.0,
+            cooldown: 0.0,
+            recharge_accum: 0.0,
+            firing_sound: "wmine.wav".to_string(),
+        });
+        snap.radar_blips.push(i82_sim::RadarBlip {
+            vehicle_id: 2,
+            rel_x: 0.35,
+            rel_z: -0.25,
+            map_uv: Some([0.4, 0.6]),
+            kind: RadarBlipKind::Enemy,
+            team: 2,
+            occupied: true,
+            targeted: true,
+        });
+        snap.feed.push("You tagged Groove Champion".to_string());
+
+        app.insert_resource(HudState {
+            snapshot: snap,
+            cam_mode: CameraMode::Chase,
+            look_yaw_offset: 0.0,
+            fog_1999: true,
+            muted: false,
+            visible: true,
+            show_scoreboard: false,
+            show_wireframe_map: false,
+            mp_status: "OFFLINE".to_string(),
+            target_screen_norm: Some([0.5, 0.4]),
+            target_offscreen_dir: None,
+            target_internal_frac: 0.75,
+            target_armor_frac: 0.5,
+            mission_beacon_dist_m: None,
+            mission_notification: None,
+            is_scripted_mission: false,
+        });
+
+        // First run spawns and populates the HUD.
+        app.update();
+        let initial = app.world().resource::<HudDirtyCounts>();
+        assert!(initial.nodes > 0 && initial.texts > 0);
+
+        // Second run with an unchanged snapshot must not dirty any HUD component.
+        app.update();
+        let steady = app.world().resource::<HudDirtyCounts>();
+        assert_eq!(steady.nodes, 0, "steady HUD frame dirtied Node components");
+        assert_eq!(steady.texts, 0, "steady HUD frame dirtied Text components");
+        assert_eq!(
+            steady.text_colors, 0,
+            "steady HUD frame dirtied TextColor components"
+        );
+        assert_eq!(
+            steady.bg_colors, 0,
+            "steady HUD frame dirtied BackgroundColor components"
+        );
+        assert_eq!(
+            steady.border_colors, 0,
+            "steady HUD frame dirtied BorderColor components"
+        );
+        assert_eq!(
+            steady.image_nodes, 0,
+            "steady HUD frame dirtied ImageNode components"
+        );
+        assert_eq!(
+            steady.visibilities, 0,
+            "steady HUD frame dirtied Visibility components"
+        );
+
+        // Sub-pixel float noise on continuous bars must stay quantised with zero Node churn.
+        {
+            let mut hs = app.world_mut().resource_mut::<HudState>();
+            hs.snapshot.speed_mph += 0.001;
+            hs.snapshot.rpm += 0.05;
+            hs.snapshot.armor_frac -= 1e-4;
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<HudDirtyCounts>().nodes,
+            0,
+            "sub-pixel float noise should be absorbed by bar quantisation"
+        );
+
+        // Meaningful changes to speed, armour, and feed must update their Node/Text components.
+        {
+            let mut hs = app.world_mut().resource_mut::<HudState>();
+            hs.snapshot.speed_mph = 96.0;
+            hs.snapshot.armor_frac = 0.5;
+            hs.snapshot
+                .feed
+                .push("You wrecked Groove Champion".to_string());
+        }
+        app.update();
+        let updated = app.world().resource::<HudDirtyCounts>();
+        assert!(
+            updated.nodes > 0,
+            "speed/armour update must dirty bar Nodes"
+        );
+        assert!(updated.texts > 0, "feed update must dirty FeedTop Text");
+
+        let mut speed_w = None;
+        let mut armor_w = None;
+        let mut bar_q = app.world_mut().query::<(&HudBarRole, &Node)>();
+        for (role, node) in bar_q.iter(app.world()) {
+            match *role {
+                HudBarRole::SpeedArcClip => speed_w = Some(node.width),
+                HudBarRole::ArmorCondFill => armor_w = Some(node.width),
+                _ => {}
+            }
+        }
+        assert_eq!(speed_w, Some(Val::Percent(80.0)));
+        assert_eq!(armor_w, Some(Val::Percent(25.0)));
+
+        let mut feed_top = None;
+        let mut text_q = app.world_mut().query::<(&HudTextRole, &Text)>();
+        for (role, text) in text_q.iter(app.world()) {
+            if matches!(*role, HudTextRole::FeedTop) {
+                feed_top = Some(text.0.clone());
+            }
+        }
+        assert_eq!(feed_top.as_deref(), Some("You wrecked Groove Champion"));
+
+        // Following unchanged frame settles back to zero dirty writes.
+        app.update();
+        let resettled = app.world().resource::<HudDirtyCounts>();
+        assert_eq!(resettled.nodes, 0);
+        assert_eq!(resettled.texts, 0);
     }
 }

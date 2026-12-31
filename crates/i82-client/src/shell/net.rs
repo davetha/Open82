@@ -142,6 +142,12 @@ impl ShellNetClient {
         }
     }
 
+    pub fn room_low_gravity(&self) -> bool {
+        self.room_restrict_flags
+            .iter()
+            .any(|f| f == crate::shell::state::LOW_GRAVITY_FLAG)
+    }
+
     pub fn is_host(&self) -> bool {
         self.local_peer_id.is_some() && self.local_peer_id == self.host_peer_id
     }

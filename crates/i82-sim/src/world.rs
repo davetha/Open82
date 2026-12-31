@@ -388,6 +388,19 @@ fn configured_gravity(vfs: &dyn VfsProvider) -> f32 {
     gravity
 }
 
+/// Lost Features low gravity: `Gravity_Scale 1.0`, half the stock 19.6.
+pub const LOW_GRAVITY: f32 = 9.8;
+
+impl SimWorld {
+    pub fn set_low_gravity(&mut self, on: bool) {
+        self.gravity = if on {
+            self.arena_gravity.min(LOW_GRAVITY)
+        } else {
+            self.arena_gravity
+        };
+    }
+}
+
 // State of the weather object, separate from terrain and tire materials.
 #[derive(Default, Clone)]
 pub(crate) struct WeatherState {
@@ -603,6 +616,8 @@ pub struct SimWorld {
     pub water_level: f32,
     /// Downward acceleration shared by rigid bodies and mortar shells.
     pub gravity: f32,
+    /// `gravity` as loaded, before the Lost Features low-gravity option.
+    arena_gravity: f32,
     /// Global particle setting (DLL 0x102edd18 + 0x188). Independent of wet physics.
     pub particle_detail: f32,
     pub weather: i82_formats::ascii::WeatherKind,
@@ -735,6 +750,86 @@ pub(crate) fn make_mesh_collider(
     })
 }
 
+// A pole is a zero-width segment at 0x101d3230; keep just enough width for a box.
+const POLE_HALF_WIDTH: f32 = 0.05;
+
+/// Retail `0x100b0857..0x100b0bf5`, for objects without `BSP_Collision`. Under
+/// `H_COLL`, `H_POL*` is a vertical pole spanning the model height, `H_BOX*` is a
+/// box, and other names are ignored (case matters). Without `H_COLL`, one box
+/// covers the whole LOD1 model.
+fn retail_collision_boxes(model: &SbxModel) -> Vec<(Vec3, Vec3)> {
+    let has_ancestor = |mut ni: usize, names: &[&str]| {
+        for _ in 0..=model.nodes.len() {
+            if names
+                .iter()
+                .any(|n| model.nodes[ni].name.eq_ignore_ascii_case(n))
+            {
+                return true;
+            }
+            match model.nodes[ni].parent {
+                Some(p) if p < model.nodes.len() && p != ni => ni = p,
+                _ => break,
+            }
+        }
+        false
+    };
+    let bounds = |keep: &dyn Fn(usize) -> bool| {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for (ni, node) in model.nodes.iter().enumerate() {
+            let Some(mesh) = node.mesh.as_ref().filter(|_| keep(ni)) else {
+                continue;
+            };
+            let mat = model.world_transform(ni);
+            for &v in &mesh.vertices {
+                let p = mat.transform_point3(Vec3::from_array(v));
+                if p.is_finite() {
+                    min = min.min(p);
+                    max = max.max(p);
+                }
+            }
+        }
+        (min.is_finite() && max.is_finite()).then_some((min, max))
+    };
+    let has_lod1 = model.find_node("H_LOD1").is_some();
+    let visible = bounds(&|ni| {
+        (!has_lod1 || has_ancestor(ni, &["H_LOD1"]))
+            && !has_ancestor(
+                ni,
+                &[
+                    "H_COLL", "H_HULK", "H_CHUNK", "H_DAMAGE", "H_ANIM", "H_VPIT", "H_LIGHTS",
+                    "H_LGTC",
+                ],
+            )
+    });
+    let as_box = |(min, max): (Vec3, Vec3)| ((min + max) * 0.5, (max - min) * 0.5);
+
+    let Some(coll) = model.find_node("H_COLL") else {
+        // Flat road decals have a zero-height box, which a car never touches.
+        let solid = visible.filter(|(min, max)| max.y - min.y >= 0.05);
+        return solid.map(as_box).into_iter().collect();
+    };
+    let mut out = Vec::new();
+    for (ni, node) in model.nodes.iter().enumerate() {
+        if node.parent != Some(coll) {
+            continue;
+        }
+        if node.name.starts_with("H_POL") {
+            if let Some((min, max)) = visible {
+                let at = model.world_transform(ni).transform_point3(Vec3::ZERO);
+                let (center, half) = as_box((at.with_y(at.y + min.y), at.with_y(at.y + max.y)));
+                out.push((
+                    center,
+                    half + Vec3::new(POLE_HALF_WIDTH, 0., POLE_HALF_WIDTH),
+                ));
+            }
+        } else if node.name.starts_with("H_BOX") {
+            out.extend(bounds(&|i| i == ni).map(as_box));
+        }
+    }
+    out
+}
+
 #[allow(clippy::type_complexity)]
 fn extract_mesh_tris_and_coll_boxes(
     model: &SbxModel,
@@ -751,8 +846,6 @@ fn extract_mesh_tris_and_coll_boxes(
     Vec<MeshTri>,
     Vec<MeshTri>,
 ) {
-    let mut coll_boxes: Vec<(Vec3, Vec3)> = Vec::new();
-    let mut lod1_boxes: Vec<(Vec3, Vec3)> = Vec::new();
     let mut camera_boxes: Vec<(Vec3, Vec3)> = Vec::new();
     let mut floor_tris: Vec<MeshTri> = Vec::new();
     let mut wall_tris: Vec<MeshTri> = Vec::new();
@@ -815,19 +908,13 @@ fn extract_mesh_tris_and_coll_boxes(
         let local_center = (min_pt + max_pt) * 0.5;
         let half_extents = span * 0.5;
 
-        if in_coll {
-            if span.y >= 0.45 && (span.x >= 0.7 || span.z >= 0.7) {
-                coll_boxes.push((local_center, half_extents.max(Vec3::splat(0.2))));
-            }
-            continue;
-        }
-        if skip_lod1 {
+        if in_coll || skip_lod1 {
             continue;
         }
 
-        if span.y >= 0.45 && min_pt.y < 2.6 && (span.x >= 0.9 || span.z >= 0.9) {
-            lod1_boxes.push((local_center, half_extents.max(Vec3::splat(0.2))));
-        } else if (span.x >= 1.2 && span.z >= 1.2) || (span.y >= 0.08 && span.x.max(span.z) >= 2.0)
+        let at_car_height = span.y >= 0.45 && min_pt.y < 2.6 && (span.x >= 0.9 || span.z >= 0.9);
+        if !at_car_height
+            && ((span.x >= 1.2 && span.z >= 1.2) || (span.y >= 0.08 && span.x.max(span.z) >= 2.0))
         {
             // Overhead canopies, porch awnings (e.g. a_vmbhm1.six cube1 at Y=2.62), and thin
             // flat eaves are excluded from ground-level vehicle boxes but must block camera rays.
@@ -887,13 +974,8 @@ fn extract_mesh_tris_and_coll_boxes(
         }
     }
 
-    let boxes = if !coll_boxes.is_empty() {
-        coll_boxes
-    } else {
-        lod1_boxes
-    };
     (
-        boxes,
+        retail_collision_boxes(model),
         camera_boxes,
         floor_tris,
         wall_tris,
@@ -1481,6 +1563,7 @@ impl SimWorld {
             surfaces,
             water_level: msa.water.level,
             gravity: configured_gravity(vfs),
+            arena_gravity: configured_gravity(vfs),
             particle_detail: 1.0,
             weather: msa.world.weather,
             music_track: msa.music_track,
@@ -3540,5 +3623,85 @@ fn wave225_collider_spatial_grid_matches_linear_scan_on_vegas() {
             w2.map(|(h, id)| (h.push_out.to_array().map(f32::to_bits), id)),
             "wall hit mismatch at {p:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod scenery_box_tests {
+    use super::*;
+    use i82_formats::sbx::{SbxMesh, SbxNode};
+
+    fn model(nodes: &[(&str, Option<usize>, &[[f32; 3]])]) -> SbxModel {
+        let node = |&(name, parent, verts): &(&str, Option<usize>, &[[f32; 3]])| SbxNode {
+            name: name.into(),
+            parent,
+            next_sibling: None,
+            first_child: None,
+            local_transform: Mat4::IDENTITY.to_cols_array_2d(),
+            mesh: (!verts.is_empty()).then(|| SbxMesh {
+                vertices: verts.to_vec(),
+                normals: vec![],
+                uvs: vec![],
+                vertex_colors: vec![],
+                faces: vec![],
+            }),
+            bsp: None,
+            animations: vec![],
+        };
+        SbxModel {
+            version: 0,
+            header_flags: 0,
+            materials: vec![],
+            nodes: nodes.iter().map(node).collect(),
+        }
+    }
+
+    const LAMP: &[[f32; 3]] = &[[-7.3, 14.8, 0.0], [0.2, 0.0, -0.2], [0.2, 15.3, 0.2]];
+
+    #[test]
+    fn collision_nodes_choose_pole_box_or_whole_model() {
+        let base = [("ROOT", None, &[][..]), ("H_LOD1", Some(0), LAMP)];
+        let whole = retail_collision_boxes(&model(&base));
+        assert_eq!(whole.len(), 1);
+        assert!((whole[0].1.x - 3.75).abs() < 1e-4);
+
+        let coll = |child: &'static str, mesh: &'static [[f32; 3]]| {
+            let mut n = base.to_vec();
+            n.extend([("H_COLL", Some(0), &[][..]), (child, Some(2), mesh)]);
+            retail_collision_boxes(&model(&n))
+        };
+        let pole = coll("H_POL1", &[]);
+        assert_eq!(pole.len(), 1);
+        assert!(pole[0].0.x.abs() < 1e-4 && pole[0].1.x <= POLE_HALF_WIDTH);
+        assert!((pole[0].1.y - 7.65).abs() < 1e-4);
+        assert_eq!(
+            coll("H_BOX1", &[[0.; 3], [2.; 3]]),
+            [(Vec3::ONE, Vec3::ONE)]
+        );
+        // The retail name check is case-sensitive (sd03fw00 ships an `H_POl1`).
+        assert!(coll("H_POl1", &[]).is_empty());
+    }
+
+    /// The spot from the Vegas bug report: the pole is inside a building and its arm
+    /// hangs over the pavement. The original game drives straight through.
+    #[test]
+    fn vegas_pavement_under_street_light_is_clear() {
+        let mode = crate::modes::GameMode::KillFest;
+        let Some(sim) = crate::tests::load_test_session_mode("t01", mode, false) else {
+            return;
+        };
+        let mut car = sim.vehicles[0].clone();
+        car.reset_at(Vec3::new(2322.0, 1.03, 2112.0), Quat::IDENTITY);
+        car.velocity = Vec3::Z * 25.0;
+        car.engine_running = true;
+        car.occupied = true;
+        let input = crate::vehicle::VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..160 {
+            crate::vehicle::step_vehicle(&mut car, input.clone(), &sim.world, crate::FIXED_DT);
+        }
+        assert!(car.position.z > 2155.0, "stopped at {:?}", car.position);
     }
 }

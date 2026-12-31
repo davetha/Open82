@@ -1,3 +1,4 @@
+pub mod ground_fade;
 pub mod model;
 pub mod realism;
 pub mod rt_bake;
@@ -22,6 +23,8 @@ pub use water::{
     water_surface_render_layers,
 };
 
+use bevy::camera::primitives::{Aabb, Frustum};
+use bevy::camera::visibility::VisibilityRange;
 use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
 use serde::Serialize;
@@ -473,6 +476,27 @@ pub struct AnimatedWater {
     pub enhanced: bool,
 }
 
+/// Terrain blocks `[min_x, min_z, max_x, max_z]` where the water plane is above ground.
+/// Most arenas have a water level but no visible water at all.
+#[derive(Component, Debug, Clone, Default)]
+pub struct WaterBlocks(pub Vec<[f32; 4]>);
+
+impl WaterBlocks {
+    /// Whether any open water at height `y` is inside the view and nearer than `max_dist`.
+    pub fn in_view(&self, frustum: &Frustum, eye: Vec3, y: f32, max_dist: f32) -> bool {
+        self.0.iter().any(|&[x0, z0, x1, z1]| {
+            let nearest = Vec2::new(eye.x.clamp(x0, x1), eye.z.clamp(z0, z1));
+            nearest.distance_squared(eye.xz()) <= max_dist * max_dist
+                && frustum.intersects_obb(
+                    &Aabb::from_min_max(Vec3::new(x0, y - 0.1, z0), Vec3::new(x1, y + 0.1, z1)),
+                    &bevy::math::Affine3A::IDENTITY,
+                    true,
+                    false,
+                )
+        })
+    }
+}
+
 impl AnimatedWater {
     // 0x100d3b48 retains level. Both rate parsers use the same scratch float
     // (0x100d3b85, 0x100d3ba2). The four objects at 0x100564e8 are wheels.
@@ -514,9 +538,114 @@ pub fn effective_fog_range(
     }
 }
 
+/// Culling distance of a mesh that disappears with the fog, kept so a live fog change can redo it.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct FogCulled {
+    distance: f32,
+    half_diagonal: f32,
+}
+
+/// Hides a mesh once its nearest edge is past `distance`.
+pub(crate) fn hidden_beyond(distance: f32, half_diagonal: f32) -> (VisibilityRange, FogCulled) {
+    (
+        cull_range(distance, half_diagonal),
+        FogCulled {
+            distance,
+            half_diagonal,
+        },
+    )
+}
+
+/// Bevy measures to the center of the bounds, so half their diagonal is added.
+fn cull_range(distance: f32, half_diagonal: f32) -> VisibilityRange {
+    // Bevy keeps one table row per distinct range, so round up to a few values.
+    let end = ((distance + half_diagonal) / 64.0).ceil() * 64.0;
+    VisibilityRange {
+        start_margin: 0.0..0.0,
+        end_margin: end..end,
+        use_aabb: true,
+    }
+}
+
+/// The spawned arena's fog data and the fog mode its culling distances were built for.
+#[derive(Resource, Clone, Debug)]
+pub struct ArenaFogReach {
+    pub world: i82_formats::ascii::WorldData,
+    pub authentic: bool,
+}
+
+/// Redoes culling distances when the fog option changes without an arena reload.
+pub(crate) fn follow_fog_option(
+    cfg: Res<I82RenderConfig>,
+    reach: Option<ResMut<ArenaFogReach>>,
+    mut culled: Query<(&mut VisibilityRange, &mut FogCulled)>,
+) {
+    let Some(mut reach) = reach.filter(|r| r.authentic != cfg.authentic_1999_fog) else {
+        return;
+    };
+    let far = |authentic| {
+        let mode = I82RenderConfig {
+            authentic_1999_fog: authentic,
+            ..cfg.clone()
+        };
+        let (_, fog_end, clip) = effective_fog_range(&reach.world, &mode);
+        fog_end.max(clip)
+    };
+    let scale = far(cfg.authentic_1999_fog) / far(reach.authentic);
+    for (mut range, mut cull) in &mut culled {
+        cull.distance *= scale;
+        *range = cull_range(cull.distance, cull.half_diagonal);
+    }
+    reach.authentic = cfg.authentic_1999_fog;
+}
+
+pub(crate) fn half_diagonal(positions: impl IntoIterator<Item = [f32; 3]>) -> f32 {
+    let (lo, hi) = positions
+        .into_iter()
+        .map(Vec3::from_array)
+        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p), hi.max(p))
+        });
+    if lo.cmple(hi).all() {
+        lo.distance(hi) * 0.5
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::camera::CameraProjection;
+
+    #[test]
+    fn water_counts_as_visible_only_where_terrain_dips_below_it() {
+        let mut terrain = rt_bake::test_terrain();
+        terrain.tiles[0].heights = vec![100; 9];
+        assert!(terrain.blocks_below(0.5).is_empty());
+        terrain.tiles[0].heights[4] = 0;
+        let water = WaterBlocks(terrain.blocks_below(0.5));
+        assert_eq!(water.0, [[0., 0., 64., 64.]]);
+
+        let eye = Vec3::new(32., 5., -40.);
+        let looking = |dir: Vec3| {
+            let view = Transform::from_translation(eye).looking_to(dir, Vec3::Y);
+            PerspectiveProjection::default().compute_frustum(&view.into())
+        };
+        assert!(water.in_view(&looking(Vec3::Z), eye, 0.5, 200.));
+        assert!(!water.in_view(&looking(Vec3::NEG_Z), eye, 0.5, 200.));
+        assert!(!water.in_view(&looking(Vec3::Z), eye, 0.5, 30.));
+    }
+
+    #[test]
+    fn wide_mesh_stays_visible_until_its_near_edge_is_out_of_range() {
+        // A 1024 m terrain piece with the camera 10 m outside its corner.
+        let half = half_diagonal([[0.0, 0.0, 0.0], [1024.0, 40.0, 1024.0]]);
+        let to_center = Vec3::new(-7.0, 0.0, -7.0).distance(Vec3::new(512.0, 20.0, 512.0));
+        assert!(cull_range(210.0, half).is_visible_at_all(to_center));
+        assert!(cull_range(210.0, half).is_culled(half + 300.0));
+        assert_eq!(half_diagonal([]), 0.0);
+    }
 
     #[test]
     fn wave144_water_reflection_material_toggles_mirror_and_matte_modes() {

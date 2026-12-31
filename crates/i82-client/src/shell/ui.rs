@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use i82_audio::I82AudioBank;
 use i82_render::I82RenderConfig;
-use i82_sim::catalog::{LOST_ORPHAN_MODELS, LOST_VEHICLES, TRAINING_MISSIONS, TRIP_MISSIONS};
+use i82_sim::catalog::{LOST_VEHICLES, TRAINING_MISSIONS, TRIP_MISSIONS};
 use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
 use crate::shell::art::ShellArtCache;
@@ -14,7 +14,7 @@ use crate::shell::garage::{
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
     ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE,
-    RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
+    LOW_GRAVITY_FLAG, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
     WEIGHT_CLASS_LIMITS, get_keybind,
 };
 use crate::{ActiveVfs, RearViewMirrorEnabled};
@@ -159,6 +159,7 @@ pub enum ShellAction {
     CycleIaTime(i32),
     CycleIaCondition(i32),
     ToggleIaCustomRoster,
+    ToggleIaLowGravity,
     CycleCustomBotLevel(usize, i32),
     CycleCustomBotVehicle(usize),
     CycleCustomBotTeam(usize),
@@ -1993,6 +1994,16 @@ fn render_instant_action_screen(
         shell.open_dropdown == Some(DropdownId::IaCondition),
     );
 
+    if shell.lost_features {
+        spawn_push_btn(
+            commands,
+            left,
+            "Low Gravity [LOST]",
+            if shell.ia_low_gravity { "ON" } else { "OFF" },
+            ShellAction::ToggleIaLowGravity,
+            chrome,
+        );
+    }
     spawn_push_btn(
         commands,
         left,
@@ -3132,6 +3143,20 @@ fn render_host_mp_screen(
             &format!("{lbl}: {}", if on { "ON" } else { "OFF" }),
             ShellAction::HostToggleRestrict(flag),
             if on { C_RED } else { C_PHOSPHOR },
+            chrome,
+        );
+    }
+    if shell.lost_features {
+        let on = shell
+            .host_restrict_flags
+            .iter()
+            .any(|f| f == LOW_GRAVITY_FLAG);
+        spawn_push_btn(
+            commands,
+            form,
+            "Low Gravity [LOST]",
+            if on { "ON" } else { "OFF" },
+            ShellAction::HostToggleRestrict(LOW_GRAVITY_FLAG),
             chrome,
         );
     }
@@ -4467,7 +4492,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Cut Audio)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,
@@ -4501,7 +4526,7 @@ fn render_lost_features_screen(
         .id();
     commands.spawn((
         ChildOf(left),
-        Text::new("CUT VEHICLES & 10 ORPHAN .SBX MODELS"),
+        Text::new("MISSION-ONLY VEHICLES & UNPLACED MODELS"),
         TextFont {
             font_size: FontSize::Px(11.5),
             ..default()
@@ -4591,7 +4616,7 @@ fn render_lost_features_screen(
         commands,
         left,
         "Launch m07a.mrm Orphan Vault",
-        &format!("{} MODELS", LOST_ORPHAN_MODELS.len()),
+        &format!("{} MODELS", crate::LOST_MUSEUM_LAYOUT.len()),
         ShellAction::LostLaunchOrphanVault,
         chrome,
     );

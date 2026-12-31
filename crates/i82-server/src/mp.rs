@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use i82_formats::ascii::{MapWeaponRestrictions, decode_i82_text, parse_msa};
@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast, watch};
 
 const MAX_ROOM_MOD_BYTES: usize = 32 * 1024 * 1024;
+/// Unjoined non-persistent rooms expire after this long so unauthenticated creates cannot wedge
+/// the 64-room cap.
+const IDLE_ROOM_TTL: Duration = Duration::from_secs(120);
 
 /// Inbound JSON packet budget per WebSocket connection: one token per packet, refilled at this
 /// many tokens per second. Sized from what the real client sends: 20 Hz `State` plus `Ping` and
@@ -766,6 +769,8 @@ struct RoomState {
     bot_poses: Vec<BotPose>,
     mods: HashMap<String, StoredMod>,
     mod_total_bytes: usize,
+    /// When a non-persistent room became empty; cleared while any peer is present.
+    empty_since: Option<Instant>,
     tx: broadcast::Sender<RoomMessage>,
 }
 
@@ -1465,6 +1470,7 @@ impl MpHub {
                     bot_poses: Vec::new(),
                     mods: HashMap::new(),
                     mod_total_bytes: 0,
+                    empty_since: None,
                     tx,
                 },
             );
@@ -1518,8 +1524,22 @@ impl MpHub {
         }
     }
 
+    fn prune_idle_rooms(rooms: &mut HashMap<String, RoomState>, now: Instant) {
+        rooms.retain(|_, r| {
+            r.persistent
+                || !r.peers.is_empty()
+                || r.empty_since
+                    .is_none_or(|since| now.saturating_duration_since(since) < IDLE_ROOM_TTL)
+        });
+    }
+
     pub async fn list_rooms(&self) -> Vec<RoomSummary> {
-        let rooms = self.rooms.read().await;
+        self.list_rooms_at(Instant::now()).await
+    }
+
+    async fn list_rooms_at(&self, now: Instant) -> Vec<RoomSummary> {
+        let mut rooms = self.rooms.write().await;
+        Self::prune_idle_rooms(&mut rooms, now);
         let mut out: Vec<RoomSummary> = rooms
             .iter()
             .map(|(id, r)| RoomSummary {
@@ -1557,12 +1577,21 @@ impl MpHub {
     }
 
     pub async fn create_room(&self, req: CreateRoomRequest) -> Result<RoomSummary, &'static str> {
+        self.create_room_at(req, Instant::now()).await
+    }
+
+    async fn create_room_at(
+        &self,
+        req: CreateRoomRequest,
+        now: Instant,
+    ) -> Result<RoomSummary, &'static str> {
         let display_name = req.name.trim().to_string();
         if display_name.is_empty() {
             return Err("game name is required");
         }
         let base_key = slugify_room_key(&display_name);
         let mut rooms = self.rooms.write().await;
+        Self::prune_idle_rooms(&mut rooms, now);
         if rooms.len() >= 64 {
             return Err("room limit reached (max 64 active rooms)");
         }
@@ -1674,6 +1703,7 @@ impl MpHub {
                 bot_poses: Vec::new(),
                 mods: HashMap::new(),
                 mod_total_bytes: 0,
+                empty_since: Some(now),
                 tx,
             },
         );
@@ -1905,7 +1935,9 @@ impl MpHub {
                                 room.trim().to_ascii_lowercase()
                             };
                             let join_res: Result<(String, Option<String>, broadcast::Receiver<RoomMessage>), String> = {
+                                let now = Instant::now();
                                 let mut rooms = self.rooms.write().await;
+                                Self::prune_idle_rooms(&mut rooms, now);
                                 let display_name = room_name
                                     .filter(|s| !s.trim().is_empty())
                                     .unwrap_or_else(|| room.trim().to_string());
@@ -1964,6 +1996,7 @@ impl MpHub {
                                         bot_poses: Vec::new(),
                                         mods: HashMap::new(),
                                         mod_total_bytes: 0,
+                                        empty_since: Some(now),
                                         tx,
                                     }
                                 });
@@ -2057,6 +2090,7 @@ impl MpHub {
                                         format!("i82m_{peer_id}_{:x}", nanos ^ ((peer_id as u128) << 64))
                                     };
                                     r.peers.insert(peer_id, pose.clone());
+                                    r.empty_since = None;
                                     r.peer_tokens.insert(peer_id, mod_token.clone());
                                     if let Ok(j) = serde_json::to_string(&ServerPacket::PeerJoined { peer: pose }) {
                                         let _ = r.tx.send(RoomMessage::to_room(j));
@@ -3474,6 +3508,7 @@ mod tests {
             bot_poses: Vec::new(),
             mods: HashMap::new(),
             mod_total_bytes: 0,
+            empty_since: None,
             tx,
         };
 
@@ -3775,6 +3810,7 @@ Vehicle_Data {
             bot_poses: Vec::new(),
             mods: HashMap::new(),
             mod_total_bytes: 0,
+            empty_since: None,
             tx: broadcast::channel(8).0,
         };
         let lmg_vdf = "Vehicle_Object\nVehicle_Data {\n Variant_Name = T\n Chassis = colightn.cdf\n Weapons {\n  Top {\n   Name = Light_Machine_Gun\n   X = 0\n   Y = 0\n  }\n }\n}";
@@ -3972,6 +4008,7 @@ Vehicle_Data {
             bot_poses: Vec::new(),
             mods: HashMap::new(),
             mod_total_bytes: 0,
+            empty_since: None,
             tx: broadcast::channel(8).0,
         };
         let mut classes = HashMap::new();
@@ -6153,5 +6190,126 @@ Vehicle_Data {
         assert!(weight_class_rank("light") < weight_class_rank("medium"));
         assert!(weight_class_rank("medium") < weight_class_rank("heavy"));
         assert!(weight_class_rank("heavy") < weight_class_rank("bus"));
+    }
+
+    #[tokio::test]
+    async fn idle_empty_rooms_expire_after_two_minutes_without_touching_persistent_or_occupied() {
+        let hub = MpHub::new();
+        let t0 = Instant::now();
+        let make_req = |name: &str| CreateRoomRequest {
+            name: name.to_string(),
+            description: String::new(),
+            host: "Host".to_string(),
+            arena: "m10".to_string(),
+            mode: "ctt".to_string(),
+            password: String::new(),
+            max_players: 8,
+            ai_bots: 0,
+            ai_difficulty: 1,
+            time_limit_min: 0,
+            condition_limit: 0,
+            team_count: 0,
+            potato_timer_sec: 25,
+            max_value: 0,
+            max_weight_class: String::new(),
+            restrict_flags: Vec::new(),
+            auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
+        };
+
+        let idle = hub.create_room_at(make_req("Idle Room"), t0).await.unwrap();
+        let occupied = hub
+            .create_room_at(make_req("Occupied Room"), t0)
+            .await
+            .unwrap();
+        {
+            let mut rooms = hub.rooms.write().await;
+            let r = rooms.get_mut(&occupied.room).unwrap();
+            r.peers.insert(
+                42,
+                PeerPose {
+                    peer_id: 42,
+                    name: "Driver".to_string(),
+                    team: 0,
+                    vehicle: "litstock.vdf".to_string(),
+                    custom_vdf: None,
+                    paint: None,
+                    pos: [0.0; 3],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    vel: [0.0; 3],
+                    destroyed: false,
+                    on_foot: false,
+                    ped_pos: [0.0; 3],
+                    ped_yaw: 0.0,
+                    ped_vel: [0.0; 3],
+                    ped_grounded: true,
+                    ping_ms: 0,
+                    ready: false,
+                    steer: 0.0,
+                    flags: 0,
+                    wheel_blown: 0,
+                    ped_anim: 0,
+                    conn_gen: 1,
+                    ext: ExtendedPeerState::default(),
+                },
+            );
+            r.empty_since = None;
+        }
+
+        // Before 2 minutes, the unjoined room stays listed.
+        let before = hub.list_rooms_at(t0 + Duration::from_secs(119)).await;
+        assert!(before.iter().any(|r| r.room == idle.room));
+        assert!(before.iter().any(|r| r.room == occupied.room));
+
+        // At 2 minutes, the idle non-persistent room is dropped; persistent and occupied stay.
+        let after = hub.list_rooms_at(t0 + Duration::from_secs(120)).await;
+        assert!(!after.iter().any(|r| r.room == idle.room));
+        assert!(after.iter().any(|r| r.room == occupied.room));
+        assert_eq!(after.iter().filter(|r| r.persistent).count(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_room_reaps_idle_rooms_to_prevent_64_room_lockout() {
+        let hub = MpHub::new();
+        let t0 = Instant::now();
+        let make_req = |i: usize| CreateRoomRequest {
+            name: format!("Spam Room {i}"),
+            description: String::new(),
+            host: "Spammer".to_string(),
+            arena: "m10".to_string(),
+            mode: "ctt".to_string(),
+            password: String::new(),
+            max_players: 8,
+            ai_bots: 0,
+            ai_difficulty: 1,
+            time_limit_min: 0,
+            condition_limit: 0,
+            team_count: 0,
+            potato_timer_sec: 25,
+            max_value: 0,
+            max_weight_class: String::new(),
+            restrict_flags: Vec::new(),
+            auto_respawn: false,
+            sync_launch: false,
+            custom_bots: Vec::new(),
+        };
+
+        // 3 persistent official rooms + 61 created rooms hits the 64-room cap.
+        for i in 0..61 {
+            hub.create_room_at(make_req(i), t0)
+                .await
+                .expect("should fill up to 64 rooms");
+        }
+        assert!(hub.create_room_at(make_req(61), t0).await.is_err());
+
+        // Once the 61 unjoined rooms age past 2 minutes, create_room reaps them lazily.
+        let fresh = hub
+            .create_room_at(make_req(62), t0 + Duration::from_secs(120))
+            .await
+            .expect("expired idle rooms should free capacity");
+        let rooms = hub.list_rooms_at(t0 + Duration::from_secs(120)).await;
+        assert_eq!(rooms.len(), 4);
+        assert!(rooms.iter().any(|r| r.room == fresh.room));
     }
 }

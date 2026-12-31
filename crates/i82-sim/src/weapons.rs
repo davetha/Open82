@@ -44,6 +44,7 @@ pub enum WeaponClass {
     DropperSmoke,
     AcidThrower,
     DropperPopUpMine,
+    BouncingMissile,
 }
 
 impl WeaponClass {
@@ -75,6 +76,8 @@ impl WeaponClass {
             Self::Shield
         } else if acid_thrower(id) {
             Self::AcidThrower
+        } else if low.contains("bouncing_missile") || low.contains("bouncing ground missile") {
+            Self::BouncingMissile
         } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
             Self::DropperPopUpMine
         } else if low.contains("chip") {
@@ -145,6 +148,7 @@ impl WeaponClass {
             Self::DropperSmoke => "dropper_smoke",
             Self::AcidThrower => "acid_thrower",
             Self::DropperPopUpMine => "dropper_popup_mine",
+            Self::BouncingMissile => "bouncing_missile",
             Self::ContactBumper => "bumper",
             Self::ContactCutters => "cutters",
             Self::Mortar => "mortar",
@@ -178,6 +182,7 @@ impl WeaponClass {
             "dropper_smoke" => Self::DropperSmoke,
             "acid_thrower" => Self::AcidThrower,
             "dropper_popup_mine" => Self::DropperPopUpMine,
+            "bouncing_missile" => Self::BouncingMissile,
             "bumper" => Self::ContactBumper,
             "cutters" => Self::ContactCutters,
             "mortar" => Self::Mortar,
@@ -837,6 +842,10 @@ impl WeaponCatalog {
                 let s = Self::lost_feature_slot("Acid_Thrower", "Front")?;
                 return Some((s.max_range, s.bullet_velocity));
             }
+            WeaponClass::BouncingMissile => {
+                let s = Self::lost_feature_slot("Bouncing_Missile", "Front")?;
+                return Some((s.max_range, s.bullet_velocity));
+            }
             _ => return None,
         };
         self.get(key).map(|w| (w.max_range, w.bullet_velocity))
@@ -921,6 +930,30 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "wacidthr.wav".to_string(),
+            })
+        } else if low.contains("bouncing_missile") {
+            // Retail ships the projectile (ctor 0x101ac910) but no weapon
+            // definition. Speed, range, rate, ammo and damage are ours.
+            Some(WeaponSlot {
+                id: name.to_string(),
+                display_name: "Bouncing Ground Missile".to_string(),
+                mount: mount.to_string(),
+                turreted: false,
+                yaw_rate: 1.0,
+                pitch_rate: 1.0,
+                turret_yaw: 0.0,
+                turret_pitch: 0.0,
+                class: WeaponClass::BouncingMissile,
+                ammo: 12,
+                max_ammo: 12,
+                bullet_velocity: 60.0,
+                max_range: 240.0,
+                fire_rate: 0.8,
+                damage: 5000.0,
+                deviation: 0.0,
+                cooldown: 0.0,
+                recharge_accum: 0.0,
+                firing_sound: "wrockfire.wav".to_string(),
             })
         } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
             Some(WeaponSlot {
@@ -1204,6 +1237,21 @@ impl Projectile {
             from_handgun: true,
             flight: Default::default(),
         }
+    }
+
+    // 0x101acbc0: reflect and keep half the speed. Below 1 m/s the shot
+    // and its gravity stop until the fuse. Returns whether it is audible:
+    // bounces within ~11 degrees of vertical are silent (0x10233990).
+    fn bounce(&mut self, normal: Vec3) -> bool {
+        let speed = self.velocity.length();
+        if speed < 1. {
+            self.velocity = Vec3::ZERO;
+            return false;
+        }
+        let dir = self.velocity / speed;
+        let dir = (dir - normal * (2. * dir.dot(normal))).normalize_or(normal);
+        self.velocity = dir * (speed * 0.5);
+        dir.y.abs() < 0.98
     }
 
     pub(crate) fn position_after(&self, dt: f32) -> Vec3 {
@@ -1862,9 +1910,10 @@ impl Emitters {
                 // Shared explosion radius = 0.0025 * damage (Fire-Rite 2600 -> 6.5m, IR 7500 -> 18.75m,
                 // Radar 10000 -> 25m). Cannon (0x1019efb0) calls damage directly with NO splash!
                 let splash = match slot.class {
-                    WeaponClass::IrMissile | WeaponClass::RadarMissile | WeaponClass::Rocket => {
-                        dmg * 0.0025
-                    }
+                    WeaponClass::IrMissile
+                    | WeaponClass::RadarMissile
+                    | WeaponClass::Rocket
+                    | WeaponClass::BouncingMissile => dmg * 0.0025,
                     _ => 0.0,
                 };
                 let max_speed = slot.bullet_velocity;
@@ -2550,6 +2599,7 @@ pub(crate) fn step_with_decoys(
         // The common round step expires before movement. A missile
         // steers before casting, without the ballistic 1.7 m extension.
         let mortar = proj.class == WeaponClass::Mortar;
+        let bouncing = proj.class == WeaponClass::BouncingMissile;
         let round = proj.class.is_round();
         let expired = round && proj.flight.expired(&mut proj.remaining_life, dt);
         if expired && proj.splash_radius <= 0. {
@@ -2562,12 +2612,13 @@ pub(crate) fn step_with_decoys(
         let mut end = proj.position;
         let mut prop = None;
         let mut slug_normal = None;
+        let mut bounce = None;
         let shell_hit = if burst {
             Some((proj.position, None))
         } else if round {
             proj.update_acid_velocity(vehicles);
             end = proj.round_end(world, dt);
-            if !proj.class.requires_lock() && proj.class != WeaponClass::AcidThrower {
+            if !proj.class.requires_lock() && !bouncing && proj.class != WeaponClass::AcidThrower {
                 // 0x101bd864 uses the float just two ULPs below 1.
                 let delta = end - start;
                 if delta.length_squared() > 0. {
@@ -2579,8 +2630,21 @@ pub(crate) fn step_with_decoys(
                 if proj.class == WeaponClass::Slug {
                     slug_normal = Some(h.contact_normal(world, vehicles));
                 }
+                if bouncing && h.vehicle.is_none() && h.prop.is_none() {
+                    bounce = Some((h.point, h.contact_normal(world, vehicles)));
+                }
                 (h.point, h.vehicle)
             });
+            let hit = if let Some((point, normal)) = bounce {
+                if proj.bounce(normal) {
+                    events.push(SimEvent::MineBounce { position: point });
+                }
+                // Stay clear of the surface so the next sweep starts outside it.
+                end = point + normal * 0.02;
+                None
+            } else {
+                hit
+            };
             // 0x101ae8dd..0x101ae962 substitutes the new point for a
             // mode-1 hit whose root is the tracked vehicle.
             match hit {
@@ -2719,7 +2783,8 @@ pub(crate) fn step_with_decoys(
 
         let impact = if round {
             proj.position = end;
-            if mortar && !expired && world.gravity != 0. {
+            let falling = mortar || (bouncing && proj.velocity != Vec3::ZERO);
+            if falling && !expired && world.gravity != 0. {
                 // 0x101bc802, 0x101bd603..0x101bd752. Only acceleration
                 // enables the speed limit, after advancing the position.
                 proj.velocity.y -= world.gravity * dt;

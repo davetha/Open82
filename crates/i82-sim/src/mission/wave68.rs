@@ -474,7 +474,9 @@ fn wave68_banked_split_traction_crest() {
             for _ in 0..28 {
                 step_vehicle(&mut car, VehicleInput::default(), &world, FIXED_DT);
                 assert!(!car.braking && car.rpm > 1050.);
-                assert_eq!(car.wheel_skidding, [false, false, true, true]);
+                // On 2 degrees of dry road the handbrake stopped it dead, so nothing opposes the spin.
+                let rear = slope == 6. || ice == 1;
+                assert_eq!(car.wheel_skidding, [false, false, rear, rear]);
                 assert_eq!(car.tire_audio.skid.is_some(), car.skidding);
                 assert!(car.yaw.abs() < 0.09 && car.angular_velocity.y.abs() < 0.1);
             }

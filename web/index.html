@@ -128,11 +128,40 @@
     }
     #debug-overlay.is-visible { display: block; }
     #debug-overlay.has-warn { border-color: #f8b83c; }
+    #audio-notice {
+      position: fixed;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 85;
+      max-width: min(620px, calc(100vw - 24px));
+      padding: 8px 12px;
+      background: rgba(16, 12, 6, 0.92);
+      border: 1px solid #f8b83c;
+      color: #ffe2a8;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      display: none;
+      align-items: center;
+      gap: 10px;
+    }
+    #audio-notice.is-visible { display: flex; }
+    #audio-notice-close {
+      background: transparent;
+      border: 1px solid rgba(248, 184, 60, 0.65);
+      color: #ffe2a8;
+      font: 700 11px ui-monospace, monospace;
+      padding: 2px 6px;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
   <canvas id="i82-canvas" tabindex="0"></canvas>
   <pre id="debug-overlay"></pre>
+  <div id="audio-notice" role="status" aria-live="polite">
+    <span id="audio-notice-text"></span>
+    <button id="audio-notice-close" type="button" aria-label="Dismiss audio notice">x</button>
+  </div>
   <div id="boot-splash">
     <h1>OPEN82 — DYNADYNE 8200</h1>
     <div id="boot-status">Loading unified Rust/WebAssembly engine...</div>

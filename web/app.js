@@ -97,16 +97,93 @@ const webAudio = {
   buffers: new Map(),
   loading: new Map(),
   missing: new Set(),
+  localFiles: new Map(),
+  localFolderMounted: false,
+  noticeDismissed: false,
   loops: new Map(),
   positional: new Map(),
   activeVoices: new Set(),
   activeByKey: new Map(),
   voAudio: null,
+  voObjectUrl: null,
+  voSeq: 0,
   musicEl: null,
+  musicObjectUrl: null,
+  musicIsLocal: false,
   currentTrack: 0,
   creditsVoice: null,
   creditsCancelled: false,
 };
+
+function getAudioNoticeElements() {
+  let box = document.getElementById("audio-notice");
+  let text = document.getElementById("audio-notice-text");
+  if (!box && document.body) {
+    box = document.createElement("div");
+    box.id = "audio-notice";
+    box.setAttribute("role", "status");
+    text = document.createElement("span");
+    text.id = "audio-notice-text";
+    const close = document.createElement("button");
+    close.id = "audio-notice-close";
+    close.type = "button";
+    close.textContent = "x";
+    box.append(text, close);
+    document.body.appendChild(box);
+  }
+  const closeBtn = document.getElementById("audio-notice-close");
+  if (closeBtn && !closeBtn.dataset.bound) {
+    closeBtn.dataset.bound = "1";
+    closeBtn.addEventListener("click", () => {
+      webAudio.noticeDismissed = true;
+      box?.classList.remove("is-visible");
+    });
+  }
+  return { box, text };
+}
+
+function showAudioNotice(message) {
+  if (webAudio.noticeDismissed) return;
+  const { box, text } = getAudioNoticeElements();
+  if (!box || !text) return;
+  text.textContent = message;
+  box.classList.add("is-visible");
+}
+
+function hideAudioNotice() {
+  const box = document.getElementById("audio-notice");
+  box?.classList.remove("is-visible");
+}
+
+async function readLocalAudioBytes(key) {
+  const localFile = webAudio.localFiles.get(key);
+  if (localFile) {
+    return new Uint8Array(await localFile.arrayBuffer());
+  }
+  // Unpacked ZFS members (e.g. wav.zfs) live in WASM's overlay provider.
+  if (typeof wasm.read_overlay_file === "function") {
+    const bytes = wasm.read_overlay_file(key);
+    if (bytes && bytes.length > 0) return bytes;
+  }
+  return null;
+}
+
+function onLocalFilesMounted(sawZfs) {
+  webAudio.localFolderMounted = true;
+  webAudio.noticeDismissed = false;
+  webAudio.missing.clear();
+  hideAudioNotice();
+  if (webAudio.musicEl && !webAudio.musicIsLocal) {
+    webAudio.musicEl.pause();
+    webAudio.musicEl = null;
+    webAudio.currentTrack = 0;
+  }
+  if (sawZfs && typeof wasm.read_overlay_file !== "function") {
+    showAudioNotice(
+      "Audio unavailable from .zfs archives: this WASM build lacks read_overlay_file. Rebuild web/pkg or supply loose .wav/.ogg files.",
+    );
+  }
+}
 
 function ensureAudioContext() {
   if (!webAudio.ctx) {
@@ -139,20 +216,40 @@ async function loadWavBuffer(rawKey) {
   if (webAudio.loading.has(key)) return webAudio.loading.get(key);
   const p = (async () => {
     try {
-      let resp = await fetch(`/assets/file/${encodeURIComponent(key)}`);
-      if (!resp.ok) resp = await fetch(`/assets/vo/${encodeURIComponent(key)}`);
-      if (!resp.ok) {
-        webAudio.missing.add(key);
-        return null;
+      let raw = await readLocalAudioBytes(key);
+      if (!raw) {
+        let resp = await fetch(`/assets/file/${encodeURIComponent(key)}`);
+        if (!resp.ok) resp = await fetch(`/assets/vo/${encodeURIComponent(key)}`);
+        if (!resp.ok) {
+          webAudio.missing.add(key);
+          console.warn(`[open82 audio] Missing audio asset ${key} (HTTP ${resp.status})`);
+          if (webAudio.buffers.size === 0) {
+            showAudioNotice(
+              webAudio.localFolderMounted
+                ? `Audio unavailable: "${key}" was not found in the selected folder (expected wav.zfs / Data/VO/*.wav) or asset server.`
+                : `Audio unavailable: asset server did not serve "${key}". Pick your local Interstate '82 folder for sound.`,
+            );
+          }
+          return null;
+        }
+        raw = new Uint8Array(await resp.arrayBuffer());
       }
-      const raw = new Uint8Array(await resp.arrayBuffer());
       const pcm = decodeImaAdpcmWavToPcm16(raw);
       const copy = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
       const buf = await webAudio.ctx.decodeAudioData(copy);
       webAudio.buffers.set(key, buf);
+      hideAudioNotice();
       return buf;
-    } catch {
+    } catch (err) {
       webAudio.missing.add(key);
+      console.warn(`[open82 audio] Failed to load audio ${key}:`, err);
+      if (webAudio.buffers.size === 0) {
+        showAudioNotice(
+          webAudio.localFolderMounted
+            ? `Audio unavailable: failed to load "${key}" from the selected folder (${err?.message || err}).`
+            : `Audio unavailable: could not fetch "${key}" (${err?.message || err}). Pick your local Interstate '82 folder for sound.`,
+        );
+      }
       return null;
     } finally {
       webAudio.loading.delete(key);
@@ -360,17 +457,41 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
   src.start(now);
 }
 
-function playVoClip(clipName, vol = 0.8) {
+async function playVoClip(clipName, vol = 0.8) {
   const clean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
   if (!clean) return;
   const rawVol = Number(vol);
   const effVol = Math.max(0, Math.min(1, Number.isFinite(rawVol) ? rawVol : 0.8));
   if (effVol <= 0.004) return;
+  const seq = ++webAudio.voSeq;
+  const key = clean.toLowerCase();
+  const localRaw = await readLocalAudioBytes(key);
+  if (seq !== webAudio.voSeq) return;
   if (!webAudio.voAudio) webAudio.voAudio = new Audio();
   webAudio.voAudio.pause();
   webAudio.voAudio.volume = effVol;
-  webAudio.voAudio.src = `/assets/vo/${encodeURIComponent(clean)}`;
-  webAudio.voAudio.play().catch(() => {});
+  if (webAudio.voObjectUrl) {
+    URL.revokeObjectURL(webAudio.voObjectUrl);
+    webAudio.voObjectUrl = null;
+  }
+  if (localRaw) {
+    const pcm = decodeImaAdpcmWavToPcm16(localRaw);
+    const url = URL.createObjectURL(new Blob([pcm], { type: "audio/wav" }));
+    webAudio.voObjectUrl = url;
+    webAudio.voAudio.src = url;
+  } else {
+    webAudio.voAudio.src = `/assets/vo/${encodeURIComponent(clean)}`;
+  }
+  webAudio.voAudio.play().catch((err) => {
+    console.warn(`[open82 audio] Failed to play VO ${clean}:`, err);
+    if (!localRaw && webAudio.buffers.size === 0) {
+      showAudioNotice(
+        webAudio.localFolderMounted
+          ? `Audio unavailable: voice clip "${clean}" was not found in the selected folder or asset server.`
+          : `Audio unavailable: could not load voice clip "${clean}". Pick your local Interstate '82 folder for sound.`,
+      );
+    }
+  });
 }
 
 function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
@@ -382,8 +503,42 @@ function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
   if (webAudio.currentTrack !== trackNum || !webAudio.musicEl) {
     webAudio.currentTrack = trackNum;
     if (webAudio.musicEl) webAudio.musicEl.pause();
-    webAudio.musicEl = new Audio(`/assets/file/Track${num}.ogg`);
+    if (webAudio.musicObjectUrl) {
+      URL.revokeObjectURL(webAudio.musicObjectUrl);
+      webAudio.musicObjectUrl = null;
+    }
+    const trackKey = `track${num}.ogg`;
+    const localFile = webAudio.localFiles.get(trackKey);
+    let src = `/assets/file/Track${num}.ogg`;
+    let isLocal = false;
+    if (localFile) {
+      webAudio.musicObjectUrl = URL.createObjectURL(localFile);
+      src = webAudio.musicObjectUrl;
+      isLocal = true;
+    } else if (typeof wasm.read_overlay_file === "function") {
+      const bytes = wasm.read_overlay_file(trackKey);
+      if (bytes && bytes.length > 0) {
+        webAudio.musicObjectUrl = URL.createObjectURL(new Blob([bytes], { type: "audio/ogg" }));
+        src = webAudio.musicObjectUrl;
+        isLocal = true;
+      }
+    }
+    webAudio.musicIsLocal = isLocal;
+    webAudio.musicEl = new Audio(src);
     webAudio.musicEl.loop = true;
+    webAudio.musicEl.addEventListener(
+      "error",
+      () => {
+        if (!isLocal && webAudio.buffers.size === 0) {
+          showAudioNotice(
+            webAudio.localFolderMounted
+              ? `Audio unavailable: music Track${num}.ogg was not found in the selected folder or asset server.`
+              : `Audio unavailable: could not load Track${num}.ogg. Pick your local Interstate '82 folder for sound.`,
+          );
+        }
+      },
+      { once: true },
+    );
   }
   webAudio.musicEl.volume = Math.max(0, Math.min(1, Number(musicVol) || 0.35));
   if (webAudio.ctx?.state === "running" && webAudio.musicEl.paused) {
@@ -443,25 +598,47 @@ function tickAudioFrame() {
   } catch {}
 }
 
+const OVERLAY_ASSET_RE =
+  /\.(msa|mrm|mr~|stf|sbx|six|vdf|cdf|wdf|def|txt|cfg|rim|tga|bmp|wav|zfs|vol|ldl|slc)$/;
+
+async function mountLocalAssetFile(file) {
+  const low = file.name.toLowerCase();
+  // Keep local audio files directly in JS so folder mode plays sound without a server.
+  if (low.endsWith(".ogg")) {
+    webAudio.localFiles.set(low, file);
+    return { mounted: true, isZfs: false };
+  }
+  if (low.endsWith(".wav")) {
+    webAudio.localFiles.set(low, file);
+  }
+  if (OVERLAY_ASSET_RE.test(low)) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    wasm.load_overlay_file(file.name, bytes);
+    return { mounted: true, isZfs: low.endsWith(".zfs") };
+  }
+  return { mounted: false, isZfs: false };
+}
+
 async function mountDirectoryHandle(dirHandle) {
   let count = 0;
+  let sawZfs = false;
   async function walk(handle) {
     for await (const [, entry] of handle.entries()) {
       if (entry.kind === "file") {
         const file = await entry.getFile();
-        const low = file.name.toLowerCase();
-        if (/\.(msa|mrm|stf|sbx|six|vdf|cdf|wdf|def|txt|cfg|rim|tga|bmp|wav|zfs|vol|ldl)$/.test(low)) {
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          wasm.load_overlay_file(file.name, bytes);
-          count++;
-        }
+        const res = await mountLocalAssetFile(file);
+        if (res.mounted) count++;
+        if (res.isZfs) sawZfs = true;
       } else if (entry.kind === "directory") {
         await walk(entry);
       }
     }
   }
   await walk(dirHandle);
-  if (count > 0) wasm.refresh_shell_catalog?.();
+  if (count > 0) {
+    onLocalFilesMounted(sawZfs);
+    wasm.refresh_shell_catalog?.();
+  }
 }
 
 async function openLocalFolderPicker() {
@@ -479,11 +656,17 @@ async function openLocalFolderPicker() {
 
 dirInput?.addEventListener("change", async () => {
   const files = Array.from(dirInput.files || []);
+  let count = 0;
+  let sawZfs = false;
   for (const f of files) {
-    const bytes = new Uint8Array(await f.arrayBuffer());
-    wasm.load_overlay_file(f.name, bytes);
+    const res = await mountLocalAssetFile(f);
+    if (res.mounted) count++;
+    if (res.isZfs) sawZfs = true;
   }
-  if (files.length > 0) wasm.refresh_shell_catalog?.();
+  if (count > 0) {
+    onLocalFilesMounted(sawZfs);
+    wasm.refresh_shell_catalog?.();
+  }
   dirInput.value = "";
 });
 
@@ -501,7 +684,7 @@ msaInput?.addEventListener("change", async () => {
   msaInput.value = "";
 });
 
-// Drag-and-drop support for custom .msa/.mrm/.zfs packs and .vdf car builds (P1-26)
+// Drag-and-drop support for custom .msa/.mrm/.mr~/.zfs packs and .vdf car builds (P1-26)
 window.addEventListener("dragover", (e) => {
   e.preventDefault();
 });
@@ -511,22 +694,26 @@ window.addEventListener("drop", async (e) => {
   if (!files.length) return;
   let msaToLaunch = null;
   let vdfToImport = null;
+  let mountedAudio = false;
+  let sawZfs = false;
   for (const f of files) {
     const low = f.name.toLowerCase();
     if (low.endsWith(".vdf") && files.length === 1) {
       vdfToImport = { name: f.name, text: await f.text() };
       continue;
     }
-    if (/\.(msa|mrm|stf|sbx|six|vdf|cdf|wdf|def|txt|cfg|rim|tga|bmp|wav|zfs|vol|ldl|slc)$/.test(low)) {
-      const bytes = new Uint8Array(await f.arrayBuffer());
-      wasm.load_overlay_file(f.name, bytes);
+    const res = await mountLocalAssetFile(f);
+    if (res.mounted) {
       if (low.endsWith(".msa")) msaToLaunch = f.name;
+      if (low.endsWith(".wav") || low.endsWith(".ogg") || res.isZfs) mountedAudio = true;
+      if (res.isZfs) sawZfs = true;
     }
   }
   if (vdfToImport && wasm.import_shell_vdf) {
     wasm.import_shell_vdf(vdfToImport.name, vdfToImport.text);
     return;
   }
+  if (mountedAudio) onLocalFilesMounted(sawZfs);
   wasm.refresh_shell_catalog?.();
   if (msaToLaunch) {
     if (wasm.launch_custom_map) wasm.launch_custom_map(msaToLaunch);

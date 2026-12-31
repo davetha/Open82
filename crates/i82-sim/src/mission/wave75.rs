@@ -107,7 +107,14 @@ impl Landing {
         }
         if s.uncorrected_depth > 1.15 {
             // These are loaded strikes, not free falls past missed probes.
-            assert!(s.wheel_n > 0. && v.grounded && self.first_load < tick);
+            // A rebounding corner is damped to no load while still in contact.
+            let touching = v.prev_bumper_pen.iter().any(|&d| d > 0.);
+            assert!(s.wheel_n + s.roof_n > 0. || touching);
+            assert!(
+                [self.first_load, self.first_roof]
+                    .iter()
+                    .any(|t| (1..tick).contains(t))
+            );
             let ground = world.sample_ground(v.position);
             assert!(!ground.on_driveable_prop);
             assert!((ground.height - v.position.y - 1.15).abs() < 0.00001);
@@ -126,12 +133,12 @@ impl Landing {
         let s = samples[index];
         let case = usize::from(lead > 1.2) * 3 + delay / 5 - 1;
         let (peak, depth, count, first_load, first_roof) = [
-            (98, 1.4337797, 7, 94, 97),
-            (96, 1.2101393, 2, 87, 87),
-            (91, 1.2933397, 3, 88, 91),
-            (97, 1.4327536, 7, 93, 96),
-            (96, 1.2198601, 2, 87, 87),
-            (92, 1.5820913, 4, 88, 92),
+            (98, 1.684886, 7, 100, 97),
+            (96, 1.3260794, 2, 88, 89),
+            (91, 1.3210793, 3, 84, 86),
+            (98, 1.453475, 8, 100, 96),
+            (94, 1.2167377, 2, 88, 88),
+            (90, 1.2671366, 3, 83, 85),
         ][case];
         assert_eq!(replay.peaks[0], s.raw);
         assert!(replay.peaks.iter().all(|&d| d > 1.15));
@@ -142,7 +149,7 @@ impl Landing {
         assert_eq!(s.flat_ticks, 0);
         assert!(samples[1 - index].raw < 1.15);
         assert_eq!((s.first_load, s.first_roof), (first_load, first_roof));
-        assert!(s.penetration < 2. && s.roof > 0. && s.loads_at_peak[0] > 0.);
+        assert!(s.penetration < 2. && s.roof > 0. && s.loads_at_peak != [0.; 2]);
         println!("lead {lead} delay {delay} Creep{} {s:?}", index + 3);
     }
 }

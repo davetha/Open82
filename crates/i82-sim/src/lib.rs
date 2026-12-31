@@ -464,6 +464,7 @@ pub struct SimSession {
     pub match_time_limit_min: u32,
     pub match_potato_timer_sec: u32,
     pub match_condition_limit: u32,
+    pub low_gravity: bool,
     pub match_team_count: u8,
     pub mode_runtime: ModeRuntime,
     solo_cash: modes::SoloCash,
@@ -1175,6 +1176,7 @@ impl SimSession {
             match_time_limit_min: 0,
             match_potato_timer_sec: 60,
             match_condition_limit: 0,
+            low_gravity: false,
             match_team_count: 0,
             mode_runtime,
             solo_cash,
@@ -2693,6 +2695,12 @@ impl SimSession {
             self.match_potato_timer_sec = potato_timer_sec;
         }
         self.apply_persisted_match_options();
+    }
+
+    /// Retail's hidden `Gravity_Scale`, as an arena option. Missions keep stock gravity.
+    pub fn set_low_gravity(&mut self, on: bool) {
+        self.low_gravity = on && self.mission_runtime.is_none();
+        self.world.set_low_gravity(self.low_gravity);
     }
 
     pub fn set_condition_limit(&mut self, condition_limit: u32) {
@@ -10982,7 +10990,7 @@ mod tests {
         assert!(
             // Projecting onto the inclined chassis axis gives an earlier
             // upshift on this slope. Pin the apex as well as lip clearance.
-            (r_eramp1.max_y - 40.66).abs() < 0.05
+            (r_eramp1.max_y - 40.57).abs() < 0.05
                 && r_eramp1.max_vy > 15.0
                 && r_eramp1.end_pos.x < 1750.0,
             "a_eramp1 must launch cleanly airborne past lip (max_y={:.2}, max_vy={:.2}, end_x={:.1})",
@@ -13475,6 +13483,7 @@ Springs = 0
             "Acid_Thrower",
             "Turreted_Acid_Thrower",
             "PopUp_Mine_Dropper",
+            "Bouncing_Missile",
             "Smoke_Sprayer",
             "Acid-X_Special_1",
             "Radar-X_Special_1",

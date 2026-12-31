@@ -251,31 +251,18 @@ pub const LOST_VEHICLES: &[(&str, &str, &str)] = &[
     (
         "ufogen01.vdf",
         "Flyable Area 49 UFO",
-        "Unshipped disc flying saucer with plasma pulse",
+        "Retail mission-only flying saucer with plasma pulse",
     ),
     (
         "helgen01.vdf",
         "Attack Helicopter",
-        "Unshipped disc rotorcraft with full rotor spin & rockets",
+        "Retail mission-only helicopter with rotor spin & rockets",
     ),
     (
         "rbtgen01.vdf",
         "'82rina Giant Boss Robot",
-        "Unshipped boss mech chassis with articulated stomp",
+        "Retail mission-only boss mech with articulated stomp",
     ),
-];
-
-pub const LOST_ORPHAN_MODELS: &[(&str, &str)] = &[
-    ("ufo01.sbx", "Area 49 UFO saucer"),
-    ("heli01.sbx", "Attack Helicopter"),
-    ("robot01.sbx", "'82rina Giant Robot"),
-    ("a_bmb01.sbx", "Unplaced A-Bomb prop"),
-    ("a_tank01.sbx", "Heavy Tank hull"),
-    ("a_sat01.sbx", "Satellite dish array"),
-    ("a_oil01.sbx", "Oil derrick rig"),
-    ("a_cow01.sbx", "Desert cow prop"),
-    ("a_trn01.sbx", "Locomotive train car"),
-    ("a_jet01.sbx", "Area 49 fighter jet"),
 ];
 
 pub fn default_engine_tiers() -> Vec<UpgradeTierInfo> {

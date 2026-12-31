@@ -412,7 +412,7 @@ mod native {
                 .disable::<WinitPlugin>()
                 .disable::<bevy::audio::AudioPlugin>(),
         )
-        .add_plugins(DrivingHudPlugin);
+        .add_plugins((DrivingHudPlugin, i82_render::ground_fade::GroundFadePlugin));
         if launch.start_in_menu {
             app.add_plugins(i82_client::shell::DynaDyneShellPlugin);
         }
@@ -441,6 +441,7 @@ mod native {
                     i82_client::sync_debug_overlay_system,
                     sync_sim_visuals_system,
                     sync_no2_flames_system.after(sync_sim_visuals_system),
+                    i82_client::ground_strips::sync_ground_strips_system,
                     sync_decoy_visuals_system.after(sync_sim_visuals_system),
                     sync_cockpit_lamps_system.after(sync_sim_visuals_system),
                     sync_race_checkpoints_system,
@@ -998,7 +999,8 @@ mod native {
             initial_keybindings,
             bots_enabled: !cli.no_bots,
             render_config: I82RenderConfig {
-                authentic_1999_fog: cli.authentic_fog,
+                // The Classic 1999 preset is what the menu shows without an enhanced flag.
+                authentic_1999_fog: cli.authentic_fog || !enhanced,
                 show_markers: cli.markers,
                 spawn_static_vehicles: false,
                 texture_upscale_2x: enhanced,

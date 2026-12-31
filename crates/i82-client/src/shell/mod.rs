@@ -20,8 +20,9 @@ use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, KEYBIND_LABELS,
-    LOST_AUDIO_PER_PAGE, LaunchSpec, MatchResultSummary, ShellCatalogRes, ShellPersistedSettings,
-    ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, next_campaign_mission, set_keybind,
+    LOST_AUDIO_PER_PAGE, LOW_GRAVITY_FLAG, LaunchSpec, MatchResultSummary, ShellCatalogRes,
+    ShellPersistedSettings, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS,
+    next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -709,6 +710,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
         pending.next_ai_skill = None;
         pending.next_time_limit_min = Some(0);
         pending.next_condition_limit = Some(0);
+        pending.next_low_gravity = Some(false);
         pending.clear_custom_ai_roster = true;
         pending.next_custom_ai_roster = None;
     } else {
@@ -726,6 +728,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
         if let Some(tl) = spec.time_limit_min {
             pending.next_time_limit_min = Some(tl);
         }
+        pending.next_low_gravity = Some(spec.low_gravity);
         if let Some(cl) = spec.condition_limit {
             pending.next_condition_limit = Some(cl);
         }
@@ -774,6 +777,7 @@ fn queue_arena_launch(
             ai_skill,
             time_limit_min: None,
             condition_limit: None,
+            low_gravity: false,
             custom_ai_roster: None,
         },
     );
@@ -1057,6 +1061,7 @@ fn shell_button_system(
                             ai_skill: Some(shell.ia_skill),
                             time_limit_min: Some(p.time_limit_min),
                             condition_limit: Some(p.condition_limit),
+                            low_gravity: shell.ia_low_gravity && shell.lost_features,
                             custom_ai_roster: None,
                         },
                     );
@@ -1086,6 +1091,7 @@ fn shell_button_system(
                         ai_skill: Some(shell.ia_skill),
                         time_limit_min: Some(shell.ia_time_limit_min),
                         condition_limit: Some(shell.ia_condition_limit),
+                        low_gravity: shell.ia_low_gravity && shell.lost_features,
                         custom_ai_roster: roster,
                     },
                 );
@@ -1128,6 +1134,10 @@ fn shell_button_system(
             ShellAction::CycleIaCondition(d) => {
                 shell.ia_condition_limit =
                     (shell.ia_condition_limit as i32 + d).clamp(0, 50) as u32;
+                shell.dirty = true;
+            }
+            ShellAction::ToggleIaLowGravity => {
+                shell.ia_low_gravity = !shell.ia_low_gravity;
                 shell.dirty = true;
             }
             ShellAction::ToggleIaCustomRoster => {
@@ -1472,6 +1482,9 @@ fn shell_button_system(
                 let mode = ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()].slug();
                 let max_weight_class =
                     WEIGHT_CLASS_LIMITS[shell.host_max_weight_idx % WEIGHT_CLASS_LIMITS.len()].0;
+                // The low-gravity button is only shown with Lost Features on.
+                let mut rules = shell.host_restrict_flags.clone();
+                rules.retain(|f| f != LOW_GRAVITY_FLAG || shell.lost_features);
                 let body = serde_json::json!({
                     "name": shell.host_room_name,
                     "description": shell.host_room_desc,
@@ -1485,7 +1498,7 @@ fn shell_button_system(
                     "potato_timer_sec": shell.host_potato_timer_sec,
                     "max_weight_class": max_weight_class,
                     "max_value": shell.host_max_value,
-                    "restrict_flags": shell.host_restrict_flags,
+                    "restrict_flags": rules,
                     "password": shell.host_password.trim(),
                     "sync_launch": shell.host_sync_launch,
                     "auto_respawn": shell.host_auto_respawn,
@@ -2618,6 +2631,7 @@ fn shell_net_and_art_poll_system(
                 .set_match_options(net.room_time_limit_min, net.room_potato_timer_sec);
             sim.session.set_condition_limit(net.room_condition_limit);
             sim.session.set_team_count(net.room_team_count);
+            sim.session.set_low_gravity(net.room_low_gravity());
             crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
             sim.session.set_mp_ai_config(
                 net.room_ai_bots,
@@ -2985,6 +2999,7 @@ fn handle_ws_packet(
                     .set_match_options(net.room_time_limit_min, net.room_potato_timer_sec);
                 sim.session.set_condition_limit(net.room_condition_limit);
                 sim.session.set_team_count(net.room_team_count);
+                sim.session.set_low_gravity(net.room_low_gravity());
                 crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
                 sim.session
                     .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
@@ -3500,8 +3515,8 @@ fn parse_lobby_peer(p: &serde_json::Value) -> LobbyPeerInfo {
 fn is_i82_asset_filename(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     const EXTS: &[&str] = &[
-        ".msa", ".mrm", ".stf", ".sbx", ".six", ".vdf", ".cdf", ".wdf", ".def", ".txt", ".cfg",
-        ".rim", ".tga", ".bmp", ".wav", ".zfs", ".vol", ".ldl", ".slc",
+        ".msa", ".mrm", ".mr~", ".stf", ".sbx", ".six", ".vdf", ".cdf", ".wdf", ".def", ".txt",
+        ".cfg", ".rim", ".tga", ".bmp", ".wav", ".zfs", ".vol", ".ldl", ".slc",
     ];
     EXTS.iter().any(|ext| low.ends_with(ext))
 }
@@ -3826,5 +3841,13 @@ mod tests {
                 rows
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn asset_filename_filter_accepts_compressed_mr_tilde_terrains() {
+        assert!(is_i82_asset_filename("custom.mrm"));
+        assert!(is_i82_asset_filename("custom.mr~"));
+        assert!(is_i82_asset_filename("CUSTOM.MR~"));
     }
 }

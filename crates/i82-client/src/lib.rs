@@ -98,7 +98,9 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
     .to_string()
 }
 
+pub mod ground_strips;
 pub mod shell;
+pub mod storm_bolt;
 
 use std::collections::HashMap;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -115,10 +117,11 @@ use bevy::audio::{AudioSink, AudioSource};
 #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
 use bevy::camera::CameraMainTextureUsages;
 use bevy::camera::CameraProjection;
+use bevy::camera::primitives::Frustum;
 use bevy::camera::{CameraOutputMode, Hdr, Viewport};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
-use bevy::light::{EnvironmentMapLight, NotShadowCaster};
+use bevy::light::EnvironmentMapLight;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceReflections};
@@ -130,6 +133,7 @@ use bevy::prelude::*;
 #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
 use bevy::render::render_resource::TextureUsages;
 use bevy::render::view::ColorGrading;
+use bevy::shape::ViewFrustum;
 #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
 use bevy::solari::{
     pathtracer::{Pathtracer, PathtracingPlugin},
@@ -175,7 +179,7 @@ use i82_render::{
     VehicleBrakeLight, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightFlare,
     VehicleHeadlightProjector, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
     VehiclePoliceLight, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel, WaterBlocks,
     WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
     compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
     main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
@@ -412,6 +416,7 @@ pub struct PendingSceneReload {
     pub next_ai_skill: Option<u8>,
     pub next_time_limit_min: Option<u32>,
     pub next_condition_limit: Option<u32>,
+    pub next_low_gravity: Option<bool>,
     pub next_custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
     pub clear_custom_ai_roster: bool,
 }
@@ -599,6 +604,8 @@ pub struct ActiveSim {
     pub look_yaw_offset: f32,
     handgun: PovHandgun,
     pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool, bool)>,
+    /// Eased keyboard `[throttle, brake]`, see [`ease_key_pedal`].
+    pub key_pedals: [f32; 2],
     pub pending_actions: Vec<String>,
     pub env_sound_timers: Vec<f32>,
     /// Positional looping `.msa` `Object_Header` `Sticky_Sound` emitters (`(pos, wav, radius)`).
@@ -715,18 +722,18 @@ impl Default for KeyBindings {
 
 impl KeyBindings {
     /// Retail 1999 `bindings.def` Numpad driving preset (Numpad 8/2/4/6 drive, Arrows look,
-    /// Space/Control fire & special, Delete scoreboard, PageDown chat).
+    /// Space fires, Right Alt uses and Right Shift cycles specials, Z handbrake, S ignition).
     pub fn retail_1999() -> Self {
         Self {
             accelerate: KeyCode::Numpad8,
             brake: KeyCode::Numpad2,
             steer_left: KeyCode::Numpad4,
             steer_right: KeyCode::Numpad6,
-            handbrake: KeyCode::Numpad0,
+            handbrake: KeyCode::KeyZ,
             fire: KeyCode::Space,
-            use_special: KeyCode::ControlLeft,
-            cycle_weapon: KeyCode::NumpadEnter,
-            cycle_special: KeyCode::NumpadAdd,
+            use_special: KeyCode::AltRight,
+            cycle_weapon: KeyCode::Enter,
+            cycle_special: KeyCode::ShiftRight,
             group_weapons: KeyCode::KeyG,
             target_enemy: KeyCode::KeyE,
             target_friendly: KeyCode::KeyF,
@@ -734,7 +741,7 @@ impl KeyBindings {
             horn: KeyCode::KeyH,
             exit_enter: KeyCode::KeyX,
             map: KeyCode::KeyM,
-            start_engine: KeyCode::KeyI,
+            start_engine: KeyCode::KeyS,
             headlights: KeyCode::KeyL,
             poetry: KeyCode::KeyP,
             respawn: KeyCode::KeyR,
@@ -1819,7 +1826,8 @@ pub struct VfxAssets {
     pub living_damage_smoke_mats: [Handle<StandardMaterial>; 8],
     pub skid_mat: Handle<StandardMaterial>,
     pub brass_mat: Handle<StandardMaterial>,
-    pub oil_mat: Handle<StandardMaterial>,
+    /// Oil and fire trails (`tfx_oil.tga`), faintest first.
+    pub oil_strip_mats: [Handle<StandardMaterial>; ground_strips::FADE_STEPS],
     pub mine_mat: Handle<StandardMaterial>,
     pub explosion_mat: Handle<StandardMaterial>,
     pub shockwave_mat: Handle<StandardMaterial>,
@@ -1935,6 +1943,19 @@ impl VfxAssets {
                 base_color_texture: t,
                 emissive: LinearRgba::new(4.8, 2.2, 0.5, 1.0),
                 alpha_mode: AlphaMode::Add,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
+        // 0x101b9d6d..0x101b9da6: plain white vertices, only alpha changes.
+        let oil_strip_mats = std::array::from_fn(|i| {
+            materials.add(StandardMaterial {
+                base_color: Color::WHITE
+                    .with_alpha((i + 1) as f32 / ground_strips::FADE_STEPS as f32),
+                base_color_texture: oil_tex.clone(),
+                alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2120,17 +2141,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            oil_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.16, 0.17, 0.22, 0.92),
-                base_color_texture: oil_tex,
-                alpha_mode: AlphaMode::Blend,
-                perceptual_roughness: 0.26,
-                reflectance: 0.55,
-                metallic: 0.0,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            oil_strip_mats,
             mine_mat: materials.add(StandardMaterial {
                 base_color: Color::srgb(0.72, 0.22, 0.18),
                 metallic: 0.6,
@@ -2812,49 +2823,6 @@ pub struct ProjectileVisual {
 #[derive(Component)]
 pub struct HazardVisual {
     pub hazard_id: u64,
-    pub world_baked: bool,
-}
-
-fn build_ground_draped_decal_mesh(
-    world: &i82_sim::world::SimWorld,
-    center: Vec3,
-    trail_dir: Vec3,
-    half_width: f32,
-    half_length: f32,
-    clearance_y: f32,
-) -> Mesh {
-    let fwd = Vec3::new(trail_dir.x, 0.0, trail_dir.z).normalize_or(Vec3::Z);
-    let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
-    let mut positions = Vec::with_capacity(9);
-    let mut normals = Vec::with_capacity(9);
-    let mut uvs = Vec::with_capacity(9);
-    for iv in 0..3 {
-        let v = iv as f32 * 0.5;
-        let along = (v - 0.5) * 2.0 * half_length;
-        for iu in 0..3 {
-            let u = iu as f32 * 0.5;
-            let across = (u - 0.5) * 2.0 * half_width;
-            let wx = center.x + right.x * across + fwd.x * along;
-            let wz = center.z + right.z * across + fwd.z * along;
-            let ground = world.sample_ground(Vec3::new(wx, center.y + 4.0, wz));
-            positions.push([wx, ground.height + clearance_y, wz]);
-            normals.push(ground.normal.normalize_or(Vec3::Y).to_array());
-            uvs.push([u, v]);
-        }
-    }
-    let indices: Vec<u32> = vec![
-        0, 3, 1, 1, 3, 4, 1, 4, 2, 2, 4, 5, 3, 6, 4, 4, 6, 7, 4, 7, 5, 5, 7, 8,
-    ];
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-    .with_inserted_indices(Indices::U32(indices));
-    let _ = mesh.generate_tangents();
-    mesh
 }
 
 #[derive(Component)]
@@ -3045,27 +3013,31 @@ Weapon_Name Turreted_Radar_Missile_Launcher\r\n\
 \t}\r\n\
 }\r\n";
 
+/// `(model, metres right of spawn, metres ahead, height)`. Each spot is flat, reachable ground
+/// clear of retail objects, spawns and the other exhibits; the ground climbs past 80 m ahead.
+/// The 51 m wide jet fits nowhere nearby, so it hangs overhead; the 550 m bridge spans the
+/// east wall with its four piers in the rock.
 const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
-    ("mfcannon", -4.0, 14.0, 6.8),
-    ("ped_arm1", 4.0, 14.0, 6.8),
-    ("sd16txc00", -8.0, 22.0, 5.4),
-    ("a_frzro1", 9.0, 30.0, 5.4),
-    ("a_bmdno1", -12.0, 44.0, 5.4),
-    ("a_swsts1", 12.0, 56.0, 5.4),
-    ("a_mlstrt", -14.0, 74.0, 5.4),
-    ("a_49tnst", 14.0, 88.0, 5.4),
-    ("ref-road", -10.0, 102.0, 5.4),
-    ("a_49swl1", 0.0, 120.0, 5.4),
-    ("sdcfrb00", -10.0, 142.0, 5.4),
-    ("sdcfrr00", 10.0, 142.0, 5.4),
-    ("a_strtn1", 0.0, 165.0, 5.4),
-    ("a_trlog1", -14.0, 178.0, 5.4),
-    ("a_pinet1", -18.0, 160.0, 5.4),
-    ("a_pcypt1", 18.0, 160.0, 5.4),
-    ("lvasgn05", -12.0, 196.0, 5.4),
-    ("a_wsign1", 12.0, 196.0, 5.4),
-    ("a_micry1", -8.0, 212.0, 5.4),
-    ("aabngsgn", 14.0, 224.0, 5.4),
+    ("mfcannon", 15.0, -35.0, 9.0),
+    ("ped_arm1", 7.0, -16.0, 6.8),
+    ("sd16txc00", 23.0, -34.0, 7.2),
+    ("a_frzro1", 14.0, 80.0, 36.0),
+    ("a_bmdno1", 22.0, 70.0, 5.4),
+    ("a_swsts1", -1.0, 52.0, 5.4),
+    ("a_mlstrt", 18.0, 9.0, 5.4),
+    ("a_49tnst", -179.0, -50.0, 0.1),
+    ("ref-road", 86.0, 0.0, 5.4),
+    ("a_49swl1", 41.0, -58.0, 10.0),
+    ("sdcfrb00", 43.0, -34.0, 5.8),
+    ("sdcfrr00", 43.0, -42.0, 7.1),
+    ("a_strtn1", -25.0, -79.0, 22.9),
+    ("a_trlog1", -5.0, 62.0, 5.4),
+    ("a_pinet1", 45.0, -50.0, 8.1),
+    ("a_pcypt1", 7.0, -26.0, 6.9),
+    ("lvasgn05", 56.0, 23.0, 5.4),
+    ("a_wsign1", 39.0, 64.0, 5.4),
+    ("a_micry1", 0.0, 73.0, 5.4),
+    ("aabngsgn", 51.0, 52.0, 5.4),
 ];
 
 /// Registers the synthetic Lost Features Vault static overlay files (`lostbike.vdf`,
@@ -3084,8 +3056,9 @@ pub fn register_lost_features_static_overlays(overlay: &MemoryOverlayProvider) {
     for (idx, &(stem, _, _, _)) in LOST_MUSEUM_LAYOUT.iter().enumerate() {
         let stf_name = format!("lost_orph{idx}.stf");
         if !overlay.exists(&stf_name) {
+            // Without BSP_Collision each exhibit is one solid box, 550 m long for `ref-road`.
             let stf_text = format!(
-                "Structure_Object\r\nEntity_Data {{\r\n\tGeometry_Files {{\r\n\t\tMax_Radius = 40.0\r\n\t\t{stem}.six\r\n\t}}\r\n\tSurface_Audio_Type\tConcrete\r\n}}\r\nStructure_Data {{\r\n}}\r\n"
+                "Structure_Object\r\nEntity_Data {{\r\n\tGeometry_Files {{\r\n\t\tMax_Radius = 40.0\r\n\t\t{stem}.six\r\n\t}}\r\n\tSurface_Audio_Type\tConcrete\r\n}}\r\nStructure_Data {{\r\n\tBSP_Collision\r\n}}\r\n"
             );
             overlay.insert(&stf_name, stf_text.into_bytes());
         }
@@ -3093,7 +3066,7 @@ pub fn register_lost_features_static_overlays(overlay: &MemoryOverlayProvider) {
 }
 
 /// Synthesizes `m07a.msa` (pointing at the unshipped 35th retail terrain `m07a.mrm` plus
-/// the 20 unplaced retail `.sbx` museum models lined up ahead of spawn) along with
+/// the 20 unplaced retail `.sbx` museum models set out around spawn) along with
 /// `m07a.map` and `m07a.tga` cloned from retail `m07` whenever `m07.msa` is available.
 pub fn synthesize_m07a_overlay_from_m07(
     base: &dyn VfsProvider,
@@ -3700,6 +3673,7 @@ pub fn spawn_playable_arena(
             look_yaw_offset: 0.0,
             handgun: default(),
             gamepad_input: None,
+            key_pedals: [0.0; 2],
             pending_actions: Vec::new(),
             env_sound_timers: init_env_timers,
             sticky_sounds,
@@ -4794,6 +4768,9 @@ pub fn step_simulation_system(
             .is_some_and(|pi| !sim_res.session.vehicles[pi].is_active()),
     };
 
+    if player_inactive_or_pending || sim_res.session.player_control == ControlMode::OnFoot {
+        sim_res.key_pedals = [0.0; 2];
+    }
     if !in_freecam {
         if sim_res.session.player_control != ControlMode::OnFoot {
             let fire_held = keys.pressed(kb.fire)
@@ -4804,18 +4781,16 @@ pub fn step_simulation_system(
                 // so manual Melee respawn requests trigger via DLL 0x100d808b..0x100d813e.
                 cmd.vehicle.fire = fire_held;
             } else {
-                if keys.pressed(kb.accelerate)
+                let gas_held = keys.pressed(kb.accelerate)
                     || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowUp))
-                    || keys.pressed(KeyCode::Numpad8)
-                {
-                    cmd.vehicle.throttle = 1.0;
-                }
-                if keys.pressed(kb.brake)
+                    || keys.pressed(KeyCode::Numpad8);
+                let brake_held = keys.pressed(kb.brake)
                     || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowDown))
-                    || keys.pressed(KeyCode::Numpad2)
-                {
-                    cmd.vehicle.brake = 1.0;
+                    || keys.pressed(KeyCode::Numpad2);
+                for (pedal, held) in sim_res.key_pedals.iter_mut().zip([gas_held, brake_held]) {
+                    *pedal = ease_key_pedal(*pedal, held, time.delta_secs());
                 }
+                [cmd.vehicle.throttle, cmd.vehicle.brake] = sim_res.key_pedals;
                 let mut steer = 0.0_f32;
                 if keys.pressed(kb.steer_left)
                     || (!retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft))
@@ -4834,7 +4809,7 @@ pub fn step_simulation_system(
                 cmd.vehicle.steer = resolved_steer;
                 cmd.vehicle.steer_is_analog = steer_is_analog;
                 cmd.vehicle.handbrake = keys.pressed(kb.handbrake)
-                    || keys.pressed(KeyCode::ShiftRight)
+                    || (!retail_numpad_driving && keys.pressed(KeyCode::ShiftRight))
                     || keys.pressed(KeyCode::KeyZ);
                 cmd.vehicle.fire = fire_held;
                 cmd.vehicle.use_special =
@@ -5077,6 +5052,7 @@ pub fn step_simulation_system(
                             let (s, w, ms) = match class {
                                 WeaponClass::Cannon | WeaponClass::Mortar => (0.55, 0.35, 110),
                                 WeaponClass::Rocket
+                                | WeaponClass::BouncingMissile
                                 | WeaponClass::IrMissile
                                 | WeaponClass::RadarMissile => (0.38, 0.45, 95),
                                 WeaponClass::Laser | WeaponClass::Flame => (0.12, 0.25, 55),
@@ -5785,6 +5761,7 @@ pub fn step_simulation_system(
                             ));
                         }
                         WeaponClass::Rocket
+                        | WeaponClass::BouncingMissile
                         | WeaponClass::IrMissile
                         | WeaponClass::RadarMissile => {
                             sim_res
@@ -6176,37 +6153,26 @@ pub fn step_simulation_system(
                 sim_mut.thunder_timer = 9.0 + frac * 15.0;
                 sim_mut.thunder_flash_timer = 0.16;
                 sim_mut.thunder_sound_delay = 0.55 + frac * 1.25;
-                // Retail DLL 0x1008d1d0..0x1008d2e4: spawn electric.tga storm bolt (-50 m/s vertical)
-                if let Some(vfx_assets) = vfx.as_deref() {
+                // Retail never shows a bolt here; the finished one is a lost feature.
+                let lost_features = audio_bank.as_deref().is_some_and(|b| b.lost_features_audio);
+                if let Some(vfx_assets) = vfx.as_deref().filter(|_| lost_features) {
                     let origin = sim_mut
                         .session
                         .player_vehicle_index()
                         .map(|i| sim_mut.session.vehicles[i].position)
                         .unwrap_or(sim_mut.session.pedestrian.position);
                     let angle = now_secs * 1.9;
-                    let strike = origin + Vec3::new(angle.cos() * 115.0, 0.0, angle.sin() * 115.0);
-                    let ground_y = sim_mut.session.world.sample_ground(strike).height;
-                    let top = Vec3::new(strike.x, ground_y + 110.0, strike.z);
-                    let bot = Vec3::new(strike.x + 8.0, ground_y, strike.z - 6.0);
-                    let delta = bot - top;
-                    let len = delta.length().max(1.0);
-                    let rot = Quat::from_rotation_arc(Vec3::Z, delta / len);
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: Vec3::new(0.0, -50.0, 0.0),
-                            age: 0.0,
-                            max_age: 0.28,
-                            start_scale: 1.0,
-                            end_scale: 0.25,
-                            gravity: 0.0,
-                        },
-                        Mesh3d(vfx_assets.unit_beam_mesh.clone()),
-                        MeshMaterial3d(vfx_assets.electric_mat.clone()),
-                        Transform::from_translation((top + bot) * 0.5)
-                            .with_rotation(rot)
-                            .with_scale(Vec3::new(1.1, 1.1, len)),
-                        ChildOf(sim_mut.arena_root),
-                    ));
+                    let mut strike =
+                        origin + Vec3::new(angle.cos() * 115.0, 0.0, angle.sin() * 115.0);
+                    strike.y = sim_mut.session.world.sample_ground(strike).height;
+                    storm_bolt::spawn(
+                        &mut commands,
+                        &mut meshes,
+                        vfx_assets.electric_mat.clone(),
+                        sim_mut.arena_root,
+                        strike,
+                        now_secs.to_bits(),
+                    );
                 }
             }
             if sim_mut.thunder_sound_delay >= 0.0 {
@@ -7985,7 +7951,9 @@ pub fn sync_sim_visuals_system(
                 // Retail DLL (`i82sim.unpacked.dll` string table): in-flight IR & Radar
                 // missiles use `missile1.sbx` (Body + Fins_Tail + Fins_Head + mrckflam.tga);
                 // `grlirmis.wdf`/`grradmis.wdf` mount `gmaim9.sbx`/`gmdrrdr.sbx` on the hull.
-                WeaponClass::IrMissile | WeaponClass::RadarMissile => Some("missile1.sbx"),
+                WeaponClass::IrMissile
+                | WeaponClass::RadarMissile
+                | WeaponClass::BouncingMissile => Some("missile1.sbx"),
                 WeaponClass::Mortar => Some("mmortar1.sbx"),
                 // Retail Weapon Class 3 (`0x1019ebc0`): Homekeeper Cannon fires 3D `a_can1.sbx` shell.
                 WeaponClass::Cannon => Some("a_can1.sbx"),
@@ -8033,6 +8001,7 @@ pub fn sync_sim_visuals_system(
             if !spawned_sbx {
                 let (mesh, mat) = match p.class {
                     WeaponClass::Rocket
+                    | WeaponClass::BouncingMissile
                     | WeaponClass::IrMissile
                     | WeaponClass::RadarMissile
                     | WeaponClass::Mortar => (vfx.rocket_mesh.clone(), vfx.rocket_mat.clone()),
@@ -8070,16 +8039,15 @@ pub fn sync_sim_visuals_system(
         let mut existing_haz: HashMap<u64, Entity> = HashMap::new();
         for (e, hv, mut tf) in &mut haz_q {
             if let Some(h) = sim.hazards.iter().find(|h| h.id == hv.hazard_id) {
-                if !hv.world_baked {
-                    tf.translation = h.position + Vec3::Y * 0.08;
-                }
+                tf.translation = h.position + Vec3::Y * 0.08;
                 existing_haz.insert(hv.hazard_id, e);
             } else {
                 commands.entity(e).despawn();
             }
         }
         for h in &sim.hazards {
-            if existing_haz.contains_key(&h.id) {
+            // Trails are drawn by `sync_ground_strips_system`.
+            if h.kind != HazardKind::ProximityMine || existing_haz.contains_key(&h.id) {
                 continue;
             }
             if h.kind == HazardKind::ProximityMine
@@ -8096,73 +8064,13 @@ pub fn sync_sim_visuals_system(
                     &mut images,
                 )
             {
-                commands.entity(ent).insert(HazardVisual {
-                    hazard_id: h.id,
-                    world_baked: false,
-                });
-                continue;
-            }
-            if matches!(h.kind, HazardKind::OilSlick | HazardKind::FirePatch) {
-                let trail_dir = sim
-                    .hazards
-                    .iter()
-                    .filter(|other| {
-                        other.id < h.id
-                            && other.owner_vehicle_id == h.owner_vehicle_id
-                            && other.kind == h.kind
-                    })
-                    .min_by(|a, b| {
-                        let da = (h.position - a.position).length_squared();
-                        let db = (h.position - b.position).length_squared();
-                        da.total_cmp(&db)
-                    })
-                    .and_then(|prev| {
-                        let d = Vec3::new(
-                            h.position.x - prev.position.x,
-                            0.0,
-                            h.position.z - prev.position.z,
-                        );
-                        let len_sq = d.length_squared();
-                        (len_sq > 0.04 && len_sq < 144.0).then(|| d / len_sq.sqrt())
-                    })
-                    .or_else(|| {
-                        sim.vehicles
-                            .iter()
-                            .find(|v| v.id == h.owner_vehicle_id)
-                            .map(|v| {
-                                let f = v.forward();
-                                Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z)
-                            })
-                    })
-                    .unwrap_or(Vec3::Z);
-                let (half_w, half_l, mat) = match h.kind {
-                    HazardKind::OilSlick => (h.radius * 0.92, h.radius * 0.85, vfx.oil_mat.clone()),
-                    HazardKind::FirePatch => {
-                        (h.radius * 1.05, h.radius * 0.88, vfx.oil_fire_mat.clone())
-                    }
-                    HazardKind::ProximityMine => unreachable!(),
-                };
-                let draped = build_ground_draped_decal_mesh(
-                    &sim.world, h.position, trail_dir, half_w, half_l, 0.09,
-                );
-                commands.spawn((
-                    HazardVisual {
-                        hazard_id: h.id,
-                        world_baked: true,
-                    },
-                    Mesh3d(meshes.add(draped)),
-                    MeshMaterial3d(mat),
-                    NotShadowCaster,
-                    Transform::IDENTITY,
-                    ChildOf(sim_res.arena_root),
-                ));
+                commands
+                    .entity(ent)
+                    .insert(HazardVisual { hazard_id: h.id });
                 continue;
             }
             commands.spawn((
-                HazardVisual {
-                    hazard_id: h.id,
-                    world_baked: false,
-                },
+                HazardVisual { hazard_id: h.id },
                 Mesh3d(vfx.decal_mesh.clone()),
                 MeshMaterial3d(vfx.mine_mat.clone()),
                 Transform::from_translation(h.position + Vec3::Y * 0.08)
@@ -9290,6 +9198,7 @@ fn sim_light_sources(
     for p in sim.projectiles.iter().filter(|p| p.remaining_life > 0.0) {
         let (color, intensity, range) = match p.class {
             WeaponClass::Rocket
+            | WeaponClass::BouncingMissile
             | WeaponClass::IrMissile
             | WeaponClass::RadarMissile
             | WeaponClass::Mortar => (Vec3::new(1.0, 0.62, 0.28), 700_000.0, 18.0),
@@ -11246,6 +11155,7 @@ pub fn step_vfx_and_extras_system(
                 WeaponClass::IrMissile
                     | WeaponClass::RadarMissile
                     | WeaponClass::Rocket
+                    | WeaponClass::BouncingMissile
                     | WeaponClass::Mortar
                     | WeaponClass::AcidThrower
                     | WeaponClass::KarpoonChip
@@ -11602,29 +11512,6 @@ pub fn step_vfx_and_extras_system(
                         Mesh3d(vfx_a.billboard_mesh.clone()),
                         MeshMaterial3d(vfx_a.leaf_burst_mat.clone()),
                         Transform::from_translation(rear + jitter * 0.4 + Vec3::Y * 0.2)
-                            .with_rotation(cam_rot),
-                        ChildOf(sim_res.arena_root),
-                    ));
-                }
-            }
-        }
-        // Flickering flames on active FirePatch ground hazards using pfx_oilfire.tga
-        if tick_phase.is_multiple_of(4) {
-            for h in &sim.hazards {
-                if h.kind == HazardKind::FirePatch {
-                    let jitter = ((tick_phase as f32) * 1.7).sin() * 0.45;
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: Vec3::new(jitter, 2.4, -jitter),
-                            age: 0.0,
-                            max_age: 0.55,
-                            start_scale: 0.9,
-                            end_scale: 1.9,
-                            gravity: -0.6,
-                        },
-                        Mesh3d(vfx_a.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_a.oil_fire_mat.clone()),
-                        Transform::from_translation(h.position + Vec3::new(jitter, 0.45, -jitter))
                             .with_rotation(cam_rot),
                         ChildOf(sim_res.arena_root),
                     ));
@@ -12208,6 +12095,10 @@ pub fn process_pending_reload(
     if let Some(cl) = pending.next_condition_limit.take() {
         preserved_condition_limit = cl;
     }
+    let low_gravity = pending
+        .next_low_gravity
+        .take()
+        .unwrap_or_else(|| active_sim.as_ref().is_some_and(|s| s.session.low_gravity));
     if pending.clear_custom_ai_roster {
         pending.clear_custom_ai_roster = false;
         preserved_custom_roster = None;
@@ -12289,6 +12180,7 @@ pub fn process_pending_reload(
             if let Some(sh) = shell_state.as_deref() {
                 new_sim.session.bail_out_dive = sh.bail_out_dive;
             }
+            new_sim.session.set_low_gravity(low_gravity);
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim
                 .session
@@ -12451,6 +12343,78 @@ impl Plugin for RearViewMirrorPlugin {
     }
 }
 
+/// Without storage buffers (WebGL2) Bevy gives every mesh its own metadata buffer and
+/// rebuilds all their bind groups each frame, a third of the browser frame in Vegas.
+/// Rerun that system only when a buffer it binds has been replaced.
+struct MeshBindGroupCachePlugin;
+
+impl Plugin for MeshBindGroupCachePlugin {
+    fn build(&self, _app: &mut App) {}
+
+    // Runs after every plugin has set up, so Bevy's own copy is there to replace.
+    fn cleanup(&self, app: &mut App) {
+        use bevy::ecs::schedule::ScheduleCleanupPolicy;
+        use bevy::pbr::prepare_mesh_bind_groups;
+        use bevy::render::{Render, RenderApp, RenderSystems};
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        let removed = render_app.remove_systems_in_set(
+            Render,
+            prepare_mesh_bind_groups,
+            ScheduleCleanupPolicy::RemoveSystemsOnly,
+        );
+        match removed {
+            Ok(1) => {
+                render_app.add_systems(
+                    Render,
+                    prepare_mesh_bind_groups
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .run_if(mesh_bind_group_buffers_changed),
+                );
+            }
+            other => warn!("mesh bind group cache is off, frame rate will be lower: {other:?}"),
+        }
+    }
+}
+
+fn mesh_bind_group_buffers_changed(
+    instances: Option<
+        Res<
+            bevy::render::batching::no_gpu_preprocessing::BatchedInstanceBuffer<
+                bevy::pbr::MeshUniform,
+            >,
+        >,
+    >,
+    skins: Res<bevy::pbr::SkinUniforms>,
+    morphs: Res<bevy::pbr::MorphUniforms>,
+    allocator: Res<bevy::render::mesh::allocator::MeshAllocator>,
+    built: Option<Res<bevy::pbr::MeshBindGroups>>,
+    mut last_key: Local<Option<u64>>,
+) -> bool {
+    use bevy::render::render_resource::BindingResource;
+    use std::hash::{Hash, Hasher};
+    let Some(BindingResource::Buffer(instance)) =
+        instances.as_deref().and_then(|b| b.instance_data_binding())
+    else {
+        return true;
+    };
+    if built.is_none() || morphs.current_buffer.buffer().is_some() {
+        return true;
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    instance.buffer.hash(&mut h);
+    (instance.offset, instance.size).hash(&mut h);
+    skins.current_buffer.id().hash(&mut h);
+    skins.prev_buffer.id().hash(&mut h);
+    for slab in allocator.metadata_slabs() {
+        slab.hash(&mut h);
+        allocator.buffer_for_slab(slab).map(|b| b.id()).hash(&mut h);
+    }
+    let key = Some(h.finish());
+    std::mem::replace(&mut *last_key, key) != key
+}
+
 /// Retail DLL `0x1016a9c0..0x1016ab07` (R1): half-resolution mirrored planar reflection camera
 /// reflected across `y = AnimatedWater::base_y` and sampled by `PlanarWaterMaterial`.
 struct PlanarWaterReflectionPlugin;
@@ -12577,7 +12541,11 @@ fn sync_planar_water_reflection_system(
         (Entity, &AnimatedWater, &MeshMaterial3d<StandardMaterial>),
         Without<MeshMaterial3d<PlanarWaterMaterial>>,
     >,
-    mut planar_water_q: Query<(&AnimatedWater, &MeshMaterial3d<PlanarWaterMaterial>)>,
+    mut planar_water_q: Query<(
+        &AnimatedWater,
+        &WaterBlocks,
+        &MeshMaterial3d<PlanarWaterMaterial>,
+    )>,
 ) {
     let Some(target) = target else {
         return;
@@ -12623,7 +12591,7 @@ fn sync_planar_water_reflection_system(
     let Ok((mut refl_cam, mut refl_tf, mut refl_proj, refl_fog)) = refl_cam_q.single_mut() else {
         return;
     };
-    let Some((first_water, _)) = planar_water_q.iter().next() else {
+    let Some((first_water, water_blocks, _)) = planar_water_q.iter().next() else {
         refl_cam.is_active = false;
         return;
     };
@@ -12632,7 +12600,18 @@ fn sync_planar_water_reflection_system(
     let want_refl = render_cfg.water_reflections
         && !render_cfg.hardware_raytracing
         && cam_y > first_water.base_y + 0.12
-        && cam_y < first_water.base_y + 110.0;
+        && cam_y < first_water.base_y + 110.0
+        // The mirror view redraws the whole scene, so skip it when no water shows.
+        && water_blocks.in_view(
+            &Frustum(ViewFrustum::from_clip_from_world(
+                &(main_proj.get_clip_from_view() * main_gtf.to_matrix().inverse()),
+            )),
+            main_gtf.translation(),
+            first_water.base_y,
+            main_fog
+                .and_then(|f| linear_fog_range(&f.falloff))
+                .map_or(f32::INFINITY, |(_, end)| end),
+        );
     refl_cam.is_active = want_refl;
 
     let mut refl_vp = Mat4::IDENTITY;
@@ -12666,7 +12645,7 @@ fn sync_planar_water_reflection_system(
     } else {
         0.0
     };
-    for (water, mat_handle) in &mut planar_water_q {
+    for (water, _, mat_handle) in &mut planar_water_q {
         if let Some(mut mat) = water_mats.get_mut(&mat_handle.0) {
             let (_, uv_off) = water.sample(t);
             let rep = water.repeats();
@@ -13053,6 +13032,8 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         DrivingHudPlugin,
         RearViewMirrorPlugin,
         PlanarWaterReflectionPlugin,
+        i82_render::ground_fade::GroundFadePlugin,
+        MeshBindGroupCachePlugin,
         crate::shell::DynaDyneShellPlugin,
     ));
     #[cfg(all(feature = "raytracing", not(target_arch = "wasm32")))]
@@ -13080,6 +13061,8 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
+                ground_strips::sync_ground_strips_system.after(step_simulation_system),
+                storm_bolt::expire_storm_bolts,
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_debug_overlay_system,
             ),
@@ -15780,6 +15763,13 @@ mod wasm_entry {
         push_bridge_cmd(WasmBridgeCmd::InvalidateOverlayAsset(name.to_string()));
     }
 
+    /// Reads an asset from the mounted local overlay (including members unpacked from `.zfs`
+    /// archives such as `wav.zfs`) so browser audio works without a backend server.
+    #[wasm_bindgen]
+    pub fn read_overlay_file(name: &str) -> Option<Vec<u8>> {
+        WASM_OVERLAY.get()?.read_bytes(name).ok()
+    }
+
     #[wasm_bindgen]
     pub fn switch_arena(level: &str) {
         if let Some(lock) = WASM_NEXT_LEVEL.get() {
@@ -16568,6 +16558,8 @@ mod wasm_entry {
             DrivingHudPlugin,
             RearViewMirrorPlugin,
             PlanarWaterReflectionPlugin,
+            i82_render::ground_fade::GroundFadePlugin,
+            MeshBindGroupCachePlugin,
             crate::shell::DynaDyneShellPlugin,
         ))
         .insert_resource(vfs)
@@ -16620,6 +16612,8 @@ mod wasm_entry {
                 sync_wasm_shell_flags_system,
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
+                ground_strips::sync_ground_strips_system.after(step_simulation_system),
+                storm_bolt::expire_storm_bolts,
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_mission_actors_system.after(step_simulation_system),
             ),
@@ -16701,6 +16695,13 @@ mod wasm_entry {
             i82_render::deband_dither_for_config(&render_cfg),
             Transform::from_xyz(0.0, 20.0, 40.0).looking_at(Vec3::ZERO, Vec3::Y),
             FlyCamera::default(),
+            // A coarser light grid: the default costs about 0.5 ms a frame in the browser.
+            bevy::light::cluster::ClusterConfig::FixedZ {
+                total: 768,
+                z_slices: 12,
+                z_config: default(),
+                dynamic_resizing: true,
+            },
             Projection::Perspective(PerspectiveProjection {
                 fov: 65.0_f32.to_radians(),
                 near: 0.2,
@@ -16842,6 +16843,16 @@ fn resolve_snapped_look_yaw(look_left: bool, look_right: bool, look_back: bool) 
     } else {
         0.0
     }
+}
+
+/// Keyboard pedal travel measured from the retail exe: a press jumps to 0.4 and reaches
+/// the floor in 0.3 s; a release falls twice as fast and cuts out below 0.4.
+fn ease_key_pedal(pedal: f32, held: bool, dt: f32) -> f32 {
+    if held {
+        return (pedal.max(0.4) + 2.0 * dt).min(1.0);
+    }
+    let eased = pedal - 4.0 * dt;
+    if eased < 0.4 { 0.0 } else { eased }
 }
 
 fn resolve_vehicle_steer_input(
@@ -20595,6 +20606,23 @@ Vehicle_Data {
     }
 
     #[test]
+    fn key_pedal_follows_the_recorded_retail_ramp() {
+        // (seconds held or released, pedal) from the launch and hbrake recordings.
+        let run = |mut pedal: f32, held, seconds: f32| {
+            for _ in 0..(seconds * 1000.0).round() as usize {
+                pedal = ease_key_pedal(pedal, held, 0.001);
+            }
+            pedal
+        };
+        for (t, want) in [(0.043, 0.478), (0.143, 0.678), (0.246, 0.884), (0.304, 1.0)] {
+            assert!((run(0.0, true, t) - want).abs() < 0.015, "{t}");
+        }
+        for (t, want) in [(0.030, 0.880), (0.101, 0.596), (0.135, 0.460), (0.152, 0.0)] {
+            assert!((run(1.0, false, t) - want).abs() < 0.015, "{t}");
+        }
+    }
+
+    #[test]
     fn wave182_lost_features_vault_synthesizes_m07a_and_20_orphan_stfs() {
         let base = MemoryOverlayProvider::new();
         base.insert(
@@ -20629,6 +20657,7 @@ Vehicle_Data {
         schedule.add_systems((
             sync_sim_visuals_system,
             sync_no2_flames_system,
+            ground_strips::sync_ground_strips_system,
             sync_decoy_visuals_system,
             sync_cockpit_lamps_system,
             sync_regen_glow_system,

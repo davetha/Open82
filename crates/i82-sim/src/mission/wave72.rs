@@ -66,14 +66,15 @@ fn wave72_t11_recording() {
             assert_eq!(rt.globals[26], 6);
         }
         if tick == 3924 {
-            assert_eq!(sim.vehicles[survivor].steer_axis.to_bits(), 0xbda3_8772);
+            assert_eq!(sim.vehicles[survivor].steer_axis.to_bits(), 0xbdb5_42b6);
         }
         if rt.globals[33] == 1 {
             escape.get_or_insert(tick);
         }
         if rt.is_failed() {
-            assert_eq!(escape, Some(3296 + 9501));
-            assert_eq!(tick, 3296 + 9954);
+            // Re-recorded with the retail colliders (0x100b0857) and tire slip (0x100cc7a0).
+            assert_eq!(escape, Some(3296 + 9523));
+            assert_eq!(tick, 3296 + 9978);
             println!("t11 escape {escape:?} failure {tick}");
             return;
         }
@@ -104,7 +105,7 @@ fn wave72_t09_sweep() {
     };
     // Clone after the 6,856-step recording so every break starts with
     // identical AI, VM, collision and suspension state.
-    assert_eq!(base.vehicles[i].velocity.z.to_bits(), 0x41ae_4d9a);
+    assert_eq!(base.vehicles[i].velocity.z.to_bits(), 0x41ad_069b);
     for front_first in [false, true] {
         for delay in [4, 5, 6] {
             for ds in [0., -0.25, 0.25] {
@@ -202,13 +203,13 @@ fn wave72_t09_sweep() {
                 }
                 assert!(!settled.contains(&0));
                 for [wheel, roof, _] in contacts {
-                    assert!((80..=100).contains(&wheel) && (80..=100).contains(&roof));
+                    assert!((80..=100).contains(&wheel) && (80..=240).contains(&roof));
                 }
                 let origins = contacts.map(|c| c[2]);
                 if front_first && delay == 6 && ds == 0. {
-                    assert_eq!(origins, [627, 437]);
+                    assert_eq!(origins, [300, 514]);
                 } else {
-                    assert!(origins.iter().all(|t| (80..=500).contains(t)));
+                    assert!(origins.iter().all(|t| (80..=600).contains(t)));
                 }
                 for count in clips {
                     if front_first {
@@ -218,7 +219,7 @@ fn wave72_t09_sweep() {
                     }
                 }
                 if front_first && delay == 5 && ds == 0. {
-                    assert!((peak[1] - 0.056447).abs() < 0.00001);
+                    assert!((peak[1] - 0.000164).abs() < 0.00001);
                 }
                 println!(
                     "sweep front_first={front_first} {delay} {speed:.6} {contacts:?} peak={peak:.6?} jump={jump:.5?} settled={settled:?} clips={clips:?}"

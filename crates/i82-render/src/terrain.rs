@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use i82_formats::ascii::{MsaLevel, RoadDef, RoadSegment};
 use i82_formats::mrm::{GRID_TILES, HEIGHT_SCALE, MrmTerrain, MrmTile, TILE_SIZE};
@@ -12,7 +11,7 @@ use i82_vfs::VfsProvider;
 use crate::realism::{SurfaceClass, flip_tangent_handedness};
 use crate::rt_bake::ArenaRtBaker;
 use crate::texture::{TextureCache, TextureRole};
-use crate::{I82RenderConfig, RenderResult};
+use crate::{I82RenderConfig, RenderResult, half_diagonal, hidden_beyond};
 
 #[derive(Debug, Default)]
 pub struct TerrainSpawnStats {
@@ -1034,12 +1033,8 @@ pub(crate) fn spawn_terrain_with_baker(
     }
     let (_, fog_max, clip_plane) = crate::effective_fog_range(&msa.world, cfg);
     let terrain_vis_end =
-        fog_max.max(clip_plane) * if cfg.realism.aerial_haze { 1.45 } else { 1.05 } + 220.0;
-    let terrain_vis = VisibilityRange {
-        start_margin: 0.0..0.0,
-        end_margin: terrain_vis_end..terrain_vis_end,
-        use_aabb: true,
-    };
+        fog_max.max(clip_plane) * if cfg.realism.aerial_haze { 1.45 } else { 1.05 };
+    let fading = crate::ground_fade::FadingGround::for_arena(&msa.world, cfg);
     let mut tz = 0;
     while tz < GRID_TILES {
         let mut tx = 0;
@@ -1055,14 +1050,21 @@ pub(crate) fn spawn_terrain_with_baker(
                 if flip {
                     flip_tangent_handedness(&mut mesh);
                 }
+                let half = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+                    Some(VertexAttributeValues::Float32x3(p)) => half_diagonal(p.iter().copied()),
+                    _ => 0.0,
+                };
                 let mesh_handle = meshes.add(mesh);
-                commands.spawn((
+                let mut chunk = commands.spawn((
                     Mesh3d(mesh_handle),
                     MeshMaterial3d(mat_handle),
                     Transform::IDENTITY,
-                    terrain_vis.clone(),
+                    hidden_beyond(terrain_vis_end, half),
                     ChildOf(parent),
                 ));
+                if let Some(fading) = fading {
+                    chunk.insert(fading);
+                }
             };
             if let Some(grid) = &smooth {
                 let buckets = grid.chunk(mrm, tx, tz, chunk_tiles);
@@ -1160,6 +1162,9 @@ pub(crate) fn spawn_terrain_with_baker(
         if !cfg.hardware_raytracing {
             road_ent.insert(NotShadowCaster);
         }
+        if let Some(fading) = fading {
+            road_ent.insert(fading.road());
+        }
         stats.road_count += 1;
     }
 
@@ -1181,7 +1186,6 @@ mod tests {
 
     #[test]
     fn smooth_grid_uses_cubic_heights_area_normals_and_indexed_uv_islands() {
-        use bevy::mesh::VertexAttributeValues;
         let mut terrain = crate::rt_bake::test_terrain();
         terrain.tiles[0].heights = vec![0, 200, 300, 0, 200, 300, 0, 200, 300];
         terrain.tiles[0].tex_flip_u = 1;

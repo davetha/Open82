@@ -458,4 +458,17 @@ mod http_tests {
         assert!(overlay.exists("CUSTOM01.MSA"));
         assert_eq!(overlay.read_bytes("custom01.mrm").unwrap(), b"MRM_PAYLOAD_1234");
     }
+
+    #[test]
+    fn evict_other_terrains_keeps_mr_tilde_sibling() {
+        let overlay = MemoryOverlayProvider::new();
+        overlay.insert("custom01.mr~", encode_lzb_stored(b"TERRAIN_DATA"));
+        overlay.insert("other.mrm", b"OLD_MRM".to_vec());
+        overlay.insert("stale.mr~", encode_lzb_stored(b"OLD_MRT"));
+        let evicted = overlay.evict_other_terrains("custom01.mrm");
+        assert_eq!(evicted, 2);
+        assert_eq!(overlay.read_bytes("custom01.mrm").unwrap(), b"TERRAIN_DATA");
+        assert!(!overlay.exists("other.mrm"));
+        assert!(!overlay.exists("stale.mrm"));
+    }
 }

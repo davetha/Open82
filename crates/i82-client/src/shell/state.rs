@@ -40,6 +40,7 @@ pub struct LaunchSpec {
     pub ai_skill: Option<u8>,
     pub time_limit_min: Option<u32>,
     pub condition_limit: Option<u32>,
+    pub low_gravity: bool,
     pub custom_ai_roster: Option<Vec<CustomBotConfig>>,
 }
 
@@ -139,6 +140,10 @@ pub const RETAIL_RESTRICT_FLAGS: &[(&str, &str)] = &[
     ("no_liquid_throwers", "No Liquid/Flame"),
     ("no_slug", "No Slug/MG"),
 ];
+
+/// Room rule for the Lost Features low-gravity arenas. It travels with the
+/// restriction flags, which the server already sends to every player.
+pub const LOW_GRAVITY_FLAG: &str = "low_gravity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsPreset {
@@ -418,6 +423,7 @@ pub struct ShellCatalogRes {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct TripSaveSlot {
     pub mission: String,
     pub completed: Vec<String>,
@@ -438,6 +444,7 @@ pub struct ShellState {
     pub ia_skill: u8,
     pub ia_time_limit_min: u32,
     pub ia_condition_limit: u32,
+    pub ia_low_gravity: bool,
     pub ia_custom_roster: Vec<CustomBotConfig>,
     pub ia_use_custom_roster: bool,
     pub host_room_name: String,
@@ -522,6 +529,7 @@ impl ShellState {
             ia_bots: 3,
             ia_skill: 1,
             ia_time_limit_min: 0,
+            ia_low_gravity: false,
             ia_condition_limit: 0,
             ia_custom_roster: vec![
                 CustomBotConfig {
@@ -756,6 +764,10 @@ impl ShellState {
     }
 }
 
+fn default_player_name() -> String {
+    "Taurus".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -764,45 +776,160 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_sfx_volume() -> f32 {
+    0.65
+}
+
+fn default_music_volume() -> f32 {
+    0.30
+}
+
+fn deserialize_or_with<'de, T, D>(
+    deserializer: D,
+    default_fn: impl FnOnce() -> T,
+) -> Result<T, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    match T::deserialize(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            warn!("Invalid settings field value, falling back to default: {err}");
+            Ok(default_fn())
+        }
+    }
+}
+
+fn deserialize_or_default<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: serde::de::DeserializeOwned + Default,
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_with(deserializer, T::default)
+}
+
+fn deserialize_or_player_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_with(deserializer, default_player_name)
+}
+
+fn deserialize_or_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_with(deserializer, default_true)
+}
+
+fn deserialize_or_one<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_with(deserializer, default_one)
+}
+
+fn deserialize_or_sfx_volume<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_with(deserializer, default_sfx_volume)
+}
+
+fn deserialize_or_music_volume<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_with(deserializer, default_music_volume)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ShellPersistedSettings {
+    #[serde(deserialize_with = "deserialize_or_player_name")]
     pub player_name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub server_base_url: Option<String>,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub graphics_preset: u8,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub realism_bits: u32,
+    #[serde(deserialize_with = "deserialize_or_true")]
     pub fog_1999: bool,
+    #[serde(deserialize_with = "deserialize_or_true")]
     pub car_shine: bool,
+    #[serde(deserialize_with = "deserialize_or_true")]
     pub water_reflections: bool,
+    #[serde(deserialize_with = "deserialize_or_true")]
     pub lens_flares: bool,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub mirror_enabled: bool,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub show_helper_banners: bool,
+    #[serde(deserialize_with = "deserialize_or_sfx_volume")]
     pub sfx_volume: f32,
+    #[serde(deserialize_with = "deserialize_or_music_volume")]
     pub music_volume: f32,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub muted: bool,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub lost_features: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub profanity_vo: bool,
-    #[serde(default = "default_true")]
+    #[serde(deserialize_with = "deserialize_or_true")]
     pub subtitles_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(deserialize_with = "deserialize_or_true")]
     pub bail_out_dive: bool,
-    #[serde(default = "default_one")]
+    #[serde(deserialize_with = "deserialize_or_one")]
     pub particle_detail: f32,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub vehicle_vdf: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub variant_idx: Option<usize>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub paint: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub keybindings_json: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub completed_missions: Vec<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub last_trip_mission: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub trip_save_slots: Vec<Option<TripSaveSlot>>,
+}
+
+impl Default for ShellPersistedSettings {
+    fn default() -> Self {
+        Self {
+            player_name: default_player_name(),
+            server_base_url: None,
+            graphics_preset: 0,
+            realism_bits: 0,
+            fog_1999: true,
+            car_shine: true,
+            water_reflections: true,
+            lens_flares: true,
+            mirror_enabled: false,
+            show_helper_banners: false,
+            sfx_volume: default_sfx_volume(),
+            music_volume: default_music_volume(),
+            muted: false,
+            lost_features: false,
+            profanity_vo: false,
+            subtitles_enabled: true,
+            bail_out_dive: true,
+            particle_detail: 1.0,
+            vehicle_vdf: None,
+            variant_idx: None,
+            paint: None,
+            keybindings_json: None,
+            completed_missions: Vec::new(),
+            last_trip_mission: None,
+            trip_save_slots: Vec::new(),
+        }
+    }
 }
 
 impl ShellPersistedSettings {
@@ -819,42 +946,175 @@ impl ShellPersistedSettings {
             .map(|h| h.join(".config").join("open82").join("settings.json"))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_corrupt_file(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        for attempt in 0u32..10_000 {
+            let mut candidate = path.as_os_str().to_os_string();
+            if attempt == 0 {
+                candidate.push(".corrupt");
+            } else {
+                candidate.push(format!(".corrupt.{attempt}"));
+            }
+            let candidate = PathBuf::from(candidate);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(bytes) {
+                        error!(
+                            "Failed to write corrupt settings backup {}: {err}",
+                            candidate.display()
+                        );
+                    } else {
+                        error!(
+                            "Preserved unreadable settings copy at {}",
+                            candidate.display()
+                        );
+                    }
+                    return;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    error!(
+                        "Failed to create corrupt settings backup {}: {err}",
+                        candidate.display()
+                    );
+                    return;
+                }
+            }
+        }
+        error!(
+            "Failed to find free corrupt settings backup filename next to {}",
+            path.display()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let mut tmp_path = None;
+        let mut tmp_file = None;
+        for _ in 0..1000 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(format!(".tmp.{pid}.{seq}"));
+            let candidate = PathBuf::from(candidate);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    tmp_path = Some(candidate);
+                    tmp_file = Some(f);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let (Some(tmp_path), Some(mut file)) = (tmp_path, tmp_file) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate temporary settings file",
+            ));
+        };
+        let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn load(game_dir: Option<&PathBuf>) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = game_dir;
-            let raw = web_sys::window()
-                .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item(Self::STORAGE_KEY).ok().flatten())?;
-            serde_json::from_str(&raw).ok()
+            let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten())?;
+            let raw = storage.get_item(Self::STORAGE_KEY).ok().flatten()?;
+            match serde_json::from_str(&raw) {
+                Ok(settings) => Some(settings),
+                Err(err) => {
+                    error!("Failed to parse settings from {}: {err}", Self::STORAGE_KEY);
+                    let corrupt_key = format!("{}.corrupt", Self::STORAGE_KEY);
+                    if let Err(backup_err) = storage.set_item(&corrupt_key, &raw) {
+                        error!(
+                            "Failed to preserve corrupt settings in {corrupt_key}: {backup_err:?}"
+                        );
+                    }
+                    None
+                }
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let path = Self::native_path(game_dir)?;
-            let raw = std::fs::read_to_string(path).ok()?;
-            serde_json::from_str(&raw).ok()
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => {
+                    error!("Failed to read settings {}: {err}", path.display());
+                    return None;
+                }
+            };
+            match serde_json::from_slice(&bytes) {
+                Ok(settings) => Some(settings),
+                Err(err) => {
+                    error!("Failed to parse settings {}: {err}", path.display());
+                    Self::backup_corrupt_file(&path, &bytes);
+                    None
+                }
+            }
         }
     }
 
     pub fn save(&self, game_dir: Option<&PathBuf>) {
-        let Ok(raw) = serde_json::to_string_pretty(self) else {
-            return;
+        let raw = match serde_json::to_string_pretty(self) {
+            Ok(raw) => raw,
+            Err(err) => {
+                error!("Failed to serialize settings: {err}");
+                return;
+            }
         };
         #[cfg(target_arch = "wasm32")]
         {
             let _ = game_dir;
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+                && let Err(err) = storage.set_item(Self::STORAGE_KEY, &raw)
             {
-                let _ = storage.set_item(Self::STORAGE_KEY, &raw);
+                error!("Failed to save settings to {}: {err:?}", Self::STORAGE_KEY);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(path) = Self::native_path(game_dir) {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, raw);
+            let Some(path) = Self::native_path(game_dir) else {
+                error!("Failed to resolve settings path for save");
+                return;
+            };
+            if let Some(parent) = path.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                error!(
+                    "Failed to create settings directory {}: {err}",
+                    parent.display()
+                );
+                return;
+            }
+            if let Err(err) = Self::write_atomic(&path, raw.as_bytes()) {
+                error!("Failed to save settings {}: {err}", path.display());
             }
         }
     }
@@ -951,7 +1211,12 @@ mod tests {
         let mut r99_parsed = KeyBindings::default();
         r99_parsed.apply_json(&r99.to_json());
         assert_eq!(r99_parsed.accelerate, KeyCode::Numpad8);
-        assert_eq!(r99_parsed.use_special, KeyCode::ControlLeft);
+        // bindings.def: "Special Use" Right Alt, "Special Cycle" Right Shift, "Start Engine" S.
+        assert_eq!(r99_parsed.use_special, KeyCode::AltRight);
+        assert_eq!(r99_parsed.cycle_special, KeyCode::ShiftRight);
+        assert_eq!(r99_parsed.cycle_weapon, KeyCode::Enter);
+        assert_eq!(r99_parsed.start_engine, KeyCode::KeyS);
+        assert_eq!(r99_parsed.handbrake, KeyCode::KeyZ);
 
         // Wave 194: 6-slot Trip Campaign save/load serialization roundtrip
         let slot = TripSaveSlot {
@@ -961,5 +1226,98 @@ mod tests {
         let raw = serde_json::to_string(&slot).unwrap();
         let back: TripSaveSlot = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, slot);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn make_temp_settings_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "open82_settings_test_{tag}_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settings_load_missing_file_is_none_without_corrupt_backup() {
+        let dir = make_temp_settings_dir("missing");
+        assert!(ShellPersistedSettings::load(Some(&dir)).is_none());
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "missing settings must create no files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settings_atomic_save_and_corrupt_backup_preserve_damaged_files() {
+        let dir = make_temp_settings_dir("corrupt");
+        let settings_path = dir.join("open82_settings.json");
+
+        let mut initial = ShellPersistedSettings::default();
+        initial.player_name = "Skeeter".to_string();
+        initial.completed_missions = vec!["t01".into(), "t02".into()];
+        initial.save(Some(&dir));
+
+        let loaded = ShellPersistedSettings::load(Some(&dir)).expect("valid save must load");
+        assert_eq!(loaded.player_name, "Skeeter");
+        assert_eq!(loaded.completed_missions, vec!["t01", "t02"]);
+        // Atomic save must not leave behind temp files.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names, vec!["open82_settings.json"]);
+
+        // First corrupt load copies damaged content to `<file>.corrupt`.
+        let damaged_a = b"{ \"completed_missions\": [\"t01\"";
+        std::fs::write(&settings_path, damaged_a).unwrap();
+        assert!(ShellPersistedSettings::load(Some(&dir)).is_none());
+        let corrupt_0 = dir.join("open82_settings.json.corrupt");
+        assert_eq!(std::fs::read(&corrupt_0).unwrap(), damaged_a);
+
+        // Second corrupt load must not overwrite `.corrupt`; it creates `.corrupt.1`.
+        let damaged_b = b"not valid json at all";
+        std::fs::write(&settings_path, damaged_b).unwrap();
+        assert!(ShellPersistedSettings::load(Some(&dir)).is_none());
+        let corrupt_1 = dir.join("open82_settings.json.corrupt.1");
+        assert_eq!(std::fs::read(&corrupt_0).unwrap(), damaged_a);
+        assert_eq!(std::fs::read(&corrupt_1).unwrap(), damaged_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settings_load_survives_unknown_missing_and_single_bad_field() {
+        let dir = make_temp_settings_dir("partial");
+        let settings_path = dir.join("open82_settings.json");
+        let partial_json = r#"{
+            "player_name": "Stampede",
+            "sfx_volume": "loud",
+            "graphics_preset": "ultra_invalid",
+            "unknown_future_flag": true,
+            "completed_missions": ["t01", "t02", "t03"],
+            "trip_save_slots": [{ "mission": "t04", "completed": ["t01", "t02", "t03"] }]
+        }"#;
+        std::fs::write(&settings_path, partial_json).unwrap();
+
+        let loaded = ShellPersistedSettings::load(Some(&dir))
+            .expect("partial/unknown/single-bad-field JSON must still load");
+        assert_eq!(loaded.player_name, "Stampede");
+        assert_eq!(loaded.completed_missions, vec!["t01", "t02", "t03"]);
+        assert_eq!(loaded.trip_save_slots.len(), 1);
+        assert_eq!(loaded.trip_save_slots[0].as_ref().unwrap().mission, "t04");
+        // Bad fields fall back to their defaults instead of discarding campaign progress.
+        assert!((loaded.sfx_volume - 0.65).abs() < 1e-6);
+        assert_eq!(loaded.graphics_preset, 0);
+        assert!(loaded.fog_1999);
+        assert!(!dir.join("open82_settings.json.corrupt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

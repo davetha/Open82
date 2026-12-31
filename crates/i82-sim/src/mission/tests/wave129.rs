@@ -218,7 +218,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
         "t08" => {
             // Wave 140: VDF Armor is added to the CDF pool (0x1006db30).
             // The two brutes and the flyer now survive the tick-1287 fight.
-            assert_eq!(kills, [(2223, 5, Some(6)), (2404, 6, Some(4))]);
+            assert_eq!(kills, [(1746, 5, Some(6)), (2663, 6, Some(6))]);
             assert_eq!(rt.globals[145], 4);
         }
         "t21" => {

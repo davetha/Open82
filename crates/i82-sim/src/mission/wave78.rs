@@ -5409,6 +5409,88 @@ fn wave108_ordnance() {
     );
 }
 
+// 0x101acbc0: the unreachable retail missile ricochets off terrain at half
+// speed, comes to rest, then bursts on its fuse. A car sets it off at once.
+#[test]
+fn lost_bouncing_missile_ricochets_rests_and_bursts() {
+    let mut sim = wave107_session();
+    let mut target = wave103_roster().remove(1);
+    target.position = Vec3::new(500., 0., 500.);
+    sim.vehicles.truncate(1);
+    sim.vehicles.push(target);
+    let mut slot = crate::WeaponCatalog::lost_feature_slot("Bouncing_Missile", "Front").unwrap();
+    assert!(fire108(&mut sim, &mut slot, None));
+    let shot = sim.projectiles[0].clone();
+    assert_eq!(shot.class, crate::WeaponClass::BouncingMissile);
+    let (mut bounces, mut sounds) = (0, 0);
+    let mut burst = None;
+    for tick in 0..400 {
+        let before = sim.projectiles[0].velocity;
+        step108(&mut sim);
+        sounds += sim
+            .events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::MineBounce { .. }))
+            .count();
+        let Some(p) = sim.projectiles.first() else {
+            burst = Some(tick);
+            break;
+        };
+        assert!(p.position.y > -0.01, "sank to {} at {tick}", p.position.y);
+        if before.y < 0. && p.velocity.y > 0. {
+            bounces += 1;
+            assert!(
+                (p.velocity.length() / before.length() - 0.5).abs() < 0.02 || before.length() < 5.
+            );
+        }
+    }
+    assert!(
+        bounces >= 4 && sounds >= 4,
+        "{bounces} bounces, {sounds} sounds"
+    );
+    // 240 m at 60 m/s is a 4 s fuse.
+    assert!(burst.is_some_and(|t| (318..=322).contains(&t)), "{burst:?}");
+    let blast = |sim: &crate::SimSession| {
+        sim.events
+            .iter()
+            .any(|e| matches!(e, SimEvent::Explosion { radius: 12.5, .. }))
+    };
+    assert!(blast(&sim));
+
+    let mut direct = shot;
+    sim.vehicles[1].position = direct.position + direct.velocity.with_y(0.) * 0.2 - Vec3::Y * 0.8;
+    direct.velocity.y = 0.;
+    sim.projectiles.push(direct);
+    let armor = sim.vehicles[1].armor;
+    for _ in 0..40 {
+        step108(&mut sim);
+        if sim.projectiles.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        blast(&sim),
+        "{:?}",
+        sim.projectiles.first().map(|p| p.position)
+    );
+    assert!(sim.vehicles[1].armor < armor);
+}
+
+#[test]
+fn lost_low_gravity_halves_arena_gravity_only() {
+    let mut sim = wave107_session();
+    let stock = sim.world.gravity;
+    sim.set_low_gravity(true);
+    if sim.mission_runtime.is_some() {
+        assert_eq!(sim.world.gravity, stock);
+        sim.mission_runtime = None;
+        sim.set_low_gravity(true);
+    }
+    assert_eq!((stock, sim.world.gravity), (19.6, 9.8));
+    sim.set_low_gravity(false);
+    assert_eq!(sim.world.gravity, stock);
+}
+
 #[test]
 fn wave108_chassis() {
     use crate::vehicle::step_vehicle;
@@ -8795,9 +8877,15 @@ fn wave124_skid_and_wheel_torque() {
     scripted.script_controlled = true;
     let mut rolling = scripted.clone();
     rolling.velocity = Vec3::Z * 8.;
+    let mut yawing = rolling.clone();
     rolling.angular_velocity = Vec3::Z;
     step_vehicle(&mut rolling, Default::default(), &sim.world, FIXED_DT);
-    assert!(rolling.velocity.x < -0.001, "slip {:?}", rolling.velocity);
+    // Slip turns about the vehicle origin at road level, so roll alone gives none.
+    assert!(rolling.velocity.x.abs() < 0.001, "{:?}", rolling.velocity);
+    yawing.angular_velocity = Vec3::Y;
+    step_vehicle(&mut yawing, Default::default(), &sim.world, FIXED_DT);
+    let spin = yawing.angular_velocity;
+    assert!(spin.y < 0.99, "{spin}");
     step_vehicle(&mut car, Default::default(), &sim.world, FIXED_DT);
     step_vehicle(&mut scripted, Default::default(), &sim.world, FIXED_DT);
     assert!(car.angular_velocity.z.abs() > scripted.angular_velocity.z.abs());
@@ -12250,7 +12338,8 @@ fn wave140_fleet() {
                 .unwrap_or(0.)
                 * 0.1
         );
-        let half = ((spec.bbox_max - spec.bbox_min) * 0.5).max(Vec3::splat(0.01));
+        let floor = spec.bbox_min.with_y(0.5 + spec.bbox_bottom_offset);
+        let half = ((spec.bbox_max - floor) * 0.5).max(Vec3::splat(0.01));
         let squared = half * half;
         let inertia = Vec3::new(
             squared.y + squared.z,

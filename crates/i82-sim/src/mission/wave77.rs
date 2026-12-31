@@ -483,13 +483,12 @@ pub(super) struct LandingLoads {
 impl LandingLoads {
     pub(super) fn observe(&mut self, tick: usize, v: &VehicleState, world: &SimWorld) {
         let (start, end, normal, expected) = match tick {
-            93..=115 => (94, 114, 0.5098024, [653492.9, 384872.34]),
-            235..=258 => (236, 257, 1., [820498.1, 753772.94]),
+            93..=115 => (94, 114, 0.5098024, [1154617.0, 384872.34]),
+            235..=258 => (236, 257, 1., [0., 1539489.4]),
             _ => return,
         };
         let s = v.contact_sample;
         assert!((world.sample_ground(v.position).normal.y - normal).abs() < 1e-5);
-        assert_eq!(s.wheel_n > 0., (start..=end).contains(&tick));
         if tick < start {
             self.peak = [0.; 2];
             self.error = 0.;

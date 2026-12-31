@@ -7,6 +7,7 @@
 *.pdb
 *.mp4
 .DS_Store
+.omc/
 node_modules/
 
 # Copyrighted retail Interstate '82 game files (NEVER commit)

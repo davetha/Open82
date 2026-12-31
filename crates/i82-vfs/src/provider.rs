@@ -534,10 +534,11 @@ impl MemoryOverlayProvider {
     /// WebAssembly linear memory bounded across arena switches (Wave 220).
     pub fn evict_other_terrains(&self, keep_key: &str) -> usize {
         let keep = normalize_lookup_key(keep_key);
+        let keep_alt = mr_tilde_sibling(&keep);
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let before = guard.len();
         guard.retain(|k, _| {
-            if k == &keep {
+            if k == &keep || keep_alt.as_deref() == Some(k.as_str()) {
                 return true;
             }
             !(k.ends_with(".mrm") || k.ends_with(".mr~"))

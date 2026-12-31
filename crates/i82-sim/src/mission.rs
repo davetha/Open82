@@ -3122,7 +3122,14 @@ mod tests {
                 // Leave the pursuers behind after the final teleport.
                 if level == "t06" && t == 1600 {
                     let pos = rt.path_anchor(47).unwrap();
-                    let i = actor(&sim, "Dickie3");
+                    let i = ["Dickie3", "Dickie4", "Dickie5"]
+                        .iter()
+                        .find_map(|name| {
+                            sim.vehicles
+                                .iter()
+                                .position(|v| v.matches_actor(name) && v.is_active())
+                        })
+                        .unwrap();
                     stage_trip_car(&mut sim.vehicles[i], pos, Vec3::Z, 0.);
                     stage_trip_car(&mut sim.vehicles[0], pos - Vec3::Z * 30., Vec3::Z, 0.);
                 }
@@ -3292,24 +3299,26 @@ mod tests {
             );
             match level {
                 "t04" => assert_eq!(rt.globals[25], 4),
-                "t06" => assert_eq!((rt.globals[22], rt.globals[23]), (5, 9)),
+                // Dickie4 is the pursuer staged at chaseEndPoint, so its handle is stored.
+                "t06" => assert_eq!((rt.globals[22], rt.globals[23]), (6, 9)),
                 "t07" => assert_eq!(rt.globals[47], 5),
                 "t16" => {
                     // CAR leaves the collision list at 0x1006844f.
-                    assert_eq!(kills[8], (1351, 11));
+                    assert_eq!(kills[8], (1272, 11));
                     assert_eq!((rt.globals[52], rt.globals[81]), (5, 12));
                 }
                 "t23" => assert_eq!((rt.globals[74], rt.globals[94]), (3, 12)),
                 "t24" => {
                     // No push from the wreck at 852 after 0x1006844f.
                     // Path 3 and the result both move three ticks later.
+                    // Pole colliders (0x100b0857) and tire slip (0x100cc7a0) shift the last two again.
                     assert_eq!(
                         phases.iter().map(|p| p.0).collect::<Vec<_>>(),
-                        [744, 1152, 1812]
+                        [744, 1154, 1809]
                     );
                     assert_eq!(kills, [(852, 7)]);
-                    assert_eq!(announced, Some(1812));
-                    assert_eq!(results, [(2052, true)]);
+                    assert_eq!(announced, Some(1809));
+                    assert_eq!(results, [(2049, true)]);
                 }
                 _ => {}
             }

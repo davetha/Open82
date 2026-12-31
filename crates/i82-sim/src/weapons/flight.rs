@@ -49,6 +49,7 @@ impl WeaponClass {
                 | Self::KarpoonHavik
                 | Self::KarpoonMagma
                 | Self::AcidThrower
+                | Self::BouncingMissile
         )
     }
 }
