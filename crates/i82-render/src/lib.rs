@@ -120,6 +120,21 @@ pub fn tonemapping_for_config(
     }
 }
 
+/// Matching `DebandDither` setting so Classic 1999 (`Tonemapping::None`) never emits Bevy's
+/// `DebandDither::Enabled has no effect` warning on Native Vulkan or WebGL2.
+pub fn deband_dither_for_config(
+    cfg: &I82RenderConfig,
+) -> bevy::core_pipeline::tonemapping::DebandDither {
+    if matches!(
+        tonemapping_for_config(cfg),
+        bevy::core_pipeline::tonemapping::Tonemapping::None
+    ) {
+        bevy::core_pipeline::tonemapping::DebandDither::Disabled
+    } else {
+        bevy::core_pipeline::tonemapping::DebandDither::Enabled
+    }
+}
+
 /// Applies retail `Water Reflections` (`R1`/`U6`) specular/roughness response to a water material.
 pub fn apply_water_reflection_material(
     mat: &mut StandardMaterial,

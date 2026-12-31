@@ -690,6 +690,7 @@ mod native {
                 Camera3d::default(),
                 IsDefaultUiCamera,
                 i82_render::tonemapping_for_config(&render_cfg),
+                i82_render::deband_dither_for_config(&render_cfg),
                 RenderTarget::Image(target_handle.clone().into()),
                 transform,
                 Projection::Perspective(PerspectiveProjection {

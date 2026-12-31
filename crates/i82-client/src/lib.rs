@@ -3823,6 +3823,7 @@ pub fn setup_initial_scene(
         Camera3d::default(),
         IsDefaultUiCamera,
         i82_render::tonemapping_for_config(&render_cfg),
+        i82_render::deband_dither_for_config(&render_cfg),
         transform,
         FlyCamera {
             yaw,
@@ -12145,9 +12146,11 @@ pub fn process_pending_reload(
                 fly.yaw = yaw;
                 fly.pitch = pitch;
                 // The web camera exists before any arena has been loaded.
-                commands
-                    .entity(camera)
-                    .insert((fog, i82_render::tonemapping_for_config(&render_cfg)));
+                commands.entity(camera).insert((
+                    fog,
+                    i82_render::tonemapping_for_config(&render_cfg),
+                    i82_render::deband_dither_for_config(&render_cfg),
+                ));
             }
             let snap = new_sim.session.hud_snapshot_with_helpers(false);
             let beacon_dist = mission_beacon_dist_m(&new_sim.session);
@@ -12261,7 +12264,10 @@ impl Plugin for PlanarWaterReflectionPlugin {
 fn sync_camera_tonemapping_system(
     render_cfg: Res<I82RenderConfig>,
     mut cams: Query<
-        &mut Tonemapping,
+        (
+            &mut Tonemapping,
+            Option<&mut bevy::core_pipeline::tonemapping::DebandDither>,
+        ),
         (
             Or<(With<FlyCamera>, With<RearViewMirrorCamera>)>,
             Without<WaterReflectionCamera>,
@@ -12272,8 +12278,12 @@ fn sync_camera_tonemapping_system(
         return;
     }
     let desired = i82_render::tonemapping_for_config(&render_cfg);
-    for mut tm in &mut cams {
+    let desired_dither = i82_render::deband_dither_for_config(&render_cfg);
+    for (mut tm, dither) in &mut cams {
         *tm = desired;
+        if let Some(mut d) = dither {
+            *d = desired_dither;
+        }
     }
 }
 
@@ -12449,6 +12459,10 @@ fn spawn_rear_view_mirror(
         .as_deref()
         .map(i82_render::tonemapping_for_config)
         .unwrap_or(Tonemapping::None);
+    let deband_dither = render_cfg
+        .as_deref()
+        .map(i82_render::deband_dither_for_config)
+        .unwrap_or(bevy::core_pipeline::tonemapping::DebandDither::Disabled);
     commands.spawn((
         RearViewMirrorCamera,
         Camera3d::default(),
@@ -12466,6 +12480,7 @@ fn spawn_rear_view_mirror(
         },
         Msaa::Off,
         tonemapping,
+        deband_dither,
         main_fog.single().cloned().unwrap_or_default(),
         Projection::Perspective(PerspectiveProjection {
             fov: 27.0_f32.to_radians(),
@@ -16435,6 +16450,7 @@ mod wasm_entry {
             Camera3d::default(),
             IsDefaultUiCamera,
             i82_render::tonemapping_for_config(&render_cfg),
+            i82_render::deband_dither_for_config(&render_cfg),
             Transform::from_xyz(0.0, 20.0, 40.0).looking_at(Vec3::ZERO, Vec3::Y),
             FlyCamera::default(),
             Projection::Perspective(PerspectiveProjection {

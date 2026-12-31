@@ -1,7 +1,7 @@
 use bevy::asset::{AssetPath, embedded_asset, embedded_path};
 use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
-use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat, TextureUsages,
@@ -117,6 +117,7 @@ pub fn spawn_water_reflection_camera(
             WaterReflectionCamera,
             Camera3d::default(),
             Tonemapping::None,
+            DebandDither::Disabled,
             Msaa::Off,
             DistanceFog::default(),
             Camera {
