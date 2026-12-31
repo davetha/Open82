@@ -13633,6 +13633,15 @@ mod wasm_entry {
         }
     }
 
+    // No server has an `m07a.msa`: the client builds the arena from these m07 files.
+    const M07A_SOURCES: [&str; 3] = ["m07.msa", "m07.map", "m07.tga"];
+
+    fn enqueue_m07a_sources(loader: &mut WasmAssetLoader) {
+        for file in M07A_SOURCES {
+            enqueue_fetch(loader, file);
+        }
+    }
+
     fn wasm_start_level_fetch(mut loader: ResMut<WasmAssetLoader>) {
         if loader.stage == WasmLoadStage::FetchingMsa {
             let msa_name = if loader.level.to_ascii_lowercase().ends_with(".msa") {
@@ -13642,11 +13651,15 @@ mod wasm_entry {
             };
             let level_copy = loader.level.clone();
             let startup_vdf = loader.pending_vehicle.clone();
-            enqueue_fetch(&mut loader, &msa_name);
+            if level_copy.eq_ignore_ascii_case("m07a") {
+                enqueue_m07a_sources(&mut loader);
+            } else {
+                enqueue_fetch(&mut loader, &msa_name);
+                enqueue_level_radar(&mut loader, None, &level_copy);
+            }
             if let Some(vdf) = startup_vdf {
                 enqueue_fetch(&mut loader, &vdf);
             }
-            enqueue_level_radar(&mut loader, None, &level_copy);
         }
         for starter in [
             "terr_sq.def",
@@ -14049,9 +14062,7 @@ mod wasm_entry {
                     super::register_lost_features_static_overlays(ov);
                 }
                 if !vfs.overlay.exists("m07a.msa") {
-                    enqueue_fetch(&mut loader, "m07.msa");
-                    enqueue_fetch(&mut loader, "m07.map");
-                    enqueue_fetch(&mut loader, "m07.tga");
+                    enqueue_m07a_sources(&mut loader);
                 }
             } else {
                 enqueue_level_radar(&mut loader, Some(&vfs.overlay), &new_level);
@@ -15256,7 +15267,7 @@ mod wasm_entry {
             super::prune_old_arena_bound_retries(&mut loader.pending_remote_vdfs);
             if msa_name_early.eq_ignore_ascii_case("m07a.msa")
                 && !vfs.overlay.exists("m07a.msa")
-                && vfs.overlay.exists("m07.msa")
+                && M07A_SOURCES.iter().all(|f| vfs.overlay.exists(f))
             {
                 let _ = super::synthesize_m07a_overlay_from_m07(vfs.overlay.as_ref(), &vfs.overlay);
                 if let Some(ov) = WASM_OVERLAY.get() {

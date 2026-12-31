@@ -210,9 +210,13 @@ fn setup_shell_system(
         {
             net.server_base_url = url.trim().to_string();
         }
-        saved.graphics_preset_enum().apply(&mut render_cfg);
-        render_cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
-        render_cfg.authentic_1999_fog = saved.fog_1999;
+        // Only command-line graphics flags can have changed this before the menu exists, and
+        // they win over the saved choice.
+        if GraphicsPreset::from_config(&render_cfg) == GraphicsPreset::Classic1999 {
+            saved.graphics_preset_enum().apply(&mut render_cfg);
+            render_cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
+            render_cfg.authentic_1999_fog = saved.fog_1999;
+        }
         render_cfg.car_shine = saved.car_shine;
         render_cfg.water_reflections = saved.water_reflections;
         if let Some(ho) = hud_opts.as_deref_mut() {

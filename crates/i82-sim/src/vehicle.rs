@@ -2351,6 +2351,16 @@ fn resolve_pill_world_collision(
         .filter_map(|&fraction| {
             let sample = center + fwd * (fraction * nose_tail);
             let (hit, prop) = world.wall_hit(sample, radius, spec.half_height, clearance)?;
+            // A low slab between this end and the middle of the car is already under the
+            // hull (the car came down on it). Obeying it pins the car there for good.
+            if fraction * hit.normal.dot(fwd) > 0.8 * fraction.abs()
+                && [0., 0.25, 0.5, 0.75].iter().any(|t| {
+                    let under = center + fwd * (fraction * nose_tail * t);
+                    world.inside_solid(under + Vec3::Y * underside)
+                })
+            {
+                return None;
+            }
             let point = sample - hit.normal * radius;
             Some((hit, point, prop))
         })

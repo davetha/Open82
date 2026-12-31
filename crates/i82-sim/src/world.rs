@@ -149,6 +149,19 @@ pub struct MeshCollider {
 }
 
 impl MeshCollider {
+    // Is this point under the outside of a low cap? In a room the nearest face overhead
+    // is a ceiling, which faces down.
+    fn encloses(&self, p: Vec3) -> bool {
+        const REACH: f32 = 2.;
+        self.floor_tris
+            .iter()
+            .filter(|t| t.max_y > p.y && t.min_y < p.y + REACH)
+            .filter_map(|t| Some((tri_height_at_xz(t, p.x, p.z)?, t.faces_up)))
+            .filter(|(y, _)| (p.y..p.y + REACH).contains(y))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .is_some_and(|(_, up)| up)
+    }
+
     /// Mark a discontinuity even if both transitions happen between strides.
     pub fn set_active(&mut self, active: bool) {
         if self.active != active {
@@ -2749,6 +2762,11 @@ impl SimWorld {
         }
     }
 
+    pub(crate) fn inside_solid(&self, p: Vec3) -> bool {
+        self.meshes_at_point(p.x, p.z)
+            .any(|m| !m.is_support && m.encloses(p))
+    }
+
     fn horizontal_in<'a>(
         pos: Vec3,
         radius: f32,
@@ -2780,6 +2798,8 @@ impl SimWorld {
             {
                 continue;
             }
+            // Best push from the faces the sample is behind.
+            let mut behind: Option<(Vec3, Vec3)> = None;
             for tri in &mc.wall_tris {
                 if tri.max_y <= min_y
                     || max_y < tri.min_y
@@ -2790,16 +2810,20 @@ impl SimWorld {
                 {
                     continue;
                 }
-                // A car already straddling a low slab dips below its edge as it pitches. The
-                // edge must not then push it further in and trap it.
-                if clearance.hull_top.is_some() && tri.max_y < min_y + 0.15 {
+                let mut backface = false;
+                if clearance.hull_top.is_some() {
                     let outward = if tri.faces_up || tri.normal.y == 0. {
                         tri.normal
                     } else {
                         -tri.normal
                     };
                     if (wall_center - tri.a).with_y(0.).dot(outward) < 0. {
-                        continue;
+                        // A car already straddling a low slab dips below its edge as it
+                        // pitches. The edge must not then push it further in and trap it.
+                        if tri.max_y < min_y + 0.15 {
+                            continue;
+                        }
+                        backface = true;
                     }
                 }
                 let closest = closest_point_on_triangle(wall_center, tri.a, tri.b, tri.c);
@@ -2833,12 +2857,26 @@ impl SimWorld {
                         (hn, radius * 0.5)
                     };
                     let push = n * pen;
-                    if push.length_squared() > best_push.length_squared() {
+                    if backface {
+                        if behind.is_none_or(|(b, _)| push.length_squared() > b.length_squared()) {
+                            behind = Some((push, n));
+                        }
+                    } else if push.length_squared() > best_push.length_squared() {
                         best_push = push;
                         best_normal = n;
                         owner = mc.prop_id;
                     }
                 }
+            }
+            // Inside a low solid (the car came down on top of it) the faces all push inward,
+            // which held the car there for good.
+            if let Some((push, n)) = behind
+                && !mc.encloses(wall_center.with_y(min_y))
+                && push.length_squared() > best_push.length_squared()
+            {
+                best_push = push;
+                best_normal = n;
+                owner = mc.prop_id;
             }
         }
 
@@ -3749,8 +3787,40 @@ mod scenery_box_tests {
             ..Default::default()
         };
         for _ in 0..160 {
-            crate::vehicle::step_vehicle(&mut car, input.clone(), &sim.world, crate::FIXED_DT);
+            crate::vehicle::step_vehicle(&mut car, input, &sim.world, crate::FIXED_DT);
         }
         assert!(car.position.z > 2155.0, "stopped at {:?}", car.position);
+    }
+
+    /// Cars that came down across the t17 tunnel parapet or an m04 street block were held
+    /// between its two faces for good.
+    #[test]
+    fn car_straddling_a_slab_drives_off_it() {
+        let mode = crate::modes::GameMode::KillFest;
+        for (level, start, heading) in [
+            ("t17", Vec3::new(1388.0, 130.3, 1734.8), Vec3::NEG_Z),
+            ("t17", Vec3::new(1776.7, 130.0, 1733.5), Vec3::NEG_Z),
+            ("m04", Vec3::new(312.0, 60.75, 1529.3), Vec3::NEG_Z),
+        ] {
+            let Some(sim) = crate::tests::load_test_session_mode(level, mode, false) else {
+                return;
+            };
+            let moved = [1.0, -1.0].map(|pedal: f32| {
+                let mut car = sim.vehicles[0].clone();
+                car.reset_at(start, Quat::from_rotation_arc(Vec3::Z, heading));
+                car.engine_running = true;
+                car.occupied = true;
+                let input = crate::vehicle::VehicleInput {
+                    throttle: pedal.max(0.0),
+                    brake: (-pedal).max(0.0),
+                    ..Default::default()
+                };
+                for _ in 0..240 {
+                    crate::vehicle::step_vehicle(&mut car, input, &sim.world, crate::FIXED_DT);
+                }
+                (car.position - start).xz().length()
+            });
+            assert!(moved[0].max(moved[1]) > 4.0, "{level} {start:?}: {moved:?}");
+        }
     }
 }
