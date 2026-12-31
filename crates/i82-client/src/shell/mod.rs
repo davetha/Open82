@@ -2620,20 +2620,22 @@ fn shell_net_and_art_poll_system(
                 .enumerate()
                 .fold(0u8, |acc, (i, &b)| acc | if b { 1 << i } else { 0 });
             let ped_anim = crate::ped_animation_code(ped);
-            // P1-19: Only attach the full multi-KB custom_vdf payload when it changed, when
-            // room peer membership changed, or every 5 seconds as a lightweight keepalive.
+            // P1-19 + Wave 202: Only attach the full multi-KB custom_vdf payload when it changed,
+            // when room peer membership changed, or every 5 seconds as a lightweight keepalive.
+            // Transitioning Some(_) -> None sends Some("") (explicit clear token per mp.rs Wave 86B).
             net.vdf_keepalive_accum += 0.05;
-            let send_vdf = sim.persisted_custom_vdf != net.last_sent_custom_vdf
-                || net.peers.len() != net.last_sent_vdf_peer_count
-                || net.vdf_keepalive_accum >= 5.0;
-            let custom_vdf_wire: Option<&str> = if send_vdf {
+            let (custom_vdf_wire, sent_update) = next_outbound_custom_vdf(
+                sim.persisted_custom_vdf.as_deref(),
+                net.last_sent_custom_vdf.as_deref(),
+                net.peers.len(),
+                net.last_sent_vdf_peer_count,
+                net.vdf_keepalive_accum,
+            );
+            if sent_update {
                 net.last_sent_custom_vdf = sim.persisted_custom_vdf.clone();
                 net.last_sent_vdf_peer_count = net.peers.len();
                 net.vdf_keepalive_accum = 0.0;
-                sim.persisted_custom_vdf.as_deref()
-            } else {
-                None
-            };
+            }
             let pkt = serde_json::json!({
                 "type": "state",
                 "pos": [pos.x, pos.y, pos.z],
@@ -3029,16 +3031,25 @@ fn handle_ws_packet(
                         ped_vel,
                         ped_grounded,
                     );
-                    if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
-                        && !cv.trim().is_empty()
-                    {
-                        if !sim.session.set_remote_custom_vdf(pid, cv, vfs) {
-                            #[cfg(target_arch = "wasm32")]
-                            crate::wasm_queue_remote_peer_vdf(pid, cv.to_string(), true);
+                    match p.get("custom_vdf").and_then(|s| s.as_str()) {
+                        Some(cv) if !cv.trim().is_empty() => {
+                            if !sim.session.set_remote_custom_vdf(pid, cv, vfs) {
+                                #[cfg(target_arch = "wasm32")]
+                                crate::wasm_queue_remote_peer_vdf(pid, cv.to_string(), true);
+                            }
                         }
-                    } else if !sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs) {
-                        #[cfg(target_arch = "wasm32")]
-                        crate::wasm_queue_remote_peer_vdf(pid, vehicle.clone(), false);
+                        Some(_) => {
+                            // Explicit empty string ("") from server Wave 86B: peer cleared custom VDF.
+                            #[cfg(target_arch = "wasm32")]
+                            crate::wasm_queue_remote_peer_vdf(pid, vehicle.clone(), false);
+                            let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                        }
+                        None => {
+                            // Stripped unchanged 20 Hz pose tick: never clear an active custom VDF!
+                            if !crate::is_synthetic_runtime_vdf(&vehicle) {
+                                let _ = sim.session.try_apply_remote_vdf_by_name(pid, &vehicle, vfs);
+                            }
+                        }
                     }
                     if let Some(pm) = p.get("ping_ms").and_then(|x| x.as_u64())
                         && let Some(lp) = net.peers.iter_mut().find(|x| x.peer_id == pid)
@@ -3369,6 +3380,26 @@ fn mount_i82_dir_into_overlay(
     count
 }
 
+fn next_outbound_custom_vdf<'a>(
+    current: Option<&'a str>,
+    last_sent: Option<&str>,
+    peer_count: usize,
+    last_peer_count: usize,
+    keepalive_accum: f32,
+) -> (Option<&'a str>, bool) {
+    if current != last_sent {
+        let wire = match current {
+            Some(v) => Some(v),
+            None => Some(""),
+        };
+        (wire, true)
+    } else if peer_count != last_peer_count || keepalive_accum >= 5.0 {
+        (current, true)
+    } else {
+        (None, false)
+    }
+}
+
 fn json_vec3(v: Option<&serde_json::Value>) -> Vec3 {
     let Some(arr) = v.and_then(|a| a.as_array()) else {
         return Vec3::ZERO;
@@ -3471,6 +3502,36 @@ mod tests {
         assert_eq!(
             count_after, 0,
             "credits.wav must stop immediately on leaving Credits"
+        );
+    }
+
+    #[test]
+    fn wave202_mp_custom_vdf_wire_distinguishes_unchanged_from_explicit_clear() {
+        let vdf = "Vehicle_Object\nVehicle_Data { Variant_Name = Custom }";
+        // Initial custom VDF send
+        assert_eq!(
+            next_outbound_custom_vdf(Some(vdf), None, 2, 2, 0.05),
+            (Some(vdf), true)
+        );
+        // Unchanged 20 Hz tick strips payload cleanly
+        assert_eq!(
+            next_outbound_custom_vdf(Some(vdf), Some(vdf), 2, 2, 0.10),
+            (None, false)
+        );
+        // New peer joined -> re-attaches custom VDF
+        assert_eq!(
+            next_outbound_custom_vdf(Some(vdf), Some(vdf), 3, 2, 0.10),
+            (Some(vdf), true)
+        );
+        // Switching back to stock car (Some -> None) emits explicit "" clear token
+        assert_eq!(
+            next_outbound_custom_vdf(None, Some(vdf), 3, 3, 0.10),
+            (Some(""), true)
+        );
+        // Subsequent stock ticks stay stripped (None)
+        assert_eq!(
+            next_outbound_custom_vdf(None, None, 3, 3, 0.10),
+            (None, false)
         );
     }
 }
