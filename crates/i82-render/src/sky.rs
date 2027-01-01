@@ -31,6 +31,8 @@ pub struct UndergroundLightingConfig {
     pub surface_sun_color: Color,
     pub surface_sun_illuminance: f32,
     pub surface_fog_color: Color,
+    /// The level was lit for the film curve. A preset picked later waits for the next load.
+    pub filmed: bool,
     pub surface_fog_range: (f32, f32),
     pub underground_ambient_color: Color,
     pub underground_ambient_brightness: f32,
@@ -88,8 +90,7 @@ impl UndergroundLightingConfig {
         } else {
             2_670.0 * light.diffuse.clamp(0.10, 1.5)
         };
-        let surface_fog_color =
-            Color::srgb_u8(fog.color_rgba[0], fog.color_rgba[1], fog.color_rgba[2]);
+        let surface_fog_color = surface_fog(msa, cfg);
         let (sf_min, sf_max, _) = crate::effective_fog_range(&msa.world, cfg);
         let surface_fog_range = (sf_min, sf_max);
 
@@ -133,6 +134,7 @@ impl UndergroundLightingConfig {
             surface_sun_color,
             surface_sun_illuminance,
             surface_fog_color,
+            filmed: hdr_mode,
             surface_fog_range,
             underground_ambient_color,
             underground_ambient_brightness,
@@ -656,6 +658,16 @@ pub fn spawn_sky_and_lighting(
 const HORIZON_SORT_BIAS: f32 = -20_000.0;
 const HAZE_SORT_BIAS: f32 = -10_000.0;
 
+/// The film curve swallows the dim glow of the painted night skies.
+fn night_sky_gain(msa: &MsaLevel, cfg: &I82RenderConfig) -> f32 {
+    let filmed = cfg.enhanced_lighting || cfg.hardware_raytracing;
+    if filmed && crate::night::is_night(&msa.world) {
+        1.8
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn spawn_haze_shell(
     commands: &mut Commands,
     parent: Entity,
@@ -822,6 +834,7 @@ pub(crate) fn spawn_sky_with_fog(
             ChildOf(parent),
         ));
     } else if !msa.sky.sky_texture.is_empty() {
+        let glow = night_sky_gain(msa, cfg);
         let sky_tex = textures
             .load(&msa.sky.sky_texture, TextureRole::Sky, vfs, images)
             .map(|(h, _)| h);
@@ -833,7 +846,7 @@ pub(crate) fn spawn_sky_with_fog(
                 continue;
             }
             let sky_mat = materials.add(StandardMaterial {
-                base_color: Color::WHITE,
+                base_color: LinearRgba::rgb(glow, glow, glow).into(),
                 base_color_texture: picture,
                 unlit: true,
                 fog_enabled: false,
@@ -895,7 +908,9 @@ pub(crate) fn spawn_sky_with_fog(
             4.0,
         ));
         let hor_mat = materials.add(StandardMaterial {
-            base_color: hor_tint,
+            base_color: (hor_tint.to_linear() * night_sky_gain(msa, cfg))
+                .with_alpha(1.0)
+                .into(),
             base_color_texture: Some(hor_tex),
             unlit: true,
             fog_enabled: false,
@@ -932,11 +947,23 @@ pub(crate) fn spawn_sky_with_fog(
     Ok(sun_illuminance)
 }
 
+/// The fog of the level. The film curve darkens a flat grey more than the bright horizon picture
+/// behind it, so the dense 1999 fog stood there as a dark wall.
+fn surface_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> Color {
+    let [r, g, b, _] = msa.world.fog.color_rgba;
+    let fog = Color::srgb_u8(r, g, b);
+    let filmed = cfg.enhanced_lighting || cfg.hardware_raytracing;
+    if filmed && cfg.authentic_1999_fog && AerialHaze::is_daylit(fog) {
+        (fog.to_linear() * 1.9).with_alpha(1.0).into()
+    } else {
+        fog
+    }
+}
+
 pub fn build_distance_fog(msa: &MsaLevel, cfg: &I82RenderConfig) -> DistanceFog {
-    let fog = &msa.world.fog;
     let (start, end, _) = crate::effective_fog_range(&msa.world, cfg);
     DistanceFog {
-        color: Color::srgb_u8(fog.color_rgba[0], fog.color_rgba[1], fog.color_rgba[2]),
+        color: surface_fog(msa, cfg),
         falloff: FogFalloff::Linear { start, end },
         ..default()
     }

@@ -1714,7 +1714,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         ShellScreen::Repaint => "VEHICLE PAINT SHOP",
         ShellScreen::LostFeatures => "LOST FEATURES VAULT",
         ShellScreen::Open82Extras => "OPEN82 EXTRAS  -  GARAGE / MODS / LOST VAULT",
-        ShellScreen::Options => "OPTIONS  -  GRAPHICS / AUDIO / 42 KEYS",
+        ShellScreen::Options => "OPTIONS  -  GRAPHICS / AUDIO / KEYS",
         ShellScreen::Credits => "INTERSTATE '82  -  CREDITS",
         ShellScreen::MatchResult => "DEBRIEFING  -  MISSION & MATCH RESULTS",
     };
@@ -5056,7 +5056,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / 3D Explosions / Desert Plants)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / 3D Explosions / Desert Plants / Punch on Foot)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,
@@ -5427,12 +5427,15 @@ fn render_options_screen(
             ] {
                 let desktop_only =
                     cfg!(target_arch = "wasm32") && bit & RealismOptions::DESKTOP_ONLY != 0;
+                let waits = (10..=12).any(|i| bit == 1 << i) && !render_cfg.enhanced_lighting;
                 spawn_push_btn(
                     commands,
                     grid,
                     name,
                     if desktop_only {
                         "Desktop only"
+                    } else if waits {
+                        "Needs Enhanced"
                     } else {
                         on_off((rbits & bit) != 0)
                     },
@@ -5502,7 +5505,7 @@ fn render_options_screen(
             spawn_push_btn(
                 commands,
                 body,
-                "Uncensored Profanity VO",
+                "Uncut Speech (Strong Language)",
                 on_off(shell.profanity_vo),
                 ShellAction::OptionsToggleProfanityVo,
                 chrome,
@@ -5553,7 +5556,7 @@ fn render_options_screen(
             spawn_text_field(
                 commands,
                 row,
-                "DLL CHEAT",
+                "CHEAT CODE",
                 &shell.cheat_input,
                 TextFieldId::CheatCode,
                 shell.focused_field == Some(TextFieldId::CheatCode),

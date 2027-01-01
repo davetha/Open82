@@ -3741,11 +3741,7 @@ fn integrate_vehicle(
     // Track airborne height independently of wheel grounding. A soft touch may
     // precede bottom-out, and an inverted car may only touch on its roof.
     if !v.grounded && !corner_hit {
-        if was_grounded || was_bottomed {
-            v.air_peak_y = v.position.y;
-        } else {
-            v.air_peak_y = v.air_peak_y.max(v.position.y);
-        }
+        v.air_peak_y = v.air_peak_y.max(v.position.y);
     } else if deepest > 0.0 && !was_bottomed {
         let drop_height = (v.air_peak_y - v.position.y).max(0.0);
         // Exact DLL 0x10063144 (J1): closing speed into contact normal, not raw -v.y
@@ -3779,8 +3775,11 @@ fn integrate_vehicle(
                 v.roll_suspension_damage(dmg, bottomed_out_wheels > 0);
             }
         }
-        v.air_peak_y = v.position.y;
-    } else if deepest > 0.0 || was_grounded || v.velocity.y >= 0.0 {
+        // 0x1006303e, 0x10063626: only a wheel on the ground ends the fall, not the roof.
+        if wheels_on_ground > 0 {
+            v.air_peak_y = v.position.y;
+        }
+    } else if wheels_on_ground > 0 {
         v.air_peak_y = v.position.y;
     }
 

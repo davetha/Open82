@@ -156,11 +156,6 @@ impl RealismOptions {
         Self::from_bits(self.bits() & Self::ALL)
     }
 
-    /// Any layer that needs filmic tonemapping. Anti-aliasing alone keeps Classic colors.
-    pub(crate) fn changes_shading(self) -> bool {
-        self.bits() & !Self::TEMPORAL_AA != 0
-    }
-
     /// Parse a comma-separated list of [`Self::NAMES`], `all` (Photoreal), `night`, `world` or
     /// `models`.
     pub fn parse_list(list: &str) -> Result<Self, String> {
@@ -1084,7 +1079,6 @@ mod tests {
         assert_eq!(one(8).portable(), RealismOptions::default());
         let preset = RealismOptions::photoreal().bits();
         assert_eq!(preset & RealismOptions::DESKTOP_ONLY, 0);
-        assert!(!one(9).changes_shading() && one(8).changes_shading());
         assert_eq!(RealismOptions::photoreal().bits(), RealismOptions::ALL);
         for (i, name) in RealismOptions::NAMES.iter().enumerate() {
             let bit = if i < 13 { i } else { i + 7 };

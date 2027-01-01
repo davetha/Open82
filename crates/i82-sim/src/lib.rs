@@ -3009,6 +3009,47 @@ impl SimSession {
 
     // Ours, not the original's: its level shot passes over every low car.
     // Tilt toward the nearest car in line; the heading stays the player's.
+    /// Lost Feature: the fist reaches the nearest person in front, or thuds on a car.
+    fn land_punch(&mut self) {
+        let feet = self.pedestrian.position;
+        let ahead = Quat::from_rotation_y(self.pedestrian.yaw) * Vec3::Z;
+        let fist = feet + Vec3::Y * 1.2 + ahead * 0.8;
+        let struck = self
+            .remote_pedestrians
+            .iter()
+            .filter(|p| !p.is_dead())
+            .map(|p| (p.peer_id, p.position, p.position - feet))
+            .filter(|(.., to)| {
+                let flat = to.with_y(0.);
+                to.y.abs() < 1. && flat.length() < 1.7 && flat.dot(ahead) > 0.5 * flat.length()
+            })
+            .min_by(|a, b| a.2.length_squared().total_cmp(&b.2.length_squared()));
+        if let Some((target_id, at, _)) = struck {
+            self.events.push(SimEvent::VehicleHit {
+                target_id,
+                attacker_id: self.vehicles.first().map_or(1, |v| v.id),
+                damage: 10.,
+                position: at + Vec3::Y * 1.2,
+                weapon_class: WeaponClass::Slug,
+                from_handgun: true,
+                person: true,
+            });
+        }
+        let on_car = || {
+            self.vehicles.iter().any(|v| {
+                let local = v.rotation.inverse() * (fist - v.position);
+                let near = local.clamp(v.spec.bbox_min, v.spec.bbox_max);
+                local.distance(near) < 0.4
+            })
+        };
+        if struck.is_some() || on_car() {
+            self.events.push(SimEvent::GateSound {
+                sound: "phitvehi.wav".into(),
+                position: fist,
+            });
+        }
+    }
+
     fn foot_aim(&self, origin: Vec3, dir: Vec3, own: u32) -> Vec3 {
         let mut best: Option<(f32, f32)> = None;
         for v in self
@@ -3052,7 +3093,6 @@ impl SimSession {
             self.respawn_player_vehicle();
         } else {
             self.pedestrian.health = 0.;
-            self.pedestrian.velocity = Vec3::ZERO;
             // A hard landing has already started the fall.
             if self.pedestrian.anim_state != PedAnimState::Collapse {
                 self.pedestrian.collapse();
@@ -4439,7 +4479,7 @@ impl SimSession {
         let dead_on_foot =
             self.player_control == ControlMode::OnFoot && self.pedestrian.health <= 0.;
         if dead_on_foot {
-            self.pedestrian.advance_anim(dt);
+            self.pedestrian.lie(&self.world, dt);
             self.foot_dead_for += dt;
         } else {
             self.foot_dead_for = 0.;
@@ -4858,6 +4898,9 @@ impl SimSession {
                 self.pedestrian.walk_toward(to, dt)
             });
             self.pedestrian.step(input, &self.world, dt);
+            if self.pedestrian.swing(cmd.pedestrian.punch, dt) {
+                self.land_punch();
+            }
             // 0x10097809: a walker is put back where it stood.
             let fences = &self.world.terrain.splines;
             let at = self.pedestrian.position;
@@ -4898,6 +4941,7 @@ impl SimSession {
             } else if cmd.pedestrian.fire_handgun
                 && self.pedestrian.health > 0.
                 && self.pedestrian.handgun_cooldown <= 0.0
+                && self.pedestrian.anim_state != PedAnimState::Punch
             {
                 self.pedestrian.handgun_cooldown = pedestrian::HANDGUN_INTERVAL;
                 // 0x1009ae60: the gun arm follows a look to the side, but not behind.

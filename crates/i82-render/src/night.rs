@@ -535,16 +535,15 @@ pub fn is_night(world: &WorldData) -> bool {
     !AerialHaze::is_daylit(Color::srgb_u8(r, g, b))
 }
 
-/// Extra exposure for night levels in stops. The film curve presses the dark tones of the 1999
-/// night pictures to about a sixth, while their neon option brings light of its own.
-pub fn night_lift(cfg: &I82RenderConfig, lighting: &UndergroundLightingConfig) -> f32 {
-    let filmed =
-        crate::tonemapping_for_config(cfg) != bevy::core_pipeline::tonemapping::Tonemapping::None;
+/// Gamma and extra exposure in stops for night levels. The film curve presses the dark tones of
+/// the 1999 night pictures to about a sixth, while their neon option brings light of its own.
+/// The pair doubles the dark ground and leaves a car's paint (linear 0.3) as it was.
+pub fn night_lift(cfg: &I82RenderConfig, lighting: &UndergroundLightingConfig) -> (f32, f32) {
     let night = !AerialHaze::is_daylit(lighting.surface_fog_color);
-    if filmed && night && !cfg.realism.neon_lights {
-        1.0
+    if lighting.filmed && night && !cfg.realism.neon_lights {
+        (1.34, -0.44)
     } else {
-        0.0
+        (1.0, 0.0)
     }
 }
 
@@ -1019,7 +1018,7 @@ mod desktop {
                 let mut camera = commands.entity(camera);
                 camera.remove::<(ScreenSpaceReflections, DeferredPrepass)>();
                 if cfg.ultra_post_fx && main {
-                    camera.insert(ScreenSpaceReflections::default());
+                    // The effects look after their own prepasses.
                 } else if !main {
                     camera.remove::<DepthPrepass>();
                 } else if !cfg.realism.temporal_aa {

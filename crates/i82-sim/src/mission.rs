@@ -1866,7 +1866,7 @@ impl MissionRuntime {
                 for (&id, ped) in self.pedestrians.range_mut(range) {
                     let name = &self.script.objects[id as usize];
                     if ped.health <= 0. {
-                        ped.advance_anim(dt);
+                        ped.lie(view.world, dt);
                         continue;
                     }
                     ped.protected = self

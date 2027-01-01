@@ -796,30 +796,20 @@ fn leave_multiplayer(net: &mut ShellNetClient, active_sim: Option<&mut ActiveSim
     }
 }
 
-/// Rebuilds the level for an option that changes its materials. A mission or an online match
-/// would lose its progress, so there the option waits. Returns a note saying so.
-fn reload_for_graphics(
+/// An option that changes the level's materials waits for the next load, so it never costs a
+/// match. Returns a note saying so.
+fn from_next_load(
     shell: &ShellState,
-    pending: &mut PendingSceneReload,
     net: &ShellNetClient,
     sim: Option<&ActiveSim>,
 ) -> &'static str {
     if !shell.has_launched_game {
-        return "";
+        ""
+    } else if net.ws_connected || sim.is_some_and(|s| s.session.mission_runtime.is_some()) {
+        " (complete from the next level you load)"
+    } else {
+        " (complete after RESTART or from the next level)"
     }
-    if net.ws_connected || sim.is_some_and(|s| s.session.mission_runtime.is_some()) {
-        return " (from the next level you load)";
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        pending.next_level = Some(shell.active_level.clone());
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = pending;
-        crate::wasm_request_level_switch(&shell.active_level);
-    }
-    ""
 }
 
 fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, spec: LaunchSpec) {
@@ -2672,14 +2662,14 @@ fn shell_button_system(
                         sim.session.world.particle_detail = 1.0;
                     }
                 }
-                let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
+                let later = from_next_load(shell, &net, active_sim.as_deref());
                 shell.status_message = Some(format!("Graphics preset: {}{later}", next.label()));
                 shell.dirty = true;
             }
             ShellAction::OptionsToggleRealism(bits) => {
                 let toggled = render_cfg.realism.bits() ^ bits;
                 render_cfg.realism = RealismOptions::from_bits(toggled);
-                let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
+                let later = from_next_load(shell, &net, active_sim.as_deref());
                 if !later.is_empty() {
                     shell.status_message = Some(format!("Realism changed{later}"));
                 }
@@ -2709,7 +2699,7 @@ fn shell_button_system(
             }
             ShellAction::OptionsToggleCarShine => {
                 render_cfg.car_shine = !render_cfg.car_shine;
-                let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
+                let later = from_next_load(shell, &net, active_sim.as_deref());
                 shell.status_message = Some(format!(
                     "Vehicle Shine: {}{later}",
                     if render_cfg.car_shine { "ON" } else { "OFF" }
@@ -2760,7 +2750,7 @@ fn shell_button_system(
                     sim.session.profanity_vo = shell.profanity_vo;
                 }
                 shell.status_message = Some(format!(
-                    "Uncensored Profanity VO: {}",
+                    "Uncut speech: {}",
                     if shell.profanity_vo { "ON" } else { "OFF" }
                 ));
                 shell.dirty = true;

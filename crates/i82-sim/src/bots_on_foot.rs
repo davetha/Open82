@@ -79,7 +79,7 @@ impl SimSession {
         let mut search_available = true;
         for i in 0..bots.len() {
             if !bots[i].alive() {
-                bots[i].ped.advance_anim(dt);
+                bots[i].ped.lie(&self.world, dt);
                 continue;
             }
             if self.mode_runtime.match_over {

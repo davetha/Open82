@@ -23,6 +23,9 @@ pub struct PedestrianInput {
     pub roll_right: bool,
     pub fire_handgun: bool,
     pub interact_vehicle: bool,
+    /// Lost Feature: the cut swing of the fist.
+    #[serde(default)]
+    pub punch: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -72,6 +75,8 @@ pub enum PedAnimState {
     Collapse = 11,
     /// Optional cut clip, outside the retail PEDO +0x34c dispatch table.
     BailOutDive = 128,
+    /// Lost Feature: every character ships this swing and nothing plays it.
+    Punch = 129,
 }
 
 impl PedAnimState {
@@ -84,6 +89,7 @@ impl PedAnimState {
             Self::Collapse => Some((2, 0.466_667)),
             // Clip 17 has a stationary Handle. Clip 18 travels 3.81 m sideways.
             Self::BailOutDive => Some((18, 1.533_333)),
+            Self::Punch => Some((17, 1.533_333)),
         }
     }
 }
@@ -270,9 +276,29 @@ fn fatal_landing(drop: f32, velocity: Vec3) -> bool {
     drop > 6. || velocity.length_squared() > 100.
 }
 
+/// Seconds into the swing at which the arm is furthest forward.
+pub(crate) const PUNCH_LANDS: f32 = 0.87;
+
 type FootHit = (usize, f32, Option<u32>);
 
 impl PedestrianState {
+    /// Starts a swing when asked to, and says whether the fist lands on this tick.
+    pub(crate) fn swing(&mut self, wanted: bool, dt: f32) -> bool {
+        if self.anim_state == PedAnimState::Punch {
+            return self.anim_time - dt < PUNCH_LANDS && self.anim_time >= PUNCH_LANDS;
+        }
+        if wanted
+            && self.health > 0.
+            && self.grounded
+            && self.roll_timer <= 0.
+            && self.handgun_cooldown <= 0.
+            && self.anim_state == PedAnimState::Locomotion
+        {
+            self.set_anim(PedAnimState::Punch);
+        }
+        false
+    }
+
     fn set_anim(&mut self, state: PedAnimState) {
         if self.anim_state != state {
             self.anim_state = state;
@@ -287,8 +313,14 @@ impl PedestrianState {
         self.anim_time += dt;
         match self.anim_state {
             PedAnimState::Falling => self.anim_time %= duration,
-            PedAnimState::Landing | PedAnimState::BailOutDive if self.anim_time >= duration => {
+            PedAnimState::Landing | PedAnimState::BailOutDive | PedAnimState::Punch
+                if self.anim_time >= duration =>
+            {
                 self.set_anim(PedAnimState::Locomotion);
+            }
+            // A thrown body finishes its fall on the ground.
+            PedAnimState::Collapse if !self.grounded => {
+                self.anim_time = self.anim_time.min(duration * 0.5);
             }
             PedAnimState::Collapse => self.anim_time = self.anim_time.min(duration),
             _ => {}
@@ -354,11 +386,27 @@ impl PedestrianState {
     }
 
     // Once a hit kills USER, a later nonlethal hit cannot steal credit.
-    /// Fall where they stand.
+    /// Falls down. Dying leaves the speed of a throw alone (0x1009a7f0), so `lie` carries it on.
     pub(crate) fn collapse(&mut self) {
         self.anim_state = PedAnimState::Collapse;
         self.anim_time = 0.;
-        self.velocity = Vec3::ZERO;
+        if self.grounded {
+            self.velocity = Vec3::ZERO;
+        }
+    }
+
+    /// The dead: 0x10096b70 goes on moving a body until it has landed.
+    pub(crate) fn lie(&mut self, world: &SimWorld, dt: f32) {
+        self.advance_anim(dt);
+        if self.grounded {
+            return;
+        }
+        let pose = (self.anim_state, self.anim_time);
+        self.walk_strides(world, dt);
+        (self.anim_state, self.anim_time) = pose;
+        if self.grounded {
+            self.velocity = Vec3::ZERO;
+        }
     }
 
     /// PED_ATTACK 0x100232e0: run at a target within 36 degrees of straight ahead, and circle one
@@ -1084,7 +1132,7 @@ impl PedestrianState {
 
     pub(crate) fn step_with_roll(
         &mut self,
-        input: PedestrianInput,
+        mut input: PedestrianInput,
         world: &SimWorld,
         dt: f32,
         duration: f32,
@@ -1096,6 +1144,13 @@ impl PedestrianState {
         self.advance_anim(dt);
         if self.anim_state == PedAnimState::Collapse {
             return;
+        }
+        if self.anim_state == PedAnimState::Punch {
+            // The clip swings on the spot.
+            input = PedestrianInput {
+                turn_yaw: input.turn_yaw,
+                ..Default::default()
+            };
         }
         self.handgun_cooldown = (self.handgun_cooldown - dt).max(0.0);
         // 0x10096d1c probes the ground and 0x10097261 uses its friction.

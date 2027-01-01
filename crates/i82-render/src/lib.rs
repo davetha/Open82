@@ -124,7 +124,8 @@ impl Default for I82RenderConfig {
 pub fn tonemapping_for_config(
     cfg: &I82RenderConfig,
 ) -> bevy::core_pipeline::tonemapping::Tonemapping {
-    if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.changes_shading() {
+    // The same test as the light levels in `UndergroundLightingConfig`: the curve needs bright light.
+    if cfg.enhanced_lighting || cfg.hardware_raytracing {
         bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted
     } else {
         bevy::core_pipeline::tonemapping::Tonemapping::None

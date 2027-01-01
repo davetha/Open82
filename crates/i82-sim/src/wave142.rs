@@ -415,3 +415,59 @@ fn wave274_drivers_do_not_stay_wedged() {
         }
     });
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave275_a_punch_lands_once_and_a_thrown_body_flies_on() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    sim.cheat_freeze_ai = true;
+    assert!(sim.force_exit_to_pedestrian());
+    let quiet = PlayerCommand::default();
+    for _ in 0..80 {
+        sim.step(FIXED_DT, &quiet);
+    }
+    let ahead = Quat::from_rotation_y(sim.pedestrian.yaw) * Vec3::Z;
+    let mut near = crate::RemotePedestrian {
+        peer_id: 7,
+        position: sim.pedestrian.position + ahead * 1.3,
+        ..Default::default()
+    };
+    let mut hits = |sim: &mut SimSession, near: &crate::RemotePedestrian| {
+        sim.remote_pedestrians = vec![near.clone()];
+        let mut cmd = PlayerCommand::default();
+        cmd.pedestrian.punch = true;
+        let mut hits = 0;
+        for _ in 0..130 {
+            let events = sim.step(FIXED_DT, &cmd);
+            cmd.pedestrian.punch = false;
+            hits += events
+                .iter()
+                .filter(|e| matches!(e, SimEvent::VehicleHit { target_id: 7, .. }))
+                .count();
+        }
+        hits
+    };
+    assert_eq!(hits(&mut sim, &near), 1);
+    near.position = sim.pedestrian.position - ahead * 1.3;
+    assert_eq!(hits(&mut sim, &near), 0);
+    sim.remote_pedestrians.clear();
+
+    // 15 m/s: 1.3 times the speed plus 2, and up by its root plus 2.
+    let ped = &mut sim.pedestrian;
+    ped.velocity = ahead * 21.5 + Vec3::Y * 6.6;
+    ped.grounded = false;
+    ped.health = 0.;
+    ped.collapse();
+    let from = ped.position;
+    for _ in 0..240 {
+        sim.step(FIXED_DT, &quiet);
+    }
+    let ped = &sim.pedestrian;
+    assert!(ped.grounded && ped.velocity == Vec3::ZERO && ped.health <= 0.);
+    assert_eq!(ped.anim_state, crate::PedAnimState::Collapse);
+    let flew = ped.position.with_y(0.).distance(from.with_y(0.));
+    println!("T flew {flew}");
+    assert!(flew > 8., "{flew}");
+}

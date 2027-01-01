@@ -2361,6 +2361,13 @@ pub struct PedRig {
     override_duration: Option<f32>,
 }
 
+/// The cut swing goes to the left, as if at a driver through the door. Turning the body right
+/// while it lasts brings the fist to the front.
+fn punch_turn(time: f32) -> f32 {
+    let t = (time / 0.25).min((1.533 - time) / 0.35).clamp(0., 1.);
+    -std::f32::consts::FRAC_PI_2 * t * t * (3. - 2. * t)
+}
+
 // i82sim 0x100990e0 dispatches through the table at 0x1026eec8.
 // Forward 6 duplicates 0. Clip 3 is a side-on transition, 20 an aim sweep.
 // The port uses a tucked airborne pose (9) and a slow gait in deep water.
@@ -2372,6 +2379,7 @@ pub fn ped_anim_code_to_clip(code: u8) -> usize {
         4 => 5,
         5 => 23,
         7 => 7,
+        129 => 17,
         _ => 15,
     }
 }
@@ -2379,6 +2387,8 @@ pub fn ped_anim_code_to_clip(code: u8) -> usize {
 pub(crate) fn ped_animation_code(ped: &PedestrianState) -> u8 {
     if ped.health <= 0.0 {
         i82_sim::PedAnimState::Collapse as u8
+    } else if ped.anim_state == i82_sim::PedAnimState::Punch {
+        ped.anim_state as u8
     } else if ped.swimming {
         6
     } else if ped.roll_timer > 0.0 {
@@ -2399,7 +2409,7 @@ impl PedRig {
         let speed = velocity.with_y(0.0).length();
         let backward = velocity.dot(Vec3::new(yaw.sin(), 0.0, yaw.cos())) < -0.25;
         let motion = match code {
-            2..=4 => code,
+            2..=4 | 129 => code,
             _ if speed <= 0.25 => 0,
             _ if backward => 7,
             _ => 1,
@@ -4831,6 +4841,8 @@ pub fn step_simulation_system(
                     || act("roll_right")
                     || act("cycle_weapon");
                 cmd.pedestrian.fire_handgun = ped_fire_held;
+                // Lost Feature: the horn has nothing else to do on foot.
+                cmd.pedestrian.punch = lost && (keys.just_pressed(kb.horn) || act("horn"));
                 // Wave 44B: mirror analog gamepad / mobile touch controls cleanly when on foot
                 if let Some((gt, gb, gs, ghb, _gfire, _gspec, _analog)) = sim_res.gamepad_input {
                     if gt > 0.05 {
@@ -4862,6 +4874,7 @@ pub fn step_simulation_system(
     pending.roll_right |= cmd.pedestrian.roll_right;
     pending.fire_handgun |= cmd.pedestrian.fire_handgun;
     pending.interact_vehicle |= cmd.toggle_exit_enter;
+    pending.punch |= cmd.pedestrian.punch;
 
     let over = sim_res.session.mode_runtime.match_over;
     sim_res.results_now =
@@ -4895,6 +4908,7 @@ pub fn step_simulation_system(
             sub_cmd.pedestrian.roll_left = pending.roll_left;
             sub_cmd.pedestrian.roll_right = pending.roll_right;
             sub_cmd.pedestrian.fire_handgun = pending.fire_handgun;
+            sub_cmd.pedestrian.punch = pending.punch;
             sub_cmd.pedestrian.turn_yaw += pending.turn_yaw;
         } else {
             sub_cmd.toggle_exit_enter = false;
@@ -7852,7 +7866,11 @@ pub fn sync_sim_visuals_system(
             pvis.set_if_neq(Visibility::Inherited);
             let (ppos, pyaw) = sim_res.interpolated_pedestrian_pose();
             ptf.translation = ppos;
-            ptf.rotation = Quat::from_rotation_y(pyaw);
+            let turn = match sim.pedestrian.anim_state {
+                i82_sim::PedAnimState::Punch => punch_turn(sim.pedestrian.anim_time),
+                _ => 0.,
+            };
+            ptf.rotation = Quat::from_rotation_y(pyaw + turn);
         } else {
             pvis.set_if_neq(Visibility::Hidden);
         }
@@ -10081,7 +10099,12 @@ pub fn animate_pedestrian_rig_system(
                     if rig.clip != clip {
                         (rig.clip, rig.phase) = (clip, 0.0);
                     }
-                    rig.phase = (rig.phase + dt).min(duration);
+                    let end = if rp.grounded {
+                        duration
+                    } else {
+                        duration * 0.5
+                    };
+                    rig.phase = (rig.phase + dt).min(end);
                     rig.override_duration = Some(duration);
                     rig.recoil = None;
                     continue;
@@ -11541,9 +11564,9 @@ pub fn sync_remote_pedestrians_system(
             tf.translation = tf
                 .translation
                 .lerp(rp.position, (14.0 * dt).clamp(0.15, 1.0));
-            tf.rotation = tf
-                .rotation
-                .slerp(Quat::from_rotation_y(rp.yaw), (14.0 * dt).clamp(0.15, 1.0));
+            let swings = rp.anim == i82_sim::PedAnimState::Punch as u8;
+            let facing = Quat::from_rotation_y(rp.yaw + if swings { punch_turn(0.5) } else { 0. });
+            tf.rotation = tf.rotation.slerp(facing, (14.0 * dt).clamp(0.15, 1.0));
             seen_rpeds.insert(rp.peer_id, ent);
         } else {
             commands.entity(ent).despawn();
@@ -12469,6 +12492,7 @@ impl Plugin for PlanarWaterReflectionPlugin {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn sync_camera_tonemapping_system(
     render_cfg: Res<I82RenderConfig>,
+    mut shown: Local<Option<bool>>,
     summary: Option<Res<LoadedArenaSummary>>,
     vfs: Option<Res<ActiveVfs>>,
     haze: Option<Res<AerialHaze>>,
@@ -12486,11 +12510,22 @@ fn sync_camera_tonemapping_system(
         ),
     >,
 ) {
-    if !render_cfg.is_changed() {
+    // The curve belongs to the light the level was loaded with.
+    let filmed = ug_cfg.as_deref().map_or(
+        render_cfg.enhanced_lighting || render_cfg.hardware_raytracing,
+        |ug| ug.filmed,
+    );
+    if !render_cfg.is_changed() && *shown == Some(filmed) {
         return;
     }
-    let desired = i82_render::tonemapping_for_config(&render_cfg);
-    let desired_dither = i82_render::deband_dither_for_config(&render_cfg);
+    *shown = Some(filmed);
+    let lit = I82RenderConfig {
+        enhanced_lighting: filmed,
+        hardware_raytracing: false,
+        ..render_cfg.clone()
+    };
+    let desired = i82_render::tonemapping_for_config(&lit);
+    let desired_dither = i82_render::deband_dither_for_config(&lit);
     let updated_fog = summary
         .as_deref()
         .zip(vfs.as_deref())
@@ -12864,7 +12899,8 @@ fn sync_night_exposure_system(
     mut commands: Commands,
     cameras: Query<(Entity, Option<&ColorGrading>, Has<Vignette>), MainOrMirror>,
 ) {
-    let lift = lighting.map_or(0., |l| i82_render::night::night_lift(&render_cfg, &l));
+    let (gamma, lift) =
+        lighting.map_or((1., 0.), |l| i82_render::night::night_lift(&render_cfg, &l));
     for (camera, grading, graded) in &cameras {
         let graded = if graded {
             cinematic_components().0
@@ -12875,6 +12911,9 @@ fn sync_night_exposure_system(
         if grading.map_or(0., |g| g.global.exposure) != want {
             let mut graded = graded;
             graded.global.exposure = want;
+            for section in graded.all_sections_mut() {
+                section.gamma = gamma;
+            }
             commands.entity(camera).insert(graded);
         }
     }
@@ -12906,7 +12945,8 @@ fn sync_enhanced_camera_fx_system(
     >,
 ) {
     let want_enhanced =
-        render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx;
+        (render_cfg.enhanced_lighting || render_cfg.raytraced_bake || render_cfg.ultra_post_fx)
+            && underground.as_deref().is_none_or(|lit| lit.filmed);
     let ibl_changed = sky_ibl.as_ref().is_some_and(|r| r.is_changed())
         || retail_refl.as_ref().is_some_and(|r| r.is_changed());
     for (cam_ent, cam_gtf, existing_bloom, existing_fxaa, existing_ibl, graded) in &cam_q {
@@ -13018,8 +13058,9 @@ fn sync_enhanced_camera_fx_system(
                 if existing_bloom.is_none() || render_cfg.is_changed() {
                     commands.entity(cam_ent).insert((
                         Msaa::Off,
+                        // No screen-space reflections: they need deferred materials, which only
+                        // the wet streets have, and turned car paint and rock into mirrors.
                         ScreenSpaceAmbientOcclusion::default(),
-                        ScreenSpaceReflections::default(),
                         ContactShadows::default(),
                         MotionBlur {
                             shutter_angle: 0.30,

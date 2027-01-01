@@ -1,5 +1,6 @@
 //! The original's headlight falls off gently and ignores how the surface faces. Bevy's spot light
 //! gives a white patch at the bumper and darkness beyond it, so its shader gets a special case.
+//! The second patch here mends Bevy's clear coat.
 
 use std::borrow::Cow;
 
@@ -13,15 +14,26 @@ pub const BEAM_INTENSITY: f32 = 2_800_000.0;
 
 const SPOT_RETURN: &str = "return point_light * spot_attenuation * texture_sample;";
 
+/// Bevy 0.20.1 leaves the clear coat without a normal when ambient occlusion brings the normal
+/// prepass. Car paint and wet rock then mirrored all light, as if seen edge-on.
+const PREPASS_NORMAL: &str = "pbr_input.N = prepass_utils::prepass_normal(in.position, 0u);";
+
+fn with_coat_normal(source: &str) -> Option<String> {
+    let both = format!(
+        "{{ {PREPASS_NORMAL} pbr_input.clearcoat_N = normalize(pbr_input.world_normal); }}"
+    );
+    (source.matches(PREPASS_NORMAL).count() == 1).then(|| source.replace(PREPASS_NORMAL, &both))
+}
+
 pub struct HeadlightPlugin;
 
 impl Plugin for HeadlightPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreUpdate, add_beam_to_spot_lights);
+        app.add_systems(PreUpdate, patch_bevy_shaders);
     }
 }
 
-fn add_beam_to_spot_lights(
+fn patch_bevy_shaders(
     mut events: MessageReader<AssetEvent<Shader>>,
     mut shaders: ResMut<Assets<Shader>>,
 ) {
@@ -29,17 +41,23 @@ fn add_beam_to_spot_lights(
         let AssetEvent::Added { id } = event else {
             continue;
         };
-        let patched = shaders
-            .get(*id)
-            .filter(|s| s.path.ends_with("pbr_lighting.wesl"))
-            .map(|s| with_beam(s.source.as_str()));
+        let patched = shaders.get(*id).and_then(|s| {
+            let source = s.source.as_str();
+            if s.path.ends_with("pbr_lighting.wesl") {
+                Some(with_beam(source))
+            } else if s.path.ends_with("pbr_fragment.wesl") {
+                Some(with_coat_normal(source))
+            } else {
+                None
+            }
+        });
         match patched {
             Some(Some(source)) => {
                 if let Some(mut shader) = shaders.get_mut(*id) {
                     shader.source = Source::Wesl(Cow::Owned(source));
                 }
             }
-            Some(None) => error!("Bevy's spot light shader changed: headlights look wrong"),
+            Some(None) => error!("A Bevy shader changed: headlights or car paint look wrong"),
             None => {}
         }
     }
@@ -64,6 +82,13 @@ fn with_beam(source: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clear_coat_gets_a_normal() {
+        let fixed = with_coat_normal(&format!("@if(X)\n{PREPASS_NORMAL}\n@else")).unwrap();
+        assert!(fixed.contains("{ pbr_input.N") && fixed.contains("clearcoat_N = normalize"));
+        assert!(with_coat_normal("something else").is_none());
+    }
 
     #[test]
     fn bevy_still_has_the_line_the_beam_replaces() {
