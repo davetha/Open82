@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=258";
+import init, * as wasm from "./pkg/i82_client.js?v=259";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -876,36 +876,38 @@ function pollPhysicalGamepad(menuOpen) {
     wasm.open_shell_menu?.();
   }
   if (menuOpen) {
-    for (const button of [0, 12, 13, 14, 15]) if (justPressed(button)) wasm.menu_pad?.(button);
-    if (justPressed(1)) wasm.press_shell_escape?.();
+    for (let button = 0; button < 16; button++) if (button !== 9 && justPressed(button)) wasm.menu_pad?.(button);
   }
+  // The player's own layout: the real button for each job, which is named by its normal button.
+  const map = wasm.pad_map?.() ?? [];
+  const at = (job) => map[job] ?? job;
   const look = (i) => (menuOpen ? 0 : Number(pad.axes?.[i] || 0));
   wasm.set_gamepad_look?.(look(2), -look(3));
   if (!menuOpen) {
     const rawSteer = Number(pad.axes?.[0] || 0);
     const steer = Math.abs(rawSteer) < 0.12 ? 0 : Math.max(-1, Math.min(1, rawSteer));
-    const gas = Math.max(0, Math.min(1, val(7)));
-    const brake = Math.max(0, Math.min(1, val(6)));
-    const handbrake = btn(2);
-    const fire = btn(0) || btn(5);
-    const spec = btn(1) || btn(4);
+    const gas = Math.max(0, Math.min(1, val(at(7))));
+    const brake = Math.max(0, Math.min(1, val(at(6))));
+    const handbrake = btn(at(2));
+    const fire = btn(at(0)) || btn(at(5));
+    const spec = btn(at(1)) || btn(at(4));
     const anyInput = Math.abs(steer) > 0.01 || gas > 0.01 || brake > 0.01 || handbrake || fire || spec;
     if (anyInput || gpWasDriving) {
       wasm.set_gamepad_input?.(gas, brake, steer, handbrake, fire, spec, Math.abs(steer) > 0.01);
       gpWasDriving = anyInput;
     }
     // Same layout as the desktop's gamepad.rs. Back held gives the second set; alone, the scores.
-    const back = btn(8);
+    const back = btn(at(8));
     const actions = back
       ? { 2: "respawn", 12: "map", 13: "headlights", 14: "group_weapons", 15: "target_friendly", 3: "poetry" }
       : { 3: "exit_enter", 15: "cycle_weapon", 14: "cycle_special", 12: "cycle_camera", 13: "horn", 11: "target_enemy" };
-    if (justPressed(8)) gpBackUsed = false;
-    for (const [button, action] of Object.entries(actions)) {
-      if (!justPressed(button)) continue;
+    if (justPressed(at(8))) gpBackUsed = false;
+    for (const [job, action] of Object.entries(actions)) {
+      if (!justPressed(at(job))) continue;
       gpBackUsed ||= back;
       wasm.trigger_action?.(action);
     }
-    if (!back && prev[8] && !gpBackUsed) wasm.trigger_action?.("scoreboard");
+    if (!back && prev[at(8)] && !gpBackUsed) wasm.trigger_action?.("scoreboard");
   }
   gpPrevButtons.set(pad.index, pad.buttons.map((b) => Boolean(b?.pressed)));
   return gpWasDriving;
@@ -1431,7 +1433,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=258", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=259", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
