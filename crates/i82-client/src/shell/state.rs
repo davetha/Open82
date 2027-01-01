@@ -127,6 +127,8 @@ fn wave245_trip_place_never_moves_back() {
 pub enum TripSlotUse {
     Save,
     Load,
+    /// Starting over, which uses no slot.
+    New,
 }
 
 impl ShellState {
@@ -143,9 +145,24 @@ impl ShellState {
 
     /// What using this slot would throw away, if anything.
     pub fn trip_slot_warning(&self, action: TripSlotUse, idx: usize) -> Option<String> {
-        let slot = self.trip_save_slots.get(idx)?.as_ref()?;
         let has =
             |list: &[String], code: &String| list.iter().any(|m| m.eq_ignore_ascii_case(code));
+        let kept = || {
+            self.trip_save_slots
+                .iter()
+                .flatten()
+                .any(|s| self.completed_missions.iter().all(|m| has(&s.completed, m)))
+        };
+        if action == TripSlotUse::New {
+            let cleared = trip_cleared(&self.completed_missions);
+            return (cleared > 0 && !kept()).then(|| {
+                format!(
+                    "Your progress ({}, {cleared}/17 cleared) is not in any slot. Press NEW TRIP again to drop it.",
+                    self.trip_place().to_ascii_uppercase(),
+                )
+            });
+        }
+        let slot = self.trip_save_slots.get(idx)?.as_ref()?;
         match action {
             TripSlotUse::Save => (slot.mission != self.trip_place()
                 || !slot.completed.iter().all(|m| has(&self.completed_missions, m)))
@@ -157,12 +174,8 @@ impl ShellState {
                     trip_cleared(&slot.completed)
                 )
             }),
-            TripSlotUse::Load => (!self.trip_save_slots.iter().flatten().any(|s| {
-                self.completed_missions
-                    .iter()
-                    .all(|m| has(&s.completed, m))
-            }))
-            .then(|| {
+            TripSlotUse::New => None,
+            TripSlotUse::Load => (!kept()).then(|| {
                 format!(
                     "Your progress ({}, {}/17 cleared) is not in any slot. Press LOAD again to drop it.",
                     self.trip_place().to_ascii_uppercase(),
@@ -209,6 +222,12 @@ fn wave247_slot_buttons_warn_before_losing_progress() {
     shell.trip_save_slots[1] = slot("t04", &["t01", "t03"]);
     assert!(shell.trip_slot_warning(TripSlotUse::Save, 1).is_none());
     assert!(shell.trip_slot_warning(TripSlotUse::Load, 0).is_none());
+    // Starting over only warns while the progress is nowhere else.
+    assert!(shell.trip_slot_warning(TripSlotUse::New, 0).is_none());
+    shell.trip_save_slots[1] = None;
+    assert!(shell.trip_slot_warning(TripSlotUse::New, 0).is_some());
+    shell.completed_missions = vec!["a01".into()];
+    assert!(shell.trip_slot_warning(TripSlotUse::New, 0).is_none());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +675,10 @@ pub struct ShellState {
     pub trip_save_slots: [Option<TripSaveSlot>; 6],
     /// A save slot button that would throw progress away, waiting for a second press.
     pub trip_confirm: Option<(TripSlotUse, usize)>,
+    /// The next press may throw away unsaved garage changes.
+    pub discard_confirm: bool,
+    /// The garage shows the maker's text for the selected part.
+    pub part_info: bool,
     pub profanity_vo: bool,
     pub subtitles_enabled: bool,
     pub poetry_idx: usize,
@@ -773,6 +796,8 @@ impl ShellState {
             garage_snapshot: None,
             saved_custom_vdf: None,
             trip_confirm: None,
+            discard_confirm: false,
+            part_info: false,
             completed_missions: Vec::new(),
             last_trip_mission: None,
             trip_save_slots: std::array::from_fn(|_| None),

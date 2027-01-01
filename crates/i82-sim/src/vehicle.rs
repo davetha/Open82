@@ -1011,6 +1011,9 @@ pub struct ThreatFlags {
     pub fire_x_timer: f32,
     pub radar_lock: bool,
     pub ir_lock: bool,
+    /// Radar, heat: 1 while being locked on to, 2 with a missile in the air (0x101421d0).
+    #[serde(default)]
+    pub warnings: [u8; 2],
     pub stall_timer: f32,
     /// Seconds represented by the local windshield's remaining 0..512 units.
     pub paint_blind_timer: f32,
@@ -1111,6 +1114,9 @@ pub struct VehicleState {
     pub driver_name: String,
     #[serde(skip)]
     pub mission_driver: Option<String>,
+    /// The mission driver was killed in the seat; cleared when somebody boards.
+    #[serde(skip)]
+    pub(crate) driver_dead: bool,
     /// Immutable Trip chassis identity, independent of the current driver.
     #[serde(skip)]
     pub mission_car: Option<String>,
@@ -1399,6 +1405,7 @@ impl VehicleState {
         self.occupied = true;
         self.is_player = player;
         self.mission_driver = mission_driver;
+        self.driver_dead = false;
         self.bot_aggression = None;
         self.bot_path.clear();
         self.bot_portals.clear();
@@ -1544,6 +1551,7 @@ impl VehicleState {
             paint_generation: 0,
             driver_name: driver_name.into(),
             mission_driver: None,
+            driver_dead: false,
             mission_car: None,
             siren_on: spec.has_siren && is_player && occupied,
             siren_active: spec.has_siren && is_player && occupied,
@@ -3068,6 +3076,7 @@ fn integrate_vehicle(
         v.threats.radar_cloak_timer = (v.threats.radar_cloak_timer - dt).max(0.0);
         v.threats.radar_lock = false;
         v.threats.ir_lock = false;
+        v.threats.warnings = [0; 2];
     }
 
     // SYRUP, 0x10063ac3..10063b17. Controller and weapon clocks still run.

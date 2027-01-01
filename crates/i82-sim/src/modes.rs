@@ -47,6 +47,12 @@ impl GameMode {
         }
     }
 
+    /// Modes the host can play in two to four teams: all but Hot Potato, and Trout, which
+    /// always has two (shell 0x10095d90).
+    pub fn has_team_choice(self) -> bool {
+        matches!(self, Self::KillFest | Self::Scored | Self::Race)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::CaptureTheTrout => "Capture the Trout",
@@ -91,6 +97,9 @@ pub struct HotPotatoState {
     pub giveback_timers: BTreeMap<u32, f32>,
     #[serde(default)]
     pub previous_holder: Option<u32>,
+    /// The holder's chosen victim and the seconds it is kept for (mpotat PC 3552).
+    #[serde(skip)]
+    pub(crate) target: Option<(u32, f32)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +110,7 @@ pub struct RaceState {
     pub completed_lap_secs: std::collections::BTreeMap<u32, f32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScoreRow {
     pub vehicle_id: u32,
     pub player_name: String,
@@ -123,6 +132,9 @@ pub struct ScoreRow {
     #[serde(default)]
     pub time_in_game: f32,
     pub ping_ms: u32,
+    /// Left the match. The row stays for the sheet and the team total (0x100443ad).
+    #[serde(default)]
+    pub disconnected: bool,
 }
 
 impl ScoreRow {
@@ -147,7 +159,7 @@ impl ScoreRow {
         }
     }
 
-    fn has_result(&self) -> bool {
+    pub(crate) fn has_result(&self) -> bool {
         self.score != 0
             || self.kills != 0
             || self.deaths != 0
@@ -186,8 +198,6 @@ pub struct ModeRuntime {
     /// represent in Scored and CTT. Kill Fest uses score for net kills.
     #[serde(default)]
     pub penalties: std::collections::BTreeMap<u32, [u32; 2]>,
-    /// Points of players who left. The original keeps them in the team total (0x100443ad).
-    departed: [i32; 5],
     // Shared scan at 0x10030c78, independent of the time of a drop.
     #[serde(default)]
     objective_elapsed: f64,
@@ -482,7 +492,7 @@ impl ModeRuntime {
     }
 
     // 0x10042031 jump table, then signed clamp at 0x10044268.
-    fn score_limit(&self) -> i32 {
+    pub(crate) fn score_limit(&self) -> i32 {
         let raw = self.condition_limit as i32;
         match self.mode {
             GameMode::Scored => raw.wrapping_mul(800),
@@ -526,6 +536,7 @@ impl ModeRuntime {
                 spin_rate: std::f32::consts::TAU / 5.0,
                 giveback_timers: BTreeMap::new(),
                 previous_holder: None,
+                target: None,
             };
             if let Some(car) = potato.next_holder(
                 Roster {
@@ -620,6 +631,7 @@ impl ModeRuntime {
                 lap_start_time: 0.0,
                 time_in_game: 0.0,
                 ping_ms: if v.is_player { 0 } else { 18 },
+                disconnected: false,
             })
             .collect();
 
@@ -632,7 +644,6 @@ impl ModeRuntime {
             team_scores: [0; 5],
             scores,
             penalties: Default::default(),
-            departed: [0; 5],
             objective_elapsed: 0.,
             match_ticks: 0.,
             match_time: 0.0,
@@ -675,6 +686,21 @@ impl ModeRuntime {
     }
 
     pub(crate) fn insert_score_row(&mut self, v: &VehicleState) {
+        // The same player came back: their row goes on. Anybody else starts at nothing.
+        if let Some(i) = self
+            .scores
+            .iter()
+            .position(|r| r.vehicle_id == v.id && r.disconnected)
+        {
+            if self.scores[i].player_name == v.driver_name {
+                let row = &mut self.scores[i];
+                row.disconnected = false;
+                row.vehicle_name = v.spec.name.clone();
+                row.team = v.team;
+            } else {
+                self.scores.remove(i);
+            }
+        }
         if !self.scores.iter().any(|r| r.vehicle_id == v.id) {
             self.penalties.remove(&v.id);
             self.scores.push(ScoreRow {
@@ -697,7 +723,20 @@ impl ModeRuntime {
                 lap_start_time: self.match_time,
                 time_in_game: 0.0,
                 ping_ms: if v.is_player { 0 } else { 22 },
+                disconnected: false,
             });
+        }
+    }
+
+    /// Takes a leaving player off the live sheet, keeping the row if there is a result on it.
+    pub(crate) fn disconnect_row(&mut self, vehicle_id: u32) {
+        self.scores
+            .retain(|r| r.vehicle_id != vehicle_id || r.has_result());
+        match self.scores.iter_mut().find(|r| r.vehicle_id == vehicle_id) {
+            Some(row) => row.disconnected = true,
+            None => {
+                self.penalties.remove(&vehicle_id);
+            }
         }
     }
 
@@ -1077,15 +1116,6 @@ impl ModeRuntime {
         }
     }
 
-    pub(crate) fn keep_departed_points(&mut self, vehicle_id: u32) {
-        let row = self.scores.iter().find(|r| r.vehicle_id == vehicle_id);
-        if let Some(row) = row.filter(|_| !self.match_over)
-            && let Some(total) = self.departed.get_mut(row.team as usize)
-        {
-            *total = total.wrapping_add(row.points(self.mode));
-        }
-    }
-
     // 0x10044436..0x10044542 and 0x1004457a..0x10044642.
     // Compare running team sums, except for Race which compares each
     // team’s running maximum (0x10044481..bd, 0x10044647..83).
@@ -1097,12 +1127,18 @@ impl ModeRuntime {
         let teams = self.mode == GameMode::CaptureTheTrout || self.team_count >= 2;
         let race = self.mode == GameMode::Race;
         // A race compares the best single driver, so nobody's points add up there.
-        let mut totals = if race { [0; 5] } else { self.departed };
+        // Players who left still count for their team, but cannot win on their own.
+        let mut totals = [0i32; 5];
+        for row in self.scores.iter().filter(|r| r.disconnected && !race) {
+            if let Some(total) = totals.get_mut(row.team as usize) {
+                *total = total.wrapping_add(row.points(self.mode));
+            }
+        }
         let mut leaders: [Option<&ScoreRow>; 5] = [None; 5];
         let mut best = -i32::MAX;
         let mut winner: Option<&ScoreRow> = None;
         let mut tied = false;
-        for row in &self.scores {
+        for row in self.scores.iter().filter(|r| !r.disconnected) {
             let value = row.points(self.mode);
             let (points, leader) = if teams {
                 let team = row.team as usize;
@@ -1249,7 +1285,7 @@ impl ModeRuntime {
         } else {
             self.score_limit()
         };
-        for r in &mut self.scores {
+        for r in self.scores.iter_mut().filter(|r| !r.disconnected) {
             r.time_in_game += dt;
         }
         let scan = if matches!(self.mode, GameMode::CaptureTheTrout | GameMode::HotPotato) {
@@ -1312,6 +1348,7 @@ impl ModeRuntime {
                 let leader = self
                     .scores
                     .iter()
+                    .filter(|r| !r.disconnected)
                     .max_by_key(|r| r.score)
                     .map(|r| format!("{} ({} kills)", r.player_name, r.score))
                     .unwrap_or_else(|| "None".into());
@@ -1325,6 +1362,7 @@ impl ModeRuntime {
                 let leader = self
                     .scores
                     .iter()
+                    .filter(|r| !r.disconnected)
                     .max_by_key(|r| r.cash)
                     .map(|r| format!("{} (${})", r.player_name, r.cash))
                     .unwrap_or_else(|| "None".into());
@@ -1516,6 +1554,7 @@ impl ModeRuntime {
             *time -= dt;
             *time > 0.
         });
+        potato.hold_target(roster.cars, dt);
         let holder = potato
             .carrier_vehicle_id
             .and_then(|id| roster.find(id))
@@ -1714,6 +1753,7 @@ impl HotPotatoState {
     ) {
         let car = actor.car;
         self.carrier_vehicle_id = Some(car.id);
+        self.target = None;
         self.position = actor.mount();
         if let Some(row) = scores.iter_mut().find(|r| r.vehicle_id == car.id) {
             row.carries += 1;
@@ -1728,6 +1768,32 @@ impl HotPotatoState {
     // mpotat.slc PC 3410 / 3472: nearestPotatoTarget returns an
     // eligible recipient. Ignore unoccupied shells and the immune giver.
     pub(super) fn recipient<'a>(
+        &self,
+        bot: &VehicleState,
+        cars: &'a [VehicleState],
+    ) -> Option<&'a VehicleState> {
+        let held = self
+            .target
+            .and_then(|(id, _)| cars.iter().find(|v| v.id == id && self.eligible(v)));
+        held.or_else(|| self.nearest_recipient(bot, cars))
+    }
+
+    // Keep one victim for 5 s, or until it can no longer take the bomb.
+    fn hold_target(&mut self, cars: &[VehicleState], dt: f32) {
+        self.target = self.target.and_then(|(id, left)| {
+            let valid = left > dt && cars.iter().any(|v| v.id == id && self.eligible(v));
+            valid.then_some((id, left - dt))
+        });
+        if self.target.is_none()
+            && let Some(holder) = self
+                .carrier_vehicle_id
+                .and_then(|id| cars.iter().find(|v| v.id == id))
+        {
+            self.target = self.nearest_recipient(holder, cars).map(|v| (v.id, 5.));
+        }
+    }
+
+    fn nearest_recipient<'a>(
         &self,
         bot: &VehicleState,
         cars: &'a [VehicleState],
@@ -1779,7 +1845,10 @@ pub fn compute_bot_goal(
 // 0x10010fc0 tests combined HP, including while carrying the potato.
 pub(super) fn needs_repair(bot: &VehicleState, mode: GameMode) -> bool {
     match mode {
-        GameMode::KillFest | GameMode::HotPotato => bot.condition_fraction() < 0.5,
+        // 0x10007450: Scored and Kill Fest share one script, which repairs at half.
+        GameMode::KillFest | GameMode::Scored | GameMode::HotPotato => {
+            bot.condition_fraction() < 0.5
+        }
         _ => bot.condition_fraction() < 0.35 || bot.armor < 0.35 * bot.spec.max_armor,
     }
 }

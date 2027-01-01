@@ -146,6 +146,8 @@ pub enum ShellAction {
     ResumeOrQuickDrive,
     RestartCurrent,
     ExitToMainMenu,
+    /// Starts the campaign over at the first mission.
+    NewTrip,
     LaunchTrip(&'static str),
     TripSaveToSlot(usize),
     TripLoadFromSlot(usize),
@@ -212,6 +214,7 @@ pub enum ShellAction {
     GarageAutoPlaceSelected,
     GarageClearSpace,
     GarageRestoreStock,
+    GarageTogglePartInfo,
     GarageRevert,
     GarageSaveVdf,
     GarageLoadVdf,
@@ -299,13 +302,74 @@ impl ViewportLayout {
     }
 }
 
-#[allow(clippy::type_complexity)]
+/// The part of a phone menu between the title bar and the bottom keys.
+#[derive(Component)]
+pub struct ShellScrollBody;
+
+/// How far the open phone menu is scrolled. Rebuilding the screen must not lose the place.
+#[derive(Resource, Default)]
+pub struct ShellScroll {
+    screen: Option<ShellScreen>,
+    y: f32,
+    /// A finger that went down on a menu that can scroll; it presses on release, unless it moved.
+    finger: Option<u64>,
+}
+
+/// Further than this is a drag, not a tap.
+const TAP_SLOP: f32 = 10.;
+
+pub fn shell_scroll_system(
+    shell: Option<Res<ShellState>>,
+    touches: Res<Touches>,
+    wheel: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
+    mut scroll: ResMut<ShellScroll>,
+    mut body: Query<(&ComputedNode, &mut ScrollPosition), With<ShellScrollBody>>,
+) {
+    let Some(shell) = shell.filter(|s| s.open) else {
+        return;
+    };
+    if scroll.screen != Some(shell.screen) {
+        scroll.screen = Some(shell.screen);
+        scroll.y = 0.;
+    }
+    for (node, mut position) in &mut body {
+        if shell.open_dropdown.is_none() {
+            if let Some(touch) = scroll.finger.and_then(|id| touches.get_pressed(id))
+                && touch.distance().length() > TAP_SLOP
+            {
+                scroll.y -= touch.delta().y;
+            }
+            if let Some(wheel) = &wheel {
+                let step = match wheel.unit {
+                    bevy::input::mouse::MouseScrollUnit::Line => 40.,
+                    bevy::input::mouse::MouseScrollUnit::Pixel => 1.,
+                };
+                scroll.y -= wheel.delta.y * step;
+            }
+        }
+        // A screen that was just rebuilt has no size yet.
+        if node.size().y > 0. {
+            scroll.y = scroll.y.clamp(0., scroll_range(node));
+        }
+        if position.y != scroll.y {
+            position.y = scroll.y;
+        }
+    }
+}
+
+fn scroll_range(node: &ComputedNode) -> f32 {
+    (node.content_size().y - node.size().y).max(0.) * node.inverse_scale_factor()
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn shell_pointer_hit_test_system(
     shell: Option<Res<ShellState>>,
     mouse: Res<ButtonInput<MouseButton>>,
     touches: Res<Touches>,
     window_q: Query<&Window, With<PrimaryWindow>>,
     mut pending: ResMut<PendingShellActions>,
+    mut scroll: ResMut<ShellScroll>,
+    scroll_body: Query<&ComputedNode, With<ShellScrollBody>>,
     mut buttons: Query<(
         &ComputedNode,
         &UiGlobalTransform,
@@ -316,6 +380,7 @@ pub fn shell_pointer_hit_test_system(
         Option<&ShellHoverBg>,
         Option<&mut BackgroundColor>,
         Option<&mut BorderColor>,
+        Option<&CalculatedClip>,
     )>,
 ) {
     let Some(shell) = shell.as_deref() else {
@@ -328,10 +393,21 @@ pub fn shell_pointer_hit_test_system(
     let Ok(win) = window_q.single() else {
         return;
     };
-    let touch_pos = touches
-        .iter_just_pressed()
-        .next()
-        .map(|t| t.position() * win.scale_factor());
+    let scrolls = !modal_active && scroll_body.iter().any(|node| scroll_range(node) > 1.);
+    let mut tap = None;
+    if let Some(touch) = touches.iter_just_pressed().next() {
+        scroll.finger = scrolls.then(|| touch.id());
+        tap = (!scrolls).then(|| touch.position());
+    } else if let Some(id) = scroll.finger
+        && touches.get_pressed(id).is_none()
+    {
+        scroll.finger = None;
+        tap = touches
+            .get_released(id)
+            .filter(|t| t.distance().length() <= TAP_SLOP)
+            .map(|t| t.position());
+    }
+    let touch_pos = tap.map(|at| at * win.scale_factor());
     let phys_pos = touch_pos.or_else(|| win.physical_cursor_position());
     let clicked = mouse.just_pressed(MouseButton::Left) || touch_pos.is_some();
     let held = mouse.pressed(MouseButton::Left);
@@ -349,10 +425,15 @@ pub fn shell_pointer_hit_test_system(
         hover_bg,
         maybe_bg,
         maybe_border,
+        clip,
     ) in &mut buttons
     {
         let eligible = !modal_active || modal.is_some();
-        let inside = eligible && phys_pos.is_some_and(|pt| computed.contains_point(*transform, pt));
+        // A button that is scrolled out of view lies under the bottom keys.
+        let inside = eligible
+            && phys_pos.is_some_and(|pt| {
+                computed.contains_point(*transform, pt) && clip.is_none_or(|c| c.contains_point(pt))
+            });
         let is_backdrop = matches!(action, ShellAction::CloseDropdown);
         if inside && !is_backdrop && now_hovered_key.is_none() {
             now_hovered_key = Some(format!("{action:?}"));
@@ -1496,7 +1577,7 @@ fn render_main_screen(
     };
 
     let buttons: [(&str, ShellAction); 8] = [
-        ("NEW TRIP", ShellAction::LaunchTrip("t01")),
+        ("NEW TRIP", ShellAction::NewTrip),
         ("LOAD TRIP", ShellAction::Nav(ShellScreen::Trip)),
         ("TRAINING", ShellAction::Nav(ShellScreen::Training)),
         (
@@ -3218,7 +3299,10 @@ fn render_host_mp_screen(
             chrome,
         );
     }
-    if ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()] == GameMode::KillFest {
+    if matches!(
+        ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()],
+        GameMode::KillFest | GameMode::Scored
+    ) {
         spawn_push_btn(
             commands,
             form,
@@ -3928,161 +4012,181 @@ fn render_garage_screen(
         ))
         .id();
 
-    commands.spawn((
-        ChildOf(info_box),
-        Text::new(car.name.clone()),
-        TextFont {
-            font_size: FontSize::Px(13.0),
-            ..default()
-        },
-        TextColor(C_AMBER),
-    ));
-    commands.spawn((
-        ChildOf(info_box),
-        Text::new(format!("Class: {}  |  {} HP", car.class, totals.hp)),
-        TextFont {
-            font_size: FontSize::Px(11.0),
-            ..default()
-        },
-        TextColor(C_RETAIL_GREEN),
-    ));
-    commands.spawn((
-        ChildOf(info_box),
-        Text::new(format!(
-            "Armor: {} pts. | Wt: {} lb",
-            totals.armor / 100,
-            totals.weight
-        )),
-        TextFont {
-            font_size: FontSize::Px(10.5),
-            ..default()
-        },
-        TextColor(C_RETAIL_GREEN),
-    ));
-    commands.spawn((
-        ChildOf(info_box),
-        Text::new(format!(
-            "Mounted: {} parts  |  Click bay cell to mount/remove",
-            shell.garage.placements.len()
-        )),
-        TextFont {
-            font_size: FontSize::Px(9.8),
-            ..default()
-        },
-        TextColor(C_PHOSPHOR),
-    ));
-    let desc_trim = car.description.trim();
-    if !desc_trim.is_empty() {
-        let short_desc: String = desc_trim.chars().take(78).collect();
-        commands.spawn((
-            ChildOf(info_box),
-            Text::new(short_desc),
-            TextFont {
-                font_size: FontSize::Px(9.5),
-                ..default()
-            },
-            TextColor(C_DIM),
-        ));
-    }
-
-    if let Some(first_err) = room_violations.first() {
-        commands.spawn((
-            ChildOf(info_box),
-            Text::new(format!("ROOM RULE: {first_err}")),
-            TextFont {
-                font_size: FontSize::Px(10.0),
-                ..default()
-            },
-            TextColor(C_RED),
-        ));
-    }
-
-    if !car.variants.is_empty() {
-        let vrow = commands
-            .spawn((
-                ChildOf(info_box),
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    column_gap: Val::Px(4.0),
-                    margin: UiRect::top(Val::Px(3.0)),
-                    ..default()
-                },
-            ))
-            .id();
+    if let Some(wp) = selected_wp.filter(|_| shell.part_info) {
+        spawn_part_info(commands, info_box, wp, 9.5);
         spawn_small_btn(
             commands,
-            vrow,
-            "<",
-            ShellAction::GarageCycleVariant(-1),
+            info_box,
+            "Back to car",
+            ShellAction::GarageTogglePartInfo,
             C_PHOSPHOR,
             chrome,
         );
+    } else {
         commands.spawn((
-            ChildOf(vrow),
+            ChildOf(info_box),
+            Text::new(car.name.clone()),
+            TextFont {
+                font_size: FontSize::Px(13.0),
+                ..default()
+            },
+            TextColor(C_AMBER),
+        ));
+        commands.spawn((
+            ChildOf(info_box),
+            Text::new(format!("Class: {}  |  {} HP", car.class, totals.hp)),
+            TextFont {
+                font_size: FontSize::Px(11.0),
+                ..default()
+            },
+            TextColor(C_RETAIL_GREEN),
+        ));
+        commands.spawn((
+            ChildOf(info_box),
             Text::new(format!(
-                "{} ({}/{})",
-                shell.garage.variant_name,
-                shell.garage.variant_idx + 1,
-                car.variants.len()
+                "Armor: {} pts. | Wt: {} lb",
+                totals.armor / 100,
+                totals.weight
             )),
             TextFont {
                 font_size: FontSize::Px(10.5),
                 ..default()
             },
-            TextColor(C_AMBER),
+            TextColor(C_RETAIL_GREEN),
         ));
-        spawn_small_btn(
-            commands,
-            vrow,
-            ">",
-            ShellAction::GarageCycleVariant(1),
-            C_PHOSPHOR,
-            chrome,
-        );
-    }
-
-    if let Some(wp) = selected_wp {
         commands.spawn((
             ChildOf(info_box),
-            BackgroundColor(Color::srgba(0.02, 0.06, 0.04, 0.85)),
-            BorderColor::all(C_CRT_BORDER),
-            Node {
-                width: Val::Percent(100.0),
-                margin: UiRect::top(Val::Auto),
-                padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
-                border: UiRect::all(Val::Px(1.0)),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(1.5),
+            Text::new(format!(
+                "Mounted: {} parts  |  Click bay cell to mount/remove",
+                shell.garage.placements.len()
+            )),
+            TextFont {
+                font_size: FontSize::Px(9.8),
                 ..default()
             },
-            children![
-                (
-                    Text::new(format!("Selected: {} (${})", wp.name, wp.cost)),
-                    TextFont {
-                        font_size: FontSize::Px(10.5),
-                        ..default()
-                    },
-                    TextColor(C_AMBER),
-                ),
-                (
-                    Text::new(format!(
-                        "DMG {} | AMMO {} | +{} Armor | {}",
-                        wp.damage,
-                        wp.ammo,
-                        wp.armor_points / 100,
-                        wp.mount_point
-                    )),
-                    TextFont {
-                        font_size: FontSize::Px(9.8),
-                        ..default()
-                    },
-                    TextColor(C_RETAIL_GREEN),
-                ),
-            ],
+            TextColor(C_PHOSPHOR),
         ));
+        let desc_trim = car.description.trim();
+        if !desc_trim.is_empty() {
+            let short_desc = shorten(desc_trim, 78);
+            commands.spawn((
+                ChildOf(info_box),
+                Text::new(short_desc),
+                TextFont {
+                    font_size: FontSize::Px(9.5),
+                    ..default()
+                },
+                TextColor(C_DIM),
+            ));
+        }
+
+        if let Some(first_err) = room_violations.first() {
+            commands.spawn((
+                ChildOf(info_box),
+                Text::new(format!("ROOM RULE: {first_err}")),
+                TextFont {
+                    font_size: FontSize::Px(10.0),
+                    ..default()
+                },
+                TextColor(C_RED),
+            ));
+        }
+
+        if !car.variants.is_empty() {
+            let vrow = commands
+                .spawn((
+                    ChildOf(info_box),
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: Val::Px(4.0),
+                        margin: UiRect::top(Val::Px(3.0)),
+                        ..default()
+                    },
+                ))
+                .id();
+            spawn_small_btn(
+                commands,
+                vrow,
+                "<",
+                ShellAction::GarageCycleVariant(-1),
+                C_PHOSPHOR,
+                chrome,
+            );
+            commands.spawn((
+                ChildOf(vrow),
+                Text::new(format!(
+                    "{} ({}/{})",
+                    shell.garage.variant_name,
+                    shell.garage.variant_idx + 1,
+                    car.variants.len()
+                )),
+                TextFont {
+                    font_size: FontSize::Px(10.5),
+                    ..default()
+                },
+                TextColor(C_AMBER),
+            ));
+            spawn_small_btn(
+                commands,
+                vrow,
+                ">",
+                ShellAction::GarageCycleVariant(1),
+                C_PHOSPHOR,
+                chrome,
+            );
+        }
+
+        if let Some(wp) = selected_wp {
+            commands.spawn((
+                ChildOf(info_box),
+                BackgroundColor(Color::srgba(0.02, 0.06, 0.04, 0.85)),
+                BorderColor::all(C_CRT_BORDER),
+                Node {
+                    width: Val::Percent(100.0),
+                    margin: UiRect::top(Val::Auto),
+                    padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(1.5),
+                    ..default()
+                },
+                children![
+                    (
+                        Text::new(format!("Selected: {} (${})", wp.name, wp.cost)),
+                        TextFont {
+                            font_size: FontSize::Px(10.5),
+                            ..default()
+                        },
+                        TextColor(C_AMBER),
+                    ),
+                    (
+                        Text::new(format!(
+                            "DMG {} | AMMO {} | +{} Armor | {}",
+                            wp.damage,
+                            wp.ammo,
+                            wp.armor_points / 100,
+                            wp.mount_point
+                        )),
+                        TextFont {
+                            font_size: FontSize::Px(9.8),
+                            ..default()
+                        },
+                        TextColor(C_RETAIL_GREEN),
+                    ),
+                ],
+            ));
+            spawn_small_btn(
+                commands,
+                info_box,
+                "About this part",
+                ShellAction::GarageTogglePartInfo,
+                C_MINT,
+                chrome,
+            );
+        }
     }
 
     let cash_bg = art.ensure("svcwbg03.rim", vfs, images).unwrap_or_default();
@@ -4378,6 +4482,49 @@ fn render_chassis_screen(
             C_PHOSPHOR,
             chrome,
         );
+    }
+}
+
+/// Cuts at a word, and says so.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    let end = cut.rfind(' ').unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end())
+}
+
+/// The original's Component Box: maker, weight, price and the written description.
+fn spawn_part_info(
+    commands: &mut Commands,
+    parent: Entity,
+    part: &i82_sim::catalog::WeaponCatalogEntry,
+    size: f32,
+) {
+    let maker = part.manuf.trim();
+    let mut facts = format!("${}  |  {} lb", part.cost, part.weight);
+    if part.ammo > 0 {
+        facts += &format!("  |  {} rounds", part.ammo);
+    }
+    for (text, font_size, color) in [
+        (part.name.clone(), size + 2., C_AMBER),
+        (maker.to_string(), size, C_PHOSPHOR),
+        (facts, size, C_RETAIL_GREEN),
+        (part.description.trim().to_string(), size, C_PHOSPHOR),
+    ] {
+        if text.is_empty() {
+            continue;
+        }
+        commands.spawn((
+            ChildOf(parent),
+            Text::new(text),
+            TextFont {
+                font_size: FontSize::Px(font_size),
+                ..default()
+            },
+            TextColor(color),
+        ));
     }
 }
 
@@ -5415,12 +5562,16 @@ fn render_mobile_shell(
     let body = commands
         .spawn((
             ChildOf(wrap),
+            ShellScrollBody,
+            ScrollPosition::default(),
             Node {
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
+                flex_basis: Val::Px(0.0),
+                min_height: Val::Px(0.0),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(8.0),
-                overflow: Overflow::clip(),
+                overflow: Overflow::scroll_y(),
                 ..default()
             },
         ))
@@ -5524,7 +5675,7 @@ fn render_mobile_shell(
                 ))
                 .id();
             let items: [(&str, ShellAction); 8] = [
-                ("NEW TRIP", ShellAction::LaunchTrip("t01")),
+                ("NEW TRIP", ShellAction::NewTrip),
                 ("LOAD TRIP", ShellAction::Nav(ShellScreen::Trip)),
                 ("TRAINING", ShellAction::Nav(ShellScreen::Training)),
                 (
@@ -5663,6 +5814,7 @@ fn render_mobile_shell(
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Px(if vp.portrait { 56.0 } else { 48.0 }),
+                flex_shrink: 0.0,
                 flex_direction: FlexDirection::Row,
                 column_gap: Val::Px(6.0),
                 ..default()
@@ -6244,6 +6396,25 @@ fn render_mobile_garage(
             C_PHOSPHOR,
             chrome,
         );
+    }
+    if let Some(part) = all_weapons.get(shell.garage.selected_part_idx) {
+        let about = commands
+            .spawn((
+                ChildOf(parent),
+                BackgroundColor(C_CRT_BG),
+                BorderColor::all(C_CRT_BORDER),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_shrink: 0.0,
+                    padding: UiRect::all(Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(3.0),
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_part_info(commands, about, part, 11.5);
     }
 }
 

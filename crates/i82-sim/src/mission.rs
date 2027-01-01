@@ -5,7 +5,7 @@ use crate::world::BreakableProp;
 use crate::{Projectile, SimEvent, SimWorld, VehicleState, WeaponCatalog, WeaponSlot};
 use glam::{Quat, Vec2, Vec3};
 use i82_formats::slc::{ObxObjectives, SlcOpcode, SlcScript};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod camera;
 use camera::SceneCamera;
@@ -213,6 +213,8 @@ pub enum MissionAction {
     TriggerGate {
         name: String,
     },
+    /// 0x10010949: moving the player ends every shot and hazard from before.
+    ClearShots,
     DestroyActor {
         name: String,
     },
@@ -363,7 +365,9 @@ pub struct MissionRuntime {
     foot_shots: Vec<(u32, Vec3, Vec3)>,
     next_walker: i32,
     pub(crate) freeze_actors: bool,
-    placements: HashMap<i32, Vec3>,
+    placements: HashMap<i32, (Vec3, Quat)>,
+    /// Told to attack without shooting: PED_RAM (0x10023600) holds the trigger off.
+    foot_ram: HashSet<String>,
     pub(crate) lars_points: HashMap<(u32, usize), Vec3>,
     cb_remaining_secs: f32,
     rng_state: u32,
@@ -479,6 +483,7 @@ impl MissionRuntime {
             next_walker: 0,
             freeze_actors: false,
             placements: HashMap::new(),
+            foot_ram: HashSet::new(),
             lars_points: HashMap::new(),
             cb_remaining_secs: 0.0,
             rng_state: 0x51a7_1982,
@@ -578,7 +583,8 @@ impl MissionRuntime {
                 && let Some(id) = self.object_id(&obj.name)
             {
                 let position = Vec3::from_array(obj.position);
-                self.placements.insert(id, position);
+                self.placements
+                    .insert(id, (position, crate::placement_rotation(obj)));
                 if file.ends_with(".stf")
                     && vfs
                         .read_bytes(&file)
@@ -920,6 +926,7 @@ impl MissionRuntime {
             self.actor_orders.remove(&name);
         }
         car.occupied = false;
+        car.driver_dead = true;
         car.script_controlled = false;
         self.assign_team(car, 0);
     }
@@ -1455,7 +1462,7 @@ impl MissionRuntime {
         } else if let Some(gun) = self.artillery.get(&id) {
             Quat::from_rotation_y(gun.shooter.yaw)
         } else {
-            Quat::IDENTITY
+            self.placements.get(&id).map_or(Quat::IDENTITY, |p| p.1)
         };
         Some((position, rotation))
     }
@@ -1487,12 +1494,28 @@ impl MissionRuntime {
         self.active_beacon = self.resolve_beacon(view);
     }
 
+    /// The arrow points at the middle of a building; its base can lie well outside the walls.
+    fn beacon_pos(&self, id: i32, view: &MissionWorldView<'_>) -> Option<(Vec3, bool)> {
+        let (position, dead) = self.resolve_actor_pos(id, view)?;
+        let name = self.actor_name(id);
+        let building = self
+            .vehicle_index(id, view)
+            .is_none()
+            .then(|| {
+                view.world.breakables.iter().find(|b| {
+                    !b.script_only() && name.is_some_and(|n| b.name.eq_ignore_ascii_case(n))
+                })
+            })
+            .flatten();
+        Some((building.map_or(position, |b| b.center), dead))
+    }
+
     fn resolve_beacon(&self, view: &MissionWorldView<'_>) -> Option<Vec3> {
         let idx = self.active_objectives.last()?;
         if let Some(names) = self.objective_targets.get(idx) {
             return names.iter().find_map(|name| {
                 if let Some(id) = self.object_id(name) {
-                    let (pos, dead) = self.resolve_actor_pos(id, view)?;
+                    let (pos, dead) = self.beacon_pos(id, view)?;
                     return (!dead && !self.is_hidden(name)).then_some(pos);
                 }
                 view.world
@@ -1505,7 +1528,7 @@ impl MissionRuntime {
         match *self.beacons.get(idx)? {
             BeaconTarget::Point(pos) => Some(pos),
             BeaconTarget::Actor(id) => self
-                .resolve_actor_pos(id, view)
+                .beacon_pos(id, view)
                 .and_then(|(pos, dead)| (!dead).then_some(pos)),
         }
     }
@@ -1808,7 +1831,25 @@ impl MissionRuntime {
                         ped.advance_anim(dt);
                         continue;
                     }
+                    ped.protected = self
+                        .invincible_actors
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(name));
                     let order = self.actor_orders.get(name);
+                    let armed = matches!(order, Some(ActorOrder::Attack(_)))
+                        && !self.foot_ram.contains(name);
+                    if let Some(&target) = quarry.get(&id).filter(|_| armed) {
+                        let available = search_available;
+                        ped.run_to_attack(target, view.world, dt, &mut search_available);
+                        if available && !search_available {
+                            self.next_walker = id + 1;
+                        }
+                        if let Some(dir) = ped.attack_on_foot(target) {
+                            let origin = ped.position + Vec3::Y * 1.45 + dir * 0.6;
+                            self.foot_shots.push((person_id(id), origin, dir));
+                        }
+                        continue;
+                    }
                     let goal = match order {
                         Some(ActorOrder::Goto(goal)) => Some(*goal),
                         _ => quarry
@@ -1827,13 +1868,6 @@ impl MissionRuntime {
                         || ped.velocity.length_squared() > 1e-4
                     {
                         ped.step(crate::PedestrianInput::default(), view.world, dt);
-                    }
-                    if matches!(order, Some(ActorOrder::Attack(_)))
-                        && let Some(&target) = quarry.get(&id)
-                        && let Some(dir) = ped.attack_on_foot(target)
-                    {
-                        let origin = ped.position + Vec3::Y * 1.45 + dir * 0.6;
-                        self.foot_shots.push((person_id(id), origin, dir));
                     }
                 }
             }
@@ -2119,8 +2153,9 @@ impl MissionRuntime {
             .iter()
             .find(|b| !b.name.is_empty() && b.name.eq_ignore_ascii_case(name))
             .map(|b| {
-                let placed = self.placements.get(&obj_id).filter(|_| b.script_only());
-                (placed.copied().unwrap_or(b.center), b.broken)
+                // 0x1000c79b uses the object's own base point, not the middle of its box.
+                let placed = self.placements.get(&obj_id);
+                (placed.map_or(b.center, |p| p.0), b.broken)
             })
             .or_else(|| {
                 view.world
@@ -2129,7 +2164,7 @@ impl MissionRuntime {
                     .find(|g| g.name.eq_ignore_ascii_case(name))
                     .map(|g| (g.position, false))
             })
-            .or_else(|| self.placements.get(&obj_id).map(|&p| (p, false)))
+            .or_else(|| self.placements.get(&obj_id).map(|p| (p.0, false)))
     }
 
     fn motion(&self, id: i32, view: &MissionWorldView<'_>) -> Option<(Vec3, Vec3)> {
@@ -2640,6 +2675,7 @@ impl MissionRuntime {
                     let ped = if actor.eq_ignore_ascii_case("user")
                         && *view.control == ControlMode::OnFoot
                     {
+                        actions.push(MissionAction::ClearShots);
                         Some(&mut *view.pedestrian)
                     } else {
                         self.pedestrians.get_mut(&id)
@@ -2828,10 +2864,17 @@ impl MissionRuntime {
                 if let Some(actor) = self.actor_name(arg_val(0)).map(str::to_owned)
                     && let Some(target) = self.actor_name(arg_val(1)).map(str::to_owned)
                 {
+                    let shoot = arg_val(2) == 1;
                     if arg_val(2) == 2 {
                         self.routes.insert(actor.clone(), Route::Ram);
                     } else {
                         self.routes.remove(&actor);
+                    }
+                    // 0x1000a2e1: on foot only 1 means shoot.
+                    if shoot {
+                        self.foot_ram.remove(&actor);
+                    } else {
+                        self.foot_ram.insert(actor.clone());
                     }
                     self.actor_orders.insert(actor, ActorOrder::Attack(target));
                 }
@@ -3020,7 +3063,11 @@ impl MissionRuntime {
             "isDead" => {
                 self.threads[tidx].cond = self
                     .resolve_actor_pos(arg_val(0), view)
-                    .is_some_and(|(_, dead)| dead);
+                    .is_some_and(|(_, dead)| dead)
+                    // 0x1000cb6d: a car whose driver was killed counts too.
+                    || self
+                        .predicate_car(arg_val(0), view)
+                        .is_some_and(|car| car.driver_dead);
             }
             "hpLesser" => {
                 // 0x10011048 compares the named structure's integer HP
@@ -3440,7 +3487,7 @@ mod tests {
                     cmd.vehicle.throttle = 0.3;
                 }
                 let approach = match (level, t) {
-                    ("t03", 150) => Some((rt.placements[&2], 50., Vec3::Z)),
+                    ("t03", 150) => Some((rt.placements[&2].0, 50., Vec3::Z)),
                     ("t12", 420) => Some((rt.path_anchor(17).unwrap(), 74., Vec3::X)),
                     ("t12", 810) => Some((rt.path_anchor(21).unwrap(), 72., Vec3::X)),
                     ("t16", 150) => Some((
@@ -4484,8 +4531,8 @@ mod tests {
         tick(&mut sim, 1);
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert_eq!(Some(rt.globals[20]), rt.vehicle_handle(&sim.vehicles[0]));
-        let source = rt.placements[&37];
-        let gate = rt.placements[&55];
+        let source = rt.placements[&37].0;
+        let gate = rt.placements[&55].0;
         assert!(sim.force_exit_to_pedestrian());
         retail_thread(&mut sim, 5858, 5858, 0);
         tick(&mut sim, 1);
@@ -5864,3 +5911,5 @@ mod wave247;
 mod wave248;
 #[cfg(test)]
 mod wave249;
+#[cfg(test)]
+mod wave250;

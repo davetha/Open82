@@ -336,6 +336,11 @@ pub struct ModeScoreEntry {
     pub carries: u32,
     #[serde(default)]
     pub ping_ms: u32,
+    /// This player left; the name and car are for people who join later.
+    #[serde(default)]
+    pub gone: bool,
+    #[serde(default)]
+    pub vehicle: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -765,10 +770,15 @@ struct StoredHazard {
     expires_at: std::time::Instant,
 }
 
+// The original also allows teams in Scored (shell 0x10095d90).
+fn has_team_choice(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("killfest") || mode.eq_ignore_ascii_case("scored")
+}
+
 fn effective_team_count(mode: &str, team_count: u8) -> usize {
     if mode.eq_ignore_ascii_case("ctt") {
         2
-    } else if mode.eq_ignore_ascii_case("killfest") && team_count >= 2 {
+    } else if has_team_choice(mode) && team_count >= 2 {
         (team_count as usize).clamp(2, 4)
     } else {
         0
@@ -1641,7 +1651,7 @@ impl MpHub {
         let ai_difficulty = req.ai_difficulty.min(2);
         let time_limit_min = req.time_limit_min.min(999);
         let condition_limit = req.condition_limit.min(999);
-        let team_count = if mode.eq_ignore_ascii_case("killfest") && req.team_count >= 2 {
+        let team_count = if has_team_choice(&mode) && req.team_count >= 2 {
             req.team_count.clamp(2, 4)
         } else {
             0
@@ -1749,6 +1759,9 @@ impl MpHub {
                     r.ai_difficulty = default_ai_difficulty();
                     r.broken_props.clear();
                     r.active_hazards.clear();
+                    r.mods.clear();
+                    r.mod_total_bytes = 0;
+                    r.custom_bots.clear();
                     if let Some(&(_, _, _, arena, mode)) =
                         OFFICIAL_ROOMS.iter().find(|o| o.0 == room_key)
                     {
@@ -2551,11 +2564,11 @@ impl MpHub {
                                         } else {
                                             let prev_tc = effective_team_count(&r.mode, r.team_count);
                                             let next_team_count = match team_count {
-                                                Some(tc) if mode.eq_ignore_ascii_case("killfest") && tc >= 2 => {
+                                                Some(tc) if has_team_choice(&mode) && tc >= 2 => {
                                                     tc.clamp(2, 4)
                                                 }
                                                 Some(_) => 0,
-                                                None if mode.eq_ignore_ascii_case("killfest") => {
+                                                None if has_team_choice(&mode) => {
                                                     r.team_count
                                                 }
                                                 None => 0,
@@ -3172,6 +3185,8 @@ mod tests {
             losses: 0,
             carries: 4,
             ping_ms: 0,
+            gone: true,
+            vehicle: "Lightning".to_string(),
         };
         let mode_sync = ClientPacket::ModeSync {
             mode: "race".to_string(),

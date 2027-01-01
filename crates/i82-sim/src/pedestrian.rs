@@ -102,6 +102,12 @@ pub struct PedestrianState {
     pub(crate) driver_team: Option<i32>,
     #[serde(skip)]
     pub(crate) cheat_invincible: bool,
+    /// On the script's invincible list, which a hard landing respects too (0x10099306).
+    #[serde(skip)]
+    pub(crate) protected: bool,
+    /// The car that threw this walker, credited if the landing kills (0x10095e0e).
+    #[serde(skip)]
+    pub(crate) thrown_by: Option<u32>,
     // Controller save/restore at 0x10027461 / 0x100276d0.
     #[serde(default)]
     pub(crate) script_controlled: bool,
@@ -120,6 +126,9 @@ pub struct PedestrianState {
     #[serde(default)]
     pub anim_time: f32,
     pub handgun_cooldown: f32,
+    /// The walker's own lamp (0x10094de8): 20 m, switched with the headlight key.
+    #[serde(default)]
+    pub light_on: bool,
     pub roll_timer: f32,
     pub roll_dir: f32,
     /// Outward normal of the parked vehicle just walked into, else zero.
@@ -171,6 +180,8 @@ impl Default for PedestrianState {
             max_health: 100.0,
             driver_team: None,
             cheat_invincible: false,
+            protected: false,
+            thrown_by: None,
             script_controlled: false,
             walk_speed: 1.7,
             jog_speed: 4.62,
@@ -181,6 +192,7 @@ impl Default for PedestrianState {
             anim_state: PedAnimState::Locomotion,
             anim_time: 0.,
             handgun_cooldown: 0.0,
+            light_on: false,
             roll_timer: 0.0,
             roll_dir: 0.0,
             shove: Vec3::ZERO,
@@ -211,6 +223,8 @@ pub(crate) const RADIUS: f32 = 0.55;
 const GATE_HOLD_SECS: f32 = 1.1;
 pub(crate) const HALF_HEIGHT: f32 = 0.85;
 const STEP_HEIGHT: f32 = 0.35;
+/// 0x10096d36: closer to the ground than this is still standing on it.
+const DROP_HEIGHT: f32 = 0.5;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 // 0x100994c6/0x100994fa → Taurus Handle clips 4/5. 0x10092562
 // uses the penultimate key and key zero, not the clip end pose.
@@ -241,6 +255,10 @@ pub(crate) fn ray_sphere_entry(offset: Vec3, axis: Vec3, radius: f32) -> Option<
     }
     let half = chord_sq.sqrt();
     (along + half >= 0.).then_some((along - half).max(0.))
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    angle.sin().atan2(angle.cos())
 }
 
 fn fatal_landing(drop: f32, velocity: Vec3) -> bool {
@@ -275,6 +293,7 @@ impl PedestrianState {
 
     pub(crate) fn survive_landing(&mut self, health: f32) {
         self.health = health;
+        self.thrown_by = None;
         self.set_anim(PedAnimState::Landing);
     }
 
@@ -337,19 +356,55 @@ impl PedestrianState {
         self.velocity = Vec3::ZERO;
     }
 
-    /// PED_ATTACK 0x100232e0: inside sqrt(5000) m turn to the target, and pull the trigger
-    /// once within 18 degrees. Returns the shot's direction.
+    /// PED_ATTACK 0x100232e0: run at a target within 36 degrees of straight ahead, and circle one
+    /// that is further round with the gun arm out to its side. Never stand still.
+    pub(crate) fn run_to_attack(
+        &mut self,
+        target: Vec3,
+        world: &SimWorld,
+        dt: f32,
+        search_available: &mut bool,
+    ) {
+        let (_, heading) = self.attack_heading(target);
+        if !self.detour.is_empty() || heading.1 == 0. {
+            self.walk_with_budget(target, world, dt, search_available);
+            return;
+        }
+        let turn = wrap_angle(heading.0 - self.yaw) / dt.max(1e-4);
+        self.step(
+            PedestrianInput {
+                turn_yaw: turn.clamp(-4., 4.),
+                move_forward: 1.,
+                sprint: true,
+                ..Default::default()
+            },
+            world,
+            dt,
+        );
+    }
+
+    /// The yaw to the target, then the yaw to run at and which way the gun arm points from it.
+    fn attack_heading(&self, target: Vec3) -> (f32, (f32, f32)) {
+        let to = target - self.position;
+        let bearing = to.x.atan2(to.z);
+        let off = wrap_angle(bearing - self.yaw);
+        if off.abs() < std::f32::consts::PI / 5. {
+            (bearing, (bearing, 0.))
+        } else {
+            let arm = std::f32::consts::FRAC_PI_2.copysign(off);
+            (bearing, (bearing - arm, arm))
+        }
+    }
+
+    /// Pulls the trigger once the gun is within 18 degrees of the target, at any distance.
+    /// Returns the shot's direction.
     pub(crate) fn attack_on_foot(&mut self, target: Vec3) -> Option<Vec3> {
         let to = target - self.position;
-        let flat = to.with_y(0.);
-        if flat.length_squared() > 5000. || flat.length_squared() < 1e-3 {
+        if to.with_y(0.).length_squared() < 1e-3 || self.handgun_cooldown > 0. {
             return None;
         }
-        if self.detour.is_empty() {
-            self.yaw = flat.x.atan2(flat.z);
-        }
-        let facing = Vec3::new(self.yaw.sin(), 0., self.yaw.cos());
-        if self.handgun_cooldown > 0. || facing.angle_between(flat) >= 0.314_159_27 {
+        let (bearing, (_, arm)) = self.attack_heading(target);
+        if wrap_angle(bearing - self.yaw - arm).abs() >= 0.314_159_27 {
             return None;
         }
         self.handgun_cooldown = HANDGUN_INTERVAL;
@@ -691,7 +746,21 @@ impl PedestrianState {
         let inv_sum = inv_car + inv_ped;
         let impulse = 1.6 * crate::vehicle::closing_speed(separation)
             / (inv_sum + crate::vehicle::contact_resistance(car, point, n));
+        let closing = car.velocity.dot(n).max(0.);
         self.velocity += n * (impulse * inv_ped);
+        // 0x10095bc0: a moving car throws a walker, and above 10 m/s the landing always kills.
+        let throw = 1.3 * closing + 2.;
+        if moving && throw > 4. {
+            self.velocity = n * throw + Vec3::Y * (throw.sqrt() + 2.);
+            self.shove = Vec3::ZERO;
+            self.roll_timer = 0.;
+            self.jumped = false;
+            self.set_anim(PedAnimState::Falling);
+            self.thrown_by = Some(car.id);
+            let deadly = if closing > 10. { 2000. } else { 0. };
+            let top = self.fall_origin.unwrap_or(self.position.y);
+            self.fall_origin = Some(top.max(self.position.y + deadly));
+        }
         self.grounded &= self.velocity.y <= 0.;
         car.velocity -= n * (impulse * inv_car);
         car.angular_velocity -= dw * impulse;
@@ -1036,6 +1105,12 @@ impl PedestrianState {
         let fwd = Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos());
         // With +Z forward and +Y up, screen right is -X at yaw zero.
         let right = fwd.cross(Vec3::Y);
+        if let Some(slide) = self.slope_slide(world) {
+            self.velocity = slide.with_y(self.velocity.y);
+            self.roll_timer = 0.;
+            self.walk_strides(world, dt);
+            return;
+        }
         // 0x1009847c tests left first. States 4/5 can only leave
         // through the completion flag (0x1009892d / 0x1009910c).
         if self.grounded && !was_rolling && (input.roll_left || input.roll_right) {
@@ -1082,6 +1157,27 @@ impl PedestrianState {
             }
         }
 
+        self.walk_strides(world, dt);
+    }
+
+    /// 0x10096d85 and 0x1009705e: ground steeper than 45 degrees carries a walker downhill, at
+    /// 9.8 m/s times what the normal lacks of upright. The foot of a gully lets go again.
+    fn slope_slide(&self, world: &SimWorld) -> Option<Vec3> {
+        if !self.grounded || self.script_controlled || !self.detour.is_empty() {
+            return None;
+        }
+        let ground = world.sample_ground_below(self.position, self.position.y + STEP_HEIGHT);
+        if ground.normal.y >= MIN_UP || (ground.height - self.position.y).abs() > DROP_HEIGHT {
+            return None;
+        }
+        let downhill = ground.normal.with_y(0.).try_normalize()?;
+        let ahead = self.position + downhill * 0.3;
+        let below = world.sample_ground_below(ahead, self.position.y + STEP_HEIGHT);
+        (below.height < self.position.y - 0.15)
+            .then(|| downhill * ((1. - ground.normal.y) * PED_GRAVITY))
+    }
+
+    fn walk_strides(&mut self, world: &SimWorld, dt: f32) {
         // A leaf can become solid around a moving walker. Resolve on the
         // original side before the next stride can cross its center plane.
         if self.detour_revision != world.gate_revision {
@@ -1765,7 +1861,7 @@ impl PedestrianState {
             pos.y += hit.push_out.y;
             self.velocity.y = 0.0;
         }
-        let snap = if supported { 0.12 } else { 0.0 };
+        let snap = if supported { DROP_HEIGHT } else { 0.0 };
         if self.velocity.y <= 0.0 && pos.y <= ground.height + snap {
             if let Some(origin) = self.fall_origin.take()
                 && !supported
@@ -1777,11 +1873,13 @@ impl PedestrianState {
                     self.velocity
                 };
                 // 0x100989cc stores the support height before requesting state 10.
-                if !self.cheat_invincible && fatal_landing(origin - ground.height, landing) {
+                let safe = self.cheat_invincible || self.protected;
+                if !safe && fatal_landing(origin - ground.height, landing) {
                     self.health = 0.;
                     self.velocity = Vec3::ZERO;
                     self.set_anim(PedAnimState::Collapse);
                 } else {
+                    self.thrown_by = None;
                     self.set_anim(PedAnimState::Landing);
                 }
                 self.roll_timer = 0.;

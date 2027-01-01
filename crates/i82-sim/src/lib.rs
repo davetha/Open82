@@ -265,6 +265,9 @@ pub struct HudSnapshot {
     pub has_hot_potato: bool,
     pub potato_timer: Option<f32>,
     pub scores: Vec<ScoreRow>,
+    /// What the match is played to, 0 for no limit.
+    #[serde(default)]
+    pub score_limit: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +505,8 @@ pub struct SimSession {
     pub target_view_expired: bool,
     pub projectiles: Vec<Projectile>,
     pub hazards: Vec<Hazard>,
+    /// A script killed the player on foot; the next step plays the death.
+    script_death: bool,
     pub active_laser_beams: Vec<ActiveLaserBeam>,
     emitters: weapons::Emitters,
     pub events: Vec<SimEvent>,
@@ -1257,6 +1262,7 @@ impl SimSession {
             target_lock: TargetLockState::default(),
             projectiles: Vec::new(),
             hazards: Vec::new(),
+            script_death: false,
             active_laser_beams: Vec::new(),
             emitters: weapons::Emitters::default(),
             events: Vec::new(),
@@ -1359,9 +1365,7 @@ impl SimSession {
         {
             let team_n = if effective == GameMode::CaptureTheTrout {
                 2usize
-            } else if matches!(effective, GameMode::KillFest | GameMode::Race)
-                && self.match_team_count >= 2
-            {
+            } else if effective.has_team_choice() && self.match_team_count >= 2 {
                 (self.match_team_count as usize).clamp(2, 4)
             } else {
                 0usize
@@ -1408,9 +1412,7 @@ impl SimSession {
         }
         self.mode_runtime.condition_limit = self.match_condition_limit;
         self.mode_runtime.team_count =
-            if matches!(self.mode_runtime.mode, GameMode::KillFest | GameMode::Race)
-                && self.match_team_count >= 2
-            {
+            if self.mode_runtime.mode.has_team_choice() && self.match_team_count >= 2 {
                 self.match_team_count.clamp(2, 4)
             } else {
                 0
@@ -1562,6 +1564,10 @@ impl SimSession {
                 "Headlights OFF".to_string()
             });
             return on;
+        }
+        if self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0. {
+            self.pedestrian.light_on = !self.pedestrian.light_on;
+            return self.pedestrian.light_on;
         }
         false
     }
@@ -1927,7 +1933,7 @@ impl SimSession {
     fn mp_bot_team(&self, id: u32) -> i32 {
         let teams = match self.mode_runtime.mode {
             GameMode::CaptureTheTrout => 2,
-            GameMode::KillFest | GameMode::Race => i32::from(self.mode_runtime.team_count),
+            mode if mode.has_team_choice() => i32::from(self.mode_runtime.team_count),
             _ => 0,
         };
         (1..=teams)
@@ -2452,6 +2458,25 @@ impl SimSession {
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
     }
 
+    /// A row the host still lists for a player who left, maybe before we joined.
+    pub fn apply_departed_player(&mut self, wire_vid: u32, name: &str, vehicle: &str, team: i32) {
+        let id = self.from_wire_vid(wire_vid);
+        if id <= 1 || self.vehicles.iter().any(|v| v.id == id) {
+            return;
+        }
+        let rows = &mut self.mode_runtime.scores;
+        if !rows.iter().any(|r| r.vehicle_id == id) {
+            rows.push(ScoreRow {
+                vehicle_id: id,
+                player_name: name.chars().take(32).collect(),
+                vehicle_name: vehicle.chars().take(32).collect(),
+                team: team.clamp(0, 4),
+                disconnected: true,
+                ..Default::default()
+            });
+        }
+    }
+
     /// The host's signed totals. The plain counters cannot go below zero.
     pub fn apply_net_counts(&mut self, wire_vid: u32, net_kills: i32, net_saves: i32) {
         let id = self.from_wire_vid(wire_vid);
@@ -2703,7 +2728,10 @@ impl SimSession {
 
     pub fn respawn_player_vehicle(&mut self) {
         let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout
-            || (self.mode_runtime.mode == GameMode::KillFest && self.mode_runtime.team_count >= 2);
+            || (matches!(
+                self.mode_runtime.mode,
+                GameMode::KillFest | GameMode::Scored
+            ) && self.mode_runtime.team_count >= 2);
         let held = self.mission_runtime.is_some()
             && self.player_control == ControlMode::OnFoot
             && self
@@ -2788,6 +2816,7 @@ impl SimSession {
         self.pedestrian.anim_time = 0.;
         self.pedestrian.anim_state = PedAnimState::Locomotion;
         self.pedestrian.fall_origin = None;
+        self.pedestrian.thrown_by = None;
         self.reset_boarding_controls();
         // The manager reuses the PEDO and its +0x398 targeting object.
         // Revalidate from the new position before starting a fresh lock.
@@ -2916,7 +2945,7 @@ impl SimSession {
         self.apply_persisted_match_options();
     }
 
-    /// Configure two to four teams in Kill Fest or Race, or zero for FFA.
+    /// Configure two to four teams in Kill Fest, Scored or Race, or zero for FFA.
     pub fn set_team_count(&mut self, team_count: u8) {
         let next = if team_count >= 2 {
             team_count.clamp(2, 4)
@@ -2927,9 +2956,7 @@ impl SimSession {
             return;
         }
         self.match_team_count = next;
-        if self.mission_runtime.is_none()
-            && matches!(self.mode_runtime.mode, GameMode::KillFest | GameMode::Race)
-        {
+        if self.mission_runtime.is_none() && self.mode_runtime.mode.has_team_choice() {
             self.set_game_mode(self.requested_mode);
         } else {
             self.apply_persisted_match_options();
@@ -3569,11 +3596,7 @@ impl SimSession {
         self.remote_generations.remove(&vehicle_id);
         self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
         self.balance_mp_bots();
-        self.mode_runtime.keep_departed_points(vehicle_id);
-        self.mode_runtime
-            .scores
-            .retain(|r| r.vehicle_id != vehicle_id);
-        self.mode_runtime.penalties.remove(&vehicle_id);
+        self.mode_runtime.disconnect_row(vehicle_id);
 
         if self
             .mode_runtime
@@ -3644,6 +3667,8 @@ impl SimSession {
         self.vehicles[idx].occupied = false;
         self.vehicles[idx].is_player = false;
         self.vehicles[idx].cheat_invincible = false;
+        // 0x10099ad8 carries the light switch over.
+        ped.light_on = self.vehicles[idx].headlights_on;
         self.pedestrian = ped;
         self.player_control = ControlMode::OnFoot;
         if let Some(rt) = &mut self.mission_runtime {
@@ -3864,6 +3889,7 @@ impl SimSession {
                 car.threats.radar_cloak_timer = 8.0;
                 car.threats.radar_lock = false;
                 car.threats.ir_lock = false;
+                car.threats.warnings = [0; 2];
                 "Radar-X Stealth Cloak engaged!"
             }
             WeaponClass::SpecialFlare | WeaponClass::SpecialChaff => {
@@ -4251,6 +4277,7 @@ impl SimSession {
                                 vi
                             };
                             self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
+                            self.vehicles[vi].headlights_on = self.pedestrian.light_on;
                             self.interaction_delay = 0.5;
                             self.reset_boarding_controls();
                             self.push_helper(format!("Entered {}", self.vehicles[vi].spec.name));
@@ -4293,7 +4320,8 @@ impl SimSession {
 
         self.update_target_lock(dt);
 
-        let mut fatal_landing = false;
+        // Who gets the kill: nobody for a script or a fall, the driver for a thrown walker.
+        let mut fatal_landing = std::mem::take(&mut self.script_death).then_some(None);
         if let Some(pidx) = self.player_vehicle_index() {
             // 0x100602ee..0x100604ff sets independent trigger latches.
             // A primary and a direct request for the same slot coalesce.
@@ -4401,7 +4429,7 @@ impl SimSession {
                 if self.user_invincible() {
                     self.pedestrian.survive_landing(health);
                 } else {
-                    fatal_landing = true;
+                    fatal_landing = Some(self.pedestrian.thrown_by.take());
                 }
             }
             // 0x1009c2e0 removes PEDO immediately and requests a new
@@ -4433,7 +4461,14 @@ impl SimSession {
                 && self.pedestrian.handgun_cooldown <= 0.0
             {
                 self.pedestrian.handgun_cooldown = pedestrian::HANDGUN_INTERVAL;
-                let dir = Vec3::new(self.pedestrian.yaw.sin(), 0.0, self.pedestrian.yaw.cos());
+                // 0x1009ae60: the gun arm follows a look to the side, but not behind.
+                let look = cmd.in_car_handgun_yaw;
+                let side = if (look.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.1 {
+                    look
+                } else {
+                    0.
+                };
+                let dir = Quat::from_rotation_y(self.pedestrian.yaw + side) * Vec3::Z;
                 let origin = self.pedestrian.position + Vec3::Y * 1.45 + dir * 0.6;
                 let id = self.next_id;
                 self.next_id += 1;
@@ -5404,8 +5439,9 @@ impl SimSession {
                     }
                 }
             }
-            let death = if fatal_landing {
-                Some(None)
+            let death = if fatal_landing.is_some() {
+                self.pedestrian.health = 0.;
+                fatal_landing
             } else {
                 self.pedestrian
                     .take_hits(&mut foot_hits, self.user_invincible())
@@ -6371,6 +6407,7 @@ impl SimSession {
                 has_hot_potato,
                 potato_timer,
                 scores: self.mode_runtime.scores.clone(),
+                score_limit: self.mode_runtime.score_limit(),
             }
         } else {
             HudSnapshot {
@@ -6428,8 +6465,15 @@ impl SimSession {
                 has_hot_potato: false,
                 potato_timer,
                 scores: self.mode_runtime.scores.clone(),
+                score_limit: self.mode_runtime.score_limit(),
             }
         }
+    }
+
+    fn clear_shots(&mut self) {
+        self.projectiles.clear();
+        self.hazards.clear();
+        self.decoys.clear();
     }
 
     fn destroy_mission_building(&mut self, prop_id: u32) {
@@ -6720,7 +6764,11 @@ impl SimSession {
                     // The script issues any positional sound separately via objFrom.
                     self.world.trigger_gate(&name);
                 }
+                MissionAction::ClearShots => self.clear_shots(),
                 MissionAction::DestroyActor { name } => {
+                    // 0x1000c49b destroys whatever body the player is in.
+                    self.script_death |= name.eq_ignore_ascii_case("user")
+                        && self.player_control == ControlMode::OnFoot;
                     // 0x1000c4da calls the ordinary +0x88 destruction slot.
                     self.mission_runtime.as_mut().unwrap().destroy_artillery(
                         &name,
@@ -6774,6 +6822,9 @@ impl SimSession {
                 } => {
                     let g = self.world.sample_ground(position);
                     let pos = Vec3::new(position.x, position.y.max(g.height + 0.15), position.z);
+                    if name.eq_ignore_ascii_case("user") {
+                        self.clear_shots();
+                    }
                     for v in &mut self.vehicles {
                         if v.matches_actor(&name) {
                             v.position = pos;

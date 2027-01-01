@@ -3068,6 +3068,7 @@ pub(crate) fn seeker_warnings(car: &mut VehicleState, levels: [u8; 2], events: &
     let [radar, heat] = levels;
     car.threats.radar_lock = radar != 0;
     car.threats.ir_lock = heat != 0;
+    car.threats.warnings = levels;
     if radar == 1 && car.spec.shields.radar_shield {
         deflect(car, 0, events);
     }

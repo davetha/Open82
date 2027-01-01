@@ -61,7 +61,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                 } else if (4300..4600).contains(&t) && t % 20 == 0 {
                     let p = (t - 4300) / 20 % 5;
                     let pos = if p == 4 {
-                        rt.placements[&6]
+                        rt.placements[&6].0
                     } else {
                         rt.path_anchor((8 + p) as i32).unwrap()
                     };
@@ -130,7 +130,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                 1800 => board(&mut sim, &mut cmd),
                 1950 => stage_trip_car(
                     &mut sim.vehicles[0],
-                    rt.placements[&1] - Vec3::Z * 45.,
+                    rt.placements[&1].0 - Vec3::Z * 45.,
                     Vec3::Z,
                     0.,
                 ),

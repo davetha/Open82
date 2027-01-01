@@ -27,8 +27,8 @@ use crate::shell::state::{
     trip_place_after,
 };
 use crate::shell::ui::{
-    PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
-    spawn_shell_root,
+    PendingShellActions, ShellAction, ShellScroll, rebuild_shell_ui_system,
+    shell_pointer_hit_test_system, shell_scroll_system, spawn_shell_root,
 };
 use crate::{
     ActiveSim, ActiveVfs, KeyBindings, LaunchConfigRes, PendingSceneReload, RearViewMirrorEnabled,
@@ -48,7 +48,12 @@ impl Plugin for DynaDyneShellPlugin {
             .init_resource::<PendingShellActions>()
             .insert_resource(ShellArtCache::new(base_url.clone()))
             .insert_resource(ShellNetClient::new(base_url))
+            .init_resource::<ShellScroll>()
             .add_systems(Startup, setup_shell_system)
+            .add_systems(
+                PostUpdate,
+                shell_scroll_system.before(bevy::ui::UiSystems::Layout),
+            )
             .add_systems(
                 Update,
                 (
@@ -493,18 +498,15 @@ fn shell_input_system(
             if let Some(sim) = active_sim.as_deref_mut() {
                 sim.keybindings = shell.keybindings.clone();
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(dir) = &shell.game_dir {
-                let _ = shell
-                    .keybindings
-                    .save_to_file(&dir.join("bindings_open82.json"));
-            }
+            let unsaved = store_keybindings(shell);
             let bind_label = KEYBIND_LABELS
                 .iter()
                 .find(|&&(id, _)| id == bind_id)
                 .map(|&(_, lbl)| lbl)
                 .unwrap_or(bind_id);
-            shell.status_message = Some(if let Some(other) = swapped {
+            shell.status_message = Some(if let Some(problem) = unsaved {
+                problem
+            } else if let Some(other) = swapped {
                 format!(
                     "Bound {bind_label} to {:?} (swapped with {other})",
                     ev.key_code
@@ -860,6 +862,21 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
     }
 }
 
+/// Writes the key bindings to the game folder. Gives the message to show if that failed.
+fn store_keybindings(_shell: &ShellState) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = &_shell.game_dir {
+        let path = dir.join("bindings_open82.json");
+        if let Err(e) = _shell.keybindings.save_to_file(&path) {
+            return Some(format!(
+                "Could not save your keys to {}: {e}",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn queue_arena_launch(
     shell: &mut ShellState,
@@ -1030,6 +1047,7 @@ fn shell_button_system(
         let slot_use = match action {
             ShellAction::TripSaveToSlot(idx) => Some((TripSlotUse::Save, idx)),
             ShellAction::TripLoadFromSlot(idx) => Some((TripSlotUse::Load, idx)),
+            ShellAction::NewTrip => Some((TripSlotUse::New, 0)),
             _ => None,
         };
         if let Some((kind, idx)) = slot_use
@@ -1041,11 +1059,27 @@ fn shell_button_system(
             shell.dirty = true;
             continue;
         }
+        let discard_ok = std::mem::take(&mut shell.discard_confirm);
+        if matches!(
+            action,
+            ShellAction::GarageCycleVariant(_)
+                | ShellAction::ChassisSelectVehicle(_)
+                | ShellAction::GarageRestoreStock
+        ) && shell.garage.dirty_custom_vdf
+            && !discard_ok
+        {
+            shell.discard_confirm = true;
+            shell.status_message =
+                Some("This car has unsaved changes. Press again to discard them.".to_string());
+            shell.dirty = true;
+            continue;
+        }
         // Solo games used to start inside the room: mission scripts then never ran.
         if net.ws_connected
             && matches!(
                 action,
-                ShellAction::LaunchTrip(_)
+                ShellAction::NewTrip
+                    | ShellAction::LaunchTrip(_)
                     | ShellAction::TripLoadFromSlot(_)
                     | ShellAction::LaunchTraining(_)
                     | ShellAction::LaunchInstantPreset(_)
@@ -1134,6 +1168,23 @@ fn shell_button_system(
                 shell.has_launched_game = false;
                 shell.screen = ShellScreen::Main;
                 shell.dirty = true;
+            }
+            ShellAction::NewTrip => {
+                // Training tapes are recorded in the same list and stay.
+                shell
+                    .completed_missions
+                    .retain(|m| !m.to_ascii_lowercase().starts_with('t'));
+                shell.last_trip_mission = Some("t01".into());
+                queue_arena_launch(
+                    shell,
+                    &mut pending,
+                    "t01",
+                    GameMode::KillFest,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
             }
             ShellAction::LaunchTrip(code) => {
                 queue_arena_launch(
@@ -1947,6 +1998,10 @@ fn shell_button_system(
                     shell.dirty = true;
                 }
             }
+            ShellAction::GarageTogglePartInfo => {
+                shell.part_info = !shell.part_info;
+                shell.dirty = true;
+            }
             ShellAction::GarageRestoreStock => {
                 let car = shell.current_vehicle(&catalog);
                 shell
@@ -2092,8 +2147,11 @@ fn shell_button_system(
                         .as_deref()
                         .is_some_and(|s| s.session.mission_runtime.is_some())
                 {
-                    shell.status_message =
-                        Some("You can't change cars during a mission.".to_string());
+                    shell.status_message = Some(if shell.match_result.is_some() {
+                        "The mission is over. Start a new game to drive this car.".to_string()
+                    } else {
+                        "You can't change cars during a mission.".to_string()
+                    });
                     shell.dirty = true;
                     continue;
                 }
@@ -2512,13 +2570,9 @@ fn shell_button_system(
                 if let Some(sim) = active_sim.as_deref_mut() {
                     sim.keybindings = shell.keybindings.clone();
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(dir) = &shell.game_dir {
-                    let _ = shell
-                        .keybindings
-                        .save_to_file(&dir.join("bindings_open82.json"));
-                }
-                shell.status_message = Some("Reset all 43 key bindings to WASD defaults.".into());
+                let unsaved = store_keybindings(shell);
+                shell.status_message =
+                    Some(unsaved.unwrap_or("Reset all 43 key bindings to WASD defaults.".into()));
                 shell.dirty = true;
             }
             ShellAction::OptionsRetailKeybinds => {
@@ -2526,14 +2580,11 @@ fn shell_button_system(
                 if let Some(sim) = active_sim.as_deref_mut() {
                     sim.keybindings = shell.keybindings.clone();
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(dir) = &shell.game_dir {
-                    let _ = shell
-                        .keybindings
-                        .save_to_file(&dir.join("bindings_open82.json"));
-                }
-                shell.status_message =
-                    Some("Loaded 1999 Retail Numpad + Arrow Look key bindings.".into());
+                let unsaved = store_keybindings(shell);
+                shell.status_message = Some(
+                    unsaved
+                        .unwrap_or("Loaded 1999 Retail Numpad + Arrow Look key bindings.".into()),
+                );
                 shell.dirty = true;
             }
             ShellAction::OptionsKeybindPage(d) => {
@@ -3807,6 +3858,11 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
     if let Some(arr) = v.get("scores").and_then(|a| a.as_array()) {
         for s in arr {
             let vid = s.get("vid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            if s.get("gone").and_then(|x| x.as_bool()) == Some(true) {
+                let text = |key| s.get(key).and_then(|x| x.as_str()).unwrap_or("");
+                let team = s.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                session.apply_departed_player(vid, text("name"), text("vehicle"), team);
+            }
             let sc = s.get("score").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
             let kills = s.get("kills").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let deaths = s.get("deaths").and_then(|x| x.as_u64()).unwrap_or(0) as u32;

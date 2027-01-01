@@ -1,0 +1,168 @@
+//! Kill credit for running somebody over, kept score rows, teams in Scored, the bomb's target.
+
+use crate::{
+    FIXED_DT, PlayerCommand, SimEvent, SimSession,
+    modes::GameMode,
+    pedestrian::{ControlMode, PedestrianInput, PedestrianState},
+};
+use glam::{Quat, Vec3};
+
+fn load(mode: GameMode) -> SimSession {
+    crate::tests::load_test_session_mode("m10", mode, false).unwrap()
+}
+
+fn join(sim: &mut SimSession, id: u32, name: &str) {
+    let at = sim.vehicles[0].position + Vec3::X * 60.;
+    sim.upsert_remote_peer_state(
+        id,
+        name.into(),
+        2,
+        "litstock.vdf".into(),
+        None,
+        at,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        false,
+        false,
+        at,
+        0.,
+        Vec3::ZERO,
+        true,
+    );
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn the_driver_gets_the_kill_when_the_landing_is_fatal() {
+    for (thrower, want) in [(Some(2), Some(2)), (None, None)] {
+        let mut sim = load(GameMode::KillFest);
+        sim.vehicles.truncate(2);
+        sim.vehicle_weapons.truncate(2);
+        sim.vehicle_specials.truncate(2);
+        sim.vehicles[1].position += Vec3::X * 300.;
+        sim.player_control = ControlMode::OnFoot;
+        let at = sim.vehicles[0].position + Vec3::new(8., 3., 0.);
+        sim.pedestrian = PedestrianState {
+            position: at,
+            grounded: false,
+            thrown_by: thrower,
+            fall_origin: Some(at.y + 2000.),
+            ..Default::default()
+        };
+        let killer = (0..400).find_map(|_| {
+            let events = sim.step(FIXED_DT, &PlayerCommand::default());
+            events.iter().find_map(|e| match e {
+                SimEvent::VehicleDestroyed {
+                    attacker_id,
+                    on_foot: true,
+                    ..
+                } => Some(*attacker_id),
+                _ => None,
+            })
+        });
+        assert_eq!(killer, Some(want));
+    }
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_protected_person_survives_the_throw() {
+    let sim = load(GameMode::KillFest);
+    for protected in [false, true] {
+        let at = sim.vehicles[0].position + Vec3::new(8., 3., 0.);
+        let mut ped = PedestrianState {
+            position: at,
+            grounded: false,
+            protected,
+            fall_origin: Some(at.y + 2000.),
+            ..Default::default()
+        };
+        for _ in 0..400 {
+            ped.step(PedestrianInput::default(), &sim.world, FIXED_DT);
+        }
+        assert!(ped.grounded);
+        assert_eq!(ped.health > 0., protected);
+    }
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_player_who_left_stays_on_the_sheet() {
+    let mut sim = load(GameMode::KillFest);
+    sim.set_local_peer_id(Some(7));
+    join(&mut sim, 9, "Skeeter");
+    join(&mut sim, 11, "Newcomer");
+    let rows = &mut sim.mode_runtime.scores;
+    rows.iter_mut().find(|r| r.vehicle_id == 9).unwrap().kills = 3;
+    sim.remove_remote_vehicle(9);
+    sim.remove_remote_vehicle(11);
+    let left: Vec<_> = sim
+        .mode_runtime
+        .scores
+        .iter()
+        .filter(|r| r.disconnected)
+        .map(|r| (r.vehicle_id, r.kills))
+        .collect();
+    assert_eq!(left, [(9, 3)]);
+
+    // Somebody who joins later hears of them from the host, and a return revives the row.
+    let mut late = load(GameMode::KillFest);
+    late.set_local_peer_id(Some(12));
+    late.apply_departed_player(9, "Skeeter", "Lightning", 2);
+    late.apply_departed_player(12, "Me", "Lightning", 2);
+    let gone: Vec<_> = late
+        .mode_runtime
+        .scores
+        .iter()
+        .filter(|r| r.disconnected)
+        .map(|r| r.vehicle_id)
+        .collect();
+    assert_eq!(gone, [9]);
+    join(&mut late, 9, "Skeeter");
+    assert!(late.mode_runtime.scores.iter().all(|r| !r.disconnected));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn scored_can_be_played_in_teams() {
+    let mut sim = load(GameMode::Scored);
+    sim.set_team_count(2);
+    assert_eq!(sim.mode_runtime.team_count, 2);
+    sim.set_game_mode(GameMode::HotPotato);
+    assert_eq!(sim.mode_runtime.team_count, 0);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn the_bomb_holder_keeps_one_victim_for_five_seconds() {
+    let mut sim = load(GameMode::HotPotato);
+    assert!(sim.vehicles.len() >= 3);
+    let holder = sim.vehicles[0].id;
+    let potato = sim.mode_runtime.potato.as_mut().unwrap();
+    potato.carrier_vehicle_id = Some(holder);
+    potato.giveback_timers.clear();
+    potato.target = None;
+    let at = sim.vehicles[0].position;
+    let place = |sim: &mut SimSession, near: usize, far: usize| {
+        sim.vehicles[near].position = at + Vec3::X * 30.;
+        sim.vehicles[far].position = at + Vec3::X * 90.;
+    };
+    for other in 3..sim.vehicles.len() {
+        sim.vehicles[other].position = at + Vec3::Z * 400.;
+    }
+    place(&mut sim, 1, 2);
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    let (first, second) = (sim.vehicles[1].id, sim.vehicles[2].id);
+    let target = |sim: &SimSession| sim.mode_runtime.potato.as_ref().unwrap().target.unwrap().0;
+    assert_eq!(target(&sim), first);
+    for _ in 0..80 {
+        place(&mut sim, 2, 1);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert_eq!(target(&sim), first);
+    for _ in 0..340 {
+        place(&mut sim, 2, 1);
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert_eq!(target(&sim), second);
+}

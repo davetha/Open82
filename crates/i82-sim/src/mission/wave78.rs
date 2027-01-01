@@ -7762,7 +7762,9 @@ fn wave120_rollover_and_ram() {
     let speed = impulse * inverse_mass;
     let damage = (5. * speed * (speed - 20.)).round_ties_even();
     assert_eq!(ped.car_impact(&mut car), Some((damage, false)));
-    assert!((ped.velocity.z - impulse / 100.).abs() < 1e-5);
+    // 0x10095bc0 replaces the walker's share of the impulse by a throw.
+    assert!((ped.velocity.z - (1.3 * 16. + 2.)).abs() < 1e-4);
+    assert!(ped.velocity.y > 2. && ped.fall_origin.unwrap() > 1000.);
     assert_eq!(car.angular_velocity.x, 0.);
     assert!(car.angular_velocity.y > 2.);
     println!("DAMAGE w120 ram {damage} {:08x}", ped.velocity.z.to_bits());

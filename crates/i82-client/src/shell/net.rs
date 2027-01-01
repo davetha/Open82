@@ -171,11 +171,13 @@ impl ShellNetClient {
         self.local_peer_id.is_some() && self.local_peer_id == self.host_peer_id
     }
 
-    /// Teams in the current game: two for the trout, the host's choice for Kill Fest, else none.
+    /// Teams in the current game: two for the trout, the host's choice for Kill Fest and Scored, else none.
     pub fn team_count(&self) -> i32 {
         match GameMode::from_str_lossy(&self.current_mode) {
             GameMode::CaptureTheTrout => 2,
-            GameMode::KillFest if self.room_team_count >= 2 => i32::from(self.room_team_count),
+            GameMode::KillFest | GameMode::Scored if self.room_team_count >= 2 => {
+                i32::from(self.room_team_count)
+            }
             _ => 0,
         }
     }

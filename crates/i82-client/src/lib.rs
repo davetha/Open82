@@ -60,8 +60,18 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
         .iter()
         .map(|s| {
             let (net_kills, net_saves) = mr.net_kills_and_saves(s);
+            // A late joiner knows nothing else about somebody who already left.
+            let (name, vehicle) = if s.disconnected {
+                (s.player_name.as_str(), s.vehicle_name.as_str())
+            } else {
+                ("", "")
+            };
             serde_json::json!({
                 "vid": session.to_wire_vid(s.vehicle_id),
+                "name": name,
+                "vehicle": vehicle,
+                "team": s.team,
+                "gone": s.disconnected,
                 "score": s.score,
                 "kills": s.kills,
                 "net_kills": net_kills,
@@ -551,6 +561,8 @@ pub struct ActiveSim {
     /// Set by a load until the shell has given the room's rules to this session.
     pub fresh: bool,
     pub cam_mode: CameraMode,
+    /// Which of the four F4 views is showing.
+    pub cinematic_view: u8,
     pub accumulator: f32,
     pub arena_root: Entity,
     skid_tracks: HashMap<u32, SkidPair>,
@@ -1556,8 +1568,10 @@ pub(crate) fn apply_local_team_and_relocate(session: &mut SimSession, team: i32)
         .player_vehicle_index()
         .map(|i| session.vehicles[i].team);
     let is_team_mode = session.mode_runtime.mode == GameMode::CaptureTheTrout
-        || (session.mode_runtime.mode == GameMode::KillFest
-            && session.mode_runtime.team_count >= 2);
+        || (matches!(
+            session.mode_runtime.mode,
+            GameMode::KillFest | GameMode::Scored
+        ) && session.mode_runtime.team_count >= 2);
     if is_team_mode
         && session.mission_runtime.is_none()
         && prev_team.is_some()
@@ -3558,6 +3572,7 @@ pub fn spawn_playable_arena(
             last_potato_beep_time: -10.0,
             underground_blend: 0.0,
             look_yaw_offset: 0.0,
+            cinematic_view: 0,
             handgun: default(),
             gamepad_input: None,
             gamepad_look: (0.0, 0.0),
@@ -4002,6 +4017,34 @@ fn ped_chase_camera(world: &i82_sim::world::SimWorld, ppos: Vec3, fwd: Vec3) -> 
     (pos, pos + fwd * 10.0 - Vec3::Y * 1.763)
 }
 
+/// The four F4 cameras, fixed to the car (0x10059264): past the left front wheel, back past
+/// the left rear wheel, under the nose, and straight down from above.
+fn cinematic_view(
+    spec: &i82_sim::vehicle::VehiclePhysicsSpec,
+    pos: Vec3,
+    rot: Quat,
+    view: u8,
+) -> (Vec3, Vec3) {
+    let [front, _, rear, _] = spec.wheel_offsets;
+    let (at, dir) = match view {
+        0 => (Vec3::new(front.x + 1., 0.6, front.z - 1.), Vec3::Z),
+        1 => (Vec3::new(rear.x + 1., 0.6, rear.z + 1.), Vec3::NEG_Z),
+        2 => (Vec3::new(0., 0.34, front.z - 0.2), Vec3::Z),
+        _ => {
+            // A touch behind the car, so that "up" on the screen is the way it faces.
+            let eye = pos + Vec3::Y * 20. - (rot * Vec3::Z).with_y(0.) * 0.2;
+            return (eye, pos);
+        }
+    };
+    let eye = pos + rot * at;
+    (eye, eye + rot * dir * 10.)
+}
+
+// The cockpit's missile lamps: blinking while being locked on to, steady with one in the air.
+fn seeker_lamp_on(warning: u8, t: f32) -> bool {
+    warning >= 2 || ((t / 0.2) as u32).is_multiple_of(2)
+}
+
 pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
     let mode = sim_res.cam_mode;
@@ -4014,6 +4057,13 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
         } else {
             mode
         };
+        if mode == CameraMode::Cinematic && !v.destroyed {
+            let (eye, target) = cinematic_view(&v.spec, pos, rot, sim_res.cinematic_view);
+            if sim_res.cinematic_view < 3 {
+                return (eye, target);
+            }
+            return (clamp_camera_against_world(&sim.world, pos, eye), target);
+        }
         let (raw_pos, target) = match effective_mode {
             CameraMode::Hood => (
                 pos + rot * Vec3::new(0.0, v.spec.pov_local.y + 0.28, v.spec.half_length * 0.28),
@@ -4423,6 +4473,10 @@ pub fn step_simulation_system(
             sim_res.cam_mode = CameraMode::Target;
         }
     } else if keys.just_pressed(kb.view_cinematic) {
+        // 0x100c3990: pressing it again steps to the next view.
+        if sim_res.cam_mode == CameraMode::Cinematic {
+            sim_res.cinematic_view = (sim_res.cinematic_view + 1) % 4;
+        }
         sim_res.cam_mode = CameraMode::Cinematic;
     } else if keys.just_pressed(KeyCode::F7) {
         sim_res.cam_mode = CameraMode::Hood;
@@ -4692,6 +4746,7 @@ pub fn step_simulation_system(
                 // Wave 136B: dead on-foot player forwards Weapon Fire for Melee respawn request.
                 cmd.pedestrian.fire_handgun = ped_fire_held;
             } else {
+                cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
                 if keys.pressed(kb.accelerate)
                     || keys.pressed(KeyCode::ArrowUp)
                     || keys.pressed(KeyCode::Numpad8)
@@ -8197,10 +8252,10 @@ pub fn sync_cockpit_lamps_system(
                 v.threats.fire_timer > 0.0 && ((t * 6.0) as u32).is_multiple_of(2)
             }
             i82_render::CockpitLampKind::Heat => {
-                v.threats.ir_lock && ((t * 8.0) as u32).is_multiple_of(2)
+                v.threats.ir_lock && seeker_lamp_on(v.threats.warnings[1], t)
             }
             i82_render::CockpitLampKind::Radar => {
-                v.threats.radar_lock && ((t * 8.0) as u32).is_multiple_of(2)
+                v.threats.radar_lock && seeker_lamp_on(v.threats.warnings[0], t)
             }
             i82_render::CockpitLampKind::Brake => {
                 let d = v.internal_damage.brakes;
@@ -8511,6 +8566,55 @@ pub fn sync_blown_wheel_materials_system(
         }
     }
 }
+
+/// The lamp a walker carries: 20 m, 90 degree cone (0x100926b8). One light, made on first use.
+pub fn sync_hand_light_system(
+    mut commands: Commands,
+    active_sim: Option<Res<ActiveSim>>,
+    mut light: Local<Option<Entity>>,
+    mut light_q: Query<(&mut Transform, &mut Visibility), With<HandLight>>,
+) {
+    let walker = active_sim.as_deref().and_then(|sim| {
+        let ped = &sim.session.pedestrian;
+        let on =
+            sim.session.player_control == ControlMode::OnFoot && ped.light_on && ped.health > 0.;
+        on.then(|| {
+            let hand = ped.position + Vec3::Y * 1.2;
+            let ahead = Quat::from_rotation_y(ped.yaw) * Vec3::Z;
+            Transform::from_translation(hand + ahead * 0.5).looking_to(ahead, Vec3::Y)
+        })
+    });
+    if let Some((mut transform, mut visible)) = light.and_then(|e| light_q.get_mut(e).ok()) {
+        if let Some(at) = walker {
+            transform.set_if_neq(at);
+        }
+        visible.set_if_neq(if walker.is_some() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    } else if let Some(at) = walker {
+        *light = Some(
+            commands
+                .spawn((
+                    HandLight,
+                    SpotLight {
+                        intensity: 600_000.0,
+                        range: 20.0,
+                        inner_angle: 30.0_f32.to_radians(),
+                        outer_angle: 45.0_f32.to_radians(),
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    at,
+                ))
+                .id(),
+        );
+    }
+}
+
+#[derive(Component)]
+pub struct HandLight;
 
 /// Retail `CAR::Render` (`0x10055ff3..0x10056119` -> `0x10055360`) additive BDY glow shell
 /// pulsed in RGB `(255, 207, 239)` over `0.8 s` (`0.0..0.4 s` ramp up, `0.4..0.8 s` fade down)
@@ -13128,6 +13232,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 (
                     sync_cockpit_lamps_system.after(step_simulation_system),
                     sync_regen_glow_system.after(sync_sim_visuals_system),
+                    sync_hand_light_system.after(step_simulation_system),
                     sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
                 ),
                 (
@@ -16768,6 +16873,7 @@ mod wasm_entry {
                 (
                     sync_cockpit_lamps_system.after(step_simulation_system),
                     sync_regen_glow_system.after(sync_sim_visuals_system),
+                    sync_hand_light_system.after(step_simulation_system),
                     sync_blown_wheel_materials_system.after(sync_sim_visuals_system),
                 ),
                 (
@@ -20795,6 +20901,7 @@ Vehicle_Data {
             sync_decoy_visuals_system,
             sync_cockpit_lamps_system,
             sync_regen_glow_system,
+            sync_hand_light_system,
             sync_blown_wheel_materials_system,
             sync_vehicle_lights_system,
             animate_world_props_and_uvs_system,
