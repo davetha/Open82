@@ -483,9 +483,15 @@ impl GroundFinish {
         reflectance: 0.23,
         relief: 2.6,
     };
-    const SNOW: Self = Self {
+    const ICE: Self = Self {
         roughness: 0.35,
         reflectance: 0.46,
+        relief: 1.3,
+    };
+    // Fresh snow scatters light. Any gloss puts a white glare on every slope.
+    const SNOW: Self = Self {
+        roughness: 0.78,
+        reflectance: 0.28,
         relief: 1.3,
     };
 
@@ -507,7 +513,8 @@ impl GroundFinish {
         };
         match &[a.to_ascii_uppercase(), b.to_ascii_uppercase()] {
             b"AS" | b"AC" | b"VZ" | b"MR" | b"C_" | b"A_" => Self::PAVED,
-            b"SB" | b"SF" | b"SL" | b"SM" | b"SN" | b"SR" | b"SS" | b"SW" => Self::SNOW,
+            b"SL" => Self::ICE,
+            b"SB" | b"SF" | b"SM" | b"SN" | b"SR" | b"SS" | b"SW" => Self::SNOW,
             _ => Self::EARTH,
         }
     }
@@ -1287,7 +1294,7 @@ mod tests {
     fn retail_ground_finishes_distinguish_snow_asphalt_and_dirt() {
         assert_eq!(
             GroundFinish::from_texture("tsw_sw00.bmp", false).roughness,
-            0.35
+            0.78
         );
         assert_eq!(
             GroundFinish::from_texture("LVZ4LNRD.BMP", false).roughness,

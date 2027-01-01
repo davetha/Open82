@@ -221,7 +221,17 @@ impl TextureCache {
             if scale == 1 {
                 (width, height, rgba8)
             } else if world {
-                upscale_world(width, height, &rgba8, edges, role, scale == 4)
+                // Keeping edges hard turns speckled rock and snow into a field of squares. Only
+                // paving has painted edges to keep.
+                let soft = role == TextureRole::Terrain
+                    && !matches!(
+                        SurfaceClass::from_ground(&key, false),
+                        SurfaceClass::Asphalt
+                            | SurfaceClass::Concrete
+                            | SurfaceClass::Polished
+                            | SurfaceClass::Metal
+                    );
+                upscale_world(width, height, &rgba8, edges, role, scale == 4, soft)
             } else {
                 upscale_rgba_2x_edge_preserving(width, height, &rgba8)
             }
@@ -912,7 +922,14 @@ fn grain(x: usize, y: usize, w: usize, h: usize, seed: i32) -> i32 {
 
 /// Reconstruct at quarter-texel offsets. Each axis contributes up to 1/4
 /// of a neighbor, falling to zero across paint edges and alpha transitions.
-fn world_pass(w: usize, h: usize, rgba: &[u8], edges: TextureEdges, grain_limit: i32) -> Vec<u8> {
+fn world_pass(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    edges: TextureEdges,
+    grain_limit: i32,
+    soft: bool,
+) -> Vec<u8> {
     let src = rgba.as_chunks::<4>().0;
     let mut out = vec![0; w * h * 16];
     let dst = out.as_chunks_mut::<4>().0;
@@ -932,6 +949,9 @@ fn world_pass(w: usize, h: usize, rgba: &[u8], edges: TextureEdges, grain_limit:
             let weights = adjacent.map(|p| {
                 if p[3] != c[3] {
                     return 0;
+                }
+                if soft {
+                    return 64;
                 }
                 let delta = p[0]
                     .abs_diff(c[0])
@@ -990,18 +1010,23 @@ fn upscale_world(
     edges: TextureEdges,
     role: TextureRole,
     twice: bool,
+    soft: bool,
 ) -> (u32, u32, Vec<u8>) {
     let (w, h) = (width as usize, height as usize);
     let limit = if role == TextureRole::Prop { 8 } else { 11 };
     if twice {
-        let first = world_pass(w, h, rgba, edges, 0);
+        let first = world_pass(w, h, rgba, edges, 0, soft);
         (
             4 * width,
             4 * height,
-            world_pass(2 * w, 2 * h, &first, edges, limit),
+            world_pass(2 * w, 2 * h, &first, edges, limit, soft),
         )
     } else {
-        (2 * width, 2 * height, world_pass(w, h, rgba, edges, limit))
+        (
+            2 * width,
+            2 * height,
+            world_pass(w, h, rgba, edges, limit, soft),
+        )
     }
 }
 
@@ -1463,11 +1488,11 @@ mod tests {
     fn terrain_detail_is_periodic_deterministic_and_alpha_safe() {
         let edges = TextureEdges::REPEAT;
         let src = [100, 120, 140, 255].repeat(64 * 64);
-        let (w, h, rgba) = upscale_world(64, 64, &src, edges, TextureRole::Terrain, true);
+        let (w, h, rgba) = upscale_world(64, 64, &src, edges, TextureRole::Terrain, true, false);
         assert_eq!((w, h), (256, 256));
         assert_eq!(
             rgba,
-            upscale_world(64, 64, &src, edges, TextureRole::Terrain, true).2
+            upscale_world(64, 64, &src, edges, TextureRole::Terrain, true, false).2
         );
         assert!(
             rgba.as_chunks::<4>()
@@ -1480,13 +1505,37 @@ mod tests {
             assert_eq!(grain(i, 0, 256, 128, 92), grain(i + 256, 128, 256, 128, 92));
         }
         let src = [0, 120, 0, 255, 255, 0, 0, 0];
-        let (_, _, rgba) = upscale_world(2, 1, &src, edges, TextureRole::Prop, true);
+        let (_, _, rgba) = upscale_world(2, 1, &src, edges, TextureRole::Prop, true, false);
         for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(p[3], if i % 8 < 4 { 255 } else { 0 });
             if p[3] == 255 {
                 assert_eq!(p[0], 0);
             }
         }
+    }
+
+    #[test]
+    fn speckled_ground_is_enlarged_without_hard_squares() {
+        let mut src = [20, 20, 20, 255].repeat(8);
+        src[12..15].fill(240);
+        let step = |soft| {
+            let (_, _, out) = upscale_world(
+                8,
+                1,
+                &src,
+                TextureEdges::REPEAT,
+                TextureRole::Prop,
+                true,
+                soft,
+            );
+            let row = &out.as_chunks::<4>().0[..32];
+            row.windows(2)
+                .map(|p| p[0][0].abs_diff(p[1][0]))
+                .max()
+                .unwrap()
+        };
+        assert!(step(false) > 180);
+        assert!(step(true) < 90, "{}", step(true));
     }
 
     #[test]
@@ -1500,8 +1549,8 @@ mod tests {
         let ground = TextureEdges::for_texture("tky_ky00.bmp", TextureRole::Terrain, true);
         let mut src = [100, 100, 100, 255].repeat(8);
         src[28..31].fill(140);
-        let wrapped = world_pass(8, 1, &src, ground, 0);
-        let clamped = world_pass(8, 1, &src, transition, 0);
+        let wrapped = world_pass(8, 1, &src, ground, 0, false);
+        let clamped = world_pass(8, 1, &src, transition, 0, false);
         assert!(wrapped[0] > clamped[0]);
         assert_eq!(clamped[0], 100);
         assert_eq!(surface_normals(8, 1, &src, 2.6, transition, false)[0], 127);
