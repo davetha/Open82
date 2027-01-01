@@ -908,10 +908,48 @@ pub fn rebuild_shell_ui_system(
             load_content_node.width = Val::Px(stage_w);
             load_content_node.height = Val::Px(stage_h);
 
-            let load1 = art.ensure("logload1.bmp", vfs.provider.as_ref(), &mut images);
-            let load2 = art.ensure("logload2.bmp", vfs.provider.as_ref(), &mut images);
-            let redbar = art.ensure("redbar.tga", vfs.provider.as_ref(), &mut images);
-            let glow = art.ensure("lfhhead.tga", vfs.provider.as_ref(), &mut images);
+            // Lost Features: an earlier loading screen that was left in the game's files unused.
+            let old = shell
+                .lost_features
+                .then(|| {
+                    let mut get = |name| art.ensure(name, vfs.provider.as_ref(), &mut images);
+                    get("ldscrn.bmp").zip(get("loadbar.bmp"))
+                })
+                .flatten();
+            let p = shell.loading_progress.clamp(0.06, 1.0);
+            if let Some((picture, bar)) = &old {
+                for (image, left, top, width, height) in [
+                    (picture, 150.0, 20.0, 340.0, 340.0),
+                    (bar, 150.0, 366.0, 340.0 * p, 10.0),
+                ] {
+                    commands.spawn((
+                        ChildOf(load_content_ent),
+                        ImageNode {
+                            image: image.clone(),
+                            image_mode: NodeImageMode::Stretch,
+                            ..default()
+                        },
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(left * s640),
+                            top: Val::Px(top * s640),
+                            width: Val::Px(width * s640),
+                            height: Val::Px(height * s640),
+                            ..default()
+                        },
+                    ));
+                }
+            }
+            let mut ensure = |name| {
+                if old.is_some() {
+                    return None;
+                }
+                art.ensure(name, vfs.provider.as_ref(), &mut images)
+            };
+            let load1 = ensure("logload1.bmp");
+            let load2 = ensure("logload2.bmp");
+            let redbar = ensure("redbar.tga");
+            let glow = ensure("lfhhead.tga");
 
             // Retail i82sim.dll (0x100eee6d..0x100efd80) on 640x480 pure black canvas:
             // logload1.bmp: x 60..315, y 112..367; logload2.bmp: x 315..570, y 112..367
@@ -955,7 +993,6 @@ pub fn rebuild_shell_ui_system(
             }
 
             // Retail redbar.tga: x 147 .. 147 + 347*p, y 214..219 tinted 0xff2380ff (electric blue)
-            let p = shell.loading_progress.clamp(0.06, 1.0);
             let bar_w = 347.0 * p * s640;
             let bar_x = 147.0 * s640;
             let bar_y = 214.0 * s640;
@@ -4975,7 +5012,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,

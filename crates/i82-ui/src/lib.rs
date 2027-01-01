@@ -20,6 +20,8 @@ const MAX_SPECIAL_ROWS: usize = 5;
 const MAX_SHIELD_SLOTS: usize = 6;
 const MAX_WORLD_LABELS: usize = 16;
 const LENS_FLARE_GHOST_COUNT: usize = 7;
+/// Lamps that throw ghosts at the same time. The sun of Enhanced graphics takes one more set.
+pub const MAX_LAMP_FLARES: usize = 4;
 
 /// Retail DLL `0x1008b8dd..0x1008bf22` + `0x1008ca6a..0x1008cb65` (R6):
 /// exact 7 lens-flare ghosts along the line from screen center through the sun/light flare:
@@ -508,8 +510,8 @@ pub struct LensFlareOverlayState {
     pub sun_screen_norm: Option<[f32; 2]>,
     /// Overall intensity `[0..1]` (modulated by camera look angle, occlusion, and daylight).
     pub intensity: f32,
-    /// Additional visible light flares `(screen_norm, intensity, rgb)` from vehicles/map lights (`R6`).
-    pub extra_flares: Vec<([f32; 2], f32, [f32; 3])>,
+    /// `(screen_norm, strength)` of the lamps near the camera, strongest first.
+    pub lamps: Vec<([f32; 2], f32)>,
 }
 
 impl Default for LensFlareOverlayState {
@@ -518,7 +520,7 @@ impl Default for LensFlareOverlayState {
             enabled: true,
             sun_screen_norm: None,
             intensity: 0.0,
-            extra_flares: Vec::new(),
+            lamps: Vec::new(),
         }
     }
 }
@@ -556,7 +558,8 @@ pub fn retail_lens_flare_ghost_rect(
     let dy = sun_screen_norm[1] - 0.5;
     let gx = 0.5 + axis_pos * dx;
     let gy = 0.5 + axis_pos * dy;
-    let size_px = (viewport_min_dim * 0.14 * size_mult).clamp(14.0, 140.0);
+    // 32 pixels on the original's 480 lines (`0x1008b973`).
+    let size_px = viewport_min_dim * (32.0 / 480.0) * size_mult;
     Some(([gx, gy], size_px, rgb))
 }
 
@@ -1932,7 +1935,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
     ));
 
     // Retail DLL 0x1008ca6a..0x1008cb65 (R6): 7 screen-space lens-flare ghosts along the sun axis.
-    for idx in 0..LENS_FLARE_GHOST_COUNT {
+    for idx in 0..LENS_FLARE_GHOST_COUNT * (MAX_LAMP_FLARES + 1) {
         commands.spawn((
             ChildOf(root),
             LensFlareGhostSprite(idx),
@@ -3550,46 +3553,33 @@ fn sync_lens_flare_ghosts_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut ghosts: Query<(&LensFlareGhostSprite, &mut ImageNode, &mut Node)>,
 ) {
-    let best_extra = flare
-        .extra_flares
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .copied();
-    let (active_pos, active_intensity, tint_mul) = if flare.intensity > 0.02
-        && let Some(sp) = flare.sun_screen_norm
-    {
-        (Some(sp), flare.intensity, [1.0, 1.0, 1.0])
-    } else if let Some((ep, ei, ec)) = best_extra
-        && ei > 0.04
-    {
-        (Some(ep), ei * 0.65, ec)
-    } else {
-        (None, 0.0, [1.0, 1.0, 1.0])
-    };
     let show = flare.enabled
-        && active_intensity > 0.02
         && state
             .as_ref()
             .is_none_or(|s| s.visible && !s.show_scoreboard);
+    let sun = flare.sun_screen_norm.map(|at| (at, flare.intensity * 1.7));
     let Some(ghost_img) = art.lens_flare_ghost.as_ref() else {
         for (_, _, mut node) in &mut ghosts {
             set_display(&mut node, Display::None);
         }
         return;
     };
-    let sun = if show { active_pos } else { None };
     let min_dim = windows
         .single()
         .map(|w| w.width().min(w.height()))
         .unwrap_or(720.0);
 
     for (LensFlareGhostSprite(idx), mut img, mut node) in &mut ghosts {
-        let Some(sun_pos) = sun else {
+        let source = match idx / LENS_FLARE_GHOST_COUNT {
+            0 => sun,
+            n => flare.lamps.get(n - 1).copied(),
+        };
+        let Some((at, strength)) = source.filter(|s| show && s.1 > 0.02) else {
             set_display(&mut node, Display::None);
             continue;
         };
         let Some(([gx, gy], size_px, [r, g, b])) =
-            retail_lens_flare_ghost_rect(*idx, sun_pos, min_dim)
+            retail_lens_flare_ghost_rect(*idx % LENS_FLARE_GHOST_COUNT, at, min_dim)
         else {
             set_display(&mut node, Display::None);
             continue;
@@ -3599,16 +3589,8 @@ fn sync_lens_flare_ghosts_system(
             continue;
         }
         set_image_handle(&mut img, ghost_img);
-        let alpha = (active_intensity * 0.42).clamp(0.0, 0.55);
-        set_image_color(
-            &mut img,
-            Color::srgba(
-                (r * tint_mul[0]).clamp(0.0, 1.0),
-                (g * tint_mul[1]).clamp(0.0, 1.0),
-                (b * tint_mul[2]).clamp(0.0, 1.0),
-                alpha,
-            ),
-        );
+        // The picture is a quarter as bright as full white.
+        set_image_color(&mut img, Color::srgba(r, g, b, (strength * 0.25).min(0.55)));
         set_left(&mut node, quantise_pct(gx * 100.0));
         set_top(&mut node, quantise_pct(gy * 100.0));
         let sz = quantise_px(size_px);

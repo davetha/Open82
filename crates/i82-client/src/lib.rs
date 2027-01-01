@@ -114,6 +114,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
     .to_string()
 }
 
+pub mod base_signs;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 pub mod ground_strips;
@@ -220,9 +221,9 @@ use i82_sim::vehicle::VehicleState;
 use i82_sim::weapons::{HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
 use i82_ui::{
-    DrivingHudPlugin, HudArtwork, HudState, LensFlareOverlayState, RearViewMirrorCamera,
-    RetailHudOverlays, WorldNameLabel, WorldNameLabels, retail_weapon_icon_slot,
-    world_label_font_size, world_label_team_color,
+    DrivingHudPlugin, HudArtwork, HudState, LensFlareOverlayState, MAX_LAMP_FLARES,
+    RearViewMirrorCamera, RetailHudOverlays, WorldNameLabel, WorldNameLabels,
+    retail_weapon_icon_slot, world_label_font_size, world_label_team_color,
 };
 use i82_vfs::{LayeredVfs, MemoryOverlayProvider, VfsProvider};
 
@@ -1881,7 +1882,7 @@ impl VfxAssets {
             (chaff_tex.clone(), AlphaMode::Blend),
             (smoke_tex.clone(), AlphaMode::Blend),
             (smoke_tex.clone(), AlphaMode::Blend),
-            (fire_tex, AlphaMode::Blend),
+            (fire_tex.clone(), AlphaMode::Blend),
             (flare_tex.clone(), AlphaMode::Add),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
@@ -1909,7 +1910,7 @@ impl VfxAssets {
             materials.add(StandardMaterial {
                 // The picture has a black heart; added light would leave a hollow ring.
                 base_color: Color::WHITE.with_alpha(alpha),
-                base_color_texture: oilfire_tex.clone(),
+                base_color_texture: fire_tex.clone(),
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -1984,7 +1985,7 @@ impl VfxAssets {
             }),
             oil_fire_mat: materials.add(StandardMaterial {
                 base_color: Color::WHITE,
-                base_color_texture: oilfire_tex,
+                base_color_texture: fire_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -4669,8 +4670,9 @@ pub fn step_simulation_system(
                     let v = &sim_res.session.vehicles[i];
                     !v.engine_running && v.ignition_delay() <= 0.0
                 });
-                cmd.vehicle.toggle_engine =
-                    keys.just_pressed(kb.start_engine) || (pad_gas && stalled);
+                cmd.vehicle.toggle_engine = keys.just_pressed(kb.start_engine)
+                    || act("start_engine")
+                    || (pad_gas && stalled);
                 cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
                 cycled_wpn = cmd.cycle_weapon;
                 cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
@@ -8742,6 +8744,7 @@ pub fn sync_race_checkpoints_system(
 #[allow(clippy::type_complexity)]
 pub fn sync_vehicle_lights_system(
     active_sim: Option<Res<ActiveSim>>,
+    mut flare: Option<ResMut<LensFlareOverlayState>>,
     cam_q: Query<
         (&Camera, &GlobalTransform),
         (
@@ -8762,6 +8765,9 @@ pub fn sync_vehicle_lights_system(
         Without<Camera3d>,
     >,
 ) {
+    if let Some(flare) = flare.as_deref_mut() {
+        flare.lamps.clear();
+    }
     let (Some(sim_res), Ok((camera, cam_gtf))) = (active_sim, cam_q.single()) else {
         return;
     };
@@ -8787,8 +8793,14 @@ pub fn sync_vehicle_lights_system(
             if !lit || !(2.0..88.0).contains(&depth) {
                 return None;
             }
-            let shine = (car_rot * facing).dot(to_cam.normalize_or_zero())
-                * ((88.0 - depth) / 16.0).min(1.0);
+            let straight = (car_rot * facing).dot(to_cam.normalize_or_zero());
+            let shine = straight * ((88.0 - depth) / 16.0).min(1.0);
+            // The only car lamps with a ghost picture (0x10057819, 0x10057940).
+            if lamp.kind == LampKind::Headlight
+                && let Some(flare) = flare.as_deref_mut()
+            {
+                add_lamp_flare(flare, sim, camera, cam_gtf, pos, straight, Some(v.id));
+            }
             (shine > 0.0).then_some((car, car_rot, pos, to_cam, shine))
         });
         let Some((car, car_rot, pos, to_cam, shine)) = glow else {
@@ -10338,9 +10350,55 @@ pub fn sync_world_name_labels_system(
     wl.labels = entries.into_iter().take(16).map(|(_, l)| l).collect();
 }
 
-/// Retail DLL `0x1008ca6a..0x1008cb65` (R6): projects the arena directional sun into screen space,
-/// checks terrain occlusion along the sightline, and updates `LensFlareOverlayState` for the
-/// 7 `lffwhite.tga` screen-space lens-flare ghosts in `i82-ui`.
+/// Whether a car stands between the two points. One that `from` is inside of does not count.
+fn crosses_car(v: &VehicleState, from: Vec3, to: Vec3) -> bool {
+    let inverse = v.rotation.inverse();
+    let (a, b) = (inverse * (from - v.position), inverse * (to - v.position));
+    let half = Vec3::new(v.spec.half_width, v.spec.half_height, v.spec.half_length);
+    let inside = |p: Vec3| p.abs().cmplt(half).all();
+    !inside(a) && (1..20).any(|i| inside(a.lerp(b, i as f32 / 20.0)))
+}
+
+/// A lamp less than 32 m ahead of the camera throws lens ghosts, at full strength up to 16 m
+/// (`0x1008ca9d..0x1008cb12`). `straight` is how squarely the lamp faces the camera.
+fn add_lamp_flare(
+    flare: &mut LensFlareOverlayState,
+    session: &SimSession,
+    camera: &Camera,
+    cam_gtf: &GlobalTransform,
+    lamp: Vec3,
+    straight: f32,
+    own_car: Option<u32>,
+) {
+    let cam = cam_gtf.translation();
+    let depth = (lamp - cam).dot(cam_gtf.forward().into());
+    if straight <= 0.0 || !(2.0..32.0).contains(&depth) {
+        return;
+    }
+    let Some(ndc) = camera.world_to_ndc(cam_gtf, lamp) else {
+        return;
+    };
+    if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
+        return;
+    }
+    let hidden = session.world.solid_ray_fraction(cam, lamp).is_some()
+        || (1..=6).any(|step| {
+            let p = cam.lerp(lamp, step as f32 / 7.0);
+            p.y < session.world.sample_ground(p).height
+        })
+        || session
+            .vehicles
+            .iter()
+            .any(|v| Some(v.id) != own_car && v.is_active() && crosses_car(v, cam, lamp));
+    if !hidden {
+        let at = [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5];
+        flare
+            .lamps
+            .push((at, straight * ((32.0 - depth) / 16.0).min(1.0)));
+    }
+}
+
+/// The ghosts of the lamps near the camera, and those of the sun in Enhanced graphics.
 #[allow(clippy::type_complexity)]
 pub fn sync_lens_flare_overlay_system(
     active_sim: Option<Res<ActiveSim>>,
@@ -10354,14 +10412,16 @@ pub fn sync_lens_flare_overlay_system(
         ),
     >,
     sun_q: Query<(&DirectionalLight, &GlobalTransform)>,
+    traffic_q: Query<(&GlobalTransform, &ViewVisibility), With<TrafficLightLens>>,
+    render_cfg: Res<I82RenderConfig>,
 ) {
     let Some(flare) = flare.as_deref_mut() else {
         return;
     };
     flare.sun_screen_norm = None;
     flare.intensity = 0.0;
-    flare.extra_flares.clear();
     if !flare.enabled {
+        flare.lamps.clear();
         return;
     }
     let (Some(sim_res), Ok((camera, cam_gtf))) = (active_sim, cam_q.single()) else {
@@ -10370,57 +10430,28 @@ pub fn sync_lens_flare_overlay_system(
     let cam_pos = cam_gtf.translation();
     let cam_fwd = cam_gtf.forward().as_vec3().normalize_or_zero();
 
-    // Retail R5 + R6: populate secondary lens flares from bright oncoming vehicle headlights
-    // facing the camera with line-of-sight occlusion against terrain and solid buildings.
-    let local_vid = sim_res
-        .session
-        .player_vehicle_index()
-        .map(|i| sim_res.session.vehicles[i].id);
-    for v in &sim_res.session.vehicles {
-        if Some(v.id) == local_vid || !v.is_active() || !v.headlights_lit() {
-            continue;
-        }
-        let fwd = (v.rotation * Vec3::Z).normalize_or(Vec3::Z);
-        let light_pos = v.position + fwd * v.spec.half_length + Vec3::Y * 0.75;
-        let to_cam = cam_pos - light_pos;
-        let dist = to_cam.length();
-        if !(4.0..=140.0).contains(&dist) {
-            continue;
-        }
-        let dir_to_cam = to_cam / dist;
-        if fwd.dot(dir_to_cam) < 0.65 || cam_fwd.dot(-dir_to_cam) < 0.35 {
-            continue;
-        }
-        let mut occluded = false;
-        for step in 1..=6 {
-            let t = step as f32 / 7.0;
-            let sample = cam_pos.lerp(light_pos, t);
-            if sample.y < sim_res.session.world.sample_ground(sample).height + 0.2
-                || sim_res
-                    .session
-                    .world
-                    .resolve_horizontal_collision(sample, 0.3, 0.6)
-                    .is_some()
-            {
-                occluded = true;
-                break;
-            }
-        }
-        if !occluded
-            && let Some(ndc) = camera.world_to_ndc(cam_gtf, light_pos)
-            && ndc.z > 0.0
-            && ndc.x.abs() <= 1.05
-            && ndc.y.abs() <= 1.05
-        {
-            let sx = (ndc.x + 1.0) * 0.5;
-            let sy = (1.0 - ndc.y) * 0.5;
-            let atten = (1.0 - dist / 140.0).clamp(0.0, 1.0) * fwd.dot(dir_to_cam);
-            flare
-                .extra_flares
-                .push(([sx, sy], (atten * 0.85).clamp(0.0, 0.9), [1.0, 0.96, 0.88]));
+    for (lens, vis) in &traffic_q {
+        if vis.get() {
+            let (pos, facing) = (lens.translation(), lens.back().as_vec3());
+            let straight = facing.dot((cam_pos - pos).normalize_or_zero());
+            add_lamp_flare(
+                flare,
+                &sim_res.session,
+                camera,
+                cam_gtf,
+                pos,
+                straight,
+                None,
+            );
         }
     }
+    flare.lamps.sort_by(|a, b| b.1.total_cmp(&a.1));
+    flare.lamps.truncate(MAX_LAMP_FLARES);
 
+    // The original gives the sun no flare.
+    if !render_cfg.enhanced_lighting {
+        return;
+    }
     // Pick the brightest directional light (the arena sun).
     let Some((sun_light, sun_gtf)) = sun_q
         .iter()
@@ -11613,6 +11644,7 @@ pub fn camera_controller_system(
     mouse_motion: Res<AccumulatedMouseMotion>,
     mut active_sim: Option<ResMut<ActiveSim>>,
     mut query: Query<(&mut Transform, &mut FlyCamera, &mut Projection)>,
+    mut last_car: Local<Option<(u32, Vec3, bool)>>,
 ) {
     let Ok((mut tf, mut cam, mut proj)) = query.single_mut() else {
         return;
@@ -11656,7 +11688,14 @@ pub fn camera_controller_system(
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
             // Frame-rate independent exponential yaw/pitch damping (matches retail 0x100c2de6).
-            let alpha_yaw = 1.0 - (-dt / 0.25).exp();
+            // A car that was put somewhere else starts with the view behind it, or a wall at its
+            // old side pushes the camera inside.
+            let moved = last_car.is_some_and(|(id, at, wrecked)| {
+                id == v.id
+                    && ((wrecked && !v.destroyed) || at.distance(v.position) > 5.0 + 100.0 * dt)
+            });
+            *last_car = Some((v.id, v.position, v.destroyed));
+            let alpha_yaw = if moved { 1.0 } else { 1.0 - (-dt / 0.25).exp() };
             sim_res.chase_yaw += dyaw * alpha_yaw;
 
             let target_pitch = 0.174_532_92_f32;
@@ -12088,10 +12127,14 @@ pub fn process_pending_reload(
         });
     #[cfg(target_arch = "wasm32")]
     wasm_entry::write_last_stage(&format!("spawn_arena_start:{next_level}"));
+    let lost = shell_state.as_deref().is_some_and(|s| s.lost_features);
+    let signposted = (lost && preserved_mode == GameMode::CaptureTheTrout)
+        .then(|| base_signs::with_signs(&next_level, &vfs.provider))
+        .flatten();
     match spawn_playable_arena(
         &mut commands,
         &next_level,
-        vfs.provider.as_ref(),
+        signposted.as_ref().unwrap_or(&vfs.provider).as_ref(),
         &mut meshes,
         &mut materials,
         &mut images,
@@ -13119,7 +13162,9 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 scene::mission_voice_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
-                sync_lens_flare_overlay_system.after(camera_controller_system),
+                sync_lens_flare_overlay_system
+                    .after(camera_controller_system)
+                    .after(sync_vehicle_lights_system),
                 sync_retail_hud_overlays_system.after(step_simulation_system),
                 sync_vehicle_paint_damage_system.after(sync_sim_visuals_system),
             ),
@@ -15498,6 +15543,16 @@ mod wasm_entry {
                         enqueue_fetch(&mut loader, driver);
                     }
                 }
+                if shell_state.as_deref().is_some_and(|s| s.lost_features)
+                    && msa
+                        .objects
+                        .iter()
+                        .any(|o| o.file.to_ascii_lowercase().contains("ctfba"))
+                {
+                    for sign in crate::base_signs::FILES {
+                        enqueue_fetch(&mut loader, sign);
+                    }
+                }
                 let stem_low = msa_name_early
                     .trim_end_matches(".msa")
                     .trim_end_matches(".MSA")
@@ -16793,7 +16848,9 @@ mod wasm_entry {
             (
                 scene::mission_voice_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
-                sync_lens_flare_overlay_system.after(camera_controller_system),
+                sync_lens_flare_overlay_system
+                    .after(camera_controller_system)
+                    .after(sync_vehicle_lights_system),
                 sync_retail_hud_overlays_system.after(step_simulation_system),
                 sync_vehicle_paint_damage_system.after(sync_sim_visuals_system),
             ),

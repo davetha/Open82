@@ -105,6 +105,8 @@ impl ShellArtCache {
             "logload1.bmp",
             "logload2.bmp",
             "redbar.tga",
+            "ldscrn.bmp",
+            "loadbar.bmp",
             "lfhhead.tga",
             "socredit.rim",
             "siaaibg2.rim",

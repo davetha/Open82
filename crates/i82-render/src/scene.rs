@@ -69,7 +69,7 @@ fn traffic_light_lens_position(
     fallback
 }
 
-fn ctf_base_team(file_low: &str, placement_team: i32) -> u8 {
+pub fn ctf_base_team(file_low: &str, placement_team: i32) -> u8 {
     // Retail A1: trust explicit placement_team (1..=4) first (fixes m12.msa where ctfba1 is Team 2 and ctfba2 is Team 1)
     if (1..=4).contains(&placement_team) {
         placement_team as u8

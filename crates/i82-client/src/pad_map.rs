@@ -18,7 +18,7 @@ pub const JOBS: [(u8, &str); 14] = [
     (14, "Next Special / Group Weapons"),
     (12, "Camera / Map"),
     (13, "Horn / Headlights"),
-    (11, "Target Enemy"),
+    (11, "Target Enemy / Engine On or Off"),
     (8, "Scores / Hold for Second Job"),
 ];
 

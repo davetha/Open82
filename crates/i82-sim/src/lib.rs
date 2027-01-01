@@ -1570,7 +1570,8 @@ impl SimSession {
                 .iter_mut()
                 .find(|r| r.vehicle_id == self.vehicles[pidx].id)
             {
-                row.vehicle_name = name.clone();
+                // Like every other row, without the variant.
+                row.vehicle_name.clone_from(&self.vehicles[pidx].spec.name);
             }
             if self.mission_runtime.is_none() {
                 self.push_helper(format!("Equipped custom {name}"));
@@ -6413,7 +6414,7 @@ impl SimSession {
             .mode_runtime
             .potato
             .as_ref()
-            .filter(|p| p.carrier_vehicle_id.is_some())
+            .filter(|p| p.carrier_vehicle_id.is_some() && !self.mode_runtime.match_over)
             .map(|p| p.timer);
 
         let (target_name, target_distance) = self

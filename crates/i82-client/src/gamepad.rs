@@ -43,13 +43,14 @@ const ACTIONS: [(u8, &str); 6] = [
 ];
 
 /// The same jobs while Back is held. Back on its own shows the scores.
-const WITH_BACK: [(u8, &str); 6] = [
+const WITH_BACK: [(u8, &str); 7] = [
     (2, "respawn"),
     (12, "map"),
     (13, "headlights"),
     (14, "group_weapons"),
     (15, "target_friendly"),
     (3, "poetry"),
+    (11, "start_engine"),
 ];
 
 const MENU_STEPS: [(GamepadButton, Vec2); 4] = [
