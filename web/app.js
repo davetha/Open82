@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=287";
+import init, * as wasm from "./pkg/i82_client.js?v=288";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -657,6 +657,7 @@ function tickAudioFrame() {
   try {
     const audioRunning = Boolean(webAudio.ctx && webAudio.ctx.state === "running");
     let sfxScale = 1.0;
+    let speechScale = 1.0;
     let muted = false;
     const stRaw = wasm.get_audio_state_json?.();
     if (stRaw) {
@@ -665,6 +666,7 @@ function tickAudioFrame() {
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;
       const silenceLoops = muted || menuOpen || !audioRunning;
       sfxScale = Number.isFinite(st.sfxVol) ? Math.max(0, Math.min(1.5, st.sfxVol / 0.65)) : 1.0;
+      speechScale = Number.isFinite(st.speechVol) ? st.speechVol / 0.65 : 1.0;
       syncLoopVoice("engine", st.engineWav, silenceLoops ? 0 : st.engineVol * sfxScale, st.enginePitch || 1.0);
       syncLoopVoice("skid", st.skidWav, silenceLoops ? 0 : st.skidVol * sfxScale, 1.0);
       syncLoopVoice("roadNoise", st.roadWav, silenceLoops ? 0 : st.roadVol * sfxScale, st.roadPitch || 1.0);
@@ -709,7 +711,7 @@ function tickAudioFrame() {
           continue;
         }
         if (ev?.line) {
-          playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale, ev.line);
+          playVoClip(ev.vo, (ev.vol ?? 0.8) * speechScale, ev.line);
           continue;
         }
         if (!audioRunning || muted) continue;
@@ -720,7 +722,7 @@ function tickAudioFrame() {
         }
         const isUiSfx = ev?.wav === "btover.wav" || ev?.wav === "btclick.wav" || ev?.wav === "listclick.wav" || ev?.wav === "notfit.wav" || /^fit[0-2]\.wav$/i.test(ev?.wav || "");
         const mult = isUiSfx ? 1.0 : sfxScale;
-        if (ev?.vo) playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale);
+        if (ev?.vo) playVoClip(ev.vo, (ev.vol ?? 0.8) * speechScale);
         if (ev?.wav) playOneShotWav(ev.wav, (ev.vol ?? 0.7) * mult, ev.pan ?? 0, ev.rate ?? 1);
       }
     }
@@ -1470,7 +1472,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=287", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=288", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
