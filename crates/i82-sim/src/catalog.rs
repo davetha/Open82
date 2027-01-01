@@ -673,7 +673,12 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
             chassis: cdf_file,
             cost,
             weight_lb: vdf.weight.unwrap_or(cdf.chassis.weight),
-            armor: vdf.armor.unwrap_or(cdf.chassis.armor),
+            // The VIP wagon's stock file says 15,000; its chassis and saved cars say 22,000.
+            armor: if cdf.chassis.armor > 0 {
+                cdf.chassis.armor
+            } else {
+                vdf.armor.unwrap_or(0)
+            },
             internal: cdf.chassis.internal,
             engine_power: *cdf.chassis.engine_power.first().unwrap_or(&260.0),
             engine_power_tiers: cdf.chassis.engine_power.clone(),

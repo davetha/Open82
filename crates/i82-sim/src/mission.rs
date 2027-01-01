@@ -636,6 +636,13 @@ impl MissionRuntime {
                     crate::placement_rotation(obj),
                 );
                 shooter.mission_driver = Some(driver.clone());
+                // A few bunkers on t14 and t24 share a name, which scripts use for one of them.
+                // The others still need a handle to be targeted and destroyed.
+                if let Some(other) = self.artillery.remove(&(id as i32)) {
+                    self.script.objects.push(format!("@bunker{placement}"));
+                    let handle = self.script.objects.len() as i32 - 1;
+                    self.artillery.insert(handle, other);
+                }
                 // 0x1004c39b..0x1004c405 constructor defaults.
                 self.artillery.insert(
                     id as i32,
@@ -4772,7 +4779,7 @@ mod tests {
         let mut sim = load_test_session_mode("t14", GameMode::KillFest, true).unwrap();
         tick(&mut sim, 100);
         let initial = sim.bunker_visual_states();
-        assert_eq!(initial.len(), 41);
+        assert_eq!(initial.len(), 42);
         let gun = sim
             .mission_runtime
             .as_ref()
@@ -5646,7 +5653,8 @@ mod tests {
         let (tower, pos) = target(&sim, "tower");
         assert_eq!(sim.active_mission_beacon(), Some(pos));
         let rt = sim.mission_runtime.as_ref().unwrap();
-        assert_eq!(rt.artillery.len(), 41);
+        // Two bunkers share the name "t38".
+        assert_eq!(rt.artillery.len(), 42);
         let base = rt.artillery("t01").unwrap().position;
         let mut failed = load_test_session_mode("t14", GameMode::KillFest, true).unwrap();
         tick(&mut failed, 100);

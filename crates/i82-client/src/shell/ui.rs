@@ -1361,6 +1361,21 @@ fn render_bottom_hardware_keys(
     }
 }
 
+fn pause_title(shell: &ShellState) -> String {
+    let story = TRIP_MISSIONS
+        .iter()
+        .chain(TRAINING_MISSIONS)
+        .find(|m| m.0.eq_ignore_ascii_case(&shell.active_level));
+    match story {
+        Some(mission) => format!("PAUSED  |  {}", mission.1),
+        None => format!(
+            "PAUSED  |  {} ({})",
+            shell.active_level.to_ascii_uppercase(),
+            shell.active_mode.label()
+        ),
+    }
+}
+
 fn render_pause_strip(
     commands: &mut Commands,
     parent: Entity,
@@ -1390,11 +1405,7 @@ fn render_pause_strip(
         .id();
     commands.spawn((
         ChildOf(bar),
-        Text::new(format!(
-            "PAUSED  |  {} ({})",
-            shell.active_level.to_ascii_uppercase(),
-            shell.active_mode.label()
-        )),
+        Text::new(pause_title(shell)),
         TextFont {
             font_size: FontSize::Px(11.5),
             ..default()
@@ -1656,9 +1667,9 @@ fn render_trip_screen(
                 border: UiRect::all(Val::Px(1.0)),
                 display: Display::Grid,
                 grid_template_columns: vec![
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
+                    GridTrack::flex(1.0),
+                    GridTrack::flex(1.0),
+                    GridTrack::flex(1.0),
                 ],
                 row_gap: Val::Px(4.0),
                 column_gap: Val::Px(6.0),
@@ -1747,7 +1758,7 @@ fn render_trip_screen(
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
                 display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 row_gap: Val::Px(5.0),
                 column_gap: Val::Px(8.0),
                 overflow: Overflow::clip(),
@@ -1986,8 +1997,10 @@ fn render_instant_action_screen(
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
                 flex_direction: FlexDirection::Row,
+                // An upright phone has no room for two columns; there they go one below the other.
+                flex_wrap: FlexWrap::Wrap,
                 column_gap: Val::Px(12.0),
-                overflow: Overflow::clip(),
+                row_gap: Val::Px(8.0),
                 ..default()
             },
         ))
@@ -1999,7 +2012,9 @@ fn render_instant_action_screen(
             BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
             BorderColor::all(Color::srgba(0.24, 0.42, 0.56, 0.72)),
             Node {
-                width: Val::Percent(56.0),
+                width: Val::Percent(54.0),
+                min_width: Val::Px(290.0),
+                flex_grow: 1.0,
                 padding: UiRect::all(Val::Px(10.0)),
                 border: UiRect::all(Val::Px(1.0)),
                 flex_direction: FlexDirection::Column,
@@ -2051,7 +2066,7 @@ fn render_instant_action_screen(
             Node {
                 width: Val::Percent(100.0),
                 display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 column_gap: Val::Px(7.0),
                 ..default()
             },
@@ -2080,7 +2095,7 @@ fn render_instant_action_screen(
             Node {
                 width: Val::Percent(100.0),
                 display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 column_gap: Val::Px(7.0),
                 ..default()
             },
@@ -2235,7 +2250,9 @@ fn render_instant_action_screen(
         .spawn((
             ChildOf(split),
             Node {
-                width: Val::Percent(44.0),
+                width: Val::Percent(42.0),
+                min_width: Val::Px(290.0),
+                flex_grow: 1.0,
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(8.0),
                 overflow: Overflow::clip(),
@@ -2382,6 +2399,8 @@ fn render_multiplayer_screen(
             Node {
                 width: Val::Percent(100.0),
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: Val::Px(6.0),
                 column_gap: Val::Px(6.0),
                 align_items: AlignItems::Center,
                 ..default()
@@ -3141,7 +3160,7 @@ fn render_host_mp_screen(
             Node {
                 width: Val::Percent(100.0),
                 display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 row_gap: Val::Px(5.0),
                 column_gap: Val::Px(8.0),
                 ..default()
@@ -3253,13 +3272,12 @@ fn render_host_mp_screen(
             Node {
                 width: Val::Percent(100.0),
                 display: Display::Grid,
-                grid_template_columns: vec![
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
-                ],
+                // Five columns on a desktop, as many as fit their text on a phone.
+                grid_template_columns: vec![RepeatedGridTrack::minmax(
+                    GridTrackRepetition::AutoFill,
+                    MinTrackSizingFunction::Px(112.0),
+                    MaxTrackSizingFunction::Fraction(1.0),
+                )],
                 column_gap: Val::Px(4.0),
                 row_gap: Val::Px(4.0),
                 ..default()
@@ -3268,7 +3286,7 @@ fn render_host_mp_screen(
         .id();
     for &(flag, lbl) in RETAIL_RESTRICT_FLAGS {
         let on = shell.host_restrict_flags.iter().any(|f| f == flag);
-        spawn_small_btn(
+        let btn = spawn_small_btn(
             commands,
             flags_row,
             &format!("{lbl}: {}", if on { "ON" } else { "OFF" }),
@@ -3276,6 +3294,10 @@ fn render_host_mp_screen(
             if on { C_RED } else { C_PHOSPHOR },
             chrome,
         );
+        commands.entity(btn).entry::<Node>().and_modify(|mut node| {
+            // Long names take two lines on a phone.
+            (node.height, node.min_height) = (Val::Auto, Val::Px(26.0));
+        });
     }
     if shell.lost_features {
         let on = shell
@@ -4000,7 +4022,7 @@ fn render_garage_screen(
                 height: lx(206.0),
                 padding: UiRect {
                     left: Val::Px(14.0),
-                    right: Val::Px(14.0),
+                    right: lx(22.0),
                     top: Val::Px(20.0),
                     bottom: Val::Px(10.0),
                 },
@@ -4207,7 +4229,7 @@ fn render_garage_screen(
                 height: lx(83.0),
                 padding: UiRect {
                     left: Val::Px(14.0),
-                    right: Val::Px(14.0),
+                    right: lx(22.0),
                     top: Val::Px(16.0),
                     bottom: Val::Px(8.0),
                 },
@@ -4341,7 +4363,7 @@ fn render_chassis_screen(
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
                 display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 row_gap: Val::Px(6.0),
                 column_gap: Val::Px(8.0),
                 overflow: Overflow::clip(),
@@ -4588,9 +4610,9 @@ fn render_repaint_screen(
                 width: Val::Percent(100.0),
                 display: Display::Grid,
                 grid_template_columns: vec![
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
-                    GridTrack::fr(1.0),
+                    GridTrack::flex(1.0),
+                    GridTrack::flex(1.0),
+                    GridTrack::flex(1.0),
                 ],
                 row_gap: Val::Px(8.0),
                 column_gap: Val::Px(10.0),
@@ -4986,7 +5008,7 @@ fn render_options_screen(
                     Node {
                         width: Val::Percent(100.0),
                         display: Display::Grid,
-                        grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                        grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                         row_gap: Val::Px(4.0),
                         column_gap: Val::Px(8.0),
                         ..default()
@@ -5006,7 +5028,7 @@ fn render_options_screen(
                 grid,
                 "Longer View Distance",
                 if render_cfg.authentic_1999_fog {
-                    "Needs 1999 fog off"
+                    "1999 fog on"
                 } else {
                     on_off(render_cfg.long_view)
                 },
@@ -5221,7 +5243,7 @@ fn render_options_screen(
                     Node {
                         width: Val::Percent(100.0),
                         display: Display::Grid,
-                        grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                        grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                         row_gap: Val::Px(4.0),
                         column_gap: Val::Px(8.0),
                         ..default()
@@ -5399,7 +5421,7 @@ fn render_open82_extras_screen(
             Node {
                 width: Val::Percent(100.0),
                 display: Display::Grid,
-                grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                 row_gap: Val::Px(8.0),
                 column_gap: Val::Px(10.0),
                 ..default()
@@ -5410,7 +5432,7 @@ fn render_open82_extras_screen(
         commands,
         grid,
         "Customize Car",
-        "TETRIS GARAGE",
+        "GARAGE",
         ShellAction::Nav(ShellScreen::Garage),
         chrome,
     );
@@ -5665,7 +5687,7 @@ fn render_mobile_shell(
                         width: Val::Percent(100.0),
                         flex_grow: 1.0,
                         display: Display::Grid,
-                        grid_template_columns: (0..cols).map(|_| GridTrack::fr(1.0)).collect(),
+                        grid_template_columns: (0..cols).map(|_| GridTrack::flex(1.0)).collect(),
                         grid_auto_rows: vec![GridTrack::px(btn_h)],
                         align_content: AlignContent::Center,
                         row_gap: Val::Px(if vp.portrait { 12.0 } else { 8.0 }),
@@ -5674,7 +5696,7 @@ fn render_mobile_shell(
                     },
                 ))
                 .id();
-            let items: [(&str, ShellAction); 8] = [
+            let items: [(&str, ShellAction); 9] = [
                 ("NEW TRIP", ShellAction::NewTrip),
                 ("LOAD TRIP", ShellAction::Nav(ShellScreen::Trip)),
                 ("TRAINING", ShellAction::Nav(ShellScreen::Training)),
@@ -5686,6 +5708,7 @@ fn render_mobile_shell(
                 ("CUSTOMIZE CAR", ShellAction::Nav(ShellScreen::Garage)),
                 ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
                 ("OPEN82 / LOST", ShellAction::Nav(ShellScreen::Open82Extras)),
+                ("CREDITS", ShellAction::Nav(ShellScreen::Credits)),
             ];
             for (lbl, act) in items {
                 let btn = commands
@@ -6477,7 +6500,7 @@ fn render_credits_screen(
                     width: Val::Percent(100.0),
                     flex_grow: 1.0,
                     display: Display::Grid,
-                    grid_template_columns: vec![GridTrack::fr(1.0), GridTrack::fr(1.0)],
+                    grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
                     row_gap: Val::Px(3.0),
                     column_gap: Val::Px(14.0),
                     overflow: Overflow::clip(),
@@ -7297,9 +7320,9 @@ fn render_dropdown_overlay(
                 width: Val::Percent(100.0),
                 display: Display::Grid,
                 grid_template_columns: if two_cols {
-                    vec![GridTrack::fr(1.0), GridTrack::fr(1.0)]
+                    vec![GridTrack::flex(1.0), GridTrack::flex(1.0)]
                 } else {
-                    vec![GridTrack::fr(1.0)]
+                    vec![GridTrack::flex(1.0)]
                 },
                 row_gap: Val::Px(5.0),
                 column_gap: Val::Px(6.0),
@@ -7429,7 +7452,7 @@ fn spawn_small_btn(
     action: ShellAction,
     text_color: Color,
     _chrome: &ShellChromeSprites,
-) {
+) -> Entity {
     let normal_bg = Color::srgba(0.06, 0.11, 0.16, 0.95);
     let hover_bg = Color::srgba(0.12, 0.22, 0.30, 0.98);
     let normal_bd = Color::srgba(0.28, 0.48, 0.62, 0.85);
@@ -7464,6 +7487,7 @@ fn spawn_small_btn(
         },
         TextColor(text_color),
     ));
+    btn
 }
 
 fn spawn_cycle_row(

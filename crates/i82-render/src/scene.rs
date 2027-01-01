@@ -263,6 +263,30 @@ pub(crate) fn collect_static_props(
     props
 }
 
+/// One flat quad per strip, in world coordinates. Texture coordinates run once over the map.
+fn water_surface_mesh(strips: &[[f32; 4]]) -> Mesh {
+    let mut positions = Vec::with_capacity(strips.len() * 4);
+    let mut indices = Vec::with_capacity(strips.len() * 6);
+    for &[x0, z0, x1, z1] in strips {
+        let i = positions.len() as u32;
+        positions.extend([[x0, 0.0, z0], [x1, 0.0, z0], [x0, 0.0, z1], [x1, 0.0, z1]]);
+        indices.extend([i, i + 2, i + 1, i + 1, i + 2, i + 3]);
+    }
+    let uvs: Vec<[f32; 2]> = positions
+        .iter()
+        .map(|p| [p[0] / AnimatedWater::SPAN, p[2] / AnimatedWater::SPAN])
+        .collect();
+    let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+    Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    .with_inserted_indices(bevy::mesh::Indices::U32(indices))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_arena(
     commands: &mut Commands,
@@ -517,12 +541,11 @@ pub fn spawn_arena(
                 let is_named_actor = !trimmed_name.is_empty()
                     && !trimmed_name.eq_ignore_ascii_case("untitled")
                     && !trimmed_name.eq_ignore_ascii_case("none");
-                let is_breakable_prop =
-                    stf_def.window
-                        || stf_def.breakaway
-                        || stf_def.destructible
-                        || stf_def.explodes
-                        || stf_def.is_script_breakable(trimmed_name, model);
+                let is_breakable_prop = stf_def.window
+                    || stf_def.breakaway
+                    || stf_def.destructible
+                    || stf_def.explodes
+                    || stf_def.is_script_breakable(trimmed_name, model);
                 let allow_world_batch = !is_named_actor
                     && !is_breakable_prop
                     && stf_def.class != ObjectClass::Gate
@@ -879,7 +902,8 @@ pub fn spawn_arena(
         hero_focus = Some((tf.translation, fwd));
     }
 
-    if msa.water.level > 0.01 {
+    let wet = mrm.wet_strips(msa.water.level);
+    if !wet.is_empty() {
         let motion = AnimatedWater {
             base_y: msa.water.level,
             anim_rate: msa.water.anim_rate,
@@ -933,8 +957,7 @@ pub fn spawn_arena(
             cfg.water_reflections,
         );
         let water_mat = materials.add(water_std);
-        let span = AnimatedWater::SPAN;
-        let mut water_mesh = Mesh::from(Plane3d::default().mesh().size(span, span));
+        let mut water_mesh = water_surface_mesh(&wet);
         let vcount = water_mesh.count_vertices();
         // Plane3d maps V to +Z, while +Y cross +X is -Z.
         let handedness = if cfg.enhanced_lighting { -1.0 } else { 1.0 };
@@ -947,7 +970,7 @@ pub fn spawn_arena(
             WaterBlocks(mrm.blocks_below(msa.water.level)),
             Mesh3d(meshes.add(water_mesh)),
             MeshMaterial3d(water_mat),
-            Transform::from_xyz(span * 0.5, motion.base_y, span * 0.5),
+            Transform::from_xyz(0.0, motion.base_y, 0.0),
             ChildOf(root),
         ));
         if cfg.enhanced_lighting {
@@ -1322,7 +1345,8 @@ mod tests {
                 .clone();
             if level == "m01" {
                 let water_planes = world.query::<&AnimatedWater>().iter(&world).count();
-                assert_eq!(water_planes, 1, "m01 should spawn an AnimatedWater plane");
+                // Its lowest ground is above the water level, so the original draws none.
+                assert_eq!(water_planes, 0, "m01 has no wet ground");
                 assert!(ug_cfg.enabled, "m01 should enable underground lighting");
                 assert!((ug_cfg.ceiling_y - 120.0).abs() < 0.01);
             } else {

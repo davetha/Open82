@@ -762,7 +762,9 @@ impl VehiclePhysicsSpec {
             cockpit_look,
             ped_door_local,
             weapon_hardpoints,
-            no_cockpit: locomotion == ChassisLocomotion::HoverAircraft,
+            // The robot and the gun bunkers name no cockpit model either.
+            no_cockpit: locomotion == ChassisLocomotion::HoverAircraft
+                || cdf.entity.geometry_files.len() < 2,
             has_front_bumper: vdf.weapons.iter().any(|w| {
                 w.name.eq_ignore_ascii_case("Structo_Bumper")
                     || w.name.eq_ignore_ascii_case("gbumper")

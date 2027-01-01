@@ -91,14 +91,14 @@ fn load_radar_sweep_centered(
     }
     let cw = sw * 2;
     let ch = sh * 2;
-    let cx = sw as f32;
-    let cy = sh as f32;
     let max_r = (sw.min(sh) as f32) * 0.94;
     let mut canvas = vec![0u8; cw * ch * 4];
     for y in 0..sh {
         for x in 0..sw {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
+            // The picture turns about its top left corner. Its bright edge is the top row, and
+            // flipping it into the upper right quarter makes that edge lead clockwise.
+            let dx = x as f32 + 0.5;
+            let dy = y as f32 + 0.5;
             if dx * dx + dy * dy > max_r * max_r {
                 continue;
             }
@@ -110,11 +110,9 @@ fn load_radar_sweep_centered(
             if luma < 12 {
                 continue;
             }
-            let dst = (y * cw + x) * 4;
-            canvas[dst] = r;
-            canvas[dst + 1] = g;
-            canvas[dst + 2] = b;
-            canvas[dst + 3] = ((luma as u16 * 220) / 255).min(230) as u8;
+            let dst = ((sh - 1 - y) * cw + sw + x) * 4;
+            // The original adds the picture to the screen: brightness is coverage.
+            canvas[dst..dst + 4].copy_from_slice(&[255, 255, 255, luma]);
         }
     }
     let img = Image::new(
@@ -1657,7 +1655,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         ChildOf(radar_panel),
         HudImageRole::RadarSweep,
         ImageNode {
-            color: Color::srgba(0.35, 1.0, 0.45, 0.68),
+            color: Color::srgba(0.35, 1.0, 0.45, 0.95),
             ..default()
         },
         UiTransform::default(),
@@ -2996,6 +2994,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         .spawn((
             ChildOf(root),
             HudCockpitDuplicate,
+            // 0x101408f0: the original draws no life bar on foot.
+            HudVehicleOnly,
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(11.56),
@@ -4439,7 +4439,12 @@ fn update_driving_hud_panels_and_bars(
             HudBarRole::RedStubCondFill => {
                 set_width(
                     &mut node,
-                    quantise_pct(if snap.destroyed { 0.0 } else { red_stub_pct }),
+                    // 20 of a car's 20,000 units is far below a pixel; rounding must not show it.
+                    quantise_pct(if snap.destroyed || red_stub_pct < 0.2 {
+                        0.0
+                    } else {
+                        red_stub_pct
+                    }),
                 );
             }
             HudBarRole::InternalCondFill => {
@@ -4866,7 +4871,8 @@ fn update_driving_hud_images_and_radar(
             }
             HudImageRole::MphCaptionSprite => {
                 if let Some(h) = &art.mph_caption
-                    && !snap.skidding
+                    && !(snap.skidding
+                        && hud_opts.as_deref().is_some_and(|h| h.show_helper_banners))
                 {
                     set_image_handle(&mut img_node, h);
                     set_display(&mut node, Display::Flex);
@@ -5177,6 +5183,10 @@ fn update_driving_hud_images_and_radar(
             let half_pct = if blip.targeted { 2.8 } else { 1.6 };
             set_width(&mut node, Val::Px(sz_px));
             set_height(&mut node, Val::Px(sz_px));
+            let edge = UiRect::all(Val::Px(if blip.targeted { 1.5 } else { 0.0 }));
+            if node.border != edge {
+                node.border = edge;
+            }
             set_left(&mut node, quantise_pct(50.0 + px - half_pct));
             set_top(&mut node, quantise_pct(50.0 + py - half_pct));
             bg.set_if_neq(blip_color(blip.kind));
@@ -5803,8 +5813,8 @@ mod tests {
             "Wave 33A: expected >= 7 HudCockpitDuplicate 2D HUD panels (radar/weapons/internal/tach/speed/threats/cond), got {dup_count}"
         );
 
-        // Wave 76: OnFoot hides the 4 vehicle-only gauges (internal/tach/speed/threats)
-        // while keeping radar, .45 weapon readout, and personal health bar visible.
+        // Wave 76: OnFoot hides the 5 vehicle-only gauges (internal/tach/speed/threats/life bar)
+        // while keeping radar and .45 weapon readout visible.
         {
             let mut hud = app.world_mut().resource_mut::<HudState>();
             hud.cam_mode = CameraMode::Chase;
@@ -5828,13 +5838,13 @@ mod tests {
                 assert_eq!(
                     node.display,
                     Display::Flex,
-                    "Wave 76: radar/weapon/health bar must remain visible while OnFoot"
+                    "Wave 76: radar and weapon must remain visible while OnFoot"
                 );
                 ped_visible += 1;
             }
         }
-        assert_eq!(veh_hidden, 4);
-        assert!(ped_visible >= 4);
+        assert_eq!(veh_hidden, 5);
+        assert!(ped_visible >= 3);
     }
 
     #[test]

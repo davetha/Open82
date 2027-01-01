@@ -166,3 +166,17 @@ fn the_bomb_holder_keeps_one_victim_for_five_seconds() {
     }
     assert_eq!(target(&sim), second);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn every_bunker_can_be_targeted() {
+    for (level, count) in [("t14", 42), ("t24", 0)] {
+        let sim = crate::tests::load_test_session_mode(level, GameMode::KillFest, true).unwrap();
+        let rt = sim.mission_runtime.as_ref().unwrap();
+        let guns: Vec<_> = rt.targetable_bunkers().map(|v| v.id).collect();
+        for id in sim.world.bunker_colliders.keys() {
+            assert!(guns.contains(id), "{level}: bunker {id:#x} has no handle");
+        }
+        assert!(guns.len() >= count);
+    }
+}

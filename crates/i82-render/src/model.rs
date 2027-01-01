@@ -197,6 +197,28 @@ pub fn find_vpit_handle(model: &SbxModel) -> Option<usize> {
         .position(|n| n.name.to_ascii_lowercase().starts_with("h_vpithandle"))
 }
 
+/// The driver's eye in cvpitdef.sbx, before the car scales it.
+const COCKPIT_EYE: Vec3 = Vec3::new(0.593_208, 1.823_865, 0.406_08);
+
+/// Places the cockpit so its eye is at the car's `H_POV`. The handle does that by itself on most
+/// cars, but the two small 800cc cars never had theirs set and three others are 6-8 cm off.
+fn cockpit_transform(body: &SbxModel) -> Transform {
+    let mut tf = find_vpit_handle(body)
+        .map(|i| safe_transform_from_mat4(body.world_transform(i)))
+        .unwrap_or_default();
+    let Some(pov) = body
+        .find_node("H_POV")
+        .map(|i| body.world_transform(i).w_axis.truncate())
+    else {
+        return tf;
+    };
+    if tf.transform_point(COCKPIT_EYE).distance(pov) > 0.15 {
+        tf.scale = Vec3::splat(pov.x / COCKPIT_EYE.x);
+    }
+    tf.translation += pov - tf.transform_point(COCKPIT_EYE);
+    tf
+}
+
 /// Pure CPU compositor for `cvpitdef.sbx` `G_weapons` (128x128 `zsoctwea.bmp` base).
 /// Blits weapon icons (`wpnicon1/2.bmp` 64x16 cells), selected cyan lamp, green ammo bars,
 /// and special icons (`shldicon.bmp` 64x24 cells) into exact retail texel rectangles.
@@ -4335,9 +4357,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
         && let Ok(vpit_bytes) = resolve_sbx_bytes(vpit_geom, vfs)
         && let Ok(vpit_model) = SbxModel::parse(&vpit_bytes)
     {
-        let vpit_tf = find_vpit_handle(&body_model)
-            .map(|i| safe_transform_from_mat4(body_model.world_transform(i)))
-            .unwrap_or_default();
+        let vpit_tf = cockpit_transform(&body_model);
         if let Ok(vpit_ent) = spawn_sbx_model(
             commands,
             Some(car_root),
@@ -4449,6 +4469,9 @@ pub fn spawn_vehicle_with_cockpit_opt(
             })
             .collect();
         let mut used = vec![false; dummies.len()];
+        let eye_height = body_model
+            .find_node("H_POV")
+            .map_or(f32::INFINITY, |i| body_model.world_transform(i).w_axis.y);
 
         for (slot_index, (mount, wname)) in active_weapons.iter().enumerate() {
             let Some(wdf) = find_weapon_def(wname, vfs) else {
@@ -4550,12 +4573,17 @@ pub fn spawn_vehicle_with_cockpit_opt(
                     meshes,
                     materials,
                     images,
-                ) && is_turret
-                {
-                    commands.entity(went).insert(VehicleWeaponTurret {
-                        slot_index,
-                        base_rotation: tf.rotation,
-                    });
+                ) {
+                    if is_turret {
+                        commands.entity(went).insert(VehicleWeaponTurret {
+                            slot_index,
+                            base_rotation: tf.rotation,
+                        });
+                    }
+                    // A roof gun would hang in the windscreen, so it goes with the body.
+                    if tf.translation.y > eye_height {
+                        commands.entity(went).insert(VehicleExteriorBody);
+                    }
                 }
             }
         }
@@ -5691,6 +5719,32 @@ mod tests {
             !vpit_kept.is_empty(),
             "csx420xn.sbx should render Hood under H_POV in ModelLod::VpitHood"
         );
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave251_cockpit_eye_sits_at_the_drivers_eye() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let vfs = LocalDirProvider::open(&dir).unwrap();
+        // Small Lansell and Stein (no handle), Clydesdale and Palomino (a few cm off), Viper (fine).
+        for (name, scale) in [
+            ("celansel", 0.55),
+            ("cestein", 0.55),
+            ("cfdclydn", 1.0),
+            ("cfpalmnn", 0.6),
+            ("clperrig", 0.53),
+        ] {
+            let cdf = vfs.read_bytes(&format!("{name}.cdf")).unwrap();
+            let cdf =
+                i82_formats::ascii::parse_cdf(&i82_formats::ascii::decode_i82_text(&cdf)).unwrap();
+            let body = resolve_sbx_bytes(&cdf.entity.geometry_files[0], &vfs).unwrap();
+            let body = SbxModel::parse(&body).unwrap();
+            let pov = body.world_transform(body.find_node("H_POV").unwrap());
+            let tf = cockpit_transform(&body);
+            let eye = tf.transform_point(COCKPIT_EYE);
+            assert!(eye.distance(pov.w_axis.truncate()) < 1e-3, "{name}: {eye}");
+            assert!((tf.scale.x - scale).abs() < 0.001, "{name}: {}", tf.scale);
+        }
     }
 
     #[test]

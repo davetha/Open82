@@ -525,6 +525,39 @@ impl MrmTerrain {
         self.sample(world_x, world_z).map(|s| s.height)
     }
 
+    /// World XZ corners `[min_x, min_z, max_x, max_z]` of the tiles with a vertex below `level`,
+    /// joined along X. The original draws water on these only (0x100e4f20, 0x100e4529).
+    pub fn wet_strips(&self, level: f32) -> Vec<[f32; 4]> {
+        let wet = |tx, tz| {
+            self.tile_at(tx, tz).is_some_and(|tile| {
+                tile.heights
+                    .iter()
+                    .any(|&h| f32::from(h) * HEIGHT_SCALE < level)
+            })
+        };
+        let (x0, z0) = (self.bounds.x0 as f32, self.bounds.z0 as f32);
+        let mut strips = Vec::new();
+        for tz in 0..GRID_TILES {
+            let mut tx = 0;
+            while tx < GRID_TILES {
+                let start = tx;
+                while tx < GRID_TILES && wet(tx, tz) {
+                    tx += 1;
+                }
+                if tx > start {
+                    strips.push([
+                        x0 + start as f32 * TILE_SIZE,
+                        z0 + tz as f32 * TILE_SIZE,
+                        x0 + tx as f32 * TILE_SIZE,
+                        z0 + (tz + 1) as f32 * TILE_SIZE,
+                    ]);
+                }
+                tx += 1;
+            }
+        }
+        strips
+    }
+
     /// World XZ corners `[min_x, min_z, max_x, max_z]` of every terrain block that has
     /// ground below `level`, i.e. where a water plane at `level` can be seen.
     pub fn blocks_below(&self, level: f32) -> Vec<[f32; 4]> {
@@ -682,6 +715,16 @@ mod tests {
         assert!((s0.height - 10.0).abs() < 1e-4, "got {}", s0.height);
         assert!(s0.normal[1] > 0.0);
         assert_eq!(s0.surface_index, 2);
+
+        // Every tile of this map is low; raised ones interrupt the strip of their row.
+        assert_eq!(terrain.wet_strips(0.0), Vec::<[f32; 4]>::new());
+        for tx in [3, 4] {
+            terrain.tiles[tx].heights = vec![50; 9];
+        }
+        let strips = terrain.wet_strips(0.5);
+        assert_eq!(strips.len(), GRID_TILES + 1);
+        assert_eq!(strips[0], [0.0, 0.0, 96.0, 32.0]);
+        assert_eq!(strips[1], [160.0, 0.0, 4096.0, 32.0]);
 
         tile.diagonal_mask = 1;
         tiles[0] = tile;

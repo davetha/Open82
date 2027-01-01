@@ -161,8 +161,9 @@ fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize) -> Mesh {
         for s in 0..=sectors {
             let u_frac = s as f32 / sectors as f32;
             let theta = u_frac * TAU;
-            let x = ring_r * theta.cos();
-            let z = ring_r * theta.sin();
+            // 0x100a9c27: x is the sine and z the cosine. The other way round mirrors the sky.
+            let x = ring_r * theta.sin();
+            let z = ring_r * theta.cos();
             positions.push([x, y, z]);
             normals.push([-x / radius, -y / radius, -z / radius]);
             // Exact DLL 0x100a9990: v = 1 - sin(elevation)
@@ -178,7 +179,7 @@ fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize) -> Mesh {
             let i10 = i00 + 1;
             let i01 = (r + 1) * stride + s;
             let i11 = i01 + 1;
-            indices.extend_from_slice(&[i00, i10, i01, i10, i11, i01]);
+            indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
         }
     }
 
@@ -209,9 +210,9 @@ fn build_horizon_ring_mesh(
         let theta = u_frac * TAU;
         let cos_t = theta.cos();
         let sin_t = theta.sin();
-        let x = radius * cos_t;
-        let z = radius * sin_t;
-        let n = [-cos_t, 0.0, -sin_t];
+        let x = radius * sin_t;
+        let z = radius * cos_t;
+        let n = [-sin_t, 0.0, -cos_t];
 
         positions.push([x, bottom_y, z]);
         normals.push(n);
@@ -227,7 +228,7 @@ fn build_horizon_ring_mesh(
         let t0 = b0 + 1;
         let b1 = b0 + 2;
         let t1 = b0 + 3;
-        indices.extend_from_slice(&[b0, b1, t0, b1, t1, t0]);
+        indices.extend_from_slice(&[b0, t0, b1, b1, t0, t1]);
     }
 
     Mesh::new(
@@ -411,7 +412,7 @@ pub(crate) fn arena_environment(
     let radiance = |dir: Vec3| {
         // Match the four wraps and elevation mapping of the retail dome and
         // ring. Alpha-hole pixels in the panorama expose the dome behind it.
-        let u = dir.z.atan2(dir.x) * (4.0 / TAU);
+        let u = dir.x.atan2(dir.z) * (4.0 / TAU);
         let dome = sky
             .as_ref()
             .map_or(fog, |image| sample_image(image, u, 1.0 - dir.y.max(0.0)).0);

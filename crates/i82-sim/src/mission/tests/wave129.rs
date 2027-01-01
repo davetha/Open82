@@ -144,6 +144,12 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                     loadout.clear();
                 }
             }
+            // Nor may it throw the falling player on with its body.
+            "t25" if (201..=345).contains(&t) => {
+                for car in &mut sim.vehicles[1..] {
+                    car.velocity = Vec3::ZERO;
+                }
+            }
             "t21" if (120..=601).contains(&t) => {
                 let pos = rt.path_anchor(9).unwrap();
                 let v = &mut sim.vehicles[0];

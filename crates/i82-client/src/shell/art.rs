@@ -51,8 +51,16 @@ impl ShellArtCache {
             return Some(h.clone());
         }
         if let Ok(bytes) = vfs.read_bytes(&key)
-            && let Ok(dec) = decode_texture_by_ext(&key, &bytes)
+            && let Ok(mut dec) = decode_texture_by_ext(&key, &bytes)
         {
+            // Both see-through pinks of the menu art, as the server clears them for browsers.
+            if key.ends_with(".rim") {
+                for [r, g, b, a] in dec.rgba8.as_chunks_mut::<4>().0 {
+                    if *r >= 244 && *b >= 244 && (*g <= 12 || (122..=138).contains(g)) {
+                        *a = 0;
+                    }
+                }
+            }
             let h = insert_rgba_image(images, dec.width, dec.height, dec.rgba8);
             self.handles.insert(key, h.clone());
             return Some(h);

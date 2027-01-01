@@ -4783,7 +4783,9 @@ pub fn step_simulation_system(
                     keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
                 cmd.pedestrian.sprint =
                     keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-                cmd.pedestrian.jump = keys.just_pressed(KeyCode::Space);
+                // Space fires, so our own extra jump only uses it when fire sits on another key.
+                cmd.pedestrian.jump = keys.just_pressed(KeyCode::KeyJ)
+                    || (kb.fire != KeyCode::Space && keys.just_pressed(KeyCode::Space));
                 cmd.pedestrian.roll_left = keys.just_pressed(KeyCode::KeyQ)
                     || keys.just_pressed(kb.ped_roll_left)
                     || act("roll_left")
@@ -10125,6 +10127,19 @@ pub fn animate_pedestrian_rig_system(
         if rig.peer_id.is_none() && !on_foot {
             continue;
         }
+        // Standing, a shot is clip 23 for the whole body; the idle loop swings its arms about.
+        // Running, clip 26 moves only the gun arm and the legs keep going.
+        let shot_clip = rig.recoil.and_then(|elapsed| match rig.clip {
+            15 => Some((ped_anim_code_to_clip(5), elapsed)),
+            6 if anim.handgun_joint => Some((26, elapsed)),
+            _ => None,
+        });
+        if let Some((shot_clip, elapsed)) = shot_clip
+            && let Some(clip) = anim.clips.get(shot_clip)
+        {
+            *tf = sample_sbx_clip_clamped(clip, elapsed / HANDGUN_INTERVAL, base);
+            continue;
+        }
         let Some(clip) = anim.clips.get(rig.clip) else {
             continue;
         };
@@ -10140,13 +10155,8 @@ pub fn animate_pedestrian_rig_system(
                 _ => sample_sbx_clip(clip, rig.phase, base),
             }
         };
-        // Apply only the recoil delta, preserving the moving arm's pose.
-        // 26 is the forward shot in the second (running) aim set.
-        let fire_clip = if rig.clip == 6 {
-            26
-        } else {
-            ped_anim_code_to_clip(5)
-        };
+        // Walking backwards, rolling and jumping: only the recoil, on top of the moving arm.
+        let fire_clip = ped_anim_code_to_clip(5);
         if anim.handgun_joint
             && let Some(elapsed) = rig.recoil
             && let Some(fire) = anim.clips.get(fire_clip)
