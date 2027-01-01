@@ -245,7 +245,10 @@ fn a_bot_walks_back_to_its_car_once_that_stands_on_its_wheels() {
 fn a_bot_climbs_out_of_an_overturned_car_and_counts_as_a_kill_on_foot() {
     let (mut sim, vi) = bot_on_its_roof();
     let (me, bot) = (sim.vehicles[0].id, sim.vehicles[vi].id);
-    // Nothing to drive: the player sits in the only other car.
+    // Nothing to drive: both cars are broken.
+    for car in &mut sim.vehicles {
+        car.internal_damage.transmission = 1.;
+    }
     sim.step(FIXED_DT, &PlayerCommand::default());
     sim.step(FIXED_DT, &PlayerCommand::default());
     assert!(!sim.vehicles[vi].occupied);

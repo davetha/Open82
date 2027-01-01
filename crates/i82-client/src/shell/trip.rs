@@ -5,7 +5,7 @@ use i82_sim::catalog::{TRIP_MISSIONS, WeaponCatalogEntry};
 use i82_vfs::VfsProvider;
 
 use crate::shell::garage::{GarageEditorState, weapons_with_lost};
-use crate::shell::state::{ShellCatalogRes, ShellScreen, ShellState};
+use crate::shell::state::{ShellCatalogRes, ShellScreen, ShellState, TripSaveSlot};
 
 /// The car the next mission starts with.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -38,14 +38,47 @@ impl ShellState {
     /// The car for this mission. The first one names its own (`usercar.vdf`).
     pub fn trip_launch_car(&self, level: &str) -> Option<&TripCar> {
         place(level).filter(|&i| i > 0)?;
-        self.trip_car.as_ref()
+        match self.trip_checkpoint(level) {
+            Some(then) => then.car.as_ref(),
+            None => self.trip_car.as_ref(),
+        }
+    }
+
+    /// Whether the mission is driven in the car of today, which the garage can change.
+    pub fn drives_trip_car(&self, level: &str) -> bool {
+        place(level).is_some_and(|i| i > 0) && self.trip_checkpoint(level).is_none()
+    }
+
+    /// What the player had when a mission before the present one was first reached. The original
+    /// saves it after every success and replays from it (shell `0x10008500`).
+    pub fn trip_checkpoint(&self, level: &str) -> Option<&TripSaveSlot> {
+        let mission = place(level)?;
+        place(&self.trip_place()).filter(|&now| mission < now)?;
+        self.trip_checkpoints
+            .iter()
+            .find(|c| place(&c.mission) == Some(mission))
+    }
+
+    /// Remembers cash and car for the mission that was just reached.
+    pub fn keep_trip_checkpoint(&mut self) {
+        let mission = self.trip_place();
+        self.trip_checkpoints
+            .retain(|c| !c.mission.eq_ignore_ascii_case(&mission));
+        self.trip_checkpoints.push(TripSaveSlot {
+            mission,
+            completed: self.completed_missions.clone(),
+            cash: self.trip_cash,
+            car: self.trip_car.clone(),
+        });
     }
 
     /// Cash to start this mission with. The trip itself begins with none.
     pub fn trip_launch_cash(&self, level: &str) -> u32 {
         match place(level) {
             Some(0) | None => 0,
-            Some(_) => self.trip_cash,
+            Some(_) => self
+                .trip_checkpoint(level)
+                .map_or(self.trip_cash, |then| then.cash),
         }
     }
 
@@ -318,6 +351,34 @@ mod tests {
         shell.garage.placements.clear();
         shell.close_trip_garage(&catalog, false);
         assert_eq!((shell.trip_cash, &shell.trip_car), (200, &bought));
+    }
+
+    #[test]
+    fn wave281_an_earlier_mission_is_replayed_with_the_car_of_that_time() {
+        let (mut shell, _) = shell_with(300, "t04");
+        let car = |name: &str| {
+            Some(TripCar {
+                vdf: name.into(),
+                text: String::new(),
+            })
+        };
+        shell.trip_car = car("old.vdf");
+        shell.keep_trip_checkpoint();
+        // Still the present mission: what the garage did since counts.
+        shell.trip_cash = 250;
+        assert_eq!(shell.trip_launch_cash("t04"), 250);
+
+        shell.last_trip_mission = Some("t05".into());
+        (shell.trip_cash, shell.trip_car) = (9000, car("new.vdf"));
+        shell.keep_trip_checkpoint();
+        assert_eq!(shell.trip_launch_cash("t04"), 300);
+        assert_eq!(shell.trip_launch_car("t04").unwrap().vdf, "old.vdf");
+        assert_eq!(shell.trip_launch_cash("t05"), 9000);
+        assert_eq!(shell.trip_launch_car("t05").unwrap().vdf, "new.vdf");
+        assert!(shell.drives_trip_car("t05") && !shell.drives_trip_car("t04"));
+        assert!(!shell.drives_trip_car("t01") && !shell.drives_trip_car("m10"));
+        // Nothing was kept for this one.
+        assert_eq!(shell.trip_launch_cash("t03"), 9000);
     }
 
     #[test]

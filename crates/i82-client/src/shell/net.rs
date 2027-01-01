@@ -130,6 +130,8 @@ pub struct ShellNetClient {
     pub last_rtt_ms: u32,
     pub rtt_ping_accum: f32,
     pub state_send_accum: f32,
+    /// The level of this room is loaded. Before that the running game is an older one.
+    pub in_match: bool,
     pub ping_accum: f32,
     pub last_sent_custom_vdf: Option<String>,
     pub last_sent_vdf_peer_count: usize,
@@ -189,6 +191,7 @@ impl ShellNetClient {
             last_rtt_ms: 0,
             rtt_ping_accum: 0.0,
             state_send_accum: 0.0,
+            in_match: false,
             ping_accum: 0.0,
             last_sent_custom_vdf: None,
             last_sent_vdf_peer_count: 0,

@@ -227,13 +227,15 @@ fn wave64_on_foot_starts_drivetrain_and_evade_audit() {
     step_vehicle(&mut running, VehicleInput::default(), &sim.world, FIXED_DT);
     assert_eq!((other.gear, other.rpm), (running.gear, running.rpm));
     assert!(!MissionRuntime::drivable(&other));
-    other.occupied = false;
+    // Neither the driver nor the roof rules a car out (0x10011080).
     other.reset_at(car.position, Quat::from_rotation_z(std::f32::consts::PI));
-    assert!(other.overturned && !MissionRuntime::usable(&other));
+    assert!(other.overturned && other.occupied && MissionRuntime::usable(&other));
     other.flip_upright();
+    other.velocity = Vec3::ZERO;
     assert!(other.up().y > 0.99 && !other.overturned && MissionRuntime::usable(&other));
-    other.carjack_allowed = false;
+    other.velocity = Vec3::X * 2.1;
     assert!(!MissionRuntime::usable(&other));
+    other.velocity = Vec3::ZERO;
     let goal = car.position + Vec3::Z * 20.;
     other.position = car.position + Vec3::X * 5.;
     let offset = ai::evade_goal(car, goal, &other) - goal;

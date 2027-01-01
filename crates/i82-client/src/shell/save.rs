@@ -92,6 +92,7 @@ pub fn merge(own: &mut ShellPersistedSettings, file: ShellPersistedSettings) {
     own.trip_save_slots = file.trip_save_slots;
     own.trip_cash = file.trip_cash;
     own.trip_car = file.trip_car;
+    own.trip_checkpoints = file.trip_checkpoints;
 }
 
 #[cfg(test)]

@@ -142,6 +142,12 @@ fn wave66_t11_replacement_walk_from_front() {
         Quat::IDENTITY,
     );
     rt.globals[19] = 1;
+    // Nobody else's car stands nearer.
+    for (i, car) in sim.vehicles.iter_mut().enumerate() {
+        if i != new && car.position.distance(start) < 15. {
+            car.position.x += 60.;
+        }
+    }
     let mut walked = false;
     for _ in 0..240 {
         sim.step(FIXED_DT, &PlayerCommand::default());

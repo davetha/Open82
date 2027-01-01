@@ -2121,7 +2121,10 @@ fn render_trip_screen(
         ));
         commands.spawn((
             ChildOf(meta),
-            Text::new(desc),
+            Text::new(match shell.trip_checkpoint(code) {
+                Some(then) => format!("{desc} (replay: your car of then, ${})", then.cash),
+                None => desc.to_string(),
+            }),
             TextFont {
                 font_size: FontSize::Px(9.0),
                 ..default()
@@ -7200,9 +7203,9 @@ fn render_match_result_screen(
             commands.spawn((
                 ChildOf(card),
                 Text::new(if *succeeded {
-                    format!("MISSION ACCOMPLISHED  -  {}", level_title(level))
+                    format!("MISSION SUCCESSFUL!  -  {}", level_title(level))
                 } else {
-                    format!("MISSION FAILED  -  {}", level_title(level))
+                    format!("MISSION FAILED!  -  {}", level_title(level))
                 }),
                 TextFont {
                     font_size: FontSize::Px(20.0),
@@ -7253,7 +7256,13 @@ fn render_match_result_screen(
                     },
                 ))
                 .id();
-            if pay.is_some() && next_level.is_some() {
+            // The failed page has it too, from the second mission on (shell 0x100140ee).
+            let trip_car = if *succeeded {
+                pay.is_some() && next_level.is_some()
+            } else {
+                shell.drives_trip_car(level)
+            };
+            if trip_car {
                 spawn_push_btn(
                     commands,
                     btns,
@@ -7294,6 +7303,19 @@ fn render_match_result_screen(
                 ShellAction::RestartCurrent,
                 chrome,
             );
+            if i82_sim::catalog::TRIP_MISSIONS
+                .iter()
+                .any(|m| m.0.eq_ignore_ascii_case(level))
+            {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    if *succeeded { "Save Trip" } else { "Load Trip" },
+                    "TRIP",
+                    ShellAction::Nav(ShellScreen::Trip),
+                    chrome,
+                );
+            }
             spawn_push_btn(
                 commands,
                 btns,

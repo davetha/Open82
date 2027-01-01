@@ -288,6 +288,7 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     state.trip_skill = saved.trip_skill.unwrap_or(1).min(2);
     state.trip_cash = saved.trip_cash;
     state.trip_car = saved.trip_car;
+    state.trip_checkpoints = saved.trip_checkpoints;
     for (own, slot) in state.trip_save_slots.iter_mut().zip(saved.trip_save_slots) {
         *own = slot;
     }
@@ -427,6 +428,7 @@ fn persist_shell_settings(
         trip_save_slots: shell.trip_save_slots.to_vec(),
         trip_cash: shell.trip_cash,
         trip_car: shell.trip_car.clone(),
+        trip_checkpoints: shell.trip_checkpoints.clone(),
         lobby: Some(state::LobbyChoices::of(shell)),
         custom_vdf: if let Some(trip) = &shell.trip_garage {
             trip.free_text.clone()
@@ -1267,6 +1269,7 @@ fn shell_button_system(
                 shell.last_trip_mission = Some("t01".into());
                 shell.trip_cash = 0;
                 shell.trip_car = None;
+                shell.trip_checkpoints.clear();
                 queue_arena_launch(
                     shell,
                     &mut pending,
@@ -3236,6 +3239,7 @@ fn shell_net_and_art_poll_system(
                 .set_trip_cash(sh.trip_launch_cash(&sh.active_level));
         }
         if let Some(pid) = net.local_peer_id {
+            net.in_match = true;
             sim.session.set_local_peer_id(Some(pid));
             sim.session.set_local_driver_name(&sh.player_name);
             sim.mp_status = format!("MP: {}", net.current_room_name);
@@ -3298,11 +3302,15 @@ fn shell_net_and_art_poll_system(
             }
             sh.last_trip_mission =
                 trip_place_after(sh.last_trip_mission.as_deref(), &sh.active_level);
+            if pay.is_some() {
+                sh.keep_trip_checkpoint();
+            }
             let mut saved = ShellPersistedSettings::load(sh.game_dir.as_ref()).unwrap_or_default();
             saved.completed_missions = sh.completed_missions.clone();
             saved.last_trip_mission = sh.last_trip_mission.clone();
             saved.trip_cash = sh.trip_cash;
             saved.trip_car = sh.trip_car.clone();
+            saved.trip_checkpoints = sh.trip_checkpoints.clone();
             if let Err(err) = saved.save(sh.game_dir.as_ref()) {
                 sh.status_message = Some(err);
             }
@@ -3400,6 +3408,9 @@ fn shell_net_and_art_poll_system(
     }
 
     if net.ws_connected
+        && net.in_match
+        && pending.next_level.is_none()
+        && shell.as_ref().is_none_or(|sh| sh.loading_level.is_none())
         && let Some(sim) = active_sim.as_deref()
         && let Some((pidx, player)) = sim
             .session
@@ -3559,6 +3570,7 @@ fn handle_ws_packet(
                 .unwrap_or_default();
 
             net.local_peer_id = Some(pid);
+            net.in_match = false;
             // A line that drops must not be a free repair.
             net.wounds = net
                 .rejoin

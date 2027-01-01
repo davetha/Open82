@@ -80,7 +80,7 @@ impl SimSession {
     }
 
     /// The walker `by` gets the body of `car`, whose driver keeps the one left behind.
-    fn trade_cars(&mut self, by: u32, car: u32) -> bool {
+    pub(crate) fn trade_cars(&mut self, by: u32, car: u32) -> bool {
         let (Some(own), Some(vi)) = (self.car_index(by), self.car_index(car)) else {
             return false;
         };

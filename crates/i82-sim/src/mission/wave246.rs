@@ -184,3 +184,43 @@ fn wave246_guests_see_negative_totals() {
     sim.apply_net_counts(1, 0, 0);
     assert_eq!(net(&sim), (0, 0));
 }
+
+/// 0x10009f30 takes the nearest car whoever sits in it, and 0x10099e94 throws them out.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave281_a_driver_on_foot_takes_an_occupied_car() {
+    for players_car in [true, false] {
+        let Some(mut sim) = arena(GameMode::KillFest) else {
+            return;
+        };
+        let all = bots(&sim);
+        let (thief, other) = (all[0], all[1]);
+        let victim = if players_car { 0 } else { other };
+        for &i in &all[2..] {
+            sim.vehicles[i].position += Vec3::X * 400.;
+        }
+        let at = sim.vehicles[0].position;
+        let far = at + Vec3::new(0., 300., 0.);
+        sim.vehicles[if players_car { other } else { 0 }].position = far;
+        sim.vehicles[victim].position = at;
+        sim.vehicles[victim].velocity = Vec3::ZERO;
+        let (thief_id, victim_id) = (sim.vehicles[thief].id, sim.vehicles[victim].id);
+        let wanted = sim.vehicles[victim].spec.vdf_file.clone();
+        sim.throw_out_driver(thief);
+        sim.vehicles[thief].destroyed = true;
+        let car = &sim.vehicles[victim];
+        let ped = &mut sim.bots_on_foot[0].ped;
+        ped.position = car.position + car.rotation * car.spec.ped_door_local;
+        (ped.grounded, ped.roll_timer) = (true, 0.);
+        sim.step_bots_on_foot(&[], FIXED_DT);
+
+        let taken = sim.vehicles.iter().find(|v| v.id == thief_id).unwrap();
+        assert!(taken.occupied && !taken.destroyed);
+        assert_eq!(taken.spec.vdf_file, wanted);
+        let left = sim.vehicles.iter().find(|v| v.id == victim_id).unwrap();
+        assert!(!left.occupied && left.destroyed);
+        assert_eq!(sim.player_control == ControlMode::OnFoot, players_car);
+        let walks = sim.bots_on_foot.iter().any(|b| b.id == victim_id);
+        assert_eq!(walks, !players_car);
+    }
+}

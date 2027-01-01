@@ -875,12 +875,10 @@ impl MissionRuntime {
         v.is_active() && Self::script_drivable(v) && v.has_forward_drive()
     }
 
+    /// Cars a driver on foot goes for. Somebody at the wheel, a locked door or lying on the roof
+    /// does not rule a car out (0x10011080).
     pub(crate) fn usable(v: &VehicleState) -> bool {
-        Self::drivable(v)
-            && !v.occupied
-            && v.carjack_allowed
-            && !v.overturned
-            && v.speed_mps.abs() <= 2.
+        Self::drivable(v) && v.velocity.length_squared() <= 4.
     }
 
     // The occupied chassis follows the driver (+0x194). On exit the
@@ -1020,11 +1018,7 @@ impl MissionRuntime {
                 }
                 return;
             };
-            *view.pedestrian = ped;
-            *view.control = ControlMode::OnFoot;
-            car.is_player = false;
-            car.cheat_invincible = false;
-            self.release_user(car);
+            self.user_on_foot(car, ped, view.pedestrian, view.control);
         }
         if !self.unseat_driver(car, view.world, false)
             && let Some(driver) = car
@@ -1038,11 +1032,37 @@ impl MissionRuntime {
         }
     }
 
+    /// Whoever sits in the car lands beside it (0x10099e94). False if there is no room.
+    fn throw_out(&mut self, i: usize, view: &mut MissionWorldView<'_>) -> bool {
+        let car = &mut view.vehicles[i];
+        if car.occupied && car.is_player {
+            let Some(ped) = view.pedestrian.dismount(car, view.world, true) else {
+                return false;
+            };
+            self.user_on_foot(car, ped, view.pedestrian, view.control);
+        }
+        self.unseat_driver(car, view.world, true)
+    }
+
+    fn user_on_foot(
+        &mut self,
+        car: &mut VehicleState,
+        ped: PedestrianState,
+        pedestrian: &mut PedestrianState,
+        control: &mut ControlMode,
+    ) {
+        *pedestrian = ped;
+        *control = ControlMode::OnFoot;
+        car.is_player = false;
+        car.cheat_invincible = false;
+        self.release_user(car);
+    }
+
     fn enter_vehicle(&mut self, id: i32, target: i32, view: &mut MissionWorldView<'_>) -> bool {
         let Some(i) = self.vehicle_index(target, view) else {
             return false;
         };
-        let Some(name) = self.actor_name(id) else {
+        let Some(name) = self.actor_name(id).map(str::to_owned) else {
             return false;
         };
         let user = name.eq_ignore_ascii_case("user");
@@ -1053,10 +1073,9 @@ impl MissionRuntime {
         } else {
             return false;
         };
-        let car = &mut view.vehicles[i];
+        let car = &view.vehicles[i];
         // 0x1001179d is a strict 4.5 m 3D gate before the interaction call.
-        if car.occupied
-            || !Self::drivable(car)
+        if !Self::drivable(car)
             || !car.carjack_allowed
             || ped.position.distance_squared(car.position) >= 20.25
             || !ped.scripted_entry(car, view.world)
@@ -1064,15 +1083,20 @@ impl MissionRuntime {
             return false;
         }
         if car.up().y < 0. {
-            ped.push_car(car);
+            ped.push_car(&mut view.vehicles[i]);
             return false;
         }
+        let scripted = ped.script_controlled;
+        if !self.throw_out(i, view) {
+            return false;
+        }
+        let car = &mut view.vehicles[i];
         if user {
             self.board_user(car);
             *view.control = ControlMode::InVehicle(car.id);
         } else {
-            car.seat_driver(false, Some(name.to_owned()));
-            if ped.script_controlled {
+            car.seat_driver(false, Some(name));
+            if scripted {
                 self.controlled_drivers.insert(id);
             }
             if let Some(team) = self.driver_teams.remove(&id) {
@@ -1355,13 +1379,11 @@ impl MissionRuntime {
         delay: i32,
         succeeded: bool,
         quip: Option<String>,
+        reason: Option<String>,
         actions: &mut Vec<MissionAction>,
     ) {
-        let mut text = self.result_labels[usize::from(succeeded)].clone();
-        if let Some(q) = &quip {
-            text.push_str(" — ");
-            text.push_str(q);
-        }
+        // failAllObj shows its sentence alone (0x1000c131), the others the plain verdict.
+        let text = reason.unwrap_or_else(|| self.result_labels[usize::from(succeeded)].clone());
         actions.push(MissionAction::MissionAnnounced(text));
         // 0x100f0136 guards the host verdict, not the script dispatcher.
         // A later announcement still runs its UI and objective side effects.
@@ -3021,26 +3043,27 @@ impl MissionRuntime {
                 while let Some(&idx) = self.active_objectives.first() {
                     self.finish_objective(idx, actions);
                 }
-                self.announce(view.sim_time, delay, true, None, actions);
+                self.announce(view.sim_time, delay, true, None, None, actions);
             }
             "fail" | "failAll" | "failAllObj" => {
                 // failAllObj(delay, row) copies row's second string, even
                 // for rows with a nonempty description (0x1000c0b0..0x1000c131).
-                let quip = if name == "failAllObj" && !self.failure_text.is_empty() {
-                    usize::try_from(arg_val(1))
-                        .ok()
-                        .and_then(|row| row.checked_sub(1))
-                        .and_then(|row| self.failure_text.get(row))
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                } else {
-                    self.objectives.failure_quip.clone()
+                let reason = usize::try_from(arg_val(1))
+                    .ok()
+                    .filter(|_| name == "failAllObj")
+                    .and_then(|row| row.checked_sub(1))
+                    .and_then(|row| self.failure_text.get(row))
+                    .filter(|s| !s.is_empty())
+                    .cloned();
+                let quip = match name.as_str() {
+                    "failAllObj" if !self.failure_text.is_empty() => reason.clone(),
+                    _ => self.objectives.failure_quip.clone(),
                 };
                 let delay = if name == "fail" { 0 } else { arg_val(0) };
                 self.active_objectives.clear();
                 self.objective_owners.clear();
                 self.beacons.clear();
-                self.announce(view.sim_time, delay, false, quip, actions);
+                self.announce(view.sim_time, delay, false, quip, reason, actions);
             }
             "cb" => self.say(arg_val(0), 3, actions),
             "cbPrior" => self.say(arg_val(0), arg_val(1), actions),
@@ -4242,10 +4265,17 @@ mod tests {
                 }
                 assert_eq!((rt.is_succeeded(), rt.is_failed()), (success, !success));
                 assert!(rt.active_objectives.is_empty() && rt.active_beacon().is_none());
+                // A failure shows its own sentence alone (0x1000c131).
+                let shown = match quip {
+                    Some(sentence) if !success => sentence,
+                    _ if success => "Mission Successful",
+                    _ => "Mission Failed",
+                };
                 assert!(
                     events
                         .iter()
-                        .any(|e| matches!(e,SimEvent::FeedMessage(m) if m.starts_with(if success { "Mission Successful" } else { "Mission Failed" })))
+                        .any(|e| matches!(e,SimEvent::FeedMessage(m) if m.starts_with(shown))),
+                    "{level}"
                 );
                 if level == "t21" && !success {
                     assert!(
@@ -4593,6 +4623,11 @@ mod tests {
         sim.vehicles[old].destroyed = true;
         let new_car = actor(&sim, "BlownUpCar");
         let start = sim.mission_runtime.as_ref().unwrap().pedestrians[&2].position;
+        for car in &mut sim.vehicles {
+            if car.position.distance(start) < 15. {
+                car.position.x += 60.;
+            }
+        }
         sim.vehicles[new_car].position = start + Vec3::X * 10.;
         retail_thread(&mut sim, 6570, 6587, 4);
         tick(&mut sim, 1);

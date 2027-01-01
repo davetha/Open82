@@ -87,8 +87,14 @@ impl SimSession {
             }
             let car = self.nearest_usable_car(bots[i].id, bots[i].ped.position);
             if let Some(vi) = car {
-                if bots[i].ped.scripted_entry(&self.vehicles[vi], &self.world) {
-                    self.board_bot(bots[i].id, vi);
+                // Somebody who just landed beside a car gets up first.
+                let stands = bots[i].ped.grounded && bots[i].ped.roll_timer <= 0.;
+                if stands && bots[i].ped.scripted_entry(&self.vehicles[vi], &self.world) {
+                    if self.vehicles[vi].up().y < 0. {
+                        bots[i].ped.push_car(&mut self.vehicles[vi]);
+                    } else {
+                        self.board_bot(bots[i].id, vi);
+                    }
                     continue;
                 }
                 let goal = self.vehicles[vi].position;
@@ -122,6 +128,8 @@ impl SimSession {
                 });
             }
         }
+        // Drivers thrown out just now.
+        bots.append(&mut self.bots_on_foot);
         bots.retain(|b| {
             self.vehicles
                 .iter()
@@ -144,7 +152,7 @@ impl SimSession {
             .enumerate()
             .filter(|(_, v)| {
                 MissionRuntime::usable(v)
-                    && (!v.driver_lost || v.id == id)
+                    && (v.occupied || !v.driver_lost || v.id == id)
                     && !v.mission_hidden
                     && v.regen.is_none()
                     // A player on foot wants to come back to the car they parked.
@@ -265,7 +273,16 @@ impl SimSession {
             return;
         };
         let aggression = self.vehicles[own].bot_aggression;
-        if own != vi {
+        let evicted = self.vehicles[vi].occupied;
+        if evicted && vi == 0 {
+            if !self.exit_to_pedestrian(true) {
+                return;
+            }
+            self.interaction_delay = 0.5;
+        }
+        if evicted {
+            self.trade_cars(id, self.vehicles[vi].id);
+        } else if own != vi {
             self.swap_chassis(own, vi);
         }
         let car = &mut self.vehicles[own];

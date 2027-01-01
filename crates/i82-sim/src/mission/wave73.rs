@@ -628,3 +628,25 @@ pub(super) fn dual_gate_at(gate: Vec3) -> (crate::SimSession, Vec3, Vec3, Vec3, 
     });
     (sim, gate, right, forward, uphill)
 }
+
+/// 0x1001179d runs the same routine as the player's own key: whoever drives lands outside.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave281_a_mission_driver_pulls_the_player_out() {
+    use super::wave67::actor;
+    let Some(mut sim) = super::wave72::t17_takeover() else {
+        return;
+    };
+    let bronco = actor(&sim, "USER");
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    let guard = rt.object_id("Bronco1").unwrap();
+    let taken = rt.vehicle_handle(&sim.vehicles[bronco]).unwrap();
+    let ped = rt.pedestrians.get_mut(&guard).unwrap();
+    let car = &mut sim.vehicles[bronco];
+    car.velocity = Vec3::ZERO;
+    ped.position = car.position + car.rotation * car.spec.ped_door_local;
+    command(&mut sim, "enterVehicle", &[guard, taken]);
+    assert_eq!(sim.player_control, crate::ControlMode::OnFoot);
+    assert!(sim.vehicles[bronco].occupied && !sim.vehicles[bronco].is_player);
+    assert_eq!(actor(&sim, "Bronco1"), bronco);
+}
