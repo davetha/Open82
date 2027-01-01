@@ -29,6 +29,7 @@ pub struct I82AudioBank {
     pub lost_features_audio: bool,
     pub music_volume: f32,
     pub sfx_volume: f32,
+    pub speech_volume: f32,
     pub active_engine_wav: Option<String>,
     pub active_skid_wav: Option<String>,
     pub active_road_wav: Option<String>,
@@ -64,6 +65,7 @@ impl I82AudioBank {
             lost_features_audio: false,
             music_volume: 0.30,
             sfx_volume: 0.65,
+            speech_volume: 0.65,
             active_engine_wav: None,
             active_skid_wav: None,
             active_road_wav: None,
@@ -1936,7 +1938,7 @@ pub fn play_mission_voice(
         .and_then(|source| wav_seconds(&source.bytes))
         .unwrap_or(0.0);
     if !bank.muted {
-        let volume = (bank.sfx_volume * 0.88 * bank.volume_scale(clip)).clamp(0.0, 1.0);
+        let volume = (bank.speech_volume * 0.88 * bank.volume_scale(clip)).clamp(0.0, 1.0);
         commands.spawn((
             MissionVoice,
             AudioPlayer::new(handle),
@@ -2079,7 +2081,7 @@ pub fn play_sim_events_audio_for(
                 let seed = (now_secs * 100.0) as u32;
                 let clip = mode_announcer_vo(aev, seed);
                 if let Some(handle) = bank.load_or_get(clip, vfs, audio_assets) {
-                    let volume = (0.78 * bank.sfx_volume).clamp(0.0, 1.0);
+                    let volume = (0.78 * bank.speech_volume).clamp(0.0, 1.0);
                     commands.spawn((
                         AudioPlayer::new(handle),
                         PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),

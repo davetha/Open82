@@ -209,14 +209,14 @@ use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
 use i82_render::texture::TextureCache;
 use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
-    BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide, I82RenderConfig,
-    LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial, PlanarWaterPlugin,
-    PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode, SbxUvAnim,
-    SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual, VehicleCockpitVpit,
-    VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh,
-    VehiclePaintSurface, VehiclePovHandgunRig, VehicleRobotFoot, VehicleRobotLimb,
-    VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel, WaterBlocks,
-    WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
+    BunkerTurret, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide,
+    I82RenderConfig, LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
+    PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
+    SbxUvAnim, SkyFollowCamera, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
+    VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar,
+    VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRobotFoot,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    WaterBlocks, WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
     compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
     main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
     stamp_paint_damage_rgba, water_surface_render_layers,
@@ -4428,9 +4428,10 @@ pub fn step_simulation_system(
         {
             let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
             let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
+            let speech_vol = audio_bank.as_deref().map_or(0.65, |b| b.speech_volume);
             let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
             wasm_entry::set_audio_state_json(format!(
-                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":0,\"musicPaused\":true,\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":0,\"musicPaused\":true,\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"speechVol\":{speech_vol:.3},\"muted\":{muted},\"voices\":[]}}"
             ));
         }
         return;
@@ -4506,9 +4507,10 @@ pub fn step_simulation_system(
             let music_track_val = music_track_opt.unwrap_or(0);
             let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
             let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
+            let speech_vol = audio_bank.as_deref().map_or(0.65, |b| b.speech_volume);
             let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
             wasm_entry::set_audio_state_json(format!(
-                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"speechVol\":{speech_vol:.3},\"muted\":{muted},\"voices\":[]}}"
             ));
         }
         return;
@@ -5052,6 +5054,18 @@ pub fn step_simulation_system(
                             rumble_strong = rumble_strong.max(mag);
                             rumble_weak = rumble_weak.max(mag * 0.8);
                             rumble_ms = rumble_ms.max(140);
+                        }
+                        // A wall, or a hard landing.
+                        SimEvent::Impact {
+                            position, damage, ..
+                        } if p_vid.is_some()
+                            && *damage > 20.0
+                            && position.distance(player_pos) < 5.0 =>
+                        {
+                            let mag = (*damage / 600.0).clamp(0.2, 1.0);
+                            rumble_strong = rumble_strong.max(mag);
+                            rumble_weak = rumble_weak.max(mag * 0.65);
+                            rumble_ms = rumble_ms.max(160);
                         }
                         SimEvent::PedestrianShot { damage, .. } => {
                             let mag = (*damage / 600.0).clamp(0.35, 0.95);
@@ -6412,8 +6426,9 @@ pub fn step_simulation_system(
         let music_track_val = music_track_opt.unwrap_or(0);
         let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
         let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
+        let speech_vol = audio_bank.as_deref().map_or(0.65, |b| b.speech_volume);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":{voices_json}}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"speechVol\":{speech_vol:.3},\"muted\":{muted},\"voices\":{voices_json}}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
@@ -9605,7 +9620,9 @@ pub fn sync_bunker_visuals_system(
     active_sim: Option<Res<ActiveSim>>,
     vfs: Res<ActiveVfs>,
     render_cfg: Option<Res<I82RenderConfig>>,
-    mut bunker_q: Query<(Entity, &mut Transform, &BunkerVisual)>,
+    bunker_q: Query<(Entity, &BunkerVisual)>,
+    mut turret_q: Query<(Entity, &BunkerTurret, &mut Transform)>,
+    parents_q: Query<&ChildOf>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -9617,19 +9634,31 @@ pub fn sync_bunker_visuals_system(
     if states.is_empty() {
         return;
     }
-    let state_map: HashMap<u32, (f32, bool)> = states
+    let state_map: HashMap<u32, ([f32; 2], bool)> = states
         .into_iter()
-        .map(|(prop_id, yaw, dead)| (prop_id, (yaw, dead)))
+        .map(|(prop_id, aim, dead)| (prop_id, (aim, dead)))
         .collect();
     let mut textures: Option<TextureCache> = None;
 
-    for (entity, mut tf, bv) in &mut bunker_q {
-        let Some(&(yaw, is_dead)) = state_map.get(&bv.prop_id) else {
+    for (turret, part, mut tf) in &mut turret_q {
+        let bunker = (parents_q.iter_ancestors(turret)).find_map(|up| bunker_q.get(up).ok());
+        let Some((_, bv)) = bunker else {
             continue;
         };
-        if !bv.rendered_destroyed {
-            tf.rotation = Quat::from_rotation_y(yaw);
-        }
+        let Some(&([yaw, pitch], false)) = state_map.get(&bv.prop_id) else {
+            continue;
+        };
+        tf.rotation = match part {
+            BunkerTurret::Turntable => {
+                bv.initial_transform.rotation.inverse() * Quat::from_rotation_y(yaw)
+            }
+            BunkerTurret::Arms => Quat::from_rotation_x(-pitch),
+        };
+    }
+    for (entity, bv) in &bunker_q {
+        let Some(&(_, is_dead)) = state_map.get(&bv.prop_id) else {
+            continue;
+        };
         if is_dead != bv.rendered_destroyed {
             let cache = textures.get_or_insert_with(|| {
                 render_cfg
@@ -9637,9 +9666,7 @@ pub fn sync_bunker_visuals_system(
                     .map(|cfg| TextureCache::for_arena(cfg, sim_res.session.world.weather))
                     .unwrap_or_default()
             });
-            let hulk_tf = Transform::from_translation(bv.initial_transform.translation)
-                .with_rotation(Quat::from_rotation_y(yaw))
-                .with_scale(bv.initial_transform.scale);
+            let hulk_tf = bv.initial_transform;
             let target_lod = if is_dead {
                 ModelLod::Hulk
             } else {

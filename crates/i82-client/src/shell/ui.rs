@@ -298,6 +298,7 @@ pub enum ShellAction {
     OptionsToggleMute,
     OptionsCycleSfxVol(i32),
     OptionsCycleMusicVol(i32),
+    OptionsCycleSpeechVol(i32),
     OptionsCycleTripSkill(i32),
     OptionsToggleProfanityVo,
     OptionsToggleSubtitles,
@@ -5565,6 +5566,16 @@ fn render_options_screen(
                 &format!("{sfx_pct}%"),
                 ShellAction::OptionsCycleSfxVol(-10),
                 ShellAction::OptionsCycleSfxVol(10),
+                chrome,
+            );
+            let speech = audio_bank.map_or(0.65, |b| b.speech_volume);
+            spawn_cycle_row(
+                commands,
+                body,
+                "SPEECH VOLUME",
+                &format!("{}%", (speech * 100.0).round() as u32),
+                ShellAction::OptionsCycleSpeechVol(-10),
+                ShellAction::OptionsCycleSpeechVol(10),
                 chrome,
             );
             spawn_cycle_row(

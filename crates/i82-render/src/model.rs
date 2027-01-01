@@ -18,14 +18,14 @@ use i82_vfs::VfsProvider;
 use crate::realism::{SurfaceClass, SurfaceMaps, flip_tangent_handedness, hdr_lamp};
 use crate::texture::{TextureCache, TextureRole};
 use crate::{
-    AmbientPropAnimNode, BdyUvTriangle, CockpitGaugeKind, CockpitLampKind, CockpitReadoutKind,
-    GateAnimNode, HandgunSide, LampKind, RenderError, RenderResult, SbxAnimClip, SbxAnimatedNode,
-    SbxUvAnim, SwitchAnimNode, VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp,
-    VehicleCockpitRadarPanel, VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
-    VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
-    VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
+    AmbientPropAnimNode, BdyUvTriangle, BunkerTurret, CockpitGaugeKind, CockpitLampKind,
+    CockpitReadoutKind, GateAnimNode, HandgunSide, LampKind, RenderError, RenderResult,
+    SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleCockpitArrow,
+    VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitReadout,
+    VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
+    VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
+    VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin,
+    VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1545,7 +1545,7 @@ struct WorldBatchBucket {
 /// composited Vegas facade lightmap `Handle<Image>` pairs across repeated static `.sbx` props,
 /// plus adaptive 256m spatial-chunk batching (merging only buckets with >=2 instances so
 /// singletons reuse shared prototype meshes with zero extra VRAM) (Wave 221–222).
-type StaticMatKey = (Option<String>, u32, [u32; 3], bool);
+type StaticMatKey = (Option<String>, u32, [u32; 3], bool, bool);
 type StaticNodeFaces<'a> = Vec<(Mat4, &'a SbxMesh, Vec<&'a SbxFace>)>;
 type WorldBatchKey = (i32, i32, AssetId<StandardMaterial>);
 
@@ -2075,6 +2075,19 @@ fn build_merged_static_buffers(
     })
 }
 
+/// Whether another face of the model wears the same picture as a shiny one. Its alpha is then
+/// the shine here too: holes need the cut-out flag.
+fn shares_shine(model: &SbxModel, mat: &SbxMaterial) -> bool {
+    let shiny =
+        |m: &&SbxMaterial| m.flags & (MAT_FLAG_ENV_MAP | MAT_FLAG_ALPHA_TEST) == MAT_FLAG_ENV_MAP;
+    let Some(name) = mat.texture_name.as_deref() else {
+        return false;
+    };
+    mat.flags & (MAT_FLAG_ENV_MAP | MAT_FLAG_ALPHA_TEST) == 0
+        && (model.materials.iter().filter(shiny))
+            .any(|m| (m.texture_name.as_deref()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+}
+
 pub(crate) fn sbx_has_vehicle_or_cockpit_nodes(model: &SbxModel) -> bool {
     model.nodes.iter().any(|n| {
         let low = n.name.to_ascii_lowercase();
@@ -2163,6 +2176,7 @@ pub fn spawn_static_sbx_cached(
                         mat.diffuse[2].to_bits(),
                     ],
                     is_window,
+                    shares_shine(model, mat),
                 ))
             } else {
                 None
@@ -2183,6 +2197,7 @@ pub fn spawn_static_sbx_cached(
             let is_env_gloss = !is_glass_mat
                 && (mat.flags & MAT_FLAG_ENV_MAP) != 0
                 && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
+            let alpha_is_shine = is_env_gloss || (!is_glass_mat && shares_shine(model, mat));
             let is_self_lit = textures.is_self_lit(mat, vfs);
 
             let mut vegas_emissive: Option<Handle<Image>> = None;
@@ -2221,7 +2236,7 @@ pub fn spawn_static_sbx_cached(
                         (None, false, None)
                     }
                 } else {
-                    let role = if is_env_gloss {
+                    let role = if alpha_is_shine {
                         TextureRole::VehiclePaint
                     } else {
                         TextureRole::Prop
@@ -2275,7 +2290,7 @@ pub fn spawn_static_sbx_cached(
 
             let alpha_mode = if is_glass_mat && has_alpha {
                 AlphaMode::Blend
-            } else if !is_env_gloss && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
+            } else if !alpha_is_shine && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
                 AlphaMode::Mask(0.45)
             } else {
                 AlphaMode::Opaque
@@ -2610,6 +2625,7 @@ pub fn spawn_sbx_model_opts(
             && (mat.flags & MAT_FLAG_ENV_MAP) != 0
             && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
         let is_gloss_surface = is_vehicle_paint || is_env_gloss;
+        let alpha_is_shine = is_gloss_surface || (!is_glass_mat && shares_shine(model, mat));
         // In SBX materials, bit 0x100 (MAT_FLAG_ADDITIVE) marks self-illuminated / fullbright
         // neon signs, lamps, and Trout Zone arrows rather than translucent additive blending.
         let is_self_lit = textures.is_self_lit(mat, vfs);
@@ -2655,7 +2671,7 @@ pub fn spawn_sbx_model_opts(
                 );
                 (Some(base_h), false, nm)
             } else {
-                let role = if is_env_gloss {
+                let role = if alpha_is_shine {
                     TextureRole::VehiclePaint
                 } else {
                     TextureRole::Prop
@@ -2709,7 +2725,7 @@ pub fn spawn_sbx_model_opts(
 
         let alpha_mode = if is_glass_mat && has_alpha {
             AlphaMode::Blend
-        } else if !is_gloss_surface && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
+        } else if !alpha_is_shine && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
             AlphaMode::Mask(0.45)
         } else {
             AlphaMode::Opaque
@@ -2808,6 +2824,7 @@ pub fn spawn_sbx_model_opts(
 
     let mut rotor_pivots: BTreeMap<usize, (Entity, Mat4)> = BTreeMap::new();
     let mut robot_limb_pivots: BTreeMap<usize, (Entity, Mat4)> = BTreeMap::new();
+    let mut bunker_pivots: BTreeMap<usize, (Entity, Vec3)> = BTreeMap::new();
 
     for (node_idx, node) in model.nodes.iter().enumerate() {
         if !should_render_node(model, node_idx, lod) {
@@ -2836,6 +2853,8 @@ pub fn spawn_sbx_model_opts(
             let mut guard = 0usize;
             let mut rotor_anc = None;
             let mut robot_anc: Option<(usize, bool, bool)> = None;
+            // From the mesh outwards: the arms come before the turntable they stand on.
+            let mut bunker_anc: Vec<(usize, BunkerTurret)> = Vec::new();
             while let Some(ci) = cur {
                 if guard > model.nodes.len() {
                     break;
@@ -2844,6 +2863,11 @@ pub fn spawn_sbx_model_opts(
                 let cname = model.nodes[ci].name.to_ascii_lowercase();
                 if rotor_anc.is_none() && (cname == "blade1" || cname == "blade2") {
                     rotor_anc = Some(ci);
+                }
+                if cname.starts_with("pivotx_") {
+                    bunker_anc.push((ci, BunkerTurret::Arms));
+                } else if cname.starts_with("pivoty_") {
+                    bunker_anc.push((ci, BunkerTurret::Turntable));
                 }
                 if robot_anc.is_none() {
                     match cname.as_str() {
@@ -2878,6 +2902,19 @@ pub fn spawn_sbx_model_opts(
                 });
                 submesh_parent = piv_ent;
                 node_tf = safe_transform_from_mat4(piv_mat.inverse() * node_world);
+            } else if !bunker_anc.is_empty() {
+                let (mut parent, mut origin) = (root, Vec3::ZERO);
+                for (joint, part) in bunker_anc.into_iter().rev() {
+                    let (ent, at) = *bunker_pivots.entry(joint).or_insert_with(|| {
+                        let at = model.world_transform(joint).transform_point3(Vec3::ZERO);
+                        let tf = Transform::from_translation(at - origin);
+                        let bundle = (tf, Visibility::default(), part, ChildOf(parent));
+                        (commands.spawn(bundle).id(), at)
+                    });
+                    (parent, origin) = (ent, at);
+                }
+                submesh_parent = parent;
+                node_tf = safe_transform_from_mat4(Mat4::from_translation(-origin) * node_world);
             } else if let Some((limb_idx, is_left, is_arm)) = robot_anc {
                 let (piv_ent, piv_mat) = *robot_limb_pivots.entry(limb_idx).or_insert_with(|| {
                     let joint_name = match (is_left, is_arm) {
@@ -3306,7 +3343,7 @@ pub fn spawn_sbx_damage_shards(
         };
         let alpha_mode = if is_window && has_alpha {
             AlphaMode::Blend
-        } else if shiny {
+        } else if shiny || (!is_window && shares_shine(model, mat)) {
             AlphaMode::Opaque
         } else if has_alpha || (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 {
             AlphaMode::Mask(0.45)

@@ -1380,7 +1380,12 @@ impl PedestrianState {
             }
             // A short ground response (~0.09 s to jog) and weaker air control
             // preserve momentum from jumps and blast impulses.
-            let acceleration = if self.grounded { 52.0 } else { 7.0 };
+            // Nobody steers who simply ran off an edge.
+            let acceleration = match self.grounded {
+                true => 52.0,
+                false if self.jumped || self.thrown_by.is_some() => 7.0,
+                false => 0.0,
+            };
             let horizontal = if was_rolling {
                 Vec3::ZERO
             } else {
@@ -2136,6 +2141,10 @@ impl PedestrianState {
             if supported {
                 self.set_anim(PedAnimState::Falling);
                 self.fall_origin = Some(start.y);
+                // 0x10095236..0x1009550e: the falling clip does not carry a runner forward.
+                if !self.jumped && self.velocity.y <= 0. && self.thrown_by.is_none() {
+                    self.velocity = Vec3::Y * self.velocity.y;
+                }
             }
             self.grounded = false;
         }
@@ -2174,6 +2183,38 @@ mod tests {
             terrain,
             &MemoryOverlayProvider::new(),
         )
+    }
+
+    #[test]
+    fn wave288_running_off_an_edge_drops_straight_down() {
+        for (height, alive) in [(4.6, true), (5.6, false)] {
+            let mut world = flat_world();
+            let at = Vec3::new(2048., height, 2048.);
+            world.box_colliders.push(SolidBoxCollider {
+                center: at - Vec3::Y * (height * 0.5),
+                half_extents: Vec3::new(3., height * 0.5, 3.),
+                rotation: Quat::IDENTITY,
+                inv_rotation: Quat::IDENTITY,
+                bounding_radius_xz: 4.3,
+            });
+            let mut ped = PedestrianState {
+                position: at,
+                ..standing()
+            };
+            let run = PedestrianInput {
+                move_forward: 1.,
+                ..Default::default()
+            };
+            for _ in 0..240 {
+                ped.step(run, &world, FIXED_DT);
+                if ped.grounded && ped.position.y < 0.1 {
+                    break;
+                }
+            }
+            let beyond = ped.position.z - at.z - 3.;
+            assert!(ped.grounded && (0. ..1.).contains(&beyond), "{beyond}");
+            assert_eq!(ped.health > 0., alive, "{height}");
+        }
     }
 
     #[test]

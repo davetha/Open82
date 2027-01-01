@@ -1411,7 +1411,8 @@ impl SimSession {
     }
 
     /// MSA placement, world yaw in radians and destruction state for each Trip bunker.
-    pub fn bunker_visual_states(&self) -> Vec<(u32, f32, bool)> {
+    /// Where the guns of each bunker point, sideways and up, and whether it is a wreck.
+    pub fn bunker_visual_states(&self) -> Vec<(u32, [f32; 2], bool)> {
         self.mission_runtime
             .as_ref()
             .map_or_else(Vec::new, MissionRuntime::bunker_visual_states)

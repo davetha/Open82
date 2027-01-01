@@ -432,6 +432,13 @@ pub struct VehicleRotorBlade {
     pub base_rotation: Quat,
 }
 
+/// The turntable of a bunker, or the arms on it that hold the guns. The carriage stands still.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BunkerTurret {
+    Turntable,
+    Arms,
+}
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleRobotFoot;
 

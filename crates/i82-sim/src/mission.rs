@@ -735,10 +735,13 @@ impl MissionRuntime {
             .map(|gun| &gun.shooter)
     }
 
-    pub(crate) fn bunker_visual_states(&self) -> Vec<(u32, f32, bool)> {
+    pub(crate) fn bunker_visual_states(&self) -> Vec<(u32, [f32; 2], bool)> {
         self.artillery
             .values()
-            .map(|gun| (gun.owner_id() & 0x7fff_ffff, gun.shooter.yaw, gun.is_dead()))
+            .map(|gun| {
+                let aim = [gun.shooter.yaw, gun.shooter.pitch];
+                (gun.owner_id() & 0x7fff_ffff, aim, gun.is_dead())
+            })
             .collect()
     }
 
@@ -4950,7 +4953,7 @@ mod tests {
         let owner = gun.owner_id();
         let placement = owner & 0x7fff_ffff;
         let yaw = gun.shooter.yaw;
-        assert!(initial.contains(&(placement, yaw, false)));
+        assert!(initial.contains(&(placement, [yaw, gun.shooter.pitch], false)));
         sim.vehicles[0].position = base + Vec3::Y.cross(gun.shooter.forward()) * 60.;
         tick(&mut sim, 120);
         for _ in 0..400 {
@@ -4966,7 +4969,7 @@ mod tests {
             .artillery("t01")
             .unwrap();
         assert!((gun.shooter.yaw - yaw).abs() > 0.5);
-        let yaw = gun.shooter.yaw;
+        let aim = [gun.shooter.yaw, gun.shooter.pitch];
         let mut shot = sim
             .projectiles
             .iter()
@@ -4980,7 +4983,7 @@ mod tests {
             base + Vec3::Y,
             &mut sim.events,
         );
-        assert!(sim.bunker_visual_states().contains(&(placement, yaw, true)));
+        assert!(sim.bunker_visual_states().contains(&(placement, aim, true)));
     }
 
     #[test]

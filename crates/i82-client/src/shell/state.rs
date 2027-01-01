@@ -1348,6 +1348,9 @@ pub struct ShellPersistedSettings {
     pub show_helper_banners: bool,
     #[serde(deserialize_with = "deserialize_or_sfx_volume")]
     pub sfx_volume: f32,
+    /// Missing in older files, where speech followed the sound effects.
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub speech_volume: Option<f32>,
     #[serde(deserialize_with = "deserialize_or_music_volume")]
     pub music_volume: f32,
     #[serde(deserialize_with = "deserialize_or_default")]
@@ -1410,6 +1413,7 @@ impl Default for ShellPersistedSettings {
             mirror_enabled: false,
             show_helper_banners: false,
             sfx_volume: default_sfx_volume(),
+            speech_volume: None,
             music_volume: default_music_volume(),
             muted: false,
             lost_features: false,

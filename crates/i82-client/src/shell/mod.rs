@@ -240,6 +240,7 @@ fn setup_shell_system(
         }
         if let Some(bank) = audio_bank.as_deref_mut() {
             bank.sfx_volume = saved.sfx_volume.clamp(0.0, 1.0);
+            bank.speech_volume = (saved.speech_volume.unwrap_or(saved.sfx_volume)).clamp(0.0, 1.0);
             bank.music_volume = saved.music_volume.clamp(0.0, 1.0);
             bank.muted = saved.muted;
             bank.lost_features_audio = saved.lost_features;
@@ -414,6 +415,7 @@ fn persist_shell_settings(
         mirror_enabled: mirror.is_some_and(|m| m.0),
         show_helper_banners: hud_opts.is_some_and(|h| h.show_helper_banners),
         sfx_volume: audio_bank.map_or(0.65, |b| b.sfx_volume),
+        speech_volume: audio_bank.map(|b| b.speech_volume),
         music_volume: audio_bank.map_or(0.30, |b| b.music_volume),
         muted: audio_bank.is_some_and(|b| b.muted),
         lost_features: shell.lost_features,
@@ -2845,6 +2847,14 @@ fn shell_button_system(
                 }
                 shell.dirty = true;
             }
+            ShellAction::OptionsCycleSpeechVol(delta) => {
+                if let Some(b) = audio_bank.as_deref_mut() {
+                    let pct = ((b.speech_volume * 100.0).round() as i32 + delta).clamp(0, 100);
+                    b.speech_volume = pct as f32 / 100.0;
+                    shell.status_message = Some(format!("Speech Volume: {pct}%"));
+                }
+                shell.dirty = true;
+            }
             ShellAction::OptionsCycleMusicVol(delta) => {
                 if let Some(b) = audio_bank.as_deref_mut() {
                     let pct = ((b.music_volume * 100.0).round() as i32 + delta).clamp(0, 100);
@@ -2931,6 +2941,8 @@ fn shell_button_system(
                     #[cfg(target_arch = "wasm32")]
                     crate::wasm_push_vo_event(&clip, 0.85);
                     #[cfg(not(target_arch = "wasm32"))]
+                    let speech = audio_bank.as_deref().map_or(0.65, |b| b.speech_volume);
+                    #[cfg(not(target_arch = "wasm32"))]
                     play_shell_sfx(
                         &mut commands,
                         audio_bank.as_deref_mut(),
@@ -2938,7 +2950,7 @@ fn shell_button_system(
                         vfs.provider.as_ref(),
                         now_secs,
                         &format!("Data/VO/{clip}"),
-                        0.85,
+                        0.85 * speech,
                     );
                 } else {
                     shell.status_message = Some("Playing Taurus poetry [P]".to_string());
