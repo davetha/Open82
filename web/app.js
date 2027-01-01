@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=268";
+import init, * as wasm from "./pkg/i82_client.js?v=269";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -449,7 +449,7 @@ function playCreditsWav(volume = 0.65) {
   src.start(now);
 }
 
-function playOneShotWav(wav, volume = 0.75, pan = 0) {
+function playOneShotWav(wav, volume = 0.75, pan = 0, rate = 1) {
   const ctx = webAudio.ctx;
   const key = (wav || "").trim().toLowerCase();
   if (!ctx || ctx.state !== "running" || !key || webAudio.missing.has(key)) return;
@@ -458,7 +458,7 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
     // A sound that arrives long after its moment is worse than none.
     const asked = performance.now();
     loadWavBuffer(key).then((b) => {
-      if (b && performance.now() - asked < 300) playOneShotWav(key, volume, pan);
+      if (b && performance.now() - asked < 300) playOneShotWav(key, volume, pan, rate);
     });
     return;
   }
@@ -472,6 +472,7 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
   const src = ctx.createBufferSource();
   const gain = ctx.createGain();
   src.buffer = buf;
+  src.playbackRate.value = rate;
   gain.gain.setValueAtTime(effVol, now);
   src.connect(gain);
   const clampedPan = Number.isFinite(pan) ? Math.max(-1, Math.min(1, pan)) : 0;
@@ -707,7 +708,7 @@ function tickAudioFrame() {
         const isUiSfx = ev?.wav === "btover.wav" || ev?.wav === "btclick.wav" || ev?.wav === "listclick.wav" || ev?.wav === "notfit.wav" || /^fit[0-2]\.wav$/i.test(ev?.wav || "");
         const mult = isUiSfx ? 1.0 : sfxScale;
         if (ev?.vo) playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale);
-        if (ev?.wav) playOneShotWav(ev.wav, (ev.vol ?? 0.7) * mult, ev.pan ?? 0);
+        if (ev?.wav) playOneShotWav(ev.wav, (ev.vol ?? 0.7) * mult, ev.pan ?? 0, ev.rate ?? 1);
       }
     }
   } catch {}
@@ -1440,7 +1441,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=268", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=269", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
