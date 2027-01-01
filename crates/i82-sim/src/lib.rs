@@ -2070,9 +2070,7 @@ impl SimSession {
                     vel: v.velocity.to_array(),
                     destroyed: v.destroyed,
                     steer: v.steer_angle,
-                    flags: u8::from(v.braking)
-                        | (u8::from(v.headlights_on) << 1)
-                        | (u8::from(v.no2_timer > 0.0) << 2),
+                    flags: v.wire_flags(),
                     wheel_blown: v
                         .wheel_blown
                         .iter()
@@ -2388,6 +2386,8 @@ impl SimSession {
                 0.0
             };
             v.apply_remote_siren_flags(flags);
+            // Longer than the gap between two states, so a held horn does not stutter.
+            v.horn_time = if flags & 64 != 0 { 0.5 } else { 0. };
             for (i, blown) in v.wheel_blown.iter_mut().enumerate() {
                 *blown = (wheel_blown & (1 << i)) != 0;
             }
@@ -5451,6 +5451,7 @@ impl SimSession {
                     let signed_speed = veh.velocity.dot(veh.rotation * Vec3::Z);
                     veh.wheel_spin += signed_speed / veh.spec.wheel_radius.max(0.01) * dt;
                 }
+                veh.horn_time = (veh.horn_time - dt).max(0.);
                 continue;
             }
             // The local Melee manager retires abandoned wrecks. Keep the

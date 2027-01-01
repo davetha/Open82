@@ -3421,12 +3421,7 @@ fn shell_net_and_art_poll_system(
             let vel = player.velocity;
             let on_foot = sim.session.player_control == i82_sim::pedestrian::ControlMode::OnFoot;
             let ped = &sim.session.pedestrian;
-            let flags: u8 = (if player.braking { 1 } else { 0 })
-                | (if player.headlights_on { 2 } else { 0 })
-                | (if player.no2_timer > 0.0 { 4 } else { 0 })
-                | (if player.siren_active() { 8 } else { 0 })
-                | (if player.siren_switch() { 16 } else { 0 })
-                | (if player.siren_on { 32 } else { 0 });
+            let flags = player.wire_flags();
             let bots = if net.is_host() {
                 sim.session.mp_bot_poses()
             } else {

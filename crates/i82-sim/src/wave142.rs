@@ -471,3 +471,35 @@ fn wave275_a_punch_lands_once_and_a_thrown_body_flies_on() {
     println!("T flew {flew}");
     assert!(flew > 8., "{flew}");
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave276_another_players_horn_is_heard_while_it_is_held() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let place = sim.vehicles[0].position + Vec3::new(20., 0., 0.);
+    sim.upsert_remote_vehicle(
+        501,
+        "Ann".to_string(),
+        0,
+        "litstock.vdf".to_string(),
+        place,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        false,
+    );
+    sim.vehicles[0].horn_time = 0.2;
+    let flags = sim.vehicles[0].wire_flags();
+    sim.set_remote_vehicle_visuals(501, 0., flags, 0, 0);
+    let horn = |sim: &SimSession| sim.vehicles.iter().find(|v| v.id == 501).unwrap().horn_time;
+    assert!(horn(&sim) > 0.);
+    for _ in 0..60 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    // Without news from that player it ends by itself.
+    assert_eq!(horn(&sim), 0.);
+    sim.set_remote_vehicle_visuals(501, 0., flags, 0, 0);
+    sim.set_remote_vehicle_visuals(501, 0., flags & !64, 0, 0);
+    assert_eq!(horn(&sim), 0.);
+}

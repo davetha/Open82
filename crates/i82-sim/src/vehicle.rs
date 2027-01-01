@@ -1892,6 +1892,17 @@ impl VehicleState {
         self.siren_switch
     }
 
+    /// What the other players see and hear of this car, as sent online.
+    pub fn wire_flags(&self) -> u8 {
+        u8::from(self.braking)
+            | u8::from(self.headlights_on) << 1
+            | u8::from(self.no2_timer > 0.) << 2
+            | u8::from(self.siren_active()) << 3
+            | u8::from(self.siren_switch()) << 4
+            | u8::from(self.siren_on) << 5
+            | u8::from(self.horn_time > 0.) << 6
+    }
+
     pub(crate) fn apply_remote_siren_flags(&mut self, flags: u8) {
         let active = (flags & 8) != 0;
         let switch = (flags & 16) != 0;

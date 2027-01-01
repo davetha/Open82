@@ -15380,12 +15380,7 @@ mod wasm_entry {
             let (p, r, vel, destroyed, vdf, paint_str, steer, flags, wheel_blown) =
                 if let Some(pidx) = sim.session.player_vehicle_index() {
                     let v = &sim.session.vehicles[pidx];
-                    let f: u8 = (if v.braking { 1 } else { 0 })
-                        | (if v.headlights_on { 2 } else { 0 })
-                        | (if v.no2_timer > 0.0 { 4 } else { 0 })
-                        | (if v.siren_active() { 8 } else { 0 })
-                        | (if v.siren_switch() { 16 } else { 0 })
-                        | (if v.siren_on { 32 } else { 0 });
+                    let f = v.wire_flags();
                     let mut wb: u8 = 0;
                     for (wi, &b) in v.wheel_blown.iter().enumerate() {
                         if b {
@@ -15404,12 +15399,7 @@ mod wasm_entry {
                         wb,
                     )
                 } else if let Some(v) = sim.session.vehicles.first() {
-                    let f: u8 = (if v.braking { 1 } else { 0 })
-                        | (if v.headlights_on { 2 } else { 0 })
-                        | (if v.no2_timer > 0.0 { 4 } else { 0 })
-                        | (if v.siren_active() { 8 } else { 0 })
-                        | (if v.siren_switch() { 16 } else { 0 })
-                        | (if v.siren_on { 32 } else { 0 });
+                    let f = v.wire_flags();
                     let mut wb: u8 = 0;
                     for (wi, &b) in v.wheel_blown.iter().enumerate() {
                         if b {

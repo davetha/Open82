@@ -1156,7 +1156,7 @@ pub fn rebuild_shell_ui_system(
             );
         }
         _ => {
-            let bay_top = if shell.has_launched_game { 54.0 } else { 18.0 };
+            let bay_top = if shows_pause_strip(shell) { 54.0 } else { 18.0 };
             // In a room the notes come and go all the time, so their place stays free.
             let bay_bottom = if shell.loading_error.is_some()
                 || shell.status_message.is_some()
@@ -1310,7 +1310,7 @@ pub fn rebuild_shell_ui_system(
         }
     }
 
-    if shell.has_launched_game {
+    if shows_pause_strip(shell) {
         render_pause_strip(&mut commands, content_entity, shell, &chrome);
     }
 
@@ -1362,7 +1362,7 @@ pub fn rebuild_shell_ui_system(
         ));
     }
 
-    render_bottom_hardware_keys(&mut commands, content_entity, shell, &chrome);
+    render_bottom_hardware_keys(&mut commands, content_entity, shell, &net, &chrome);
 
     if let Some(dd) = shell.open_dropdown {
         render_dropdown_overlay(&mut commands, content_entity, dd, shell, &catalog, false);
@@ -1378,7 +1378,44 @@ fn next_trip_mission(shell: &ShellState) -> &'static str {
         .map_or("t01", |m| m.0)
 }
 
-fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
+/// The bar of the last match only stands in the way while the next one is set up.
+fn shows_pause_strip(shell: &ShellState) -> bool {
+    let next_match = matches!(shell.screen, ShellScreen::Multiplayer | ShellScreen::HostMp);
+    shell.has_launched_game && !(next_match && shell.game_over())
+}
+
+/// In a room the four keys are the room's own; a phone shows its menu button at the top.
+fn room_key_slots(
+    shell: &ShellState,
+    net: &ShellNetClient,
+    mobile: bool,
+) -> [(&'static str, ShellAction); 4] {
+    let leave = ("LEAVE ROOM", ShellAction::MpLeaveRoom);
+    let ready = if net.local_ready { "UNREADY" } else { "READY" };
+    let ready = (ready, ShellAction::MpToggleReady);
+    let (third, last) = if shell.has_launched_game && !shell.game_over() {
+        (ready, ("RESUME", ShellAction::ResumeOrQuickDrive))
+    } else if net.is_host() {
+        (ready, ("LAUNCH MATCH", ShellAction::MpLaunchMatch))
+    } else if mobile {
+        (("TEAM", ShellAction::MpCycleTeam), ready)
+    } else {
+        (leave.clone(), ready)
+    };
+    let first = if mobile {
+        leave
+    } else {
+        ("MAIN MENU", ShellAction::Nav(ShellScreen::Main))
+    };
+    let garage = ("GARAGE", ShellAction::Nav(ShellScreen::Garage));
+    [first, garage, third, last]
+}
+
+fn bottom_key_slots(
+    shell: &ShellState,
+    net: &ShellNetClient,
+    mobile: bool,
+) -> [(&'static str, ShellAction); 4] {
     if shell.trip_garage.is_some() {
         let other = if shell.screen == ShellScreen::Repaint {
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage))
@@ -1393,6 +1430,7 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
         ];
     }
     match shell.screen {
+        ShellScreen::Multiplayer if net.ws_connected => room_key_slots(shell, net, mobile),
         ShellScreen::Main => [
             (
                 if shell.game_over() {
@@ -1502,9 +1540,10 @@ fn render_bottom_hardware_keys(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
+    net: &ShellNetClient,
     chrome: &ShellChromeSprites,
 ) {
-    let [k1, k2, k3, k4] = bottom_key_slots(shell);
+    let [k1, k2, k3, k4] = bottom_key_slots(shell, net, false);
     let specs: [(&str, ShellAction, KeyColor, f32, f32); 4] = [
         (k1.0, k1.1, KeyColor::Red, 214.0, 217.0),
         (k2.0, k2.1, KeyColor::Orange, 334.0, 336.0),
@@ -2653,7 +2692,10 @@ fn bay_name(space: &str) -> String {
     let low = space.to_ascii_lowercase();
     match low.strip_prefix("intspace") {
         Some(n) => format!("Inside {n}"),
-        None => space.trim_end_matches("Space").to_string(),
+        None => match low.split_once("space") {
+            Some((_, n)) if !n.is_empty() => format!("{} {n}", &space[..space.len() - 5 - n.len()]),
+            _ => space.trim_end_matches("Space").to_string(),
+        },
     }
 }
 
@@ -6261,7 +6303,7 @@ fn render_mobile_shell(
     }
 
     // Large mobile bottom jewel bar (>=52px tall)
-    let [k1, k2, k3, k4] = bottom_key_slots(shell);
+    let [k1, k2, k3, k4] = bottom_key_slots(shell, net, true);
     let key_row = commands
         .spawn((
             ChildOf(wrap),
@@ -6393,6 +6435,32 @@ fn spawn_mobile_chip_btn(
     ));
 }
 
+const PART_FILTERS: [(u8, &str); 3] = [(0, "Weapons"), (1, "Specials"), (2, "Shields")];
+
+/// The grid and the parts list, beside each other on a phone held sideways.
+fn garage_split(commands: &mut Commands, parent: Entity, vp: ViewportLayout) -> Entity {
+    commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                // On a low screen the page scrolls rather than squeezing the grid away.
+                flex_shrink: 0.0,
+                flex_direction: if vp.portrait {
+                    FlexDirection::Column
+                } else {
+                    FlexDirection::Row
+                },
+                row_gap: Val::Px(8.0),
+                column_gap: Val::Px(8.0),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_mobile_garage(
     commands: &mut Commands,
@@ -6462,6 +6530,8 @@ fn render_mobile_garage(
         ));
     }
 
+    // On its side a phone has no height to spare, so the grid and the parts come first.
+    let split = (!vp.portrait).then(|| garage_split(commands, parent, vp));
     let tabs = commands
         .spawn((
             ChildOf(parent),
@@ -6474,19 +6544,16 @@ fn render_mobile_garage(
             },
         ))
         .id();
-    for (idx, lbl) in [(0u8, "Weapons"), (1, "Specials"), (2, "Shields")] {
-        spawn_mobile_chip_btn(
-            commands,
-            tabs,
-            lbl,
-            ShellAction::GarageSetPartFilter(idx),
-            if shell.garage.part_filter == idx {
+    if vp.portrait {
+        for (idx, lbl) in PART_FILTERS {
+            let color = if shell.garage.part_filter == idx {
                 C_AMBER
             } else {
                 C_PHOSPHOR
-            },
-            chrome,
-        );
+            };
+            let action = ShellAction::GarageSetPartFilter(idx);
+            spawn_mobile_chip_btn(commands, tabs, lbl, action, color, chrome);
+        }
     }
     spawn_mobile_chip_btn(
         commands,
@@ -6563,26 +6630,7 @@ fn render_mobile_garage(
         );
     }
 
-    let split = commands
-        .spawn((
-            ChildOf(parent),
-            Node {
-                width: Val::Percent(100.0),
-                flex_grow: 1.0,
-                // On a low screen the page scrolls rather than squeezing the grid away.
-                flex_shrink: 0.0,
-                flex_direction: if vp.portrait {
-                    FlexDirection::Column
-                } else {
-                    FlexDirection::Row
-                },
-                row_gap: Val::Px(8.0),
-                column_gap: Val::Px(8.0),
-                overflow: Overflow::clip(),
-                ..default()
-            },
-        ))
-        .id();
+    let split = split.unwrap_or_else(|| garage_split(commands, parent, vp));
 
     // Active bay selector + large tappable cells
     let bay_col = commands
@@ -6594,8 +6642,13 @@ fn render_mobile_garage(
                 flex_grow: 1.0,
                 padding: UiRect::all(Val::Px(8.0)),
                 border: UiRect::all(Val::Px(1.0)),
-                flex_direction: FlexDirection::Column,
+                flex_direction: if vp.portrait {
+                    FlexDirection::Column
+                } else {
+                    FlexDirection::Row
+                },
                 row_gap: Val::Px(6.0),
+                column_gap: Val::Px(10.0),
                 ..default()
             },
         ))
@@ -6604,8 +6657,16 @@ fn render_mobile_garage(
         .spawn((
             ChildOf(bay_col),
             Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
+                flex_direction: if vp.portrait {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                flex_wrap: if vp.portrait {
+                    FlexWrap::Wrap
+                } else {
+                    FlexWrap::NoWrap
+                },
                 column_gap: Val::Px(4.0),
                 row_gap: Val::Px(4.0),
                 ..default()
@@ -6623,7 +6684,11 @@ fn render_mobile_garage(
         );
     }
     if let Some(sp) = spaces.get(active_idx) {
-        let cell = if vp.portrait { 40.0 } else { 32.0 };
+        let cell = if vp.portrait {
+            40.0
+        } else {
+            (180.0 / sp.height.max(1) as f32).min(36.0)
+        };
         let occ = cell_occupant_map(&shell.garage.placements, &sp.name, &all_weapons);
         let board = commands
             .spawn((
@@ -6731,6 +6796,26 @@ fn render_mobile_garage(
             },
         ))
         .id();
+    if !vp.portrait {
+        let filters = commands
+            .spawn((
+                ChildOf(parts_col),
+                Node {
+                    column_gap: Val::Px(4.0),
+                    ..default()
+                },
+            ))
+            .id();
+        for (idx, lbl) in PART_FILTERS {
+            let color = if shell.garage.part_filter == idx {
+                C_AMBER
+            } else {
+                C_PHOSPHOR
+            };
+            let action = ShellAction::GarageSetPartFilter(idx);
+            spawn_small_btn(commands, filters, lbl, action, color, chrome);
+        }
+    }
     let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
         .iter()
         .enumerate()
