@@ -74,7 +74,6 @@ pub enum MatchResultSummary {
         banner: String,
         rows: Vec<ArenaResultRow>,
         is_mp: bool,
-        is_host: bool,
     },
 }
 
@@ -707,6 +706,8 @@ pub struct ShellState {
     pub trip_confirm: Option<(TripSlotUse, usize)>,
     /// The next press may throw away unsaved garage changes.
     pub discard_confirm: bool,
+    /// The bay square a mounted part is being dragged from.
+    pub dragged_from: Option<crate::shell::drag::BayCell>,
     /// The garage shows the maker's text for the selected part.
     pub part_info: bool,
     pub profanity_vo: bool,
@@ -841,6 +842,7 @@ impl ShellState {
             saved_custom_vdf: None,
             trip_confirm: None,
             discard_confirm: false,
+            dragged_from: None,
             part_info: false,
             completed_missions: Vec::new(),
             last_trip_mission: None,

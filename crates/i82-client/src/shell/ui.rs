@@ -1286,7 +1286,7 @@ pub fn rebuild_shell_ui_system(
                     render_credits_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
                 }
                 ShellScreen::MatchResult => {
-                    render_match_result_screen(&mut commands, upper_bay, shell, &chrome, 4);
+                    render_match_result_screen(&mut commands, upper_bay, shell, &net, &chrome, 4);
                 }
                 ShellScreen::Main | ShellScreen::Garage => {}
             }
@@ -1556,7 +1556,7 @@ fn render_bottom_hardware_keys(
 
 fn pause_title(shell: &ShellState) -> String {
     let name = level_title(&shell.active_level);
-    let state = if shell.game_over() {
+    let state = if shell.match_result.is_some() {
         "FINISHED"
     } else {
         "PAUSED"
@@ -2975,78 +2975,7 @@ fn render_multiplayer_screen(
                 },
             ))
             .id();
-        commands.spawn((
-            ChildOf(right),
-            Text::new("V-NET ROOM CHAT"),
-            TextFont {
-                font_size: FontSize::Px(11.5),
-                ..default()
-            },
-            TextColor(C_AMBER),
-        ));
-        for line in net.chat_log.iter().rev().take(10).rev() {
-            commands.spawn((
-                ChildOf(right),
-                Text::new(line.clone()),
-                TextFont {
-                    font_size: FontSize::Px(11.0),
-                    ..default()
-                },
-                TextColor(C_PHOSPHOR),
-            ));
-        }
-        let bar = commands
-            .spawn((
-                ChildOf(right),
-                Node {
-                    width: Val::Percent(100.0),
-                    margin: UiRect::top(Val::Auto),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(6.0),
-                    ..default()
-                },
-            ))
-            .id();
-        let chan_lbl = match shell.mp_chat_channel {
-            1 => "TEAM".to_string(),
-            2 => {
-                let others: Vec<_> = net
-                    .peers
-                    .iter()
-                    .filter(|p| Some(p.peer_id) != net.local_peer_id)
-                    .collect();
-                if let Some(t) = others.get(shell.mp_whisper_peer_idx % others.len().max(1)) {
-                    format!("TO:{}", t.name)
-                } else {
-                    "WHISPER".to_string()
-                }
-            }
-            _ => "ALL".to_string(),
-        };
-        spawn_small_btn(
-            commands,
-            bar,
-            &chan_lbl,
-            ShellAction::MpCycleChatChannel,
-            C_AMBER,
-            chrome,
-        );
-        spawn_text_field(
-            commands,
-            bar,
-            "CHAT",
-            &shell.chat_input,
-            TextFieldId::ChatInput,
-            shell.focused_field == Some(TextFieldId::ChatInput),
-        );
-        spawn_small_btn(
-            commands,
-            bar,
-            "Send",
-            ShellAction::MpSendChat,
-            C_MINT,
-            chrome,
-        );
+        render_room_chat(commands, right, shell, net, chrome, 10);
     } else {
         let list = commands
             .spawn((
@@ -4235,6 +4164,14 @@ fn render_garage_screen(
             let Some(wp) = find_weapon(&all_weapons, &pl.part_id) else {
                 continue;
             };
+            // The part under the pointer has left its place.
+            if shell.dragged_from.is_some_and(|(bay, x, y)| {
+                bay == bay_idx
+                    && (pl.x..pl.x + wp.width.max(1)).contains(&x)
+                    && (pl.y..pl.y + wp.height.max(1)).contains(&y)
+            }) {
+                continue;
+            }
             if let Some(icon) = art.ensure(&wp.sprite_file, vfs, images) {
                 commands.spawn((
                     ChildOf(parent),
@@ -4352,8 +4289,13 @@ fn render_garage_screen(
         commands.spawn((
             ChildOf(info_box),
             Text::new(format!(
-                "{} parts fitted. Drag parts onto the car, or off it.",
-                shell.garage.placements.len()
+                "{} part{} fitted. Drag parts onto the car, or off it.",
+                shell.garage.placements.len(),
+                if shell.garage.placements.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             )),
             TextFont {
                 font_size: FontSize::Px(9.8),
@@ -6139,7 +6081,9 @@ fn render_mobile_shell(
         ShellScreen::Credits => {
             render_credits_screen(commands, body, shell, catalog, chrome);
         }
-        ShellScreen::MatchResult => render_match_result_screen(commands, body, shell, chrome, 2),
+        ShellScreen::MatchResult => {
+            render_match_result_screen(commands, body, shell, net, chrome, 2)
+        }
     }
 
     if let Some(err) = &shell.loading_error {
@@ -6946,10 +6890,93 @@ fn render_credits_screen(
     }
 }
 
+fn render_room_chat(
+    commands: &mut Commands,
+    right: Entity,
+    shell: &ShellState,
+    net: &ShellNetClient,
+    chrome: &ShellChromeSprites,
+    lines: usize,
+) {
+    commands.spawn((
+        ChildOf(right),
+        Text::new("V-NET ROOM CHAT"),
+        TextFont {
+            font_size: FontSize::Px(11.5),
+            ..default()
+        },
+        TextColor(C_AMBER),
+    ));
+    for line in net.chat_log.iter().rev().take(lines).rev() {
+        commands.spawn((
+            ChildOf(right),
+            Text::new(line.clone()),
+            TextFont {
+                font_size: FontSize::Px(11.0),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+    }
+    let bar = commands
+        .spawn((
+            ChildOf(right),
+            Node {
+                width: Val::Percent(100.0),
+                margin: UiRect::top(Val::Auto),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+        ))
+        .id();
+    let chan_lbl = match shell.mp_chat_channel {
+        1 => "TEAM".to_string(),
+        2 => {
+            let others: Vec<_> = net
+                .peers
+                .iter()
+                .filter(|p| Some(p.peer_id) != net.local_peer_id)
+                .collect();
+            if let Some(t) = others.get(shell.mp_whisper_peer_idx % others.len().max(1)) {
+                format!("TO:{}", t.name)
+            } else {
+                "WHISPER".to_string()
+            }
+        }
+        _ => "ALL".to_string(),
+    };
+    spawn_small_btn(
+        commands,
+        bar,
+        &chan_lbl,
+        ShellAction::MpCycleChatChannel,
+        C_AMBER,
+        chrome,
+    );
+    spawn_text_field(
+        commands,
+        bar,
+        "CHAT",
+        &shell.chat_input,
+        TextFieldId::ChatInput,
+        shell.focused_field == Some(TextFieldId::ChatInput),
+    );
+    spawn_small_btn(
+        commands,
+        bar,
+        "Send",
+        ShellAction::MpSendChat,
+        C_MINT,
+        chrome,
+    );
+}
+
 fn render_match_result_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
+    net: &ShellNetClient,
     chrome: &ShellChromeSprites,
     columns: u16,
 ) {
@@ -7090,7 +7117,6 @@ fn render_match_result_screen(
             banner,
             rows,
             is_mp,
-            is_host,
         }) => {
             commands.spawn((
                 ChildOf(card),
@@ -7120,7 +7146,7 @@ fn render_match_result_screen(
             let mut tracks: Vec<RepeatedGridTrack> = vec![
                 GridTrack::px(36.0),
                 GridTrack::flex(2.0),
-                GridTrack::flex(2.0),
+                GridTrack::flex(3.0),
             ];
             tracks.extend(vec![GridTrack::flex(1.0); stats]);
             let table = commands
@@ -7164,6 +7190,20 @@ fn render_match_result_screen(
                     cell(value.clone(), color);
                 }
             }
+            if *is_mp && net.ws_connected {
+                let chat = commands
+                    .spawn((
+                        ChildOf(card),
+                        Node {
+                            width: Val::Percent(100.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(4.0),
+                            ..default()
+                        },
+                    ))
+                    .id();
+                render_room_chat(commands, chat, shell, net, chrome, 4);
+            }
             let btns = commands
                 .spawn((
                     ChildOf(card),
@@ -7175,7 +7215,7 @@ fn render_match_result_screen(
                     },
                 ))
                 .id();
-            if !*is_mp || *is_host {
+            if !*is_mp || net.is_host() {
                 spawn_push_btn(
                     commands,
                     btns,

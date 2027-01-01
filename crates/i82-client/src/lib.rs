@@ -126,6 +126,7 @@ pub mod puffs;
 pub mod scene;
 pub mod screen_drops;
 pub mod shell;
+mod shock_ring;
 pub mod storm_bolt;
 pub mod wrecks;
 
@@ -1717,7 +1718,8 @@ pub struct VfxAssets {
     pub oil_strip_mats: [Handle<StandardMaterial>; ground_strips::FADE_STEPS],
     pub mine_mat: Handle<StandardMaterial>,
     pub explosion_mat: Handle<StandardMaterial>,
-    pub shockwave_mat: Handle<StandardMaterial>,
+    pub ring_mesh: Handle<Mesh>,
+    pub ring_mats: [Handle<StandardMaterial>; shock_ring::FADES],
     pub flare_mat: Handle<StandardMaterial>,
     pub chaff_mat: Handle<StandardMaterial>,
     /// One per `puffs::PuffKind`, then the rocket ribbon.
@@ -2060,16 +2062,8 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            shockwave_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.85, 0.60, 0.65),
-                base_color_texture: shock_tex,
-                emissive: LinearRgba::new(2.0, 1.2, 0.4, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            ring_mesh: meshes.add(shock_ring::mesh()),
+            ring_mats: shock_ring::materials(shock_tex, materials),
             flare_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(1.0, 0.96, 0.78, 0.96),
                 base_color_texture: flare_tex,
@@ -4551,57 +4545,7 @@ pub fn step_simulation_system(
         sim_res.session.toggle_player_headlights();
     }
     if keys.just_pressed(kb.poetry) || act("poetry") {
-        // Exact 23 retail SoundType: Poem clips from i82.zfs:master.vol Poetry_Data
-        const RETAIL_POEMS: &[&str] = &[
-            "ep001v01.wav",
-            "ep002v00.wav",
-            "ep003v00.wav",
-            "ep004v00.wav",
-            "ep005v00.wav",
-            "ep007v00.wav",
-            "ep008v00.wav",
-            "ep009v00.wav",
-            "ep011v00.wav",
-            "ep023v00.wav",
-            "gnta4v10.wav",
-            "gnta4v11.wav",
-            "gnta4v12.wav",
-            "gntauv00.wav",
-            "gntauv01.wav",
-            "gntauv02.wav",
-            "gntauv03.wav",
-            "gntauv04.wav",
-            "gntauv05.wav",
-            "gntauv06.wav",
-            "gntauv07.wav",
-            "gntauv08.wav",
-            "gntauv09.wav",
-        ];
-        let clip = RETAIL_POEMS[((time.elapsed_secs() * 7.0) as usize) % RETAIL_POEMS.len()];
-        #[cfg(target_arch = "wasm32")]
-        {
-            // W1: queue audio VO event only (avoid triple-play via duplicate MP poetry drain/JS keydown)
-            wasm_entry::queue_audio_event_json(format!(
-                "{{\"vo\":\"{clip}\",\"vol\":0.84,\"poetry\":true}}"
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let (Some(bank), Some(audio_assets)) =
-                (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
-            {
-                i82_audio::play_one_shot(
-                    &mut commands,
-                    bank,
-                    vfs.provider.as_ref(),
-                    audio_assets,
-                    &format!("Data/VO/{clip}"),
-                    0.84,
-                    time.elapsed_secs(),
-                    1.2,
-                );
-            }
-        }
+        sim_res.session.recite();
     }
     if keys.just_pressed(kb.map) || act("map") {
         sim_res.show_wireframe_map = !sim_res.show_wireframe_map;
@@ -5282,24 +5226,16 @@ pub fn step_simulation_system(
         for ev in &step_events {
             match ev {
                 SimEvent::Explosion { position, radius } => {
+                    // A car's own explosion is drawn with its `VehicleDestroyed`.
+                    if step_events.iter().any(|e| {
+                        matches!(e, SimEvent::VehicleDestroyed { position: at, on_foot: false, .. } if at == position)
+                    }) {
+                        continue;
+                    }
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.7, (*radius).max(2.5)));
-                    // Retail NR5: keep synthetic expanding shockwave ring + extra filler puffs
-                    // for Enhanced mode; Classic 1999 uses authentic SBX chunks + xplna01..08.
-                    if render_cfg.enhanced_lighting {
-                        commands.spawn((
-                            ExplosionFlash {
-                                age: 0.0,
-                                max_age: 0.55,
-                                max_radius: (*radius).max(2.5),
-                            },
-                            Mesh3d(vfx_assets.decal_mesh.clone()),
-                            MeshMaterial3d(vfx_assets.shockwave_mat.clone()),
-                            Transform::from_translation(*position + Vec3::Y * 0.22),
-                            ChildOf(sim_res.arena_root),
-                        ));
-                    }
+                    shock_ring::spawn(&mut commands, vfx_assets, sim_res.arena_root, *position);
                     // Wave 43A (A2): retail 8-frame xplna01..08.tga animated explosion billboard
                     commands.spawn((
                         ParticleVfx {
@@ -5369,34 +5305,25 @@ pub fn step_simulation_system(
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.9, 6.2));
+                    shock_ring::spawn(&mut commands, vfx_assets, sim_res.arena_root, *position);
+                    // The original has neither this fire picture nor the rising puffs below.
                     if render_cfg.enhanced_lighting {
                         commands.spawn((
-                            ExplosionFlash {
+                            ParticleVfx {
+                                velocity: Vec3::new(0.0, 1.4, 0.0),
                                 age: 0.0,
-                                max_age: 0.70,
-                                max_radius: 7.0,
+                                max_age: 0.64,
+                                start_scale: 2.2,
+                                end_scale: 9.0,
+                                gravity: 0.0,
                             },
-                            Mesh3d(vfx_assets.decal_mesh.clone()),
-                            MeshMaterial3d(vfx_assets.shockwave_mat.clone()),
-                            Transform::from_translation(*position + Vec3::Y * 0.25),
+                            AnimatedXplna,
+                            Mesh3d(vfx_assets.billboard_mesh.clone()),
+                            MeshMaterial3d(vfx_assets.xplna_mats[0].clone()),
+                            Transform::from_translation(*position + Vec3::Y * 2.2),
                             ChildOf(sim_res.arena_root),
                         ));
                     }
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: Vec3::new(0.0, 1.4, 0.0),
-                            age: 0.0,
-                            max_age: 0.64,
-                            start_scale: 2.2,
-                            end_scale: 9.0,
-                            gravity: 0.0,
-                        },
-                        AnimatedXplna,
-                        Mesh3d(vfx_assets.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_assets.xplna_mats[0].clone()),
-                        Transform::from_translation(*position + Vec3::Y * 2.2),
-                        ChildOf(sim_res.arena_root),
-                    ));
                     // Retail DLL 0x10068594..0x10068636 (R8): 16 radial fire-burst parents spaced
                     // every 22.5 deg in XZ (speed 8 m/s, 0.5 s lifetime, decel -v0/T) emitting
                     // pfx_oilfire.tga fire columns every 0.1 s.
@@ -5438,7 +5365,8 @@ pub fn step_simulation_system(
                             ChildOf(sim_res.arena_root),
                         ));
                     }
-                    for k in 0..10 {
+                    let puffs = if render_cfg.enhanced_lighting { 10 } else { 0 };
+                    for k in 0..puffs {
                         let a = (k as f32) * std::f32::consts::TAU / 10.0;
                         commands.spawn((
                             ParticleVfx {
@@ -7717,13 +7645,20 @@ pub fn sync_sim_visuals_system(
                 let floor_y = sim.world.sample_ground(v.position).height;
                 for (ci, (cent, cpos)) in chunks.into_iter().enumerate() {
                     let a = (ci as f32) * 1.37 + v.id as f32;
+                    let roll = (v.id.wrapping_mul(31) ^ (ci as u32 + 1).wrapping_mul(7919))
+                        .wrapping_mul(1_664_525);
+                    let scatter = |shift: u32| ((roll >> shift) & 0xff) as f32 / 127.5 - 1.0;
                     let radial = (cpos - v.position).normalize_or(Vec3::new(a.cos(), 0.6, a.sin()));
                     // Retail 0x1006923b..0x10069453: 10s lifetime, full parent velocity,
                     // ~5 m/s radial direction + upward scatter up to 15 m/s + spin up to 2π rad/s.
                     commands.entity(cent).insert(FlyingDebris {
                         velocity: v.velocity
                             + radial * 5.0
-                            + Vec3::new(a.cos() * 2.0, 5.0 + (ci % 4) as f32 * 3.0, a.sin() * 2.0),
+                            + Vec3::new(
+                                scatter(0) * 4.0,
+                                scatter(8).abs() * 15.0,
+                                scatter(16) * 4.0,
+                            ),
                         angular_velocity: Vec3::new(
                             a.cos() * std::f32::consts::TAU,
                             std::f32::consts::PI,
@@ -13214,6 +13149,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             Update,
             (
                 scene::mission_voice_system.after(step_simulation_system),
+                shock_ring::update.after(step_simulation_system),
                 hand_over_next_build_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system
@@ -16901,6 +16837,7 @@ mod wasm_entry {
             Update,
             (
                 scene::mission_voice_system.after(step_simulation_system),
+                shock_ring::update.after(step_simulation_system),
                 hand_over_next_build_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system

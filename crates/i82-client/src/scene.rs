@@ -155,9 +155,7 @@ pub fn mission_voice_system(
         ),
         _ => i82_audio::mission_voice_seconds(vfs.provider.as_ref(), clip),
     };
-    if let Some(runtime) = sim.session.mission_runtime.as_mut() {
-        runtime.voice_length(seconds);
-    }
+    sim.session.voice_length(seconds);
 }
 
 /// The page plays the lines and reports their length by number.
@@ -171,9 +169,8 @@ pub fn mission_voice_system(sim: Option<ResMut<ActiveSim>>, bank: Option<Res<I82
     if let Some((id, seconds)) = reported
         && id == sim.scene.voice_id
         && sim.scene.voice.is_empty()
-        && let Some(runtime) = sim.session.mission_runtime.as_mut()
     {
-        runtime.voice_length(seconds);
+        sim.session.voice_length(seconds);
     }
     let volume = if bank.is_some_and(|b| b.muted) {
         0.

@@ -88,6 +88,10 @@ pub(crate) enum Route {
         target: i32,
     },
     Ram,
+    /// Straight to a place, at a speed from the script (0x1000da38).
+    Direct {
+        speed: f32,
+    },
 }
 
 /// Stationary BUNK actors have script handles but do not enter the driving AI.
@@ -1409,6 +1413,11 @@ impl MissionRuntime {
         }
         self.voices.push_back(clip);
         self.next_voice(actions);
+    }
+
+    /// Lines that wait their turn behind whatever is being said.
+    pub(crate) fn queue_lines(&mut self, clips: impl IntoIterator<Item = String>) {
+        self.voices.extend(clips);
     }
 
     fn next_voice(&mut self, actions: &mut Vec<MissionAction>) {
@@ -2821,7 +2830,8 @@ impl MissionRuntime {
                         .filter(|(_, i)| Self::usable(&view.vehicles[*i]))
                         .and_then(|(ped, i)| ped.approach_door(&view.vehicles[i], view.world))
                         .unwrap_or(dst);
-                    self.routes.remove(&actor);
+                    let speed = arg_val(2) as f32;
+                    self.routes.insert(actor.clone(), Route::Direct { speed });
                     self.arrivals_read.remove(&actor);
                     self.actor_orders.insert(actor, ActorOrder::Goto(dst));
                 }

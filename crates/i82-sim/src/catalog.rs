@@ -126,6 +126,16 @@ pub struct GarageCatalog {
     pub lost_audio_clips: Vec<String>,
 }
 
+/// The other lines of `Poetry_Data` in `master.vol`: thanks, and no time for poems.
+pub const POETRY_THANKS: &[&str] = &[
+    "gnskyv36.wav",
+    "gnskyv37.wav",
+    "gnskyv38.wav",
+    "gnskyv39.wav",
+    "gnskyv40.wav",
+];
+pub const POETRY_NOT_NOW: &[&str] = &["gnskyv41.wav", "gnskyv42.wav", "gnskyv43.wav"];
+
 pub const RETAIL_POEMS: &[&str] = &[
     "ep001v01.wav",
     "ep002v00.wav",

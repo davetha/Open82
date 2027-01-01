@@ -479,6 +479,9 @@ pub struct SimSession {
     next_field_id: u64,
     next_status_id: u64,
     effects_rng: u32,
+    /// Lines waiting to be spoken where no mission script runs, and the time left of this one.
+    speech: std::collections::VecDeque<String>,
+    speech_left: f32,
     spawn_rng: u32,
     ai_gun_rng: u32,
     weather_state: world::WeatherState,
@@ -1254,6 +1257,8 @@ impl SimSession {
             next_field_id: 1,
             next_status_id: 1,
             effects_rng: vehicle::RETAIL_SEED,
+            speech: Default::default(),
+            speech_left: 0.,
             spawn_rng: 1,
             ai_gun_rng: 1,
             weather_state: Default::default(),
@@ -4210,6 +4215,14 @@ impl SimSession {
         }
         let pending = std::mem::take(&mut self.pending_cheats);
         self.events.extend(pending.events);
+        self.speech_left = (self.speech_left - dt).max(0.);
+        if self.speech_left <= 0.
+            && let Some(clip) = self.speech.pop_front()
+        {
+            // Until the host reports the real length.
+            self.speech_left = 20.;
+            self.events.push(SimEvent::MissionVo { clip });
+        }
         for veh in &mut self.vehicles {
             veh.paint_dents.clear();
             if freeze && !veh.is_player {
@@ -4893,6 +4906,9 @@ impl SimSession {
                     let mut goal = match order {
                         Some((ActorOrder::Goto(pos), route)) => {
                             let mut point = *pos;
+                            if let Some(mission::Route::Direct { speed }) = route {
+                                speed_limit = (speed > 0.).then_some(speed);
+                            }
                             if let Some(mission::Route::Path { speed, intent, .. }) = route {
                                 speed_limit = (speed > 0.).then_some(speed);
                                 if let mission::PathIntent::Evade(id) = intent
@@ -6205,6 +6221,55 @@ impl SimSession {
                 self.target_view_expired = true;
                 self.target_idle = 0.;
             }
+        }
+    }
+
+    /// The poetry key (0x100be1f0): Skye asks, Taurus recites and Skye thanks him. With an enemy
+    /// about she says "not now". Online the key does nothing.
+    pub fn recite(&mut self) {
+        if self.local_peer_id.is_some() || self.speech.len() > 3 {
+            return;
+        }
+        let team = self.player_team();
+        let hunted = self.next_target(Some(false), false).is_some()
+            || self.target_lock.targeted_vehicle_id.is_some_and(|id| {
+                self.vehicles.iter().any(|v| {
+                    v.id == id
+                        && self.player_target_valid(v)
+                        && (team == 0 || v.team != 0 && v.team != team)
+                })
+            });
+        let kinds: &[&[&str]] = if hunted {
+            &[catalog::POETRY_NOT_NOW]
+        } else {
+            &[
+                &["gnskyv35.wav"],
+                catalog::RETAIL_POEMS,
+                catalog::POETRY_THANKS,
+            ]
+        };
+        let lines: Vec<String> = kinds
+            .iter()
+            .map(|lines| {
+                self.effects_rng = self
+                    .effects_rng
+                    .wrapping_mul(214_013)
+                    .wrapping_add(2_531_011);
+                let roll = (self.effects_rng >> 16) as usize & 0x7fff;
+                lines[roll % lines.len()].to_owned()
+            })
+            .collect();
+        match &mut self.mission_runtime {
+            Some(rt) => rt.queue_lines(lines),
+            None => self.speech.extend(lines),
+        }
+    }
+
+    /// The host started the line of the last `MissionVo` event, or failed to (0 seconds).
+    pub fn voice_length(&mut self, seconds: f32) {
+        match &mut self.mission_runtime {
+            Some(rt) => rt.voice_length(seconds),
+            None => self.speech_left = seconds.clamp(0., 120.),
         }
     }
 
@@ -13746,6 +13811,58 @@ Springs = 0
         sim.match_team_count = 2;
         sim.set_game_mode(GameMode::KillFest);
         Some(sim)
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave263_poetry_is_a_small_scene_unless_an_enemy_is_near() {
+        let Some(mut sim) = wave53_bot_strip() else {
+            return;
+        };
+        let mut recite = |sim: &mut SimSession| {
+            sim.recite();
+            let mut said = Vec::new();
+            for _ in 0..12 {
+                for event in sim.step(FIXED_DT, &PlayerCommand::default()) {
+                    if let SimEvent::MissionVo { clip } = event {
+                        said.push(clip);
+                        sim.voice_length(2. * FIXED_DT);
+                    }
+                }
+            }
+            said
+        };
+        let said = recite(&mut sim);
+        assert!(matches!(&said[..], [no] if catalog::POETRY_NOT_NOW.contains(&no.as_str())));
+        sim.vehicles[1].destroyed = true;
+        let said = recite(&mut sim);
+        assert!(
+            matches!(&said[..], [ask, poem, thanks] if ask == "gnskyv35.wav"
+                && catalog::RETAIL_POEMS.contains(&poem.as_str())
+                && catalog::POETRY_THANKS.contains(&thanks.as_str())),
+            "{said:?}"
+        );
+        sim.local_peer_id = Some(7);
+        assert!(recite(&mut sim).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave263_path_to_target_keeps_the_scripts_speed() {
+        let mut sim = load_test_session_mode("t04", GameMode::KillFest, true).unwrap();
+        let mut fastest: f32 = 0.;
+        for _ in 0..80 * 60 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+            let rt = sim.mission_runtime.as_ref().unwrap();
+            for car in sim.vehicles.iter().filter(|v| v.is_active()) {
+                if let Some((_, Some(mission::Route::Direct { speed: 25. }))) =
+                    rt.vehicle_order(car)
+                {
+                    fastest = fastest.max(car.velocity.with_y(0.).length());
+                }
+            }
+        }
+        assert!((20. ..28.).contains(&fastest), "{fastest}");
     }
 
     #[test]

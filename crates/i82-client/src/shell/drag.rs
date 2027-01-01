@@ -33,7 +33,7 @@ struct Press {
 #[allow(clippy::too_many_arguments)]
 pub fn garage_drag_system(
     mut commands: Commands,
-    shell: Option<Res<ShellState>>,
+    shell: Option<ResMut<ShellState>>,
     catalog: Res<ShellCatalogRes>,
     vfs: Res<ActiveVfs>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -48,7 +48,8 @@ pub fn garage_drag_system(
     buttons: Query<(&ComputedNode, &UiGlobalTransform, &ShellAction)>,
     mut ghosts: Query<&mut Node>,
 ) {
-    let (Some(shell), Ok(win), Ok((root, root_node))) = (shell, window_q.single(), root.single())
+    let (Some(mut shell), Ok(win), Ok((root, root_node))) =
+        (shell, window_q.single(), root.single())
     else {
         return;
     };
@@ -60,6 +61,7 @@ pub fn garage_drag_system(
     if !usable {
         if let Some(ghost) = drag.press.take().and_then(|p| p.ghost) {
             commands.entity(ghost).despawn();
+            shell.dragged_from = None;
         }
         return;
     }
@@ -168,6 +170,7 @@ pub fn garage_drag_system(
             } else if press.ghost.is_none()
                 && let Some(image) = art.ensure(&file, vfs.provider.as_ref(), &mut images)
             {
+                shell.dragged_from = press.cell;
                 // Lights up the bays that take this part.
                 if press.cell.is_some()
                     && let Some(part) = press.part
@@ -207,6 +210,8 @@ pub fn garage_drag_system(
     }
     if released && let Some(ghost) = drag.press.take().and_then(|p| p.ghost) {
         commands.entity(ghost).despawn();
+        shell.dragged_from = None;
+        shell.dirty = true;
     }
 }
 

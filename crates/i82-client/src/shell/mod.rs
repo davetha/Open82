@@ -3275,7 +3275,6 @@ fn shell_net_and_art_poll_system(
                 banner: sim.session.mode_runtime.status_banner.clone(),
                 rows,
                 is_mp: net.ws_connected,
-                is_host: net.is_host(),
             });
             sh.screen = ShellScreen::MatchResult;
             sh.open = true;
@@ -3680,6 +3679,10 @@ fn handle_ws_packet(
             if net.is_host() {
                 net.announce(active_sim, "You have become the host of this game".into());
             }
+            // The results page now offers this player a rematch.
+            if let Some(shell) = shell {
+                shell.dirty = true;
+            }
         }
         "pong" => {
             let sent_ms = v.get("ts_ms").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -3717,6 +3720,9 @@ fn handle_ws_packet(
             }
             if let Some(sim) = active_sim {
                 sim.session.push_feed(line);
+            }
+            if let Some(shell) = shell.filter(|s| s.screen == ShellScreen::MatchResult) {
+                shell.dirty = true;
             }
         }
         "match_launched" | "match_restarted" | "match_changed" => {
@@ -4281,6 +4287,15 @@ fn mount_i82_dir_into_overlay(
     count
 }
 
+fn team_color_name(team: i32) -> &'static str {
+    match team {
+        2 => "Red",
+        3 => "Gold",
+        4 => "Grey",
+        _ => "Blue",
+    }
+}
+
 fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow> {
     let mr = &session.mode_runtime;
     let mut rows: Vec<ArenaResultRow> = mr
@@ -4304,7 +4319,7 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
             let (mut stats, sort_primary, sort_secondary) = match mr.mode {
                 GameMode::CaptureTheTrout => (
                     vec![
-                        ("TEAM", s.team.max(1).to_string()),
+                        ("TEAM", team_color_name(s.team).to_string()),
                         ("CATCHES", s.catches.to_string()),
                         ("SAVES", s.saves.to_string()),
                         ("NET", format!("{net_saves:+}")),
