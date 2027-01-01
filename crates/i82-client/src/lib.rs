@@ -576,6 +576,16 @@ pub struct ActiveSim {
     pub cam_mode: CameraMode,
     /// Which of the four F4 views is showing.
     pub cinematic_view: u8,
+    /// F3 pressed again: from the target back at the own car.
+    pub target_view_swapped: bool,
+    /// Lost Feature: looking ahead through the binoculars.
+    pub binoculars: bool,
+    /// How long the own car has been lying on its roof.
+    pub on_roof_for: f32,
+    /// The scores were opened for the finished match.
+    scores_at_end: bool,
+    /// Heading of the view that circles the car when a match is over.
+    pub match_end_yaw: f32,
     pub accumulator: f32,
     pub arena_root: Entity,
     skid_tracks: HashMap<u32, SkidPair>,
@@ -679,6 +689,8 @@ pub struct KeyBindings {
     pub show_scores: KeyCode,
     pub chat: KeyCode,
     pub team_chat: KeyCode,
+    /// Named in the original's key list, but it did nothing there.
+    pub binoculars: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -732,6 +744,7 @@ impl Default for KeyBindings {
             show_scores: KeyCode::Delete,
             chat: KeyCode::PageDown,
             team_chat: KeyCode::End,
+            binoculars: KeyCode::KeyO,
         }
     }
 }
@@ -789,6 +802,7 @@ impl KeyBindings {
             show_scores: KeyCode::Delete,
             chat: KeyCode::PageDown,
             team_chat: KeyCode::End,
+            binoculars: KeyCode::KeyO,
         }
     }
 }
@@ -964,12 +978,15 @@ impl KeyBindings {
         if let Some(k) = get("team_chat") {
             self.team_chat = k;
         }
+        if let Some(k) = get("binoculars") {
+            self.binoculars = k;
+        }
     }
 
     pub fn to_json(&self) -> String {
         let f = |k: KeyCode| keycode_to_name(k).unwrap_or("KeyW");
         format!(
-            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\"\n}}\n",
+            "{{\n  \"accelerate\": \"{}\",\n  \"brake\": \"{}\",\n  \"steer_left\": \"{}\",\n  \"steer_right\": \"{}\",\n  \"handbrake\": \"{}\",\n  \"fire\": \"{}\",\n  \"use_special\": \"{}\",\n  \"cycle_weapon\": \"{}\",\n  \"cycle_special\": \"{}\",\n  \"group_weapons\": \"{}\",\n  \"target_enemy\": \"{}\",\n  \"target_friendly\": \"{}\",\n  \"handgun\": \"{}\",\n  \"horn\": \"{}\",\n  \"exit_enter\": \"{}\",\n  \"map\": \"{}\",\n  \"start_engine\": \"{}\",\n  \"headlights\": \"{}\",\n  \"poetry\": \"{}\",\n  \"respawn\": \"{}\",\n  \"mute_audio\": \"{}\",\n  \"ped_roll_left\": \"{}\",\n  \"ped_roll_right\": \"{}\",\n  \"hardpoint_1\": \"{}\",\n  \"hardpoint_2\": \"{}\",\n  \"hardpoint_3\": \"{}\",\n  \"hardpoint_4\": \"{}\",\n  \"hardpoint_5\": \"{}\",\n  \"hardpoint_6\": \"{}\",\n  \"special_1\": \"{}\",\n  \"special_2\": \"{}\",\n  \"special_3\": \"{}\",\n  \"special_4\": \"{}\",\n  \"special_5\": \"{}\",\n  \"view_interior\": \"{}\",\n  \"view_chase\": \"{}\",\n  \"view_target\": \"{}\",\n  \"view_cinematic\": \"{}\",\n  \"look_left\": \"{}\",\n  \"look_right\": \"{}\",\n  \"look_back\": \"{}\",\n  \"show_scores\": \"{}\",\n  \"chat\": \"{}\",\n  \"team_chat\": \"{}\",\n  \"binoculars\": \"{}\"\n}}\n",
             f(self.accelerate),
             f(self.brake),
             f(self.steer_left),
@@ -1014,6 +1031,7 @@ impl KeyBindings {
             f(self.show_scores),
             f(self.chat),
             f(self.team_chat),
+            f(self.binoculars),
         )
     }
 
@@ -1031,6 +1049,8 @@ impl KeyBindings {
     }
 }
 
+/// The manual explains this; the original never says it in play.
+const ROOF_HINT: &str = "On your roof? Get out, walk to the door and press the same key again.";
 const RESPAWN_HINT: &str = "Press FIRE to get back in the fight.";
 
 /// Keeps a remote peer or MP bot's scoreboard `vehicle_name` in sync with its loaded
@@ -3516,6 +3536,11 @@ pub fn spawn_playable_arena(
             underground_blend: 0.0,
             look_yaw_offset: 0.0,
             cinematic_view: 0,
+            target_view_swapped: false,
+            binoculars: false,
+            on_roof_for: 0.0,
+            scores_at_end: false,
+            match_end_yaw: 0.0,
             handgun: default(),
             gamepad_input: None,
             gamepad_look: (0.0, 0.0),
@@ -3972,6 +3997,45 @@ fn ped_chase_camera(world: &i82_sim::world::SimWorld, ppos: Vec3, fwd: Vec3) -> 
     (pos, pos + fwd * 10.0 - Vec3::Y * 1.763)
 }
 
+/// Target view of `0x100c3750`: behind one car, facing the other. The odd aim, from below the
+/// near car and then tipped down by that angle, is the original's.
+fn target_view(near: Vec3, far: Vec3, radius: f32) -> (Vec3, Vec3) {
+    let d = radius.min(7.0) * if radius < 1.1 { 1.5 } else { 1.0 };
+    let back = 2.5 * if radius < 1.1 { 1.5 } else { 1.0 };
+    let to = (far - (near - Vec3::Y * back * radius)).normalize_or(Vec3::Z);
+    let look =
+        Quat::from_rotation_y(to.x.atan2(to.z)) * Quat::from_rotation_x(to.y.asin()) * Vec3::Z;
+    (near - look * 2.5 * d + Vec3::Y * 0.8 * d, look)
+}
+
+/// Match over, results not yet open: `0x100d87f3` circles the car.
+fn match_end_view_active(sim: &SimSession) -> bool {
+    let mr = &sim.mode_runtime;
+    mr.match_over && !mr.match_exit_due() && sim.mission_runtime.is_none()
+}
+
+/// `0x100c5470`: 15 degrees down, 4.08 radii back.
+fn match_end_view(sim: &SimSession, pivot: Vec3, radius: f32, yaw: f32) -> (Vec3, Vec3) {
+    let look = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(0.2618) * Vec3::Z;
+    let eye = clamp_camera_against_world(&sim.world, pivot, pivot - look * 4.08 * radius);
+    (eye, eye + look)
+}
+
+/// The view the HUD goes by. The original shows gauges and radar only to a living driver, and
+/// not in the circling, fixed or reversed views (`0x101408f0`).
+fn hud_view(sim: &ActiveSim) -> CameraMode {
+    let on_foot = sim.session.player_control == ControlMode::OnFoot;
+    let wrecked = !on_foot && sim.session.awaiting_respawn();
+    match sim.cam_mode {
+        _ if wrecked || sim.binoculars || match_end_view_active(&sim.session) => {
+            CameraMode::Cinematic
+        }
+        CameraMode::Target if !on_foot && sim.target_view_swapped => CameraMode::Cinematic,
+        CameraMode::Cinematic if on_foot => CameraMode::Chase,
+        mode => mode,
+    }
+}
+
 /// The four F4 cameras, fixed to the car (0x10059264): past the left front wheel, back past
 /// the left rear wheel, under the nose, and straight down from above.
 fn cinematic_view(
@@ -4007,19 +4071,26 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
         let v = &sim.vehicles[pidx];
         let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
         let fwd = (rot * Vec3::Z).normalize_or(Vec3::Z);
-        let effective_mode = if v.destroyed && mode != CameraMode::FreeCam {
-            CameraMode::Cinematic
-        } else {
-            mode
-        };
-        if mode == CameraMode::Cinematic && !v.destroyed {
+        if match_end_view_active(sim) && mode != CameraMode::FreeCam {
+            let pivot = pos + rot * v.spec.bbox_center;
+            return match_end_view(sim, pivot, v.spec.view_radius, sim_res.match_end_yaw);
+        }
+        if sim_res.binoculars && mode != CameraMode::FreeCam {
+            let flat = fwd.with_y(0.0).normalize_or(Vec3::Z);
+            let eye = pos + Vec3::Y * (v.spec.half_height + 0.9) + flat * 0.3;
+            return (
+                eye,
+                eye + Quat::from_rotation_y(sim_res.look_yaw_offset) * flat,
+            );
+        }
+        if mode == CameraMode::Cinematic {
             let (eye, target) = cinematic_view(&v.spec, pos, rot, sim_res.cinematic_view);
             if sim_res.cinematic_view < 3 {
                 return (eye, target);
             }
             return (clamp_camera_against_world(&sim.world, pos, eye), target);
         }
-        let (raw_pos, target) = match effective_mode {
+        let (raw_pos, target) = match mode {
             CameraMode::Hood => (
                 pos + rot * Vec3::new(0.0, v.spec.pov_local.y + 0.28, v.spec.half_length * 0.28),
                 pos + fwd * 30.0 + Vec3::Y * 1.25,
@@ -4034,31 +4105,27 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
                 )
             }
             CameraMode::Target => {
-                // Retail F3 Target View: camera sits behind/above player framing both player & locked target
-                let tgt_pos = sim
+                let other = sim
                     .target_lock
                     .targeted_vehicle_id
-                    .and_then(|tid| sim.vehicles.iter().find(|o| o.id == tid && !o.destroyed))
-                    .map(|o| {
-                        sim_res
-                            .interpolated_vehicle_pose(o.id, o.position, o.rotation)
-                            .0
-                    });
-                if let Some(tp) = tgt_pos {
-                    let to_t = (tp - pos).normalize_or(fwd);
-                    let dist = (1.6 * v.spec.bounding_radius).clamp(5.5, 9.0);
-                    (pos - to_t * dist + Vec3::Y * 3.1, tp + Vec3::Y * 1.0)
-                } else {
-                    let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
-                    (pivot - fwd * 6.0 + Vec3::Y * 2.2, pivot + fwd * 8.0)
+                    .and_then(|tid| sim.vehicles.iter().find(|o| o.id == tid && !o.destroyed));
+                if let Some(o) = other {
+                    let (opos, orot) =
+                        sim_res.interpolated_vehicle_pose(o.id, o.position, o.rotation);
+                    let here = pos + rot * v.spec.bbox_center;
+                    let there = opos + orot * o.spec.bbox_center;
+                    let (near, (eye, look)) = if sim_res.target_view_swapped {
+                        (there, target_view(there, here, o.spec.view_radius))
+                    } else {
+                        (here, target_view(here, there, v.spec.view_radius))
+                    };
+                    let eye = clamp_camera_against_world(&sim.world, near, eye);
+                    return (eye, eye + look);
                 }
+                let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+                (pivot - fwd * 6.0 + Vec3::Y * 2.2, pivot + fwd * 8.0)
             }
-            CameraMode::Cinematic => {
-                let angle = sim.sim_time * 0.35 + 0.55;
-                let offset = Vec3::new(angle.sin() * 11.5, 4.2, angle.cos() * 11.5);
-                (pos + offset, pos + Vec3::Y * 1.1)
-            }
-            CameraMode::Chase | CameraMode::FreeCam => {
+            CameraMode::Chase | CameraMode::FreeCam | CameraMode::Cinematic => {
                 let (eye, look) = retail_chase_view(
                     &v.spec,
                     pos,
@@ -4069,9 +4136,9 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
                 (eye, eye + look)
             }
         };
-        if effective_mode == CameraMode::Interior {
+        if mode == CameraMode::Interior {
             (raw_pos, target)
-        } else if effective_mode == CameraMode::Hood {
+        } else if mode == CameraMode::Hood {
             let min_y = sim.world.sample_ground(raw_pos).height + 0.9;
             (
                 Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
@@ -4080,7 +4147,7 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
         } else {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
-            if matches!(effective_mode, CameraMode::Chase | CameraMode::FreeCam) {
+            if matches!(mode, CameraMode::Chase | CameraMode::FreeCam) {
                 (eye, eye + (target - raw_pos))
             } else {
                 (eye, target)
@@ -4089,8 +4156,14 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
     } else {
         let (ppos, pyaw) = sim_res.interpolated_pedestrian_pose();
         let fwd = Vec3::new(pyaw.sin(), 0.0, pyaw.cos());
-        if matches!(mode, CameraMode::Interior | CameraMode::Hood) {
-            let eye = ppos + Vec3::Y * 1.62 + fwd * 0.12;
+        if match_end_view_active(sim) && mode != CameraMode::FreeCam {
+            return match_end_view(sim, ppos + Vec3::Y * 0.9, 1.0, sim_res.match_end_yaw);
+        }
+        if sim_res.binoculars || matches!(mode, CameraMode::Interior | CameraMode::Hood) {
+            let dead = sim.pedestrian.health <= 0.0;
+            // The glasses are held out past the gun.
+            let ahead = if sim_res.binoculars { 1.0 } else { 0.12 };
+            let eye = ppos + Vec3::Y * if dead { 0.35 } else { 1.62 } + fwd * ahead;
             (eye, eye + fwd * 14.0)
         } else {
             ped_chase_camera(&sim.world, ppos, fwd)
@@ -4457,6 +4530,8 @@ pub fn step_simulation_system(
         sim_res.cam_mode = CameraMode::Chase;
     } else if keys.just_pressed(kb.view_target) {
         if sim_res.session.find_target_for_view() {
+            sim_res.target_view_swapped =
+                sim_res.cam_mode == CameraMode::Target && !sim_res.target_view_swapped;
             sim_res.cam_mode = CameraMode::Target;
         }
     } else if keys.just_pressed(kb.view_cinematic) {
@@ -4468,6 +4543,11 @@ pub fn step_simulation_system(
     } else if keys.just_pressed(KeyCode::F7) {
         sim_res.cam_mode = CameraMode::Hood;
     }
+    let lost = audio_bank.as_deref().is_some_and(|b| b.lost_features_audio);
+    if keys.just_pressed(kb.binoculars) && lost {
+        sim_res.binoculars = !sim_res.binoculars;
+    }
+    sim_res.binoculars &= lost && !sim_res.session.awaiting_respawn();
     // Retail U3 (`bindings.def`): when retail Numpad driving is active, free Arrow keys for
     // Look Left / Look Right / Look Back instead of hard-wiring them to steer/brake.
     let retail_numpad_driving = kb.accelerate == KeyCode::Numpad8
@@ -4581,11 +4661,40 @@ pub fn step_simulation_system(
         if before < 2.0 && sim_res.dead_for >= 2.0 {
             sim_res.session.push_feed(RESPAWN_HINT.to_string());
         }
+        // 0x10141c9c: the scores open by themselves, and close with the new car.
+        let online = sim_res.session.local_peer_id.is_some();
+        if online && before < 3.0 && sim_res.dead_for >= 3.0 {
+            sim_res.show_scoreboard = true;
+            sim_res.show_wireframe_map = false;
+        }
     } else {
+        if sim_res.dead_for >= 3.0 && sim_res.session.local_peer_id.is_some() {
+            sim_res.show_scoreboard = false;
+        }
         if sim_res.dead_for >= 2.0 {
             sim_res.session.retract_feed(RESPAWN_HINT);
         }
         sim_res.dead_for = 0.0;
+    }
+    let on_roof = sim_res.session.player_vehicle_index().is_some_and(|i| {
+        let v = &sim_res.session.vehicles[i];
+        v.is_active() && v.up().y < 0.0 && v.velocity.length() < 1.0
+    });
+    let before = sim_res.on_roof_for;
+    sim_res.on_roof_for = if on_roof {
+        before + time.delta_secs()
+    } else {
+        0.0
+    };
+    if before < 4.0 && sim_res.on_roof_for >= 4.0 {
+        sim_res.session.push_feed(ROOF_HINT.to_string());
+    }
+    // 0x100d86d0: online the scores come up when the match is over.
+    let over = sim_res.session.mode_runtime.match_over;
+    if over != sim_res.scores_at_end && sim_res.session.local_peer_id.is_some() {
+        sim_res.scores_at_end = over;
+        sim_res.show_scoreboard = over;
+        sim_res.show_wireframe_map = false;
     }
     if player_inactive_or_pending || sim_res.session.player_control == ControlMode::OnFoot {
         sim_res.key_pedals = [0.0; 2];
@@ -4778,6 +4887,8 @@ pub fn step_simulation_system(
         fire_button,
     );
     let prev_mode = sim_res.session.player_control;
+    // Coming back to life opens no door.
+    let was_dead = sim_res.session.awaiting_respawn();
     // Cap WebAssembly fixed-step accumulator to 6 ticks (0.075s = 13.3 FPS floor) so normal
     // 15–60 FPS WebGL2 frames never truncate real elapsed time or stall sub-tick interpolation,
     // while still preventing runaway catch-up spirals after tab switches or GC pauses.
@@ -6373,7 +6484,7 @@ pub fn step_simulation_system(
             if cycled_wpn {
                 queue_wasm_one_shot(bank, "wpselect.wav", 0.40, now_secs, 0.12);
             }
-            if prev_mode != sim_res.session.player_control {
+            if prev_mode != sim_res.session.player_control && !was_dead {
                 // Retail DLL 0x10056d48/0x10069c1d (CAR +75c = pintocar.wav on exit) &
                 // 0x10091b97/0x1009a012 (PEDO +754 = poutocar.wav on boarding).
                 let wav = if sim_res.session.player_control == ControlMode::OnFoot {
@@ -6682,7 +6793,7 @@ pub fn step_simulation_system(
                 0.12,
             );
         }
-        if prev_mode != sim_res.session.player_control {
+        if prev_mode != sim_res.session.player_control && !was_dead {
             // Retail DLL 0x10056d48/0x10069c1d (CAR +75c = pintocar.wav on exit) &
             // 0x10091b97/0x1009a012 (PEDO +754 = poutocar.wav on boarding).
             let wav = if sim_res.session.player_control == ControlMode::OnFoot {
@@ -6806,7 +6917,7 @@ pub fn step_simulation_system(
         && sim_res.session.mode_runtime.mode != GameMode::Race;
     if let Some(mut hud) = hud_state {
         hud.snapshot = snap;
-        hud.cam_mode = sim_res.cam_mode;
+        hud.cam_mode = hud_view(&sim_res);
         hud.fog_1999 = render_cfg.authentic_1999_fog;
         hud.muted = muted;
         hud.look_yaw_offset = sim_res.look_yaw_offset;
@@ -6821,7 +6932,7 @@ pub fn step_simulation_system(
     } else {
         commands.insert_resource(HudState {
             snapshot: snap,
-            cam_mode: sim_res.cam_mode,
+            cam_mode: hud_view(&sim_res),
             look_yaw_offset: sim_res.look_yaw_offset,
             fog_1999: render_cfg.authentic_1999_fog,
             muted,
@@ -11652,7 +11763,11 @@ pub fn camera_controller_system(
     });
     if let Projection::Perspective(ref mut persp) = *proj {
         let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
-        let target_fov = resolve_camera_fov_rad_for_aspect(mission_fov_degrees, persp.aspect_ratio);
+        let mut target_fov =
+            resolve_camera_fov_rad_for_aspect(mission_fov_degrees, persp.aspect_ratio);
+        if active_sim.as_ref().is_some_and(|s| s.binoculars) {
+            target_fov *= 0.2;
+        }
         if (persp.near - target_near).abs() > 1e-4 {
             persp.near = target_near;
         }
@@ -11687,6 +11802,11 @@ pub fn camera_controller_system(
             let target_pitch = 0.174_532_92_f32;
             let alpha_pitch = 1.0 - (-dt / 0.30).exp();
             sim_res.chase_pitch += (target_pitch - sim_res.chase_pitch) * alpha_pitch;
+        }
+
+        if match_end_view_active(&sim_res.session) {
+            let turn = (0.663_225 * dt).min(0.628_318_5);
+            sim_res.match_end_yaw = (sim_res.match_end_yaw + turn) % std::f32::consts::TAU;
         }
 
         if let Some(view) = sim_res.scene.camera(sim_res.interp_alpha()) {
@@ -12650,8 +12770,10 @@ fn sync_planar_water_reflection_system(
 fn toggle_rear_view_mirror(
     keys: Res<ButtonInput<KeyCode>>,
     mut enabled: ResMut<RearViewMirrorEnabled>,
+    shell: Option<Res<crate::shell::state::ShellState>>,
 ) {
-    if keys.just_pressed(KeyCode::KeyN) {
+    let typing = shell.is_some_and(|s| s.open || s.ingame_chat_open);
+    if keys.just_pressed(KeyCode::KeyN) && !typing {
         enabled.0 = !enabled.0;
     }
 }
@@ -12798,6 +12920,7 @@ fn sync_rear_view_mirror(
         && let Some(sim) = sim.as_deref()
         && let Some(pose) = rear_view_pose(sim)
         && let Ok(window) = windows.single()
+        && hud_view(sim) != CameraMode::Cinematic
         && let Some(viewport) = rear_view_viewport_for_mode(window.physical_size(), sim.cam_mode)
     {
         camera.viewport = Some(viewport);
@@ -20981,5 +21104,16 @@ Vehicle_Data {
             assert!(a == b, "record {i} differs");
         }
         assert_eq!(off.len(), on.len());
+    }
+
+    #[test]
+    fn wave264_target_view_looks_over_the_near_car_at_the_far_one() {
+        let (near, far) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 30.0));
+        let (eye, look) = target_view(near, far, 2.8);
+        assert!(eye.z < -6.0 && eye.z > -7.1, "{eye}");
+        assert!(eye.y > 3.5 && look.y < 0.0 && look.z > 0.9, "{eye} {look}");
+        // Pressed again: from the other car back at the own one.
+        let (eye, look) = target_view(far, near, 2.8);
+        assert!(eye.z > 36.0 && look.z < -0.9, "{eye} {look}");
     }
 }

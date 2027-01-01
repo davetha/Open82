@@ -493,6 +493,7 @@ pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("show_scores", "Scoreboard"),
     ("chat", "In-Game Chat"),
     ("team_chat", "Team Chat"),
+    ("binoculars", "Binoculars (Lost Features)"),
 ];
 
 pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
@@ -541,6 +542,7 @@ pub fn get_keybind(kb: &KeyBindings, id: &str) -> KeyCode {
         "show_scores" => kb.show_scores,
         "chat" => kb.chat,
         "team_chat" => kb.team_chat,
+        "binoculars" => kb.binoculars,
         _ => KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
     }
 }
@@ -591,6 +593,7 @@ fn assign_keybind_raw(kb: &mut KeyBindings, id: &str, code: KeyCode) {
         "show_scores" => kb.show_scores = code,
         "chat" => kb.chat = code,
         "team_chat" => kb.team_chat = code,
+        "binoculars" => kb.binoculars = code,
         _ => {}
     }
 }

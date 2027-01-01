@@ -1263,9 +1263,11 @@ fn sync_cockpit_duplicate_visibility(
     let on_foot = state
         .as_ref()
         .is_some_and(|s| s.snapshot.control_mode == ControlMode::OnFoot);
-    let hide_all_cockpit = state
-        .as_ref()
-        .is_some_and(|s| s.cam_mode == CameraMode::Interior && !on_foot && !s.snapshot.no_cockpit);
+    let hide_all_cockpit = state.as_ref().is_some_and(|s| match s.cam_mode {
+        CameraMode::Interior => !on_foot && !s.snapshot.no_cockpit,
+        CameraMode::Cinematic => true,
+        _ => false,
+    });
     for (mut node, vehicle_only) in &mut dup_q {
         let hide = hide_all_cockpit || (on_foot && vehicle_only.is_some());
         let target = if hide { Display::None } else { Display::Flex };

@@ -4957,7 +4957,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,
@@ -5408,7 +5408,7 @@ fn render_options_screen(
             spawn_push_btn(
                 commands,
                 body,
-                "Mission Subtitles / Captions",
+                "Subtitles (If the Game Files Have Any)",
                 on_off(shell.subtitles_enabled),
                 ShellAction::OptionsToggleSubtitles,
                 chrome,

@@ -4363,7 +4363,10 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
                     s.kills as i32,
                 ),
             };
-            if mr.mode != GameMode::Race {
+            // Hot Potato never counts a death (0x1004158b), LOSSES says it.
+            if mr.mode == GameMode::HotPotato {
+                stats.extend(fights.into_iter().take(1));
+            } else if mr.mode != GameMode::Race {
                 stats.extend(fights);
             }
             ArenaResultRow {
