@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=249";
+import init, * as wasm from "./pkg/i82_client.js?v=250";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -853,6 +853,8 @@ function pollPhysicalGamepad(menuOpen) {
     pads[0];
   gpIndex = pad?.index ?? null;
   if (!pad) {
+    // A pad that is unplugged mid-look would leave the view turned.
+    wasm.set_gamepad_look?.(0, 0);
     if (gpWasDriving) {
       gpWasDriving = false;
       wasm.set_gamepad_input?.(0, 0, 0, false, false, false, false);
@@ -1082,8 +1084,12 @@ function startHostBridgeLoop() {
             inp.onchange = async () => {
               const f = inp.files?.[0];
               if (!f) return;
-              const txt = await f.text();
-              wasm.import_shell_vdf?.(f.name, txt);
+              try {
+                wasm.import_shell_vdf?.(f.name, await f.text());
+              } catch (err) {
+                console.error("car import failed", err);
+                window.alert(`${f.name} could not be read: ${err?.message || err}`);
+              }
             };
             inp.click();
           }
@@ -1115,7 +1121,12 @@ function startHostBridgeLoop() {
                   }
                 }
               }
-            } catch {}
+            } catch (err) {
+              console.error("host action failed", act, err);
+              if (act.includes('"download_vdf"')) {
+                window.alert(`The car file could not be saved: ${err?.message || err}`);
+              }
+            }
           }
         }
       }
@@ -1416,7 +1427,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=249", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=250", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
