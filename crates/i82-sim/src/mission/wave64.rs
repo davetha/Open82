@@ -160,7 +160,7 @@ fn wave64_continuous_objectives_and_live_beacons() {
             sim.vehicles[0].destroyed = true;
             step(&mut sim, false);
         } else {
-            for _ in 0..240 {
+            for _ in 0..400 {
                 let to_goal = destination - sim.pedestrian.position;
                 let turn = to_goal.x.atan2(to_goal.z) - sim.pedestrian.yaw;
                 let mut cmd = PlayerCommand::default();

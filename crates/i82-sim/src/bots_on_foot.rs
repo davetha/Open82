@@ -39,7 +39,7 @@ impl BotOnFoot {
             velocity: self.ped.velocity,
             yaw: self.ped.yaw,
             grounded: self.ped.grounded,
-            anim: self.ped.anim_state as u8,
+            anim: self.ped.wire_anim(),
             model: None,
         }
     }

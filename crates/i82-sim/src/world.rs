@@ -3552,14 +3552,13 @@ impl SimWorld {
         &mut self,
         ped_pos: Vec3,
         ped_forward: Vec3,
-    ) -> Vec<(String, Vec3)> {
-        let Some(sw) = self.switches.iter_mut().find(|sw| {
+    ) -> Option<(String, Vec3, bool)> {
+        let sw = self.switches.iter_mut().find(|sw| {
             sw.position.distance_squared(ped_pos) < 4. && ped_forward.dot(sw.forward) < -0.5
-        }) else {
-            return vec![];
-        };
-        sw.is_open_state = !sw.is_open_state;
-        vec![(sw.sound.clone(), sw.position)]
+        })?;
+        let was_open = sw.is_open_state;
+        sw.is_open_state = !was_open;
+        Some((sw.sound.clone(), sw.position, was_open))
     }
 
     // triggerGate and isOpen dispatch on the named placement. Linking

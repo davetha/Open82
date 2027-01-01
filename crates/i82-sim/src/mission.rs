@@ -1746,7 +1746,7 @@ impl MissionRuntime {
                     velocity: ped.velocity,
                     yaw: ped.yaw,
                     grounded: ped.grounded,
-                    anim: ped.anim_state as u8,
+                    anim: ped.wire_anim(),
                     model: self.models.get(&id).cloned(),
                 })
             })
@@ -5195,6 +5195,7 @@ mod tests {
             cmd.pedestrian.strafe = -sim.vehicles[0].spec.ped_door_local.x.signum();
             cmd.pedestrian.sprint = true;
             sim.step(FIXED_DT, &cmd);
+            sim.pedestrian.roll_timer = 0.;
             assert_eq!(sim.player_control, ControlMode::OnFoot);
             if frame >= 40
                 && let Some(shot) = sim

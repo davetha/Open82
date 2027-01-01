@@ -1371,7 +1371,11 @@ fn wave78_t17_blast_transfer() {
             }
             match tick {
                 3 => command(&mut sim, "setInvincibility", &[from, 1]),
-                6 => command(&mut sim, "exitVehicle", &[user]),
+                6 => {
+                    command(&mut sim, "exitVehicle", &[user]);
+                    // The blast below is measured from the door.
+                    sim.pedestrian.roll_timer = 0.;
+                }
                 9 => command(&mut sim, "setInvincibility", &[to, 1]),
                 12 => command(&mut sim, "setInvincibility", &[from, 0]),
                 15 if aboard => {
@@ -5825,13 +5829,13 @@ fn wave109_structures() {
     assert_eq!(sim.events.len(), 2);
     assert!(
         w.activate_switch_near(center + Vec3::Y * 2., -Vec3::Z)
-            .is_empty()
+            .is_none()
     );
     assert!(
         w.activate_switch_near(center, Vec3::new(0., 0., -0.5))
-            .is_empty()
+            .is_none()
     );
-    assert_eq!(w.activate_switch_near(center + Vec3::X, -Vec3::Z).len(), 1);
+    assert!(w.activate_switch_near(center + Vec3::X, -Vec3::Z).is_some());
     assert!(w.is_open("switch1") && !w.is_open("Gate1"));
     assert!(!w.trigger_gate("door.stf"));
     assert!(w.trigger_gate("gate1"));

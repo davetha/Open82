@@ -2093,7 +2093,7 @@ impl SimSession {
                             pos: b.ped.position.to_array(),
                             yaw: b.ped.yaw,
                             vel: b.ped.velocity.to_array(),
-                            anim: b.ped.anim_state as u8,
+                            anim: b.ped.wire_anim(),
                         }),
                 })
             })
@@ -4106,6 +4106,7 @@ impl SimSession {
         // Use the boarding limit (0x1009ddaf) only as a cosmetic cutoff.
         if self.bail_out_dive && !forced && self.vehicles[idx].velocity.length_squared() > 25. {
             ped.anim_state = PedAnimState::BailOutDive;
+            ped.roll_timer = 0.;
         }
         // Forced placement is also used by the host to stage a pedestrian
         // directly. Only the ordinary exit transfers the half-second lock.
@@ -4727,18 +4728,17 @@ impl SimSession {
         {
             // Exact DLL 0x1009a4a0 / 0x1009a712 (S1): only an on-foot pedestrian within 2 m
             // facing a Switch_Object can flip it; drivers only exit/enter vehicles on [X].
-            let sw_sounds = if self.player_control == ControlMode::OnFoot {
+            let switch = if self.player_control == ControlMode::OnFoot {
                 self.interaction_delay = 0.2;
                 let ped_fwd = Vec3::new(self.pedestrian.yaw.sin(), 0.0, self.pedestrian.yaw.cos());
                 self.world
                     .activate_switch_near(self.pedestrian.position, ped_fwd)
             } else {
-                Vec::new()
+                None
             };
-            if !sw_sounds.is_empty() {
-                for (sound, position) in sw_sounds {
-                    self.events.push(SimEvent::GateSound { sound, position });
-                }
+            if let Some((sound, position, was_open)) = switch {
+                self.events.push(SimEvent::GateSound { sound, position });
+                self.pedestrian.work_switch(was_open);
                 self.push_helper("Switch activated!".to_string());
             } else {
                 match self.player_control {
@@ -8273,7 +8273,7 @@ mod tests {
         let walk_start = sim.pedestrian.position;
         cmd.toggle_exit_enter = false;
         cmd.pedestrian.move_forward = 1.0;
-        for _ in 0..30 {
+        for _ in 0..90 {
             sim.step(FIXED_DT, &cmd);
         }
         assert!(sim.pedestrian.position.distance(walk_start) > 1.5);

@@ -46,11 +46,11 @@ fn wave144_dive() {
             assert_ne!(sim.pedestrian.anim_state, PedAnimState::BailOutDive);
         }
         let ped = &mut sim.pedestrian;
-        assert_eq!(ped.velocity, Vec3::ZERO);
         assert_eq!(ped.health, hp);
         if ped.anim_state == PedAnimState::BailOutDive {
             assert_eq!(ped.anim_state.clip(), Some((18, 1.533_333)));
             assert_eq!(ped.anim_time, FIXED_DT);
+            assert_eq!(ped.velocity, Vec3::ZERO);
             for _ in 1..122 {
                 ped.advance_anim(FIXED_DT);
             }

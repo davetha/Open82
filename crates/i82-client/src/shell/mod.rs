@@ -3432,7 +3432,7 @@ fn shell_net_and_art_poll_system(
                 .iter()
                 .enumerate()
                 .fold(0u8, |acc, (i, &b)| acc | if b { 1 << i } else { 0 });
-            let ped_anim = crate::ped_animation_code(ped);
+            let ped_anim = ped.wire_anim();
             // P1-19 + Wave 202: Only attach the full multi-KB custom_vdf payload when it changed,
             // when room peer membership changed, or every 5 seconds as a lightweight keepalive.
             // Transitioning Some(_) -> None sends Some("") (explicit clear token per mp.rs Wave 86B).

@@ -221,7 +221,7 @@ use i82_render::{
     stamp_paint_damage_rgba, water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
-use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
+use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, ROLL_DURATION};
 use i82_sim::vehicle::VehicleState;
 use i82_sim::weapons::{BlastLook, HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
@@ -2366,6 +2366,9 @@ pub struct PedRig {
     clip: usize,
     recoil: Option<f32>,
     override_duration: Option<f32>,
+    /// What another player's machine said last, and for how long.
+    code: u8,
+    code_time: f32,
 }
 
 /// The cut swing goes to the left, as if at a driver through the door. Turning the body right
@@ -2386,42 +2389,42 @@ pub fn ped_anim_code_to_clip(code: u8) -> usize {
         4 => 5,
         5 => 23,
         7 => 7,
-        129 => 17,
         _ => 15,
     }
 }
 
-pub(crate) fn ped_animation_code(ped: &PedestrianState) -> u8 {
-    if ped.health <= 0.0 {
-        i82_sim::PedAnimState::Collapse as u8
-    } else if ped.anim_state == i82_sim::PedAnimState::Punch {
-        ped.anim_state as u8
-    } else if ped.swimming {
-        6
-    } else if ped.roll_timer > 0.0 {
-        if ped.roll_dir < 0.0 { 3 } else { 4 }
-    } else if !ped.grounded {
-        2
-    } else if ped.handgun_cooldown > 0.05 {
-        5
-    } else if ped.velocity.with_y(0.0).length_squared() > 0.25 * 0.25 {
-        1
-    } else {
-        0
-    }
-}
-
 impl PedRig {
+    /// One of the states with a clip of its own, `time` seconds in.
+    fn pose(&mut self, state: i82_sim::PedAnimState, time: f32) {
+        let Some((clip, duration)) = state.clip() else {
+            return;
+        };
+        let time = if state.repeats() {
+            time % duration
+        } else {
+            time.min(duration)
+        };
+        self.clip = clip;
+        self.phase = if state.backwards() {
+            duration - time
+        } else {
+            time
+        };
+        self.override_duration = Some(duration);
+        self.recoil = None;
+    }
+
     fn advance(&mut self, code: u8, velocity: Vec3, yaw: f32, dt: f32) {
         let speed = velocity.with_y(0.0).length();
         let backward = velocity.dot(Vec3::new(yaw.sin(), 0.0, yaw.cos())) < -0.25;
         let motion = match code {
-            2..=4 | 129 => code,
+            2..=4 => code,
             _ if speed <= 0.25 => 0,
             _ if backward => 7,
             _ => 1,
         };
         let clip = ped_anim_code_to_clip(motion);
+        self.override_duration = None;
         if self.clip != clip {
             self.clip = clip;
             self.phase = 0.0;
@@ -10126,6 +10129,10 @@ pub fn animate_pedestrian_rig_system(
     for mut rig in &mut rig_q {
         if let Some(id) = rig.peer_id {
             if let Some(rp) = sim.remote_pedestrians.iter().find(|rp| rp.peer_id == id) {
+                if rig.code != rp.anim {
+                    (rig.code, rig.code_time) = (rp.anim, 0.);
+                }
+                rig.code_time += dt;
                 if rp.is_dead()
                     && let Some((clip, duration)) = i82_sim::PedAnimState::Collapse.clip()
                 {
@@ -10142,7 +10149,11 @@ pub fn animate_pedestrian_rig_system(
                     rig.recoil = None;
                     continue;
                 }
-                rig.override_duration = None;
+                if let Some(state) = i82_sim::PedAnimState::from_wire(rp.anim) {
+                    let time = rig.code_time;
+                    rig.pose(state, time);
+                    continue;
+                }
                 let code = if rp.anim == 0 && !rp.grounded {
                     2
                 } else {
@@ -10151,14 +10162,11 @@ pub fn animate_pedestrian_rig_system(
                 rig.advance(code, rp.velocity, rp.yaw, dt);
             }
         } else if on_foot {
-            if let Some((clip_idx, duration)) = ped.anim_state.clip() {
-                rig.clip = clip_idx;
-                rig.phase = ped.anim_time;
-                rig.override_duration = Some(duration);
-                rig.recoil = None;
+            let (state, time) = ped.shown();
+            if state.clip().is_some() {
+                rig.pose(state, time);
             } else {
-                rig.override_duration = None;
-                rig.advance(ped_animation_code(ped), ped.velocity, ped.yaw, dt);
+                rig.advance(ped.wire_anim(), ped.velocity, ped.yaw, dt);
                 if ped.roll_timer > 0.0 {
                     rig.phase = ROLL_DURATION - ped.roll_timer;
                 }
@@ -15473,7 +15481,7 @@ mod wasm_entry {
                         0,
                     )
                 };
-            let ped_anim = if on_foot { ped_animation_code(ped) } else { 0 };
+            let ped_anim = if on_foot { ped.wire_anim() } else { 0 };
             let ext_v = sim
                 .session
                 .player_vehicle_index()

@@ -77,6 +77,16 @@ pub enum PedAnimState {
     BailOutDive = 128,
     /// Lost Feature: every character ships this swing and nothing plays it.
     Punch = 129,
+    /// Steps on the spot while turning (state 0x15).
+    Turn = 130,
+    /// Comes to a stand after running (state 3).
+    Stop = 131,
+    /// Throws a switch over, and back (states 0x1b and 0x1a).
+    SwitchOver = 132,
+    SwitchBack = 133,
+    /// Slides down a steep slope, facing uphill or downhill (states 7 and 8).
+    SlideUphill = 134,
+    SlideDownhill = 135,
 }
 
 impl PedAnimState {
@@ -90,7 +100,47 @@ impl PedAnimState {
             // Clip 17 has a stationary Handle. Clip 18 travels 3.81 m sideways.
             Self::BailOutDive => Some((18, 1.533_333)),
             Self::Punch => Some((17, 1.533_333)),
+            Self::Turn => Some((19, 0.8)),
+            // 0.4 s at 1.25 (0x100994b1).
+            Self::Stop => Some((12, 0.32)),
+            Self::SwitchOver | Self::SwitchBack => Some((16, 1.7)),
+            Self::SlideUphill => Some((14, 0.766_667)),
+            Self::SlideDownhill => Some((13, 0.766_667)),
         }
+    }
+
+    pub fn from_wire(code: u8) -> Option<Self> {
+        [
+            Self::Falling,
+            Self::Landing,
+            Self::Collapse,
+            Self::BailOutDive,
+            Self::Punch,
+            Self::Turn,
+            Self::Stop,
+            Self::SwitchOver,
+            Self::SwitchBack,
+            Self::SlideUphill,
+            Self::SlideDownhill,
+        ]
+        .into_iter()
+        .find(|&s| s as u8 == code)
+    }
+
+    pub fn repeats(self) -> bool {
+        matches!(
+            self,
+            Self::Falling | Self::Turn | Self::SlideUphill | Self::SlideDownhill
+        )
+    }
+
+    pub fn backwards(self) -> bool {
+        self == Self::SwitchBack
+    }
+
+    /// Nothing else moves the body until the clip is over.
+    fn on_the_spot(self) -> bool {
+        matches!(self, Self::Punch | Self::SwitchOver | Self::SwitchBack)
     }
 }
 
@@ -131,6 +181,16 @@ pub struct PedestrianState {
     /// Seconds into the override. Loop fall, hold the final collapse pose.
     #[serde(default)]
     pub anim_time: f32,
+    /// What the legs do while nothing overrides them: `Turn`, `Stop`, a slide or plain walking.
+    #[serde(skip)]
+    pub gait: PedAnimState,
+    #[serde(skip)]
+    pub gait_time: f32,
+    #[serde(skip)]
+    pub(crate) ran: bool,
+    /// Keeps the steps going between two movements of the mouse.
+    #[serde(skip)]
+    pub(crate) turn_hold: f32,
     pub handgun_cooldown: f32,
     /// The walker's own lamp (0x10094de8): 20 m, switched with the headlight key.
     #[serde(default)]
@@ -199,6 +259,10 @@ impl Default for PedestrianState {
             jumped: false,
             anim_state: PedAnimState::Locomotion,
             anim_time: 0.,
+            gait: PedAnimState::Locomotion,
+            gait_time: 0.,
+            ran: false,
+            turn_hold: 0.,
             handgun_cooldown: 0.0,
             light_on: false,
             roll_timer: 0.0,
@@ -299,6 +363,78 @@ impl PedestrianState {
         false
     }
 
+    /// 0x1009a768: which way the arm goes depends on how the switch stood before.
+    pub(crate) fn work_switch(&mut self, was_open: bool) {
+        self.roll_timer = 0.;
+        self.velocity = Vec3::ZERO;
+        self.set_anim(if was_open {
+            PedAnimState::SwitchOver
+        } else {
+            PedAnimState::SwitchBack
+        });
+    }
+
+    /// The state to draw and the time into its clip. `Locomotion` leaves the choice to the speed.
+    pub fn shown(&self) -> (PedAnimState, f32) {
+        if self.anim_state != PedAnimState::Locomotion {
+            (self.anim_state, self.anim_time)
+        } else if self.roll_timer > 0. || !self.grounded || self.handgun_cooldown > 0.05 {
+            (PedAnimState::Locomotion, 0.)
+        } else {
+            (self.gait, self.gait_time)
+        }
+    }
+
+    /// The same as one number, for other machines and for everybody who is not the player.
+    pub fn wire_anim(&self) -> u8 {
+        let state = self.shown().0;
+        if self.health <= 0. {
+            PedAnimState::Collapse as u8
+        } else if state != PedAnimState::Locomotion {
+            state as u8
+        } else if self.roll_timer > 0. {
+            if self.roll_dir < 0. { 3 } else { 4 }
+        } else if !self.grounded {
+            2
+        } else if self.handgun_cooldown > 0.05 {
+            5
+        } else {
+            u8::from(self.velocity.with_y(0.).length_squared() > 0.25 * 0.25)
+        }
+    }
+
+    /// The states 1, 2, 3 and 0x15 (0x10098696-0x100988dc).
+    fn choose_gait(&mut self, input: &PedestrianInput, slide: Option<Vec3>, dt: f32) {
+        let runs = input.move_forward > 0.3;
+        let moves = runs || input.move_forward < -0.5 || input.strafe != 0.;
+        self.turn_hold = if input.turn_yaw.abs() > 0.8 {
+            0.15
+        } else {
+            (self.turn_hold - dt).max(0.)
+        };
+        let next = if let Some(slide) = slide {
+            if slide.dot(Vec3::new(self.yaw.sin(), 0., self.yaw.cos())) > 0. {
+                PedAnimState::SlideDownhill
+            } else {
+                PedAnimState::SlideUphill
+            }
+        } else if moves || !self.grounded || self.roll_timer > 0. {
+            PedAnimState::Locomotion
+        } else if self.ran || (self.gait == PedAnimState::Stop && self.gait_time < 0.32) {
+            PedAnimState::Stop
+        } else if self.turn_hold > 0. {
+            PedAnimState::Turn
+        } else {
+            PedAnimState::Locomotion
+        };
+        self.ran = runs && self.grounded && slide.is_none();
+        if self.gait == next {
+            self.gait_time += dt;
+        } else {
+            (self.gait, self.gait_time) = (next, 0.);
+        }
+    }
+
     fn set_anim(&mut self, state: PedAnimState) {
         if self.anim_state != state {
             self.anim_state = state;
@@ -313,7 +449,11 @@ impl PedestrianState {
         self.anim_time += dt;
         match self.anim_state {
             PedAnimState::Falling => self.anim_time %= duration,
-            PedAnimState::Landing | PedAnimState::BailOutDive | PedAnimState::Punch
+            PedAnimState::Landing
+            | PedAnimState::BailOutDive
+            | PedAnimState::Punch
+            | PedAnimState::SwitchOver
+            | PedAnimState::SwitchBack
                 if self.anim_time >= duration =>
             {
                 self.set_anim(PedAnimState::Locomotion);
@@ -544,19 +684,24 @@ impl PedestrianState {
         let second = center + rotation * local.with_x(-local.x);
         // 0x10069bc2 retries the first door unconditionally for a forced
         // exit. State 14/15 copies the door transform and zeros velocity.
-        let position = [first, second]
+        let (position, side) = [(first, local.x), (second, -local.x)]
             .into_iter()
-            .find(|&door| {
+            .find(|&(door, _)| {
                 (32. ..=4064.).contains(&door.x)
                     && (32. ..=4064.).contains(&door.z)
                     && Self::door_clear(center, door, world)
             })
-            .or_else(|| forced.then_some(first))?;
+            .or_else(|| forced.then_some((first, local.x)))?;
         let forward = rotation * Vec3::Z;
+        let grounded = position.y <= world.sample_ground(position).height + STEP_HEIGHT;
         Some(Self {
             position,
             yaw: forward.x.atan2(forward.z),
-            grounded: position.y <= world.sample_ground(position).height + STEP_HEIGHT,
+            grounded,
+            // 0x10099997/0x10099c12: the second half of the sideways roll, away from the car.
+            roll_timer: if grounded { ROLL_DURATION * 0.5 } else { 0. },
+            // The walker's right is the car's -X.
+            roll_dir: -side.signum(),
             ..Self::default()
         })
     }
@@ -1145,10 +1290,10 @@ impl PedestrianState {
         if self.anim_state == PedAnimState::Collapse {
             return;
         }
-        if self.anim_state == PedAnimState::Punch {
-            // The clip swings on the spot.
+        if self.anim_state.on_the_spot() {
+            let punches = self.anim_state == PedAnimState::Punch;
             input = PedestrianInput {
-                turn_yaw: input.turn_yaw,
+                turn_yaw: if punches { input.turn_yaw } else { 0. },
                 ..Default::default()
             };
         }
@@ -1163,7 +1308,9 @@ impl PedestrianState {
         let fwd = Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos());
         // With +Z forward and +Y up, screen right is -X at yaw zero.
         let right = fwd.cross(Vec3::Y);
-        if let Some(slide) = self.slope_slide(world) {
+        let slide = self.slope_slide(world);
+        self.choose_gait(&input, slide, dt);
+        if let Some(slide) = slide {
             self.velocity = slide.with_y(self.velocity.y);
             self.roll_timer = 0.;
             self.walk_strides(world, dt);
@@ -2402,7 +2549,7 @@ mod tests {
         let door = center + Vec3::X * 2.0;
         let mut ped = PedestrianState::try_exit_vehicle(center, door, 0.0, &world).unwrap();
         assert_eq!(ped.position, center - Vec3::X * 2.0);
-        for _ in 0..100 {
+        for _ in 0..200 {
             ped.step(
                 PedestrianInput {
                     strafe: -1.0,
@@ -2443,5 +2590,63 @@ mod tests {
             FIXED_DT,
         );
         assert!(ped.position.y > surface && !ped.swimming && !ped.grounded);
+    }
+
+    #[test]
+    fn wave279_a_driver_rolls_away_from_the_car_and_the_legs_follow() {
+        let world = flat_world();
+        let center = standing().position;
+        for side in [-1., 1.] {
+            let door = center + Vec3::X * 2. * side;
+            let mut ped = PedestrianState::try_exit_vehicle(center, door, 0., &world).unwrap();
+            assert_eq!(ped.velocity, Vec3::ZERO);
+            ped.step(Default::default(), &world, FIXED_DT);
+            // The walker's left is the car's +X.
+            assert_eq!(ped.wire_anim(), if side > 0. { 3 } else { 4 });
+            for _ in 0..70 {
+                ped.step(Default::default(), &world, FIXED_DT);
+            }
+            let rolled = (ped.position.x - door.x) * side;
+            assert!((1.8..2.5).contains(&rolled), "{rolled}");
+            assert_eq!(ped.wire_anim(), 0);
+        }
+
+        let mut ped = standing();
+        let mut shown = |forward: f32, turn: f32, ticks: u32| {
+            for _ in 0..ticks {
+                ped.step(
+                    PedestrianInput {
+                        move_forward: forward,
+                        turn_yaw: turn,
+                        ..Default::default()
+                    },
+                    &world,
+                    FIXED_DT,
+                );
+            }
+            ped.shown().0
+        };
+        assert_eq!(shown(1., 0., 40), PedAnimState::Locomotion);
+        assert_eq!(shown(0., 0., 1), PedAnimState::Stop);
+        assert_eq!(shown(0., 0., 30), PedAnimState::Locomotion);
+        assert_eq!(shown(0., 0.7, 5), PedAnimState::Locomotion);
+        assert_eq!(shown(0., 2., 5), PedAnimState::Turn);
+        // The mouse reports nothing on some ticks.
+        assert_eq!(shown(0., 0., 5), PedAnimState::Turn);
+        assert_eq!(shown(1., 2., 1), PedAnimState::Locomotion);
+        ped.work_switch(true);
+        assert_eq!(ped.shown(), (PedAnimState::SwitchOver, 0.));
+        let at = ped.position;
+        for _ in 0..130 {
+            ped.step(
+                PedestrianInput {
+                    move_forward: 1.,
+                    ..Default::default()
+                },
+                &world,
+                FIXED_DT,
+            );
+        }
+        assert!(ped.position.distance(at) < 0.1);
     }
 }
