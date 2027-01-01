@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=282";
+import init, * as wasm from "./pkg/i82_client.js?v=283";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -1092,6 +1092,22 @@ function startHostBridgeLoop() {
             if (debugState.enabled) startDebugWatchdog();
             renderDebugOverlay();
           }
+          else if (act === "pick_paint") {
+            const inp = document.createElement("input");
+            inp.type = "file";
+            inp.accept = ".tga,.TGA,.bmp,.BMP";
+            inp.onchange = async () => {
+              const f = inp.files?.[0];
+              if (!f) return;
+              try {
+                wasm.import_shell_paint(f.name, new Uint8Array(await f.arrayBuffer()));
+              } catch (err) {
+                console.error("paint import failed", err);
+                window.alert(`${f.name} could not be read: ${err?.message || err}`);
+              }
+            };
+            inp.click();
+          }
           else if (act === "pick_vdf") {
             const inp = document.createElement("input");
             inp.type = "file";
@@ -1442,7 +1458,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=282", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=283", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
