@@ -4578,22 +4578,25 @@ impl SimSession {
             .vehicle_weapons
             .iter()
             .flatten()
-            .any(|w| w.class == WeaponClass::Laser && !w.turreted)
+            .any(weapons::WeaponSlot::aim_assisted)
         {
-            let targets = &mut self.emitters.laser_targets;
+            let targets = &mut self.emitters.aim_points;
             targets.extend(
                 self.vehicles
                     .iter()
                     .filter(|v| v.is_active())
-                    .map(weapons::laser_target),
+                    .map(weapons::AimPoint::car),
             );
             if self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0. {
-                targets.push((u32::MAX, self.pedestrian.position));
+                targets.push(weapons::AimPoint::person(
+                    u32::MAX,
+                    self.pedestrian.position,
+                ));
             }
             targets.extend(
                 self.remote_pedestrians
                     .iter()
-                    .map(|p| (p.peer_id, p.position)),
+                    .map(|p| weapons::AimPoint::person(p.peer_id, p.position)),
             );
         }
         self.events.clear();
@@ -14093,6 +14096,81 @@ Springs = 0
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave296_shots_bend_towards_a_car_ahead() {
+        // The stock roof rocket leaves above the roof of every ordinary car.
+        let Some(mut sim) = wave49_test_strip() else {
+            return;
+        };
+        sim.cheat_freeze_ai = true;
+        let slot = WeaponSlot::from_wdf(sim.catalog.get("grlfirit").unwrap(), "Top");
+        assert!(slot.aim_assisted());
+        let missile = WeaponSlot::from_wdf(sim.catalog.get("grlirmis").unwrap(), "Top");
+        assert!(!missile.aim_assisted());
+        let me = sim.vehicles[0].clone();
+        let fly = |ahead: f32, side: f32| {
+            let mut other = me.clone();
+            other.id = 77;
+            other.position += me.forward() * ahead + me.right() * side;
+            let mut shots = vec![];
+            assert!(crate::weapons::fire_weapon_slot(
+                &mut slot.clone(),
+                &me,
+                Some(&other),
+                false,
+                &sim.world,
+                &mut 1,
+                &mut shots,
+                &mut vec![],
+                &mut vec![],
+            ));
+            let dir = shots[0].velocity.normalize();
+            (
+                dir,
+                other
+                    .hull_intersection(shots[0].position, dir * (ahead + 5.))
+                    .is_some(),
+            )
+        };
+        let (dir, hit) = fly(15., 0.);
+        assert!(hit && dir.y < -0.02, "{dir:?}");
+        // More than about 7.5 degrees aside the search finds nobody.
+        let (dir, hit) = fly(15., 4.);
+        assert!(!hit && dir.dot(me.forward()) > 0.99999, "{dir:?}");
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave296_shots_leave_the_end_of_the_barrel() {
+        let Some(sim) = wave49_test_strip() else {
+            return;
+        };
+        let mut car = sim.vehicles[0].clone();
+        car.reset_at(Vec3::new(2064., 25., 1520.), Quat::from_rotation_y(0.7));
+        let place = |slot: &WeaponSlot| {
+            let mount = car.spec.muzzle_local_for_mount(&slot.mount, slot.turreted);
+            let tip = slot.muzzle(&car, slot.bore(&car), &sim.world);
+            car.rotation.inverse() * (tip - car.position) - mount
+        };
+        // The turret carries its barrel round.
+        let (_, wdf) = sim
+            .catalog
+            .by_id
+            .iter()
+            .find(|(_, w)| {
+                w.yaw_rate.is_some() && WeaponClass::classify(&w.id, &w.name) == WeaponClass::Cannon
+            })
+            .expect("a turreted cannon");
+        let mut slot = WeaponSlot::from_wdf(wdf, "Top_Turret");
+        let ahead = place(&slot);
+        assert!(ahead.y > 0.3 && ahead.z > 1.5, "{ahead}");
+        slot.turret_yaw = std::f32::consts::FRAC_PI_2;
+        let beside = place(&slot);
+        assert!((beside.y - ahead.y).abs() < 1e-4, "{beside}");
+        assert!((beside.x - ahead.z).abs() < 1e-4, "{beside}");
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave52_mortar_mount_rocket_and_karpoon_launch() {
         let Some(mut sim) = wave49_test_strip() else {
             return;
@@ -14675,6 +14753,7 @@ Springs = 0
             cooldown: 0.0,
             recharge_accum: 0.0,
             firing_sound: String::new(),
+            barrel: None,
         };
         let mut wpns = vec![
             mk(WeaponClass::Slug, "Front"),

@@ -1,5 +1,5 @@
 //! Per-mount state for weapons whose collision shape survives between updates.
-use super::{Hazard, SimWorld, VehicleState, WeaponClass, WeaponSlot};
+use super::{AimPoint, Hazard, SimWorld, VehicleState, WeaponClass, WeaponSlot};
 use crate::vehicle::{RETAIL_SEED, retail_draw};
 use glam::Vec3;
 
@@ -7,7 +7,8 @@ use glam::Vec3;
 pub(crate) struct Emitters {
     pub(super) dt: f32,
     pub(super) gun_rng: u32,
-    pub(crate) laser_targets: Vec<(u32, Vec3)>,
+    /// Laser and shots aim at different points of a car (`AimPoint`).
+    pub(crate) aim_points: Vec<AimPoint>,
     jets: Vec<Jet>,
     flame_sights: Vec<(u32, String, Vec3, bool)>,
     trails: Vec<Trail>,
@@ -19,7 +20,7 @@ impl Default for Emitters {
         Self {
             dt: crate::FIXED_DT,
             gun_rng: RETAIL_SEED,
-            laser_targets: vec![],
+            aim_points: vec![],
             jets: vec![],
             flame_sights: vec![],
             trails: vec![],
@@ -47,7 +48,7 @@ impl Emitters {
 
     pub(crate) fn begin_tick(&mut self, dt: f32) {
         self.dt = dt;
-        self.laser_targets.clear();
+        self.aim_points.clear();
         // Never differentiate across a gap in the controller samples.
         self.flame_sights
             .retain_mut(|(_, _, _, sampled)| std::mem::take(sampled));

@@ -180,6 +180,8 @@ pub(super) fn rocket(sim: &mut crate::SimSession, src: usize, target: usize) -> 
     let mut slot = WeaponSlot::from_wdf(sim.catalog.get("grlfirit").unwrap(), "Front");
     // Schedule the staged volley against the chassis faces.
     slot.bullet_velocity = 58.;
+    // Its timing was laid out from a point 0.85 m ahead of the mount.
+    slot.barrel = None;
     let shooter = &sim.vehicles[src];
     let victim = &sim.vehicles[target];
     assert!(fire_weapon_slot(

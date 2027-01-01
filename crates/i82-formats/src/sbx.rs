@@ -302,7 +302,7 @@ impl SbxModel {
         result
     }
 
-    fn scene_graph_parents(&self) -> Vec<Option<usize>> {
+    pub fn scene_graph_parents(&self) -> Vec<Option<usize>> {
         let mut parents = vec![None; self.nodes.len()];
         for (parent_idx, node) in self.nodes.iter().enumerate() {
             let mut cur = node.first_child;

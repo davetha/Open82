@@ -5851,6 +5851,7 @@ mod tests {
     fn chase_camera_suppresses_reticle_unless_on_foot_turreted_or_locking() {
         let mut snap = test_hud_snapshot();
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            barrel: None,
             id: "glmg".to_string(),
             display_name: "Light MG".to_string(),
             mount: "Front".to_string(),
@@ -5872,6 +5873,7 @@ mod tests {
             firing_sound: "wlmgun.wav".to_string(),
         });
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            barrel: None,
             id: "gmgtr".to_string(),
             display_name: "Turret MG".to_string(),
             mount: "Top".to_string(),
@@ -7410,6 +7412,7 @@ mod tests {
         snap.max_internal = 80.0;
         snap.equipped_shields = vec![(0, 0.5)];
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            barrel: None,
             id: "glmg".to_string(),
             display_name: "Light MG".to_string(),
             mount: "Front".to_string(),
@@ -7431,6 +7434,7 @@ mod tests {
             firing_sound: "wlmgun.wav".to_string(),
         });
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
+            barrel: None,
             id: "dmines".to_string(),
             display_name: "Mines".to_string(),
             mount: "Rear".to_string(),

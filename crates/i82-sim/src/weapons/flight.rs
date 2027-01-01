@@ -275,6 +275,9 @@ impl Projectile {
             let old = self.position.y;
             let floor = world.sample_ground(end.with_y(old)).height.min(old + 5.);
             if old - floor < 1.3 && dt > 0. {
+                // The launch height kept here tossed a dropping roof shot back
+                // over its target above 20 steps a second. Start where it is.
+                *height = height.min(old);
                 *height += (floor + 0.85 - *height) * (2. * dt / 0.15).min(1.);
                 end.y = *height;
                 self.velocity.y = ((*height - old) / dt).min(5.);

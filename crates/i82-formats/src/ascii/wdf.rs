@@ -35,6 +35,10 @@ pub struct WeaponDef {
     pub image_width: u32,
     pub image_height: u32,
     pub geometry_files: Vec<String>,
+    /// Where shots leave the model built in, on the roof and turreted: its `_PF` nodes, filled
+    /// in when the model is at hand.
+    #[serde(default)]
+    pub firing_points: [Option<[f32; 3]>; 3],
     pub armor_points: Option<u32>,
     pub yaw_rate: Option<f32>,
     pub pitch_rate: Option<f32>,

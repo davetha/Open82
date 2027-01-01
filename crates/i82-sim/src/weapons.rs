@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use i82_formats::ascii::{VehicleDef, WeaponDef, decode_i82_text, parse_wdf};
 use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
@@ -329,6 +329,9 @@ pub struct WeaponSlot {
     #[serde(default)]
     pub recharge_accum: f32,
     pub firing_sound: String,
+    /// The end of the barrel, from the mount, before the turret turns.
+    #[serde(default)]
+    pub barrel: Option<[f32; 3]>,
 }
 
 // 0x101cad50 compares +0x220 only for mount codes 0, 1 and 2.
@@ -513,6 +516,21 @@ impl SpecialBanks {
 }
 
 impl WeaponSlot {
+    /// 0x101c0c20 hands the flag to every straight shot, turrets included.
+    /// Homing missiles and the mortar pass 0; 0x101a49a2 skips the laser turret.
+    pub(crate) fn aim_assisted(&self) -> bool {
+        match self.class {
+            WeaponClass::Slug
+            | WeaponClass::Cannon
+            | WeaponClass::Rocket
+            | WeaponClass::KarpoonChip
+            | WeaponClass::KarpoonHavik
+            | WeaponClass::KarpoonMagma => true,
+            WeaponClass::Laser => !self.turreted,
+            _ => false,
+        }
+    }
+
     /// 0x101c4fed..0x101c5010 checks elapsed time per special, ignoring Fire_Rate.
     pub(crate) const SPECIAL_LOCKOUT: f32 = 2.5;
 
@@ -569,6 +587,19 @@ impl WeaponSlot {
                 .muzzle_local_for_mount(&self.mount, self.turreted)
         };
         let hp_world = shooter.position + shooter.rotation * hp_local;
+        if let Some(barrel) = self.barrel
+            && !shooter.spec.is_hidden()
+            && !world.bunker_colliders.contains_key(&shooter.id)
+        {
+            let turned = if self.turreted {
+                Quat::from_rotation_y(self.turret_yaw) * Quat::from_rotation_x(-self.turret_pitch)
+            } else if self.rear_mount() {
+                Quat::from_rotation_y(std::f32::consts::PI)
+            } else {
+                Quat::IDENTITY
+            };
+            return hp_world + shooter.rotation * (turned * Vec3::from_array(barrel));
+        }
         let barrel_lead = if self.turreted { 1.1 } else { 0.85 };
         let muzzle = hp_world + aim_dir * barrel_lead;
         world
@@ -687,6 +718,16 @@ impl WeaponSlot {
             cooldown: 0.0,
             recharge_accum: 0.0,
             firing_sound,
+            barrel: wdf.firing_points[if turreted {
+                2
+            } else if crate::mount_group(mount)
+                .to_ascii_lowercase()
+                .starts_with("top")
+            {
+                1
+            } else {
+                0
+            }],
         }
     }
 
@@ -825,13 +866,53 @@ pub struct WeaponCatalog {
     pub by_id: HashMap<String, WeaponDef>,
 }
 
+/// 0x101c82b7 looks the node `_PF` up in the weapon's model; 0x101c0dd3 fires from it.
+fn firing_points(wdf: &WeaponDef, vfs: &dyn VfsProvider) -> [Option<[f32; 3]>; 3] {
+    let Some(geometry) = wdf.geometry_files.first() else {
+        return [None; 3];
+    };
+    let name = geometry.trim().to_ascii_lowercase();
+    let stem = name.trim_end_matches(".six").trim_end_matches(".sbx");
+    let Some(model) = vfs
+        .read_bytes(&format!("{stem}.sbx"))
+        .ok()
+        .and_then(|bytes| i82_formats::sbx::SbxModel::parse(&bytes).ok())
+    else {
+        return [None; 3];
+    };
+    let parents = model.scene_graph_parents();
+    let below = |mut node: usize, roots: &[&str]| {
+        for _ in 0..model.nodes.len() {
+            if roots
+                .iter()
+                .any(|r| model.nodes[node].name.eq_ignore_ascii_case(r))
+            {
+                return true;
+            }
+            let Some(up) = parents.get(node).copied().flatten() else {
+                break;
+            };
+            node = up;
+        }
+        false
+    };
+    [&["H_INTERNAL"][..], &["H_TOP"], &["H_TURRET", "H_TURRETED"]].map(|roots| {
+        let node = (0..model.nodes.len()).find(|&i| {
+            let name = model.nodes[i].name.to_ascii_uppercase();
+            name.ends_with("_PF") && below(i, roots)
+        })?;
+        Some(model.world_transform(node).w_axis.truncate().to_array())
+    })
+}
+
 impl WeaponCatalog {
     pub fn load_from_vfs(vfs: &dyn VfsProvider) -> Self {
         let mut by_id = HashMap::new();
         for file in vfs.list_by_ext("wdf") {
             if let Ok(bytes) = vfs.read_bytes(&file)
-                && let Ok(wdf) = parse_wdf(&decode_i82_text(&bytes))
+                && let Ok(mut wdf) = parse_wdf(&decode_i82_text(&bytes))
             {
+                wdf.firing_points = firing_points(&wdf, vfs);
                 by_id.insert(wdf.id.to_ascii_lowercase(), wdf.clone());
                 by_id.insert(file.trim_end_matches(".wdf").to_ascii_lowercase(), wdf);
             }
@@ -902,6 +983,7 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "mortar.wav".to_string(),
+                barrel: None,
             })
         } else if low.contains("radar-x")
             || low.contains("radar_x")
@@ -928,6 +1010,7 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "mortar.wav".to_string(),
+                barrel: None,
             })
         } else if acid_thrower(name) {
             Some(WeaponSlot {
@@ -954,6 +1037,7 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "wacidthr.wav".to_string(),
+                barrel: None,
             })
         } else if low.contains("bouncing_missile") {
             // Retail ships the projectile (ctor 0x101ac910) but no weapon
@@ -978,6 +1062,7 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "wrockfire.wav".to_string(),
+                barrel: None,
             })
         } else if low.contains("popup") || low.contains("pop-up") || low.contains("gbilmin") {
             Some(WeaponSlot {
@@ -1000,6 +1085,7 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "wminedrp.wav".to_string(),
+                barrel: None,
             })
         } else if low.contains("smoke_sprayer")
             || low.contains("smoke sprayer")
@@ -1025,6 +1111,7 @@ impl WeaponCatalog {
                 cooldown: 0.0,
                 recharge_accum: 0.0,
                 firing_sound: "wsmodrop.wav".to_string(),
+                barrel: None,
             })
         } else {
             None
@@ -1140,6 +1227,7 @@ impl WeaponCatalog {
                     cooldown: 0.0,
                     recharge_accum: 0.0,
                     firing_sound: "wlmgun.wav".to_string(),
+                    barrel: None,
                 });
             }
         }
@@ -1171,6 +1259,7 @@ impl WeaponCatalog {
                     cooldown: 0.0,
                     recharge_accum: 0.0,
                     firing_sound: "wflamthr.wav".to_string(),
+                    barrel: None,
                 });
             }
         }
@@ -1691,6 +1780,35 @@ impl Emitters {
         )
     }
 
+    fn assisted_axis(
+        &self,
+        slot: &WeaponSlot,
+        shooter: &VehicleState,
+        target: Option<&VehicleState>,
+        muzzle: Vec3,
+        bore: Vec3,
+    ) -> Vec3 {
+        if !slot.aim_assisted() {
+            return bore;
+        }
+        // The standalone weapon API supplies only one candidate.
+        let fallback = target
+            .filter(|v| self.aim_points.is_empty() && v.is_active())
+            .map(AimPoint::car);
+        let laser = slot.class == WeaponClass::Laser;
+        assisted_aim(
+            muzzle,
+            bore,
+            shooter.up(),
+            shooter.id,
+            self.aim_points
+                .iter()
+                .copied()
+                .chain(fallback)
+                .map(|p| (p.id, if laser { p.laser } else { p.shot })),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fire_aimed(
         &mut self,
@@ -1915,22 +2033,7 @@ impl Emitters {
                 *next_id += 1;
                 spawned_proj_id = Some(id);
                 let ray = if slot.class == WeaponClass::Laser {
-                    let axis = if slot.turreted {
-                        aim_dir
-                    } else {
-                        // The standalone weapon API supplies only one candidate.
-                        let fallback = target
-                            .filter(|v| self.laser_targets.is_empty() && v.is_active())
-                            .map(laser_target);
-                        assisted_laser(
-                            muzzle,
-                            aim_dir,
-                            shooter.up(),
-                            shooter.id,
-                            self.laser_targets.iter().copied().chain(fallback),
-                        )
-                    };
-                    axis * 100.
+                    self.assisted_axis(slot, shooter, target, muzzle, aim_dir) * 100.
                 } else {
                     self.jet(slot, shooter, id, muzzle, aim_dir)
                 };
@@ -1990,6 +2093,7 @@ impl Emitters {
                 let id = *next_id;
                 *next_id += 1;
                 spawned_proj_id = Some(id);
+                let aim_dir = self.assisted_axis(slot, shooter, target, muzzle, aim_dir);
                 let dmg = slot.class.contact_damage(slot.damage);
                 // Exact DLL 0x10083a40 / 0x1019efb0 (X1 & X2):
                 // Shared explosion radius = 0.0025 * damage (Fire-Rite 2600 -> 6.5m, IR 7500 -> 18.75m,
@@ -2099,20 +2203,44 @@ pub(crate) const LARS_DELAY: f32 =
 
 pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
 
-pub(crate) fn laser_target(car: &VehicleState) -> (u32, Vec3) {
-    (car.id, car.hull_center())
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AimPoint {
+    pub id: u32,
+    /// 0x101a4c10: the laser takes the middle of the bounding sphere.
+    pub laser: Vec3,
+    /// 0x101bcc35: shots take a car's origin, which sits lower.
+    pub shot: Vec3,
 }
 
-// 0x101a49a2 skips this entire search for the turret. Candidates are
-// scored in the firing frame before any obstruction test or range clip.
-fn assisted_laser(
+impl AimPoint {
+    pub fn car(car: &VehicleState) -> Self {
+        Self {
+            id: car.id,
+            laser: car.hull_center(),
+            shot: car.position,
+        }
+    }
+
+    pub fn person(id: u32, at: Vec3) -> Self {
+        Self {
+            id,
+            laser: at,
+            shot: at,
+        }
+    }
+}
+
+// 0x101bc90e (shots) and 0x101a4a0d (laser) run the same search. Candidates
+// are scored in the firing frame before any obstruction test or range clip.
+fn assisted_aim(
     origin: Vec3,
     bore: Vec3,
     up: Vec3,
     owner: u32,
     candidates: impl Iterator<Item = (u32, Vec3)>,
 ) -> Vec3 {
-    let right = up.cross(bore);
+    let right = up.cross(bore).normalize_or_zero();
+    let up = bore.cross(right);
     let mut best = 1.;
     let mut axis = bore;
     for (id, center) in candidates {
