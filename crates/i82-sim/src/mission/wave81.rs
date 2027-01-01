@@ -171,8 +171,9 @@ fn wave81_t17_borrowed() {
             let subjects = [user, old, guard, borrowed];
             let home = sim.world.user_spawn.as_ref().unwrap().position;
             let ground = sim.world.sample_ground(home).height;
-            let on_foot = matches!(case, Held | EmptyBronco);
-            let in_loan = case == UserAboard;
+            let on_foot = case != UserAboard;
+            let in_loan = !on_foot;
+            let fell_at = sim.pedestrian.position;
             let loan_id = sim.vehicles[loan].id;
             let impact = sim.vehicles[loan].position;
             sim.step(FIXED_DT, &PlayerCommand::default());
@@ -218,7 +219,7 @@ fn wave81_t17_borrowed() {
             check_scores(&sim);
             let handles = match case {
                 Held | EmptyBronco => [-1, old, old, -1],
-                GuardAboard => [old, old, -1, -1],
+                GuardAboard => [-1; 4],
                 UserAboard => [-1; 4],
             };
             let attackers = match case {
@@ -238,7 +239,7 @@ fn wave81_t17_borrowed() {
             assert_eq!(
                 subjects.map(|id| is_dead(&mut sim, id)),
                 [
-                    in_loan,
+                    true,
                     false,
                     matches!(case, GuardAboard | UserAboard),
                     case != Held
@@ -249,10 +250,10 @@ fn wave81_t17_borrowed() {
                 sim.vehicles[loan].occupied,
                 matches!(case, GuardAboard | UserAboard)
             );
-            assert_eq!(sim.vehicles[0].is_player, case == GuardAboard);
+            assert!(!sim.vehicles[0].is_player);
             assert_eq!(
                 sim.vehicles[0].mission_driver.as_deref(),
-                on_foot.then_some("Bronco1")
+                matches!(case, Held | EmptyBronco).then_some("Bronco1")
             );
             assert_eq!(
                 sim.vehicles[loan].mission_driver.as_deref(),
@@ -268,11 +269,14 @@ fn wave81_t17_borrowed() {
                 assert!(sim.player_position().distance(impact) < 0.1);
                 sim.respawn_player_vehicle();
             }
-            assert_eq!(
-                sim.player_position(),
-                home.with_y(if on_foot { ground } else { ground + 0.08 })
-            );
-            assert_eq!(sim.pedestrian.health, 100.);
+            if on_foot {
+                // The body stays where it fell until the script ends the mission.
+                assert!(sim.player_position().distance(fell_at) < 1.);
+                assert_eq!(sim.pedestrian.health, 0.);
+            } else {
+                assert_eq!(sim.player_position(), home.with_y(ground + 0.08));
+                assert_eq!(sim.pedestrian.health, 100.);
+            }
             assert_eq!(
                 sim.vehicles.iter().filter(|v| v.is_player).count(),
                 usize::from(!on_foot)
@@ -293,7 +297,7 @@ fn wave81_t17_borrowed() {
                 assert_eq!(
                     subjects.map(|id| is_dead(&mut sim, id)),
                     [
-                        false,
+                        on_foot,
                         false,
                         matches!(case, GuardAboard | UserAboard),
                         matches!(case, GuardAboard | EmptyBronco)

@@ -509,6 +509,8 @@ pub struct SimSession {
     script_death: bool,
     pub active_laser_beams: Vec<ActiveLaserBeam>,
     emitters: weapons::Emitters,
+    /// Seconds the player has lain dead on foot.
+    foot_dead_for: f32,
     pub events: Vec<SimEvent>,
     /// Full history, including the optional Open82 control and mode hints.
     pub feed: Vec<String>,
@@ -1265,6 +1267,7 @@ impl SimSession {
             script_death: false,
             active_laser_beams: Vec::new(),
             emitters: weapons::Emitters::default(),
+            foot_dead_for: 0.,
             events: Vec::new(),
             classic_feed: Vec::new(),
             classic_feed_entries: Vec::new(),
@@ -2873,12 +2876,17 @@ impl SimSession {
 
     // Story reboarding and maps with no melee markers have no reservation manager.
     fn foot_death(&mut self) {
-        if self.mission_runtime.is_some() || self.world.spawn_points.is_empty() {
+        // A mission's own script sees the dead player and ends the mission.
+        if self.mission_runtime.is_none() && self.world.spawn_points.is_empty() {
             self.pedestrian.health = self.pedestrian.max_health;
             self.respawn_player_vehicle();
         } else {
             self.pedestrian.health = 0.;
             self.pedestrian.velocity = Vec3::ZERO;
+            // A hard landing has already started the fall.
+            if self.pedestrian.anim_state != PedAnimState::Collapse {
+                self.pedestrian.collapse();
+            }
         }
     }
 
@@ -3127,6 +3135,11 @@ impl SimSession {
     /// The Respawn button while wrecked or dead. Same as pressing fire there.
     pub fn request_respawn(&mut self) {
         self.respawn_requested = true;
+    }
+
+    /// The flames of every flame thrower that is burning now.
+    pub fn flame_ribbons(&self) -> impl Iterator<Item = weapons::FlameRibbon> + '_ {
+        self.emitters.flame_ribbons()
     }
 
     /// Wrecked in a car or dead on foot, waiting to come back.
@@ -4014,13 +4027,18 @@ impl SimSession {
         // 0x100303ca takes PEDO straight to the car loader. Reuse the
         // parked slot as the pending replacement, without a second kill.
         self.respawn_requested &= self.awaiting_respawn();
-        let dead_on_foot = self.player_control == ControlMode::OnFoot
-            && self.pedestrian.health <= 0.
-            && self.mission_runtime.is_none();
+        let dead_on_foot =
+            self.player_control == ControlMode::OnFoot && self.pedestrian.health <= 0.;
         if dead_on_foot {
             self.pedestrian.advance_anim(dt);
+            self.foot_dead_for += dt;
+        } else {
+            self.foot_dead_for = 0.;
         }
+        // Not every script watches the player, so a mission may not hold the body forever.
+        let may_return = self.mission_runtime.is_none() || self.foot_dead_for > 15.;
         if dead_on_foot
+            && may_return
             && !pending.foot
             && (self.mp_auto_respawn
                 || self.respawn_requested

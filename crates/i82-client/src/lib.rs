@@ -120,10 +120,12 @@ pub mod ground_strips;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_dialog;
 pub mod preload;
+pub mod puffs;
 pub mod scene;
 pub mod screen_drops;
 pub mod shell;
 pub mod storm_bolt;
+pub mod wrecks;
 
 use std::collections::HashMap;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -562,6 +564,8 @@ pub struct ActiveSim {
     pub session: SimSession,
     /// Set by a load until the shell has given the room's rules to this session.
     pub fresh: bool,
+    /// Enter was pressed on the finished match: show the results now.
+    pub results_now: bool,
     pub cam_mode: CameraMode,
     /// Which of the four F4 views is showing.
     pub cinematic_view: u8,
@@ -1708,6 +1712,8 @@ pub struct VfxAssets {
     pub shockwave_mat: Handle<StandardMaterial>,
     pub flare_mat: Handle<StandardMaterial>,
     pub chaff_mat: Handle<StandardMaterial>,
+    /// One per `puffs::PuffKind`, then the rocket ribbon.
+    pub puff_mats: [Handle<StandardMaterial>; 8],
     pub lars_wave_mat: Handle<StandardMaterial>,
     pub laser_flare_mat: Handle<StandardMaterial>,
     pub chip_fx_mat: Handle<StandardMaterial>,
@@ -1721,14 +1727,8 @@ pub struct VfxAssets {
     pub grass_roost_mat: Handle<StandardMaterial>,
     pub leaf_burst_mat: Handle<StandardMaterial>,
     pub snow_roost_mat: Handle<StandardMaterial>,
-    pub magma_trail_mat: Handle<StandardMaterial>,
-    pub havik_trail_mat: Handle<StandardMaterial>,
     pub xplna_mats: [Handle<StandardMaterial>; 8],
     pub paint_spray_mat: Handle<StandardMaterial>,
-    pub ir_trail_mat: Handle<StandardMaterial>,
-    pub radar_trail_mat: Handle<StandardMaterial>,
-    pub chip_trail_mat: Handle<StandardMaterial>,
-    pub trail_ribbon_mat: Handle<StandardMaterial>,
     pub chip_gas_mat: Handle<StandardMaterial>,
     pub firx_mat: Handle<StandardMaterial>,
     pub rain_mat: Handle<StandardMaterial>,
@@ -1853,14 +1853,32 @@ impl VfxAssets {
             })
         });
         let paint_tex = load(&mut tex, images, "pfxpaint.tga").or_else(|| smoke_tex.clone());
-        let ir_trail_tex = load(&mut tex, images, "tfx_irm.tga").or_else(|| smoke_tex.clone());
-        let radar_trail_tex = load(&mut tex, images, "tfx_radm.tga").or_else(|| smoke_tex.clone());
         let chip_gas_tex = load(&mut tex, images, "chipgas.tga").or_else(|| chip_tex.clone());
         let firx_tex = load(&mut tex, images, "pfx_firx.tga").or_else(|| smoke_tex.clone());
         let rain_tex = load(&mut tex, images, "pfx_rain.tga").or_else(|| dust_tex.clone());
         let rain_ripple_tex = load(&mut tex, images, "wfx_rain.tga").or_else(|| wake_tex.clone());
         let snow_tex = load(&mut tex, images, "pfx_snow.tga").or_else(|| dust_tex.clone());
         let burn_decal_tex = load(&mut tex, images, "wfx_burn.tga").or_else(|| oil_tex.clone());
+        let puff_mats = [
+            (flame_tex.clone(), AlphaMode::Blend),
+            (smoke_tex.clone(), AlphaMode::Blend),
+            (chip_tex.clone(), AlphaMode::Add),
+            (havik_trail_tex, AlphaMode::Add),
+            (magma_trail_tex, AlphaMode::Add),
+            (paint_tex.clone(), AlphaMode::Blend),
+            (chaff_tex.clone(), AlphaMode::Blend),
+            (trail_ribbon_tex, AlphaMode::Blend),
+        ]
+        .map(|(picture, alpha_mode)| {
+            materials.add(StandardMaterial {
+                base_color_texture: picture,
+                alpha_mode,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        });
         let acid_spray_tex = load(&mut tex, images, "pfx_acid.tga").or_else(|| chip_tex.clone());
         let acid_boil_tex =
             load(&mut tex, images, "pfx_boil.tga").or_else(|| acid_spray_tex.clone());
@@ -2052,6 +2070,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
+            puff_mats,
             chaff_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.92, 0.96, 1.0, 0.92),
                 base_color_texture: chaff_tex,
@@ -2194,68 +2213,11 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            magma_trail_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.48, 0.16, 0.92),
-                base_color_texture: magma_trail_tex,
-                emissive: LinearRgba::new(5.5, 2.0, 0.4, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            havik_trail_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.45, 0.84, 1.0, 0.92),
-                base_color_texture: havik_trail_tex,
-                emissive: LinearRgba::new(2.2, 5.2, 8.8, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
             xplna_mats,
             paint_spray_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.95, 0.28, 0.82, 0.90),
                 base_color_texture: paint_tex,
                 emissive: LinearRgba::new(1.1, 0.3, 0.9, 1.0),
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            ir_trail_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.85, 0.85, 0.88, 0.72),
-                base_color_texture: ir_trail_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            radar_trail_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.78, 0.90, 0.75),
-                base_color_texture: radar_trail_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            chip_trail_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.70, 1.0, 0.35, 0.90),
-                base_color_texture: chip_tex.clone(),
-                emissive: LinearRgba::new(1.8, 4.2, 0.8, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            trail_ribbon_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.95, 0.92, 0.86, 0.78),
-                base_color_texture: trail_ribbon_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -3530,6 +3492,7 @@ pub fn spawn_playable_arena(
         ActiveSim {
             session: sim,
             fresh: true,
+            results_now: false,
             cam_mode,
             accumulator: 0.0,
             arena_root: root,
@@ -4816,6 +4779,9 @@ pub fn step_simulation_system(
     pending.fire_handgun |= cmd.pedestrian.fire_handgun;
     pending.interact_vehicle |= cmd.toggle_exit_enter;
 
+    let over = sim_res.session.mode_runtime.match_over;
+    sim_res.results_now =
+        over && (sim_res.results_now || (!typing_chat && keys.just_pressed(KeyCode::Enter)));
     let fire_button = sim_res.gamepad_input.is_some_and(|g| g.4);
     sim_res.scene.other_keys(
         keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter),
@@ -7209,6 +7175,31 @@ pub fn sync_no2_flames_system(
         buckets_idx[f].extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
+    // A flame thrower is the same effect, bent along its jet (0x10185450).
+    for flame in sim.flame_ribbons() {
+        let mut radius = |t: f32| {
+            let jitter = no2_rand_signed(&mut state.rng);
+            (3.0 * t * t * (1.0 + 0.3 * jitter)).max(0.08)
+        };
+        let [p0, p1] = flame.ends;
+        let side = (p1 - p0)
+            .normalize_or(Vec3::Z)
+            .cross(Vec3::Y)
+            .normalize_or(Vec3::X);
+        let tip = |rad: f32, w: f32| (Vec3::Y * (1.0 - w.abs()) + side * w) * rad;
+        let verts = [
+            p0,
+            p0 + tip(radius(flame.reach[0]), flame.lean[0]),
+            p1 + tip(radius(flame.reach[1]), flame.lean[1]),
+            p1,
+        ];
+        let f = ((flame.age / NO2_FRAME_DT_SECS) as usize).min(15);
+        let base = buckets_pos[f].len() as u32;
+        buckets_pos[f].extend(verts.map(|v| v.to_array()));
+        buckets_uv[f].extend_from_slice(&[[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+        buckets_idx[f].extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
     for frame in 0..16 {
         let has_quads = !buckets_idx[frame].is_empty();
         let want_vis = if has_quads {
@@ -7427,7 +7418,7 @@ pub fn sync_sim_visuals_system(
         ),
     >,
     mut wheel_q: Query<
-        (&ChildOf, &VehicleWheel, &mut Transform),
+        (Entity, &ChildOf, &VehicleWheel, &mut Transform),
         (
             Without<SimVehicleVisual>,
             Without<PedestrianVisual>,
@@ -7512,12 +7503,13 @@ pub fn sync_sim_visuals_system(
             Without<HotPotatoVisual>,
         ),
     >,
-    (render_cfg, mut vfx_cache, mut meshes, mut materials, mut images): (
+    (render_cfg, mut vfx_cache, mut meshes, mut materials, mut images, mut died_at): (
         Option<Res<I82RenderConfig>>,
         Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
         ResMut<Assets<Mesh>>,
         ResMut<Assets<StandardMaterial>>,
         ResMut<Assets<Image>>,
+        Local<HashMap<u32, f32>>,
     ),
 ) {
     let Some(sim_res) = active_sim else {
@@ -7535,6 +7527,12 @@ pub fn sync_sim_visuals_system(
             .enumerate()
             .find(|(_, v)| v.id == vis.vehicle_id)
         {
+            if vis.rendered_destroyed && !v.destroyed {
+                // Leave the wreck where it lies; the car gets a new model below.
+                respawn_mesh.push((entity, vi, false));
+                seen_vids.insert(v.id, entity);
+                continue;
+            }
             visibility.set_if_neq(if v.mission_hidden {
                 Visibility::Hidden
             } else {
@@ -7597,8 +7595,30 @@ pub fn sync_sim_visuals_system(
             .map(|cfg| TextureCache::for_arena(cfg, sim.world.weather))
             .unwrap_or_default();
         for (entity, vi, just_exploded) in respawn_mesh {
-            commands.entity(entity).despawn();
             let v = &sim.vehicles[vi];
+            if !v.destroyed
+                && let Some(died) = died_at.remove(&v.id)
+            {
+                wrecks::leave_wreck(&mut commands, entity, v.id, sim.sim_time - died);
+            } else {
+                if just_exploded {
+                    died_at.insert(v.id, sim.sim_time);
+                    let car = Transform::from_translation(v.position).with_rotation(v.rotation);
+                    let floor = sim.world.sample_ground(v.position).height;
+                    for (we, parent, wheel, wtf) in &wheel_q {
+                        if parent.parent() == entity {
+                            wrecks::throw_wheel(
+                                &mut commands,
+                                sim_res.arena_root,
+                                (we, wheel, wtf),
+                                (car, v.velocity, v.id),
+                                floor,
+                            );
+                        }
+                    }
+                }
+                commands.entity(entity).despawn();
+            }
             if just_exploded
                 && let Ok(cdf_bytes) = vfs.provider.read_bytes(&v.spec.cdf_file)
                 && let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes))
@@ -7707,7 +7727,7 @@ pub fn sync_sim_visuals_system(
         }
     }
 
-    for (parent, wheel, mut wtf) in &mut wheel_q {
+    for (_, parent, wheel, mut wtf) in &mut wheel_q {
         if let Some(&(spin, steer, travel, blown)) = veh_entity_map.get(&parent.parent()) {
             let wi = wheel.wheel_index.min(3);
             let steer_q = if wheel.is_front {
@@ -7794,7 +7814,10 @@ pub fn sync_sim_visuals_system(
             }
         }
         for p in &sim.projectiles {
-            if existing_proj.contains_key(&p.id) {
+            // Flames are ribbons (`sync_no2_flames_system`), paint is puffs (`puffs`).
+            if existing_proj.contains_key(&p.id)
+                || matches!(p.class, WeaponClass::Flame | WeaponClass::DropperPaint)
+            {
                 continue;
             }
             let mut tf = Transform::from_translation(p.position);
@@ -7863,13 +7886,6 @@ pub fn sync_sim_visuals_system(
                         let w = lars_beam_width(p.remaining_life);
                         tf.scale = Vec3::new(w, w, 42.0);
                         (vfx.laser_beam_mesh.clone(), vfx.lars_mat.clone())
-                    }
-                    WeaponClass::Flame => {
-                        tf.scale = Vec3::splat(1.65);
-                        (
-                            vfx.billboard_mesh.clone(),
-                            vfx.grdfir_mats[(p.id as usize) % 16].clone(),
-                        )
                     }
                     WeaponClass::AcidThrower => {
                         tf.scale = Vec3::splat(1.15);
@@ -10214,6 +10230,17 @@ pub fn step_flying_debris_system(
 /// Retail DLL `0x100c08d0` / `0x10096330` / `0x10075f30` (M1): project floating 3D name labels
 /// over multiplayer/melee vehicles, on-foot pedestrians, and Capture the Trout team bases.
 #[allow(clippy::type_complexity)]
+/// How large a car's bounding sphere is on the screen, in HUD pixels (`0x10153c40`).
+fn projected_radius_px(camera: &Camera, cam: &GlobalTransform, at: Vec3, radius: f32) -> f32 {
+    let depth = (at - cam.translation()).dot(cam.forward().into()).max(0.1);
+    let view = camera
+        .logical_viewport_size()
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    let ui = i82_ui::retail_hud_ui_scale(view.x, view.y).max(0.38);
+    let focal = view.y * 0.5 * camera.clip_from_view().y_axis.y;
+    (focal * radius / (depth * ui)).clamp(23.0, 150.0)
+}
+
 pub fn sync_world_name_labels_system(
     active_sim: Option<Res<ActiveSim>>,
     mut world_labels: Option<ResMut<WorldNameLabels>>,
@@ -10252,7 +10279,7 @@ pub fn sync_world_name_labels_system(
         let Some(label) = sim.world_label_for_vehicle(v.id) else {
             continue;
         };
-        let world_pt = v.position + Vec3::Y * (v.spec.half_height * 2.0 + 1.55);
+        let world_pt = v.position + v.rotation * v.spec.bbox_center;
         let xz_dist = Vec2::new(world_pt.x - cam_pos.x, world_pt.z - cam_pos.z).length();
         if xz_dist >= 300.0 {
             continue;
@@ -10270,7 +10297,10 @@ pub fn sync_world_name_labels_system(
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
                     color: world_label_team_color(label.palette_index),
                     font_size: world_label_font_size(dist),
-                    y_offset_px: 0.0,
+                    // 0x100c0bba: the text stands on this line above the car's middle.
+                    y_offset_px: -(2.0
+                        + 0.5333
+                            * projected_radius_px(camera, cam_gtf, world_pt, v.spec.view_radius)),
                 },
             ));
         }
@@ -11136,15 +11166,7 @@ pub fn step_vfx_and_extras_system(
                 hud.target_offscreen_dir = None;
                 // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px,
                 // normalized by UiScale so high-DPI / 1080p viewports do not double-scale.
-                let depth = (world_pt - cam_gtf.translation())
-                    .dot(cam_gtf.forward().into())
-                    .max(0.1);
-                let vp_sz = camera
-                    .logical_viewport_size()
-                    .unwrap_or(Vec2::new(1280.0, 720.0));
-                let ui_s = i82_ui::retail_hud_ui_scale(vp_sz.x, vp_sz.y).max(0.38);
-                let focal_px = vp_sz.y * 0.5 * camera.clip_from_view().y_axis.y;
-                let proj_r = (focal_px * tgt.spec.view_radius / (depth * ui_s)).clamp(23.0, 150.0);
+                let proj_r = projected_radius_px(camera, cam_gtf, world_pt, tgt.spec.view_radius);
                 if let Some(tov) = target_overlay.as_deref_mut() {
                     tov.projected_radius_px = proj_r;
                     tov.label_y_offset_px = -(16.0 + 0.5333 * proj_r);
@@ -11187,29 +11209,9 @@ pub fn step_vfx_and_extras_system(
     if let Some(vfx_a) = vfx
         && tick_phase.is_multiple_of(2)
     {
-        // Retail missile smoke trails (0x1018a0f9 tfx_irm.tga / 0x10198582 tfx_radm.tga)
+        // Missile, mortar, rocket and karpoon trails are in `puffs`.
         for p in &sim.projectiles {
-            if matches!(
-                p.class,
-                WeaponClass::IrMissile
-                    | WeaponClass::RadarMissile
-                    | WeaponClass::Rocket
-                    | WeaponClass::BouncingMissile
-                    | WeaponClass::Mortar
-                    | WeaponClass::AcidThrower
-                    | WeaponClass::KarpoonChip
-                    | WeaponClass::KarpoonMagma
-                    | WeaponClass::KarpoonHavik
-            ) {
-                let mat = match p.class {
-                    WeaponClass::RadarMissile => vfx_a.radar_trail_mat.clone(),
-                    WeaponClass::AcidThrower => vfx_a.acid_spray_mat.clone(),
-                    WeaponClass::KarpoonChip => vfx_a.chip_trail_mat.clone(),
-                    WeaponClass::KarpoonMagma => vfx_a.magma_trail_mat.clone(),
-                    WeaponClass::KarpoonHavik => vfx_a.havik_trail_mat.clone(),
-                    WeaponClass::Rocket | WeaponClass::Mortar => vfx_a.trail_ribbon_mat.clone(),
-                    _ => vfx_a.ir_trail_mat.clone(),
-                };
+            if p.class == WeaponClass::AcidThrower {
                 commands.spawn((
                     ParticleVfx {
                         velocity: Vec3::new(0.0, 0.5, 0.0),
@@ -11220,7 +11222,7 @@ pub fn step_vfx_and_extras_system(
                         end_scale: 2.35,
                     },
                     Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(mat),
+                    MeshMaterial3d(vfx_a.acid_spray_mat.clone()),
                     Transform::from_translation(p.position).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
@@ -11405,39 +11407,9 @@ pub fn step_vfx_and_extras_system(
                 entry.1 += dt;
                 if entry.0 <= 20.0 && entry.1 >= 0.3 {
                     entry.1 -= 0.3;
-                    let burst_count = ((sim.world.particle_detail.clamp(0.25, 1.0) * 4.0).round()
-                        as usize)
-                        .clamp(1, 4);
-                    for k in 0..burst_count {
-                        let seed =
-                            v.id.wrapping_mul(7919)
-                                .wrapping_add(tick_phase.wrapping_mul(131))
-                                .wrapping_add(k as u32 * 977);
-                        let rx = (((seed & 0xff) as f32) / 255.0 - 0.5) * 1.9;
-                        let rz = ((((seed >> 8) & 0xff) as f32) / 255.0 - 0.5) * 2.8;
-                        let jitter_ms = ((seed >> 16) % 1000) as f32;
-                        let max_age = 2.0 + (jitter_ms - 500.0) * 0.001;
-                        let pos = v.position + v.right() * rx + v.forward() * rz + Vec3::Y * 0.85;
-                        commands.spawn((
-                            ParticleVfx {
-                                velocity: Vec3::new(0.0, 2.0, 0.0) + wind * 0.25,
-                                age: 0.0,
-                                max_age,
-                                start_scale: 1.2,
-                                end_scale: 2.4,
-                                gravity: 0.0,
-                            },
-                            RetailFireColumnVfx {
-                                is_smoke: false,
-                                spawned_smoke: false,
-                                seed,
-                            },
-                            Mesh3d(vfx_a.billboard_mesh.clone()),
-                            MeshMaterial3d(vfx_a.oil_fire_fade_mats[0].clone()),
-                            Transform::from_translation(pos).with_rotation(cam_rot),
-                            ChildOf(sim_res.arena_root),
-                        ));
-                    }
+                    let at = Transform::from_translation(v.position).with_rotation(v.rotation);
+                    let seed = v.id.wrapping_mul(7919) ^ tick_phase.wrapping_mul(131);
+                    wrecks::wreck_fire(&mut commands, &sim_res, &vfx_a, &at, cam_rot, seed);
                 }
             } else {
                 hulk_burn_state.remove(&v.id);
@@ -13160,6 +13132,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         .insert_resource(launch.render_config)
         .insert_resource(PendingSceneReload::default())
         .init_resource::<No2FlameState>()
+        .init_resource::<puffs::ShotPuffs>()
         .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, setup_initial_scene)
         .add_systems(
@@ -13167,6 +13140,8 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
+                puffs::shot_puffs_system.after(step_simulation_system),
+                wrecks::left_wrecks_system.after(sync_sim_visuals_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
                 screen_drops::screen_drops_system.after(step_simulation_system),
@@ -16794,6 +16769,7 @@ mod wasm_entry {
             pending_bail_out_dive: None,
         })
         .init_resource::<No2FlameState>()
+        .init_resource::<puffs::ShotPuffs>()
         .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
         .add_systems(
@@ -16802,6 +16778,8 @@ mod wasm_entry {
                 sync_wasm_shell_flags_system,
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
+                puffs::shot_puffs_system.after(step_simulation_system),
+                wrecks::left_wrecks_system.after(sync_sim_visuals_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
                 screen_drops::screen_drops_system.after(step_simulation_system),
@@ -20844,6 +20822,7 @@ Vehicle_Data {
         schedule.add_systems((
             sync_sim_visuals_system,
             sync_no2_flames_system,
+            puffs::shot_puffs_system,
             ground_strips::sync_ground_strips_system,
             sync_decoy_visuals_system,
             sync_cockpit_lamps_system,

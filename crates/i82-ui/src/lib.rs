@@ -1417,10 +1417,11 @@ struct RpmCaptionContainer;
 ///   camera hides `reticle.tga` (Chase still draws the 4-corner `t_rect3.tga` target bracket).
 pub fn should_show_reticle(cam_mode: CameraMode, look_yaw_offset: f32, snap: &HudSnapshot) -> bool {
     if snap.control_mode == ControlMode::OnFoot {
-        return matches!(
-            cam_mode,
-            CameraMode::Interior | CameraMode::Hood | CameraMode::Chase
-        );
+        return !snap.destroyed
+            && matches!(
+                cam_mode,
+                CameraMode::Interior | CameraMode::Hood | CameraMode::Chase
+            );
     }
     matches!(cam_mode, CameraMode::Interior | CameraMode::Hood) && look_yaw_offset.abs() < 0.05
 }
@@ -3115,7 +3116,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 left: Val::Percent(50.0),
                 top: Val::Percent(50.0),
                 display: Display::None,
-                align_items: AlignItems::Center,
+                align_items: AlignItems::FlexStart,
                 justify_content: JustifyContent::Center,
                 ..default()
             },
@@ -3429,7 +3430,12 @@ fn sync_retail_bitmap_hud_system(
                 &mut node,
                 UiRect {
                     left: Val::Px(-sw * 0.5),
-                    top: quantise_px(lbl.y_offset_px),
+                    // An offset is where the text stands, not where it hangs.
+                    top: quantise_px(if lbl.y_offset_px < 0.0 {
+                        lbl.y_offset_px - sh
+                    } else {
+                        0.0
+                    }),
                     ..default()
                 },
             );
@@ -5610,6 +5616,8 @@ mod tests {
         snap.lock_state.lock_progress = 0.0;
         snap.control_mode = ControlMode::OnFoot;
         assert!(should_show_reticle(CameraMode::Chase, 0.0, &snap));
+        snap.destroyed = true;
+        assert!(!should_show_reticle(CameraMode::Chase, 0.0, &snap));
     }
 
     #[test]

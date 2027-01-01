@@ -17,7 +17,7 @@ use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
     ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS,
     LOW_GRAVITY_FLAG, ONLINE_GAME_MODES, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen,
-    ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, lost_weather_index,
+    ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
 };
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
@@ -6677,9 +6677,9 @@ fn render_match_result_screen(
             commands.spawn((
                 ChildOf(card),
                 Text::new(if *succeeded {
-                    format!("MISSION ACCOMPLISHED  -  {}", level.to_ascii_uppercase())
+                    format!("MISSION ACCOMPLISHED  -  {}", level_title(level))
                 } else {
-                    format!("MISSION FAILED  -  {}", level.to_ascii_uppercase())
+                    format!("MISSION FAILED  -  {}", level_title(level))
                 }),
                 TextFont {
                     font_size: FontSize::Px(20.0),
@@ -6715,7 +6715,7 @@ fn render_match_result_screen(
                 spawn_push_btn(
                     commands,
                     btns,
-                    &format!("Next Mission ({})", next.to_ascii_uppercase()),
+                    &format!("Next Mission ({})", level_title(next)),
                     "CONTINUE",
                     ShellAction::ResultNextMission,
                     chrome,
@@ -6763,7 +6763,7 @@ fn render_match_result_screen(
                 ChildOf(card),
                 Text::new(format!(
                     "MATCH COMPLETE  -  {} ({})",
-                    level.to_ascii_uppercase(),
+                    level_title(level),
                     mode_label
                 )),
                 TextFont {
@@ -6783,22 +6783,53 @@ fn render_match_result_screen(
                     TextColor(C_MINT),
                 ));
             }
-            for (rank, row) in rows.iter().take(8).enumerate() {
-                commands.spawn((
+            let stats = rows.first().map_or(0, |r| r.stats.len());
+            let mut tracks: Vec<RepeatedGridTrack> = vec![
+                GridTrack::px(36.0),
+                GridTrack::flex(2.0),
+                GridTrack::flex(2.0),
+            ];
+            tracks.extend(vec![GridTrack::flex(1.0); stats]);
+            let table = commands
+                .spawn((
                     ChildOf(card),
-                    Text::new(format!(
-                        "#{}  {:<18}  [{}]  {}",
-                        rank + 1,
-                        row.player_name,
-                        row.vehicle_name,
-                        row.stats_text
-                    )),
-                    TextFont {
-                        font_size: FontSize::Px(11.5),
+                    Node {
+                        width: Val::Percent(100.0),
+                        display: Display::Grid,
+                        grid_template_columns: tracks,
+                        column_gap: Val::Px(10.0),
+                        row_gap: Val::Px(5.0),
                         ..default()
                     },
-                    TextColor(if rank == 0 { C_AMBER } else { C_PHOSPHOR }),
+                ))
+                .id();
+            let mut cell = |text: String, color: Color| {
+                commands.spawn((
+                    ChildOf(table),
+                    Text::new(text),
+                    TextFont {
+                        font_size: FontSize::Px(12.0),
+                        ..default()
+                    },
+                    TextColor(color),
                 ));
+            };
+            if let Some(first) = rows.first() {
+                for title in ["#", "PLAYER", "CAR"]
+                    .into_iter()
+                    .chain(first.stats.iter().map(|s| s.0))
+                {
+                    cell(title.to_string(), C_MINT);
+                }
+            }
+            for (rank, row) in rows.iter().take(8).enumerate() {
+                let color = if rank == 0 { C_AMBER } else { C_PHOSPHOR };
+                cell((rank + 1).to_string(), color);
+                cell(row.player_name.clone(), color);
+                cell(row.vehicle_name.clone(), color);
+                for (_, value) in &row.stats {
+                    cell(value.clone(), color);
+                }
             }
             let btns = commands
                 .spawn((

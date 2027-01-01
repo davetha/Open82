@@ -207,18 +207,13 @@ fn wave80_t17_separate_attackers() {
                     .deaths,
                 1
             );
-            assert_eq!(sim.player_vehicle_index(), (!held).then_some(0));
-            assert_eq!(sim.pedestrian.health, 100.);
-            assert_eq!(sim.vehicles[0].is_player, !held);
-            assert!(sim.vehicles[0].occupied && sim.vehicles[0].is_active());
-            assert_eq!(
-                sim.vehicles.iter().filter(|v| v.is_player).count(),
-                usize::from(!held)
-            );
-            assert_eq!(
-                query(&mut sim, "getVehicle", user),
-                if held { -1 } else { old }
-            );
+            // The body stays where it fell; only the script decides what comes next.
+            assert_eq!(sim.player_vehicle_index(), None);
+            assert_eq!(sim.pedestrian.health, 0.);
+            assert!(sim.pedestrian.position.distance(pos) < 1.);
+            assert_eq!(sim.vehicles[0].destroyed, !held);
+            assert!(sim.vehicles.iter().all(|v| !v.is_player));
+            assert_eq!(query(&mut sim, "getVehicle", user), -1);
             assert_eq!(
                 query(&mut sim, "getVehicle", guard),
                 if held { old } else { -1 }
@@ -227,7 +222,6 @@ fn wave80_t17_separate_attackers() {
             if held {
                 assert_eq!(sim.vehicles[0].armor, 700.);
                 assert!(sim.vehicles[0].position.distance(car) < 0.1);
-                assert!(sim.pedestrian.position.distance(pos) > 1.);
             }
             for builtin in ["whoShot", "whoAttacked"] {
                 assert_eq!(query(&mut sim, builtin, user), alien);
@@ -240,7 +234,8 @@ fn wave80_t17_separate_attackers() {
             }
             let check = |sim: &crate::SimSession| {
                 let n = i32::from(held);
-                assert_eq!(score(sim, 0), (0, 0, 1 + n));
+                // A car without a driver belongs to no team.
+                assert_eq!(score(sim, 0), (0, 0, 2 * n));
                 assert_eq!(score(sim, groove), (1 - n, (1 - n) as u32, 1));
                 assert_eq!(score(sim, ufo), (n, n as u32, 2));
                 assert_eq!(sim.mode_runtime.team_scores, [0, 1 - n, n, 0, 0]);

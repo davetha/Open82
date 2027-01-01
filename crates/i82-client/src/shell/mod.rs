@@ -3107,8 +3107,8 @@ fn shell_net_and_art_poll_system(
         }
         // Retail 0x100d8768..0x100d9881: honor the 20.0 s post-match celebration window
         // (skippable anytime with [Enter]) by opening MatchResult on `match_exit_due()`.
-        let exit_due =
-            sim.session.mission_runtime.is_none() && sim.session.mode_runtime.match_exit_due();
+        let exit_due = sim.session.mission_runtime.is_none()
+            && (sim.results_now || sim.session.mode_runtime.match_exit_due());
         if exit_due && !sh.prev_match_over {
             let rows = build_arena_result_rows(&sim.session);
             sh.match_result = Some(MatchResultSummary::Arena {
@@ -4087,64 +4087,65 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
         })
         .map(|s| {
             let (net_kills, net_saves) = mr.net_kills_and_saves(s);
-            let (stats_text, sort_primary, sort_secondary) = match mr.mode {
+            let score = || ("SCORE", s.score.to_string());
+            let fights = [
+                ("KILLS", s.kills.to_string()),
+                ("DEATHS", s.deaths.to_string()),
+            ];
+            let (mut stats, sort_primary, sort_secondary) = match mr.mode {
                 GameMode::CaptureTheTrout => (
-                    format!(
-                        "T{}  |  CATCH {}  SAVES {} (NET {:+})  |  K {} / D {}",
-                        s.team.max(1),
-                        s.catches,
-                        s.saves,
-                        net_saves,
-                        s.kills,
-                        s.deaths
-                    ),
+                    vec![
+                        ("TEAM", s.team.max(1).to_string()),
+                        ("CATCHES", s.catches.to_string()),
+                        ("SAVES", s.saves.to_string()),
+                        ("NET", format!("{net_saves:+}")),
+                    ],
                     s.score,
                     s.catches as i32,
                 ),
-                GameMode::Race => {
-                    let lap_str = if s.last_lap_secs > 0.01 {
-                        format!("{:.1}s", s.last_lap_secs)
-                    } else {
-                        "--".to_string()
-                    };
-                    (
-                        format!(
-                            "LAPS {}  |  CP {}  |  LAST LAP {lap_str}",
-                            s.laps, s.next_checkpoint
+                GameMode::Race => (
+                    vec![
+                        ("LAPS", s.laps.to_string()),
+                        ("CHECKPOINT", s.next_checkpoint.to_string()),
+                        (
+                            "LAST LAP",
+                            if s.last_lap_secs > 0.01 {
+                                format!("{:.1} s", s.last_lap_secs)
+                            } else {
+                                "-".to_string()
+                            },
                         ),
-                        s.laps as i32,
-                        s.next_checkpoint as i32,
-                    )
-                }
+                    ],
+                    s.laps as i32,
+                    s.next_checkpoint as i32,
+                ),
                 GameMode::Scored => (
-                    format!(
-                        "${:<7}  |  SCORE {:>4}  |  K {} / D {}",
-                        s.cash, s.score, s.kills, s.deaths
-                    ),
+                    vec![("CASH", format!("${}", s.cash)), score()],
                     s.cash,
                     s.kills as i32,
                 ),
                 GameMode::HotPotato => (
-                    format!(
-                        "CARRIES {}  |  W {} / L {}  |  K {} / D {}",
-                        s.carries, s.wins, s.losses, s.kills, s.deaths
-                    ),
+                    vec![
+                        ("CARRIES", s.carries.to_string()),
+                        ("WINS", s.wins.to_string()),
+                        ("LOSSES", s.losses.to_string()),
+                    ],
                     s.score,
                     s.wins as i32,
                 ),
                 GameMode::KillFest => (
-                    format!(
-                        "SCORE {:>4} (NET {:+})  |  K {} / D {}",
-                        s.score, net_kills, s.kills, s.deaths
-                    ),
+                    vec![score(), ("NET", format!("{net_kills:+}"))],
                     s.score,
                     s.kills as i32,
                 ),
             };
+            if mr.mode != GameMode::Race {
+                stats.extend(fights);
+            }
             ArenaResultRow {
                 player_name: s.player_name.clone(),
                 vehicle_name: s.vehicle_name.clone(),
-                stats_text,
+                stats,
                 sort_primary,
                 sort_secondary,
             }
@@ -4407,9 +4408,9 @@ mod tests {
         let overlay = i82_vfs::MemoryOverlayProvider::new();
         for (mode, expected_token) in [
             (GameMode::KillFest, "SCORE"),
-            (GameMode::CaptureTheTrout, "CATCH"),
+            (GameMode::CaptureTheTrout, "CATCHES"),
             (GameMode::HotPotato, "CARRIES"),
-            (GameMode::Scored, "$"),
+            (GameMode::Scored, "CASH"),
             (GameMode::Race, "LAPS"),
         ] {
             let mut sim = i82_sim::SimSession::from_arena_with_mode(
@@ -4434,7 +4435,8 @@ mod tests {
                 "mode {mode:?} must exclude unmanned parked cars"
             );
             assert!(
-                rows.iter().all(|r| r.stats_text.contains(expected_token)),
+                rows.iter()
+                    .all(|r| r.stats.iter().any(|(title, _)| *title == expected_token)),
                 "mode {mode:?} result row must contain '{expected_token}', got {:?}",
                 rows
             );

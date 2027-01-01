@@ -143,6 +143,8 @@ impl Emitters {
                 mount: slot.mount.clone(),
                 shot: None,
                 tip: goal,
+                curve: [origin, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO],
+                lean: 1.,
                 reach: 0.,
                 phase: 0.,
                 particles: vec![],
@@ -169,8 +171,24 @@ impl Emitters {
         let start = (axis + up * 0.1) * 3.;
         let end = (jet.tip - (origin + axis * 5.)) * 1.5;
         let offset = jet.tip - origin;
-        let t = jet.reach;
-        (((start + end - 2. * offset) * t + (3. * offset - 2. * start - end)) * t + start) * t
+        jet.curve = [
+            origin,
+            start,
+            3. * offset - 2. * start - end,
+            start + end - 2. * offset,
+        ];
+        jet.bend(jet.reach)
+    }
+
+    pub(crate) fn flame_ribbons(&self) -> impl Iterator<Item = FlameRibbon> + '_ {
+        self.jets.iter().flat_map(|jet| {
+            jet.particles.iter().map(|p| FlameRibbon {
+                ends: p.ends.map(|t| jet.curve[0] + jet.bend(t)),
+                reach: p.ends,
+                lean: p.lean,
+                age: p.age,
+            })
+        })
     }
 
     pub(super) fn clip_jet(&mut self, id: u64, fraction: f32) {
@@ -283,6 +301,9 @@ struct Jet {
     mount: String,
     shot: Option<u64>,
     tip: Vec3,
+    /// Cubic from the muzzle to the tip, lowest power first.
+    curve: [Vec3; 4],
+    lean: f32,
     reach: f32,
     phase: f32,
     particles: Vec<Particle>,
@@ -293,6 +314,8 @@ struct Jet {
 struct Particle {
     ends: [f32; 2],
     rates: [f32; 2],
+    /// Sideways share of each end's flame height; the rest points up.
+    lean: [f32; 2],
     age: f32,
 }
 
@@ -309,7 +332,22 @@ impl Particle {
     }
 }
 
+/// One flame of a flame thrower, for drawing.
+pub struct FlameRibbon {
+    pub ends: [Vec3; 2],
+    /// How far along the jet each end is, 0 to 1.
+    pub reach: [f32; 2],
+    pub lean: [f32; 2],
+    pub age: f32,
+}
+
 impl Jet {
+    /// From the muzzle to the point `t` of the way along the jet.
+    fn bend(&self, t: f32) -> Vec3 {
+        let [_, b, c, d] = self.curve;
+        ((d * t + c) * t + b) * t
+    }
+
     fn advance(&mut self, dt: f32, held: bool, limit: f32) {
         // The ray uses LAST update's farthest surviving second endpoint
         // (+0x194). Newly emitted particles don't extend it until next pass.
@@ -329,15 +367,18 @@ impl Jet {
         while self.phase > 0. {
             self.phase -= 0.025;
             let r = f32::from(retail_draw(&mut self.rng) as i16) / 33000.;
-            retail_draw(&mut self.rng); // visual width
-            let (ends, rates) = if r > 0. {
-                ([0., 0.1], [1. + 0.3 * r, 1.1 + 0.4 * r])
+            let wide = (f32::from(retail_draw(&mut self.rng)) * 0.55 / 33000.).clamp(0., 1.);
+            let side = self.lean;
+            self.lean = -side;
+            let (ends, rates, lean) = if r > 0. {
+                ([0., 0.1], [1. + 0.3 * r, 1.1 + 0.4 * r], [0.01, wide])
             } else {
-                ([0.1, 0.], [1.1 + 0.4 * r, 1. + 0.3 * r])
+                ([0.1, 0.], [1.1 + 0.4 * r, 1. + 0.3 * r], [wide, 0.01])
             };
             let mut p = Particle {
                 ends,
                 rates,
+                lean: lean.map(|w| w * side),
                 age: 0.,
             };
             if p.advance(self.phase, limit) {
@@ -380,6 +421,7 @@ mod tests {
         let mut p = Particle {
             ends: [0., 0.125],
             rates: [1., 1.],
+            lean: [0.; 2],
             age: 0.,
         };
         assert!(p.advance(0.125, 0.25));
@@ -387,6 +429,7 @@ mod tests {
         let mut p = Particle {
             ends: [0., 0.],
             rates: [1., 1.],
+            lean: [0.; 2],
             age: 0.,
         };
         assert!(!p.advance(0.6, 1.));

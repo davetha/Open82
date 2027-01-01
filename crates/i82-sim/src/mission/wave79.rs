@@ -153,7 +153,7 @@ fn wave79_t17_shared_victim() {
     assert_eq!(query(&mut sim, "getVehicle", user), -1);
     assert_eq!(score(&sim, launcher), (0, 0, 2));
     // A high-HP copy measures the pedestrian's two blasts independently
-    // of the immediate respawn that restores 100 HP on the lethal path.
+    // of the death that leaves 0 HP on the lethal path.
     sim.pedestrian.position = sim.vehicles[0].position + Vec3::X * 1.5;
     let mut control = sim.clone();
     control.pedestrian.health = 6000.;
@@ -190,12 +190,12 @@ fn wave79_t17_shared_victim() {
         (Some("Groove"), Some(1))
     );
     assert!(!rt.projectile_sources.contains_key(&shot));
-    assert_eq!(sim.player_control, ControlMode::InVehicle(victim));
-    assert_eq!(sim.pedestrian.health, 100.);
-    assert!(sim.vehicles[0].is_active() && sim.vehicles[0].occupied);
-    assert_eq!(sim.vehicles.iter().filter(|v| v.is_player).count(), 1);
-    assert_eq!(sim.vehicles[0].team, 1);
-    assert_eq!(query(&mut sim, "getVehicle", user), old);
+    // Dead beside the wreck: the mission's script ends it, nobody is put back in a car.
+    assert_eq!(sim.player_control, ControlMode::OnFoot);
+    assert_eq!(sim.pedestrian.health, 0.);
+    assert!(sim.vehicles[0].destroyed);
+    assert!(sim.vehicles.iter().all(|v| !v.is_player));
+    assert_eq!(query(&mut sim, "getVehicle", user), -1);
     assert_eq!(query(&mut sim, "getVehicle", bronco), -1);
     for builtin in ["whoShot", "whoAttacked"] {
         assert_eq!(query(&mut sim, builtin, old), groove);
@@ -213,14 +213,14 @@ fn wave79_t17_shared_victim() {
             .find(|r| r.vehicle_id == victim)
             .unwrap();
         assert_eq!(row.deaths, 1);
-        assert_eq!(score(sim, 0), (0, 0, 1));
+        assert_eq!(score(sim, 0), (0, 0, 0));
         assert_eq!(score(sim, launcher), (1, 1, 2));
         assert_eq!(sim.mode_runtime.team_scores, [0, 1, 0, 0, 0]);
     };
     check_scores(&sim);
     assert_clean(&mut sim, &[shot], [user, old, bronco]);
     check_scores(&sim);
-    assert_eq!(query(&mut sim, "getVehicle", user), old);
+    assert_eq!(query(&mut sim, "getVehicle", user), -1);
     assert!(
         sim.mission_runtime
             .as_ref()

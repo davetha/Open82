@@ -50,7 +50,8 @@ pub struct LaunchSpec {
 pub struct ArenaResultRow {
     pub player_name: String,
     pub vehicle_name: String,
-    pub stats_text: String,
+    /// Column title and value, in the order shown.
+    pub stats: Vec<(&'static str, String)>,
     pub sort_primary: i32,
     pub sort_secondary: i32,
 }
@@ -428,6 +429,18 @@ pub const STOCK_MP_ARENAS: &[(&str, &str)] = &[
     ("m14", "Action Mall"),
     ("m15", "Action Construction"),
 ];
+
+/// The name a level goes by in the menus; its file name if it has none.
+pub fn level_title(code: &str) -> String {
+    let story = i82_sim::catalog::TRIP_MISSIONS
+        .iter()
+        .chain(i82_sim::catalog::TRAINING_MISSIONS)
+        .map(|m| (m.0, m.1));
+    story
+        .chain(STOCK_MP_ARENAS.iter().copied())
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
+        .map_or_else(|| code.to_ascii_uppercase(), |(_, name)| name.to_string())
+}
 
 pub const KEYBIND_LABELS: &[(&str, &str)] = &[
     ("accelerate", "Accelerate"),

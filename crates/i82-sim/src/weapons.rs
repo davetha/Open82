@@ -11,6 +11,7 @@ mod flight;
 pub use flight::FlightState;
 mod streams;
 use crate::world::SimWorld;
+pub use streams::FlameRibbon;
 pub(crate) use streams::{Emitters, drop_mount};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
