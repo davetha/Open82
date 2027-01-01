@@ -269,6 +269,7 @@ struct Material {
     resistance: f32,
     damage: f32,
     audio_index: u8,
+    plant: u8,
 }
 
 // terr_sq.def IDs are two bytes (including digits and underscores). Audio consumers
@@ -281,6 +282,7 @@ fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], 
         resistance,
         damage,
         audio,
+        plant,
         ..
     } in surfaces::qualities(text)
     {
@@ -309,6 +311,7 @@ fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], 
                 resistance,
                 damage,
                 audio_index,
+                plant,
             },
         ));
     }
@@ -2074,6 +2077,7 @@ impl SimWorld {
                         resistance: def.map_or(0.03, |d| d.rolling_resistance),
                         damage: def.map_or(0.0, |d| d.damage as f32),
                         audio_index: s.surface_index,
+                        plant: 0,
                     }
                 });
             GroundContact {
@@ -2132,6 +2136,41 @@ impl SimWorld {
         }
 
         (contact, terrain.map(|_| contact.surface_index))
+    }
+
+    /// Where a plant could stand at this spot, and which `ns_dbsNN` model its ground names.
+    /// None on roads, hard ground, steep banks, in water, under roofs and near walls.
+    pub fn plant_spot(&self, at: Vec2) -> Option<(Vec3, u8)> {
+        let s = self.terrain.sample(at.x, at.y)?;
+        let plant = self
+            .texture_materials
+            .get(s.surface_index as usize)
+            .map(|m| m.plant)
+            // Model 1 belongs to asphalt, metal and marble.
+            .filter(|plant| *plant > 1)?;
+        let spot = Vec3::new(at.x, s.height, at.y);
+        let near_road = [Vec2::ZERO, Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y]
+            .iter()
+            .any(|d| {
+                let p = at + *d * 3.;
+                let tris = self.road_tiles.get(&(road_tile(p.x), road_tile(p.y)));
+                tris.is_some_and(|tris| tris.iter().any(|tri| tri.contains(p)))
+            });
+        let up = spot + Vec3::Y;
+        let walled = [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z]
+            .iter()
+            .any(|d| self.exit_ray_blocked(up, up + *d * 2.5));
+        let free = !near_road
+            && !walled
+            && Vec3::from_array(s.normal).normalize_or(Vec3::Y).y > 0.9
+            && (self.water_level <= 0.01 || spot.y > self.water_level + 0.3)
+            && !self.exit_ray_blocked(spot + Vec3::Y * 60., spot + Vec3::Y * 0.5)
+            && !self.sample_ground(spot).on_driveable_prop
+            && self
+                .spawn_points
+                .iter()
+                .all(|p| p.position.distance_squared(spot) > 64.);
+        free.then_some((spot, plant))
     }
 
     /// Vertical limits for a flying hull. A roof may block descent even on

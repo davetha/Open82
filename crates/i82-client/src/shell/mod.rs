@@ -1710,7 +1710,9 @@ fn shell_button_system(
                         serde_json::json!({ "type": "kick_peer", "target_peer_id": pid })
                             .to_string(),
                     );
-                    shell.status_message = Some(format!("Requested kick for peer #{pid}"));
+                    let peer = net.peers.iter().find(|p| p.peer_id == pid);
+                    let name = peer.map_or("the player", |p| p.name.as_str());
+                    shell.status_message = Some(format!("Asked the server to remove {name}"));
                     shell.dirty = true;
                 }
             }

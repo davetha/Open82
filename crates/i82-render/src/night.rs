@@ -535,6 +535,19 @@ pub fn is_night(world: &WorldData) -> bool {
     !AerialHaze::is_daylit(Color::srgb_u8(r, g, b))
 }
 
+/// Extra exposure for night levels in stops. The film curve presses the dark tones of the 1999
+/// night pictures to about a sixth, while their neon option brings light of its own.
+pub fn night_lift(cfg: &I82RenderConfig, lighting: &UndergroundLightingConfig) -> f32 {
+    let filmed =
+        crate::tonemapping_for_config(cfg) != bevy::core_pipeline::tonemapping::Tonemapping::None;
+    let night = !AerialHaze::is_daylit(lighting.surface_fog_color);
+    if filmed && night && !cfg.realism.neon_lights {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// Collects the glowing parts of every placed prop, then spawns them as lights.
 #[derive(Default)]
 pub(crate) struct NightLightBuilder {

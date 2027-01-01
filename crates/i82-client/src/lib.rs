@@ -119,6 +119,7 @@ pub mod base_signs;
 mod gamepad;
 pub mod ground_strips;
 mod lost_blast;
+mod lost_plants;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_dialog;
 pub mod pad_map;
@@ -3062,9 +3063,8 @@ fn spawn_mode_prop_visuals(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) {
-    for (team, sbx) in [(1, "a_cptflb.sbx"), (2, "a_cptflr.sbx")] {
-        if let Ok(bytes) = resolve_sbx_bytes(sbx, vfs)
-            && let Ok(model) = SbxModel::parse(&bytes)
+    for team in 1..=4 {
+        if let Some(model) = i82_render::scene::trout_model(team, vfs)
             && let Ok(ent) = spawn_sbx_model(
                 commands,
                 Some(root),
@@ -7820,9 +7820,9 @@ pub fn sync_sim_visuals_system(
 
     for (tv, mut tf, mut vis) in &mut trout_q {
         if let Some(trout) = sim.mode_runtime.trouts.iter().find(|t| t.team == tv.team)
-            && !trout.at_home
-            && trout.carrier_vehicle_id.is_some()
+            && (trout.at_home || trout.carrier_vehicle_id.is_some())
         {
+            // One fish per team, on its base or on the car that took it (0x10078399).
             vis.set_if_neq(Visibility::Inherited);
             tf.translation = trout.position;
             tf.rotation = Quat::from_rotation_y(sim.sim_time * 2.2);
@@ -12857,6 +12857,31 @@ fn sync_rear_view_mirror(
     }
 }
 
+/// Night levels keep their dark tones under the film curve, in the main view and the mirror.
+fn sync_night_exposure_system(
+    render_cfg: Res<I82RenderConfig>,
+    lighting: Option<Res<UndergroundLightingConfig>>,
+    mut commands: Commands,
+    cameras: Query<(Entity, Option<&ColorGrading>, Has<Vignette>), MainOrMirror>,
+) {
+    let lift = lighting.map_or(0., |l| i82_render::night::night_lift(&render_cfg, &l));
+    for (camera, grading, graded) in &cameras {
+        let graded = if graded {
+            cinematic_components().0
+        } else {
+            ColorGrading::default()
+        };
+        let want = graded.global.exposure + lift;
+        if grading.map_or(0., |g| g.global.exposure) != want {
+            let mut graded = graded;
+            graded.global.exposure = want;
+            commands.entity(camera).insert(graded);
+        }
+    }
+}
+
+type MainOrMirror = Or<(With<FlyCamera>, With<RearViewMirrorCamera>)>;
+
 /// Toggle Enhanced Graphics v4 post-FX (HDR Bloom, FXAA, native-resolution CAS sharpening,
 /// per-arena sky IBL cubemap reflections) and Native Desktop ULTRA effects (SSAO, SSR,
 /// Contact Shadows, Motion Blur) on the active 3D camera.
@@ -13190,7 +13215,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
                 process_pending_reload.run_if(preload::ready),
-                sync_enhanced_camera_fx_system,
+                (sync_enhanced_camera_fx_system, sync_night_exposure_system).chain(),
             ),
         )
         .init_resource::<VehiclePaintDamageState>()
@@ -13201,6 +13226,9 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 scene::mission_voice_system.after(step_simulation_system),
                 shock_ring::update.after(step_simulation_system),
                 lost_blast::update.after(step_simulation_system),
+                (lost_plants::update, lost_plants::keep_thin_twigs)
+                    .chain()
+                    .after(camera_controller_system),
                 (
                     strikes::strikes_system.before(puffs::shot_puffs_system),
                     strikes::shock_skin_system.after(sync_sim_visuals_system),
@@ -16889,7 +16917,7 @@ mod wasm_entry {
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
                 process_pending_reload,
-                sync_enhanced_camera_fx_system,
+                (sync_enhanced_camera_fx_system, sync_night_exposure_system).chain(),
             ),
         )
         .init_resource::<VehiclePaintDamageState>()
@@ -16900,6 +16928,9 @@ mod wasm_entry {
                 scene::mission_voice_system.after(step_simulation_system),
                 shock_ring::update.after(step_simulation_system),
                 lost_blast::update.after(step_simulation_system),
+                (lost_plants::update, lost_plants::keep_thin_twigs)
+                    .chain()
+                    .after(camera_controller_system),
                 (
                     strikes::strikes_system.before(puffs::shot_puffs_system),
                     strikes::shock_skin_system.after(sync_sim_visuals_system),

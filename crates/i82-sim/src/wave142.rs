@@ -278,3 +278,27 @@ fn wave258_race_order_has_no_ties() {
     assert!(row(1, 0, 90.).race_progress(&row(0, 5, 10.)).is_gt());
     assert!(row(0, 2, 10.).race_progress(&row(0, 2, 90.)).is_gt());
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave272_plants_stand_on_open_ground() {
+    for level in [
+        "m01", "m03", "m04", "m05", "m10", "m12", "m13", "t04", "t12", "t14",
+    ] {
+        let Some(sim) = load_test_session_mode(level, GameMode::KillFest, false) else {
+            return;
+        };
+        let near = sim.vehicles[0].position;
+        let mut kinds = std::collections::BTreeMap::<u8, u32>::new();
+        for x in -40..40 {
+            for z in -40..40 {
+                let at = glam::vec2(near.x + x as f32 * 10., near.z + z as f32 * 10.);
+                *kinds
+                    .entry(sim.world.plant_spot(at).map_or(0, |s| s.1))
+                    .or_default() += 1;
+            }
+        }
+        let plants: u32 = kinds.iter().filter(|k| *k.0 > 0).map(|k| k.1).sum();
+        assert!(!kinds.contains_key(&1) && plants > 100, "{level} {kinds:?}");
+    }
+}

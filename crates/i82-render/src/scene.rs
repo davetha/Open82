@@ -84,6 +84,21 @@ pub fn ctf_base_team(file_low: &str, placement_team: i32) -> u8 {
     }
 }
 
+/// The fish of a team. Gold and grey have no model of their own.
+pub fn trout_model(team: i32, vfs: &dyn VfsProvider) -> Option<SbxModel> {
+    let (file, tint) = match team {
+        2 => ("a_cptflr.sbx", None),
+        3 => ("a_cptflb.sbx", Some([1.0, 0.85, 0.18])),
+        4 => ("a_cptflb.sbx", Some([0.75, 0.78, 0.82])),
+        _ => ("a_cptflb.sbx", None),
+    };
+    let mut model = SbxModel::parse(&resolve_sbx_bytes(file, vfs).ok()?).ok()?;
+    if let Some(rgb) = tint {
+        tint_sbx_model(&mut model, rgb);
+    }
+    Some(model)
+}
+
 fn tint_sbx_model(model: &mut SbxModel, rgb: [f32; 3]) {
     for mat in &mut model.materials {
         mat.diffuse = rgb;
@@ -767,38 +782,6 @@ pub fn spawn_arena(
                     summary.static_objects_spawned += 1;
                     obj_positions.push(tf.translation);
                 }
-
-                if file_low.contains("ctfba") {
-                    let team = ctf_base_team(&file_low, placement.team);
-                    let (trout_geom, tint_rgb) = match team {
-                        2 => ("a_cptflr.sbx", None),
-                        3 => ("a_cptflb.sbx", Some([1.0, 0.85, 0.18])),
-                        4 => ("a_cptflb.sbx", Some([0.75, 0.78, 0.82])),
-                        _ => ("a_cptflb.sbx", None),
-                    };
-                    if let Some(mut trout_model) =
-                        cached_model(&mut sbx_cache, trout_geom, vfs).cloned()
-                    {
-                        if let Some(rgb) = tint_rgb {
-                            tint_sbx_model(&mut trout_model, rgb);
-                        }
-                        let mut trout_tf = tf;
-                        trout_tf.translation.y += 2.6;
-                        let _ = spawn_sbx_model(
-                            commands,
-                            Some(root),
-                            trout_tf,
-                            &trout_model,
-                            ModelLod::Lod1,
-                            None,
-                            vfs,
-                            &mut textures,
-                            meshes,
-                            materials,
-                            images,
-                        );
-                    }
-                }
             }
         } else if file_low.ends_with(".vdf")
             && (cfg.spawn_static_vehicles
@@ -1456,27 +1439,10 @@ mod tests {
             world.flush();
             assert_eq!(summary_out.unwrap().ctf_bases, 4);
 
-            let mats = world.resource::<Assets<StandardMaterial>>();
-            let has_gold = mats.iter().any(|(_, m)| {
-                let s = m.base_color.to_srgba();
-                (s.red - 1.0).abs() < 0.02
-                    && (s.green - 0.85).abs() < 0.02
-                    && (s.blue - 0.18).abs() < 0.02
-            });
-            let has_grey = mats.iter().any(|(_, m)| {
-                let s = m.base_color.to_srgba();
-                (s.red - 0.75).abs() < 0.02
-                    && (s.green - 0.78).abs() < 0.02
-                    && (s.blue - 0.82).abs() < 0.02
-            });
-            assert!(
-                has_gold,
-                "m02 should spawn Gold-tinted trout base for a_ctfba3"
-            );
-            assert!(
-                has_grey,
-                "m02 should spawn Grey-tinted trout base for a_ctfba4"
-            );
+            for (team, rgb) in [(3, [1.0, 0.85, 0.18]), (4, [0.75, 0.78, 0.82])] {
+                let fish = trout_model(team, &vfs).expect("a fish for every team");
+                assert!(fish.materials.iter().all(|m| m.diffuse == rgb));
+            }
         }
 
         // Wave 62: t14 Trench Run must spawn all 41 visible BunkerVisual emplacements even when

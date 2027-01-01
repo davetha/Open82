@@ -1722,8 +1722,10 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         "PRESS A CONTROLLER BUTTON (ESC CANCELS)"
     } else if shell.focused_field.is_some() {
         "TYPING TEXT - ENTER OR ESC"
-    } else if shell.has_launched_game && !shell.game_over() {
+    } else if shell.in_pause_menu() {
         "ESC: RETURN TO GAME"
+    } else if shell.has_launched_game && !shell.game_over() {
+        "ESC: PAUSE PAGE"
     } else {
         "DYNADYNE 8200"
     };
@@ -5010,7 +5012,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / 3D Explosions)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / 3D Explosions / Desert Plants)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,

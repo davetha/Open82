@@ -12,6 +12,8 @@ pub struct SurfaceQuality {
     pub visual_quality: i32,
     pub particle: String,
     pub audio: String,
+    /// Number of the `ns_dbsNN` plant model of this ground (`Scrounge`, read but never used in 1999).
+    pub plant: u8,
 }
 
 fn blocks(text: &str) -> impl Iterator<Item = &str> {
@@ -27,6 +29,11 @@ fn fields(block: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+fn plant_number(file: &str) -> u8 {
+    let digits = file.trim_matches(|c: char| !c.is_ascii_digit());
+    digits.parse().unwrap_or(0)
+}
+
 pub(super) fn qualities(text: &str) -> impl Iterator<Item = SurfaceQuality> + '_ {
     blocks(text).filter_map(|block| {
         let (mut id, mut friction, mut resistance) = (None, None, None);
@@ -35,6 +42,7 @@ pub(super) fn qualities(text: &str) -> impl Iterator<Item = SurfaceQuality> + '_
         let mut visual_quality = 0;
         let mut particle = "None";
         let mut audio = "Concrete";
+        let mut plant = 0;
         for (key, value) in fields(block) {
             match key.to_ascii_lowercase().as_str() {
                 "id" => id = value.as_bytes().first_chunk::<2>().copied(),
@@ -45,6 +53,7 @@ pub(super) fn qualities(text: &str) -> impl Iterator<Item = SurfaceQuality> + '_
                 "visual_quality" => visual_quality = value.parse().unwrap_or(0),
                 "particle" => particle = value,
                 "surface_audio_type" => audio = value,
+                "scrounge" => plant = plant_number(value),
                 _ => {}
             }
         }
@@ -59,6 +68,7 @@ pub(super) fn qualities(text: &str) -> impl Iterator<Item = SurfaceQuality> + '_
             visual_quality,
             particle: particle.into(),
             audio: audio.into(),
+            plant,
         })
     })
 }
