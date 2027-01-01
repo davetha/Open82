@@ -149,84 +149,69 @@ pub const RETAIL_POEMS: &[&str] = &[
     "gntauv09.wav",
 ];
 
+/// Titles as the original shows them.
 pub const TRIP_MISSIONS: &[(&str, &str, &str)] = &[
     (
         "t01",
-        "01. Vegas Outskirts",
-        "Intercept the local Creeper patrol outside Las Vegas.",
+        "01. Zircon Lounge",
+        "Reach the Zircon Lounge and keep Skye alive.",
     ),
     (
         "t03",
-        "02. Search for Groove",
-        "Track down Groove Champion along the highway.",
+        "02. The Search for Groove",
+        "Clear the trailer and protect Skye.",
     ),
-    (
-        "t04",
-        "03. Inbound Creepers",
-        "Hold off the inbound Creeper raid.",
-    ),
+    ("t04", "03. Inbound Creepers", "Kill all seven Creepers."),
     (
         "t05",
         "04. Shopping Spree",
-        "Clear the Creepers out of the desert shopping mall.",
+        "Shake off the Creepers and escape the mall.",
     ),
-    ("t06", "05. Ambush!", "Survive the desert canyon ambush."),
-    (
-        "t07",
-        "06. Rank's Pit",
-        "Fight through Rank's Pit demolition bowl.",
-    ),
-    (
-        "t08",
-        "07. Boogie, Baby!",
-        "Escort and fight through the Vegas strip.",
-    ),
+    ("t06", "05. Ambush!", "Follow a Dickie to the mine."),
+    ("t07", "06. Rank's Pit", "Find Rank and finish him."),
+    ("t08", "07. Boogie, Baby!", "Get out before the mine blows."),
     (
         "t09",
         "08. Stop the Flow",
-        "Shut down the enemy supply convoy.",
+        "Cut the bridge, the tunnel and the road.",
     ),
     (
         "t11",
-        "09. Catch a Creeper",
-        "Chase down the fleeing Creeper courier.",
+        "09. Catch a Creeper by the Toe",
+        "Kill six Creepers and take the seventh alive.",
     ),
     (
         "t12",
-        "10. Canyon Run",
-        "High-speed pursuit through Red Rock Canyon.",
+        "10. Fuzzy Bear",
+        "Reach Skye without killing any cops.",
     ),
     (
         "t14",
         "11. Trench Run",
-        "Navigate the fortified desert trench.",
+        "Fight down the trench and destroy the tower.",
     ),
     (
         "t16",
-        "12. Area 49 Perimeter",
-        "Breach the Area 49 outer security perimeter.",
+        "12. Area 49",
+        "Search the hangars and deal with the guards.",
     ),
     (
         "t17",
         "13. Kill Solarzano",
-        "Take down Solarzano's armored convoy.",
+        "Kill Solarzano, then stop the trucks.",
     ),
-    ("t21", "14. Brimstone", "Assault the Brimstone compound."),
+    ("t21", "14. Brimstone", "Make it to Highway 15."),
     (
         "t23",
-        "15. Underground",
-        "Infiltrate the subterranean Area 49 complex.",
+        "15. Septic Journey",
+        "Through the sewers, the generators and the gates to the riverbed.",
     ),
     (
         "t24",
-        "16. Duck Party",
-        "Clean out the inner bunker defenses.",
+        "16. SSS Duck Party",
+        "Get to the hospital, then to the hotel.",
     ),
-    (
-        "t25",
-        "17. Final Showdown",
-        "Defeat the final boss and save Groove.",
-    ),
+    ("t25", "17. Shoot dat Robot", "Destroy the robot."),
 ];
 
 pub const TRAINING_MISSIONS: &[(&str, &str, &str)] = &[

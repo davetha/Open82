@@ -225,7 +225,8 @@ fn wave81_t17_borrowed() {
                 Held => [alien, ally, ally, -1],
                 EmptyBronco => [alien, -1, -1, ally],
                 GuardAboard => [alien, -1, ally, ally],
-                UserAboard => [ally, -1, -1, ally],
+                // The evicted guard still stands beside the car that blows up.
+                UserAboard => [ally, -1, ally, ally],
             };
             assert_eq!(
                 subjects.map(|id| query(&mut sim, "getVehicle", id)),
@@ -236,7 +237,12 @@ fn wave81_t17_borrowed() {
             }
             assert_eq!(
                 subjects.map(|id| is_dead(&mut sim, id)),
-                [in_loan, false, case == GuardAboard, case != Held]
+                [
+                    in_loan,
+                    false,
+                    matches!(case, GuardAboard | UserAboard),
+                    case != Held
+                ]
             );
             assert_eq!(sim.vehicles[loan].destroyed, case != Held);
             assert_eq!(
@@ -289,7 +295,7 @@ fn wave81_t17_borrowed() {
                     [
                         false,
                         false,
-                        case == GuardAboard,
+                        matches!(case, GuardAboard | UserAboard),
                         matches!(case, GuardAboard | EmptyBronco)
                     ]
                 );

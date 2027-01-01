@@ -379,7 +379,8 @@ fn wave74_delayed_takeover() {
             assert_eq!(query(&mut sim, "whoShot", id), bronco);
             assert_eq!(query(&mut sim, "whoAttacked", id), bronco);
         }
-        assert_eq!(query(&mut sim, "whoShot", groove), -1);
+        // Groove was thrown out beside this car, so the same blast reaches them on foot.
+        assert_eq!(query(&mut sim, "whoShot", groove), bronco);
         assert_eq!(query(&mut sim, "getVehicle", guard), -1);
         for _ in 0..20 {
             sim.step(FIXED_DT, &PlayerCommand::default());

@@ -1354,11 +1354,8 @@ impl ModeRuntime {
                     Self::team_name(trout.team)
                 )));
             }
-            if scan
-                && !roster
-                    .iter()
-                    .any(|v| v.team() == trout.team && (v.car.occupied || v.foot.is_some()))
-            {
+            // Somebody waiting to respawn still has a car here, so their flag stays.
+            if scan && !roster.iter().any(|v| v.team() == trout.team) {
                 trout.at_home = false;
                 continue;
             }
@@ -1499,7 +1496,7 @@ impl ModeRuntime {
                         }
                         None => format!("{} held the hot potato too long!", victim.car.driver_name),
                     },
-                    on_foot: false,
+                    on_foot: victim.foot.is_some(),
                 });
                 for row in &mut self.scores {
                     if row.vehicle_id == cid {

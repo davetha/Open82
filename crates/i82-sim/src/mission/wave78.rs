@@ -7620,6 +7620,7 @@ fn wave120_flame_first_actor() {
         yaw: 0.,
         grounded: true,
         anim: 0,
+        model: None,
     });
     let events = sim.step(FIXED_DT, &Default::default());
     assert!(
@@ -8821,6 +8822,7 @@ fn wave124_tracking_actors() {
             yaw: 0.,
             grounded: true,
             anim: 0,
+            model: None,
         });
     assert_eq!(sim.tracking_target_position(1, Driver(2)), None);
     sim.local_peer_id = Some(101);

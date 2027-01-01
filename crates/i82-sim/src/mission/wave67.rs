@@ -165,8 +165,9 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
         {
             assert_eq!(sim.mission_runtime.as_ref().unwrap().globals[19], 1);
             cmd.fire_hardpoint = Some(sim.vehicle_weapons[0].len() - 1);
-        } else if ejected.is_some() && !sim.vehicles[old].destroyed {
-            lethal_hit(&mut sim, old);
+        } else if ejected.is_some() {
+            // Wrecked without a blast, which would kill SSS1 standing beside it.
+            sim.vehicles[old].destroyed = true;
         }
         let events = sim.step(FIXED_DT, &cmd);
         let rt = sim.mission_runtime.as_ref().unwrap();

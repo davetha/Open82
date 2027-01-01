@@ -2477,6 +2477,7 @@ impl SimSession {
                     yaw: ped_yaw,
                     grounded: ped_grounded,
                     anim: 0,
+                    model: None,
                 });
                 self.remote_ped_targets.remove(&vehicle_id);
             }
@@ -2998,6 +2999,36 @@ impl SimSession {
         }
     }
 
+    /// A hit on the car this player left parked. Nobody dies with it, so nothing is scored.
+    pub fn apply_remote_parked_damage(
+        &mut self,
+        attacker_id: u32,
+        amount: f32,
+        weapon_class: Option<&str>,
+    ) {
+        if self.player_control != ControlMode::OnFoot {
+            return self.apply_remote_damage(attacker_id, amount, weapon_class);
+        }
+        let Some(car) = self.vehicles.first_mut().filter(|car| !car.destroyed) else {
+            return;
+        };
+        let start = self.events.len();
+        let wclass = weapon_class
+            .map(WeaponClass::from_slug)
+            .unwrap_or(WeaponClass::Slug);
+        let hit = weapons::remote_hit(car, attacker_id, wclass, false, amount, &mut self.events);
+        if let Some((_, true)) = hit {
+            self.events.push(SimEvent::VehicleDestroyed {
+                target_id: car.id,
+                attacker_id: Some(attacker_id),
+                position: car.position,
+                message: "Your parked car was destroyed!".to_string(),
+                on_foot: false,
+            });
+        }
+        self.keep_net_events(start);
+    }
+
     pub fn apply_remote_damage(
         &mut self,
         attacker_id: u32,
@@ -3095,6 +3126,7 @@ impl SimSession {
                 position: pos,
                 weapon_class: wclass,
                 from_handgun,
+                person: false,
             });
             if killed {
                 self.events.push(SimEvent::VehicleDestroyed {
@@ -4878,6 +4910,7 @@ impl SimSession {
                             position,
                             weapon_class: shot.class,
                             from_handgun: shot.from_handgun,
+                            person: true,
                         });
                     } else {
                         foot_hits.push((
@@ -4947,6 +4980,7 @@ impl SimSession {
                             position: center,
                             weapon_class: p_class,
                             from_handgun: p_handgun,
+                            person: true,
                         });
                         break;
                     }
@@ -5047,6 +5081,7 @@ impl SimSession {
                 respawn_on_foot = true;
             }
         }
+        self.hurt_mission_people(0, &blasts, true);
         let before_vm = self.events.len();
         // 0x100d91a4 precedes the status list at 0x100d963f. A lethal
         // burn is visible to isDead on the following VM pass.
@@ -5146,6 +5181,10 @@ impl SimSession {
                 respawn_on_foot = true;
             }
         }
+        self.hurt_mission_people(before_vm, &blasts, false);
+        if let Some(rt) = &self.mission_runtime {
+            self.remote_pedestrians = rt.people();
+        }
         // A peer never runs our blasts, so the splash on their body is ours to report.
         for blast in &blasts {
             let (
@@ -5158,7 +5197,11 @@ impl SimSession {
             else {
                 continue;
             };
-            for peer in self.remote_pedestrians.iter().filter(|p| !p.is_dead()) {
+            for peer in self
+                .remote_pedestrians
+                .iter()
+                .filter(|p| !p.is_dead() && !mission::is_person(p.peer_id))
+            {
                 let damage = blast.damage
                     * weapons::splash_falloff(blast.class, peer.position.distance(center), radius);
                 if damage > 0. {
@@ -5169,6 +5212,7 @@ impl SimSession {
                         position: peer.position,
                         weapon_class: blast.class,
                         from_handgun: false,
+                        person: true,
                     });
                 }
             }
@@ -6063,6 +6107,41 @@ impl SimSession {
         self.world.break_prop(i, Vec3::ZERO, &mut self.events);
     }
 
+    /// Scripts wait for bailed-out drivers to die, so they take the same damage as the player.
+    fn hurt_mission_people(
+        &mut self,
+        first: usize,
+        blasts: &[weapons::BlastSource],
+        contact: bool,
+    ) {
+        let Some(rt) = &mut self.mission_runtime else {
+            return;
+        };
+        let user_team = rt.user_team.unwrap_or(0);
+        let felt = rt.hurt_people(
+            &self.events,
+            first,
+            blasts,
+            contact.then_some(&mut self.vehicles[..]),
+            |at| weapons::fire_contact(&self.hazards, at).map(|h| h.owner_vehicle_id),
+            |team| {
+                self.damage_levels
+                    .factor(self.ai_skill, false, user_team, team)
+            },
+        );
+        for (target_id, attacker_id, damage, position) in felt {
+            self.events.push(SimEvent::VehicleHit {
+                target_id,
+                attacker_id,
+                damage,
+                position,
+                weapon_class: WeaponClass::Mortar,
+                from_handgun: false,
+                person: false,
+            });
+        }
+    }
+
     fn recent_mission_attacks(&self) -> Vec<(String, String, bool)> {
         // An attack follows the current driver and the actual chassis.
         // USERcar remains the parked car after a vehicle change.
@@ -6081,6 +6160,20 @@ impl SimSession {
                     .find(|v| v.id == id)
                     .or_else(|| self.mission_runtime.as_ref()?.bunker_shooter(id))
             };
+            let person = |id| self.mission_runtime.as_ref()?.person_name(id);
+            if let Some(victim) = person(target_id) {
+                let source = person(attacker_id)
+                    .or_else(|| self.mission_runtime.as_ref()?.hit_actor(event_index))
+                    .or_else(|| Some(vehicle(attacker_id)?.mission_attack_source()));
+                if let Some(source) = source {
+                    recent_attacks.push((victim.to_owned(), source.to_owned(), ram));
+                }
+                return;
+            }
+            if let (Some(target), Some(source)) = (vehicle(target_id), person(attacker_id)) {
+                recent_attacks.push((target.mission_actor().to_owned(), source.to_owned(), ram));
+                return;
+            }
             let (Some(target), Some(attacker)) = (vehicle(target_id), vehicle(attacker_id)) else {
                 return;
             };
@@ -6177,6 +6270,19 @@ impl SimSession {
         };
         rt.freeze_actors = self.cheat_freeze_ai && self.local_peer_id.is_none();
         let actions = rt.step(&mut view, dt);
+        for (owner, origin, dir) in rt.take_foot_shots() {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.projectiles
+                .push(Projectile::handgun(id, owner, origin, dir));
+            self.events.push(SimEvent::WeaponFired {
+                vehicle_id: owner,
+                class: WeaponClass::Slug,
+                sound: "h45chxxx.wav".to_string(),
+                position: origin,
+                projectile_id: Some(id),
+            });
+        }
         // t17 teleports the incoming target in the handoff tick. The
         // interpreter saw its old pose before these actions were applied.
         let refresh_beacon = actions.iter().any(|action| {

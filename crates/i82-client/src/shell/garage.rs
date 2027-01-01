@@ -518,7 +518,13 @@ impl GarageEditorState {
         self.active_space_idx = 0;
         self.part_page = 0;
         self.placements.clear();
+        self.paint = parsed
+            .paint
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| car.paints.first().cloned());
 
+        let mut unknown = Vec::new();
         let all_weapons = weapons_with_lost(catalog, include_lost);
         let spaces = grid_for_vehicle(catalog, car)
             .map(|g| g.spaces)
@@ -537,10 +543,16 @@ impl GarageEditorState {
                     x: item.x.max(0) as u32,
                     y: item.y.max(0) as u32,
                 });
+            } else {
+                unknown.push(item.name.clone());
             }
         }
         self.dirty_custom_vdf = true;
-        Ok((veh_idx, car.name.clone()))
+        let mut loaded = car.name.clone();
+        if !unknown.is_empty() {
+            loaded = format!("{loaded} (left out unknown parts: {})", unknown.join(", "));
+        }
+        Ok((veh_idx, loaded))
     }
 
     pub fn used_cells_in_space(&self, space_name: &str, weapons: &[WeaponCatalogEntry]) -> u32 {
@@ -1820,6 +1832,8 @@ mod tests {
         assert_eq!(loaded_name, "Lightning");
         assert_eq!(loaded.placements.len(), 2);
         assert_eq!(loaded.engine, g.engine);
+        // The saved file always names a paint, even when the garage was left on the default.
+        assert_eq!(loaded.paint.as_deref(), Some("clightn.tga"));
 
         // Wave 204: verify all 4 extended editgame.ldl flags ban matching weapons in Garage
         let base_w = catalog.weapons[0].clone();

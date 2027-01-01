@@ -431,6 +431,9 @@ pub enum ClientPacket {
         amount: f32,
         #[serde(default)]
         weapon_class: Option<String>,
+        /// True for the person on foot, false for their car.
+        #[serde(default)]
+        on_foot: Option<bool>,
     },
     Killed {
         #[serde(default)]
@@ -612,6 +615,8 @@ pub enum ServerPacket {
         amount: f32,
         #[serde(default)]
         weapon_class: Option<String>,
+        #[serde(default)]
+        on_foot: Option<bool>,
     },
     PeerKilled {
         victim_peer_id: u32,
@@ -2424,6 +2429,7 @@ impl MpHub {
                             target_peer_id,
                             amount,
                             weapon_class,
+                            on_foot,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let rooms = self.rooms.read().await;
@@ -2435,6 +2441,7 @@ impl MpHub {
                                         target_peer_id,
                                         amount,
                                         weapon_class,
+                                        on_foot,
                                     })
                                 {
                                     let _ = r.tx.send(RoomMessage::to_room(j));
@@ -4772,6 +4779,7 @@ Vehicle_Data {
             target_peer_id: 7,
             amount,
             weapon_class: None,
+            on_foot: None,
         };
         for amount in [-50.0, -0.01, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
             dropped(damage(amount));
@@ -5058,6 +5066,7 @@ Vehicle_Data {
             target_peer_id: guest_id,
             amount,
             weapon_class: None,
+            on_foot: None,
         };
         let fire = |damage: f32, splash: f32| ClientPacket::Fire {
             bot_id: None,

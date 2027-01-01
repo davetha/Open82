@@ -59,7 +59,7 @@ mod desktop {
     fn wanted(cfg: &I82RenderConfig) -> Option<RealismOptions> {
         let r = &cfg.realism;
         let any = r.detailed_cars || r.detailed_buildings || r.detailed_peds;
-        (any && !cfg.hardware_raytracing).then(|| r.clone())
+        (any && !cfg.hardware_raytracing).then(|| *r)
     }
 
     fn work(

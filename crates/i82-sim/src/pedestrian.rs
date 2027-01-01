@@ -36,6 +36,9 @@ pub struct RemotePedestrian {
     pub grounded: bool,
     #[serde(default)]
     pub anim: u8,
+    /// The body to draw, when the map names one.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl RemotePedestrian {
@@ -324,6 +327,33 @@ impl PedestrianState {
     }
 
     // Once a hit kills USER, a later nonlethal hit cannot steal credit.
+    /// Fall where they stand.
+    pub(crate) fn collapse(&mut self) {
+        self.anim_state = PedAnimState::Collapse;
+        self.anim_time = 0.;
+        self.velocity = Vec3::ZERO;
+    }
+
+    /// PED_ATTACK 0x100232e0: inside sqrt(5000) m turn to the target, and pull the trigger
+    /// once within 18 degrees. Returns the shot's direction.
+    pub(crate) fn attack_on_foot(&mut self, target: Vec3) -> Option<Vec3> {
+        let to = target - self.position;
+        let flat = to.with_y(0.);
+        if flat.length_squared() > 5000. || flat.length_squared() < 1e-3 {
+            return None;
+        }
+        if self.detour.is_empty() {
+            self.yaw = flat.x.atan2(flat.z);
+        }
+        let facing = Vec3::new(self.yaw.sin(), 0., self.yaw.cos());
+        if self.handgun_cooldown > 0. || facing.angle_between(flat) >= 0.314_159_27 {
+            return None;
+        }
+        self.handgun_cooldown = HANDGUN_INTERVAL;
+        // Muzzle at 1.45 m, aimed at the middle of a body or chassis.
+        Some((to - Vec3::Y * 0.65).normalize())
+    }
+
     pub(crate) fn take_hits(
         &mut self,
         hits: &mut Vec<FootHit>,

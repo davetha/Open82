@@ -466,6 +466,7 @@ fn wave72_t17_team_swap() {
     sim.events.clear();
     sim.events.push(SimEvent::VehicleHit {
         from_handgun: false,
+        person: false,
         target_id: id,
         attacker_id: sim.vehicles[ufo].id,
         damage: 1.,

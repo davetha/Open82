@@ -27,6 +27,7 @@ fn wave146_labels() {
         yaw: 0.,
         grounded: true,
         anim: 0,
+        model: None,
     });
     sim.mode_runtime.trouts = vec![TroutState {
         team: 2,

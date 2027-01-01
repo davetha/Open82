@@ -436,6 +436,7 @@ struct PendingLaserDamage {
     attacker_id: u32,
     target_id: u32,
     is_bot: bool,
+    person: bool,
     accumulated: f32,
     first_time: f32,
     last_time: f32,
@@ -448,7 +449,7 @@ struct PendingLaserDamage {
 pub struct LaserMpCoalescer {
     last_fire_sent: HashMap<u32, f32>,
     last_flare_spawned: HashMap<u32, f32>,
-    pending_damage: HashMap<(u32, u32, bool), PendingLaserDamage>,
+    pending_damage: HashMap<(u32, u32, bool, bool), PendingLaserDamage>,
 }
 
 impl LaserMpCoalescer {
@@ -483,13 +484,14 @@ impl LaserMpCoalescer {
         attacker_id: u32,
         target_id: u32,
         is_bot: bool,
+        person: bool,
         damage: f32,
         sim_time: f32,
     ) {
         if damage <= 0.0 {
             return;
         }
-        let key = (attacker_id, target_id, is_bot);
+        let key = (attacker_id, target_id, is_bot, person);
         self.pending_damage
             .entry(key)
             .and_modify(|e| {
@@ -500,6 +502,7 @@ impl LaserMpCoalescer {
                 attacker_id,
                 target_id,
                 is_bot,
+                person,
                 accumulated: damage,
                 first_time: sim_time,
                 last_time: sim_time,
@@ -508,7 +511,7 @@ impl LaserMpCoalescer {
 
     /// Flushes accumulated laser damage buckets whose 0.10 s batch window elapsed
     /// or whose beam contact stopped (>2 ticks idle).
-    pub fn flush_due_damage(&mut self, sim_time: f32) -> Vec<(u32, u32, bool, f32)> {
+    pub fn flush_due_damage(&mut self, sim_time: f32) -> Vec<(u32, u32, bool, bool, f32)> {
         let mut ready_keys = Vec::new();
         for (&key, entry) in &self.pending_damage {
             let window_elapsed = sim_time < entry.first_time
@@ -526,6 +529,7 @@ impl LaserMpCoalescer {
                     entry.attacker_id,
                     entry.target_id,
                     entry.is_bot,
+                    entry.person,
                     entry.accumulated,
                 ));
             }
@@ -543,6 +547,8 @@ impl LaserMpCoalescer {
 #[derive(Resource)]
 pub struct ActiveSim {
     pub session: SimSession,
+    /// Set by a load until the shell has given the room's rules to this session.
+    pub fresh: bool,
     pub cam_mode: CameraMode,
     pub accumulator: f32,
     pub arena_root: Entity,
@@ -3508,6 +3514,7 @@ pub fn spawn_playable_arena(
         fog,
         ActiveSim {
             session: sim,
+            fresh: true,
             cam_mode,
             accumulator: 0.0,
             arena_root: root,
@@ -5036,6 +5043,7 @@ pub fn step_simulation_system(
                         damage,
                         weapon_class,
                         from_handgun,
+                        person,
                         ..
                     } if (Some(*attacker_id) == own_vid
                         || sim_res.session.is_host_bot(*attacker_id))
@@ -5047,6 +5055,7 @@ pub fn step_simulation_system(
                                 *attacker_id,
                                 *target_id,
                                 is_bot,
+                                *person,
                                 *damage,
                                 sim_now,
                             );
@@ -5058,7 +5067,7 @@ pub fn step_simulation_system(
                             ",\"bot_id\":null".to_string()
                         };
                         queue_outbound_mp_json(format!(
-                            "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"weapon_class\":\"{}\"{}}}",
+                            "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"on_foot\":{person},\"weapon_class\":\"{}\"{}}}",
                             target_id,
                             damage,
                             if *from_handgun {
@@ -5129,7 +5138,8 @@ pub fn step_simulation_system(
                     _ => {}
                 }
             }
-            for (attacker_id, target_id, is_bot, dmg) in sim_res.laser_mp.flush_due_damage(sim_now)
+            for (attacker_id, target_id, is_bot, person, dmg) in
+                sim_res.laser_mp.flush_due_damage(sim_now)
             {
                 let bot_json = if is_bot {
                     format!(",\"bot_id\":{attacker_id}")
@@ -5137,7 +5147,7 @@ pub fn step_simulation_system(
                     ",\"bot_id\":null".to_string()
                 };
                 queue_outbound_mp_json(format!(
-                    "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"weapon_class\":\"laser\"{}}}",
+                    "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"on_foot\":{person},\"weapon_class\":\"laser\"{}}}",
                     target_id, dmg, bot_json
                 ));
             }
@@ -11518,7 +11528,10 @@ pub fn sync_remote_pedestrians_system(
         let mut textures = TextureCache::new();
         let ped_models = ["skye.sbx", "dickie.sbx", "sheriff.sbx", "taurus.sbx"];
         for rp in missing_rpeds {
-            let chosen = ped_models[(rp.peer_id as usize) % ped_models.len()];
+            let chosen = rp
+                .model
+                .as_deref()
+                .unwrap_or(ped_models[(rp.peer_id as usize) % ped_models.len()]);
             if let Ok(bytes) = vfs.provider.read_bytes(chosen)
                 && let Ok(model) = SbxModel::parse(&bytes)
                 && let Ok(ent) = spawn_sbx_animated_rig(
@@ -13609,6 +13622,15 @@ mod wasm_entry {
     }
 
     const MAX_CONCURRENT_WASM_FETCHES: usize = 16;
+    const MAX_FETCH_TRIES: u8 = 4;
+    /// Failed attempts per file. A file that reached the limit is asked for again on the next launch.
+    static WASM_FETCH_TRIES: Mutex<std::collections::BTreeMap<String, u8>> =
+        Mutex::new(std::collections::BTreeMap::new());
+
+    pub(crate) fn failed_downloads() -> usize {
+        let tries = WASM_FETCH_TRIES.lock().unwrap();
+        tries.values().filter(|&&n| n >= MAX_FETCH_TRIES).count()
+    }
 
     fn pump_pending_fetches_shared(
         base_url: String,
@@ -13634,10 +13656,23 @@ mod wasm_entry {
             let in_flight_next = in_flight.clone();
             let pending_next = pending_fetches.clone();
             ehttp::fetch(ehttp::Request::get(url), move |resp| {
-                if let Ok(r) = resp
-                    && r.ok
-                {
-                    queue_next.lock().unwrap().push((key, r.bytes));
+                match resp {
+                    Ok(r) if r.ok => {
+                        WASM_FETCH_TRIES.lock().unwrap().remove(&key);
+                        queue_next.lock().unwrap().push((key, r.bytes));
+                    }
+                    // The server answered: this file does not exist.
+                    Ok(r) if (400..500).contains(&r.status) && r.status != 429 => {}
+                    _ => {
+                        let mut tries = WASM_FETCH_TRIES.lock().unwrap();
+                        let count = tries.entry(key.clone()).or_insert(0);
+                        *count += 1;
+                        if *count < MAX_FETCH_TRIES {
+                            pending_next.lock().unwrap().push_back(key);
+                        } else {
+                            warn!("Download failed {count} times: {key}");
+                        }
+                    }
                 }
                 {
                     let mut count = in_flight_next.lock().unwrap();
@@ -14196,6 +14231,12 @@ mod wasm_entry {
             // R3: always walk FetchingMsa -> FetchingDependencies even when .msa is already in overlay
             // (so dropped/room custom maps still fetch referenced stock .stf/.sbx/.tga/sky/terrain!).
             loader.stage = WasmLoadStage::FetchingMsa;
+            let gone = std::mem::take(&mut *WASM_FETCH_TRIES.lock().unwrap());
+            for (name, tries) in gone {
+                if tries >= MAX_FETCH_TRIES {
+                    loader.requested.remove(&name);
+                }
+            }
             let msa_name = if new_level.to_ascii_lowercase().ends_with(".msa") {
                 new_level.clone()
             } else {
@@ -15448,6 +15489,10 @@ mod wasm_entry {
                 }
                 for obj in &msa.objects {
                     enqueue_fetch(&mut loader, &obj.file);
+                    // Mission drivers can get out, and then need a body.
+                    if let Some(driver) = obj.driver.as_deref() {
+                        enqueue_fetch(&mut loader, driver);
+                    }
                 }
                 let stem_low = msa_name_early
                     .trim_end_matches(".msa")
@@ -16825,6 +16870,11 @@ fn resolve_horn_or_siren_wav(is_cop: bool, siren_active: bool) -> &'static str {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_request_level_switch(level: &str) {
     wasm_entry::request_level_switch(level);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_failed_downloads() -> usize {
+    wasm_entry::failed_downloads()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -20003,15 +20053,15 @@ Vehicle_Data {
             if coalescer.allow_flare(1, t) {
                 flare_spawns += 1;
             }
-            coalescer.record_damage(1, 2, false, 60.0, t);
-            for (att, tgt, is_bot, dmg) in coalescer.flush_due_damage(t) {
+            coalescer.record_damage(1, 2, false, false, 60.0, t);
+            for (att, tgt, is_bot, _, dmg) in coalescer.flush_due_damage(t) {
                 assert_eq!((att, tgt, is_bot), (1, 2, false));
                 damage_packets += 1;
                 total_damage += dmg;
             }
         }
         // Advance 3 idle ticks after release -> remaining partial burst flushes cleanly.
-        for (att, tgt, is_bot, dmg) in coalescer.flush_due_damage(1.0 + 3.0 / 80.0) {
+        for (att, tgt, is_bot, _, dmg) in coalescer.flush_due_damage(1.0 + 3.0 / 80.0) {
             assert_eq!((att, tgt, is_bot), (1, 2, false));
             damage_packets += 1;
             total_damage += dmg;

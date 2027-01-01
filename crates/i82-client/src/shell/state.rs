@@ -87,6 +87,40 @@ pub fn next_campaign_mission(level: &str) -> Option<&'static str> {
     None
 }
 
+/// Trip missions only; the training tapes are recorded in the same list.
+pub fn trip_cleared(completed: &[String]) -> usize {
+    i82_sim::catalog::TRIP_MISSIONS
+        .iter()
+        .filter(|m| completed.iter().any(|c| c.eq_ignore_ascii_case(m.0)))
+        .count()
+}
+
+/// Where the trip stands after finishing `level`. Training tapes do not count, and replaying an
+/// early mission does not move it back.
+pub fn trip_place_after(current: Option<&str>, level: &str) -> Option<String> {
+    let trip = i82_sim::catalog::TRIP_MISSIONS;
+    let place = |code: &str| trip.iter().position(|m| m.0.eq_ignore_ascii_case(code));
+    let current_place = current.and_then(place);
+    let Some(done) = place(level.trim().trim_end_matches(".msa")) else {
+        return current.map(str::to_string);
+    };
+    if current_place.is_some_and(|i| i > done) {
+        return current.map(str::to_string);
+    }
+    trip.get(done + 1).map(|m| m.0.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn wave245_trip_place_never_moves_back() {
+    let after = |now, level| trip_place_after(now, level);
+    assert_eq!(after(Some("t08"), "a01").as_deref(), Some("t08"));
+    assert_eq!(after(Some("t08"), "t03").as_deref(), Some("t08"));
+    assert_eq!(after(Some("t08"), "t08").as_deref(), Some("t09"));
+    assert_eq!(after(None, "t01").as_deref(), Some("t03"));
+    assert_eq!(after(Some("t25"), "t25"), None);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownId {
     IaArena,

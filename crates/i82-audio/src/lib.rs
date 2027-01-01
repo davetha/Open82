@@ -2266,6 +2266,7 @@ mod tests {
             damage: 50.0,
             position: Vec3::ZERO,
             weapon_class: WeaponClass::Slug,
+            person: false,
         })
         .expect("vehicle hit should produce audio cue");
         assert_eq!(cue.0, "wmgr1.wav");

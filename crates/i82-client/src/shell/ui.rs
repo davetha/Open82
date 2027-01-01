@@ -1603,7 +1603,7 @@ fn render_trip_screen(
                 "S{}: {} ({}/17)",
                 idx + 1,
                 s.mission.to_ascii_uppercase(),
-                s.completed.len()
+                crate::shell::state::trip_cleared(&s.completed)
             ),
             None => format!("S{}: EMPTY", idx + 1),
         };

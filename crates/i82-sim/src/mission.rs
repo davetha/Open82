@@ -1,6 +1,6 @@
 //! Deterministic `.slc` mission bytecode interpreter (`i82sim.unpacked.dll` `0x1000e290..0x1000e873`).
 
-use crate::pedestrian::{ControlMode, PedestrianState};
+use crate::pedestrian::{ControlMode, PedAnimState, PedestrianState, RemotePedestrian};
 use crate::world::BreakableProp;
 use crate::{Projectile, SimEvent, SimWorld, VehicleState, WeaponCatalog, WeaponSlot};
 use glam::{Quat, Vec2, Vec3};
@@ -354,6 +354,9 @@ pub struct MissionRuntime {
     hidden_actors: BTreeSet<String>,
     artillery: BTreeMap<i32, Artillery>,
     pedestrians: BTreeMap<i32, PedestrianState>,
+    /// Each actor's own body, from the map's `File` or `Driver` line.
+    models: HashMap<i32, String>,
+    foot_shots: Vec<(u32, Vec3, Vec3)>,
     next_walker: i32,
     pub(crate) freeze_actors: bool,
     placements: HashMap<i32, Vec3>,
@@ -370,6 +373,24 @@ struct MissionEnding {
     succeeded: bool,
     quip: Option<String>,
     locked: bool,
+}
+
+// Mission people borrow the online peers' drawing and hit tests. This bit keeps their
+// ids apart from cars, which count up from 1, and bunkers, which use the top bit.
+const PERSON: u32 = 0x4000_0000;
+const FOOT_STANDOFF: f32 = 5.;
+
+pub(crate) fn person_id(id: i32) -> u32 {
+    PERSON | id as u32
+}
+
+pub(crate) fn is_person(id: u32) -> bool {
+    id & 0xc000_0000 == PERSON
+}
+
+fn body_model(stf: &str) -> String {
+    let stem = stf.trim().to_ascii_lowercase();
+    format!("{}.sbx", stem.strip_suffix(".stf").unwrap_or(&stem))
 }
 
 impl MissionRuntime {
@@ -447,6 +468,8 @@ impl MissionRuntime {
             hidden_actors: BTreeSet::new(),
             artillery: BTreeMap::new(),
             pedestrians: BTreeMap::new(),
+            models: HashMap::new(),
+            foot_shots: Vec::new(),
             next_walker: 0,
             freeze_actors: false,
             placements: HashMap::new(),
@@ -540,6 +563,11 @@ impl MissionRuntime {
         let mut loadouts = HashMap::new();
         for (placement, obj) in msa.objects.iter().enumerate() {
             let file = obj.file.to_ascii_lowercase();
+            if let Some(stf) = obj.driver.as_deref()
+                && let Some(id) = obj.driver_id.as_deref().and_then(|n| self.object_id(n))
+            {
+                self.models.insert(id, body_model(stf));
+            }
             if !file.ends_with(".vdf")
                 && let Some(id) = self.object_id(&obj.name)
             {
@@ -550,6 +578,7 @@ impl MissionRuntime {
                         .read_bytes(&file)
                         .is_ok_and(|bytes| bytes.starts_with(b"Pedestrian_Object"))
                 {
+                    self.models.insert(id, body_model(&file));
                     self.pedestrians.insert(
                         id,
                         PedestrianState {
@@ -1098,6 +1127,7 @@ impl MissionRuntime {
                 position,
                 weapon_class: shot.class,
                 from_handgun: shot.from_handgun,
+                person: false,
             });
             if gun.shooter.apply_actor_damage(damage, shot.id as u32) {
                 gun.retire(world);
@@ -1588,6 +1618,129 @@ impl MissionRuntime {
         }
     }
 
+    /// Living targets of everyone on foot with an attack or follow order.
+    fn foot_quarry(&self, view: &MissionWorldView<'_>) -> BTreeMap<i32, Vec3> {
+        self.pedestrians
+            .iter()
+            .filter(|(_, ped)| ped.health > 0.)
+            .filter_map(|(&id, _)| {
+                let (ActorOrder::Attack(target) | ActorOrder::Follow(target)) =
+                    self.actor_orders.get(self.actor_name(id)?)?
+                else {
+                    return None;
+                };
+                let (position, dead) = self.resolve_actor_pos(self.object_id(target)?, view)?;
+                (!dead).then_some((id, position))
+            })
+            .collect()
+    }
+
+    pub(crate) fn take_foot_shots(&mut self) -> Vec<(u32, Vec3, Vec3)> {
+        std::mem::take(&mut self.foot_shots)
+    }
+
+    pub(crate) fn person_name(&self, id: u32) -> Option<&str> {
+        is_person(id).then(|| self.actor_name((id & !PERSON) as i32))?
+    }
+
+    /// Everyone visible on foot, in the form online peers use. A driver killed in the seat
+    /// (`kill_driver`) has no body of their own.
+    pub(crate) fn people(&self) -> Vec<RemotePedestrian> {
+        self.pedestrians
+            .iter()
+            .filter_map(|(&id, ped)| {
+                let name = self.actor_name(id)?;
+                let fell = ped.anim_state == PedAnimState::Collapse;
+                if self.is_hidden(name) || (ped.health <= 0. && !fell) {
+                    return None;
+                }
+                Some(RemotePedestrian {
+                    peer_id: person_id(id),
+                    name: name.to_owned(),
+                    team: self.person_team(id, ped),
+                    position: ped.position,
+                    velocity: ped.velocity,
+                    yaw: ped.yaw,
+                    grounded: ped.grounded,
+                    anim: ped.anim_state as u8,
+                    model: self.models.get(&id).cloned(),
+                })
+            })
+            .collect()
+    }
+
+    fn person_team(&self, id: i32, ped: &PedestrianState) -> i32 {
+        self.driver_teams
+            .get(&id)
+            .copied()
+            .or(ped.driver_team)
+            .unwrap_or(0)
+    }
+
+    /// PEDO +0x38 for everyone but the player. `hits` lists the rounds that struck each body.
+    /// Returns blast and ram damage, for the script's isAttacked and whoAttacked.
+    pub(crate) fn hurt_people(
+        &mut self,
+        events: &[crate::SimEvent],
+        first: usize,
+        blasts: &[crate::weapons::BlastSource],
+        mut cars: Option<&mut [VehicleState]>,
+        burning: impl Fn(Vec3) -> Option<u32>,
+        scale: impl Fn(i32) -> f32,
+    ) -> Vec<(u32, u32, f32, Vec3)> {
+        use crate::{SimEvent, difficulty::pedestrian_damage};
+        let mut felt = Vec::new();
+        let teams: BTreeMap<i32, i32> = self
+            .pedestrians
+            .iter()
+            .map(|(&id, ped)| (id, self.person_team(id, ped)))
+            .collect();
+        for (&id, ped) in &mut self.pedestrians {
+            let name = &self.script.objects[id as usize];
+            let listed =
+                |names: &BTreeSet<String>| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+            if ped.health <= 0. || listed(&self.hidden_actors) {
+                continue;
+            }
+            let scale = scale(teams[&id]);
+            let mut hits = Vec::new();
+            ped.collect_blasts(events, first, blasts, scale, &mut hits);
+            if let Some(cars) = cars.as_deref_mut() {
+                for car in cars {
+                    if let Some((damage, _)) = ped.car_impact(car)
+                        && damage > 0.
+                    {
+                        hits.push((events.len(), damage, Some(car.id)));
+                    }
+                }
+                if let Some(owner) = burning(ped.position) {
+                    hits.push((first, ped.health, Some(owner)));
+                }
+            }
+            felt.extend(
+                hits.iter()
+                    .filter_map(|h| Some((person_id(id), h.2?, h.1, ped.position))),
+            );
+            for (i, event) in events.iter().enumerate().skip(first) {
+                if let SimEvent::VehicleHit {
+                    target_id,
+                    attacker_id,
+                    damage,
+                    ..
+                } = *event
+                    && target_id == person_id(id)
+                {
+                    hits.push((i, pedestrian_damage(damage, scale), Some(attacker_id)));
+                }
+            }
+            let invincible = ped.cheat_invincible || listed(&self.invincible_actors);
+            if ped.take_hits(&mut hits, invincible).is_some() {
+                ped.collapse();
+            }
+        }
+        felt
+    }
+
     pub fn step(&mut self, view: &mut MissionWorldView<'_>, dt: f32) -> Vec<MissionAction> {
         self.begin_attacks(view.recent_attacks);
         self.player_route = None;
@@ -1631,18 +1784,41 @@ impl MissionRuntime {
         // Resume after the previous winner. With more walkers than
         // cooldown ticks a fixed iteration order can starve the last IDs.
         let cursor = self.next_walker;
+        let quarry = self.foot_quarry(view);
         if !self.freeze_actors {
             for range in [cursor..i32::MAX, 0..cursor] {
                 for (&id, ped) in self.pedestrians.range_mut(range) {
                     let name = &self.script.objects[id as usize];
-                    if ped.health > 0.
-                        && let Some(ActorOrder::Goto(goal)) = self.actor_orders.get(name)
-                    {
+                    if ped.health <= 0. {
+                        ped.advance_anim(dt);
+                        continue;
+                    }
+                    let order = self.actor_orders.get(name);
+                    let goal = match order {
+                        Some(ActorOrder::Goto(goal)) => Some(*goal),
+                        _ => quarry
+                            .get(&id)
+                            .copied()
+                            .filter(|p| (*p - ped.position).with_y(0.).length() > FOOT_STANDOFF),
+                    };
+                    if let Some(goal) = goal {
                         let available = search_available;
-                        ped.walk_with_budget(*goal, view.world, dt, &mut search_available);
+                        ped.walk_with_budget(goal, view.world, dt, &mut search_available);
                         if available && !search_available {
                             self.next_walker = id + 1;
                         }
+                    } else if !ped.grounded
+                        || ped.handgun_cooldown > 0.
+                        || ped.velocity.length_squared() > 1e-4
+                    {
+                        ped.step(crate::PedestrianInput::default(), view.world, dt);
+                    }
+                    if matches!(order, Some(ActorOrder::Attack(_)))
+                        && let Some(&target) = quarry.get(&id)
+                        && let Some(dir) = ped.attack_on_foot(target)
+                    {
+                        let origin = ped.position + Vec3::Y * 1.45 + dir * 0.6;
+                        self.foot_shots.push((person_id(id), origin, dir));
                     }
                 }
             }
@@ -2421,6 +2597,7 @@ impl MissionRuntime {
                 let id = arg_val(0);
                 if let Some(ped) = self.pedestrians.get_mut(&id) {
                     ped.health = 0.;
+                    ped.collapse();
                 } else if let Some(actor) = self.actor_name(id).map(str::to_owned) {
                     actions.push(MissionAction::DestroyActor { name: actor });
                 } else if let Some(b) = self.extra_building(id, view) {
@@ -2895,12 +3072,14 @@ impl MissionRuntime {
                     vehicle.is_some_and(|i| self.at_follow.remove(&view.vehicles[i].id));
             }
             "canSee" => {
+                // 0x10010700: a ray 0.8 m above each origin, with no distance limit. Hitting
+                // the target itself still counts.
                 let a = self.resolve_actor_pos(arg_val(0), view).map(|x| x.0);
                 let b = self.resolve_actor_pos(arg_val(1), view).map(|x| x.0);
-                self.threads[tidx].cond = match (a, b) {
-                    (Some(pa), Some(pb)) => pa.distance(pb) <= 250.0,
-                    _ => false,
-                };
+                self.threads[tidx].cond = a.zip(b).is_some_and(|(a, b)| {
+                    let lift = Vec3::Y * 0.8;
+                    !view.world.exit_ray_blocked(a + lift, b + lift)
+                });
             }
             "allEnemyDead" => {
                 self.threads[tidx].cond = !view
@@ -5635,3 +5814,6 @@ mod wave146;
 
 #[cfg(test)]
 mod wave147;
+
+#[cfg(test)]
+mod wave245;

@@ -1377,6 +1377,9 @@ pub enum SimEvent {
         /// Online the victim rolls the headshot, so the shooter must say so.
         #[serde(default)]
         from_handgun: bool,
+        /// A peer's id names both the person and their car. This hit struck the person.
+        #[serde(default)]
+        person: bool,
     },
     VehicleDestroyed {
         target_id: u32,
@@ -2963,6 +2966,7 @@ fn detonate(
                 position: v_splash.position,
                 weapon_class: class,
                 from_handgun: false,
+                person: false,
             });
             if killed {
                 if !v_splash.spec.is_bunker() {
@@ -3212,6 +3216,7 @@ pub(crate) fn death_blast(
                     position: veh.position,
                     weapon_class: WeaponClass::Rocket,
                     from_handgun: false,
+                    person: false,
                 });
                 if killed {
                     if !veh.spec.is_bunker() {
@@ -3481,6 +3486,7 @@ pub(crate) fn apply_projectile_hit(
             position: hit_pos,
             weapon_class: proj.class,
             from_handgun: proj.from_handgun,
+            person: false,
         });
         if killed {
             if !veh.spec.is_bunker() {

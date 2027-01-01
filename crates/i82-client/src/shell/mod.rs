@@ -24,6 +24,7 @@ use crate::shell::state::{
     LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary, ONLINE_GAME_MODES,
     ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId,
     WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index, next_campaign_mission, set_keybind,
+    trip_place_after,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -736,6 +737,32 @@ fn leave_multiplayer(net: &mut ShellNetClient, active_sim: Option<&mut ActiveSim
     }
 }
 
+/// Rebuilds the level for an option that changes its materials. A mission or an online match
+/// would lose its progress, so there the option waits. Returns a note saying so.
+fn reload_for_graphics(
+    shell: &ShellState,
+    pending: &mut PendingSceneReload,
+    net: &ShellNetClient,
+    sim: Option<&ActiveSim>,
+) -> &'static str {
+    if !shell.has_launched_game {
+        return "";
+    }
+    if net.ws_connected || sim.is_some_and(|s| s.session.mission_runtime.is_some()) {
+        return " (from the next level you load)";
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        pending.next_level = Some(shell.active_level.clone());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = pending;
+        crate::wasm_request_level_switch(&shell.active_level);
+    }
+    ""
+}
+
 fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, spec: LaunchSpec) {
     let clean = spec
         .level
@@ -972,6 +999,19 @@ fn shell_button_system(
         if !matches!(action, ShellAction::FocusField(_)) {
             shell.focused_field = None;
         }
+        // Solo games used to start inside the room: mission scripts then never ran.
+        if net.ws_connected
+            && matches!(
+                action,
+                ShellAction::LaunchTrip(_)
+                    | ShellAction::TripLoadFromSlot(_)
+                    | ShellAction::LaunchTraining(_)
+                    | ShellAction::LaunchInstantPreset(_)
+                    | ShellAction::LaunchInstantAction
+            )
+        {
+            leave_multiplayer(&mut net, active_sim.as_deref_mut());
+        }
         match action {
             ShellAction::Nav(screen) => {
                 if screen == ShellScreen::Garage && shell.screen != ShellScreen::Garage {
@@ -1067,7 +1107,7 @@ fn shell_button_system(
                     shell.status_message = Some(format!(
                         "Saved Trip progress ({}, {}/17 cleared) to Slot {}",
                         cur_mission.to_ascii_uppercase(),
-                        shell.completed_missions.len(),
+                        crate::shell::state::trip_cleared(&shell.completed_missions),
                         idx + 1
                     ));
                     shell.dirty = true;
@@ -2200,29 +2240,16 @@ fn shell_button_system(
             ShellAction::OptionsCyclePreset => {
                 let next = GraphicsPreset::from_config(&render_cfg).next();
                 next.apply(&mut render_cfg);
-                if shell.has_launched_game {
-                    let lvl = shell.active_level.clone();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        pending.next_level = Some(lvl);
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    crate::wasm_request_level_switch(&lvl);
-                }
-                shell.status_message = Some(format!("Graphics preset: {}", next.label()));
+                let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
+                shell.status_message = Some(format!("Graphics preset: {}{later}", next.label()));
                 shell.dirty = true;
             }
             ShellAction::OptionsToggleRealism(bits) => {
                 let toggled = render_cfg.realism.bits() ^ bits;
                 render_cfg.realism = RealismOptions::from_bits(toggled);
-                if shell.has_launched_game {
-                    let lvl = shell.active_level.clone();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        pending.next_level = Some(lvl);
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    crate::wasm_request_level_switch(&lvl);
+                let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
+                if !later.is_empty() {
+                    shell.status_message = Some(format!("Realism changed{later}"));
                 }
                 shell.dirty = true;
             }
@@ -2250,17 +2277,9 @@ fn shell_button_system(
             }
             ShellAction::OptionsToggleCarShine => {
                 render_cfg.car_shine = !render_cfg.car_shine;
-                if shell.has_launched_game {
-                    let lvl = shell.active_level.clone();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        pending.next_level = Some(lvl);
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    crate::wasm_request_level_switch(&lvl);
-                }
+                let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
                 shell.status_message = Some(format!(
-                    "Vehicle Shine: {}",
+                    "Vehicle Shine: {}{later}",
                     if render_cfg.car_shine { "ON" } else { "OFF" }
                 ));
                 shell.dirty = true;
@@ -2736,13 +2755,18 @@ fn shell_net_and_art_poll_system(
         }
     }
 
+    // The loader clears `loading_level` itself, so the new session carries its own flag.
     if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref_mut())
-        && sh.loading_level.is_some()
-        && sh.completed_load_generation == sh.load_generation
+        && sim.fresh
         && pending.next_level.is_none()
     {
-        sh.loading_level = None;
-        sh.loading_progress = 1.0;
+        sim.fresh = false;
+        #[cfg(target_arch = "wasm32")]
+        if let n @ 1.. = crate::wasm_failed_downloads() {
+            sim.session.push_feed(format!(
+                "{n} files failed to download. Launch again to retry them."
+            ));
+        }
         sh.prev_match_over = sim.session.mode_runtime.match_over;
         sh.dirty = true;
         if let Some(pid) = net.local_peer_id {
@@ -2792,7 +2816,8 @@ fn shell_net_and_art_poll_system(
             {
                 sh.completed_missions.push(code);
             }
-            sh.last_trip_mission = next.map(str::to_string);
+            sh.last_trip_mission =
+                trip_place_after(sh.last_trip_mission.as_deref(), &sh.active_level);
             if let Some(mut saved) = ShellPersistedSettings::load(sh.game_dir.as_ref()) {
                 saved.completed_missions = sh.completed_missions.clone();
                 saved.last_trip_mission = sh.last_trip_mission.clone();
@@ -3517,7 +3542,11 @@ fn handle_ws_packet(
                     .unwrap_or(0) as u32;
                 let amount = v.get("amount").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                 let wcls = v.get("weapon_class").and_then(|s| s.as_str()).unwrap_or("");
-                if Some(target) == net.local_peer_id {
+                let parked = v.get("on_foot").and_then(|b| b.as_bool()) == Some(false);
+                if Some(target) == net.local_peer_id && parked {
+                    sim.session
+                        .apply_remote_parked_damage(from, amount, Some(wcls));
+                } else if Some(target) == net.local_peer_id {
                     sim.session.apply_remote_damage(from, amount, Some(wcls));
                 } else if target >= 1000 && net.is_host() {
                     sim.session
