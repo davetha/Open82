@@ -532,11 +532,11 @@ pub fn scan_retail_custom_paints(game_dir: Option<&Path>) -> BTreeMap<String, Ve
             let Some(stem) = low.strip_suffix(".tga") else {
                 continue;
             };
-            if stem.len() > 3 && stem[3..].bytes().all(|b| b.is_ascii_digit()) {
-                by_prefix
-                    .entry(stem[..3].to_string())
-                    .or_default()
-                    .push(low);
+            // Any name that starts with the letters of the car, as the painting guide says.
+            if stem.len() > 3
+                && let Some(car) = stem.get(..3)
+            {
+                by_prefix.entry(car.to_string()).or_default().push(low);
             }
         }
         break;

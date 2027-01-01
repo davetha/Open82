@@ -24,6 +24,8 @@ pub struct TripGarage {
     pub free_text: Option<String>,
     free_vehicle_idx: usize,
     worth: u32,
+    /// The car as it was brought in.
+    before: String,
     back: ShellScreen,
 }
 
@@ -155,6 +157,7 @@ impl ShellState {
                     free_text,
                     free_vehicle_idx: self.ia_vehicle_idx,
                     worth: 0,
+                    before: String::new(),
                     back: self.screen,
                 };
                 self.ia_vehicle_idx = idx;
@@ -163,8 +166,10 @@ impl ShellState {
                 self.screen = ShellScreen::Garage;
                 self.trip_garage = Some(trip);
                 let worth = self.garage_cost(catalog);
+                let before = self.current_loadout(catalog).1;
                 if let Some(trip) = &mut self.trip_garage {
                     trip.worth = worth;
+                    trip.before = before;
                 }
                 if let Some(first) = weapons_with_lost(&catalog.garage, self.lost_features)
                     .iter()
@@ -180,6 +185,13 @@ impl ShellState {
             }
         };
         self.dirty = true;
+    }
+
+    /// Whether the trip car in the garage differs from the one that was brought in.
+    pub fn trip_car_changed(&self, catalog: &ShellCatalogRes) -> bool {
+        self.trip_garage
+            .as_ref()
+            .is_some_and(|trip| trip.before != self.current_loadout(catalog).1)
     }
 
     /// Leaves the trip garage, buying the changes or dropping them.

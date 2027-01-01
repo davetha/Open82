@@ -265,6 +265,11 @@ pub struct HudSnapshot {
     pub mode_banner: String,
     #[serde(default)]
     pub mission_objective: Option<String>,
+    /// Lines of the list beside the map, and whether each is done.
+    #[serde(default)]
+    pub objective_rows: Vec<(String, bool)>,
+    #[serde(default)]
+    pub objective_rgb: [u8; 3],
     pub carrying_trout: bool,
     pub has_hot_potato: bool,
     pub potato_timer: Option<f32>,
@@ -5316,6 +5321,7 @@ impl SimSession {
         }
 
         // 0x10026cd4: after the match a bot holds its last gas and steering, and no longer fires.
+        let mut hopeless = Vec::new();
         for (veh, input) in self.vehicles.iter_mut().zip(&mut bot_inputs) {
             if finished && Some(veh.id) != p_vid {
                 *input = VehicleInput {
@@ -5333,9 +5339,15 @@ impl SimSession {
                 && !freeze
                 && !finished
             {
-                ai::leave_hang(veh, input, dt);
+                if ai::leave_hang(veh, input, dt) {
+                    hopeless.push(veh.id);
+                }
             }
             veh.last_input = *input;
+        }
+        // What a stuck player does with NUKEME.
+        for id in hopeless {
+            self.cheat_destroy(id, Some(id), false);
         }
 
         let mut warnings = [0; 2];
@@ -7120,6 +7132,14 @@ impl SimSession {
                 game_mode: self.mode_runtime.mode,
                 mode_banner,
                 mission_objective: self.active_mission_objective(),
+                objective_rows: self
+                    .mission_runtime
+                    .as_ref()
+                    .map_or_else(Vec::new, MissionRuntime::objective_rows),
+                objective_rgb: self
+                    .mission_runtime
+                    .as_ref()
+                    .map_or([255; 3], MissionRuntime::objective_rgb),
                 carrying_trout,
                 has_hot_potato,
                 potato_timer,
@@ -7178,6 +7198,14 @@ impl SimSession {
                 game_mode: self.mode_runtime.mode,
                 mode_banner,
                 mission_objective: self.active_mission_objective(),
+                objective_rows: self
+                    .mission_runtime
+                    .as_ref()
+                    .map_or_else(Vec::new, MissionRuntime::objective_rows),
+                objective_rgb: self
+                    .mission_runtime
+                    .as_ref()
+                    .map_or([255; 3], MissionRuntime::objective_rgb),
                 carrying_trout: false,
                 has_hot_potato: false,
                 potato_timer,
@@ -14603,8 +14631,13 @@ Springs = 0
 
         assert_eq!(session.player_vehicle_index(), Some(0));
         assert!(
-            completed.contains(&1) && completed.contains(&2),
-            "entering USERcar must unReveal Objectives 1 & 2, completed={completed:?}"
+            completed.is_empty(),
+            "unReveal only hides lines 1 and 2, completed={completed:?}"
+        );
+        let rows = session.hud_snapshot().objective_rows;
+        assert!(
+            rows.len() == 1 && rows[0].0.contains("orange cones") && !rows[0].1,
+            "{rows:?}"
         );
         assert!(
             seen_vo

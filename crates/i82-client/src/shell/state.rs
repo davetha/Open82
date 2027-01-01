@@ -344,7 +344,8 @@ pub enum GraphicsPreset {
 
 impl GraphicsPreset {
     pub fn from_config(cfg: &I82RenderConfig) -> Self {
-        if cfg.realism.bits() != 0 {
+        // Single extras on top of the 1999 look do not make it Enhanced.
+        if cfg.realism.bits() != 0 && cfg.enhanced_lighting {
             Self::PhotorealV5
         } else if cfg.enhanced_lighting
             || cfg.texture_upscale_2x

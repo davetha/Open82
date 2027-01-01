@@ -4906,6 +4906,15 @@ fn spawn_part_info(
     }
 }
 
+/// Own pictures go by their file name, the ones of the game by number.
+fn paint_label(i: usize, (paint, source): (&str, &str)) -> String {
+    if source == "PAINT FOLDER" {
+        paint.to_string()
+    } else {
+        format!("Paint {}", i + 1)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_repaint_screen(
     commands: &mut Commands,
@@ -4943,7 +4952,7 @@ fn render_repaint_screen(
     let active = entries
         .iter()
         .position(|(paint, _)| *paint == active_paint)
-        .map_or(active_paint.to_string(), |i| format!("Paint {}", i + 1));
+        .map_or(active_paint.to_string(), |i| paint_label(i, entries[i]));
     commands.spawn((
         ChildOf(parent),
         BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
@@ -5065,7 +5074,7 @@ fn render_repaint_screen(
             .id();
         commands.spawn((
             ChildOf(meta),
-            Text::new(format!("Paint {}", i + 1)),
+            Text::new(paint_label(i, (paint, kind))),
             TextFont {
                 font_size: FontSize::Px(12.0),
                 ..default()

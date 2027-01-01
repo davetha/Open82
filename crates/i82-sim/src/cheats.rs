@@ -24,7 +24,12 @@ pub fn match_cheat_code_suffix(buffer: &str) -> Option<&'static str> {
 }
 
 impl SimSession {
-    fn cheat_destroy(&mut self, id: u32, attacker: Option<u32>, allow_blast: bool) -> bool {
+    pub(crate) fn cheat_destroy(
+        &mut self,
+        id: u32,
+        attacker: Option<u32>,
+        allow_blast: bool,
+    ) -> bool {
         let pending = &mut self.pending_cheats;
         if let Some(v) = self
             .vehicles

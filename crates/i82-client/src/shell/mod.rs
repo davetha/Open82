@@ -264,7 +264,7 @@ fn setup_shell_system(
 pub(crate) fn apply_saved_graphics(saved: &ShellPersistedSettings, cfg: &mut I82RenderConfig) {
     // Only command-line graphics flags can have changed this before the menu exists, and
     // they win over the saved choice.
-    if GraphicsPreset::from_config(cfg) == GraphicsPreset::Classic1999 {
+    if GraphicsPreset::from_config(cfg) == GraphicsPreset::Classic1999 && cfg.realism.bits() == 0 {
         saved.graphics_preset_enum().apply(cfg);
         cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
         cfg.authentic_1999_fog = saved.fog_1999;
@@ -889,18 +889,21 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
 }
 
 /// Writes the key bindings to the game folder. Gives the message to show if that failed.
-fn store_keybindings(_shell: &ShellState) -> Option<String> {
+fn store_keybindings(shell: &ShellState) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(dir) = &_shell.game_dir {
+    if let Some(dir) = &shell.game_dir {
         let path = dir.join("bindings_open82.json");
-        if let Err(e) = _shell.keybindings.save_to_file(&path) {
+        if let Err(e) = shell.keybindings.save_to_file(&path) {
             return Some(format!(
                 "Could not save your keys to {}: {e}",
                 path.display()
             ));
         }
     }
-    None
+    // The saved settings win at the next start, so they must know the new keys too.
+    let mut saved = ShellPersistedSettings::load(shell.game_dir.as_ref())?;
+    saved.keybindings_json = Some(shell.keybindings.to_json());
+    saved.save(shell.game_dir.as_ref()).err()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1156,6 +1159,16 @@ fn shell_button_system(
             shell.discard_confirm = true;
             shell.status_message =
                 Some("This car has unsaved changes. Press again to discard them.".to_string());
+            shell.dirty = true;
+            continue;
+        }
+        if matches!(action, ShellAction::TripGarageLeave(false))
+            && !discard_ok
+            && shell.trip_car_changed(&catalog)
+        {
+            shell.discard_confirm = true;
+            shell.status_message =
+                Some("Exit without saving changes? Press again to leave.".to_string());
             shell.dirty = true;
             continue;
         }

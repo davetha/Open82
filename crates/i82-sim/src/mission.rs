@@ -314,6 +314,8 @@ pub struct MissionRuntime {
     pub(crate) at_follow: BTreeSet<u32>,
     script: SlcScript,
     objectives: ObxObjectives,
+    /// The objectives with the line breaks of the file, for the list beside the map.
+    objective_lines: Vec<String>,
     failure_text: Vec<String>,
     notifications: Vec<String>,
     globals: Vec<i32>,
@@ -457,6 +459,7 @@ impl MissionRuntime {
             notifications: Vec::new(),
             globals,
             threads,
+            objective_lines: Vec::new(),
             active_objectives: BTreeSet::new(),
             completed_objectives: BTreeSet::new(),
             presentation: MissionPresentation::default(),
@@ -523,6 +526,7 @@ impl MissionRuntime {
             .map(|line| line.split("//").next().unwrap_or_default())
             .collect::<Vec<_>>()
             .join("\n");
+        self.objectives.color = ObxObjectives::parse(text).color;
         let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         for section in cleaned.split('}') {
             let Some((header, body)) = section.split_once('{') else {
@@ -539,6 +543,8 @@ impl MissionRuntime {
                     self.notifications.push(normalize(label));
                 } else {
                     self.objectives.objectives.push(normalize(label));
+                    let lines: Vec<_> = label.trim().lines().map(normalize).collect();
+                    self.objective_lines.push(lines.join("\n"));
                     self.failure_text
                         .push(normalize(fields.next().unwrap_or_default()));
                 }
@@ -1328,6 +1334,21 @@ impl MissionRuntime {
             .get_one_based(idx)
             .map(ToOwned::to_owned)
             .or_else(|| Some(format!("Objective {idx}")))
+    }
+
+    /// The list beside the map: every line shown so far, and whether it is done.
+    pub fn objective_rows(&self) -> Vec<(String, bool)> {
+        self.active_objectives
+            .union(&self.completed_objectives)
+            .filter_map(|&idx| {
+                let text = self.objective_lines.get(idx.checked_sub(1)?)?;
+                Some((text.clone(), !self.active_objectives.contains(&idx)))
+            })
+            .collect()
+    }
+
+    pub fn objective_rgb(&self) -> [u8; 3] {
+        self.objectives.rgb()
     }
 
     pub fn active_objectives(&self) -> &BTreeSet<usize> {
@@ -3033,7 +3054,15 @@ impl MissionRuntime {
                     actions.push(MissionAction::ObjectiveRevealed { index: idx, text });
                 }
             }
-            "unReveal" | "success" => {
+            "unReveal" => {
+                // Only takes the line off the list; nothing was achieved.
+                let idx = arg_val(0).max(0) as usize;
+                self.active_objectives.remove(&idx);
+                self.completed_objectives.remove(&idx);
+                self.objective_owners.remove(&idx);
+                self.beacons.remove(&idx);
+            }
+            "success" => {
                 // success(index) completes one objective. t09 continues to
                 // the tunnel after the span falls, before successAll.
                 self.finish_objective(arg_val(0).max(0) as usize, actions);

@@ -4573,10 +4573,12 @@ pub fn step_simulation_system(
             || keys.pressed(kb.look_back)
             || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
     );
-    if keys.just_pressed(KeyCode::F5)
-        || keys.just_pressed(KeyCode::KeyB)
-        || keys.just_pressed(kb.show_scores)
-        || act("scoreboard")
+    // A trip mission has no scores to show.
+    if sim_res.session.mission_runtime.is_none()
+        && (keys.just_pressed(KeyCode::F5)
+            || keys.just_pressed(KeyCode::KeyB)
+            || keys.just_pressed(kb.show_scores)
+            || act("scoreboard"))
     {
         sim_res.show_scoreboard = !sim_res.show_scoreboard;
         // Map and scores are one setting in the original (0x1005f767), so one replaces the other.

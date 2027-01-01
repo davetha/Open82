@@ -1436,6 +1436,18 @@ fn validate_custom_vdf_for_room_with_classes(
     Ok(())
 }
 
+/// Numbers a name that somebody in the room already has.
+fn free_name(name: String, room: &RoomState) -> String {
+    let taken = |n: &str| room.peers.values().any(|p| p.name.eq_ignore_ascii_case(n));
+    if !taken(&name) {
+        return name;
+    }
+    (2..)
+        .map(|n| format!("{name} ({n})"))
+        .find(|n| !taken(n))
+        .expect("a room has few players")
+}
+
 fn slugify_room_key(input: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -2377,7 +2389,7 @@ impl MpHub {
                                     };
                                     let pose = PeerPose {
                                         peer_id,
-                                        name: driver_name,
+                                        name: free_name(driver_name, r),
                                         team,
                                         vehicle: if vehicle.trim().is_empty() {
                                             "litstock.vdf".to_string()
@@ -5169,6 +5181,21 @@ Vehicle_Data {
             Some(ServerPacket::Welcome { peer_id, team, .. }) => (peer_id, team),
             other => panic!("unexpected packet: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn the_second_player_with_a_name_gets_a_number() {
+        let hub = MpHub::new();
+        let (addr, _server) = serve(hub.clone()).await;
+        let mut a = Client::connect(addr).await;
+        let mut b = Client::connect(addr).await;
+        join(&mut a, "names", "KillFest", "Taurus").await;
+        join(&mut b, "names", "KillFest", "taurus").await;
+        a.expect(
+            "numbered name",
+            |p| matches!(p, ServerPacket::PeerJoined { peer, .. } if peer.name == "taurus (2)"),
+        )
+        .await;
     }
 
     fn mode_sync(mode: &str) -> ClientPacket {

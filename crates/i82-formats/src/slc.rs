@@ -277,7 +277,9 @@ impl ObxObjectives {
 
         let mut color = String::new();
         for line in cleaned.lines() {
-            if let Some(rest) = line.trim().strip_prefix("Objective_Color:") {
+            if let Some((key, rest)) = line.split_once(':')
+                && key.trim().eq_ignore_ascii_case("Objective_Color")
+            {
                 color = rest.trim().to_string();
             }
         }
@@ -333,6 +335,21 @@ impl ObxObjectives {
             color,
             objectives,
             failure_quip,
+        }
+    }
+
+    /// 0x10149d90: RED and GREEN by name, or three numbers. Anything else is white.
+    pub fn rgb(&self) -> [u8; 3] {
+        match self.color.to_ascii_uppercase().as_str() {
+            "RED" => [255, 0, 0],
+            "GREEN" => [0, 255, 0],
+            other => {
+                let mut parts = other.split(',').map(|p| p.trim().parse().ok());
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(Some(r)), Some(Some(g)), Some(Some(b))) => [r, g, b],
+                    _ => [255, 255, 255],
+                }
+            }
         }
     }
 

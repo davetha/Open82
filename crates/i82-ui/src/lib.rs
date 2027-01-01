@@ -13,7 +13,11 @@ use i82_vfs::VfsProvider;
 
 const MAX_RADAR_BLIPS: usize = 20;
 const MAP_OVERLAY_PX: f32 = 256.0;
-const MAP_FRAME_PX: f32 = 16.0;
+const MAP_FRAME_PX: f32 = 24.0;
+/// Side of the map panel at 640x480 (0x1014b1f7).
+const MAP_PANEL_PX: f32 = MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0;
+const MAX_OBJECTIVE_ROWS: usize = 16;
+const OBJECTIVE_TEXT_SCALE: f32 = 0.7;
 const MAP_MARGIN_COMPRESSION_PX: f32 = 13.0;
 const MAX_WEAPON_ROWS: usize = 8;
 const MAX_SPECIAL_ROWS: usize = 5;
@@ -615,7 +619,6 @@ pub fn world_label_team_color(palette_index: i32) -> Color {
     }
 }
 
-/// Rasterize one line of ASCII text using the retail 1999 `font.tga` (256×256 top-origin RGBA)
 fn measure_retail_font_run(text: &str, metrics: &BitmapFontMetrics) -> f32 {
     let mut w = 0.0_f32;
     for &b in text.as_bytes() {
@@ -783,6 +786,179 @@ pub fn rasterize_retail_font_tabular_line(
     Some((image, out_w as f32, out_h as f32))
 }
 
+/// Breaks a text at its own line ends and where a line gets wider than `max_w` font pixels.
+fn wrap_retail_font(text: &str, max_w: f32, metrics: &BitmapFontMetrics) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut cur = String::new();
+        for word in line.split_whitespace() {
+            let joined = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty() && measure_retail_font_run(&joined, metrics) > max_w {
+                out.push(std::mem::replace(&mut cur, word.to_string()));
+            } else {
+                cur = joined;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// One line of the list beside the map: several lines of text, 1.5 glyph heights apart.
+fn rasterize_objective(
+    text: &str,
+    max_w: f32,
+    metrics: &BitmapFontMetrics,
+    atlas_rgba: &[u8],
+) -> Option<(Image, f32, f32)> {
+    if atlas_rgba.len() != 256 * 256 * 4 {
+        return None;
+    }
+    const LINE_H: usize = 22;
+    const PITCH: usize = 24;
+    let lines = wrap_retail_font(text, max_w, metrics);
+    let widest = lines
+        .iter()
+        .map(|l| measure_retail_font_run(l, metrics))
+        .fold(0.0_f32, f32::max);
+    if widest <= 0.0 {
+        return None;
+    }
+    let out_w = (widest.ceil() as usize + 2).min(1024);
+    let out_h = PITCH * lines.len();
+    let mut buf = vec![0u8; out_w * out_h * 4];
+    for (row, line) in lines.iter().enumerate() {
+        let start = row * PITCH * out_w * 4;
+        blit_retail_font_run(
+            line,
+            1.0,
+            out_w,
+            LINE_H,
+            &mut buf[start..start + LINE_H * out_w * 4],
+            metrics,
+            atlas_rgba,
+        );
+    }
+    let image = Image::new(
+        Extent3d {
+            width: out_w as u32,
+            height: out_h as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        buf,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    Some((image, out_w as f32, out_h as f32))
+}
+
+/// How far the map screen is open `t` seconds after the key (0x1014a4b0).
+pub fn map_screen_open(t: f32) -> f32 {
+    if t >= 0.5 {
+        return 1.0;
+    }
+    let k = 1.0 - ((t + 0.15) / 0.5) / 1.3;
+    (1.2 * (1.0 - k * k)).clamp(0.0, 1.0)
+}
+
+/// Opens the map screen and fills the list of objectives beside the map (0x1014d620).
+#[allow(clippy::type_complexity)]
+fn sync_map_screen(
+    state: Option<Res<HudState>>,
+    art: Res<HudArtwork>,
+    time: Res<Time>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    ui_scale: Option<Res<UiScale>>,
+    images: Option<ResMut<Assets<Image>>>,
+    mut open_for: Local<f32>,
+    mut texts: Local<HashMap<(String, u32), (Handle<Image>, f32, f32)>>,
+    mut parts: Query<(&MapScreenPart, &mut Node, Option<&mut ImageNode>)>,
+) {
+    let (Some(state), Some(mut images)) = (state, images) else {
+        return;
+    };
+    if !state.show_wireframe_map {
+        *open_for = 0.0;
+        texts.clear();
+        return;
+    }
+    let t = *open_for;
+    *open_for += time.delta_secs();
+    let ui = ui_scale.as_deref().map_or(1.0, |s| s.0);
+    let (win_w, win_h) = windows
+        .single()
+        .map_or((640.0, 480.0), |w| (w.width() / ui, w.height() / ui));
+    // A 4:3 box in the middle, so that the map stays square on any screen.
+    let box_w = win_w.min(win_h * 4.0 / 3.0);
+    let box_h = box_w * 0.75;
+    let text_scale = OBJECTIVE_TEXT_SCALE * (box_h / 480.0).max(0.8);
+    let max_w = (0.29225 * box_w / text_scale).floor();
+    let open = map_screen_open(t);
+    let show = |on: bool| if on { Display::Flex } else { Display::None };
+    let rows = &state.snapshot.objective_rows;
+    let [r, g, b] = state.snapshot.objective_rgb;
+    let widen = |node: &mut Mut<'_, Node>, left: f32, right: f32| {
+        let w = (right - left) * (0.0625 + 0.9375 * open);
+        set_left(node, Val::Percent((left + right - w) * 0.5));
+        set_width(node, Val::Percent(w));
+    };
+    for (part, mut node, img) in &mut parts {
+        match *part {
+            MapScreenPart::Screen => {
+                set_left(&mut node, quantise_px((win_w - box_w) * 0.5));
+                set_top(&mut node, quantise_px((win_h - box_h) * 0.5));
+                set_width(&mut node, quantise_px(box_w));
+                set_height(&mut node, quantise_px(box_h));
+            }
+            MapScreenPart::MapPanel => widen(&mut node, 6.25, 53.75),
+            MapScreenPart::MapContent => set_display(&mut node, show(t >= 0.425)),
+            MapScreenPart::ListPanel => {
+                set_display(&mut node, show(state.is_scripted_mission));
+                widen(&mut node, 62.8, 95.16);
+            }
+            MapScreenPart::Rows => {
+                set_display(&mut node, show(t >= 0.5));
+                let gap = quantise_px(0.0375 * box_h);
+                if node.row_gap != gap {
+                    node.row_gap = gap;
+                }
+            }
+            MapScreenPart::Row(idx) => {
+                let (Some((text, done)), Some(mut img)) = (rows.get(idx), img) else {
+                    set_display(&mut node, Display::None);
+                    continue;
+                };
+                let key = (text.clone(), max_w as u32);
+                if !texts.contains_key(&key)
+                    && let Some(metrics) = art.bitmap_font_metrics.as_ref()
+                    && let Some(atlas) = art.bitmap_font_rgba.as_deref()
+                    && let Some((image, w, h)) = rasterize_objective(text, max_w, metrics, atlas)
+                {
+                    texts.insert(key.clone(), (images.add(image), w, h));
+                }
+                let Some((handle, w, h)) = texts.get(&key) else {
+                    set_display(&mut node, Display::None);
+                    continue;
+                };
+                set_image_handle(&mut img, handle);
+                let alpha = if *done { 0.4 } else { 1.0 };
+                set_image_color(&mut img, Color::srgb_u8(r, g, b).with_alpha(alpha));
+                set_width(&mut node, quantise_px(w * text_scale));
+                set_height(&mut node, quantise_px(h * text_scale));
+                set_display(&mut node, Display::Flex);
+            }
+        }
+    }
+}
+
+/// Rasterize one line of ASCII text using the retail 1999 `font.tga` (256×256 top-origin RGBA)
 /// and `font.met` metrics (`0x10142e9a`), adding a crisp 1px dark drop shadow.
 /// Returns `(Image, width_px, height_px)`.
 pub fn rasterize_retail_font_line(
@@ -975,6 +1151,7 @@ impl Plugin for DrivingHudPlugin {
                     sync_cockpit_duplicate_visibility,
                     show_messages_in_scenes,
                     sync_shield_hud_icons_system,
+                    sync_map_screen,
                     sync_compact_hud_scale_system,
                     sync_mirror_hud
                         .after(sync_compact_hud_scale_system)
@@ -1090,16 +1267,15 @@ fn sync_mirror_hud(
                 node.height = Val::Px(r.height() + 2.0 * rim);
             }
             MirrorHud::Feed => {
-                node.top = if in_interior_cockpit && !show_map {
+                // 0x1014a4b0: the open map pushes the messages below itself.
+                node.top = if show_map {
+                    Val::Percent(82.0)
+                } else if in_interior_cockpit {
                     Val::Percent(34.0)
                 } else {
                     Val::Px(below.max(10.0))
                 };
-                node.left = if show_map {
-                    Val::Px(172.0 + MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0 + 16.0)
-                } else {
-                    Val::Percent(26.0)
-                };
+                node.left = Val::Percent(26.0);
                 node.right = Val::Percent(26.0);
             }
             MirrorHud::Scoreboard => node.top = Val::Px((below + 54.0).max(154.0)),
@@ -1153,6 +1329,11 @@ fn quantise_px(px: f32) -> Val {
         0.0
     };
     Val::Px(q)
+}
+
+/// A length on the map panel in percent of its side.
+fn map_percent(px: f32) -> Val {
+    Val::Percent((px / MAP_PANEL_PX * 1000.0).round() * 0.1)
 }
 
 fn set_display(node: &mut Mut<'_, Node>, display: Display) {
@@ -1378,6 +1559,17 @@ struct ScoreboardPanel;
 #[derive(Component)]
 struct MapOverlayPanel;
 
+/// Parts of the map screen that `sync_map_screen` lays out.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum MapScreenPart {
+    Screen,
+    MapPanel,
+    MapContent,
+    ListPanel,
+    Rows,
+    Row(usize),
+}
+
 #[derive(Component)]
 struct TargetOverheadBox;
 
@@ -1432,8 +1624,8 @@ pub fn should_show_reticle(cam_mode: CameraMode, look_yaw_offset: f32, snap: &Hu
     matches!(cam_mode, CameraMode::Interior | CameraMode::Hood) && look_yaw_offset.abs() < 0.05
 }
 
-/// H7 (DLL `PHYSICS_RE.md` §11.3): project `[M]` map UV `(u, v)` into the framed 288x288
-/// map panel (`MAP_FRAME_PX` 16 px border around `256x256` map). Inside `[0, 1]` maps linearly;
+/// H7 (DLL `PHYSICS_RE.md` §11.3): project `[M]` map UV `(u, v)` into the framed 304x304
+/// map panel (`MAP_FRAME_PX` border around the `256x256` map). Inside `[0, 1]` maps linearly;
 /// outside `[0, 1]` compresses distance `d` asymptotically into the 13 px margin band via
 /// `m * d / (d + m)` while shrinking blip scale from `7.0` down to `4.0` px.
 pub fn map_overlay_blip_pos(u: f32, v: f32) -> (f32, f32, f32) {
@@ -1718,58 +1910,79 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         },
     ));
 
-    let map_total_px = MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0;
-    let map_panel = commands
+    let full = || Node {
+        position_type: PositionType::Absolute,
+        width: Val::Percent(100.0),
+        height: Val::Percent(100.0),
+        ..default()
+    };
+    let map_screen = commands
         .spawn((
             ChildOf(root),
             MapOverlayPanel,
-            HudImageRole::MapFrameBg,
-            ImageNode {
-                color: Color::srgba(1.0, 1.0, 1.0, 0.92),
-                image_mode: NodeImageMode::Stretch,
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.01, 0.05, 0.02, 0.86)),
-            BorderColor::all(Color::srgba(0.28, 0.94, 0.48, 0.85)),
+            MapScreenPart::Screen,
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(10.0),
-                left: Val::Px(172.0),
-                width: Val::Px(map_total_px),
-                height: Val::Px(map_total_px),
-                border: UiRect::all(Val::Px(1.5)),
-                overflow: Overflow::clip(),
                 display: Display::None,
                 ..default()
             },
         ))
         .id();
-
+    let panel = || Node {
+        position_type: PositionType::Absolute,
+        top: Val::Percent(18.333),
+        height: Val::Percent(63.333),
+        overflow: Overflow::clip(),
+        ..default()
+    };
+    let map_panel = commands
+        .spawn((ChildOf(map_screen), MapScreenPart::MapPanel, panel()))
+        .id();
+    let map_content = commands
+        .spawn((ChildOf(map_panel), MapScreenPart::MapContent, full()))
+        .id();
+    let stretched = || ImageNode {
+        image_mode: NodeImageMode::Stretch,
+        ..default()
+    };
+    let map_picture = Node {
+        position_type: PositionType::Absolute,
+        left: map_percent(MAP_FRAME_PX),
+        top: map_percent(MAP_FRAME_PX),
+        width: map_percent(MAP_OVERLAY_PX),
+        height: map_percent(MAP_OVERLAY_PX),
+        ..default()
+    };
+    // The shade lies over the map once by itself and once as part of the panel.
+    commands.spawn((
+        ChildOf(map_content),
+        HudImageRole::MapOverlayBg,
+        stretched(),
+        map_picture.clone(),
+    ));
+    commands.spawn((
+        ChildOf(map_content),
+        HudImageRole::MapFrameBg,
+        stretched(),
+        map_picture,
+    ));
     commands.spawn((
         ChildOf(map_panel),
-        HudImageRole::MapOverlayBg,
-        ImageNode::default(),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(MAP_FRAME_PX),
-            top: Val::Px(MAP_FRAME_PX),
-            width: Val::Px(MAP_OVERLAY_PX),
-            height: Val::Px(MAP_OVERLAY_PX),
-            ..default()
-        },
+        HudImageRole::MapFrameBg,
+        stretched(),
+        full(),
     ));
+    let map_marks = commands
+        .spawn((ChildOf(map_panel), MapScreenPart::MapContent, full()))
+        .id();
 
     for idx in 0..MAX_RADAR_BLIPS {
         commands.spawn((
-            ChildOf(map_panel),
+            ChildOf(map_marks),
             MapBlipNode(idx),
             BackgroundColor(Color::srgb(0.95, 0.25, 0.2)),
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(-100.0),
-                top: Val::Px(-100.0),
-                width: Val::Px(7.0),
-                height: Val::Px(7.0),
                 display: Display::None,
                 ..default()
             },
@@ -1777,18 +1990,53 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
     }
 
     commands.spawn((
-        ChildOf(map_panel),
+        ChildOf(map_marks),
         HudImageRole::MapPlayerBlip,
-        ImageNode::default(),
+        stretched(),
         Node {
             position_type: PositionType::Absolute,
-            left: Val::Px(MAP_OVERLAY_PX * 0.5 - 6.0),
-            top: Val::Px(MAP_OVERLAY_PX * 0.5 - 6.0),
-            width: Val::Px(12.0),
-            height: Val::Px(12.0),
             ..default()
         },
     ));
+
+    let list_panel = commands
+        .spawn((
+            ChildOf(map_screen),
+            MapScreenPart::ListPanel,
+            HudImageRole::ScoreboardBg,
+            stretched(),
+            panel(),
+        ))
+        .id();
+    let rows = commands
+        .spawn((
+            ChildOf(list_panel),
+            MapScreenPart::Rows,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(5.79),
+                top: Val::Percent(5.263),
+                width: Val::Percent(90.3),
+                height: Val::Percent(89.47),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexStart,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ))
+        .id();
+    for idx in 0..MAX_OBJECTIVE_ROWS {
+        commands.spawn((
+            ChildOf(rows),
+            MapScreenPart::Row(idx),
+            ImageNode::default(),
+            Node {
+                display: Display::None,
+                flex_shrink: 0.0,
+                ..default()
+            },
+        ));
+    }
 
     commands.spawn((
         ChildOf(root),
@@ -4815,9 +5063,13 @@ fn update_driving_hud_images_and_radar(
                     set_image_handle(&mut img_node, h);
                 }
                 if let Some([u, v]) = snap.player_radar_uv {
-                    let (cx, cy, _) = map_overlay_blip_pos(u, v);
-                    set_left(&mut node, quantise_px(cx - 6.0));
-                    set_top(&mut node, quantise_px(cy - 6.0));
+                    // 0x1014ab06: 16 px, smaller when the car is off the map.
+                    let (cx, cy, sz) = map_overlay_blip_pos(u, v);
+                    let sz = sz * 16.0 / 7.0;
+                    set_width(&mut node, map_percent(sz));
+                    set_height(&mut node, map_percent(sz));
+                    set_left(&mut node, map_percent(cx - sz * 0.5));
+                    set_top(&mut node, map_percent(cy - sz * 0.5));
                 }
                 // 0x1014ab06 turns the arrow with the car. Yaw 0 looks along +z, down the map.
                 if let Some(mut tf) = maybe_tf {
@@ -5254,10 +5506,10 @@ fn update_driving_hud_images_and_radar(
         {
             let (cx, cy, sz) = map_overlay_blip_pos(u, v);
             set_display(&mut node, Display::Flex);
-            set_width(&mut node, quantise_px(sz));
-            set_height(&mut node, quantise_px(sz));
-            set_left(&mut node, quantise_px(cx - sz * 0.5));
-            set_top(&mut node, quantise_px(cy - sz * 0.5));
+            set_width(&mut node, map_percent(sz));
+            set_height(&mut node, map_percent(sz));
+            set_left(&mut node, map_percent(cx - sz * 0.5));
+            set_top(&mut node, map_percent(cy - sz * 0.5));
             bg.set_if_neq(blip_color(blip.kind));
         } else {
             set_display(&mut node, Display::None);
@@ -5365,17 +5617,17 @@ mod tests {
 
     #[test]
     fn wave41_map_asymptotic_blip_compression_and_numeric_ammo() {
-        // H7: interior UV maps linearly inside 16..272 with full 7px size
+        // H7: interior UV maps linearly inside 24..280 with full 7px size
         let (cx, cy, sz) = map_overlay_blip_pos(0.5, 0.25);
-        assert!((cx - (16.0 + 128.0)).abs() < 0.01);
-        assert!((cy - (16.0 + 64.0)).abs() < 0.01);
+        assert!((cx - (24.0 + 128.0)).abs() < 0.01);
+        assert!((cy - (24.0 + 64.0)).abs() < 0.01);
         assert!((sz - 7.0).abs() < 0.01);
 
         // H7: off-map UV compresses asymptotically into the 13px margin and shrinks blip size
         let (ox_near, _, sz_near) = map_overlay_blip_pos(1.1, 0.5);
         let (ox_far, _, sz_far) = map_overlay_blip_pos(4.0, 0.5);
-        assert!(ox_near > 272.0 && ox_near < 285.0);
-        assert!(ox_far > ox_near && ox_far < 285.0);
+        assert!(ox_near > 280.0 && ox_near < 293.0);
+        assert!(ox_far > ox_near && ox_far < 293.0);
         assert!(sz_far < sz_near && sz_far >= 4.0);
     }
 
@@ -5577,6 +5829,8 @@ mod tests {
             game_mode: GameMode::KillFest,
             mode_banner: String::new(),
             mission_objective: None,
+            objective_rows: Vec::new(),
+            objective_rgb: [255; 3],
             carrying_trout: false,
             has_hot_potato: false,
             potato_timer: None,
@@ -5810,6 +6064,8 @@ mod tests {
             game_mode: GameMode::KillFest,
             mode_banner: String::new(),
             mission_objective: None,
+            objective_rows: Vec::new(),
+            objective_rgb: [255; 3],
             carrying_trout: false,
             has_hot_potato: false,
             potato_timer: None,
@@ -5964,6 +6220,8 @@ mod tests {
                 game_mode: GameMode::KillFest,
                 mode_banner: "Kill Fest".to_string(),
                 mission_objective: None,
+                objective_rows: Vec::new(),
+                objective_rgb: [255; 3],
                 carrying_trout: false,
                 has_hot_potato: false,
                 potato_timer: None,
@@ -6204,23 +6462,29 @@ mod tests {
             "Wave 72B: MirrorHud::Feed must use symmetric left/right insets to stay centered under the mirror"
         );
 
-        // Wave 75B: opening [M] wireframe map shifts MirrorHud::Feed right of MapOverlayPanel
-        // so feed/objective banners never overlap the map frame.
+        // Messages move below the open map, as in the original.
         app.world_mut()
             .resource_mut::<HudState>()
             .show_wireframe_map = true;
         app.update();
         let world = app.world_mut();
         let mut feed_q2 = world.query::<(&MirrorHud, &Node)>();
-        let feed_left_with_map = feed_q2
+        let feed_top_with_map = feed_q2
             .iter(world)
-            .find_map(|(part, node)| matches!(part, MirrorHud::Feed).then_some(node.left))
+            .find_map(|(part, node)| matches!(part, MirrorHud::Feed).then_some(node.top))
             .expect("MirrorHud::Feed panel present with map");
         assert_eq!(
-            feed_left_with_map,
-            Val::Px(172.0 + MAP_OVERLAY_PX + MAP_FRAME_PX * 2.0 + 16.0),
-            "Wave 75B: MirrorHud::Feed must clear MapOverlayPanel when [M] map is open"
+            feed_top_with_map,
+            Val::Percent(82.0),
+            "messages must clear the open map"
         );
+    }
+
+    #[test]
+    fn the_map_screen_opens_within_half_a_second() {
+        assert!(map_screen_open(0.0) < 0.6);
+        assert!(map_screen_open(0.1) < map_screen_open(0.2));
+        assert_eq!(map_screen_open(0.5), 1.0);
     }
 
     #[test]

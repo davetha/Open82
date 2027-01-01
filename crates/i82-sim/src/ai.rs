@@ -1076,7 +1076,8 @@ pub(crate) struct Hang {
 
 /// The original's drivers stay in some corners for minutes: pushing up a slope, against a rock,
 /// or circling a waypoint inside their own turn. Ours then back out, each time another way.
-pub(super) fn leave_hang(bot: &mut VehicleState, input: &mut VehicleInput, dt: f32) {
+/// True once nothing helped and the car is better given up.
+pub(super) fn leave_hang(bot: &mut VehicleState, input: &mut VehicleInput, dt: f32) -> bool {
     let hang = &mut bot.bot_hang;
     if hang.escape > 0. {
         hang.escape -= dt;
@@ -1094,10 +1095,14 @@ pub(super) fn leave_hang(bot: &mut VehicleState, input: &mut VehicleInput, dt: f
             hang.pushed += dt;
         }
         if hang.pushed < 5. {
-            return;
+            return false;
         }
         hang.pushed = 0.;
         hang.tries += 2;
+        if hang.tries > 10 {
+            hang.tries = 0;
+            return true;
+        }
         hang.escape = (2. + 0.5 * hang.tries as f32).min(5.);
         hang.whole = hang.escape;
     }
@@ -1112,6 +1117,7 @@ pub(super) fn leave_hang(bot: &mut VehicleState, input: &mut VehicleInput, dt: f
     input.steer = if back { side } else { -side };
     input.steer_is_analog = true;
     input.handbrake = false;
+    false
 }
 
 pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impact: f32, dt: f32) {
