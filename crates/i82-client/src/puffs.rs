@@ -11,7 +11,7 @@ use i82_sim::weapons::WeaponClass;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
-use crate::{ActiveSim, FlyCamera, VfxAssets};
+use crate::{ActiveSim, CameraMode, FlyCamera, VfxAssets};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PuffKind {
@@ -35,14 +35,18 @@ pub enum PuffKind {
     Fire,
     /// Type 0x1c, the flare itself, drawn where the decoy is.
     Flare,
+    /// Type 0x16, `pfx_dust.tga`: gas from a chip karpoon.
+    Gas,
 }
 
-const KINDS: usize = 11;
+const KINDS: usize = 12;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
 const RIBBON: usize = KINDS;
 /// Marks trail entries that belong to a flare's slot instead of a projectile.
 const FLARE_ID: u64 = 1 << 63;
 const MAX_PUFFS: usize = 6000;
+/// A chip karpoon gasses for this long (0x10233414).
+const GAS_SECONDS: f32 = 2.5;
 /// Fire and its smoke are metres wide, so a browser gets fewer.
 const MAX_FIRE: usize = if cfg!(target_arch = "wasm32") {
     300
@@ -92,6 +96,7 @@ impl Puff {
             PuffKind::Chaff | PuffKind::Flare => 5.0,
             PuffKind::Steam => 1.5 + r,
             PuffKind::Soot => 5.0 + 2.0 * r,
+            PuffKind::Gas => 3.0 + r,
             PuffKind::Fire => 1.5 + r,
         };
         let (vel, accel) = match kind {
@@ -153,6 +158,7 @@ impl Puff {
             PuffKind::Soot => 2.0 + 4.0 * k,
             PuffKind::Fire => 1.2 + 1.2 * k,
             PuffKind::Flare => 2.0,
+            PuffKind::Gas => 0.2 + 4.3 * k,
         }
     }
 
@@ -167,6 +173,7 @@ impl Puff {
             PuffKind::Steam => (0.5, 0.5),
             PuffKind::Soot | PuffKind::Fire => (0.2, 0.8),
             PuffKind::Flare => (0.2, 0.3),
+            PuffKind::Gas => (0.0, 1.0),
         };
         let k = self.age / self.life;
         if k < fade_in {
@@ -244,6 +251,8 @@ pub struct ShotPuffs {
     /// Where each shot last dropped a puff.
     last: HashMap<u64, Vec3>,
     burst_chaff: HashMap<usize, f32>,
+    /// Cars with a fresh chip karpoon in them, and for how long.
+    gas: Vec<(u32, f32)>,
     rng: u32,
     arena: Option<Entity>,
     slots: Vec<(Handle<Mesh>, Entity)>,
@@ -256,6 +265,7 @@ impl Default for ShotPuffs {
             ribbons: HashMap::new(),
             last: HashMap::new(),
             burst_chaff: HashMap::new(),
+            gas: Vec::new(),
             rng: 0x1982_0d07,
             arena: None,
             slots: Vec::new(),
@@ -267,6 +277,8 @@ impl Default for ShotPuffs {
 pub fn tint(slot: usize) -> Color {
     if slot == PuffKind::Flare as usize {
         Color::srgb_u8(200, 166, 128)
+    } else if slot == PuffKind::Gas as usize {
+        Color::srgba_u8(230, 255, 230, 128)
     } else {
         Color::WHITE
     }
@@ -301,6 +313,15 @@ pub fn fire(commands: &mut Commands, pos: Vec3, vel: Vec3) {
 
 pub fn soot(commands: &mut Commands, pos: Vec3, vel: Vec3) {
     queue(commands, PuffKind::Soot, pos, vel);
+}
+
+/// A chip karpoon hit this car.
+pub fn chip_gas(commands: &mut Commands, vehicle_id: u32) {
+    commands.queue(move |world: &mut World| {
+        if let Some(mut puffs) = world.get_resource_mut::<ShotPuffs>() {
+            puffs.gas.push((vehicle_id, 0.0));
+        }
+    });
 }
 
 fn queue(commands: &mut Commands, kind: PuffKind, pos: Vec3, vel: Vec3) {
@@ -393,6 +414,33 @@ impl ShotPuffs {
                 .filter(|d| !d.is_flare && d.ttl <= *ttl);
             same.inspect(|d| *ttl = d.ttl).is_some()
         });
+    }
+
+    /// 0x101a3350: 150 puffs a second off the car's roof, no more than 30 per picture.
+    fn vent(&mut self, sim: &i82_sim::SimSession, dt: f32) {
+        let mut gas = std::mem::take(&mut self.gas);
+        gas.retain_mut(|(id, age)| {
+            let Some(car) = sim.vehicles.iter().find(|v| v.id == *id) else {
+                return false;
+            };
+            let (right, up, fwd) = (
+                car.rotation * Vec3::X,
+                car.rotation * Vec3::Y,
+                car.rotation * Vec3::Z,
+            );
+            let at = car.position + up * 0.4 + Vec3::Y * 0.8;
+            let due = ((*age + dt) * 150.0) as u32 - (*age * 150.0) as u32;
+            for _ in 0..due.min(30) {
+                let vel = car.velocity
+                    + right * (unit(&mut self.rng) * 8.0 - 4.0)
+                    + fwd * (unit(&mut self.rng) * 3.6 - 1.8)
+                    + up * (unit(&mut self.rng) * 2.0);
+                self.add(PuffKind::Gas, at, vel);
+            }
+            *age += dt;
+            *age < GAS_SECONDS
+        });
+        self.gas = gas;
     }
 
     fn step(&mut self, dt: f32) {
@@ -505,6 +553,7 @@ pub fn shot_puffs_system(
     };
     state.step(time.delta_secs().min(0.1));
     state.feed(&sim.session);
+    state.vent(&sim.session, time.delta_secs().min(0.1));
     // The fire picture has a dark heart, so nearer puffs must cover farther ones.
     let eye = cam.translation();
     state.puffs.sort_unstable_by(|a, b| {
@@ -523,6 +572,53 @@ pub fn shot_puffs_system(
             fill(&mut mesh, batch);
             visible.set_if_neq(Visibility::Inherited);
         }
+    }
+}
+
+#[derive(Component)]
+pub struct GasHaze;
+
+/// 0x101a3833: from the driver's seat the gas thickens over the whole screen, then is gone.
+pub fn gas_haze_system(
+    mut commands: Commands,
+    sim: Option<Res<ActiveSim>>,
+    vfx: Option<Res<VfxAssets>>,
+    puffs: Res<ShotPuffs>,
+    mut haze: Query<(Entity, &mut ImageNode), With<GasHaze>>,
+) {
+    let strength = sim.and_then(|sim| {
+        let id = sim.session.vehicles[sim.session.player_vehicle_index()?].id;
+        let inside = matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Hood);
+        let age = puffs.gas.iter().rev().find(|(car, _)| *car == id)?.1;
+        inside.then_some(age / GAS_SECONDS)
+    });
+    let Some(strength) = strength else {
+        for (entity, _) in &haze {
+            commands.entity(entity).despawn();
+        }
+        return;
+    };
+    let color = Color::srgb_u8(0xc0, 0xff, 0).with_alpha(strength);
+    if let Ok((_, mut image)) = haze.single_mut() {
+        image.color = color;
+    } else if let Some(texture) = vfx.and_then(|v| v.chip_gas_tex.clone()) {
+        commands.spawn((
+            GasHaze,
+            ImageNode {
+                color,
+                image_mode: NodeImageMode::Stretch,
+                ..ImageNode::new(texture)
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            // Behind the HUD.
+            GlobalZIndex(-10),
+            Pickable::IGNORE,
+        ));
     }
 }
 
@@ -549,6 +645,14 @@ mod tests {
         s.lay(1, PuffKind::Missile, 0.5, Vec3::X * 3.1);
         let xs: Vec<f32> = s.puffs.iter().map(|p| p.pos.x).collect();
         assert_eq!(xs, [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]);
+    }
+
+    #[test]
+    fn gas_swells_while_it_thins_out() {
+        let mut p = Puff::new(PuffKind::Gas, Vec3::ZERO, Vec3::ZERO, &mut 7);
+        assert_eq!((p.size(), p.alpha()), (0.2, 1.0));
+        p.step(p.life * 0.5);
+        assert!((p.size() - 2.35).abs() < 0.01 && (p.alpha() - 0.5).abs() < 0.01);
     }
 
     #[test]

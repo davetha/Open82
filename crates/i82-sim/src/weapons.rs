@@ -49,6 +49,11 @@ pub enum WeaponClass {
 }
 
 impl WeaponClass {
+    /// Rocket, infrared and radar hits pass type 0 (0x101c39eb, 0x101b04d6, 0x101c415b).
+    pub fn has_shock_ring(self) -> bool {
+        !matches!(self, Self::Rocket | Self::IrMissile | Self::RadarMissile)
+    }
+
     pub fn classify(id: &str, name: &str) -> Self {
         let low = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
         if low.contains("flare") {
@@ -1371,6 +1376,9 @@ pub enum SimEvent {
     Explosion {
         position: Vec3,
         radius: f32,
+        /// Draws the shock ring: types 1 to 4 of the table at 0x10083a40.
+        #[serde(default)]
+        ring: bool,
     },
     VehicleHit {
         target_id: u32,
@@ -2726,6 +2734,7 @@ pub(crate) fn step_with_decoys(
                 let explosion = SimEvent::Explosion {
                     position,
                     radius: proj.splash_radius,
+                    ring: proj.class.has_shock_ring(),
                 };
                 if proj.cosmetic || (local && proj.class != WeaponClass::IrMissile) {
                     visual_explosions.push(explosion);
@@ -2882,6 +2891,7 @@ pub(crate) fn step_with_decoys(
                     sink.push(SimEvent::Explosion {
                         position: hit_pos,
                         radius: proj.splash_radius,
+                        ring: proj.class.has_shock_ring(),
                     });
                 }
                 apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events, blasts);
@@ -2953,6 +2963,7 @@ fn detonate(
     let explosion = SimEvent::Explosion {
         position: blast_pos,
         radius: mine_blast_r,
+        ring: true,
     };
     if hcosmetic {
         visual_explosions.push(explosion);
@@ -3220,6 +3231,7 @@ pub(crate) fn death_blast(
         events.push(SimEvent::Explosion {
             position: blast_pos,
             radius: DEATH_BLAST_RADIUS,
+            ring: true,
         });
         for veh in vehicles.iter_mut() {
             if !veh.is_active() {

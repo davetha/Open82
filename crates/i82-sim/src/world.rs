@@ -3208,6 +3208,7 @@ impl SimWorld {
                     .copied()
                     .unwrap_or(prop.center),
                 radius: 0.,
+                ring: true,
             });
         }
         Some(prop)

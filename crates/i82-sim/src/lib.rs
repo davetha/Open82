@@ -4418,7 +4418,12 @@ impl SimSession {
             Some((ActorOrder::Goto(_), _)) => self
                 .mission_runtime
                 .as_ref()
-                .and_then(|rt| rt.path_target(v))
+                .and_then(|rt| rt.path_target(v, &self.world))
+                .and_then(mission_target),
+            Some((ActorOrder::Guard(_), _)) => self
+                .mission_runtime
+                .as_ref()
+                .and_then(|rt| rt.guard_target(v))
                 .and_then(mission_target),
             // 0x10024e6a..0x10024e83 passes direct follow's third argument
             // to the weapon controller independently of the leader.
@@ -4894,10 +4899,12 @@ impl SimSession {
                     _ => None,
                 };
                 let idle = order.is_none() && solo_ai && self.mission_runtime.is_some();
-                if idle || matches!(order, Some((ActorOrder::Sit, _))) {
+                // 0x10023700 holds the brake for sitting, hiding and guarding alike.
+                if idle || matches!(order, Some((ActorOrder::Sit | ActorOrder::Guard(_), _))) {
                     bot_inputs[vi] = VehicleInput {
                         brake: 1.0,
                         handbrake: true,
+                        fire: matches!(order, Some((ActorOrder::Guard(_), _))),
                         ..Default::default()
                     };
                 } else {
@@ -4909,7 +4916,13 @@ impl SimSession {
                             if let Some(mission::Route::Direct { speed }) = route {
                                 speed_limit = (speed > 0.).then_some(speed);
                             }
-                            if let Some(mission::Route::Path { speed, intent, .. }) = route {
+                            if let Some(mission::Route::Path {
+                                speed,
+                                intent,
+                                path,
+                                ..
+                            }) = route
+                            {
                                 speed_limit = (speed > 0.).then_some(speed);
                                 if let mission::PathIntent::Evade(id) = intent
                                     && let Some(name) = self
@@ -4918,15 +4931,18 @@ impl SimSession {
                                         .and_then(|rt| rt.actor_name(id))
                                     && let Some(threat) = mission_target(name)
                                 {
-                                    point = ai::evade_goal(veh, point, threat);
+                                    let by_hand = self
+                                        .mission_runtime
+                                        .as_ref()
+                                        .is_some_and(|rt| rt.evades_by_hand(path, &self.world));
+                                    point = if by_hand {
+                                        ai::zigzag(veh, point, threat, self.sim_time)
+                                    } else {
+                                        ai::evade_goal(veh, point, threat)
+                                    };
                                 }
                             }
                             (Some(point), false)
-                        }
-                        // Stop short of whoever is being guarded instead of ramming them.
-                        Some((ActorOrder::Guard(pos), _)) => {
-                            let near = pos.distance_squared(veh.position) < 15. * 15.;
-                            (Some(*pos).filter(|_| !near), false)
                         }
                         Some((ActorOrder::Attack(_), _)) => {
                             (bot_targets[vi].map(|v| v.position), true)
@@ -5852,6 +5868,7 @@ impl SimSession {
                 Some(&SimEvent::Explosion {
                     position: center,
                     radius,
+                    ..
                 }),
             ) = (blast.owner, self.events.get(blast.event))
             else {
@@ -5898,6 +5915,7 @@ impl SimSession {
                 visual_explosions.push(SimEvent::Explosion {
                     position: *position,
                     radius: 7.5,
+                    ring: true,
                 });
             }
         }

@@ -75,6 +75,13 @@ impl UndergroundLightingConfig {
         } else {
             (light.ambient * 950.0).clamp(40.0, 950.0)
         };
+        // Strong light of one colour turns everything that colour in the HDR modes: on m12 a blue
+        // car came out orange. Mix in some white there.
+        let surface_ambient_color = if hdr_mode {
+            soften(surface_ambient_color)
+        } else {
+            surface_ambient_color
+        };
         let surface_sun_color = surface_ambient_color;
         let surface_sun_illuminance = if hdr_mode {
             14_000.0 * light.diffuse.clamp(0.15, 1.5)
@@ -93,7 +100,7 @@ impl UndergroundLightingConfig {
         );
         // Retail R8: obey Underground_Light_Ambiant / Diffuse (m08 = 0.0/0.0 pitch black tunnels)
         let underground_ambient_brightness = if hdr_mode {
-            (ug_light.ambient * 1600.0).clamp(45.0, 500.0)
+            (ug_light.ambient * 1600.0).clamp(110.0, 500.0)
         } else {
             (ug_light.ambient * 950.0).clamp(10.0, 450.0)
         };
@@ -144,6 +151,17 @@ impl UndergroundLightingConfig {
         let span = (self.ceiling_y - self.floor_y).max(1.0);
         ((self.ceiling_y - camera_y) / span).clamp(0.0, 1.0)
     }
+}
+
+/// Some white mixed in, the more the stronger the colour is.
+fn soften(color: Color) -> Color {
+    let c = color.to_linear();
+    let (most, least) = (
+        c.red.max(c.green).max(c.blue),
+        c.red.min(c.green).min(c.blue),
+    );
+    let white = 0.3 * (most - least) / most.max(1e-3);
+    color.mix(&LinearRgba::rgb(most, most, most).into(), white)
 }
 
 fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize) -> Mesh {

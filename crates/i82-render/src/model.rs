@@ -197,6 +197,9 @@ pub fn find_vpit_handle(model: &SbxModel) -> Option<usize> {
         .position(|n| n.name.to_ascii_lowercase().starts_with("h_vpithandle"))
 }
 
+/// Size of everything hung around the driver's eye in the interior view. Shrunk about the eye it
+/// looks the same, but lies nearer than low bonnets and dashboards that would poke through it.
+pub const COCKPIT_SHRINK: f32 = 0.4;
 /// The driver's eye in cvpitdef.sbx, before the car scales it.
 const COCKPIT_EYE: Vec3 = Vec3::new(0.593_208, 1.823_865, 0.406_08);
 
@@ -1389,6 +1392,10 @@ fn finish_v5_material(
         // Only authored neon, lamps and arrows (additive bit) glow. Plain unlit art does not.
         let neon = textures.neon_lights && textures.neon.is_known_sign(mat);
         if neon || v5.dynamic_lights && (mat.flags & MAT_FLAG_ADDITIVE) != 0 {
+            std_mat.base_color = hdr_lamp(std_mat.base_color, 2.4);
+        } else if textures.enhanced_lighting && (mat.flags & MAT_FLAG_ADDITIVE) == 0 {
+            // The film curve of these modes crushes dark art with its light painted in, such as
+            // the mine of t07.
             std_mat.base_color = hdr_lamp(std_mat.base_color, 2.4);
         }
         return;
@@ -4357,7 +4364,10 @@ pub fn spawn_vehicle_with_cockpit_opt(
         && let Ok(vpit_bytes) = resolve_sbx_bytes(vpit_geom, vfs)
         && let Ok(vpit_model) = SbxModel::parse(&vpit_bytes)
     {
-        let vpit_tf = cockpit_transform(&body_model);
+        let mut vpit_tf = cockpit_transform(&body_model);
+        let eye = vpit_tf.transform_point(COCKPIT_EYE);
+        vpit_tf.translation = eye + (vpit_tf.translation - eye) * COCKPIT_SHRINK;
+        vpit_tf.scale *= COCKPIT_SHRINK;
         if let Ok(vpit_ent) = spawn_sbx_model(
             commands,
             Some(car_root),

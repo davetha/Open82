@@ -311,6 +311,7 @@ impl PedestrianState {
             let SimEvent::Explosion {
                 position: epos,
                 radius: erad,
+                ..
             } = *event
             else {
                 continue;

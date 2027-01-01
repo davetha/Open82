@@ -14,8 +14,8 @@ pub mod texture;
 pub mod water;
 
 pub use model::{
-    composite_vegas_facade_lightmap, extract_bdy_uv_triangles, raycast_bdy_paint_uv,
-    vegas_facade_lightmap,
+    COCKPIT_SHRINK, composite_vegas_facade_lightmap, extract_bdy_uv_triangles,
+    raycast_bdy_paint_uv, vegas_facade_lightmap,
 };
 pub use realism::{RealismOptions, weather_wetness};
 pub use texture::{

@@ -1743,10 +1743,9 @@ pub struct VfxAssets {
     pub flare_mat: Handle<StandardMaterial>,
     pub chaff_mat: Handle<StandardMaterial>,
     /// One per `puffs::PuffKind`, then the rocket ribbon.
-    pub puff_mats: [Handle<StandardMaterial>; 12],
+    pub puff_mats: [Handle<StandardMaterial>; 13],
     pub lars_wave_mat: Handle<StandardMaterial>,
     pub laser_flare_mat: Handle<StandardMaterial>,
-    pub chip_fx_mat: Handle<StandardMaterial>,
     pub havik_fx_mat: Handle<StandardMaterial>,
     pub water_wake_mat: Handle<StandardMaterial>,
     pub water_spray_mat: Handle<StandardMaterial>,
@@ -1759,7 +1758,7 @@ pub struct VfxAssets {
     pub snow_roost_mat: Handle<StandardMaterial>,
     pub xplna_mats: [Handle<StandardMaterial>; 8],
     pub paint_spray_mat: Handle<StandardMaterial>,
-    pub chip_gas_mat: Handle<StandardMaterial>,
+    pub chip_gas_tex: Option<Handle<Image>>,
     pub firx_mat: Handle<StandardMaterial>,
     pub rain_mat: Handle<StandardMaterial>,
     /// Retail `wfx_rain.tga` (DLL `0x1019cb20`, `arg2 == 0`): 0.4 s expanding water raindrop ripple.
@@ -1883,7 +1882,7 @@ impl VfxAssets {
             })
         });
         let paint_tex = load(&mut tex, images, "pfxpaint.tga").or_else(|| smoke_tex.clone());
-        let chip_gas_tex = load(&mut tex, images, "chipgas.tga").or_else(|| chip_tex.clone());
+        let chip_gas_tex = load(&mut tex, images, "chipgas.tga");
         let firx_tex = load(&mut tex, images, "pfx_firx.tga").or_else(|| smoke_tex.clone());
         let rain_tex = load(&mut tex, images, "pfx_rain.tga").or_else(|| dust_tex.clone());
         let rain_ripple_tex = load(&mut tex, images, "wfx_rain.tga").or_else(|| wake_tex.clone());
@@ -1908,6 +1907,7 @@ impl VfxAssets {
             (smoke_tex.clone(), AlphaMode::Blend),
             (fire_tex.clone(), AlphaMode::Blend),
             (flare_tex.clone(), AlphaMode::Add),
+            (dust_tex.clone(), AlphaMode::Blend),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
         let mut slot = 0;
@@ -2125,16 +2125,6 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            chip_fx_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.55, 1.0, 0.45, 0.88),
-                base_color_texture: chip_tex.clone(),
-                emissive: LinearRgba::new(1.2, 3.8, 0.9, 1.0),
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
             havik_fx_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.45, 0.82, 1.0, 0.92),
                 base_color_texture: havik_tex,
@@ -2248,15 +2238,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            chip_gas_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.75, 0.98, 0.32, 0.65),
-                base_color_texture: chip_gas_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            chip_gas_tex,
             firx_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.94, 0.98, 1.0, 0.78),
                 base_color_texture: firx_tex,
@@ -5043,7 +5025,9 @@ pub fn step_simulation_system(
                             rumble_weak = 0.85;
                             rumble_ms = rumble_ms.max(300);
                         }
-                        SimEvent::Explosion { position, radius } => {
+                        SimEvent::Explosion {
+                            position, radius, ..
+                        } => {
                             let dist = position.distance(player_pos);
                             let reach = radius.max(18.0) * 1.4;
                             if dist < reach {
@@ -5336,7 +5320,11 @@ pub fn step_simulation_system(
     if let Some(vfx_assets) = vfx.as_deref() {
         for ev in &step_events {
             match ev {
-                SimEvent::Explosion { position, radius } => {
+                SimEvent::Explosion {
+                    position,
+                    radius,
+                    ring,
+                } => {
                     // A car's own explosion is drawn with its `VehicleDestroyed`.
                     if step_events.iter().any(|e| {
                         matches!(e, SimEvent::VehicleDestroyed { position: at, on_foot: false, .. } if at == position)
@@ -5346,7 +5334,9 @@ pub fn step_simulation_system(
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.7, (*radius).max(2.5)));
-                    shock_ring::spawn(&mut commands, vfx_assets, sim_res.arena_root, *position);
+                    if *ring {
+                        shock_ring::spawn(&mut commands, vfx_assets, sim_res.arena_root, *position);
+                    }
                     // Wave 43A (A2): retail 8-frame xplna01..08.tga animated explosion billboard
                     commands.spawn((
                         ParticleVfx {
@@ -5600,30 +5590,15 @@ pub fn step_simulation_system(
                         }
                     }
                     if *class == WeaponClass::KarpoonChip {
-                        // W1: emit retail chipgas.tga noxious gas cloud around struck vehicle
-                        for k in 0..6 {
-                            let a = (k as f32) * std::f32::consts::TAU / 6.0;
-                            commands.spawn((
-                                ParticleVfx {
-                                    velocity: Vec3::new(a.cos() * 1.4, 1.1, a.sin() * 1.4),
-                                    age: 0.0,
-                                    max_age: 2.2,
-                                    start_scale: 1.5,
-                                    end_scale: 4.2,
-                                    gravity: -0.25,
-                                },
-                                Mesh3d(vfx_assets.billboard_mesh.clone()),
-                                MeshMaterial3d(vfx_assets.chip_gas_mat.clone()),
-                                Transform::from_translation(*position + Vec3::Y * 1.2),
-                                ChildOf(sim_res.arena_root),
-                            ));
+                        let hit = sim_res.session.vehicles.iter().min_by(|a, b| {
+                            let gap = |v: &VehicleState| v.position.distance_squared(*position);
+                            gap(a).total_cmp(&gap(b))
+                        });
+                        if let Some(car) = hit {
+                            puffs::chip_gas(&mut commands, car.id);
                         }
+                        continue;
                     }
-                    let mat = if *class == WeaponClass::KarpoonChip {
-                        vfx_assets.chip_fx_mat.clone()
-                    } else {
-                        vfx_assets.havik_fx_mat.clone()
-                    };
                     for k in 0..5 {
                         let a = (k as f32) * std::f32::consts::TAU / 5.0;
                         commands.spawn((
@@ -5636,7 +5611,7 @@ pub fn step_simulation_system(
                                 gravity: -0.5,
                             },
                             Mesh3d(vfx_assets.billboard_mesh.clone()),
-                            MeshMaterial3d(mat.clone()),
+                            MeshMaterial3d(vfx_assets.havik_fx_mat.clone()),
                             Transform::from_translation(*position + Vec3::Y * 1.1),
                             ChildOf(sim_res.arena_root),
                         ));
@@ -9159,6 +9134,12 @@ fn animate_vehicle_handguns(
         // 0x1007bb40 copies the car basis but substitutes the camera
         // translation. Keep the arm a car child even for a chase side shot.
         tf.translation = v.spec.cockpit_eye;
+        // As near as the cockpit, or its door would cover the arm.
+        tf.scale = Vec3::splat(if active.cam_mode == CameraMode::Interior {
+            i82_render::COCKPIT_SHRINK
+        } else {
+            1.0
+        });
         if active.cam_mode == CameraMode::Chase
             && let Ok(cam) = camera.single()
         {
@@ -13219,6 +13200,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
                 screen_drops::screen_drops_system.after(step_simulation_system),
+                puffs::gas_haze_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_debug_overlay_system,
             ),
@@ -16907,6 +16889,7 @@ mod wasm_entry {
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
                 screen_drops::screen_drops_system.after(step_simulation_system),
+                puffs::gas_haze_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_mission_actors_system.after(step_simulation_system),
             ),

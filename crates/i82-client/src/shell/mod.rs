@@ -4358,7 +4358,8 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
                     s.wins as i32,
                 ),
                 GameMode::KillFest => (
-                    vec![score(), ("NET", format!("{net_kills:+}"))],
+                    // The score is this same number.
+                    vec![("NET", format!("{net_kills:+}"))],
                     s.score,
                     s.kills as i32,
                 ),
@@ -4634,7 +4635,7 @@ mod tests {
         };
         let overlay = i82_vfs::MemoryOverlayProvider::new();
         for (mode, expected_token) in [
-            (GameMode::KillFest, "SCORE"),
+            (GameMode::KillFest, "NET"),
             (GameMode::CaptureTheTrout, "CATCHES"),
             (GameMode::HotPotato, "CARRIES"),
             (GameMode::Scored, "CASH"),

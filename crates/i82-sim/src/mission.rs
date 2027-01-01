@@ -1595,18 +1595,40 @@ impl MissionRuntime {
             .or_else(|| self.drive_order(&v.driver_name))
     }
 
-    pub(crate) fn path_target(&self, v: &VehicleState) -> Option<&str> {
-        let (
-            ActorOrder::Goto(_),
-            Some(Route::Path {
-                intent: PathIntent::Target(id),
-                ..
-            }),
-        ) = self.vehicle_order(v)?
+    pub(crate) fn path_target(&self, v: &VehicleState, world: &SimWorld) -> Option<&str> {
+        let (ActorOrder::Goto(_), Some(Route::Path { path, intent, .. })) =
+            self.vehicle_order(v)?
         else {
             return None;
         };
-        self.actor_name(id)
+        match intent {
+            PathIntent::Target(id) => self.actor_name(id),
+            // 0x1000a882: an evade that starts off the nav mesh shoots too.
+            PathIntent::Evade(id) if self.evades_by_hand(path, world) => self.actor_name(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn evades_by_hand(&self, path: usize, world: &SimWorld) -> bool {
+        self.script.paths.get(path).is_some_and(|p| {
+            p.points.first().is_some_and(|&at| {
+                crate::ai::nav_triangle(world, Vec3::from_array(at), None).is_none()
+            })
+        })
+    }
+
+    /// The object named in the car's guard order.
+    pub(crate) fn guard_target(&self, v: &VehicleState) -> Option<&str> {
+        let post = |name: &str| {
+            self.guarding
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .and_then(|(_, &id)| self.actor_name(id))
+        };
+        v.mission_driver
+            .as_deref()
+            .and_then(post)
+            .or_else(|| post(&v.driver_name))
     }
 
     /// Zero-based controller profile written by setAgg.
@@ -3842,6 +3864,12 @@ mod tests {
                 {
                     cmd.vehicle.throttle = 0.3;
                 }
+                if level == "t25" && t == 0 {
+                    // Standing idle next to the robot is fatal, and not what this plays.
+                    for loadout in &mut sim.vehicle_weapons[1..] {
+                        loadout.clear();
+                    }
+                }
                 if level == "t01" {
                     cmd.toggle_exit_enter = t == 360;
                     if t == 400 {
@@ -4650,7 +4678,10 @@ mod tests {
             retail_thread(&mut sim, 4660, pc - 5, 1);
             tick(&mut sim, 1);
             let rt = sim.mission_runtime.as_ref().unwrap();
-            assert_eq!(rt.path_target(&sim.vehicles[robot]), Some("user"));
+            assert_eq!(
+                rt.path_target(&sim.vehicles[robot], &sim.world),
+                Some("user")
+            );
             assert!(
                 matches!(rt.routes["ronny"],Route::Path{path:p,speed:16.,intent:PathIntent::Target(0),..} if path==p)
             );
@@ -5935,3 +5966,5 @@ mod wave248;
 mod wave249;
 #[cfg(test)]
 mod wave250;
+#[cfg(test)]
+mod wave265;

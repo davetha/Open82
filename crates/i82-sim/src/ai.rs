@@ -736,6 +736,19 @@ pub(super) fn pace_route(bot: &VehicleState, input: &mut VehicleInput, limit: f3
     }
 }
 
+/// 0x1001c480 swings between the path and a line 5 m beside it while the pursuer is within 90 m,
+/// changing every 2 to 5 s.
+pub(super) fn zigzag(bot: &VehicleState, point: Vec3, threat: &VehicleState, time: f32) -> Vec3 {
+    let leg = (point - bot.position).with_y(0.);
+    let beside = (time / 3.5) as u32 % 2 != bot.id % 2;
+    if !beside || leg.length() < 22. || bot.position.distance_squared(threat.position) >= 90. * 90.
+    {
+        return point;
+    }
+    let along = leg.normalize();
+    point + Vec3::new(along.z, 0., -along.x) * 5.
+}
+
 // Preserve the authored escape route and arrival point. Bias only the
 // intermediate steering goal away from a nearby pursuer.
 pub(super) fn evade_goal(bot: &VehicleState, point: Vec3, threat: &VehicleState) -> Vec3 {

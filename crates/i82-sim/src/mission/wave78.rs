@@ -1433,6 +1433,7 @@ fn wave78_t17_blast_transfer() {
                 SimEvent::Explosion {
                     radius: 7.5,
                     position,
+                    ..
                 } => blasts.push(position),
                 _ => {}
             }
@@ -5336,7 +5337,7 @@ fn wave108_ordnance() {
     assert!(
         sim.events
             .iter()
-            .any(|e| matches!(e,SimEvent::Explosion {position,radius:17.5} if *position==last))
+            .any(|e| matches!(e,SimEvent::Explosion {position,radius:17.5,..} if *position==last))
     );
     let mut falling = original;
     falling.position.y = 0.05;
@@ -5634,7 +5635,7 @@ fn wave109_ballistics() {
     step108(&mut sim);
     assert!(sim.projectiles.is_empty());
     assert!(sim.events.iter().any(
-        |e| matches!(e,SimEvent::Explosion{position,radius} if *position==at && *radius==6.5)
+        |e| matches!(e,SimEvent::Explosion{position,radius,..} if *position==at && *radius==6.5)
     ));
     println!("MISSION w109 fuse {:08x?}", at.to_array().map(f32::to_bits));
 }

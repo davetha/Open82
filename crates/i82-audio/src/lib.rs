@@ -2083,6 +2083,7 @@ mod tests {
         let explosion = |position| SimEvent::Explosion {
             position,
             radius: 1.0,
+            ring: false,
         };
         play_sim_events_audio(
             &mut world.commands(),
