@@ -1221,6 +1221,20 @@ fn shell_button_system(
         }
         let discard_ok = std::mem::take(&mut shell.discard_confirm);
         let delete_ok = shell.delete_confirm.take();
+        let keys_ok = shell.keys_confirm.take();
+        let all_keys = match action {
+            ShellAction::OptionsResetKeybinds => Some(false),
+            ShellAction::OptionsRetailKeybinds => Some(true),
+            _ => None,
+        };
+        if let Some(retail) = all_keys
+            && keys_ok != all_keys
+        {
+            // The button itself asks: a message bar would push it from under the pointer.
+            shell.keys_confirm = all_keys;
+            shell.dirty = true;
+            continue;
+        }
         if matches!(
             action,
             ShellAction::GarageCycleVariant(_)

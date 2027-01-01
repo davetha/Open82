@@ -4615,15 +4615,23 @@ fn render_garage_screen(
         ))
         .id();
     let parts_cost = totals.cost.saturating_sub(car.cost);
-    let first = match shell.trip_balance(catalog) {
-        Some(cash) => ("CASH:", format!("${}", cash.max(0))),
-        None => ("CHASSIS BASE:", format!("${}", car.cost)),
+    let rows = match shell.trip_balance(catalog) {
+        // The cash box of the original (shell 0x1001377a).
+        Some(left) => {
+            let had = i64::from(shell.trip_cash);
+            [
+                ("PREVIOUS BALANCE:", dollars(had)),
+                ("COST OF CHANGES:", dollars(had - left)),
+                ("NEW BALANCE:", dollars(left)),
+            ]
+        }
+        None => [
+            ("CHASSIS BASE:", format!("${}", car.cost)),
+            ("PARTS & UPG:", format!("${parts_cost}")),
+            ("CAR AND PARTS:", format!("${}", totals.cost)),
+        ],
     };
-    for (lbl, val) in [
-        first,
-        ("PARTS & UPG:", format!("${parts_cost}")),
-        ("CAR AND PARTS:", format!("${}", totals.cost)),
-    ] {
+    for (lbl, val) in rows {
         let row = commands
             .spawn((
                 ChildOf(cash_box),
@@ -4654,6 +4662,11 @@ fn render_garage_screen(
             TextColor(C_RETAIL_GREEN),
         ));
     }
+}
+
+fn dollars(amount: i64) -> String {
+    let sign = if amount < 0 { "-" } else { "" };
+    format!("{sign}${}", amount.abs())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5820,7 +5833,11 @@ fn render_options_screen(
             spawn_small_btn(
                 commands,
                 pager,
-                "1999 Numpad Preset",
+                if shell.keys_confirm == Some(true) {
+                    "Replace all keys? Press again"
+                } else {
+                    "1999 Numpad Preset"
+                },
                 ShellAction::OptionsRetailKeybinds,
                 C_AMBER,
                 chrome,
@@ -5828,7 +5845,11 @@ fn render_options_screen(
             spawn_small_btn(
                 commands,
                 pager,
-                "Reset WASD",
+                if shell.keys_confirm == Some(false) {
+                    "Reset all keys? Press again"
+                } else {
+                    "Reset WASD"
+                },
                 ShellAction::OptionsResetKeybinds,
                 C_RED,
                 chrome,

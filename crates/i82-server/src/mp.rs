@@ -3147,15 +3147,21 @@ impl MpHub {
                         }
                         ClientPacket::LaunchMatch => {
                             if let Some(rk) = &joined_room {
-                                let reject_msg: Option<&'static str> = {
+                                let reject_msg: Option<String> = {
                                     let mut rooms = self.rooms.write().await;
                                     if let Some(r) = rooms.get_mut(rk) {
+                                        // A host who launches is ready.
+                                        let waiting: Vec<_> = r
+                                            .peers
+                                            .iter()
+                                            .filter(|&(id, p)| *id != peer_id && !p.ready)
+                                            .map(|(_, p)| p.name.as_str())
+                                            .collect();
                                         if r.host_peer_id != Some(peer_id) {
-                                            Some("Only the room host can launch the match")
-                                        } else if r.sync_launch
-                                            && r.peers.values().any(|p| !p.ready)
+                                            Some("Only the room host can launch the match".to_string())
+                                        } else if r.sync_launch && !waiting.is_empty()
                                         {
-                                            Some("Waiting for all players to mark Ready (Synchronize Launch enabled).")
+                                            Some(format!("Not ready yet: {}", waiting.join(", ")))
                                         } else {
                                             r.broken_props.clear();
                                             r.active_hazards.clear();
@@ -3185,7 +3191,7 @@ impl MpHub {
                                 };
                                 if let Some(msg) = reject_msg {
                                     let err_json = serde_json::to_string(&ServerPacket::Error {
-                                        message: msg.to_string(),
+                                        message: msg,
                                         fatal: false,
                                     })
                                     .unwrap_or_default();
@@ -5511,6 +5517,35 @@ Vehicle_Data {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave294_launch_names_who_is_not_ready() {
+        let hub = MpHub::new();
+        let (addr, server) = serve(hub.clone()).await;
+        let mut host = Client::connect(addr).await;
+        join(&mut host, "wave294", "killfest", "Host").await;
+        let mut guest = Client::connect(addr).await;
+        join(&mut guest, "wave294", "killfest", "Guest").await;
+        for room in hub.rooms.write().await.values_mut() {
+            room.sync_launch = true;
+        }
+        host.send(&ClientPacket::LaunchMatch).await;
+        host.expect("the one it waits for", |p| {
+            matches!(p, ServerPacket::Error { message, fatal: false } if message == "Not ready yet: Guest")
+        })
+        .await;
+        guest.send(&ClientPacket::SetReady { ready: true }).await;
+        host.expect("the guest is ready", |p| {
+            matches!(p, ServerPacket::PeerReadyChanged { ready: true, .. })
+        })
+        .await;
+        host.send(&ClientPacket::LaunchMatch).await;
+        host.expect("the start", |p| {
+            matches!(p, ServerPacket::MatchLaunched { .. })
+        })
+        .await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wave46_mp_hardening_ghost_join_kick_damage_clamp_team_chat_and_caps() {
         let hub = MpHub::new();
         let (addr, server) = serve(hub.clone()).await;
@@ -6949,7 +6984,7 @@ Vehicle_Data {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // M5: Synchronize Launch holds LaunchMatch until all peers are ready.
+        // M5: Synchronize Launch waits for the other players, not for the host who launches.
         let mut host = Client::connect(addr).await;
         host.send(&ClientPacket::Join {
             room: summary.room.clone(),
@@ -6986,25 +7021,7 @@ Vehicle_Data {
             other => panic!("unexpected: {other:?}"),
         }
 
-        host.send(&ClientPacket::LaunchMatch).await;
-        let hold = host
-            .expect("sync launch hold", |p| {
-                matches!(p, ServerPacket::Error { fatal: false, .. })
-            })
-            .await
-            .pop();
-        match hold {
-            Some(ServerPacket::Error { message, .. }) => {
-                assert!(message.contains("Synchronize Launch"));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        host.send(&ClientPacket::SetReady { ready: true }).await;
-        host.expect("host ready", |p| {
-            matches!(p, ServerPacket::PeerReadyChanged { ready: true, .. })
-        })
-        .await;
+        // Launching counts as the host's own Ready; wave294 tests the hold for others.
         host.send(&ClientPacket::LaunchMatch).await;
         host.expect("launched", |p| {
             matches!(p, ServerPacket::MatchLaunched { .. })

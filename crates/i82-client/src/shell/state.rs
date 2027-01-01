@@ -766,6 +766,8 @@ pub struct ShellState {
     pub trip_confirm: Option<(TripSlotUse, usize)>,
     /// The next press may throw away unsaved garage changes.
     pub discard_confirm: bool,
+    /// Replacing all keys asks first. True = with the keys of 1999.
+    pub keys_confirm: Option<bool>,
     /// The saved trip, or the own car in the garage, that goes when DELETE is pressed again.
     pub delete_confirm: Option<usize>,
     /// The bay square a mounted part is being dragged from.
@@ -907,6 +909,7 @@ impl ShellState {
             standings: Vec::new(),
             trip_confirm: None,
             discard_confirm: false,
+            keys_confirm: None,
             delete_confirm: None,
             dragged_from: None,
             part_info: false,
