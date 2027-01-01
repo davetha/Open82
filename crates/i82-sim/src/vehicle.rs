@@ -1292,6 +1292,9 @@ pub struct VehicleState {
     /// VehicleHit index for this step's fatal driver shot.
     #[serde(skip)]
     pub(crate) headshot_hit: Option<usize>,
+    /// What shots and blasts pushed this car with in the last step, for its owner online.
+    #[serde(skip)]
+    pub(crate) net_push: Vec3,
     /// Killed by a contact this step. Holds the other car, or nobody for a wall or a fall.
     #[serde(skip)]
     pub(crate) crash_death: Option<Option<u32>>,
@@ -1646,6 +1649,7 @@ impl VehicleState {
             next_field: 0,
             damage_rng: damage_seed(),
             headshot_hit: None,
+            net_push: Vec3::ZERO,
             crash_death: None,
             driver_lost: false,
             horn_time: 0.,

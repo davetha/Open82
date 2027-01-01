@@ -31,7 +31,7 @@ use crate::shell::state::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::shell::ui::PickedFor;
 use crate::shell::ui::{
-    PendingShellActions, ShellAction, ShellScroll, credits_pages, rebuild_shell_ui_system,
+    PadMenu, PendingShellActions, ShellAction, ShellScroll, credits_pages, rebuild_shell_ui_system,
     shell_pointer_hit_test_system, shell_scroll_system, spawn_shell_root,
 };
 use crate::{
@@ -54,6 +54,7 @@ impl Plugin for DynaDyneShellPlugin {
             .insert_resource(ShellArtCache::new(base_url.clone()))
             .insert_resource(ShellNetClient::new(base_url))
             .init_resource::<ShellScroll>()
+            .init_resource::<PadMenu>()
             .init_resource::<drag::GarageDrag>()
             .add_systems(Startup, setup_shell_system)
             .add_systems(
@@ -2931,6 +2932,7 @@ fn shell_net_and_art_poll_system(
         sh.dirty = true;
     }
 
+    net.rejoin_when_due(time.elapsed_secs_f64());
     let events = net.drain_events();
     if !events.is_empty() {
         for ev in events {
@@ -3000,18 +3002,29 @@ fn shell_net_and_art_poll_system(
                     net.ws_connected = true;
                 }
                 NetEvent::WsClosed(reason) => {
+                    let rejoin = net.plan_rejoin(time.elapsed_secs_f64());
                     let reason = net.refused.take().unwrap_or(reason);
                     if net.local_peer_id.is_some()
                         && let Some(sim) = active_sim.as_deref_mut()
                     {
-                        let line = format!("Connection to the other players lost: {reason}");
+                        let line = if rejoin.is_some() {
+                            "Connection lost. Joining again...".to_string()
+                        } else {
+                            format!("Connection to the other players lost: {reason}")
+                        };
                         sim.session.push_feed(line);
                     }
                     leave_multiplayer(&mut net, active_sim.as_deref_mut());
                     net.last_error = Some(reason.clone());
                     if let Some(sh) = shell.as_deref_mut() {
-                        sh.status_message = Some(format!("MP disconnected: {reason}"));
+                        let again = if rejoin.is_some() {
+                            " Joining again..."
+                        } else {
+                            ""
+                        };
+                        sh.status_message = Some(format!("MP disconnected: {reason}{again}"));
                     }
+                    net.rejoin = rejoin;
                 }
                 NetEvent::WsMessage(raw) => {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -3429,6 +3442,7 @@ fn handle_ws_packet(
                 .unwrap_or_default();
 
             net.local_peer_id = Some(pid);
+            net.rejoin = None;
             net.host_peer_id = Some(hpid);
             net.current_room_id = Some(room);
             net.current_room_name = room_name.clone();
@@ -3543,6 +3557,12 @@ fn handle_ws_packet(
                 net.peers.retain(|x| x.peer_id != info.peer_id);
                 net.announce(active_sim, format!("{} entered the game", info.name));
                 net.peers.push(info);
+            }
+        }
+        "kicked" => {
+            let pid = v.get("peer_id").and_then(|x| x.as_u64()).map(|x| x as u32);
+            if pid.is_some() && pid == net.local_peer_id {
+                net.refused = Some("You were removed from the game by the host".to_string());
             }
         }
         "peer_left" => {
@@ -3921,6 +3941,17 @@ fn handle_ws_packet(
                 let amount = v.get("amount").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                 let wcls = v.get("weapon_class").and_then(|s| s.as_str()).unwrap_or("");
                 let parked = v.get("on_foot").and_then(|b| b.as_bool()) == Some(false);
+                let push = v
+                    .get("push")
+                    .and_then(|p| serde_json::from_value::<[f32; 3]>(p.clone()).ok())
+                    .map(Vec3::from);
+                if let Some(push) = push {
+                    if Some(target) == net.local_peer_id {
+                        sim.session.apply_remote_push(None, push);
+                    } else if target >= 1000 && net.is_host() {
+                        sim.session.apply_remote_push(Some(target), push);
+                    }
+                }
                 if Some(target) == net.local_peer_id && parked {
                     sim.session
                         .apply_remote_parked_damage(from, amount, Some(wcls));

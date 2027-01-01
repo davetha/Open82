@@ -3155,7 +3155,8 @@ pub fn apply_explosion_knockback(veh: &mut VehicleState, blast_pos: Vec3, dealt_
     apply_impulse(veh, impulse);
 }
 
-fn apply_impulse(veh: &mut VehicleState, impulse: Vec3) {
+pub(crate) fn apply_impulse(veh: &mut VehicleState, impulse: Vec3) {
+    veh.net_push += impulse;
     let scale = 2. / veh.spec.mass_kg.max(1.);
     let dv = impulse * scale;
     veh.velocity += dv.with_z(2. * dv.z);

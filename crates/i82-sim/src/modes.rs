@@ -136,6 +136,9 @@ pub struct ScoreRow {
     pub next_checkpoint: usize,
     pub last_lap_secs: f32,
     pub lap_start_time: f32,
+    /// Metres to the next checkpoint, which separates drivers on the same stretch.
+    #[serde(default)]
+    pub to_checkpoint: f32,
     #[serde(default)]
     pub time_in_game: f32,
     pub ping_ms: u32,
@@ -155,6 +158,14 @@ impl ScoreRow {
             0
         };
         self.score = self.cash;
+    }
+
+    /// Who is ahead in a race; the greatest is first. The original ranks by laps and their
+    /// total time alone (0x10041661), which ties everybody on the first lap.
+    pub fn race_progress(&self, other: &Self) -> std::cmp::Ordering {
+        (self.score, self.laps, self.next_checkpoint)
+            .cmp(&(other.score, other.laps, other.next_checkpoint))
+            .then(other.to_checkpoint.total_cmp(&self.to_checkpoint))
     }
 
     pub(crate) fn points(&self, mode: GameMode) -> i32 {
@@ -670,8 +681,9 @@ impl ModeRuntime {
                 next_checkpoint: 0,
                 last_lap_secs: 0.0,
                 lap_start_time: 0.0,
+                to_checkpoint: 0.0,
                 time_in_game: 0.0,
-                ping_ms: if v.is_player { 0 } else { 18 },
+                ping_ms: 0,
                 disconnected: false,
             })
             .collect();
@@ -762,8 +774,9 @@ impl ModeRuntime {
                 next_checkpoint: 0,
                 last_lap_secs: 0.0,
                 lap_start_time: self.match_time,
+                to_checkpoint: 0.0,
                 time_in_game: 0.0,
-                ping_ms: if v.is_player { 0 } else { 22 },
+                ping_ms: 0,
                 disconnected: false,
             });
         }
@@ -1719,18 +1732,20 @@ impl ModeRuntime {
                         )));
                     }
                 }
+                let next = race.checkpoints[row.next_checkpoint % cp_count];
+                row.to_checkpoint = v.position.distance(next);
             }
         }
         let player_vid = vehicles.iter().find(|v| v.is_player).map(|v| v.id);
-        let p_lap = player_vid
+        let Some(me) = player_vid
             .and_then(|pid| self.scores.iter().find(|r| r.vehicle_id == pid))
             .or_else(|| self.scores.first())
-            .map(|r| (r.laps, r.next_checkpoint))
-            .unwrap_or((0, 0));
+        else {
+            return;
+        };
+        let p_lap = (me.laps, me.next_checkpoint);
         let running = || self.scores.iter().filter(|r| !r.disconnected);
-        let place = 1 + running()
-            .filter(|r| (r.laps, r.next_checkpoint) > p_lap)
-            .count();
+        let place = 1 + running().filter(|r| r.race_progress(me).is_gt()).count();
         self.status_banner = format!(
             "Race | Lap {}{} | Checkpoint {}/{} | Place {}/{}",
             p_lap.0 + 1,

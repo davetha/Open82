@@ -246,3 +246,35 @@ fn wave257_drivers_without_orders_stay_put() {
     }
     assert!(!sim.mode_runtime.match_over);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave258_help_lines_reach_the_screen() {
+    let Some(mut sim) = load_test_session_mode("m05", GameMode::Race, true) else {
+        return;
+    };
+    sim.vehicles[0].velocity = Vec3::X * 25.;
+    let cmd = PlayerCommand {
+        toggle_exit_enter: true,
+        ..Default::default()
+    };
+    sim.step(FIXED_DT, &cmd);
+    let shown = |helpers| {
+        let feed = sim.hud_snapshot_with_helpers(helpers).feed_entries;
+        feed.iter().any(|e| e.text.starts_with("Slow down"))
+    };
+    assert!(shown(true));
+    assert!(!shown(false));
+}
+
+#[test]
+fn wave258_race_order_has_no_ties() {
+    let row = |laps, next_checkpoint, to_checkpoint| crate::modes::ScoreRow {
+        laps,
+        next_checkpoint,
+        to_checkpoint,
+        ..Default::default()
+    };
+    assert!(row(1, 0, 90.).race_progress(&row(0, 5, 10.)).is_gt());
+    assert!(row(0, 2, 10.).race_progress(&row(0, 2, 90.)).is_gt());
+}

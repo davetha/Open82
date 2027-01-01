@@ -360,6 +360,29 @@ pub struct ShellScroll {
     finger: Option<u64>,
 }
 
+/// What a controller does in the menus: it walks a pointer from button to button.
+#[derive(Resource, Default)]
+pub struct PadMenu {
+    pub step: Option<Vec2>,
+    pub press: bool,
+    /// Window position in physical pixels, until the mouse moves again.
+    at: Option<Vec2>,
+    mouse: Option<Vec2>,
+}
+
+/// The nearest button in that direction; distance off the line counts four times.
+fn next_button(from: Vec2, step: Vec2, buttons: impl Iterator<Item = Vec2>) -> Option<Vec2> {
+    let cost = |to: &Vec2| {
+        let d = *to - from;
+        let ahead = d.dot(step);
+        (ahead > 4.0).then(|| ahead + 4.0 * d.perp_dot(step).abs())
+    };
+    buttons
+        .filter_map(|to| cost(&to).map(|c| (c, to)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, to)| to)
+}
+
 /// Further than this is a drag, not a tap.
 pub(crate) const TAP_SLOP: f32 = 10.;
 
@@ -414,6 +437,7 @@ pub fn shell_pointer_hit_test_system(
     window_q: Query<&Window, With<PrimaryWindow>>,
     mut pending: ResMut<PendingShellActions>,
     mut scroll: ResMut<ShellScroll>,
+    mut pad: ResMut<PadMenu>,
     scroll_body: Query<&ComputedNode, With<ShellScrollBody>>,
     mut buttons: Query<(
         &ComputedNode,
@@ -431,7 +455,9 @@ pub fn shell_pointer_hit_test_system(
     let Some(shell) = shell.as_deref() else {
         return;
     };
+    let (step, pad_press) = (pad.step.take(), std::mem::take(&mut pad.press));
     if !shell.open {
+        pad.at = None;
         return;
     }
     let modal_active = shell.open_dropdown.is_some();
@@ -453,8 +479,36 @@ pub fn shell_pointer_hit_test_system(
             .map(|t| t.position());
     }
     let touch_pos = tap.map(|at| at * win.scale_factor());
-    let phys_pos = touch_pos.or_else(|| win.physical_cursor_position());
-    let clicked = mouse.just_pressed(MouseButton::Left) || touch_pos.is_some();
+    let cursor = win.physical_cursor_position();
+    if cursor != pad.mouse || touch_pos.is_some() {
+        pad.mouse = cursor;
+        pad.at = None;
+    }
+    if let Some(step) = step {
+        let centres = || {
+            buttons
+                .iter()
+                .filter(|(node, tf, action, modal, .., clip)| {
+                    (!modal_active || modal.is_some())
+                        && !matches!(action, ShellAction::CloseDropdown)
+                        && node.size().min_element() > 1.0
+                        && clip.is_none_or(|c| c.contains_point(tf.translation))
+                })
+                .map(|(_, tf, ..)| tf.translation)
+        };
+        let next = match pad.at {
+            Some(from) => next_button(from, step, centres()),
+            None => centres().min_by(|a, b| (a.y + a.x * 0.1).total_cmp(&(b.y + b.x * 0.1))),
+        };
+        if next.is_some() {
+            pad.at = next;
+        } else if !modal_active {
+            scroll.y += step.y * 80.0;
+        }
+    }
+    let pad_press = pad_press && pad.at.is_some();
+    let phys_pos = touch_pos.or(pad.at).or(cursor);
+    let clicked = mouse.just_pressed(MouseButton::Left) || touch_pos.is_some() || pad_press;
     let held = mouse.pressed(MouseButton::Left);
 
     let mut fired_action: Option<ShellAction> = None;
@@ -508,7 +562,9 @@ pub fn shell_pointer_hit_test_system(
             }
         }
         // The garage waits for the release there, in case the part is dragged.
-        let waits = scroll_body.is_empty() && matches!(action, ShellAction::GarageClickBayCell(..));
+        let waits = !pad_press
+            && scroll_body.is_empty()
+            && matches!(action, ShellAction::GarageClickBayCell(..));
         if clicked
             && inside
             && !waits
@@ -1188,7 +1244,7 @@ pub fn rebuild_shell_ui_system(
                     render_credits_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
                 }
                 ShellScreen::MatchResult => {
-                    render_match_result_screen(&mut commands, upper_bay, shell, &chrome);
+                    render_match_result_screen(&mut commands, upper_bay, shell, &chrome, 4);
                 }
                 ShellScreen::Main | ShellScreen::Garage => {}
             }
@@ -5370,7 +5426,7 @@ fn render_options_screen(
             spawn_push_btn(
                 commands,
                 body,
-                "Bail-Out Dive (Exit at Speed)",
+                "Bail-Out Dive (Leaving at 11-22 mph)",
                 on_off(shell.bail_out_dive),
                 ShellAction::OptionsToggleBailOutDive,
                 chrome,
@@ -5984,7 +6040,7 @@ fn render_mobile_shell(
         ShellScreen::Credits => {
             render_credits_screen(commands, body, shell, catalog, chrome);
         }
-        ShellScreen::MatchResult => render_match_result_screen(commands, body, shell, chrome),
+        ShellScreen::MatchResult => render_match_result_screen(commands, body, shell, chrome, 2),
     }
 
     if let Some(err) = &shell.loading_error {
@@ -6796,6 +6852,7 @@ fn render_match_result_screen(
     parent: Entity,
     shell: &ShellState,
     chrome: &ShellChromeSprites,
+    columns: u16,
 ) {
     let card = commands
         .spawn((
@@ -6868,8 +6925,11 @@ fn render_match_result_screen(
                 .spawn((
                     ChildOf(card),
                     Node {
-                        flex_direction: FlexDirection::Row,
+                        width: Val::Percent(100.0),
+                        display: Display::Grid,
+                        grid_template_columns: RepeatedGridTrack::flex(columns, 1.0),
                         column_gap: Val::Px(10.0),
+                        row_gap: Val::Px(6.0),
                         margin: UiRect::top(Val::Auto),
                         ..default()
                     },
@@ -7909,4 +7969,19 @@ fn wave247_score_limits_say_what_they_count() {
     assert_eq!(score_limit_label(GameMode::Scored, 10), "$8,000");
     assert_eq!(score_limit_label(GameMode::KillFest, 1), "1 kill");
     assert_eq!(score_limit_label(GameMode::Race, 5), "5 laps");
+}
+
+#[cfg(test)]
+mod pad_tests {
+    use super::*;
+
+    #[test]
+    fn the_pad_goes_to_the_nearest_button_in_its_direction() {
+        let buttons = [(10., 10.), (10., 50.), (200., 12.), (30., 90.)].map(Vec2::from);
+        let go = |from: usize, step| next_button(buttons[from], step, buttons.into_iter());
+        assert_eq!(go(0, Vec2::Y), Some(buttons[1]));
+        assert_eq!(go(0, Vec2::X), Some(buttons[2]));
+        assert_eq!(go(1, Vec2::Y), Some(buttons[3]));
+        assert_eq!(go(0, Vec2::NEG_Y), None);
+    }
 }

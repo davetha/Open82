@@ -1,4 +1,5 @@
 pub mod ground_fade;
+pub mod headlight;
 pub mod model;
 pub mod night;
 pub mod outdoor;

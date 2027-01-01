@@ -441,6 +441,9 @@ pub enum ClientPacket {
         /// True for the person on foot, false for their car.
         #[serde(default)]
         on_foot: Option<bool>,
+        /// The impulse of a cannon or blast, which the car's owner applies.
+        #[serde(default)]
+        push: Option<[f32; 3]>,
     },
     Killed {
         #[serde(default)]
@@ -624,6 +627,8 @@ pub enum ServerPacket {
         weapon_class: Option<String>,
         #[serde(default)]
         on_foot: Option<bool>,
+        #[serde(default)]
+        push: Option<[f32; 3]>,
     },
     PeerKilled {
         victim_peer_id: u32,
@@ -1366,8 +1371,8 @@ impl PacketRateLimiter {
 fn sanitize_client_packet(mut packet: ClientPacket) -> Option<ClientPacket> {
     match &mut packet {
         // Negative damage would heal the target on every peer that applies it.
-        ClientPacket::Damage { amount, .. } => {
-            if !amount.is_finite() || *amount < 0.0 {
+        ClientPacket::Damage { amount, push, .. } => {
+            if !amount.is_finite() || *amount < 0.0 || push.is_some_and(|p| !all_finite(p)) {
                 return None;
             }
             *amount = amount.min(MAX_DAMAGE_AMOUNT);
@@ -2465,6 +2470,7 @@ impl MpHub {
                             amount,
                             weapon_class,
                             on_foot,
+                            push,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let rooms = self.rooms.read().await;
@@ -2477,6 +2483,7 @@ impl MpHub {
                                         amount,
                                         weapon_class,
                                         on_foot,
+                                        push,
                                     })
                                 {
                                     let _ = r.tx.send(RoomMessage::to_room(j));
@@ -4823,6 +4830,7 @@ Vehicle_Data {
             amount,
             weapon_class: None,
             on_foot: None,
+            push: None,
         };
         for amount in [-50.0, -0.01, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
             dropped(damage(amount));
@@ -5110,6 +5118,7 @@ Vehicle_Data {
             amount,
             weapon_class: None,
             on_foot: None,
+            push: None,
         };
         let fire = |damage: f32, splash: f32| ClientPacket::Fire {
             bot_id: None,

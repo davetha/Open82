@@ -7,6 +7,7 @@ use bevy::prelude::*;
 
 use crate::ActiveSim;
 use crate::shell::state::ShellState;
+use crate::shell::ui::PadMenu;
 
 const STICK_DEADZONE: f32 = 0.12;
 
@@ -21,12 +22,20 @@ const ACTIONS: [(GamepadButton, &str); 6] = [
 ];
 
 /// The same pad buttons while Back is held. Back on its own shows the scores.
-const WITH_BACK: [(GamepadButton, &str); 5] = [
+const WITH_BACK: [(GamepadButton, &str); 6] = [
+    (GamepadButton::West, "respawn"),
     (GamepadButton::DPadUp, "map"),
     (GamepadButton::DPadDown, "headlights"),
     (GamepadButton::DPadLeft, "group_weapons"),
     (GamepadButton::DPadRight, "target_friendly"),
     (GamepadButton::North, "poetry"),
+];
+
+const MENU_STEPS: [(GamepadButton, Vec2); 4] = [
+    (GamepadButton::DPadUp, Vec2::NEG_Y),
+    (GamepadButton::DPadDown, Vec2::Y),
+    (GamepadButton::DPadLeft, Vec2::NEG_X),
+    (GamepadButton::DPadRight, Vec2::X),
 ];
 
 /// `(gas, brake, steer, handbrake, fire, special, steer is analog)`, or `None` at rest.
@@ -58,6 +67,7 @@ pub fn read_gamepads(
     pads: Query<(Entity, &Gamepad)>,
     mut shell: Option<ResMut<ShellState>>,
     mut sim: Option<ResMut<ActiveSim>>,
+    mut menu: ResMut<PadMenu>,
     mut rumble: MessageWriter<GamepadRumbleRequest>,
     mut was_driving: Local<bool>,
     mut back_used: Local<bool>,
@@ -68,6 +78,17 @@ pub fn read_gamepads(
             .any(|(_, p)| p.just_pressed(GamepadButton::Start))
     {
         shell.escape_or_skip(sim.as_deref_mut());
+    }
+    if let Some(shell) = shell.as_deref_mut().filter(|s| s.open) {
+        for (_, pad) in &pads {
+            if let Some((_, step)) = MENU_STEPS.iter().find(|(b, _)| pad.just_pressed(*b)) {
+                menu.step = Some(*step);
+            }
+            menu.press |= pad.just_pressed(GamepadButton::South);
+            if pad.just_pressed(GamepadButton::East) {
+                shell.handle_escape();
+            }
+        }
     }
     let Some(mut sim) = sim else {
         return;

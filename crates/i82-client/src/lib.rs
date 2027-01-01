@@ -5097,8 +5097,13 @@ pub fn step_simulation_system(
                         } else {
                             ",\"bot_id\":null".to_string()
                         };
+                        let push = (!*person)
+                            .then(|| sim_res.session.take_net_push(*target_id))
+                            .flatten()
+                            .map(|p| format!(",\"push\":[{:.1},{:.1},{:.1}]", p.x, p.y, p.z))
+                            .unwrap_or_default();
                         queue_outbound_mp_json(format!(
-                            "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"on_foot\":{person},\"weapon_class\":\"{}\"{}}}",
+                            "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"on_foot\":{person},\"weapon_class\":\"{}\"{}{push}}}",
                             target_id,
                             damage,
                             if *from_handgun {
@@ -11013,8 +11018,8 @@ pub fn step_vfx_and_extras_system(
             if spot.color != Color::WHITE {
                 spot.color = Color::WHITE;
             }
-            if spot.intensity != 2_800_000.0 {
-                spot.intensity = 2_800_000.0;
+            if spot.intensity != i82_render::headlight::BEAM_INTENSITY {
+                spot.intensity = i82_render::headlight::BEAM_INTENSITY;
             }
             svis.set_if_neq(Visibility::Inherited);
         } else if spot.intensity > 0.0 {
@@ -11029,7 +11034,7 @@ pub fn step_vfx_and_extras_system(
                 svis.set_if_neq(Visibility::Hidden);
             } else {
                 spot.color = Color::srgb(r, g, b);
-                spot.intensity = 2_800_000.0 * peak;
+                spot.intensity = i82_render::headlight::BEAM_INTENSITY * peak;
                 svis.set_if_neq(Visibility::Inherited);
             }
         } else {
@@ -12998,6 +13003,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         RearViewMirrorPlugin,
         PlanarWaterReflectionPlugin,
         i82_render::ground_fade::GroundFadePlugin,
+        i82_render::headlight::HeadlightPlugin,
         i82_render::night::NightFxPlugin,
         i82_render::outdoor::OutdoorPlugin,
         MeshBindGroupCachePlugin,
@@ -13348,6 +13354,8 @@ mod wasm_entry {
         std::sync::atomic::AtomicBool::new(true);
     static WASM_OPEN_MENU_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    /// The pad button that was pressed in a menu, plus one.
+    static WASM_MENU_PAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static WASM_ESCAPE_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     static WASM_TOUCH_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -13474,6 +13482,12 @@ mod wasm_entry {
         WASM_OPEN_MENU_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Standard gamepad buttons: 0 = A, 12 to 15 = D-pad up, down, left, right.
+    #[wasm_bindgen]
+    pub fn menu_pad(button: u32) {
+        WASM_MENU_PAD.store(button + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[wasm_bindgen]
     pub fn press_shell_escape() {
         WASM_ESCAPE_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -13501,6 +13515,7 @@ mod wasm_entry {
         mut catalog: Option<ResMut<super::shell::state::ShellCatalogRes>>,
         vfs: Res<ActiveVfs>,
         mut sim: Option<ResMut<ActiveSim>>,
+        mut pad_menu: ResMut<super::shell::ui::PadMenu>,
     ) {
         if let Some(sh) = shell.as_deref_mut() {
             let on_foot = sim
@@ -13535,6 +13550,14 @@ mod wasm_entry {
             }
             if WASM_ESCAPE_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 sh.escape_or_skip(sim.as_deref_mut());
+            }
+            match WASM_MENU_PAD.swap(0, std::sync::atomic::Ordering::Relaxed) {
+                1 => pad_menu.press = true,
+                13 => pad_menu.step = Some(Vec2::NEG_Y),
+                14 => pad_menu.step = Some(Vec2::Y),
+                15 => pad_menu.step = Some(Vec2::NEG_X),
+                16 => pad_menu.step = Some(Vec2::X),
+                _ => {}
             }
             let file = SAVE_FILE.lock().expect("save file").take();
             if let (Some(file), Some(cat)) = (file, catalog.as_deref())
@@ -16611,6 +16634,7 @@ mod wasm_entry {
             RearViewMirrorPlugin,
             PlanarWaterReflectionPlugin,
             i82_render::ground_fade::GroundFadePlugin,
+            i82_render::headlight::HeadlightPlugin,
             i82_render::night::NightFxPlugin,
             i82_render::outdoor::OutdoorPlugin,
             MeshBindGroupCachePlugin,

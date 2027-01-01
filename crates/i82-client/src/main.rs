@@ -433,6 +433,7 @@ mod native {
         .add_plugins((
             DrivingHudPlugin,
             i82_render::ground_fade::GroundFadePlugin,
+            i82_render::headlight::HeadlightPlugin,
             i82_render::night::NightFxPlugin,
             i82_render::outdoor::OutdoorPlugin,
         ));

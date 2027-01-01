@@ -129,3 +129,17 @@ fn wave245_a_parked_car_is_not_its_driver() {
     assert!(sim.vehicles[0].destroyed);
     assert_eq!(sim.pedestrian.health, health);
 }
+
+#[test]
+fn wave258_a_blast_pushes_the_owners_car_online() {
+    let (mut shooter, mut owner) = (parked_session(), parked_session());
+    let id = shooter.vehicles[0].id;
+    let at = shooter.vehicles[0].position - Vec3::X * 3.;
+    crate::weapons::apply_explosion_knockback(&mut shooter.vehicles[0], at, 5_000.);
+    let moved = shooter.vehicles[0].velocity;
+    let push = shooter.take_net_push(id).expect("a push to send");
+    assert!(shooter.take_net_push(id).is_none());
+    owner.apply_remote_push(None, push);
+    assert!(moved.length() > 0.5);
+    assert_eq!(owner.vehicles[0].velocity, moved);
+}

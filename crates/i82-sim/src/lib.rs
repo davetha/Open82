@@ -526,6 +526,7 @@ pub struct SimSession {
     classic_feed: Vec<String>,
     /// Timestamped retail feed entries `(text, kind, sim_time_posted)` for 5.0 s expiry (`NH7`).
     classic_feed_entries: Vec<(String, HudFeedKind, f32)>,
+    helper_feed_entries: Vec<(String, f32)>,
     player_engine_last_state: Option<(bool, f32)>,
     damage_lamps: lamps::DamageLamps,
     pub sim_time: f32,
@@ -1286,6 +1287,7 @@ impl SimSession {
             events: Vec::new(),
             classic_feed: Vec::new(),
             classic_feed_entries: Vec::new(),
+            helper_feed_entries: Vec::new(),
             player_engine_last_state: None,
             damage_lamps: Default::default(),
             feed: vec![format!(
@@ -3203,6 +3205,30 @@ impl SimSession {
         self.keep_net_events(start);
     }
 
+    /// The push that goes with the first damage report of this step to the car's owner.
+    pub fn take_net_push(&mut self, target_id: u32) -> Option<Vec3> {
+        let car = self.vehicles.iter_mut().find(|v| v.id == target_id)?;
+        Some(std::mem::take(&mut car.net_push)).filter(|push| *push != Vec3::ZERO)
+    }
+
+    /// A cannon or blast that another player saw hit our car, or a computer driver we host.
+    pub fn apply_remote_push(&mut self, bot_id: Option<u32>, push: Vec3) {
+        let car = match bot_id {
+            Some(id) if self.is_host_bot(id) => self.vehicles.iter_mut().find(|v| v.id == id),
+            Some(_) => None,
+            None => {
+                let own = self.player_vehicle_index().unwrap_or(0);
+                self.vehicles.get_mut(own)
+            }
+        };
+        if let Some(car) = car.filter(|car| car.is_active())
+            && push.is_finite()
+        {
+            // 0x10079ef0 caps one blast at 15000; a salvo can add up.
+            weapons::apply_impulse(car, push.clamp_length_max(60_000.));
+        }
+    }
+
     pub fn apply_remote_damage(
         &mut self,
         attacker_id: u32,
@@ -3895,6 +3921,10 @@ impl SimSession {
 
     /// An Open82 hint, visible only in the HUD with helpers enabled.
     pub fn push_helper(&mut self, msg: String) {
+        if self.helper_feed_entries.len() == 6 {
+            self.helper_feed_entries.remove(0);
+        }
+        self.helper_feed_entries.push((msg.clone(), self.sim_time));
         Self::append_line(&mut self.feed, msg);
     }
 
@@ -4030,6 +4060,9 @@ impl SimSession {
             );
         }
         self.events.clear();
+        for car in &mut self.vehicles {
+            car.net_push = Vec3::ZERO;
+        }
         let pending = std::mem::take(&mut self.pending_cheats);
         self.events.extend(pending.events);
         for veh in &mut self.vehicles {
@@ -6387,18 +6420,28 @@ impl SimSession {
         };
 
         let player_radar_uv = self.world.world_to_radar_uv(p_pos);
-        let feed_entries: Vec<HudFeedEntry> = self
-            .classic_feed_entries
+        let helpers = self
+            .helper_feed_entries
             .iter()
+            .filter(|_| show_helpers)
+            .map(|(text, posted)| (text, HudFeedKind::Status, *posted));
+        let mut feed_entries: Vec<HudFeedEntry> = helpers
+            .chain(
+                self.classic_feed_entries
+                    .iter()
+                    .map(|(text, kind, posted)| (text, *kind, *posted)),
+            )
             .filter_map(|(text, kind, posted)| {
-                let age_sec = (self.sim_time - *posted).max(0.0);
+                let age_sec = (self.sim_time - posted).max(0.0);
                 (age_sec < 5.0).then(|| HudFeedEntry {
                     text: text.clone(),
-                    kind: *kind,
+                    kind,
                     age_sec,
                 })
             })
             .collect();
+        // The screen shows the last one: the newest, and the game's own line on a tie.
+        feed_entries.sort_by(|a, b| b.age_sec.total_cmp(&a.age_sec));
         let (target_max_armor, target_max_internal, target_radius_m, target_shielded) = self
             .target_lock
             .targeted_vehicle_id

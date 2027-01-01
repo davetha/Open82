@@ -736,8 +736,9 @@ pub fn rasterize_retail_font_tabular_line(
     let indented = clean.starts_with("  ");
     let col0 = clean[..18].trim();
     let col1 = clean[18..43].trim();
+    // A driver can be without a car name; the numbers still belong in their columns.
     let tail_cols = split_tabular_tail(&clean[43..]);
-    if col1.is_empty() || tail_cols.is_empty() {
+    if (col0.is_empty() && col1.is_empty()) || tail_cols.is_empty() {
         return rasterize_retail_font_line(&clean, metrics, atlas_rgba);
     }
 
@@ -3098,7 +3099,11 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
         commands.spawn((
             ChildOf(scoreboard_panel),
             HudBitmapBanner::ScoreboardLine(row_idx),
-            ImageNode::default(),
+            // Rows differ by a pixel in height; keeping the aspect would shift their columns.
+            ImageNode {
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
             Node {
                 display: Display::None,
                 ..default()
@@ -3161,6 +3166,21 @@ fn sync_retail_bitmap_hud_system(
     art: Res<HudArtwork>,
     world_labels: Res<WorldNameLabels>,
     overlays: Res<RetailHudOverlays>,
+    (ui_scale, windows, mut board_q): (
+        Option<Res<UiScale>>,
+        Query<&Window, With<bevy::window::PrimaryWindow>>,
+        Query<
+            &mut Node,
+            (
+                With<ScoreboardPanel>,
+                Without<HudTextRole>,
+                Without<HudBitmapBanner>,
+                Without<HudWorldLabelRoot>,
+                Without<HudWorldLabelImage>,
+                Without<HudWorldLabelText>,
+            ),
+        >,
+    ),
     mut cache: ResMut<BitmapFontLineCache>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut banner_text_q: Query<
@@ -3300,6 +3320,19 @@ fn sync_retail_bitmap_hud_system(
             _ => {}
         }
     }
+    let ui = ui_scale.as_deref().map_or(1.0, |s| s.0);
+    let boost = small_screen_boost(ui);
+    let board = windows.single().map_or(boost, |win| {
+        let (w, h) = (win.width() / ui, win.height() / ui);
+        scoreboard_boost(boost, w, h, scoreboard_lines.len())
+    });
+    for mut node in &mut board_q {
+        let side = Val::Percent(if board > 1.05 { 3.0 } else { 14.0 });
+        set_left(&mut node, side);
+        if node.right != side {
+            node.right = side;
+        }
+    }
     for (kind, mut img_node, mut node) in &mut banner_img_q {
         let (raw, tint, scale) = match kind {
             HudBitmapBanner::FeedTop => (
@@ -3313,7 +3346,7 @@ fn sync_retail_bitmap_hud_system(
                     .as_ref()
                     .map(|v| v.1)
                     .unwrap_or(Color::srgba(0.75, 0.98, 0.80, 0.88)),
-                0.84_f32,
+                0.84 * boost,
             ),
             HudBitmapBanner::TimerBadge => (
                 timer_badge_val.as_ref().map(|v| v.0.as_str()).unwrap_or(""),
@@ -3370,6 +3403,8 @@ fn sync_retail_bitmap_hud_system(
                     scoreboard_lines
                         .get(*row_idx)
                         .map(String::as_str)
+                        // The key list is too wide for enlarged text.
+                        .filter(|l| board <= 1.05 || !l.starts_with('['))
                         .unwrap_or("")
                 } else {
                     ""
@@ -3382,10 +3417,11 @@ fn sync_retail_bitmap_hud_system(
                 } else {
                     Color::srgba(0.624, 0.624, 0.624, 1.0)
                 };
-                (line, color, 0.78_f32)
+                (line, color, 0.78 * board)
             }
         };
-        let is_tabular = matches!(kind, HudBitmapBanner::ScoreboardLine(r) if *r >= 1);
+        let is_tabular =
+            matches!(kind, HudBitmapBanner::ScoreboardLine(r) if *r >= 1) && !raw.starts_with('[');
         if font_ready && let Some((handle, w, h)) = get_or_rasterize(raw, is_tabular) {
             set_image_handle(&mut img_node, &handle);
             set_image_color(&mut img_node, tint);
@@ -3462,6 +3498,18 @@ fn sync_retail_bitmap_hud_system(
             set_display(&mut node, Display::None);
         }
     }
+}
+
+/// The HUD shrinks with the window; small text stops being readable on a phone.
+fn small_screen_boost(ui_scale: f32) -> f32 {
+    (0.8 / ui_scale).clamp(1.0, 1.7)
+}
+
+/// The score sheet grows for phones only as far as it fits, and shrinks when it has too many rows.
+fn scoreboard_boost(wanted: f32, width: f32, height: f32, rows: usize) -> f32 {
+    let wide = (width * 0.94 - 32.0) / (816.0 * 0.78);
+    let tall = (height - 154.0 - 40.0) / (rows.max(1) as f32 * (22.0 * 0.78 + 3.0));
+    wanted.min(wide).min(tall).max(0.5)
 }
 
 fn show_messages_in_scenes(
@@ -3770,9 +3818,12 @@ fn format_scoreboard_with_helpers(
     // One list for everybody below the teams, best first, ties by name, at most 16.
     let mut rows: Vec<_> = snap.scores.iter().collect();
     rows.sort_by(|a, b| {
-        rank(b)
-            .cmp(&rank(a))
-            .then_with(|| a.player_name.cmp(&b.player_name))
+        let best = if mode == GameMode::Race {
+            b.race_progress(a)
+        } else {
+            rank(b).cmp(&rank(a))
+        };
+        best.then_with(|| a.player_name.cmp(&b.player_name))
     });
     for r in rows.into_iter().take(16) {
         out.push_str(&format!(
@@ -5941,6 +5992,7 @@ mod tests {
                     next_checkpoint: 0,
                     last_lap_secs: 0.0,
                     lap_start_time: 0.0,
+                    to_checkpoint: 0.0,
                     time_in_game: 125.0,
                     ping_ms: 12,
                     disconnected: false,
@@ -6200,6 +6252,7 @@ mod tests {
                 next_checkpoint: 0,
                 last_lap_secs: 0.0,
                 lap_start_time: 0.0,
+                to_checkpoint: 0.0,
                 time_in_game: 90.0,
                 ping_ms: 12,
                 disconnected: false,
@@ -6222,6 +6275,7 @@ mod tests {
                 next_checkpoint: 0,
                 last_lap_secs: 0.0,
                 lap_start_time: 0.0,
+                to_checkpoint: 0.0,
                 time_in_game: 90.0,
                 ping_ms: 28,
                 disconnected: false,
@@ -6468,6 +6522,7 @@ mod tests {
                 next_checkpoint: 0,
                 last_lap_secs: 12.0,
                 lap_start_time: 0.0,
+                to_checkpoint: 0.0,
                 time_in_game: 65.0,
                 ping_ms: 20,
                 disconnected: false,

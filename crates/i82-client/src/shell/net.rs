@@ -57,6 +57,16 @@ pub enum NetEvent {
     WsClosed(String),
 }
 
+/// A lost connection that we are trying to get back.
+pub struct Rejoin {
+    packet: String,
+    tries: u32,
+    /// App time of the next try, or `None` while one is running.
+    at: Option<f64>,
+}
+
+const REJOIN_TRIES: u32 = 6;
+
 #[derive(Resource)]
 pub struct ShellNetClient {
     pub server_base_url: String,
@@ -66,6 +76,9 @@ pub struct ShellNetClient {
     ws_handle: Option<PlatformWs>,
     /// Why the server refused us. The connection closes right after, with a vaguer reason.
     pub refused: Option<String>,
+    /// The packet that got us into the current room.
+    joined_with: Option<String>,
+    pub rejoin: Option<Rejoin>,
     pub ws_connected: bool,
     pub rooms: Vec<RoomSummaryDto>,
     pub rooms_loading: bool,
@@ -125,6 +138,8 @@ impl ShellNetClient {
             ws_events: Arc::new(Mutex::new(VecDeque::new())),
             ws_handle: None,
             refused: None,
+            joined_with: None,
+            rejoin: None,
             ws_connected: false,
             rooms: Vec::new(),
             rooms_loading: false,
@@ -335,6 +350,7 @@ impl ShellNetClient {
 
     pub fn connect_ws(&mut self, join_packet_json: String) {
         self.disconnect_ws();
+        self.joined_with = Some(join_packet_json.clone());
         let url = self.ws_url();
         let events = self.ws_events.clone();
         match PlatformWs::connect(&url, join_packet_json, events) {
@@ -348,12 +364,44 @@ impl ShellNetClient {
         }
     }
 
+    /// Call before `disconnect_ws` clears the room. `None` if there is no point in trying again.
+    pub fn plan_rejoin(&mut self, now: f64) -> Option<Rejoin> {
+        let tries = match self.rejoin.take() {
+            _ if self.refused.is_some() => return None,
+            Some(old) => old.tries,
+            None if self.local_peer_id.is_some() => 0,
+            None => return None,
+        };
+        (tries < REJOIN_TRIES).then_some(Rejoin {
+            packet: self.joined_with.clone()?,
+            tries: tries + 1,
+            at: Some(now + f64::from(tries + 1) * 1.5),
+        })
+    }
+
+    pub fn rejoin_when_due(&mut self, now: f64) {
+        let Some(mut rejoin) = self.rejoin.take_if(|r| r.at.is_some_and(|at| now >= at)) else {
+            return;
+        };
+        self.connect_ws(rejoin.packet.clone());
+        if self.ws_handle.is_none() {
+            // A failure that is known at once sends no event.
+            rejoin.tries += 1;
+            rejoin.at = Some(now + 5.0);
+        } else {
+            rejoin.at = None;
+        }
+        self.rejoin = Some(rejoin).filter(|r| r.tries <= REJOIN_TRIES);
+    }
+
     pub fn disconnect_ws(&mut self) {
         if let Some(ws) = self.ws_handle.take() {
             ws.close();
         }
         self.ws_events = Arc::new(Mutex::new(VecDeque::new()));
         self.refused = None;
+        self.joined_with = None;
+        self.rejoin = None;
         self.ws_connected = false;
         self.last_sent_custom_vdf = None;
         self.last_sent_vdf_peer_count = 0;
@@ -740,6 +788,31 @@ pub fn launch_local_server_binary(game_dir: Option<&std::path::PathBuf>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_match_is_rejoined_but_not_forever_and_not_after_a_kick() {
+        let lost = || {
+            let mut net = ShellNetClient::new("http://127.0.0.1:1".to_string());
+            net.joined_with = Some("{}".to_string());
+            net.local_peer_id = Some(7);
+            net
+        };
+        let mut net = lost();
+        let mut tries = 0;
+        while let Some(next) = net.plan_rejoin(10.) {
+            assert!(next.at > Some(10.));
+            net.local_peer_id = None;
+            net.rejoin = Some(next);
+            tries += 1;
+        }
+        assert_eq!(tries, REJOIN_TRIES);
+        let mut kicked = lost();
+        kicked.refused = Some("kicked".to_string());
+        assert!(kicked.plan_rejoin(10.).is_none());
+        let mut never_in = lost();
+        never_in.local_peer_id = None;
+        assert!(never_in.plan_rejoin(10.).is_none());
+    }
 
     #[test]
     fn create_room_sends_one_content_type() {

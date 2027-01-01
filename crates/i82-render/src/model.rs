@@ -4630,7 +4630,7 @@ pub fn spawn_vehicle_with_cockpit_opt(
                 SpotLight {
                     color: Color::WHITE,
                     intensity: 0.0,
-                    range: 60.0,
+                    range: crate::headlight::BEAM_RANGE,
                     inner_angle: 25.0_f32.to_radians(),
                     outer_angle: 37.5_f32.to_radians(),
                     shadow_maps_enabled: false,
