@@ -8065,7 +8065,7 @@ fn wave122_foot_trout() {
     let red = &sim.mode_runtime.scores[1];
     assert_eq!((red.kills, red.saves), (1, 0));
     assert!(
-        matches!(&sim.events[..], [SimEvent::VehicleDestroyed {..}, SimEvent::FeedMessage(drop), SimEvent::FeedMessage(kill), ..] if drop.contains("dropped") && kill.contains("Red"))
+        matches!(&sim.events[..], [SimEvent::PedestrianShot {..}, SimEvent::VehicleDestroyed {..}, SimEvent::FeedMessage(drop), SimEvent::FeedMessage(kill), ..] if drop.contains("dropped") && kill.contains("Red"))
     );
     let flag = &sim.mode_runtime.trouts[1];
     assert_eq!(
@@ -11099,8 +11099,13 @@ fn wave136_melee_replacement() {
         }
         let mut cmd = PlayerCommand::default();
         if !automatic {
-            for _ in 0..400 {
+            for tick in 0..400 {
                 let events = sim.step(FIXED_DT, &cmd);
+                let died = events
+                    .iter()
+                    .any(|e| matches!(e, SimEvent::VehicleDestroyed { .. }));
+                // A death between ticks is delivered by the next one, and only once.
+                assert_eq!(died, on_foot && tick == 0);
                 assert!(
                     !events
                         .iter()

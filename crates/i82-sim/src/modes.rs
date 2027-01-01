@@ -1454,6 +1454,7 @@ impl ModeRuntime {
                         }
                         None => format!("{} held the hot potato too long!", victim.car.driver_name),
                     },
+                    on_foot: false,
                 });
                 for row in &mut self.scores {
                     if row.vehicle_id == cid {

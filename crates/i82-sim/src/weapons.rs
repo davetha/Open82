@@ -1374,12 +1374,23 @@ pub enum SimEvent {
         position: Vec3,
         #[serde(default = "default_hit_weapon_class")]
         weapon_class: WeaponClass,
+        /// Online the victim rolls the headshot, so the shooter must say so.
+        #[serde(default)]
+        from_handgun: bool,
     },
     VehicleDestroyed {
         target_id: u32,
         attacker_id: Option<u32>,
         position: Vec3,
         message: String,
+        /// The player died on foot. There is no wreck to blow up.
+        #[serde(default)]
+        on_foot: bool,
+    },
+    /// A .45 headshot. The car survives, so it leaves no wreck.
+    DriverKilled {
+        vehicle_id: u32,
+        attacker_id: u32,
     },
     VehicleCollision {
         a_id: u32,
@@ -1429,6 +1440,11 @@ pub enum SimEvent {
         /// Only the handgun's own ricochet handle overrides Miles distances.
         #[serde(default)]
         from_handgun: bool,
+    },
+    /// A round struck the player on foot.
+    PedestrianShot {
+        position: Vec3,
+        damage: f32,
     },
     PedestrianRammed {
         position: Vec3,
@@ -2942,6 +2958,7 @@ fn detonate(
                 damage: dmg,
                 position: v_splash.position,
                 weapon_class: class,
+                from_handgun: false,
             });
             if killed {
                 if !v_splash.spec.is_bunker() {
@@ -2952,6 +2969,7 @@ fn detonate(
                     attacker_id: Some(howner),
                     position: v_splash.position,
                     message: format!("{} was roasted by a proximity mine!", v_splash.driver_name),
+                    on_foot: false,
                 });
             }
         }
@@ -3033,6 +3051,9 @@ pub(crate) fn seeker_warnings(car: &mut VehicleState, levels: [u8; 2], events: &
     }
 }
 
+/// Wire name of a .45 hit. Older clients read an unknown name as a slug.
+pub const HANDGUN_SLUG: &str = "handgun";
+
 // Peer packets carry the authoritative damage amount, but the receiver
 // owns the victim's shields and the outgoing car's pending flag. A
 // rejected packet must not attach a status or report a successful hit.
@@ -3040,6 +3061,7 @@ pub(crate) fn remote_hit(
     veh: &mut VehicleState,
     owner: u32,
     class: WeaponClass,
+    from_handgun: bool,
     amount: f32,
     events: &mut Vec<SimEvent>,
 ) -> Option<(f32, bool)> {
@@ -3057,7 +3079,7 @@ pub(crate) fn remote_hit(
     } else {
         apply_status_at(
             class,
-            false,
+            from_handgun,
             veh,
             events,
             Some((owner, false)),
@@ -3183,6 +3205,7 @@ pub(crate) fn death_blast(
                     damage: dmg,
                     position: veh.position,
                     weapon_class: WeaponClass::Rocket,
+                    from_handgun: false,
                 });
                 if killed {
                     if !veh.spec.is_bunker() {
@@ -3196,6 +3219,7 @@ pub(crate) fn death_blast(
                             "{} was caught in a burning wreck blast!",
                             veh.driver_name
                         ),
+                        on_foot: false,
                     });
                 }
             }
@@ -3450,6 +3474,7 @@ pub(crate) fn apply_projectile_hit(
             damage,
             position: hit_pos,
             weapon_class: proj.class,
+            from_handgun: proj.from_handgun,
         });
         if killed {
             if !veh.spec.is_bunker() {
@@ -3460,6 +3485,7 @@ pub(crate) fn apply_projectile_hit(
                 attacker_id: Some(proj.owner_vehicle_id),
                 position: veh.position,
                 message: format!("{} roasted in a burning wreck!", veh.driver_name),
+                on_foot: false,
             });
         }
     };

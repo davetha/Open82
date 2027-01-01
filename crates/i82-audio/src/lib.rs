@@ -708,6 +708,7 @@ pub fn event_audio_cue_with_pos_opts_for(
         SimEvent::Explosion { position, .. } => {
             Some(("xplosion.wav".to_string(), 0.85, 0.28, Some(*position)))
         }
+        SimEvent::VehicleDestroyed { on_foot: true, .. } | SimEvent::DriverKilled { .. } => None,
         SimEvent::VehicleDestroyed { position, .. } => {
             Some(("cardeath.wav".to_string(), 0.90, 0.35, Some(*position)))
         }
@@ -802,6 +803,13 @@ pub fn event_audio_cue_with_pos_opts_for(
         SimEvent::BulletRicochet { position, .. } => Some((
             bullet_ricochet_wav().to_string(),
             0.42,
+            0.22,
+            Some(*position),
+        )),
+        // entaudio.def lists ricochet.wav for a shot pedestrian.
+        SimEvent::PedestrianShot { position, .. } => Some((
+            bullet_ricochet_wav().to_string(),
+            0.6,
             0.22,
             Some(*position),
         )),
@@ -2250,6 +2258,7 @@ mod tests {
     #[test]
     fn vehicle_hit_uses_metal_bullet_impact_wav() {
         let cue = event_audio_cue(&SimEvent::VehicleHit {
+            from_handgun: false,
             target_id: 1,
             attacker_id: 2,
             damage: 50.0,

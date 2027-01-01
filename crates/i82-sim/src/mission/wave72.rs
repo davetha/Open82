@@ -465,6 +465,7 @@ fn wave72_t17_team_swap() {
     // Keep the ally in radar range for the friendly selection probe.
     sim.events.clear();
     sim.events.push(SimEvent::VehicleHit {
+        from_handgun: false,
         target_id: id,
         attacker_id: sim.vehicles[ufo].id,
         damage: 1.,

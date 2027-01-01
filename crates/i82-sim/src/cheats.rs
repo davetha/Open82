@@ -39,6 +39,7 @@ impl SimSession {
                 attacker_id: attacker,
                 position: v.position,
                 message: format!("{} destroyed!", v.driver_name),
+                on_foot: false,
             });
             if allow_blast && !v.spec.is_bunker() {
                 weapons::death_blast(

@@ -1,6 +1,7 @@
 use super::{wave64::parked_session, wave78::wave103_roster, *};
 use crate::{
-    FIXED_DT, GameMode, PedAnimState, SimSession, WeaponClass, tests::load_test_session_mode,
+    FIXED_DT, GameMode, PedAnimState, PlayerCommand, SimSession, WeaponClass,
+    tests::load_test_session_mode,
 };
 
 fn arena() -> SimSession {
@@ -434,4 +435,165 @@ fn parse_vdf_for_test() -> i82_formats::ascii::VehicleDef {
     }
     text.push('}');
     crate::parse_vdf(&text).unwrap()
+}
+
+fn online_arena() -> SimSession {
+    let mut sim = arena();
+    sim.set_local_peer_id(Some(7));
+    sim.vehicles.truncate(1);
+    sim.vehicle_weapons.truncate(1);
+    sim.vehicle_specials.truncate(1);
+    sim
+}
+
+fn peer(sim: &mut SimSession, id: u32, pos: Vec3, destroyed: bool) {
+    sim.upsert_remote_vehicle(
+        id,
+        "Rival".into(),
+        0,
+        String::new(),
+        pos,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        destroyed,
+    );
+}
+
+fn deaths(events: &[SimEvent]) -> Vec<(u32, Option<u32>, bool)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SimEvent::VehicleDestroyed {
+                target_id,
+                attacker_id,
+                on_foot,
+                ..
+            } => Some((*target_id, *attacker_id, *on_foot)),
+            _ => None,
+        })
+        .collect()
+}
+
+// A death between ticks used to be cleared before the client could report it.
+#[test]
+fn wave243_remote_kill_reaches_the_client_once() {
+    let mut sim = online_arena();
+    let at = sim.vehicles[0].position + Vec3::X * 60.;
+    peer(&mut sim, 9, at, false);
+    sim.apply_remote_damage(9, 1e6, Some("rocket"));
+    let row = |sim: &SimSession, id| {
+        let r = sim.mode_runtime.scores.iter().find(|r| r.vehicle_id == id);
+        r.map(|r| (r.kills, r.deaths)).unwrap()
+    };
+    assert_eq!((row(&sim, 1), row(&sim, 9)), ((0, 1), (1, 0)));
+    let events = sim.step(FIXED_DT, &Default::default());
+    assert_eq!(deaths(&events), [(1, Some(9), false)]);
+    assert_eq!((row(&sim, 1), row(&sim, 9)), ((0, 1), (1, 0)));
+    assert!(deaths(&sim.step(FIXED_DT, &Default::default())).is_empty());
+}
+
+#[test]
+fn wave243_a_peer_wreck_is_shown_once() {
+    let mut sim = online_arena();
+    let at = sim.vehicles[0].position + Vec3::X * 60.;
+    peer(&mut sim, 9, at, false);
+    peer(&mut sim, 9, at, true);
+    peer(&mut sim, 9, at, true);
+    assert_eq!(
+        deaths(&sim.step(FIXED_DT, &Default::default())),
+        [(9, None, false)]
+    );
+    // A late pose from before the kill must not replay the blast.
+    peer(&mut sim, 9, at, false);
+    peer(&mut sim, 9, at, true);
+    assert!(deaths(&sim.step(FIXED_DT, &Default::default())).is_empty());
+}
+
+#[test]
+fn wave243_foot_death_leaves_no_wreck() {
+    let mut foot = parked_session();
+    foot.apply_cheat_code("NUKEME");
+    let events = foot.step(FIXED_DT, &Default::default());
+    assert_eq!(deaths(&events), [(1, Some(1), true)]);
+}
+
+#[test]
+fn wave243_online_headshot_rolls_on_the_victim() {
+    let killed = |class: &str| {
+        let mut sim = online_arena();
+        let at = sim.vehicles[0].position + Vec3::X * 60.;
+        peer(&mut sim, 9, at, false);
+        sim.vehicles[0].armor = 0.;
+        // A quarter chance at worst, so a dead driver is certain well before this.
+        for _ in 0..200 {
+            sim.vehicles[0].internal = 50.;
+            sim.apply_remote_damage(9, 1., Some(class));
+            let events = sim.step(FIXED_DT, &Default::default());
+            if events.iter().any(|e| {
+                matches!(
+                    e,
+                    SimEvent::DriverKilled {
+                        vehicle_id: 1,
+                        attacker_id: 9
+                    }
+                )
+            }) {
+                assert!(deaths(&events).is_empty());
+                let row = sim.mode_runtime.scores.iter().find(|r| r.vehicle_id == 9);
+                assert_eq!(row.unwrap().kills, 1);
+                return true;
+            }
+        }
+        false
+    };
+    assert!(killed(crate::weapons::HANDGUN_SLUG));
+    assert!(!killed("slug"));
+}
+
+#[test]
+fn wave243_foot_shot_dips_onto_a_low_car() {
+    let mut sim = arena();
+    sim.player_control = ControlMode::OnFoot;
+    sim.cheat_freeze_ai = true;
+    let car = sim.vehicles[1].position;
+    sim.pedestrian.health = sim.pedestrian.max_health;
+    sim.pedestrian.yaw = 0.;
+    let mut shoot = |x: f32| {
+        sim.projectiles.clear();
+        sim.pedestrian.position = car + Vec3::new(x, 0., -12.);
+        sim.pedestrian.handgun_cooldown = 0.;
+        let mut cmd = PlayerCommand::default();
+        cmd.pedestrian.fire_handgun = true;
+        let mut events = sim.step(FIXED_DT, &cmd);
+        let slope = sim.projectiles[0].velocity.y;
+        for _ in 0..20 {
+            events.extend(sim.step(FIXED_DT, &Default::default()));
+        }
+        let hit = events.iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::VehicleHit {
+                    target_id: 2,
+                    from_handgun: true,
+                    ..
+                }
+            )
+        });
+        (slope < 0., hit)
+    };
+    assert_eq!(shoot(0.), (true, true));
+    assert_eq!(shoot(8.), (false, false));
+}
+
+#[test]
+fn wave243_respawn_button_brings_a_wreck_back() {
+    let mut sim = online_arena();
+    sim.request_respawn();
+    sim.step(FIXED_DT, &Default::default());
+    assert!(!sim.awaiting_respawn());
+    sim.apply_cheat_code("NUKEME");
+    assert!(sim.awaiting_respawn());
+    sim.request_respawn();
+    sim.step(FIXED_DT, &Default::default());
+    assert!(sim.vehicles[0].regen.is_some() || !sim.awaiting_respawn());
 }

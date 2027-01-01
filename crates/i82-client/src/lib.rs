@@ -558,6 +558,10 @@ pub struct ActiveSim {
     pub pending_score_ticker: Option<String>,
     pub last_banner_text: String,
     pub prev_internal_damage: [f32; 4],
+    pub respawn_armed_until: f32,
+    pad_special_held: bool,
+    /// Seconds spent dead while waiting for the player to ask for a respawn.
+    dead_for: f32,
     pub prev_in_water: bool,
     pub prev_in_regen_area: bool,
     pub prev_player_ignition: Option<(u32, bool, f32)>,
@@ -3502,6 +3506,9 @@ pub fn spawn_playable_arena(
             pending_score_ticker: None,
             last_banner_text: String::new(),
             prev_internal_damage: [0.0; 4],
+            respawn_armed_until: 0.0,
+            pad_special_held: false,
+            dead_for: 0.0,
             prev_in_water: false,
             prev_in_regen_area: false,
             prev_player_ignition: init_player_ignition,
@@ -4348,8 +4355,20 @@ pub fn step_simulation_system(
     let act = |name: &str| queued_actions.iter().any(|a| a == name);
 
     let kb = sim_res.keybindings.clone();
-    if keys.just_pressed(KeyCode::KeyC) || act("cycle_camera") {
-        sim_res.cam_mode = sim_res.cam_mode.next();
+    let fly_key = keys.just_pressed(KeyCode::KeyC) && keys.any_pressed([KeyCode::AltLeft]);
+    if fly_key {
+        sim_res.cam_mode = if sim_res.cam_mode == CameraMode::FreeCam {
+            CameraMode::Chase
+        } else {
+            CameraMode::FreeCam
+        };
+    } else if keys.just_pressed(KeyCode::KeyC) || act("cycle_camera") {
+        sim_res.cam_mode = match (sim_res.session.player_control, sim_res.cam_mode) {
+            // On foot only these two views differ.
+            (ControlMode::OnFoot, CameraMode::Interior | CameraMode::Hood) => CameraMode::Chase,
+            (ControlMode::OnFoot, _) => CameraMode::Interior,
+            (_, mode) => mode.next(),
+        };
     }
     // Exact retail bindings.def (0x100c6750): rebindable Interior/Chase/Target/Cinematic views + F7 Hood
     if keys.just_pressed(kb.view_interior) {
@@ -4405,10 +4424,21 @@ pub fn step_simulation_system(
                 .session
                 .push_feed("Arena respawn is Melee-only (use ESC -> Restart Mission).".to_string());
         } else if sim_res.session.local_peer_id.is_some() {
-            // Online this would be a free repair. The original only has the cheat, which costs a kill.
-            sim_res
-                .session
-                .push_feed("Stuck? Type NUKEME to blow up your car.".to_string());
+            // Online a plain respawn would be a free repair, so this is the original's
+            // NUKEME code, which costs a kill. Ask twice: the phone button is easy to brush.
+            let now = sim_res.session.sim_time;
+            if sim_res.session.awaiting_respawn() {
+                sim_res.session.request_respawn();
+            } else if now < sim_res.respawn_armed_until {
+                sim_res.respawn_armed_until = 0.0;
+                sim_res.session.apply_cheat_code("NUKEME");
+                sim_res.session.request_respawn();
+            } else {
+                sim_res.respawn_armed_until = now + 3.0;
+                sim_res.session.push_feed(
+                    "Stuck? Press RESPAWN again to start over. It costs you a kill.".to_string(),
+                );
+            }
         } else if carrying_obj {
             sim_res
                 .session
@@ -4495,6 +4525,24 @@ pub fn step_simulation_system(
             .is_some_and(|pi| !sim_res.session.vehicles[pi].is_active()),
     };
 
+    // A thumb resting on the button must not spend a charge every few seconds.
+    let pad_special = sim_res.gamepad_input.is_some_and(|g| g.5);
+    let pad_special_pressed = pad_special && !sim_res.pad_special_held;
+    sim_res.pad_special_held = pad_special;
+    if sim_res.session.mission_runtime.is_none()
+        && !sim_res.session.mp_auto_respawn
+        && sim_res.session.awaiting_respawn()
+    {
+        let before = sim_res.dead_for;
+        sim_res.dead_for += time.delta_secs();
+        if before < 2.0 && sim_res.dead_for >= 2.0 {
+            sim_res
+                .session
+                .push_feed("Press FIRE to get back in the fight.".to_string());
+        }
+    } else {
+        sim_res.dead_for = 0.0;
+    }
     if player_inactive_or_pending || sim_res.session.player_control == ControlMode::OnFoot {
         sim_res.key_pedals = [0.0; 2];
     }
@@ -4541,7 +4589,7 @@ pub fn step_simulation_system(
                 cmd.vehicle.fire = fire_held;
                 cmd.vehicle.use_special =
                     keys.just_pressed(kb.use_special) || keys.just_pressed(KeyCode::AltRight);
-                if let Some((gt, gb, _gs, ghb, _gfire, gspec, _analog)) = sim_res.gamepad_input {
+                if let Some((gt, gb, _gs, ghb, _gfire, _gspec, _analog)) = sim_res.gamepad_input {
                     if gt > 0.05 {
                         cmd.vehicle.throttle = cmd.vehicle.throttle.max(gt.clamp(0.0, 1.0));
                     }
@@ -4549,16 +4597,24 @@ pub fn step_simulation_system(
                         cmd.vehicle.brake = cmd.vehicle.brake.max(gb.clamp(0.0, 1.0));
                     }
                     cmd.vehicle.handbrake |= ghb;
-                    cmd.vehicle.use_special |= gspec;
+                    cmd.vehicle.use_special |= pad_special_pressed;
                 }
-                cmd.vehicle.toggle_engine = keys.just_pressed(kb.start_engine);
+                // Touch and pad have no starter key, so their gas also cranks a stalled engine.
+                let pad_gas = sim_res.gamepad_input.is_some_and(|g| g.0 > 0.05);
+                let stalled = sim_res.session.player_vehicle_index().is_some_and(|i| {
+                    let v = &sim_res.session.vehicles[i];
+                    !v.engine_running && v.ignition_delay() <= 0.0
+                });
+                cmd.vehicle.toggle_engine =
+                    keys.just_pressed(kb.start_engine) || (pad_gas && stalled);
                 cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
                 cycled_wpn = cmd.cycle_weapon;
                 cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
                 cmd.toggle_group_weapons =
                     keys.just_pressed(kb.group_weapons) || act("group_weapons");
                 cmd.cycle_target_enemy = keys.just_pressed(kb.target_enemy) || act("target_enemy");
-                cmd.cycle_target_friendly = keys.just_pressed(kb.target_friendly);
+                cmd.cycle_target_friendly =
+                    keys.just_pressed(kb.target_friendly) || act("target_friendly");
                 cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
                 cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
                 cmd.target_view = sim_res.cam_mode == CameraMode::Target;
@@ -4622,13 +4678,15 @@ pub fn step_simulation_system(
                 cmd.pedestrian.sprint =
                     keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
                 cmd.pedestrian.jump = keys.just_pressed(KeyCode::Space);
-                cmd.pedestrian.roll_left =
-                    keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(kb.ped_roll_left);
-                cmd.pedestrian.roll_right =
-                    keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(kb.ped_roll_right);
+                cmd.pedestrian.roll_left = keys.just_pressed(KeyCode::KeyQ)
+                    || keys.just_pressed(kb.ped_roll_left)
+                    || act("roll_left");
+                cmd.pedestrian.roll_right = keys.just_pressed(KeyCode::KeyE)
+                    || keys.just_pressed(kb.ped_roll_right)
+                    || act("roll_right");
                 cmd.pedestrian.fire_handgun = ped_fire_held;
                 // Wave 44B: mirror analog gamepad / mobile touch controls cleanly when on foot
-                if let Some((gt, gb, gs, ghb, _gfire, gspec, _analog)) = sim_res.gamepad_input {
+                if let Some((gt, gb, gs, ghb, _gfire, _gspec, _analog)) = sim_res.gamepad_input {
                     if gt > 0.05 {
                         cmd.pedestrian.move_forward =
                             (cmd.pedestrian.move_forward + gt).clamp(-1.0, 1.0);
@@ -4641,7 +4699,7 @@ pub fn step_simulation_system(
                         cmd.pedestrian.turn_yaw -= gs.clamp(-1.0, 1.0) * 2.4;
                     }
                     cmd.pedestrian.sprint |= ghb;
-                    cmd.pedestrian.jump |= gspec;
+                    cmd.pedestrian.jump |= pad_special_pressed;
                 }
             }
         }
@@ -4758,6 +4816,8 @@ pub fn step_simulation_system(
                 ControlMode::InVehicle(id) => Some(id),
                 ControlMode::OnFoot => None,
             };
+            // On foot the player still shoots and scores under the parked car's id.
+            let own_vid = p_vid.or_else(|| sim_res.session.vehicles.first().map(|v| v.id));
             let sim_now = sim_res.session.sim_time;
             {
                 let mut rumble_strong: f32 = 0.0;
@@ -4772,7 +4832,7 @@ pub fn step_simulation_system(
                     match ev {
                         SimEvent::WeaponFired {
                             vehicle_id, class, ..
-                        } if Some(*vehicle_id) == p_vid => {
+                        } if Some(*vehicle_id) == own_vid => {
                             let (s, w, ms) = match class {
                                 WeaponClass::Cannon | WeaponClass::Mortar => (0.55, 0.35, 110),
                                 WeaponClass::Rocket
@@ -4804,6 +4864,19 @@ pub fn step_simulation_system(
                             rumble_strong = rumble_strong.max(mag);
                             rumble_weak = rumble_weak.max(mag * 0.8);
                             rumble_ms = rumble_ms.max(140);
+                        }
+                        SimEvent::PedestrianShot { damage, .. } => {
+                            let mag = (*damage / 600.0).clamp(0.35, 0.95);
+                            rumble_strong = rumble_strong.max(mag);
+                            rumble_weak = rumble_weak.max(mag * 0.8);
+                            rumble_ms = rumble_ms.max(140);
+                        }
+                        SimEvent::PedestrianRammed { position }
+                            if p_vid.is_none() && position.distance(player_pos) < 4.0 =>
+                        {
+                            rumble_strong = 1.0;
+                            rumble_weak = 0.85;
+                            rumble_ms = rumble_ms.max(300);
                         }
                         SimEvent::Explosion { position, radius } => {
                             let dist = position.distance(player_pos);
@@ -4846,7 +4919,9 @@ pub fn step_simulation_system(
                         position,
                         projectile_id,
                         ..
-                    } if Some(*vehicle_id) == p_vid || sim_res.session.is_host_bot(*vehicle_id) => {
+                    } if Some(*vehicle_id) == own_vid
+                        || sim_res.session.is_host_bot(*vehicle_id) =>
+                    {
                         if *class == WeaponClass::Laser
                             && !sim_res.laser_mp.allow_fire(*vehicle_id, sim_now)
                         {
@@ -4892,7 +4967,9 @@ pub fn step_simulation_system(
                         is_flare,
                         position,
                         velocity,
-                    } if Some(*vehicle_id) == p_vid || sim_res.session.is_host_bot(*vehicle_id) => {
+                    } if Some(*vehicle_id) == own_vid
+                        || sim_res.session.is_host_bot(*vehicle_id) =>
+                    {
                         let bot_json = if sim_res.session.is_host_bot(*vehicle_id) {
                             format!(",\"bot_id\":{vehicle_id}")
                         } else {
@@ -4915,7 +4992,7 @@ pub fn step_simulation_system(
                         position,
                         radius,
                         damage,
-                    } if Some(*owner_id) == p_vid || sim_res.session.is_host_bot(*owner_id) => {
+                    } if Some(*owner_id) == own_vid || sim_res.session.is_host_bot(*owner_id) => {
                         let kstr = match kind {
                             HazardKind::OilSlick => "oil",
                             HazardKind::FirePatch => "fire",
@@ -4936,8 +5013,9 @@ pub fn step_simulation_system(
                         attacker_id,
                         damage,
                         weapon_class,
+                        from_handgun,
                         ..
-                    } if (Some(*attacker_id) == p_vid
+                    } if (Some(*attacker_id) == own_vid
                         || sim_res.session.is_host_bot(*attacker_id))
                         && sim_res.session.remote_vehicle_ids.contains(target_id) =>
                     {
@@ -4961,15 +5039,20 @@ pub fn step_simulation_system(
                             "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"weapon_class\":\"{}\"{}}}",
                             target_id,
                             damage,
-                            weapon_class.slug(),
+                            if *from_handgun {
+                                i82_sim::weapons::HANDGUN_SLUG
+                            } else {
+                                weapon_class.slug()
+                            },
                             bot_json
                         ));
                     }
                     SimEvent::VehicleDestroyed {
                         target_id,
                         attacker_id,
+                        on_foot,
                         ..
-                    } if Some(*target_id) == p_vid => {
+                    } if Some(*target_id) == own_vid && (*on_foot || p_vid.is_some()) => {
                         let att_json = match attacker_id {
                             Some(aid) => {
                                 format!(
@@ -4980,6 +5063,15 @@ pub fn step_simulation_system(
                             None => String::new(),
                         };
                         queue_outbound_mp_json(format!("{{\"type\":\"killed\"{att_json}}}"));
+                    }
+                    SimEvent::DriverKilled {
+                        vehicle_id,
+                        attacker_id,
+                    } if Some(*vehicle_id) == own_vid => {
+                        queue_outbound_mp_json(format!(
+                            "{{\"type\":\"killed\",\"attacker_peer_id\":{}}}",
+                            sim_res.session.to_wire_vid(*attacker_id)
+                        ));
                     }
                     SimEvent::MissionResult { succeeded, quip } => {
                         push_mission_result(*succeeded, quip.clone());
@@ -5121,7 +5213,11 @@ pub fn step_simulation_system(
                         ));
                     }
                 }
-                SimEvent::VehicleDestroyed { position, .. } => {
+                SimEvent::VehicleDestroyed {
+                    position,
+                    on_foot: false,
+                    ..
+                } => {
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.9, 6.2));
@@ -5452,12 +5548,31 @@ pub fn step_simulation_system(
                     if local_handgun(*vehicle_id, sound) && sim_res.handgun.side.is_some() {
                         continue;
                     }
-                    let (shooter_rot, shooter_vel) = sim_res
-                        .session
-                        .vehicles
-                        .iter()
-                        .find(|v| v.id == *vehicle_id)
-                        .map(|v| (v.rotation, v.velocity))
+                    // Someone on foot faces their own way, not the parked car's.
+                    let session = &sim_res.session;
+                    let on_foot = if session.player_control == ControlMode::OnFoot
+                        && session
+                            .vehicles
+                            .first()
+                            .is_some_and(|v| v.id == *vehicle_id)
+                    {
+                        Some((session.pedestrian.yaw, session.pedestrian.velocity))
+                    } else {
+                        session
+                            .remote_pedestrians
+                            .iter()
+                            .find(|p| p.peer_id == *vehicle_id)
+                            .map(|p| (p.yaw, p.velocity))
+                    };
+                    let (shooter_rot, shooter_vel) = on_foot
+                        .map(|(yaw, velocity)| (Quat::from_rotation_y(yaw), velocity))
+                        .or_else(|| {
+                            session
+                                .vehicles
+                                .iter()
+                                .find(|v| v.id == *vehicle_id)
+                                .map(|v| (v.rotation, v.velocity))
+                        })
                         .unwrap_or((Quat::IDENTITY, Vec3::ZERO));
                     match class {
                         WeaponClass::Slug => {
@@ -13117,6 +13232,9 @@ mod wasm_entry {
         std::sync::atomic::AtomicBool::new(false);
     static WASM_ESCAPE_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    static WASM_TOUCH_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static WASM_CHAT_REQUEST: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static WASM_REFRESH_CATALOG_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     static WASM_LOAD_PROGRESS_PCT: std::sync::atomic::AtomicU32 =
@@ -13243,6 +13361,18 @@ mod wasm_entry {
         WASM_ESCAPE_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// What the phone controls should offer: 1 = a text box waits for letters,
+    /// 2 = on foot, 4 = in a multiplayer room.
+    #[wasm_bindgen]
+    pub fn touch_state() -> u32 {
+        WASM_TOUCH_STATE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[wasm_bindgen]
+    pub fn open_ingame_chat() {
+        WASM_CHAT_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[wasm_bindgen]
     pub fn refresh_shell_catalog() {
         WASM_REFRESH_CATALOG_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -13255,6 +13385,31 @@ mod wasm_entry {
         mut sim: Option<ResMut<ActiveSim>>,
     ) {
         if let Some(sh) = shell.as_deref_mut() {
+            let on_foot = sim
+                .as_deref()
+                .is_some_and(|s| s.session.player_control == ControlMode::OnFoot);
+            let online = sim
+                .as_deref()
+                .is_some_and(|s| s.session.local_peer_id.is_some());
+            if WASM_CHAT_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed)
+                && online
+                && !sh.open
+                && !sh.ingame_chat_open
+            {
+                sh.mp_chat_channel = 0;
+                sh.ingame_chat_open = true;
+                sh.chat_input.clear();
+                sh.dirty = true;
+            }
+            let typing = if sh.open {
+                sh.focused_field.is_some()
+            } else {
+                sh.ingame_chat_open
+            };
+            WASM_TOUCH_STATE.store(
+                u32::from(typing) | u32::from(on_foot) << 1 | u32::from(online) << 2,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if WASM_OPEN_MENU_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 sh.open = true;
                 sh.screen = super::shell::state::ShellScreen::Main;

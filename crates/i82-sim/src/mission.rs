@@ -1051,6 +1051,7 @@ impl MissionRuntime {
             attacker_id: None,
             position: gun.position,
             message: format!("{name} destroyed!"),
+            on_foot: false,
         });
     }
 
@@ -1096,6 +1097,7 @@ impl MissionRuntime {
                 damage,
                 position,
                 weapon_class: shot.class,
+                from_handgun: shot.from_handgun,
             });
             if gun.shooter.apply_actor_damage(damage, shot.id as u32) {
                 gun.retire(world);
@@ -1105,6 +1107,7 @@ impl MissionRuntime {
                     attacker_id: Some(shot.owner_vehicle_id),
                     position: gun.position,
                     message: format!("{name} destroyed!"),
+                    on_foot: false,
                 });
             }
         }
