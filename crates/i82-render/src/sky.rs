@@ -592,8 +592,8 @@ pub fn build_retail_reflection_env_map(
     }
     let polar_dome = !clean.to_ascii_lowercase().ends_with(".tga");
     let mean = average_opaque(&decoded.rgba8).unwrap_or(Vec3::splat(0.25));
-    // Near-black diffuse cubemap preserves retail diffuse brightness on matte terrain & buildings.
-    let diffuse_map = images.add(cube_level(4, |_| Vec3::splat(0.012)));
+    // Any light here would lie like a veil over everything that has no shine.
+    let diffuse_map = images.add(cube_level(4, |_| Vec3::ZERO));
     let spec_size: u32 = 32;
     let spec_mips: u32 = spec_size.trailing_zeros();
     let sample_dir = |d: Vec3| sample_retail_reflection_map(&decoded, polar_dome, d);

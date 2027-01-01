@@ -3887,14 +3887,15 @@ fn spawn_sbx_animated_rig_inner(
                     (true, true) => 0.20,
                     (true, false) => 0.34,
                     (false, true) => prop_roughness(mat),
-                    (false, false) => 0.78,
+                    // Classic: only the materials with the flag shine.
+                    (false, false) => 1.0,
                 },
                 metallic: match (is_env_gloss, enhanced) {
                     (true, true) => 0.42,
                     (true, false) => 0.22,
-                    (false, true) => 0.0,
-                    (false, false) => 0.05,
+                    (false, _) => 0.0,
                 },
+                reflectance: if is_env_gloss || enhanced { 0.5 } else { 0.0 },
                 unlit: is_self_lit,
                 alpha_mode,
                 double_sided,
@@ -3953,9 +3954,14 @@ fn spawn_sbx_animated_rig_inner(
                 perceptual_roughness: if textures.enhanced_lighting {
                     0.64
                 } else {
-                    0.72
+                    1.0
                 },
-                metallic: 0.05,
+                metallic: if textures.enhanced_lighting {
+                    0.05
+                } else {
+                    0.0
+                },
+                reflectance: if textures.enhanced_lighting { 0.5 } else { 0.0 },
                 alpha_mode,
                 double_sided: (mat.flags & MAT_FLAG_TWO_SIDED) != 0,
                 ..default()

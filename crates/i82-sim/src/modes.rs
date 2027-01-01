@@ -453,6 +453,10 @@ impl<'a> Roster<'a> {
     }
 }
 
+/// How high a person carries a trout or potato: one metre over the eye point (0x1004a1ee) and
+/// another for a person (0x1009c2a0..c2ce). The figures have their H_POV at 1.55 m.
+pub(crate) const FOOT_MOUNT: f32 = 3.55;
+
 impl Actor<'_> {
     fn active(self) -> bool {
         self.foot.is_some() || (self.car.occupied && self.car.is_active())
@@ -467,11 +471,9 @@ impl Actor<'_> {
     }
 
     fn mount(self) -> Vec3 {
-        // PEDO adds another metre after the common H_POV attachment
-        // (0x1009c2a0..c2ce). Approximate the missing pedestrian socket.
         self.foot.map_or_else(
             || self.car.objective_position(),
-            |p| p.position + Vec3::Y * 2.,
+            |p| p.position + Vec3::Y * FOOT_MOUNT,
         )
     }
 

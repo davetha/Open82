@@ -8061,7 +8061,7 @@ fn wave122_foot_trout() {
     assert!(sim.force_exit_to_pedestrian());
     assert_eq!(
         sim.mode_runtime.trouts[1].position,
-        sim.pedestrian.position + Vec3::Y * 2.
+        sim.pedestrian.position + Vec3::Y * 3.55
     );
     sim.pedestrian.position = home.with_y(0.);
     sim.step(FIXED_DT, &Default::default());
@@ -8075,7 +8075,7 @@ fn wave122_foot_trout() {
     sim.pedestrian.position = enemy.with_y(0.);
     sim.step(FIXED_DT, &Default::default());
     assert_eq!(sim.mode_runtime.trouts[1].carrier_vehicle_id, Some(1));
-    let mount = sim.pedestrian.position + Vec3::Y * 2.;
+    let mount = sim.pedestrian.position + Vec3::Y * 3.55;
     sim.events.clear();
     sim.apply_remote_damage(2, 100000., None);
     let red = &sim.mode_runtime.scores[1];
@@ -8221,7 +8221,7 @@ fn wave122_potato_boarding() {
     assert_eq!(potato.carrier_vehicle_id, Some(2));
     assert_eq!(
         potato.position,
-        sim.remote_pedestrians[0].position + Vec3::Y * 2.
+        sim.remote_pedestrians[0].position + Vec3::Y * 3.55
     );
     assert_eq!(sim.mode_runtime.scores[1].carries, 1);
     println!(

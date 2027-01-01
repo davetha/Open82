@@ -924,7 +924,14 @@ fn import_paint(
     let car = shell.current_vehicle(catalog).vdf;
     shell.status_message = Some(
         match paint::import(file, bytes, car.get(..3).unwrap_or("car")) {
-            Ok((name, tga)) => {
+            Ok((mut name, tga)) => {
+                let mut stock = catalog.garage.vehicles.iter().flat_map(|v| &v.paints);
+                let taken =
+                    stock.any(|p| p.eq_ignore_ascii_case(&name)) || vfs.provider.exists(&name);
+                if taken && !catalog.is_own_paint(&name) {
+                    // The game's own paint of that name stays what it is.
+                    name.insert_str(3, "my");
+                }
                 let kept = paint::keep(&name, &tga, shell.game_dir.as_ref());
                 vfs.overlay.insert(name.clone(), tga);
                 net.paints.forget(&name);
@@ -2496,7 +2503,7 @@ fn shell_button_system(
                     }
                 }
                 // The match takes the car when it starts; driving now would leave the others waiting.
-                if net.ws_connected && !shell.has_launched_game {
+                if net.ws_connected && (!shell.has_launched_game || shell.game_over()) {
                     shell.screen = ShellScreen::Multiplayer;
                     shell.status_message =
                         Some("Your car is ready. The match starts from this room.".to_string());

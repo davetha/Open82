@@ -4180,7 +4180,7 @@ impl SimSession {
             self.mode_runtime.change_body(
                 self.vehicles[idx].id,
                 self.vehicles[0].id,
-                self.pedestrian.position + Vec3::Y * 2.,
+                self.pedestrian.position + Vec3::Y * crate::modes::FOOT_MOUNT,
             );
         }
         self.mode_runtime.sync_ambient_rows(&self.vehicles);

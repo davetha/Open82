@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use i82_formats::image_fmt::{decode_texture_by_ext, decode_tga};
 use i82_vfs::{MemoryOverlayProvider, VfsProvider, sha256_hex};
@@ -19,7 +20,12 @@ const HASH_LEN: usize = 16;
 #[cfg(target_arch = "wasm32")]
 const STORE_PREFIX: &str = "open82_paint_";
 
-type Arrived = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+/// Seconds until a failed transfer is tried again, and how often that happens.
+const RETRY_SECS: u64 = 5;
+const MAX_TRIES: u32 = 6;
+
+/// A finished transfer: the name, and the picture if this was a download that worked.
+type Arrived = Arc<Mutex<Vec<(String, Option<Vec<u8>>)>>>;
 
 #[derive(Default)]
 pub struct PaintShare {
@@ -28,6 +34,8 @@ pub struct PaintShare {
     /// Files of this room that were sent or asked for.
     done: HashSet<String>,
     arrived: Arrived,
+    /// How often each transfer failed, and when the last time was.
+    failed: HashMap<String, (u32, Instant)>,
 }
 
 /// `lit_0123456789abcdef.tga`
@@ -59,6 +67,7 @@ impl PaintShare {
     /// A new room knows none of our files.
     pub fn enter_room(&mut self) {
         self.done.clear();
+        self.failed.clear();
         self.arrived.lock().expect("paints").clear();
     }
 
@@ -117,11 +126,16 @@ impl PaintShare {
             ("Content-Type", "application/octet-stream"),
             ("x-i82-mod-token", token),
         ]);
-        let paint = paint.to_string();
-        ehttp::fetch(req, move |res| match res {
-            Ok(r) if r.ok => info!("Other players can now see {paint}"),
-            Ok(r) => warn!("{paint} could not be sent: HTTP {}", r.status),
-            Err(err) => warn!("{paint} could not be sent: {err}"),
+        let (paint, shared, arrived) =
+            (paint.to_string(), shared.to_string(), self.arrived.clone());
+        ehttp::fetch(req, move |res| {
+            let why = match res {
+                Ok(r) if r.ok => return info!("Other players can now see {paint}"),
+                Ok(r) => format!("HTTP {}", r.status),
+                Err(err) => err,
+            };
+            warn!("{paint} could not be sent: {why}");
+            arrived.lock().expect("paints").push((shared, None));
         });
     }
 
@@ -131,23 +145,40 @@ impl PaintShare {
             return;
         }
         let (arrived, name) = (self.arrived.clone(), name.to_string());
-        ehttp::fetch(
-            ehttp::Request::get(format!("{url}/{name}")),
-            move |res| match res {
-                Ok(r) if r.ok => arrived.lock().expect("paints").push((name, r.bytes)),
-                Ok(r) => warn!("Paint {name} of another player: HTTP {}", r.status),
-                Err(err) => warn!("Paint {name} of another player: {err}"),
-            },
-        );
+        ehttp::fetch(ehttp::Request::get(format!("{url}/{name}")), move |res| {
+            let bytes = match res {
+                Ok(r) if r.ok => Some(r.bytes),
+                Ok(r) => {
+                    warn!("Paint {name} of another player: HTTP {}", r.status);
+                    None
+                }
+                Err(err) => {
+                    warn!("Paint {name} of another player: {err}");
+                    None
+                }
+            };
+            arrived.lock().expect("paints").push((name, bytes));
+        });
     }
 
     /// Cars that wait for these pictures put them on by themselves.
     pub fn take_arrived(&mut self, overlay: &MemoryOverlayProvider) {
         for (name, bytes) in self.arrived.lock().expect("paints").drain(..) {
-            if is_paint(&bytes) && name[4..].starts_with(&hash_of(&bytes)) {
-                overlay.insert(name, bytes);
-            } else {
-                warn!("Paint {name} of another player is damaged");
+            match bytes {
+                Some(bytes) if is_paint(&bytes) && name[4..].starts_with(&hash_of(&bytes)) => {
+                    overlay.insert(name, bytes);
+                    continue;
+                }
+                Some(_) => warn!("Paint {name} of another player is damaged"),
+                None => {}
+            }
+            let (tries, at) = self.failed.entry(name).or_insert((0, Instant::now()));
+            (*tries, *at) = (*tries + 1, Instant::now());
+        }
+        for (name, (tries, at)) in &mut self.failed {
+            if *tries < MAX_TRIES && at.elapsed().as_secs() >= RETRY_SECS {
+                *at = Instant::now();
+                self.done.remove(name);
             }
         }
     }
@@ -295,10 +326,25 @@ mod tests {
         let other = MemoryOverlayProvider::new();
         let mut broken = tga.clone();
         broken[500] ^= 1;
-        share.arrived.lock().unwrap().push((name.clone(), broken));
+        share
+            .arrived
+            .lock()
+            .unwrap()
+            .push((name.clone(), Some(broken)));
         share.take_arrived(&other);
         assert!(!other.exists(&name));
-        share.arrived.lock().unwrap().push((name.clone(), tga));
+        // It is asked for again after a while.
+        share.done.insert(name.clone());
+        share.take_arrived(&other);
+        assert!(share.done.contains(&name));
+        share.failed.get_mut(&name).unwrap().1 -= std::time::Duration::from_secs(RETRY_SECS);
+        share.take_arrived(&other);
+        assert!(!share.done.contains(&name));
+        share
+            .arrived
+            .lock()
+            .unwrap()
+            .push((name.clone(), Some(tga)));
         share.take_arrived(&other);
         assert!(other.exists(&name));
     }

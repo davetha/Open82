@@ -2020,7 +2020,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 height: Val::Percent(89.47),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::FlexStart,
-                overflow: Overflow::clip(),
+                // A long list goes on below the panel, as in the original (0x1014d390).
                 ..default()
             },
         ))
