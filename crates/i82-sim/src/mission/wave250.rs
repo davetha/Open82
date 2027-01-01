@@ -280,10 +280,12 @@ fn a_bot_climbs_out_of_an_overturned_car_and_counts_as_a_kill_on_foot() {
     }
     assert!(!sim.bots_on_foot.iter().any(|b| b.alive()));
     assert_eq!(kills(&sim, me), before + 1);
-    for _ in 0..800 {
+    // Look at it when it comes back: after that it drives on.
+    let back = (0..800).any(|_| {
         sim.step(FIXED_DT, &PlayerCommand::default());
-    }
-    assert!(sim.vehicles[vi].occupied && sim.vehicles[vi].up().y > 0.5);
+        sim.vehicles[vi].occupied
+    });
+    assert!(back && sim.vehicles[vi].engine_running && sim.vehicles[vi].up().y > 0.5);
     assert!(sim.bots_on_foot.is_empty() && sim.remote_pedestrians.is_empty());
 }
 

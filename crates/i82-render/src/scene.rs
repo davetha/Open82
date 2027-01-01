@@ -12,7 +12,7 @@ use i82_vfs::VfsProvider;
 
 use crate::model::{
     ModelLod, StaticSbxPrototypeCache, resolve_sbx_bytes, safe_transform_from_mat4,
-    sbx_has_moving_animation, spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop, spawn_sbx_model,
+    sbx_has_moving_animation, spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop,
     spawn_sbx_switch_prop, spawn_static_sbx_cached, spawn_vehicle,
 };
 use crate::realism::AerialHaze;

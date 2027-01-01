@@ -12,6 +12,8 @@ type DecodedSpriteQueue = Arc<Mutex<VecDeque<(String, u32, u32, Vec<u8>)>>>;
 #[derive(Resource)]
 pub struct ShellArtCache {
     pub handles: HashMap<String, Handle<Image>>,
+    /// A number for the pixels of each loaded picture, to tell copies apart.
+    pixels: HashMap<String, u64>,
     in_flight_http: HashSet<String>,
     retry_counts: HashMap<String, u8>,
     pending_decoded: DecodedSpriteQueue,
@@ -24,6 +26,7 @@ impl ShellArtCache {
     pub fn new(base_url: String) -> Self {
         Self {
             handles: HashMap::new(),
+            pixels: HashMap::new(),
             in_flight_http: HashSet::new(),
             retry_counts: HashMap::new(),
             pending_decoded: Arc::new(Mutex::new(VecDeque::new())),
@@ -35,6 +38,10 @@ impl ShellArtCache {
 
     pub fn get(&self, name: &str) -> Option<Handle<Image>> {
         self.handles.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    pub fn pixels(&self, name: &str) -> Option<u64> {
+        self.pixels.get(&name.trim().to_ascii_lowercase()).copied()
     }
 
     pub fn ensure(
@@ -61,6 +68,7 @@ impl ShellArtCache {
                     }
                 }
             }
+            self.pixels.insert(key.clone(), pixel_number(&dec.rgba8));
             let h = insert_rgba_image(images, dec.width, dec.height, dec.rgba8);
             self.handles.insert(key, h.clone());
             return Some(h);
@@ -187,12 +195,20 @@ impl ShellArtCache {
         for (key, w, h, rgba) in items {
             self.in_flight_http.remove(&key);
             self.retry_counts.remove(&key);
+            self.pixels.insert(key.clone(), pixel_number(&rgba));
             let handle = insert_rgba_image(images, w, h, rgba);
             self.handles.insert(key, handle);
         }
         self.loaded_any_new = true;
         true
     }
+}
+
+fn pixel_number(rgba8: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    rgba8.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn insert_rgba_image(

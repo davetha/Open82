@@ -2838,10 +2838,10 @@ fn render_multiplayer_screen(
         commands.spawn((
             ChildOf(local_row),
             Text::new(format!(
-                "{local_role}{} (YOU) | {} | T{} | {}ms",
+                "{local_role}{} (YOU) | {} | {} | {}ms",
                 shell.player_name,
                 catalog.car_name(&shell.garage.vehicle_vdf),
-                net.local_team,
+                crate::shell::team_color_name(net.local_team as i32),
                 net.last_rtt_ms
             )),
             TextFont {
@@ -2897,10 +2897,10 @@ fn render_multiplayer_screen(
             commands.spawn((
                 ChildOf(prow),
                 Text::new(format!(
-                    "{role}{} | {} | T{} | {}{}",
+                    "{role}{} | {} | {} | {}{}",
                     peer.name,
                     catalog.car_name_or_chassis(&peer.vehicle, peer.chassis.as_deref()),
-                    peer.team,
+                    crate::shell::team_color_name(peer.team as i32),
                     if peer.ready { "READY" } else { "WAIT" },
                     // Others report theirs only once they drive.
                     if peer.ping_ms > 0 {
@@ -2984,7 +2984,10 @@ fn render_multiplayer_screen(
         spawn_small_btn(
             commands,
             btns,
-            &format!("Team {}", net.local_team),
+            &format!(
+                "Team {}",
+                crate::shell::team_color_name(net.local_team as i32)
+            ),
             ShellAction::MpCycleTeam,
             C_AMBER,
             chrome,
@@ -3092,8 +3095,8 @@ fn render_multiplayer_screen(
                 ))
                 .id();
             for (lbl, pct) in [
-                ("ROOM NAME", 44.0),
-                ("ARENA", 14.0),
+                ("ROOM NAME", 37.0),
+                ("ARENA", 21.0),
                 ("MODE", 18.0),
                 ("PLAYERS", 12.0),
                 ("ACTION", 12.0),
@@ -3153,7 +3156,7 @@ fn render_multiplayer_screen(
                     .spawn((
                         ChildOf(row),
                         Node {
-                            width: Val::Percent(44.0),
+                            width: Val::Percent(37.0),
                             flex_direction: FlexDirection::Column,
                             row_gap: Val::Px(1.0),
                             overflow: Overflow::clip(),
@@ -3190,7 +3193,7 @@ fn render_multiplayer_screen(
                     },
                     TextColor(C_AMBER),
                     Node {
-                        width: Val::Percent(14.0),
+                        width: Val::Percent(21.0),
                         ..default()
                     },
                 ));
@@ -4842,6 +4845,23 @@ fn render_repaint_screen(
         .paint
         .as_deref()
         .unwrap_or("Stock Factory Paint");
+    // Most files of the disc's paint folder are copies of the stock paints.
+    let mut seen = std::collections::HashMap::new();
+    let entries: Vec<(&str, &str)> = car
+        .paints
+        .iter()
+        .map(|p| (p.as_str(), "STOCK"))
+        .chain(
+            car.custom_paints
+                .iter()
+                .map(|p| (p.as_str(), "PAINT FOLDER")),
+        )
+        .filter(|(paint, _)| {
+            art.ensure(paint, vfs, images);
+            art.pixels(paint)
+                .is_none_or(|pixels| *seen.entry(pixels).or_insert(*paint) == *paint)
+        })
+        .collect();
     commands.spawn((
         ChildOf(parent),
         BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
@@ -4858,12 +4878,7 @@ fn render_repaint_screen(
         },
         children![
             (
-                Text::new(format!(
-                    "{}  -  {} Stock + {} Retail Paint/ Skins",
-                    car.name,
-                    car.paints.len(),
-                    car.custom_paints.len()
-                )),
+                Text::new(format!("{}  -  {} paints", car.name, entries.len())),
                 TextFont {
                     font_size: FontSize::Px(12.0),
                     ..default()
@@ -4894,14 +4909,7 @@ fn render_repaint_screen(
             },
         ))
         .id();
-    let entries: Vec<(&str, &str)> = car
-        .paints
-        .iter()
-        .map(|p| (p.as_str(), "STOCK"))
-        .chain(car.custom_paints.iter().map(|p| (p.as_str(), "PAINT/")))
-        .take(12)
-        .collect();
-    for (paint, kind) in entries {
+    for (i, (paint, kind)) in entries.into_iter().enumerate() {
         let is_active = shell.garage.paint.as_deref() == Some(paint);
         let normal_bg = if is_active {
             Color::srgba(0.05, 0.20, 0.10, 0.94)
@@ -4975,7 +4983,7 @@ fn render_repaint_screen(
             .id();
         commands.spawn((
             ChildOf(meta),
-            Text::new(paint.to_string()),
+            Text::new(format!("Paint {}", i + 1)),
             TextFont {
                 font_size: FontSize::Px(12.0),
                 ..default()
@@ -5909,6 +5917,12 @@ fn render_mobile_shell(
             ..default()
         },
         TextColor(C_AMBER),
+        // A long title takes two lines, so that the buttons beside it stay in one row.
+        Node {
+            flex_grow: 1.0,
+            flex_basis: Val::Px(150.0),
+            ..default()
+        },
     ));
     if shell.screen != ShellScreen::Main {
         spawn_mobile_chip_btn(
@@ -7200,7 +7214,8 @@ fn render_match_result_screen(
                 GridTrack::flex(2.0),
                 GridTrack::flex(3.0),
             ];
-            tracks.extend(vec![GridTrack::flex(1.0); stats]);
+            // Never narrower than its title: on a phone KILLS ran into DEATHS.
+            tracks.extend(vec![GridTrack::auto(); stats]);
             let table = commands
                 .spawn((
                     ChildOf(card),
@@ -7233,7 +7248,9 @@ fn render_match_result_screen(
                     cell(title.to_string(), C_MINT);
                 }
             }
-            for (rank, row) in rows.iter().take(8).enumerate() {
+            for row in rows.iter().take(8) {
+                // Equal scores share a place.
+                let rank = rows.iter().position(|r| r.ties_with(row)).unwrap_or(0);
                 let color = if rank == 0 { C_AMBER } else { C_PHOSPHOR };
                 cell((rank + 1).to_string(), color);
                 cell(row.player_name.clone(), color);

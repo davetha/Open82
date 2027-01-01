@@ -2384,6 +2384,42 @@ impl SimWorld {
 
     // Door clearance uses a finite, two-sided segment, including the
     // part beyond H_PED. A raised ray can pass over a low obstacle.
+    /// [`Self::exit_ray_blocked`] for a short ray, looking only at the colliders around it.
+    pub(crate) fn near_ray_blocked(&self, from: Vec3, to: Vec3) -> bool {
+        let (lo, hi) = (from.min(to), from.max(to));
+        let delta = to - from;
+        let solid = |b: &SolidBoxCollider| {
+            box_interval(
+                b.inv_rotation * (from - b.center),
+                b.inv_rotation * delta,
+                b.half_extents,
+            )
+            .is_some_and(|(a, z)| a <= 1. && z >= 0.)
+        };
+        self.boxes_in_aabb(lo.x, hi.x, lo.z, hi.z).any(solid)
+            || self
+                .meshes_in_aabb(lo.x, hi.x, lo.z, hi.z)
+                .filter(|m| m.active && hi.y >= m.min_y && lo.y <= m.max_y)
+                .flat_map(|m| m.wall_tris.iter().chain(&m.floor_tris))
+                .filter(|t| {
+                    hi.x >= t.min_x
+                        && lo.x <= t.max_x
+                        && hi.z >= t.min_z
+                        && lo.z <= t.max_z
+                        && hi.y >= t.min_y
+                        && lo.y <= t.max_y
+                })
+                .any(|tri| {
+                    let denom = delta.dot(tri.normal);
+                    let t = (tri.a - from).dot(tri.normal) / denom;
+                    denom.abs() > 1e-6 && (0. ..=1.).contains(&t) && {
+                        let p = from + delta * t;
+                        let on = closest_point_on_triangle(p, tri.a, tri.b, tri.c);
+                        p.distance_squared(on) < 1e-6
+                    }
+                })
+    }
+
     pub(crate) fn exit_ray_blocked(&self, from: Vec3, to: Vec3) -> bool {
         self.solid_ray_fraction(from, to).is_some()
     }

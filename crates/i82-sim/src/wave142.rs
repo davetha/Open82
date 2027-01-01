@@ -302,3 +302,89 @@ fn wave272_plants_stand_on_open_ground() {
         assert!(!kinds.contains_key(&1) && plants > 100, "{level} {kinds:?}");
     }
 }
+
+fn play(level: &str, mode: GameMode, seconds: u32) -> Option<SimSession> {
+    let mut sim = load_test_session_mode(level, mode, true)?;
+    for _ in 0..seconds * 80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    Some(sim)
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave273_drivers_find_home_without_a_nav_mesh() {
+    std::thread::scope(|s| {
+        for level in ["m02", "m10", "m13"] {
+            s.spawn(move || {
+                let Some(sim) = play(level, GameMode::CaptureTheTrout, 240) else {
+                    return;
+                };
+                let scores = sim.mode_runtime.team_scores;
+                assert!(scores.iter().sum::<i32>() > 0, "{level} {scores:?}");
+            });
+        }
+        for (level, seconds) in [("m10", 200), ("m11", 130), ("m13", 200)] {
+            s.spawn(move || {
+                let Some(sim) = play(level, GameMode::Race, seconds) else {
+                    return;
+                };
+                let rows = sim.mode_runtime.scores.iter();
+                let on = rows.filter(|r| r.laps > 0 || r.next_checkpoint > 0).count();
+                assert!(on >= 2, "{level}: {on} drivers passed a gate");
+            });
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave273_a_driver_without_a_car_comes_back_with_a_running_engine() {
+    let Some(mut sim) = play("m02", GameMode::KillFest, 1) else {
+        return;
+    };
+    let car = sim
+        .vehicles
+        .iter_mut()
+        .find(|v| !v.is_player && v.occupied)
+        .unwrap();
+    let id = car.id;
+    (car.occupied, car.driver_lost, car.engine_running) = (false, true, false);
+    for _ in 0..20 * 80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let car = sim.vehicles.iter().find(|v| v.id == id).unwrap();
+        if car.occupied {
+            assert!(car.engine_running);
+            return;
+        }
+    }
+    panic!("the driver never came back");
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave273_the_potato_target_attacks_where_no_pad_is() {
+    let Some(mut sim) = play("m08", GameMode::HotPotato, 1) else {
+        return;
+    };
+    sim.world.regen_pads.clear();
+    let ids: Vec<u32> = sim
+        .vehicles
+        .iter()
+        .filter(|v| v.occupied)
+        .map(|v| v.id)
+        .collect();
+    let potato = sim.mode_runtime.potato.as_mut().unwrap();
+    potato.carrier_vehicle_id = Some(ids[0]);
+    let holder = sim.vehicles.iter().find(|v| v.id == ids[0]).unwrap();
+    let potato = sim.mode_runtime.potato.as_ref().unwrap();
+    let target = potato.recipient(holder, &sim.vehicles).unwrap();
+    let (goal, fire) =
+        crate::modes::bot_goal(target, &sim.vehicles, &sim.mode_runtime, &sim.world, false);
+    assert!(
+        fire && sim
+            .vehicles
+            .iter()
+            .any(|v| v.id != target.id && Some(v.position) == goal)
+    );
+}

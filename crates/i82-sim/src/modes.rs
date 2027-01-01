@@ -2010,12 +2010,13 @@ pub(super) fn bot_goal(
                         .is_some_and(|v| v.id == bot.id)
                     {
                         // Only the holder's target runs, to the nearest pad (mpotat.slc PC 3497).
-                        goal = nearest_pad(bot.position, world)
-                            .map(|pad| crate::ai::evade_goal(bot, pad, carrier))
-                            .or_else(|| {
-                                let away = (bot.position - carrier.position).normalize_or(Vec3::Z);
-                                Some(bot.position + away * 70.0)
-                            });
+                        // Without one (m08) it attacks like the others (PC 3631).
+                        if let Some(pad) = nearest_pad(bot.position, world) {
+                            goal = Some(crate::ai::evade_goal(bot, pad, carrier));
+                        } else {
+                            goal = nearest_enemy.map(|v| v.position);
+                            allow_fire_at_goal = true;
+                        }
                     } else {
                         goal = nearest_enemy.map(|v| v.position);
                         allow_fire_at_goal = true;

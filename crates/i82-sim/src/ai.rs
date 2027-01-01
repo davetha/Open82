@@ -480,6 +480,31 @@ fn refresh_road_path(bot: &mut VehicleState, goal: Vec3, world: &SimWorld, dt: f
     drop_reached(bot);
 }
 
+/// On an arena without a nav mesh: the worked-out way to a base or a race gate. False while
+/// there is none, so that the road search leads for now.
+pub(super) fn follow_way(
+    bot: &mut VehicleState,
+    goal: Vec3,
+    routes: &mut crate::routes::Routes,
+    world: &SimWorld,
+    dt: f32,
+) -> bool {
+    if bot.bot_reverse_timer > 0. {
+        bot.bot_path.clear();
+        return true;
+    }
+    bot.bot_path_timer -= dt;
+    if bot.bot_path_timer <= 0. || bot.bot_path.last() != Some(&goal) {
+        let Some(way) = routes.way(world, bot.position, goal) else {
+            return false;
+        };
+        bot.bot_path = way;
+        bot.bot_path_timer = 0.5;
+    }
+    drop_reached(bot);
+    true
+}
+
 fn drop_reached(bot: &mut VehicleState) {
     let reached = bot
         .bot_path
@@ -542,13 +567,18 @@ pub(super) fn race(
     bot: &mut VehicleState,
     goal: Vec3,
     nav: Option<&i82_formats::aim::AimNavMesh>,
+    on_way: bool,
     world: &SimWorld,
     skill: AiSkill,
     now: f32,
     dt: f32,
 ) -> VehicleInput {
-    bot.bot_path_timer -= dt;
-    if let (Some(nav), Some(whole)) = (nav, &world.nav_mesh) {
+    if !on_way {
+        bot.bot_path_timer -= dt;
+    }
+    if on_way {
+        // The path is set.
+    } else if let (Some(nav), Some(whole)) = (nav, &world.nav_mesh) {
         if bot.bot_reverse_timer <= 0. && bot.bot_path_timer <= 0. {
             let (from, to) = (bot.position.to_array(), goal.to_array());
             let mut path = nav.find_path(from, to, nav.tris.len());
@@ -1034,6 +1064,9 @@ pub(crate) fn path_aim(bot: &VehicleState, mut remaining: f32) -> Option<Vec3> {
 }
 
 pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impact: f32, dt: f32) {
+    // A driver in a fight may stand pushing for a moment; on a slope too steep for the car
+    // nothing else ever got it out.
+    let patience = if bot.bot_tactic.is_some() { 4. } else { 1.1 };
     if bot.bot_reverse_timer > 0.0 {
         bot.bot_reverse_timer = (bot.bot_reverse_timer - dt).max(0.0);
         bot.bot_stuck_timer = 0.0;
@@ -1046,7 +1079,7 @@ pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impac
         if impact > 2.0 || input.steer.abs() > 0.7 {
             bot.bot_stuck_timer += dt;
         }
-        if bot.bot_stuck_timer > 1.1 {
+        if bot.bot_stuck_timer > patience {
             bot.bot_reverse_timer = 1.35;
             bot.bot_stuck_timer = 0.0;
             bot.bot_path.clear();

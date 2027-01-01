@@ -12,6 +12,7 @@ pub mod modes;
 pub mod pedestrian;
 mod road_route;
 mod roster;
+mod routes;
 pub mod vehicle;
 #[cfg(test)]
 mod wave130;
@@ -499,6 +500,7 @@ pub struct SimSession {
     speech_left: f32,
     spawn_rng: u32,
     ai_gun_rng: u32,
+    routes: routes::Routes,
     weather_state: world::WeatherState,
     pub wind: Vec3,
     pub remote_vehicle_ids: Vec<u32>,
@@ -1279,6 +1281,7 @@ impl SimSession {
             speech_left: 0.,
             spawn_rng: 1,
             ai_gun_rng: 1,
+            routes: Default::default(),
             weather_state: Default::default(),
             wind: Vec3::ZERO,
             remote_vehicle_ids: Vec::new(),
@@ -1451,6 +1454,7 @@ impl SimSession {
             }
         }
         self.mode_runtime = ModeRuntime::new(effective, &self.world, &self.vehicles);
+        self.routes = Default::default();
         self.solo_cash.reset_score();
         self.score_ticker = None;
         // M2: re-apply persisted match options so mode changes never drop time/potato/condition limits
@@ -4950,6 +4954,7 @@ impl SimSession {
 
         let host_ai = self.mp_is_host && self.mp_ai_bots > 0;
         let bot_ids = FIRST_BOT_ID..FIRST_BOT_ID + u32::from(self.mp_ai_bots);
+        self.routes.new_tick();
         let drives_bot = |id: u32| solo_ai || (host_ai && bot_ids.contains(&id));
         // Plan against a single frame before mutating path caches. Keep
         // goals separate from waypoints so a bend never becomes a fire target.
@@ -5162,7 +5167,20 @@ impl SimSession {
                     };
                     // A scripted point is driven to head on.
                     let roads = matches!(order, None | Some((ActorOrder::Attack(_), _)));
-                    ai::refresh_bot_nav_path(veh, path_goal, roads, &self.world, dt);
+                    let fixed = goal.0.filter(|goal| {
+                        self.world.nav_mesh.is_none()
+                            && self.mission_runtime.is_none()
+                            && veh.spec.locomotion == ChassisLocomotion::Wheeled
+                            && (self.mode_runtime.mode == GameMode::Race
+                                || self.mode_runtime.mode == GameMode::CaptureTheTrout
+                                    && self.world.trout_zones.iter().any(|z| z.position == *goal))
+                    });
+                    let on_way = fixed.is_some_and(|goal| {
+                        ai::follow_way(veh, goal, &mut self.routes, &self.world, dt)
+                    });
+                    if !on_way {
+                        ai::refresh_bot_nav_path(veh, path_goal, roads, &self.world, dt);
+                    }
                     let racing = self.mission_runtime.is_none()
                         && self.mode_runtime.mode == GameMode::Race
                         && veh.spec.locomotion == ChassisLocomotion::Wheeled;
@@ -5172,6 +5190,7 @@ impl SimSession {
                             veh,
                             checkpoint,
                             self.mode_runtime.race.as_ref().and_then(|r| r.nav.as_ref()),
+                            on_way,
                             &self.world,
                             self.ai_skill,
                             self.sim_time,
@@ -5449,6 +5468,7 @@ impl SimSession {
                     pos.y = self.world.sample_ground(pos).height + 0.08;
                     veh.regen = None;
                     veh.mission_hidden = false;
+                    veh.occupied |= std::mem::take(&mut veh.driver_lost);
                     veh.reset_at(pos, rot);
                     self.emitters.retire_mounts(veh.id);
                     veh.reset_replacement_state(
@@ -5456,7 +5476,6 @@ impl SimSession {
                         &mut self.vehicle_specials[vi],
                         now,
                     );
-                    veh.occupied |= std::mem::take(&mut veh.driver_lost);
                     player_replaced |= Some(veh.id) == p_vid;
                     living_positions.push((veh.id, veh.position));
                 } else if let Some(index) = request.advance(
@@ -5466,8 +5485,9 @@ impl SimSession {
                     &living_positions,
                     &mut self.spawn_rng,
                 ) {
-                    veh.regenerate(&self.world, &self.world.spawn_points[index]);
+                    // 0x10034ff7: the driver sits down first, then the engine starts.
                     veh.occupied |= std::mem::take(&mut veh.driver_lost);
+                    veh.regenerate(&self.world, &self.world.spawn_points[index]);
                     self.emitters.retire_mounts(veh.id);
                     veh.reset_replacement_state(
                         &mut self.vehicle_weapons[vi],
@@ -5536,7 +5556,7 @@ impl SimSession {
                     veh.bot_stuck_timer = 0.;
                     veh.bot_path.clear();
                     veh.bot_path_timer = 0.;
-                } else if veh.bot_tactic.is_none() {
+                } else {
                     ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
                 }
             }

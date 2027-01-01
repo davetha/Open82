@@ -4366,7 +4366,7 @@ fn mount_i82_dir_into_overlay(
     count
 }
 
-fn team_color_name(team: i32) -> &'static str {
+pub(crate) fn team_color_name(team: i32) -> &'static str {
     match team {
         2 => "Red",
         3 => "Gold",
@@ -4462,6 +4462,8 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
         b.sort_primary
             .cmp(&a.sort_primary)
             .then_with(|| b.sort_secondary.cmp(&a.sort_secondary))
+            // Everybody numbers the cars differently, so only the name gives one order for all.
+            .then_with(|| a.player_name.cmp(&b.player_name))
     });
     rows
 }

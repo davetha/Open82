@@ -58,6 +58,12 @@ pub struct ArenaResultRow {
     pub sort_secondary: i32,
 }
 
+impl ArenaResultRow {
+    pub fn ties_with(&self, other: &Self) -> bool {
+        (self.sort_primary, self.sort_secondary) == (other.sort_primary, other.sort_secondary)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum MatchResultSummary {
     Mission {
@@ -935,7 +941,7 @@ impl ShellState {
                     let lbl = if a.description.trim().is_empty() {
                         a.id.clone()
                     } else {
-                        format!("{} - {}", a.id, a.description.trim())
+                        a.description.trim().to_string()
                     };
                     (a.id.clone(), lbl)
                 })
@@ -943,14 +949,21 @@ impl ShellState {
         } else {
             STOCK_MP_ARENAS
                 .iter()
-                .map(|(id, desc)| ((*id).to_string(), format!("{id} - {desc}")))
+                .map(|(id, desc)| ((*id).to_string(), (*desc).to_string()))
                 .collect()
         };
         if self.lost_features && !out.iter().any(|(id, _)| id.eq_ignore_ascii_case("m07a")) {
             out.push((
                 "m07a".to_string(),
-                "m07a - Lost Construction (Orphan Vault)".to_string(),
+                "Lost Construction (Orphan Vault)".to_string(),
             ));
+        }
+        // The code only where two arenas share a name.
+        let names: Vec<String> = out.iter().map(|(_, name)| name.clone()).collect();
+        for (id, name) in &mut out {
+            if names.iter().filter(|n| *n == name).count() > 1 {
+                *name = format!("{name} ({id})");
+            }
         }
         out
     }

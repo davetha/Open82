@@ -17172,6 +17172,14 @@ fn gun_noises(sim: &ActiveSim, ear: Vec3, right: Vec3) -> Vec<(String, String, f
             out.push((format!("{wav}_{id}"), wav.clone(), 0.72 * gain, pan));
         }
     }
+    // A loop obeys the limit of two copies like any sound (0x101eefae).
+    out.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let mut copies: HashMap<String, u8> = HashMap::new();
+    out.retain(|(_, wav, ..)| {
+        let n = copies.entry(wav.clone()).or_default();
+        *n += 1;
+        *n <= 2
+    });
     out
 }
 
