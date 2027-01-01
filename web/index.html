@@ -126,6 +126,45 @@
       gap: 10px;
     }
     #mc-right-pad .mc-btn { height: 58px; }
+    #mobile-controls .car-only, #mobile-controls.on-foot .foot-only { display: flex; }
+    #mobile-controls .foot-only, #mobile-controls.on-foot .car-only { display: none; }
+    #mobile-controls:not(.is-online) #mc-chat { display: none; }
+    #mc-keyboard {
+      position: fixed;
+      left: 50%;
+      bottom: 14px;
+      transform: translateX(-50%);
+      z-index: 40;
+      padding: 10px 18px;
+      display: none;
+    }
+    body.is-typing.is-touch #mc-keyboard { display: flex; }
+    /* 16px keeps iPhones from zooming in on it. */
+    #mc-text {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      border: 0;
+      opacity: 0;
+      font-size: 16px;
+      pointer-events: none;
+    }
+    #mc-rotate { display: none; }
+    @media (orientation: portrait) {
+      #mc-rotate {
+        display: block;
+        position: absolute;
+        top: 40%;
+        width: 100%;
+        text-align: center;
+        color: #f8b83c;
+        font: 700 14px ui-monospace, monospace;
+      }
+      #mc-steer-track { width: 150px; }
+    }
     #debug-overlay {
       position: fixed;
       top: 8px;
@@ -189,13 +228,19 @@
   </div>
   <div id="mobile-controls">
     <button id="mc-menu" class="mc-btn" type="button">8200 MENU</button>
+    <div id="mc-rotate">Turn your phone sideways to play.</div>
     <div id="mc-top-actions">
       <button id="mc-cam" class="mc-btn" type="button">CAM</button>
-      <button id="mc-wep" class="mc-btn" type="button">WEP</button>
+      <button id="mc-wep" class="mc-btn car-only" type="button">WEP</button>
+      <button id="mc-nextspec" class="mc-btn car-only" type="button">NEXT SPEC</button>
+      <button id="mc-target" class="mc-btn car-only" type="button">TARGET</button>
+      <button id="mc-roll-l" class="mc-btn foot-only" type="button">ROLL L</button>
+      <button id="mc-roll-r" class="mc-btn foot-only" type="button">ROLL R</button>
       <button id="mc-exit" class="mc-btn" type="button">EXIT/CAR</button>
-      <button id="mc-horn" class="mc-btn" type="button">HORN</button>
+      <button id="mc-horn" class="mc-btn car-only" type="button">HORN</button>
       <button id="mc-score" class="mc-btn" type="button">SCORE</button>
       <button id="mc-respawn" class="mc-btn" type="button">RESPAWN</button>
+      <button id="mc-chat" class="mc-btn" type="button">CHAT</button>
     </div>
     <button id="mc-drift" class="mc-btn" type="button">DRIFT</button>
     <div id="mc-steer-track">
@@ -209,8 +254,10 @@
       <button id="mc-gas" class="mc-btn" type="button">GAS</button>
     </div>
   </div>
+  <button id="mc-keyboard" class="mc-btn" type="button">TYPE HERE</button>
+  <input id="mc-text" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Game text entry">
   <input id="file-picker-dir" type="file" webkitdirectory multiple hidden>
   <input id="file-picker-msa" type="file" accept=".msa,.MSA" hidden>
-  <script type="module" src="./app.js?v=242"></script>
+  <script type="module" src="./app.js?v=243"></script>
 </body>
 </html>

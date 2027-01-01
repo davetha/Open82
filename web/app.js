@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=242";
+import init, * as wasm from "./pkg/i82_client.js?v=243";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -200,6 +200,28 @@ window.addEventListener("pointerdown", () => {
   ensureAudioContext();
   canvas?.focus({ preventScroll: true });
 }, { passive: true });
+
+// A finger going down is not a "tap" to the browser; lifting it is.
+for (const type of ["pointerup", "touchend", "click"]) {
+  window.addEventListener(type, ensureAudioContext, { passive: true });
+}
+
+// The audio loop stops with the page, so a hidden tab would drone on forever.
+document.addEventListener("visibilitychange", () => {
+  const ctx = webAudio.ctx;
+  const line = webAudio.voLine ? webAudio.voAudio : null;
+  if (document.hidden) {
+    releaseTouch();
+    ctx?.suspend().catch(() => {});
+    webAudio.musicEl?.pause();
+    if (line && !line.paused) {
+      line.pause();
+      webAudio.voHeld = true;
+    }
+  } else {
+    ctx?.resume().catch(() => {});
+  }
+});
 
 window.addEventListener("keydown", (e) => {
   ensureAudioContext();
@@ -495,6 +517,8 @@ async function playVoClip(clipName, vol = 0.8, line = 0) {
     webAudio.voAudio.src = `/assets/vo/${encodeURIComponent(clean)}`;
   }
   webAudio.voAudio.play().catch((err) => {
+    // Without a length the scene would wait out its long timeout in silence.
+    if (err?.name !== "AbortError") report(0);
     console.warn(`[open82 audio] Failed to play VO ${clean}:`, err);
     if (!localRaw && webAudio.buffers.size === 0) {
       showAudioNotice(
@@ -853,8 +877,82 @@ function pollPhysicalGamepad(menuOpen) {
   return gpWasDriving;
 }
 
+// Also tells the game, which otherwise keeps driving on the last input it got.
+function releaseTouch() {
+  if (!isTouchDevice || !touch.active) return;
+  Object.assign(touch, { gas: 0, brake: 0, steer: 0, handbrake: false, fire: false, spec: false, active: false });
+  for (const el of mobileOverlay.querySelectorAll(".is-active")) el.classList.remove("is-active");
+  const knob = document.getElementById("mc-steer-knob");
+  if (knob) knob.style.transform = "translateX(-50%)";
+  wasm.set_gamepad_input?.(0, 0, 0, false, false, false, false);
+}
+
+// The game draws its own text boxes, which never raise a phone's keyboard.
+// Type into a hidden field instead and pass the difference on as key presses.
+const TYPING_PAD = " ".repeat(24);
+let typedSoFar = TYPING_PAD;
+function bindTouchKeyboard() {
+  const box = document.getElementById("mc-text");
+  const button = document.getElementById("mc-keyboard");
+  const press = (key, code = "") => {
+    for (const type of ["keydown", "keyup"]) {
+      canvas.dispatchEvent(new KeyboardEvent(type, { key, code, bubbles: false }));
+    }
+  };
+  const reset = () => {
+    box.value = typedSoFar = TYPING_PAD;
+    box.setSelectionRange(box.value.length, box.value.length);
+  };
+  const open = () => {
+    reset();
+    box.focus({ preventScroll: true });
+  };
+  // Both, because some phones only raise the keyboard from a finished tap.
+  button.addEventListener("click", open);
+  button.addEventListener("pointerdown", (e) => e.stopPropagation());
+  box.addEventListener("input", () => {
+    const now = box.value;
+    let same = 0;
+    while (same < now.length && same < typedSoFar.length && now[same] === typedSoFar[same]) same++;
+    for (let i = typedSoFar.length; i > same; i--) press("Backspace", "Backspace");
+    for (const ch of now.slice(same)) press(ch);
+    typedSoFar = now;
+    if (now.length < 8) reset();
+  });
+  box.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    press("Enter", "Enter");
+    box.blur();
+  });
+}
+
+let touchState = -1;
+function syncTouchLabels() {
+  const state = wasm.touch_state?.() ?? 0;
+  if (state === touchState) return;
+  const wasTyping = touchState > 0 && (touchState & 1) !== 0;
+  touchState = state;
+  const typing = (state & 1) !== 0;
+  const foot = (state & 2) !== 0;
+  document.body.classList.toggle("is-typing", typing);
+  if (wasTyping && !typing) document.getElementById("mc-text")?.blur();
+  mobileOverlay.classList.toggle("on-foot", foot);
+  mobileOverlay.classList.toggle("is-online", (state & 4) !== 0);
+  const label = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  label("mc-gas", foot ? "WALK" : "GAS");
+  label("mc-brake", foot ? "BACK" : "BRAKE");
+  label("mc-spec", foot ? "JUMP" : "SPEC");
+  label("mc-drift", foot ? "RUN" : "DRIFT");
+  label("mc-steer-label", foot ? "SLIDE TO TURN" : "SLIDE TO STEER");
+}
+
 function bindMobileControls() {
   if (!isTouchDevice) return;
+  document.body.classList.add("is-touch");
   const track = document.getElementById("mc-steer-track");
   const knob = document.getElementById("mc-steer-knob");
   const setSteerFromClientX = (clientX) => {
@@ -882,6 +980,7 @@ function bindMobileControls() {
   };
   track.addEventListener("pointerup", resetSteer);
   track.addEventListener("pointercancel", resetSteer);
+  track.addEventListener("lostpointercapture", resetSteer);
 
   const bindHold = (id, onChange) => {
     const el = document.getElementById(id);
@@ -896,8 +995,9 @@ function bindMobileControls() {
       el.setPointerCapture(e.pointerId);
       set(true);
     });
-    el.addEventListener("pointerup", () => set(false));
-    el.addEventListener("pointercancel", () => set(false));
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      el.addEventListener(type, () => set(false));
+    }
   };
   bindHold("mc-gas", (v) => (touch.gas = v ? 1 : 0));
   bindHold("mc-brake", (v) => (touch.brake = v ? 1 : 0));
@@ -919,6 +1019,12 @@ function bindMobileControls() {
   bindTap("mc-horn", "horn");
   bindTap("mc-score", "scoreboard");
   bindTap("mc-respawn", "respawn");
+  bindTap("mc-target", "target_enemy");
+  bindTap("mc-nextspec", "cycle_special");
+  bindTap("mc-roll-l", "roll_left");
+  bindTap("mc-roll-r", "roll_right");
+  document.getElementById("mc-chat")?.addEventListener("click", () => wasm.open_ingame_chat?.());
+  bindTouchKeyboard();
 
   document.getElementById("mc-menu")?.addEventListener("click", () => {
     wasm.open_shell_menu?.();
@@ -964,8 +1070,11 @@ function startHostBridgeLoop() {
                 a.download = obj.filename || "custom.vdf";
                 a.click();
                 setTimeout(() => URL.revokeObjectURL(url), 2000);
-              } else if (obj.action === "gamepad_rumble" && navigator.getGamepads) {
-                for (const gp of navigator.getGamepads()) {
+              } else if (obj.action === "gamepad_rumble") {
+                if (isTouchDevice && Number(obj.strong) >= 0.3) {
+                  navigator.vibrate?.(Math.max(20, Math.min(300, Number(obj.ms) || 60)));
+                }
+                for (const gp of navigator.getGamepads?.() ?? []) {
                   if (gp?.vibrationActuator?.playEffect) {
                     gp.vibrationActuator
                       .playEffect("dual-rumble", {
@@ -984,6 +1093,10 @@ function startHostBridgeLoop() {
       }
       const menuOpen = wasm.is_shell_menu_open?.() ?? false;
       mobileOverlay.classList.toggle("is-visible", isTouchDevice && !menuOpen);
+      if (isTouchDevice) {
+        syncTouchLabels();
+        if (menuOpen) releaseTouch();
+      }
       const gpDriving = pollPhysicalGamepad(menuOpen);
       if (!gpDriving && isTouchDevice && !menuOpen && touch.active) {
         wasm.set_gamepad_input?.(
@@ -1250,7 +1363,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=242", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=243", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
