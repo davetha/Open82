@@ -1186,7 +1186,7 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::ResumeOrQuickDrive => {
-                if shell.match_result.is_some() && !net.ws_connected {
+                if shell.match_result.is_some() {
                     // That game is over, so there is nothing to go back to.
                     shell.screen = ShellScreen::MatchResult;
                     shell.dirty = true;
@@ -3071,6 +3071,11 @@ fn shell_net_and_art_poll_system(
                         sim.session.push_feed(line);
                     }
                     leave_multiplayer(&mut net, active_sim.as_deref_mut());
+                    if rejoin.is_some()
+                        && let Some(sim) = active_sim.as_deref_mut()
+                    {
+                        sim.mp_status = "CONNECTION LOST, JOINING AGAIN".to_string();
+                    }
                     net.last_error = Some(reason.clone());
                     if let Some(sh) = shell.as_deref_mut() {
                         let again = if rejoin.is_some() {
@@ -3263,6 +3268,19 @@ fn shell_net_and_art_poll_system(
         {
             sh.match_result = None;
         }
+        // The next online match has begun.
+        if matches!(
+            sh.match_result,
+            Some(MatchResultSummary::Arena { is_mp: true, .. })
+        ) && !sim.session.mode_runtime.match_over
+        {
+            sh.match_result = None;
+            if sh.screen == ShellScreen::MatchResult {
+                sh.screen = ShellScreen::Main;
+                sh.open = false;
+            }
+            sh.dirty = true;
+        }
         // Retail 0x100d8768..0x100d9881: honor the 20.0 s post-match celebration window
         // (skippable anytime with [Enter]) by opening MatchResult on `match_exit_due()`.
         let exit_due = sim.session.mission_runtime.is_none()
@@ -3437,6 +3455,8 @@ fn handle_ws_packet(
     let ty = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
     match ty {
         "welcome" => {
+            let token = v.get("mod_token").and_then(|t| t.as_str());
+            net.resume_token = token.map(str::to_string);
             let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let hpid = v.get("host_peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             let room = v
@@ -3602,6 +3622,11 @@ fn handle_ws_packet(
             if let Some(p) = v.get("peer") {
                 let info = parse_lobby_peer(p);
                 let mut active_sim = active_sim;
+                if let Some(old) = v.get("resumes").and_then(|x| x.as_u64())
+                    && let Some(sim) = active_sim.as_deref_mut()
+                {
+                    sim.session.resume_player(old as u32, info.peer_id);
+                }
                 if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
                     && !cv.trim().is_empty()
                 {

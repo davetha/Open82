@@ -1035,15 +1035,17 @@ impl ShellState {
         }
     }
 
-    /// A finished offline game: its results can be looked at, but it can't be resumed.
+    /// A finished game: its results can be looked at, but it can't be resumed.
     pub fn game_over(&self) -> bool {
-        self.has_launched_game
+        self.has_launched_game && self.match_result.is_some()
+    }
+
+    /// The host starts the next online match with "Rematch".
+    pub fn online_game_over(&self) -> bool {
+        self.game_over()
             && matches!(
                 self.match_result,
-                Some(
-                    MatchResultSummary::Mission { .. }
-                        | MatchResultSummary::Arena { is_mp: false, .. }
-                )
+                Some(MatchResultSummary::Arena { is_mp: true, .. })
             )
     }
 

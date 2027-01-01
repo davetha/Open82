@@ -39,6 +39,8 @@ const MAX_HAZARD_DAMAGE: f32 = 25_000.0;
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
 /// A peer which answers no ping for this long is dropped, so a lost host cannot freeze a game.
 const PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Players who left a room and may still come back to their score.
+const MAX_DEPARTED: usize = 16;
 /// WebSocket close status sent to a kicked socket: 1008, policy violation.
 const KICKED_CLOSE_CODE: u16 = 1008;
 /// Sent to a socket whose join was refused, with the reason.
@@ -384,6 +386,9 @@ pub enum ClientPacket {
         paint: Option<String>,
         #[serde(default)]
         client_version: Option<String>,
+        /// The `mod_token` of the connection this player lost.
+        #[serde(default)]
+        resume: Option<String>,
     },
     State {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -604,6 +609,9 @@ pub enum ServerPacket {
     },
     PeerJoined {
         peer: PeerPose,
+        /// The id this player had before their connection broke.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resumes: Option<u32>,
     },
     PeerState {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -845,6 +853,8 @@ struct RoomState {
     host_peer_id: Option<u32>,
     peers: HashMap<u32, PeerPose>,
     peer_tokens: HashMap<u32, String>,
+    /// Token, id and team of players who left, so one who comes back gets their score again.
+    departed: Vec<(String, u32, i32)>,
     broken_props: HashSet<u32>,
     active_hazards: Vec<StoredHazard>,
     latest_mode_sync: Option<String>,
@@ -1635,6 +1645,7 @@ impl MpHub {
                     host_peer_id: None,
                     peers: HashMap::new(),
                     peer_tokens: HashMap::new(),
+                    departed: Vec::new(),
                     broken_props: HashSet::new(),
                     active_hazards: Vec::new(),
                     latest_mode_sync: None,
@@ -1867,6 +1878,7 @@ impl MpHub {
                 host_peer_id: None,
                 peers: HashMap::new(),
                 peer_tokens: HashMap::new(),
+                departed: Vec::new(),
                 broken_props: HashSet::new(),
                 active_hazards: Vec::new(),
                 latest_mode_sync: None,
@@ -1880,18 +1892,38 @@ impl MpHub {
         Ok(summary)
     }
 
+    /// Closes the connection that still holds this token.
+    async fn drop_stale_connection(&self, room_key: &str, token: &str) {
+        let old = self.rooms.read().await.get(room_key).and_then(|r| {
+            let mut tokens = r.peer_tokens.iter();
+            tokens.find(|(_, t)| *t == token).map(|(id, _)| *id)
+        });
+        if let Some(old) = old {
+            if let Some(kick) = self.kick_signals.lock().await.get(&old) {
+                kick.send_replace(true);
+            }
+            self.remove_peer_from_room(room_key, old).await;
+        }
+    }
+
     pub async fn remove_peer_from_room(&self, room_key: &str, peer_id: u32) {
         let mut rooms = self.rooms.write().await;
         if let Some(r) = rooms.get_mut(room_key) {
             // `KickPeer` removes a kicked peer here and its own socket cleanup calls in again
             // afterwards: only the call that finds the peer announces the departure.
-            let was_present = r.peers.remove(&peer_id).is_some();
-            r.peer_tokens.remove(&peer_id);
+            let gone = r.peers.remove(&peer_id);
+            let was_present = gone.is_some();
+            if let Some((token, peer)) = r.peer_tokens.remove(&peer_id).zip(gone) {
+                r.departed.push((token, peer_id, peer.team));
+                let extra = r.departed.len().saturating_sub(MAX_DEPARTED);
+                r.departed.drain(..extra);
+            }
             if was_present && let Ok(j) = serde_json::to_string(&ServerPacket::PeerLeft { peer_id })
             {
                 let _ = r.tx.send(RoomMessage::to_room(j));
             }
             if r.peers.is_empty() {
+                r.departed.clear();
                 r.host_peer_id = None;
                 r.latest_mode_sync = None;
                 if r.persistent {
@@ -2110,6 +2142,7 @@ impl MpHub {
                             custom_vdf,
                             paint,
                             client_version,
+                            resume,
                         } => {
                             // One room per socket. Accepting a second Join left this peer behind in
                             // its first room as a ghost that counted toward the player cap and, as
@@ -2131,6 +2164,11 @@ impl MpHub {
                             } else {
                                 room.trim().to_ascii_lowercase()
                             };
+                            // The old connection may not have timed out yet.
+                            let resume = resume.filter(|t| !t.is_empty());
+                            if let Some(token) = &resume {
+                                self.drop_stale_connection(&room_key, token).await;
+                            }
                             let join_res: Result<(String, Option<String>, broadcast::Receiver<RoomMessage>), String> = {
                                 let now = Instant::now();
                                 let mut rooms = self.rooms.write().await;
@@ -2187,6 +2225,7 @@ impl MpHub {
                                         host_peer_id: None,
                                         peers: HashMap::new(),
                                         peer_tokens: HashMap::new(),
+                                        departed: Vec::new(),
                                         broken_props: HashSet::new(),
                                         active_hazards: Vec::new(),
                                         latest_mode_sync: None,
@@ -2213,7 +2252,16 @@ impl MpHub {
                                 } else {
                                     // M6 + N2: CTT (2 teams) and Team Kill Fest (2-4 teams) assign balanced teams; FFA uses team 0
                                     let tc = effective_team_count(&r.mode, r.team_count);
-                                    let team = if tc >= 2 {
+                                    let returning = resume
+                                        .and_then(|t| r.departed.iter().position(|d| d.0 == t))
+                                        .map(|i| r.departed.remove(i));
+                                    let old_team = returning
+                                        .as_ref()
+                                        .map(|d| d.2)
+                                        .filter(|t| (1..=tc as i32).contains(t));
+                                    let team = if let Some(team) = old_team.filter(|_| tc >= 2) {
+                                        team
+                                    } else if tc >= 2 {
                                         // Retail readme: the team with the fewest players.
                                         (1..=tc as i32)
                                             .min_by_key(|t| {
@@ -2290,7 +2338,10 @@ impl MpHub {
                                     r.peers.insert(peer_id, pose.clone());
                                     r.empty_since = None;
                                     r.peer_tokens.insert(peer_id, mod_token.clone());
-                                    if let Ok(j) = serde_json::to_string(&ServerPacket::PeerJoined { peer: pose }) {
+                                    if let Ok(j) = serde_json::to_string(&ServerPacket::PeerJoined {
+                                        peer: pose,
+                                        resumes: returning.map(|d| d.1),
+                                    }) {
                                         let _ = r.tx.send(RoomMessage::to_room(j));
                                     }
                                     let welcome = ServerPacket::Welcome {
@@ -3725,6 +3776,7 @@ mod tests {
             host_peer_id: None,
             peers: HashMap::new(),
             peer_tokens: HashMap::new(),
+            departed: Vec::new(),
             broken_props: HashSet::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4033,6 +4085,7 @@ Vehicle_Data {
             host_peer_id: Some(100),
             peers: HashMap::new(),
             peer_tokens: HashMap::new(),
+            departed: Vec::new(),
             broken_props: HashSet::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4238,6 +4291,7 @@ Vehicle_Data {
             host_peer_id: Some(100),
             peers: HashMap::new(),
             peer_tokens: HashMap::new(),
+            departed: Vec::new(),
             broken_props: HashSet::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4900,6 +4954,7 @@ Vehicle_Data {
             custom_vdf: None,
             paint: None,
             client_version: None,
+            resume: None,
         }
     }
 
@@ -6069,6 +6124,7 @@ Vehicle_Data {
             custom_vdf: Some(custom_vdf.clone()),
             paint: Some("lit02.tga".to_string()),
             client_version: None,
+            resume: None,
         })
         .await;
         let host_id = match host
@@ -6158,6 +6214,75 @@ Vehicle_Data {
     }
 
     #[tokio::test]
+    async fn a_lost_player_is_announced_as_the_same_one_and_the_old_line_is_closed() {
+        let hub = MpHub::new();
+        let (addr, server) = serve(hub.clone()).await;
+        const ROOM: &str = "official-circle-trout";
+        let mut watcher = Client::connect(addr).await;
+        join(&mut watcher, ROOM, "ctt", "Watcher").await;
+        let mut line = Client::connect(addr).await;
+        line.send(&join_packet(ROOM, "ctt", "Lost")).await;
+        let welcome = line
+            .expect("welcome", |p| matches!(p, ServerPacket::Welcome { .. }))
+            .await
+            .pop();
+        let Some(ServerPacket::Welcome {
+            peer_id: old,
+            team,
+            mod_token,
+            ..
+        }) = welcome
+        else {
+            panic!("no welcome");
+        };
+
+        // The old line is still open: the server has not noticed yet.
+        let mut again = Client::connect(addr).await;
+        let mut packet = join_packet(ROOM, "ctt", "Lost");
+        if let ClientPacket::Join { resume, .. } = &mut packet {
+            *resume = Some(mod_token);
+        }
+        again.send(&packet).await;
+        watcher
+            .expect(
+                "the old one leaves",
+                |p| matches!(p, ServerPacket::PeerLeft { peer_id } if *peer_id == old),
+            )
+            .await;
+        let joined = watcher
+            .expect("the same player", |p| {
+                matches!(p, ServerPacket::PeerJoined { .. })
+            })
+            .await
+            .pop();
+        let Some(ServerPacket::PeerJoined { peer, resumes }) = joined else {
+            panic!("nobody joined");
+        };
+        assert_eq!((resumes, peer.team), (Some(old), team));
+        assert_ne!(peer.peer_id, old);
+
+        // A made-up token gives nothing.
+        let mut stranger = Client::connect(addr).await;
+        let mut packet = join_packet(ROOM, "ctt", "Stranger");
+        if let ClientPacket::Join { resume, .. } = &mut packet {
+            *resume = Some("i82m_1_0".to_string());
+        }
+        stranger.send(&packet).await;
+        let joined = watcher
+            .expect(
+                "a stranger",
+                |p| matches!(p, ServerPacket::PeerJoined { peer, .. } if peer.name == "Stranger"),
+            )
+            .await
+            .pop();
+        assert!(matches!(
+            joined,
+            Some(ServerPacket::PeerJoined { resumes: None, .. })
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn wave88_peer_pose_carries_monotonic_conn_gen_across_rejoins() {
         let hub = MpHub::new();
         let req = CreateRoomRequest {
@@ -6193,12 +6318,12 @@ Vehicle_Data {
         let g1 = match obs
             .expect(
                 "observer sees first join conn_gen",
-                |p| matches!(p, ServerPacket::PeerJoined { peer } if peer.peer_id == id1),
+                |p| matches!(p, ServerPacket::PeerJoined { peer, .. } if peer.peer_id == id1),
             )
             .await
             .pop()
         {
-            Some(ServerPacket::PeerJoined { peer }) => peer.conn_gen,
+            Some(ServerPacket::PeerJoined { peer, .. }) => peer.conn_gen,
             other => panic!("unexpected packet: {other:?}"),
         };
         assert!(g1 > 0, "conn_gen must be non-zero");
@@ -6218,12 +6343,12 @@ Vehicle_Data {
         let g2 = match obs
             .expect(
                 "observer sees second join conn_gen",
-                |p| matches!(p, ServerPacket::PeerJoined { peer } if peer.peer_id == id2),
+                |p| matches!(p, ServerPacket::PeerJoined { peer, .. } if peer.peer_id == id2),
             )
             .await
             .pop()
         {
-            Some(ServerPacket::PeerJoined { peer }) => peer.conn_gen,
+            Some(ServerPacket::PeerJoined { peer, .. }) => peer.conn_gen,
             other => panic!("unexpected packet: {other:?}"),
         };
         assert!(
@@ -6407,6 +6532,7 @@ Vehicle_Data {
             custom_vdf: None,
             paint: None,
             client_version: Some("open82-0.0.1".to_string()),
+            resume: None,
         })
         .await;
         let err = bad
@@ -6440,6 +6566,7 @@ Vehicle_Data {
             custom_vdf: None,
             paint: None,
             client_version: Some(MP_PROTOCOL_VERSION.to_string()),
+            resume: None,
         })
         .await;
         let w = host

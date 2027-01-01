@@ -164,17 +164,21 @@ fn soften(color: Color) -> Color {
     color.mix(&LinearRgba::rgb(most, most, most).into(), white)
 }
 
-fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize) -> Mesh {
+/// The sky dome. `below` tints the part under the horizon, over the first two degrees.
+fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize, below: Vec3) -> Mesh {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
+    let mut colors = Vec::new();
     let mut indices = Vec::new();
 
-    for r in 0..=rings {
-        let v_frac = r as f32 / rings as f32;
-        let elev = -0.18 * FRAC_PI_2 + v_frac * (1.18 * FRAC_PI_2);
+    let under = [-FRAC_PI_2, -0.5 * FRAC_PI_2, -0.18 * FRAC_PI_2, -0.035];
+    let over = (0..=rings).map(|r| r as f32 / rings as f32 * FRAC_PI_2);
+    let elevations: Vec<f32> = under.into_iter().chain(over).collect();
+    for &elev in &elevations {
         let y = radius * elev.sin();
         let ring_r = radius * elev.cos();
+        let tint = if elev < 0.0 { below } else { Vec3::ONE };
 
         for s in 0..=sectors {
             let u_frac = s as f32 / sectors as f32;
@@ -187,11 +191,12 @@ fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize) -> Mesh {
             // Exact DLL 0x100a9990: v = 1 - sin(elevation)
             let v_uv = (1.0 - elev.max(0.0).sin()).clamp(0.0, 1.0);
             uvs.push([u_frac * 4.0, v_uv]);
+            colors.push(tint.extend(1.0).to_array());
         }
     }
 
     let stride = (sectors + 1) as u32;
-    for r in 0..rings as u32 {
+    for r in 0..elevations.len() as u32 - 1 {
         for s in 0..sectors as u32 {
             let i00 = r * stride + s;
             let i10 = i00 + 1;
@@ -208,6 +213,7 @@ fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize) -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
     .with_inserted_indices(Indices::U32(indices))
 }
 
@@ -280,6 +286,12 @@ fn average_opaque(rgba: &[u8]) -> Option<Vec3> {
 pub(crate) fn texture_average(name: &str, vfs: &dyn VfsProvider) -> Option<Vec3> {
     let image = decode_texture_by_ext(name, &vfs.read_bytes(name).ok()?).ok()?;
     average_opaque(&image.rgba8)
+}
+
+fn lowest_row_average(name: &str, vfs: &dyn VfsProvider) -> Option<Vec3> {
+    let image = decode_texture_by_ext(name, &vfs.read_bytes(name).ok()?).ok()?;
+    let row = image.width as usize * 4;
+    average_opaque(image.rgba8.get(image.rgba8.len().checked_sub(row)?..)?)
 }
 
 pub(crate) fn ground_albedo(
@@ -763,6 +775,7 @@ pub(crate) fn spawn_sky_with_fog(
         ..default()
     });
     let sun_illuminance = lighting.surface_sun_illuminance;
+    let below_color = lighting.surface_fog_color;
     commands.insert_resource(lighting);
 
     let center = Vec3::new(2048.0, 0.0, 2048.0);
@@ -779,7 +792,13 @@ pub(crate) fn spawn_sky_with_fog(
         let sky_tex = textures
             .load(&msa.sky.sky_texture, TextureRole::Sky, vfs, images)
             .map(|(h, _)| h);
-        let sky_mesh = meshes.add(build_sky_dome_mesh(3400.0, 16, 40));
+        // The original's sky ends at the horizon (0x100a9bb8), with black below. The ground fades
+        // into the fog, so its colour hides the gap better.
+        let fog = below_color.to_linear();
+        let below = lowest_row_average(&msa.sky.sky_texture, vfs).map_or(Vec3::ONE, |sky| {
+            Vec3::new(fog.red, fog.green, fog.blue) / sky.max(Vec3::splat(0.004))
+        });
+        let sky_mesh = meshes.add(build_sky_dome_mesh(3400.0, 14, 40, below));
         let sky_mat = materials.add(StandardMaterial {
             base_color: Color::WHITE,
             base_color_texture: sky_tex,

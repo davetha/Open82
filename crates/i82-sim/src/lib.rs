@@ -466,6 +466,9 @@ struct RemotePedTarget {
     age_sec: f32,
 }
 
+/// News of a held flame thrower come every 0.1 s.
+const REMOTE_FLAME_SECONDS: f32 = 0.25;
+
 #[cfg_attr(test, derive(Clone))]
 pub struct SimSession {
     pub world: SimWorld,
@@ -493,6 +496,8 @@ pub struct SimSession {
     remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
     remote_seeking: std::collections::HashMap<u32, Seeking>,
+    /// Flame throwers other players hold down: car, mount, time left without news.
+    remote_flames: Vec<(u32, usize, f32)>,
     pub remote_pedestrians: Vec<RemotePedestrian>,
     pub bots_enabled: bool,
     pub ai_skill: AiSkill,
@@ -1270,6 +1275,7 @@ impl SimSession {
             remote_pose_targets: Default::default(),
             remote_ped_targets: Default::default(),
             remote_seeking: Default::default(),
+            remote_flames: Vec::new(),
             remote_pedestrians: Vec::new(),
             bots_enabled,
             ai_skill: AiSkill::Medium,
@@ -2569,6 +2575,23 @@ impl SimSession {
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
     }
 
+    /// A player came back after losing the connection: their row goes on under the new id.
+    pub fn resume_player(&mut self, old_wire: u32, new_wire: u32) {
+        let (old, new) = (self.from_wire_vid(old_wire), self.from_wire_vid(new_wire));
+        let mode = &mut self.mode_runtime;
+        if old == new || !mode.scores.iter().any(|r| r.vehicle_id == old) {
+            return;
+        }
+        mode.scores.retain(|r| r.vehicle_id != new);
+        if let Some(row) = mode.scores.iter_mut().find(|r| r.vehicle_id == old) {
+            row.vehicle_id = new;
+            row.disconnected = false;
+        }
+        if let Some(debt) = mode.penalties.remove(&old) {
+            mode.penalties.insert(new, debt);
+        }
+    }
+
     /// A row the host still lists for a player who left, maybe before we joined.
     pub fn apply_departed_player(&mut self, wire_vid: u32, name: &str, vehicle: &str, team: i32) {
         let id = self.from_wire_vid(wire_vid);
@@ -3091,6 +3114,11 @@ impl SimSession {
         weapon_class: Option<&str>,
         target_peer_id: Option<u32>,
     ) {
+        if weapon_class == Some(WeaponClass::Flame.slug())
+            && self.hold_remote_flame(owner_vehicle_id, origin)
+        {
+            return;
+        }
         let id = self.next_id;
         self.next_id += 1;
         let marked = origin;
@@ -3167,6 +3195,80 @@ impl SimSession {
             position: origin,
             projectile_id: None,
         });
+    }
+
+    /// The mount next to where the other player's flames start burns on until the news stop.
+    fn hold_remote_flame(&mut self, owner: u32, origin: Vec3) -> bool {
+        let Some(car) = self.vehicles.iter().position(|v| v.id == owner) else {
+            return false;
+        };
+        let shooter = &self.vehicles[car];
+        let far = |slot: &WeaponSlot| {
+            let muzzle = slot.muzzle(shooter, slot.bore(shooter), &self.world);
+            muzzle.distance_squared(origin)
+        };
+        let mount = self.vehicle_weapons.get(car).and_then(|slots| {
+            let throwers = slots.iter().enumerate();
+            throwers
+                .filter(|(_, s)| s.class == WeaponClass::Flame)
+                .min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+        });
+        let Some((mount, _)) = mount else {
+            return false;
+        };
+        let held = |f: &&mut (u32, usize, f32)| f.0 == owner && f.1 == mount;
+        match self.remote_flames.iter_mut().find(held) {
+            Some(flame) => flame.2 = REMOTE_FLAME_SECONDS,
+            None => self
+                .remote_flames
+                .push((owner, mount, REMOTE_FLAME_SECONDS)),
+        }
+        true
+    }
+
+    fn burn_remote_flames(&mut self, dt: f32) {
+        let mut held = std::mem::take(&mut self.remote_flames);
+        held.retain_mut(|(owner, mount, left)| {
+            *left -= dt;
+            let Some(car) = self.vehicles.iter().position(|v| v.id == *owner) else {
+                return false;
+            };
+            let shooter = &self.vehicles[car];
+            let slot = self.vehicle_weapons.get(car).and_then(|s| s.get(*mount));
+            let Some(slot) = slot.filter(|s| s.class == WeaponClass::Flame) else {
+                return false;
+            };
+            if *left <= 0. || shooter.destroyed {
+                return false;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            let (position, velocity) = self.emitters.replay_flame(slot, shooter, &self.world, id);
+            self.projectiles.push(Projectile {
+                id,
+                owner_vehicle_id: *owner,
+                class: WeaponClass::Flame,
+                position,
+                velocity,
+                max_speed: 100.,
+                damage: 0.,
+                splash_radius: 0.,
+                remaining_life: 2.,
+                target_vehicle_id: None,
+                cosmetic: true,
+                from_handgun: false,
+                flight: Default::default(),
+            });
+            self.events.push(SimEvent::WeaponFired {
+                vehicle_id: *owner,
+                class: WeaponClass::Flame,
+                sound: slot.firing_sound.clone(),
+                position,
+                projectile_id: None,
+            });
+            true
+        });
+        self.remote_flames = held;
     }
 
     // The on-foot player has no chassis to carry the mission damage guard.
@@ -3252,6 +3354,16 @@ impl SimSession {
     /// The flames of every flame thrower that is burning now.
     pub fn flame_ribbons(&self) -> impl Iterator<Item = weapons::FlameRibbon> + '_ {
         self.emitters.flame_ribbons()
+    }
+
+    /// Where the jets of flame throwers end in something.
+    pub fn flame_hits(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.emitters.flame_hits()
+    }
+
+    /// Transmission, engine, suspension, brakes, as on the HUD.
+    pub fn damage_lamps(&self) -> [bool; 4] {
+        self.damage_lamps.lit
     }
 
     /// Wrecked in a car or dead on foot, waiting to come back.
@@ -5130,6 +5242,7 @@ impl SimSession {
             }
         }
 
+        self.burn_remote_flames(dt);
         for (car, slots) in self.vehicles.iter().zip(&mut self.vehicle_weapons) {
             if !car.mission_hidden {
                 for slot in slots {

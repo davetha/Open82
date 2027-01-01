@@ -56,6 +56,7 @@ impl Emitters {
         self.trails.retain_mut(|t| std::mem::take(&mut t.held));
         self.paint.retain_mut(|p| std::mem::take(&mut p.held));
         self.jets.retain_mut(|jet| {
+            jet.hit = None;
             if jet.shot.take().is_none() {
                 jet.phase = 0.;
                 jet.advance(dt, false, 1.);
@@ -149,6 +150,7 @@ impl Emitters {
                 phase: 0.,
                 particles: vec![],
                 rng: RETAIL_SEED,
+                hit: None,
             });
             self.jets.last_mut().unwrap()
         };
@@ -191,8 +193,26 @@ impl Emitters {
         })
     }
 
+    pub(crate) fn flame_hits(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.jets.iter().filter_map(|jet| jet.hit)
+    }
+
+    /// Another player's flame thrower: the same jet, without charge or damage.
+    pub(crate) fn replay_flame(
+        &mut self,
+        slot: &WeaponSlot,
+        shooter: &VehicleState,
+        world: &SimWorld,
+        id: u64,
+    ) -> (Vec3, Vec3) {
+        let axis = slot.bore(shooter);
+        let origin = slot.muzzle(shooter, axis, world);
+        (origin, self.jet(slot, shooter, id, origin, axis))
+    }
+
     pub(super) fn clip_jet(&mut self, id: u64, fraction: f32) {
         if let Some(jet) = self.jets.iter_mut().find(|j| j.shot == Some(id)) {
+            jet.hit = (fraction < 1.).then(|| jet.curve[0] + jet.bend(jet.reach) * fraction);
             jet.advance(self.dt, true, fraction);
         }
     }
@@ -308,6 +328,8 @@ struct Jet {
     phase: f32,
     particles: Vec<Particle>,
     rng: u32,
+    /// Where the jet ended in something in this tick.
+    hit: Option<Vec3>,
 }
 
 #[derive(Clone)]

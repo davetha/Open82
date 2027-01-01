@@ -14,7 +14,7 @@ use crate::world::SimWorld;
 pub use streams::FlameRibbon;
 pub(crate) use streams::{Emitters, drop_mount};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WeaponClass {
     Slug,
     Cannon,

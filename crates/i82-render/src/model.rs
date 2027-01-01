@@ -870,17 +870,27 @@ fn prepare_mesh_for_rt(mut mesh: Mesh, hardware_raytracing: bool) -> Mesh {
     mesh
 }
 
-/// Every triangle carries one corner of the whole picture.
-fn shock_skin_mesh(nodes: &StaticNodeFaces<'_>) -> Mesh {
-    let mut positions = Vec::new();
+fn body_triangles(nodes: &StaticNodeFaces<'_>) -> Vec<[Vec3; 3]> {
+    let mut out = Vec::new();
     for (at, mesh, faces) in nodes {
+        let order = if at.determinant() < 0.0 {
+            [0, 2, 1]
+        } else {
+            [0, 1, 2]
+        };
         for face in faces {
             let corner = |i: usize| mesh.vertices.get(face.vertex_indices[i] as usize);
-            if let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) {
-                positions.extend([a, b, c].map(|v| at.transform_point3(Vec3::from_array(*v))));
+            if let [Some(a), Some(b), Some(c)] = order.map(corner) {
+                out.push([a, b, c].map(|v| at.transform_point3(Vec3::from_array(*v))));
             }
         }
     }
+    out
+}
+
+/// Every triangle carries one corner of the whole picture.
+fn shock_skin_mesh(faces: &[[Vec3; 3]]) -> Mesh {
+    let positions = faces.as_flattened().to_vec();
     let count = positions.len();
     let uvs: Vec<[f32; 2]> = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].repeat(count / 3);
     Mesh::new(
@@ -4358,12 +4368,13 @@ pub fn spawn_vehicle_with_cockpit_opt(
             bevy::light::NotShadowCaster,
             ChildOf(regen_root),
         ));
+        let faces = body_triangles(&regen_node_faces);
         commands.spawn((
-            Mesh3d(meshes.add(shock_skin_mesh(&regen_node_faces))),
+            Mesh3d(meshes.add(shock_skin_mesh(&faces))),
             MeshMaterial3d(regen_mat.clone()),
             Transform::from_scale(Vec3::splat(1.1)),
             Visibility::Hidden,
-            VehicleShockSkin,
+            VehicleShockSkin { faces },
             bevy::light::NotShadowCaster,
             ChildOf(car_root),
         ));

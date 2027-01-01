@@ -387,8 +387,11 @@ pub struct VehicleRegenGlow {
 
 /// The body drawn once more, a tenth larger, with sparks over every triangle while a HaVIK dart
 /// sticks in the car (0x101af830). Hidden otherwise.
-#[derive(Component, Debug, Clone, Copy)]
-pub struct VehicleShockSkin;
+#[derive(Component, Debug, Clone)]
+pub struct VehicleShockSkin {
+    /// The body's triangles in the car's own space, wound outwards.
+    pub faces: Vec<[Vec3; 3]>,
+}
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleSteeringWheel {

@@ -5185,9 +5185,9 @@ fn update_driving_hud_images_and_radar(
                 let lit = match idx.min(3) {
                     i if !threats[i] => None,
                     i @ 2.. => seeker_lamp(i - 2),
-                    _ => Some((Color::srgb(1.0, 1.0, 0.0), BLEND_AA)),
+                    // Fire and acid ask for level 2: steady full red (0x101418df).
+                    _ => Some((Color::srgb(1.0, 0.0, 0.0), BLEND_AA)),
                 };
-                // Retail NH8 (`0x10140f09..0x101412d8`): two-state yellow threat lamps (idle 0x66555500, lit 0xaaffff00).
                 set_image_color(
                     &mut img_node,
                     lamp_color(lit, Color::srgb(0.333, 0.333, 0.0)),

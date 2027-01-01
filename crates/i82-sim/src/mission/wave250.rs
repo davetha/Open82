@@ -124,6 +124,25 @@ fn a_player_who_left_stays_on_the_sheet() {
 
 #[test]
 #[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_returning_player_keeps_the_score_under_a_new_id() {
+    let mut sim = load(GameMode::KillFest);
+    sim.set_local_peer_id(Some(7));
+    join(&mut sim, 9, "Skeeter");
+    let rows = &mut sim.mode_runtime.scores;
+    rows.iter_mut().find(|r| r.vehicle_id == 9).unwrap().kills = 3;
+    sim.remove_remote_vehicle(9);
+    sim.resume_player(9, 15);
+    join(&mut sim, 15, "Skeeter");
+    let rows = sim.mode_runtime.scores.iter();
+    let theirs: Vec<_> = rows
+        .filter(|r| r.player_name == "Skeeter")
+        .map(|r| (r.vehicle_id, r.kills, r.disconnected))
+        .collect();
+    assert_eq!(theirs, [(15, 3, false)]);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn scored_can_be_played_in_teams() {
     let mut sim = load(GameMode::Scored);
     sim.set_team_count(2);

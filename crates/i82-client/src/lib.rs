@@ -454,40 +454,44 @@ pub struct PendingSceneReload {
     pub clear_custom_ai_roster: bool,
 }
 
+/// Cutting lasers and flame throwers work on every tick. Ten `fire` and `damage` messages a
+/// second carry the same, and the damage is added up in between. Laser flares are capped too.
 #[derive(Debug, Default, Clone)]
-struct PendingLaserDamage {
-    attacker_id: u32,
-    target_id: u32,
-    is_bot: bool,
-    person: bool,
-    accumulated: f32,
-    first_time: f32,
-    last_time: f32,
-}
-
-/// Rate-limits 80 Hz Cutting Laser downstream side effects (MP `fire` / `damage`
-/// WebSocket packets and additive muzzle-flare billboards) to retail-grade 10–12 Hz
-/// without losing any accumulated beam damage.
-#[derive(Debug, Default, Clone)]
-pub struct LaserMpCoalescer {
-    last_fire_sent: HashMap<u32, f32>,
+pub struct StreamMpCoalescer {
+    last_fire_sent: HashMap<(u32, WeaponClass), f32>,
     last_flare_spawned: HashMap<u32, f32>,
-    pending_damage: HashMap<(u32, u32, bool, bool), PendingLaserDamage>,
+    /// Damage so far with the times of the first and the last hit.
+    pending_damage: Vec<(StreamHit, f32, f32, f32)>,
 }
 
-impl LaserMpCoalescer {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamHit {
+    pub attacker_id: u32,
+    pub target_id: u32,
+    pub class: WeaponClass,
+    pub is_bot: bool,
+    pub person: bool,
+}
+
+impl StreamMpCoalescer {
     pub const MP_INTERVAL_SECS: f32 = 0.10;
     pub const FLARE_INTERVAL_SECS: f32 = 0.08;
     const IDLE_FLUSH_SECS: f32 = 0.025;
 
-    pub fn allow_fire(&mut self, vehicle_id: u32, sim_time: f32) -> bool {
-        if let Some(&prev) = self.last_fire_sent.get(&vehicle_id)
-            && sim_time >= prev
+    pub fn is_stream(class: WeaponClass) -> bool {
+        matches!(class, WeaponClass::Laser | WeaponClass::Flame)
+    }
+
+    /// Every mount of a car that fires in the same tick gets through.
+    pub fn allow_fire(&mut self, vehicle_id: u32, class: WeaponClass, sim_time: f32) -> bool {
+        let key = (vehicle_id, class);
+        if let Some(&prev) = self.last_fire_sent.get(&key)
+            && sim_time > prev
             && (sim_time - prev) < Self::MP_INTERVAL_SECS - 1e-4
         {
             return false;
         }
-        self.last_fire_sent.insert(vehicle_id, sim_time);
+        self.last_fire_sent.insert(key, sim_time);
         true
     }
 
@@ -502,68 +506,35 @@ impl LaserMpCoalescer {
         true
     }
 
-    pub fn record_damage(
-        &mut self,
-        attacker_id: u32,
-        target_id: u32,
-        is_bot: bool,
-        person: bool,
-        damage: f32,
-        sim_time: f32,
-    ) {
+    pub fn record_damage(&mut self, hit: StreamHit, damage: f32, sim_time: f32) {
         if damage <= 0.0 {
             return;
         }
-        let key = (attacker_id, target_id, is_bot, person);
-        self.pending_damage
-            .entry(key)
-            .and_modify(|e| {
-                e.accumulated += damage;
-                e.last_time = sim_time;
-            })
-            .or_insert(PendingLaserDamage {
-                attacker_id,
-                target_id,
-                is_bot,
-                person,
-                accumulated: damage,
-                first_time: sim_time,
-                last_time: sim_time,
-            });
+        if let Some(e) = self.pending_damage.iter_mut().find(|e| e.0 == hit) {
+            e.1 += damage;
+            e.3 = sim_time;
+        } else {
+            self.pending_damage.push((hit, damage, sim_time, sim_time));
+        }
     }
 
-    /// Flushes accumulated laser damage buckets whose 0.10 s batch window elapsed
-    /// or whose beam contact stopped (>2 ticks idle).
-    pub fn flush_due_damage(&mut self, sim_time: f32) -> Vec<(u32, u32, bool, bool, f32)> {
-        let mut ready_keys = Vec::new();
-        for (&key, entry) in &self.pending_damage {
-            let window_elapsed = sim_time < entry.first_time
-                || (sim_time - entry.first_time) >= Self::MP_INTERVAL_SECS - 1e-4;
-            let beam_stopped = (sim_time - entry.last_time) >= Self::IDLE_FLUSH_SECS;
-            if window_elapsed || beam_stopped {
-                ready_keys.push(key);
+    /// Hits whose 0.1 s are over, or that stopped more than two ticks ago.
+    pub fn flush_due_damage(&mut self, sim_time: f32) -> Vec<(StreamHit, f32)> {
+        let mut out = Vec::new();
+        self.pending_damage.retain(|&(hit, damage, first, last)| {
+            let due = sim_time < first
+                || sim_time - first >= Self::MP_INTERVAL_SECS - 1e-4
+                || sim_time - last >= Self::IDLE_FLUSH_SECS;
+            if due {
+                out.push((hit, damage));
             }
-        }
-        ready_keys.sort_unstable();
-        let mut out = Vec::with_capacity(ready_keys.len());
-        for key in ready_keys {
-            if let Some(entry) = self.pending_damage.remove(&key) {
-                out.push((
-                    entry.attacker_id,
-                    entry.target_id,
-                    entry.is_bot,
-                    entry.person,
-                    entry.accumulated,
-                ));
-            }
-        }
+            !due
+        });
         out
     }
 
     pub fn clear(&mut self) {
-        self.last_fire_sent.clear();
-        self.last_flare_spawned.clear();
-        self.pending_damage.clear();
+        *self = Self::default();
     }
 }
 
@@ -649,7 +620,7 @@ pub struct ActiveSim {
     pub keybindings: KeyBindings,
     pub scene: scene::Scene,
     pub subtitles: i82_formats::ascii::SubtitleTable,
-    pub laser_mp: LaserMpCoalescer,
+    pub stream_mp: StreamMpCoalescer,
 }
 
 #[derive(Debug, Clone)]
@@ -1897,6 +1868,17 @@ impl VfxAssets {
                 puffs::soften_edge(&mut image);
                 images.add(image)
             });
+        let frames: Vec<Image> = (1..=puffs::CAR_FLAME_FRAMES)
+            .filter_map(|i| {
+                let picture = load(&mut tex, images, &format!("xplna{i:02}.tga"))?;
+                images.get(&picture).cloned()
+            })
+            .collect();
+        let car_flame_tex = (frames.len() == puffs::CAR_FLAME_FRAMES)
+            .then(|| puffs::side_by_side(&frames))
+            .flatten()
+            .map(|sheet| images.add(sheet))
+            .or_else(|| fire_tex.clone());
         let puff_mats = [
             (flame_tex.clone(), AlphaMode::Blend),
             (smoke_tex.clone(), AlphaMode::Blend),
@@ -1912,6 +1894,7 @@ impl VfxAssets {
             (dust_tex.clone(), AlphaMode::Blend),
             (flame_tex.clone(), AlphaMode::Add),
             (flame_tex.clone(), AlphaMode::Add),
+            (car_flame_tex, AlphaMode::Blend),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
         let mut slot = 0;
@@ -3526,7 +3509,7 @@ pub fn spawn_playable_arena(
             } else {
                 Default::default()
             },
-            laser_mp: LaserMpCoalescer::default(),
+            stream_mp: StreamMpCoalescer::default(),
         },
         artwork,
     ))
@@ -5039,8 +5022,8 @@ pub fn step_simulation_system(
                     } if Some(*vehicle_id) == own_vid
                         || sim_res.session.is_host_bot(*vehicle_id) =>
                     {
-                        if *class == WeaponClass::Laser
-                            && !sim_res.laser_mp.allow_fire(*vehicle_id, sim_now)
+                        if StreamMpCoalescer::is_stream(*class)
+                            && !sim_res.stream_mp.allow_fire(*vehicle_id, *class, sim_now)
                         {
                             continue;
                         }
@@ -5139,12 +5122,15 @@ pub fn step_simulation_system(
                         && sim_res.session.remote_vehicle_ids.contains(target_id) =>
                     {
                         let is_bot = sim_res.session.is_host_bot(*attacker_id);
-                        if *weapon_class == WeaponClass::Laser {
-                            sim_res.laser_mp.record_damage(
-                                *attacker_id,
-                                *target_id,
-                                is_bot,
-                                *person,
+                        if StreamMpCoalescer::is_stream(*weapon_class) {
+                            sim_res.stream_mp.record_damage(
+                                StreamHit {
+                                    attacker_id: *attacker_id,
+                                    target_id: *target_id,
+                                    class: *weapon_class,
+                                    is_bot,
+                                    person: *person,
+                                },
                                 *damage,
                                 sim_now,
                             );
@@ -5247,17 +5233,17 @@ pub fn step_simulation_system(
                     _ => {}
                 }
             }
-            for (attacker_id, target_id, is_bot, person, dmg) in
-                sim_res.laser_mp.flush_due_damage(sim_now)
-            {
-                let bot_json = if is_bot {
-                    format!(",\"bot_id\":{attacker_id}")
+            for (hit, damage) in sim_res.stream_mp.flush_due_damage(sim_now) {
+                let bot_json = if hit.is_bot {
+                    format!(",\"bot_id\":{}", hit.attacker_id)
                 } else {
                     ",\"bot_id\":null".to_string()
                 };
                 queue_outbound_mp_json(format!(
-                    "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{:.1},\"on_foot\":{person},\"weapon_class\":\"laser\"{}}}",
-                    target_id, dmg, bot_json
+                    "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":{damage:.1},\"on_foot\":{},\"weapon_class\":\"{}\"{bot_json}}}",
+                    hit.target_id,
+                    hit.person,
+                    hit.class.slug(),
                 ));
             }
         }
@@ -5630,7 +5616,7 @@ pub fn step_simulation_system(
                         }
                         WeaponClass::Laser => {
                             let flare_now = sim_res.session.sim_time;
-                            if sim_res.laser_mp.allow_flare(*vehicle_id, flare_now) {
+                            if sim_res.stream_mp.allow_flare(*vehicle_id, flare_now) {
                                 commands.spawn((
                                     ParticleVfx {
                                         velocity: Vec3::ZERO,
@@ -8173,6 +8159,7 @@ pub fn sync_cockpit_lamps_system(
         sim_res.cam_mode == CameraMode::Interior && sim.player_control != ControlMode::OnFoot;
     let pv = sim.vehicles.iter().find(|v| v.is_player && !v.destroyed);
     let t = time.elapsed_secs();
+    let damage = sim.damage_lamps();
 
     for (lamp, mat_handle, mut vis) in &mut lamp_q {
         if !in_cockpit {
@@ -8187,31 +8174,17 @@ pub fn sync_cockpit_lamps_system(
             i82_render::CockpitLampKind::Acid => {
                 v.threats.acid_timer > 0.0 || v.threats.oil_slick_timer > 0.0
             }
-            i82_render::CockpitLampKind::Fire => {
-                v.threats.fire_timer > 0.0 && ((t * 6.0) as u32).is_multiple_of(2)
-            }
+            i82_render::CockpitLampKind::Fire => v.threats.fire_timer > 0.0,
             i82_render::CockpitLampKind::Heat => {
                 v.threats.ir_lock && seeker_lamp_on(v.threats.warnings[1], t)
             }
             i82_render::CockpitLampKind::Radar => {
                 v.threats.radar_lock && seeker_lamp_on(v.threats.warnings[0], t)
             }
-            i82_render::CockpitLampKind::Brake => {
-                let d = v.internal_damage.brakes;
-                d > 0.2 && (d > 0.85 || ((t * (2.0 + d * 6.0)) as u32).is_multiple_of(2))
-            }
-            i82_render::CockpitLampKind::Engine => {
-                let d = v.internal_damage.engine;
-                d > 0.2 && (d > 0.85 || ((t * (2.0 + d * 6.0)) as u32).is_multiple_of(2))
-            }
-            i82_render::CockpitLampKind::Suspension => {
-                let d = v.internal_damage.suspension;
-                d > 0.2 && (d > 0.85 || ((t * (2.0 + d * 6.0)) as u32).is_multiple_of(2))
-            }
-            i82_render::CockpitLampKind::Transmission => {
-                let d = v.internal_damage.transmission;
-                d > 0.2 && (d > 0.85 || ((t * (2.0 + d * 6.0)) as u32).is_multiple_of(2))
-            }
+            i82_render::CockpitLampKind::Transmission => damage[0],
+            i82_render::CockpitLampKind::Engine => damage[1],
+            i82_render::CockpitLampKind::Suspension => damage[2],
+            i82_render::CockpitLampKind::Brake => damage[3],
         };
         // Preview shots of this cockpit show every lamp in place, so an idle one is only dim.
         vis.set_if_neq(Visibility::Inherited);
@@ -11267,27 +11240,9 @@ pub fn step_vfx_and_extras_system(
             } else {
                 hulk_burn_state.remove(&v.id);
             }
-            if !v.destroyed && v.threats.fire_timer > 0.0 && tick_phase.is_multiple_of(4) {
-                let hood = v.position + v.forward() * 0.9 + Vec3::Y * 1.1;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: Vec3::new(0.0, 3.6, 0.0) + wind,
-                        age: 0.0,
-                        max_age: 0.85,
-                        start_scale: 0.75,
-                        end_scale: 2.3,
-                        gravity: -1.2,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(if tick_phase.is_multiple_of(8) {
-                        vfx_a.oil_fire_mat.clone()
-                    } else {
-                        vfx_a.smoke_mat.clone()
-                    }),
-                    Transform::from_translation(hood).with_rotation(cam_rot),
-                    ChildOf(sim_res.arena_root),
-                ));
-            } else if !v.destroyed
+            // A burning car's flames come from `puffs`.
+            if !v.destroyed
+                && v.threats.fire_timer <= 0.0
                 && let Some(gray_u8) = v.damage_smoke_gray(sim.world.particle_detail)
                 && tick_phase.is_multiple_of(6)
             {
@@ -13057,7 +13012,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
-                puffs::shot_puffs_system.after(step_simulation_system),
+                puffs::shot_puffs_system.after(sync_sim_visuals_system),
                 wrecks::left_wrecks_system.after(sync_sim_visuals_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
@@ -16753,7 +16708,7 @@ mod wasm_entry {
                 sync_wasm_shell_flags_system,
                 fade_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
-                puffs::shot_puffs_system.after(step_simulation_system),
+                puffs::shot_puffs_system.after(sync_sim_visuals_system),
                 wrecks::left_wrecks_system.after(sync_sim_visuals_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
@@ -20098,34 +20053,42 @@ Vehicle_Data {
     }
 
     #[test]
-    fn wave99_laser_mp_coalescer_throttles_80hz_packets_and_preserves_exact_damage() {
-        let mut coalescer = LaserMpCoalescer::default();
+    fn wave99_stream_mp_coalescer_throttles_80hz_packets_and_preserves_exact_damage() {
+        let mut coalescer = StreamMpCoalescer::default();
         let mut fire_packets = 0usize;
         let mut flare_spawns = 0usize;
         let mut damage_packets = 0usize;
         let mut total_damage = 0.0_f32;
+        let hit = StreamHit {
+            attacker_id: 1,
+            target_id: 2,
+            class: WeaponClass::Flame,
+            is_bot: false,
+            person: false,
+        };
 
-        // Simulate 1.0 s (80 ticks @ 80 Hz) of continuous Cutting Laser fire (60 dmg/tick).
+        // One second at 80 Hz, 60 damage a tick. Two mounts fire in every tick.
         for tick in 0..80 {
             let t = (tick as f32) * (1.0 / 80.0);
-            if coalescer.allow_fire(1, t) {
+            if coalescer.allow_fire(1, WeaponClass::Flame, t) {
                 fire_packets += 1;
+                assert!(coalescer.allow_fire(1, WeaponClass::Flame, t));
             }
             if coalescer.allow_flare(1, t) {
                 flare_spawns += 1;
             }
-            coalescer.record_damage(1, 2, false, false, 60.0, t);
-            for (att, tgt, is_bot, _, dmg) in coalescer.flush_due_damage(t) {
-                assert_eq!((att, tgt, is_bot), (1, 2, false));
+            coalescer.record_damage(hit, 60.0, t);
+            for (from, damage) in coalescer.flush_due_damage(t) {
+                assert_eq!(from, hit);
                 damage_packets += 1;
-                total_damage += dmg;
+                total_damage += damage;
             }
         }
-        // Advance 3 idle ticks after release -> remaining partial burst flushes cleanly.
-        for (att, tgt, is_bot, _, dmg) in coalescer.flush_due_damage(1.0 + 3.0 / 80.0) {
-            assert_eq!((att, tgt, is_bot), (1, 2, false));
+        // Three idle ticks after the trigger is released the rest goes out.
+        for (from, damage) in coalescer.flush_due_damage(1.0 + 3.0 / 80.0) {
+            assert_eq!(from, hit);
             damage_packets += 1;
-            total_damage += dmg;
+            total_damage += damage;
         }
 
         assert!(

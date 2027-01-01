@@ -78,6 +78,8 @@ pub struct ShellNetClient {
     pub refused: Option<String>,
     /// The packet that got us into the current room.
     joined_with: Option<String>,
+    /// Proves to the server that we are the player it just lost.
+    pub resume_token: Option<String>,
     pub rejoin: Option<Rejoin>,
     pub ws_connected: bool,
     pub rooms: Vec<RoomSummaryDto>,
@@ -139,6 +141,7 @@ impl ShellNetClient {
             ws_handle: None,
             refused: None,
             joined_with: None,
+            resume_token: None,
             rejoin: None,
             ws_connected: false,
             rooms: Vec::new(),
@@ -372,8 +375,15 @@ impl ShellNetClient {
             None if self.local_peer_id.is_some() => 0,
             None => return None,
         };
+        let mut packet = self.joined_with.clone()?;
+        if let Some(token) = &self.resume_token
+            && let Ok(mut join) = serde_json::from_str::<serde_json::Value>(&packet)
+        {
+            join["resume"] = token.as_str().into();
+            packet = join.to_string();
+        }
         (tries < REJOIN_TRIES).then_some(Rejoin {
-            packet: self.joined_with.clone()?,
+            packet,
             tries: tries + 1,
             at: Some(now + f64::from(tries + 1) * 1.5),
         })
@@ -401,6 +411,7 @@ impl ShellNetClient {
         self.ws_events = Arc::new(Mutex::new(VecDeque::new()));
         self.refused = None;
         self.joined_with = None;
+        self.resume_token = None;
         self.rejoin = None;
         self.ws_connected = false;
         self.last_sent_custom_vdf = None;
@@ -797,6 +808,10 @@ mod tests {
             net.local_peer_id = Some(7);
             net
         };
+        let mut net = lost();
+        net.resume_token = Some("t1".to_string());
+        let first = net.plan_rejoin(10.).expect("a first try");
+        assert_eq!(first.packet, r#"{"resume":"t1"}"#);
         let mut net = lost();
         let mut tries = 0;
         while let Some(next) = net.plan_rejoin(10.) {

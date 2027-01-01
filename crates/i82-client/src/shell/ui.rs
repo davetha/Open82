@@ -1457,7 +1457,11 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
             ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
-            ("PLAY AGAIN", ShellAction::RestartCurrent),
+            if shell.online_game_over() {
+                ("MULTIPLAYER", ShellAction::Nav(ShellScreen::Multiplayer))
+            } else {
+                ("PLAY AGAIN", ShellAction::RestartCurrent)
+            },
         ],
         _ => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
@@ -1637,14 +1641,16 @@ fn render_pause_strip(
             chrome,
         );
     }
-    spawn_small_btn(
-        commands,
-        btns,
-        "Restart",
-        ShellAction::RestartCurrent,
-        C_AMBER,
-        chrome,
-    );
+    if !shell.online_game_over() {
+        spawn_small_btn(
+            commands,
+            btns,
+            "Restart",
+            ShellAction::RestartCurrent,
+            C_AMBER,
+            chrome,
+        );
+    }
     spawn_small_btn(
         commands,
         btns,
@@ -5889,7 +5895,10 @@ fn render_mobile_shell(
         for (label, action, color) in [
             ("RESTART", ShellAction::RestartCurrent, C_AMBER),
             ("EXIT MISSION", ShellAction::ExitToMainMenu, C_RED),
-        ] {
+        ]
+        .into_iter()
+        .skip(usize::from(shell.online_game_over()))
+        {
             spawn_mobile_chip_btn(commands, hdr, label, action, color, chrome);
         }
         spawn_mobile_chip_btn(

@@ -4,14 +4,16 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::image::TextureFormatPixelInfo;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use i82_render::VehicleShockSkin;
 use i82_sim::weapons::WeaponClass;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 
-use crate::{ActiveSim, CameraMode, FlyCamera, VfxAssets};
+use crate::{ActiveSim, CameraMode, FlyCamera, SimVehicleVisual, VfxAssets};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PuffKind {
@@ -41,9 +43,13 @@ pub enum PuffKind {
     Blaze,
     /// Type 0x14, `pfx_flame.tga`: from a car a HaVIK dart sticks in.
     Spark,
+    /// Type 0x1a, `xplna01..08.tga`: small flames that stick to a burning car.
+    CarFlame,
 }
 
-pub const KINDS: usize = 14;
+pub const KINDS: usize = 15;
+/// 0x1018d4f5: eight pictures, ten a second, side by side in one texture.
+pub const CAR_FLAME_FRAMES: usize = 8;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
 const RIBBON: usize = KINDS;
 /// Marks trail entries that belong to a flare's slot instead of a projectile.
@@ -51,6 +57,12 @@ const FLARE_ID: u64 = 1 << 63;
 const MAX_PUFFS: usize = 6000;
 /// A chip karpoon gasses for this long (0x10233414).
 const GAS_SECONDS: f32 = 2.5;
+/// A burning car smokes 40 times a second; each puff grows to six metres.
+const SMOKE_SHARE: f32 = if cfg!(target_arch = "wasm32") {
+    0.3
+} else {
+    1.0
+};
 /// Fire and its smoke are metres wide, so a browser gets fewer.
 const MAX_FIRE: usize = if cfg!(target_arch = "wasm32") {
     300
@@ -87,6 +99,9 @@ struct Puff {
     turn: f32,
     spin: f32,
     smoked: bool,
+    /// The car this flame sticks to, and where on it.
+    stuck: Option<(u32, Vec3)>,
+    width: f32,
 }
 
 impl Puff {
@@ -103,6 +118,7 @@ impl Puff {
             PuffKind::Gas => 3.0 + r,
             PuffKind::Fire | PuffKind::Blaze => 1.5 + r,
             PuffKind::Spark => 3.0,
+            PuffKind::CarFlame => 0.5 + 0.5 * r,
         };
         let (vel, accel) = match kind {
             PuffKind::Paint => {
@@ -115,7 +131,10 @@ impl Puff {
             PuffKind::Soot => (vel, Vec3::Y * -0.1),
             _ => (vel, Vec3::ZERO),
         };
-        let spins = !matches!(kind, PuffKind::Missile | PuffKind::Flare | PuffKind::Spark);
+        let spins = !matches!(
+            kind,
+            PuffKind::Missile | PuffKind::Flare | PuffKind::Spark | PuffKind::CarFlame
+        );
         Self {
             kind,
             pos,
@@ -126,6 +145,8 @@ impl Puff {
             turn: if spins { unit(rng) * TAU } else { 0.0 },
             spin: if spins { unit(rng) * 4.0 - 2.0 } else { 0.0 },
             smoked: false,
+            stuck: None,
+            width: 0.0,
         }
     }
 
@@ -168,6 +189,8 @@ impl Puff {
             PuffKind::Gas => 0.2 + 4.3 * k,
             PuffKind::Blaze => 10.0,
             PuffKind::Spark => 0.2,
+            // 0x101813df
+            PuffKind::CarFlame => self.width * (1.0 - k),
         }
     }
 
@@ -182,6 +205,7 @@ impl Puff {
             PuffKind::Steam => (0.5, 0.5),
             PuffKind::Soot | PuffKind::Fire | PuffKind::Blaze => (0.2, 0.8),
             PuffKind::Spark => return 1.0,
+            PuffKind::CarFlame => (0.0, 0.5),
             PuffKind::Flare => (0.2, 0.3),
             PuffKind::Gas => (0.0, 1.0),
         };
@@ -197,6 +221,48 @@ impl Puff {
 pub(crate) fn unit(rng: &mut u32) -> f32 {
     *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     ((*rng >> 16) as f32) / 65_536.0
+}
+
+/// A random place on a triangle that faces up, sunk a little into the body.
+fn upward_spot(faces: &[[Vec3; 3]], at: &Transform, rng: &mut u32) -> Option<Vec3> {
+    let down = at.rotation.inverse() * (Vec3::Y * -0.25);
+    for attempt in 0..200 {
+        let pick = (unit(rng) * faces.len() as f32) as usize;
+        let [a, b, c] = *faces.get(pick)?;
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        if (at.rotation * normal).y > 0.7 - 0.005 * attempt as f32 {
+            let (mut u, mut v) = (unit(rng), unit(rng));
+            if u + v > 1.0 {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            return Some(a + (b - a) * u + (c - a) * v + down);
+        }
+    }
+    None
+}
+
+/// Same-sized pictures side by side.
+pub fn side_by_side(frames: &[Image]) -> Option<Image> {
+    let first = frames.first()?;
+    let (w, h) = (first.width() as usize, first.height() as usize);
+    // Only the full-size picture; the smaller copies behind it are left out.
+    let row = w * first.texture_descriptor.format.pixel_size().ok()?;
+    let mut data = Vec::with_capacity(row * h * frames.len());
+    for y in 0..h {
+        for f in frames {
+            data.extend_from_slice(f.data.as_ref()?.get(y * row..(y + 1) * row)?);
+        }
+    }
+    let size = bevy::render::render_resource::Extent3d {
+        width: (w * frames.len()) as u32,
+        height: h as u32,
+        depth_or_array_layers: 1,
+    };
+    let mut sheet = first.clone();
+    sheet.texture_descriptor.mip_level_count = 1;
+    sheet.texture_descriptor.size = size;
+    sheet.data = Some(data);
+    Some(sheet)
 }
 
 #[derive(Default)]
@@ -275,6 +341,10 @@ pub struct ShotPuffs {
     /// Where each shot last dropped a puff.
     last: HashMap<u64, Vec3>,
     burst_chaff: HashMap<usize, f32>,
+    /// Time left over from the last flame, per burning car.
+    burning: HashMap<u32, f32>,
+    /// The same for the smoke where flame throwers hit.
+    scorch: f32,
     /// Cars with a fresh chip karpoon in them, and for how long.
     gas: Vec<(u32, f32)>,
     rng: u32,
@@ -289,6 +359,8 @@ impl Default for ShotPuffs {
             ribbons: HashMap::new(),
             last: HashMap::new(),
             burst_chaff: HashMap::new(),
+            burning: HashMap::new(),
+            scorch: 0.0,
             gas: Vec::new(),
             rng: 0x1982_0d07,
             arena: None,
@@ -310,7 +382,7 @@ pub fn tint(slot: usize) -> Color {
 
 /// Flames go over their own smoke.
 pub fn depth_bias(slot: usize) -> f32 {
-    if slot == PuffKind::Fire as usize {
+    if slot == PuffKind::Fire as usize || slot == PuffKind::CarFlame as usize {
         1.0
     } else {
         0.0
@@ -467,18 +539,70 @@ impl ShotPuffs {
         self.gas = gas;
     }
 
+    /// 0x100bd3d3: 40 flames a second on whatever part of the body points up (0x10180ec0).
+    fn burn_cars(
+        &mut self,
+        sim: &i82_sim::SimSession,
+        bodies: &HashMap<u32, (Transform, &[[Vec3; 3]])>,
+        dt: f32,
+    ) {
+        let on_fire = |v: &&i82_sim::vehicle::VehicleState| {
+            !v.destroyed && !v.mission_hidden && v.threats.fire_timer > 0.0
+        };
+        self.burning
+            .retain(|id, _| sim.vehicles.iter().filter(on_fire).any(|v| v.id == *id));
+        let detail = sim.world.particle_detail.clamp(0.0, 1.0);
+        for car in sim.vehicles.iter().filter(on_fire) {
+            let Some((at, faces)) = bodies.get(&car.id) else {
+                continue;
+            };
+            let due = self.burning.entry(car.id).or_insert(0.0);
+            *due += dt * 40.0 * (0.25 + 0.75 * detail);
+            let count = *due as u32;
+            *due -= count as f32;
+            for _ in 0..count {
+                if let Some(local) = upward_spot(faces, at, &mut self.rng) {
+                    self.add(PuffKind::CarFlame, at.transform_point(local), Vec3::ZERO);
+                    if let Some(flame) = self.puffs.last_mut() {
+                        flame.stuck = Some((car.id, local));
+                        flame.width = 0.75 * (0.5 + 0.5 * unit(&mut self.rng));
+                    }
+                }
+            }
+        }
+        for p in &mut self.puffs {
+            if let Some((at, local)) = p
+                .stuck
+                .and_then(|(id, local)| Some((bodies.get(&id)?.0, local)))
+            {
+                p.pos = at.transform_point(local) + Vec3::Y * p.width * (p.age / p.life);
+            }
+        }
+        // 0x10185a92: black smoke where a flame thrower's jet ends in something.
+        self.scorch += dt * 30.0 * SMOKE_SHARE;
+        if self.scorch >= 1.0 {
+            self.scorch = self.scorch.fract();
+            for hit in sim.flame_hits() {
+                self.add(PuffKind::Soot, hit, Vec3::Y * 2.0);
+            }
+        }
+    }
+
     fn step(&mut self, dt: f32) {
         let mut smoke = Vec::new();
         self.puffs.retain_mut(|p| {
             let alive = p.step(dt);
-            if p.kind == PuffKind::Fire && !p.smoked && p.age >= p.life * 0.5 {
+            let fire = matches!(p.kind, PuffKind::Fire | PuffKind::CarFlame);
+            if fire && !p.smoked && p.age >= p.life * 0.5 {
                 p.smoked = true;
-                smoke.push(p.pos);
+                smoke.push((p.pos, p.kind == PuffKind::CarFlame));
             }
             alive
         });
-        for pos in smoke {
-            self.add(PuffKind::Soot, pos, Vec3::Y * 2.0);
+        for (pos, car) in smoke {
+            if !car || unit(&mut self.rng) < SMOKE_SHARE {
+                self.add(PuffKind::Soot, pos, Vec3::Y * 2.0);
+            }
         }
         self.ribbons.retain(|_, r| r.step(dt));
     }
@@ -488,16 +612,31 @@ impl ShotPuffs {
         for p in &self.puffs {
             let half = p.size() * 0.5;
             let (s, c) = p.turn.sin_cos();
-            let (x, y) = ((right * c + up * s) * half, (up * c - right * s) * half);
+            // 0x1019429d, 0x101813df: a car's flames only lose height.
+            let flank = if p.kind == PuffKind::CarFlame {
+                0.2
+            } else {
+                half
+            };
+            let (x, y) = ((right * c + up * s) * flank, (up * c - right * s) * half);
             // Linear values; the soot is the original's grey 32.
             let shade = match p.kind {
                 PuffKind::Shell => 0.74,
                 PuffKind::Soot => 0.0144,
                 _ => 1.0,
             };
+            let (u0, u1) = if p.kind == PuffKind::CarFlame {
+                let wide = 1.0 / CAR_FLAME_FRAMES as f32;
+                let frame = (p.age * 10.0) as usize % CAR_FLAME_FRAMES;
+                // Half a pixel in, or the next picture shines through.
+                let left = frame as f32 * wide;
+                (left + wide / 64.0, left + wide * 63.0 / 64.0)
+            } else {
+                (0.0, 1.0)
+            };
             out[p.kind as usize].quad(
                 [p.pos - x - y, p.pos + x - y, p.pos + x + y, p.pos - x + y],
-                [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+                [[u0, 1.0], [u1, 1.0], [u1, 0.0], [u0, 0.0]],
                 [[shade, shade, shade, p.alpha()]; 4],
             );
         }
@@ -532,6 +671,8 @@ pub fn shot_puffs_system(
     mut state: ResMut<ShotPuffs>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut shown: Query<&mut Visibility>,
+    cars: Query<(&SimVehicleVisual, &Transform)>,
+    skins: Query<(&ChildOf, &VehicleShockSkin)>,
 ) {
     let (Some(sim), Some(vfx)) = (sim, vfx) else {
         return;
@@ -569,6 +710,14 @@ pub fn shot_puffs_system(
     state.step(time.delta_secs().min(0.1));
     state.feed(&sim.session);
     state.vent(&sim.session, time.delta_secs().min(0.1));
+    let bodies = skins
+        .iter()
+        .filter_map(|(parent, skin)| {
+            let (car, at) = cars.get(parent.parent()).ok()?;
+            Some((car.vehicle_id, (*at, skin.faces.as_slice())))
+        })
+        .collect();
+    state.burn_cars(&sim.session, &bodies, time.delta_secs().min(0.1));
     // The fire picture has a dark heart, so nearer puffs must cover farther ones.
     let eye = cam.translation();
     state.puffs.sort_unstable_by(|a, b| {
@@ -651,6 +800,48 @@ pub(crate) fn fill(mesh: &mut Mesh, batch: Batch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_strip_leaves_out_the_smaller_copies() {
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        let frame = |shade: u8| {
+            let size = Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            };
+            let mut image = Image::new_fill(
+                size,
+                TextureDimension::D2,
+                &[shade; 4],
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::default(),
+            );
+            image.texture_descriptor.mip_level_count = 2;
+            image.data.as_mut().unwrap().extend([99; 4]);
+            image
+        };
+        let sheet = side_by_side(&[frame(1), frame(2)]).expect("a strip");
+        assert_eq!((sheet.width(), sheet.height()), (4, 2));
+        let row = [[1u8; 8], [2; 8]].concat();
+        assert_eq!(sheet.data, Some([row.clone(), row].concat()));
+    }
+
+    #[test]
+    fn flames_sit_only_on_faces_that_look_up() {
+        let roof = [Vec3::Y, Vec3::Y + Vec3::Z, Vec3::Y + Vec3::X];
+        let floor = [Vec3::ZERO, Vec3::X, Vec3::Z];
+        let mut rng = 7;
+        for _ in 0..50 {
+            let at = Transform::IDENTITY;
+            let spot = upward_spot(&[roof, floor], &at, &mut rng).expect("a spot");
+            assert!((spot.y - 0.75).abs() < 1e-5);
+            // Upside down the floor burns.
+            let over = Transform::from_rotation(Quat::from_rotation_x(PI));
+            let spot = upward_spot(&[roof, floor], &over, &mut rng).expect("a spot");
+            assert!((spot.y - 0.25).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn a_fast_missile_leaves_an_even_row_of_puffs() {

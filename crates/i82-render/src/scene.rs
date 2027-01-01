@@ -1040,7 +1040,9 @@ mod tests {
         // includes every split UV island, in deterministic chunk order.
         let colors = |world: &mut World, root: Entity, meshes: &Assets<Mesh>| {
             let mut out = Vec::new();
-            for (handle, parent) in world.query::<(&Mesh3d, &ChildOf)>().iter(world) {
+            let mut ground =
+                world.query_filtered::<(&Mesh3d, &ChildOf), Without<crate::SkyFollowCamera>>();
+            for (handle, parent) in ground.iter(world) {
                 if parent.parent() == root
                     && let Some(VertexAttributeValues::Float32x4(rgb)) = meshes
                         .get(&handle.0)
