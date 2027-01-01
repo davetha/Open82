@@ -139,6 +139,10 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             "t25" if t == 200 => {
                 sim.pedestrian.position.y += 14.;
                 sim.pedestrian.grounded = false;
+                // The fall is under test, so the robot may not get there first.
+                for loadout in &mut sim.vehicle_weapons[1..] {
+                    loadout.clear();
+                }
             }
             "t21" if (120..=601).contains(&t) => {
                 let pos = rt.path_anchor(9).unwrap();

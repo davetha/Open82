@@ -238,6 +238,9 @@ fn setup_shell_system(
         state.subtitles_enabled = saved.subtitles_enabled;
         state.bail_out_dive = saved.bail_out_dive;
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
+        if let Some(lobby) = saved.lobby.clone() {
+            lobby.restore(&mut state);
+        }
         has_explicit_variant = restore_player(&mut state, saved);
     }
 
@@ -373,6 +376,7 @@ fn persist_shell_settings(
         last_trip_mission: shell.last_trip_mission.clone(),
         trip_skill: Some(shell.trip_skill),
         trip_save_slots: shell.trip_save_slots.to_vec(),
+        lobby: Some(state::LobbyChoices::of(shell)),
     };
     settings.save(shell.game_dir.as_ref());
 }
@@ -1008,6 +1012,8 @@ fn shell_button_system(
                     | ShellAction::LaunchTraining(_)
                     | ShellAction::LaunchInstantPreset(_)
                     | ShellAction::LaunchInstantAction
+                    | ShellAction::LostLaunchVehicle(_)
+                    | ShellAction::LostLaunchOrphanVault
             )
         {
             leave_multiplayer(&mut net, active_sim.as_deref_mut());
@@ -1027,7 +1033,11 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::ResumeOrQuickDrive => {
-                if shell.has_launched_game && active_sim.is_some() {
+                if shell.match_result.is_some() && !net.ws_connected {
+                    // That game is over, so there is nothing to go back to.
+                    shell.screen = ShellScreen::MatchResult;
+                    shell.dirty = true;
+                } else if shell.has_launched_game && active_sim.is_some() {
                     shell.open = false;
                     shell.dirty = true;
                 } else {
@@ -1053,8 +1063,11 @@ fn shell_button_system(
                             serde_json::json!({ "type": "restart_match" }).to_string(),
                         );
                         shell.open = false;
-                        shell.dirty = true;
+                    } else {
+                        shell.status_message =
+                            Some("Only the host can restart an online match".into());
                     }
+                    shell.dirty = true;
                 } else if let Some(spec) = shell.last_launch.clone() {
                     queue_launch_spec(shell, &mut pending, spec);
                 } else {
@@ -2560,6 +2573,9 @@ fn shell_button_system(
                     net.send_ws_json(serde_json::json!({ "type": "restart_match" }).to_string());
                     shell.open = false;
                     shell.dirty = true;
+                } else if net.ws_connected {
+                    shell.status_message = Some("Only the host can restart an online match".into());
+                    shell.dirty = true;
                 } else if let Some(spec) = shell.last_launch.clone() {
                     queue_launch_spec(shell, &mut pending, spec);
                 } else {
@@ -2838,6 +2854,13 @@ fn shell_net_and_art_poll_system(
     if let (Some(sh), Some(sim)) = (shell.as_deref_mut(), active_sim.as_deref())
         && sh.loading_level.is_none()
     {
+        // An online level can replace a finished mission without a launch from this menu.
+        if net.ws_connected
+            && sim.session.mission_runtime.is_none()
+            && matches!(sh.match_result, Some(MatchResultSummary::Mission { .. }))
+        {
+            sh.match_result = None;
+        }
         // Retail 0x100d8768..0x100d9881: honor the 20.0 s post-match celebration window
         // (skippable anytime with [Enter]) by opening MatchResult on `match_exit_due()`.
         let exit_due =
@@ -2939,15 +2962,20 @@ fn shell_net_and_art_poll_system(
             // when room peer membership changed, or every 5 seconds as a lightweight keepalive.
             // Transitioning Some(_) -> None sends Some("") (explicit clear token per mp.rs Wave 86B).
             net.vdf_keepalive_accum += 0.05;
+            // Other players must not see this player's own build on a car borrowed in the arena.
+            let custom_vdf = sim
+                .persisted_custom_vdf
+                .as_deref()
+                .filter(|_| player.own_build);
             let (custom_vdf_wire, sent_update) = next_outbound_custom_vdf(
-                sim.persisted_custom_vdf.as_deref(),
+                custom_vdf,
                 net.last_sent_custom_vdf.as_deref(),
                 net.peers.len(),
                 net.last_sent_vdf_peer_count,
                 net.vdf_keepalive_accum,
             );
             if sent_update {
-                net.last_sent_custom_vdf = sim.persisted_custom_vdf.clone();
+                net.last_sent_custom_vdf = custom_vdf.map(str::to_owned);
                 net.last_sent_vdf_peer_count = net.peers.len();
                 net.vdf_keepalive_accum = 0.0;
             }
@@ -3441,7 +3469,7 @@ fn handle_ws_packet(
         "peer_fired" => {
             if let Some(sim) = active_sim {
                 let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                if Some(pid) != net.local_peer_id {
+                if Some(pid) != net.local_peer_id && !sim.session.is_host_bot(pid) {
                     let origin = json_vec3(v.get("origin"));
                     let velocity = json_vec3(v.get("velocity"));
                     let damage = v.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
@@ -3465,7 +3493,7 @@ fn handle_ws_packet(
         "peer_dropped_hazard" => {
             if let Some(sim) = active_sim {
                 let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                if Some(pid) != net.local_peer_id {
+                if Some(pid) != net.local_peer_id && !sim.session.is_host_bot(pid) {
                     let kind = match v.get("kind").and_then(|s| s.as_str()).unwrap_or("oil") {
                         "fire" => i82_sim::weapons::HazardKind::FirePatch,
                         "mine" => i82_sim::weapons::HazardKind::ProximityMine,
@@ -3482,7 +3510,7 @@ fn handle_ws_packet(
         "peer_decoy" => {
             if let Some(sim) = active_sim {
                 let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                if Some(pid) != net.local_peer_id {
+                if Some(pid) != net.local_peer_id && !sim.session.is_host_bot(pid) {
                     let is_flare = v.get("is_flare").and_then(|b| b.as_bool()).unwrap_or(true);
                     let pos = json_vec3(v.get("pos"));
                     let vel = json_vec3(v.get("velocity"));
@@ -3679,6 +3707,21 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
         match_time,
         &scores,
     );
+    for s in v
+        .get("scores")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let get = |key| s.get(key).and_then(|x| x.as_i64());
+        if let (Some(vid), Some(kills), Some(saves)) = (
+            s.get("vid").and_then(|x| x.as_u64()),
+            get("net_kills"),
+            get("net_saves"),
+        ) {
+            session.apply_net_counts(vid as u32, kills as i32, saves as i32);
+        }
+    }
     if match_over {
         // Results open 20 s after the end, on the host's clock.
         let mr = &mut session.mode_runtime;

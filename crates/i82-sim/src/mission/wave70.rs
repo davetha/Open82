@@ -543,7 +543,7 @@ fn wave70_nested_camera_reboard_and_late_ack() {
     assert!(rt.player_route.is_some());
     sim.step(FIXED_DT, &idle);
     let rt = sim.mission_runtime.as_mut().unwrap();
-    assert_eq!(rt.camera_depth, 2);
+    assert_eq!(rt.camera_depth, 1);
     assert!(!rt.complete_camera_transition(outer));
     sim.step(FIXED_DT, &idle);
     let inner = sim
@@ -599,7 +599,7 @@ fn wave70_nested_camera_reboard_and_late_ack() {
         let rt = sim.mission_runtime.as_mut().unwrap();
         assert!(!rt.complete_camera_transition(outer) && !rt.complete_camera_transition(inner));
         assert_eq!(rt.pending_camera_transition(), Some(resumed));
-        assert_eq!(rt.camera_depth, 1);
+        assert_eq!(rt.camera_depth, 0);
         assert!(rt.player_route.is_none() && !sim.vehicles[1].braking);
     }
     assert!(

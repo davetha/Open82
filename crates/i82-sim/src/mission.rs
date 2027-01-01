@@ -356,6 +356,10 @@ pub struct MissionRuntime {
     pedestrians: BTreeMap<i32, PedestrianState>,
     /// Each actor's own body, from the map's `File` or `Driver` line.
     models: HashMap<i32, String>,
+    /// Who each guarding driver guards, so that the post moves along with them.
+    guarding: HashMap<String, i32>,
+    /// Route ends already reported to the script, until the next order.
+    arrivals_read: BTreeSet<String>,
     foot_shots: Vec<(u32, Vec3, Vec3)>,
     next_walker: i32,
     pub(crate) freeze_actors: bool,
@@ -469,6 +473,8 @@ impl MissionRuntime {
             artillery: BTreeMap::new(),
             pedestrians: BTreeMap::new(),
             models: HashMap::new(),
+            guarding: HashMap::new(),
+            arrivals_read: BTreeSet::new(),
             foot_shots: Vec::new(),
             next_walker: 0,
             freeze_actors: false,
@@ -1743,6 +1749,15 @@ impl MissionRuntime {
 
     pub fn step(&mut self, view: &mut MissionWorldView<'_>, dt: f32) -> Vec<MissionAction> {
         self.begin_attacks(view.recent_attacks);
+        for (actor, target) in std::mem::take(&mut self.guarding) {
+            let post = self.resolve_actor_pos(target, view);
+            if let Some(ActorOrder::Guard(at)) = self.actor_orders.get_mut(&actor) {
+                if let Some((position, false)) = post {
+                    *at = position;
+                }
+                self.guarding.insert(actor, target);
+            }
+        }
         self.player_route = None;
         // 0x1000e90b..e92c runs before the thread walk. 0x100f0136
         // accepts the first due verdict only. Earlier writes can be replaced.
@@ -2308,13 +2323,14 @@ impl MissionRuntime {
                     if self.camera_depth == 0 {
                         self.player_route_cancelled = false;
                     }
-                    self.camera_depth = self.camera_depth.saturating_add(1);
-                    if self.camera_depth == 1 {
+                    // 0x100107b0 and 0x100107f0 write a flag. One pop ends any number of pushes.
+                    if self.camera_depth == 0 {
                         self.scene_camera.pose = None;
                     }
+                    self.camera_depth = 1;
                     self.player_route = None;
                 } else if name == "popCam" {
-                    self.camera_depth = self.camera_depth.saturating_sub(1);
+                    self.camera_depth = 0;
                     self.player_route = None;
                 }
                 self.camera_command = None;
@@ -2686,7 +2702,9 @@ impl MissionRuntime {
                     // Scripts reissue the order each tick. Only the final
                     // waypoint counts as arrival (t09 CrossPath1).
                     let pos = self.resolve_actor_pos(id, view).map(|x| x.0);
-                    let mut index = match self.routes.get(&actor) {
+                    // A path ordered again after its end was reported starts over.
+                    let again = self.arrivals_read.contains(&actor);
+                    let mut index = match self.routes.get(&actor).filter(|_| !again) {
                         Some(&Route::Path {
                             path: old,
                             index: i,
@@ -2728,6 +2746,7 @@ impl MissionRuntime {
                             intent,
                         },
                     );
+                    self.arrivals_read.remove(&actor);
                     let point = Vec3::from_array(points[index]);
                     // Reissued cinematic paths drive USER only during the shot.
                     // A persistent order must not seize control after a skip.
@@ -2754,18 +2773,14 @@ impl MissionRuntime {
                         .and_then(|(ped, i)| ped.approach_door(&view.vehicles[i], view.world))
                         .unwrap_or(dst);
                     self.routes.remove(&actor);
+                    self.arrivals_read.remove(&actor);
                     self.actor_orders.insert(actor, ActorOrder::Goto(dst));
                 }
             }
             "guard" => {
                 if let Some(actor) = self.actor_name(arg_val(0)).map(str::to_owned)
-                    && let Some(dst) = if self.artillery.contains_key(&arg_val(0)) {
-                        // BUNK guard takes an object handle (0x1000a54f).
-                        self.resolve_actor_pos(arg_val(1), view).map(|x| x.0)
-                    } else {
-                        self.path_anchor(arg_val(1))
-                            .or_else(|| self.resolve_actor_pos(arg_val(1), view).map(|x| x.0))
-                    }
+                    // An object handle for guns (0x1000a54f) and drivers (0x1000a5b7) alike.
+                    && let Some((dst, _)) = self.resolve_actor_pos(arg_val(1), view)
                 {
                     let target = arg_val(1);
                     if let Some(gun) = self.artillery.get_mut(&arg_val(0)) {
@@ -2774,6 +2789,7 @@ impl MissionRuntime {
                         }
                         gun.guard_target = usize::try_from(target).ok();
                     }
+                    self.guarding.insert(actor.clone(), target);
                     self.actor_orders.insert(actor, ActorOrder::Guard(dst));
                 }
             }
@@ -3051,19 +3067,21 @@ impl MissionRuntime {
                 }
             }
             "isArrived" => {
-                let actor = self.actor_name(arg_val(0)).unwrap_or("");
+                // 0x10010df0 clears the flag as it reads it, and guarding never sets it.
+                let actor = self.actor_name(arg_val(0)).unwrap_or("").to_owned();
                 let pos = self.resolve_actor_pos(arg_val(0), view).map(|x| x.0);
-                self.threads[tidx].cond = match (self.actor_order(actor), pos) {
-                    (Some(ActorOrder::Goto(_)), _) if matches!(self.routes.get(actor), Some(Route::Path {path,index,..}) if index+1 < self.script.paths[*path].points.len()) => {
+                let there = match (self.actor_order(&actor), pos) {
+                    (Some(ActorOrder::Goto(_)), _) if matches!(self.routes.get(&actor), Some(Route::Path {path,index,..}) if index+1 < self.script.paths[*path].points.len()) => {
                         false
                     }
-                    (Some(ActorOrder::Goto(dst)) | Some(ActorOrder::Guard(dst)), Some(p)) => {
+                    (Some(ActorOrder::Goto(dst)), Some(p)) => {
                         let dx = p.x - dst.x;
                         let dz = p.z - dst.z;
                         (dx * dx + dz * dz).sqrt() <= 18.0
                     }
                     _ => false,
                 };
+                self.threads[tidx].cond = there && self.arrivals_read.insert(actor);
             }
             "isAtFollow" => {
                 // 0x10010e30 consumes the AI result, without resampling poses.
@@ -3159,23 +3177,37 @@ impl MissionRuntime {
                     // The initial best squared distance is 250000, and
                     // neither a neutral observer nor a neutral candidate
                     // participates. Arena FFA uses its own team mapping.
+                    // The list holds every living actor: drivers, people on foot and guns.
                     let nearest = self
                         .script
                         .objects
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, _)| {
-                            let vi = self.vehicle_index(i as i32, view)?;
-                            let v = &view.vehicles[vi];
-                            let distance_sq = v.position.distance_squared(origin);
-                            (Some(vi) != exclude
-                                && v.occupied
-                                && v.is_active()
+                        .filter_map(|(i, name)| {
+                            let id = i as i32;
+                            let (position, other) = if name.eq_ignore_ascii_case("USER")
+                                && *view.control == ControlMode::OnFoot
+                            {
+                                let ped = &*view.pedestrian;
+                                (ped.health > 0.).then_some((ped.position, self.user_team?))?
+                            } else if let Some(ped) = self.pedestrians.get(&id) {
+                                (ped.health > 0. && !self.is_hidden(name))
+                                    .then(|| (ped.position, self.person_team(id, ped)))?
+                            } else if let Some(gun) = self.artillery.get(&id) {
+                                (!gun.is_dead()).then_some((gun.position, gun.shooter.team))?
+                            } else {
+                                let vi = self.vehicle_index(id, view)?;
+                                let v = &view.vehicles[vi];
+                                (Some(vi) != exclude && v.occupied && v.is_active())
+                                    .then_some((v.position, v.team))?
+                            };
+                            let distance_sq = position.distance_squared(origin);
+                            (id != source
                                 && team != 0
-                                && v.team != 0
-                                && v.team != team
+                                && other != 0
+                                && other != team
                                 && distance_sq < 250_000.)
-                                .then_some((i as i32, distance_sq))
+                                .then_some((id, distance_sq))
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1));
                     self.write_cell(tidx, dst, nearest.map_or(-1, |(id, _)| id));
@@ -5817,3 +5849,6 @@ mod wave147;
 
 #[cfg(test)]
 mod wave245;
+
+#[cfg(test)]
+mod wave246;

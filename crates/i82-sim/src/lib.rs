@@ -530,6 +530,8 @@ pub struct SimSession {
     /// Peers whose wreck was already shown, by the time it blew up.
     remote_wrecks: std::collections::HashMap<u32, f32>,
     respawn_requested: bool,
+    /// Rounds fired this tick. A beam is gone again before the client can look it up.
+    pub launched: Vec<Projectile>,
     next_id: u64,
 }
 
@@ -853,6 +855,30 @@ impl SimSession {
         requested_mode: GameMode,
         bots_enabled: bool,
     ) -> Self {
+        Self::from_arena_scripted(
+            level_name,
+            msa,
+            terrain,
+            vfs,
+            player_vdf_override,
+            requested_mode,
+            bots_enabled,
+            bots_enabled,
+        )
+    }
+
+    /// `scripts` off plays a story or training map as a plain arena.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_arena_scripted(
+        level_name: &str,
+        msa: &MsaLevel,
+        terrain: MrmTerrain,
+        vfs: &dyn VfsProvider,
+        player_vdf_override: Option<&str>,
+        requested_mode: GameMode,
+        bots_enabled: bool,
+        scripts: bool,
+    ) -> Self {
         let world = SimWorld::from_arena(level_name, msa, terrain, vfs);
         let catalog = WeaponCatalog::load_from_vfs(vfs);
         let simtext = vfs
@@ -890,7 +916,7 @@ impl SimSession {
             msa,
             vfs,
             &catalog,
-            bots_enabled && effective_mode != GameMode::Race,
+            scripts && effective_mode != GameMode::Race,
         );
         // a01, t04, t17 and t25 place a pedestrian in User_Header. The player's
         // parked chassis is a distinct Object_Header at another position.
@@ -964,6 +990,7 @@ impl SimSession {
         );
         // USER owns a score slot even in missions that start on foot.
         p_veh.ambient = false;
+        p_veh.own_build = true;
         p_veh.contact_damage_bonus = p_contact;
         let p_ground = world.sample_ground(p_veh.position);
         p_veh.position.y = p_ground.height + 0.04;
@@ -1246,6 +1273,7 @@ impl SimSession {
             bail_out_dive: false,
             pending_cheats: Default::default(),
             net_events: Vec::new(),
+            launched: Vec::new(),
             remote_wrecks: Default::default(),
             respawn_requested: false,
             cheat_freeze_ai: false,
@@ -1360,7 +1388,12 @@ impl SimSession {
             && self.match_potato_timer_sec >= 10
         {
             hp.max_timer = self.match_potato_timer_sec as f32;
-            hp.timer = hp.timer.min(hp.max_timer);
+            // The first bomb is handed out before the room's fuse length is known.
+            hp.timer = if self.mode_runtime.match_time < 1. {
+                hp.max_timer
+            } else {
+                hp.timer.min(hp.max_timer)
+            };
         }
         self.mode_runtime.condition_limit = self.match_condition_limit;
         self.mode_runtime.team_count =
@@ -1401,6 +1434,7 @@ impl SimSession {
             let rot = self.vehicles[pidx].rotation;
             let name = spec.name.clone();
             self.vehicles[pidx].spec = spec;
+            self.vehicles[pidx].own_build = true;
             self.vehicles[pidx].contact_damage_bonus = contact;
             self.vehicles[pidx].reset_at(pos, rot);
             self.vehicles[pidx].reset_siren();
@@ -1482,6 +1516,7 @@ impl SimSession {
             let rot = self.vehicles[pidx].rotation;
             let name = format!("{} ({})", spec.name, vdf.variant_name);
             self.vehicles[pidx].spec = spec;
+            self.vehicles[pidx].own_build = true;
             self.vehicles[pidx].contact_damage_bonus = contact;
             self.vehicles[pidx].reset_at(pos, rot);
             self.vehicles[pidx].reset_siren();
@@ -2387,6 +2422,27 @@ impl SimSession {
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
     }
 
+    /// The host's signed totals. The plain counters cannot go below zero.
+    pub fn apply_net_counts(&mut self, wire_vid: u32, net_kills: i32, net_saves: i32) {
+        let id = self.from_wire_vid(wire_vid);
+        let mode = &mut self.mode_runtime;
+        let Some(row) = mode.scores.iter().find(|r| r.vehicle_id == id) else {
+            return;
+        };
+        let debt = |count: u32, net: i32| (count as i32).saturating_sub(net).max(0) as u32;
+        let kills = if mode.mode == GameMode::KillFest {
+            0
+        } else {
+            debt(row.kills, net_kills)
+        };
+        let owed = [kills, debt(row.saves, net_saves)];
+        if owed == [0; 2] {
+            mode.penalties.remove(&id);
+        } else {
+            mode.penalties.insert(id, owed);
+        }
+    }
+
     fn refresh_prop_support(&mut self) {
         for car in &mut self.vehicles {
             car.refresh_prop_support(&self.world);
@@ -2844,6 +2900,7 @@ impl SimSession {
     ) {
         let id = self.next_id;
         self.next_id += 1;
+        let marked = origin;
         let class = weapon_class.map(WeaponClass::from_slug).unwrap_or_else(|| {
             if splash_radius > 1.0 {
                 WeaponClass::Rocket
@@ -2894,7 +2951,12 @@ impl SimSession {
             id,
             owner_vehicle_id,
             class,
-            position: origin,
+            // The wire carries the marked ground point. The beam comes down onto it.
+            position: if class == WeaponClass::OrbitalUplink {
+                marked - velocity * weapons::LARS_DELAY
+            } else {
+                origin
+            },
             velocity,
             max_speed,
             damage,
@@ -3604,7 +3666,6 @@ impl SimSession {
                     && (v.up().y < 0.) == push
                     && v.carjack_allowed
                     && !self.remote_vehicle_ids.contains(&v.id)
-                    && (!v.occupied || v.team == 1 || self.mission_runtime.is_some())
             })
             .filter_map(|(i, v)| {
                 self.pedestrian
@@ -3613,6 +3674,65 @@ impl SimSession {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _, sign)| (i, sign))
+    }
+
+    /// Arena boarding. A car's ID is its driver's identity: it holds their score, their
+    /// objective and their place in an online room. So the cars change places and the IDs stay.
+    fn take_chassis(&mut self, vi: usize) {
+        if vi > 0 {
+            let (own, other) = (self.vehicles[0].id, self.vehicles[vi].id);
+            let evicted = self.vehicles[vi].occupied;
+            if evicted {
+                let at = self.vehicles[vi].objective_position();
+                self.mode_runtime.remove_objective_holder(other, Some(at));
+            }
+            self.vehicles.swap(0, vi);
+            self.vehicle_weapons.swap(0, vi);
+            self.vehicle_specials.swap(0, vi);
+            let (a, b) = self.vehicles.split_at_mut(vi);
+            let (mine, theirs) = (&mut a[0], &mut b[0]);
+            std::mem::swap(&mut mine.id, &mut theirs.id);
+            std::mem::swap(&mut mine.team, &mut theirs.team);
+            std::mem::swap(&mut mine.ambient, &mut theirs.ambient);
+            std::mem::swap(&mut mine.driver_name, &mut theirs.driver_name);
+            std::mem::swap(&mut mine.bot_aggression, &mut theirs.bot_aggression);
+            std::mem::swap(&mut mine.driver_lost, &mut theirs.driver_lost);
+            if evicted {
+                // The thrown-out driver comes back in the car left behind.
+                theirs.driver_lost = true;
+            } else if !theirs.driver_lost {
+                theirs.driver_name.clone_from(&theirs.spec.name);
+            }
+            theirs.occupied = false;
+            theirs.is_player = false;
+            mine.regen = None;
+            for p in &mut self.projectiles {
+                if p.target_vehicle_id == Some(own) {
+                    p.target_vehicle_id = Some(other);
+                } else if p.target_vehicle_id == Some(other) {
+                    p.target_vehicle_id = Some(own);
+                }
+            }
+            self.emitters.retire_mounts(own);
+            self.emitters.retire_mounts(other);
+            self.target_lock = TargetLockState::default();
+            for car in [&*mine, &*theirs] {
+                if let Some(row) = self
+                    .mode_runtime
+                    .scores
+                    .iter_mut()
+                    .find(|r| r.vehicle_id == car.id)
+                {
+                    row.vehicle_name.clone_from(&car.spec.name);
+                }
+            }
+        }
+        if let Some(team) = self.pedestrian.driver_team {
+            self.vehicles[0].team = team;
+        }
+        self.vehicles[0].seat_driver(true, None);
+        let (id, at) = (self.vehicles[0].id, self.vehicles[0].objective_position());
+        self.mode_runtime.change_body(id, id, at);
     }
 
     fn append_line(feed: &mut Vec<String>, msg: String) {
@@ -3723,6 +3843,7 @@ impl SimSession {
     }
 
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
+        let first_round = self.next_id;
         // 0x1005f747: the script's own inputs replace the player's during a scene.
         let watching;
         let presented = self
@@ -3884,29 +4005,66 @@ impl SimSession {
         }
         // The targeting interfaces take a vehicle-shaped motion sample.
         // Keep this aim point out of the roster, collisions and score table.
-        let foot_target = if self.mission_runtime.is_some()
-            && self.player_control == ControlMode::OnFoot
-            && self.pedestrian.health > 0.
-        {
+        let walker = |team: i32, position, velocity, yaw| {
             vehicles_snapshot.first().map(|v| {
                 let mut body = v.clone();
                 body.id = u32::MAX;
-                body.team = self
-                    .mission_runtime
-                    .as_ref()
-                    .and_then(|rt| rt.user_team)
-                    .unwrap_or(v.team);
-                body.position = self.pedestrian.position;
-                body.velocity = self.pedestrian.velocity;
-                body.yaw = self.pedestrian.yaw;
-                body.rotation = Quat::from_rotation_y(body.yaw);
+                body.team = team;
+                body.position = position;
+                body.velocity = velocity;
+                body.yaw = yaw;
+                body.rotation = Quat::from_rotation_y(yaw);
                 body.engine_running = false;
                 body.mission_hidden = false;
                 body.destroyed = false;
                 body
             })
+        };
+        let ped = &self.pedestrian;
+        let foot_target =
+            if self.player_control == ControlMode::OnFoot && ped.health > 0. && !freeze {
+                let home = self.vehicles.first().map_or(0, |v| v.team);
+                let team = match &self.mission_runtime {
+                    Some(rt) => rt.user_team.unwrap_or(home),
+                    None => ped.driver_team.unwrap_or(home),
+                };
+                walker(team, ped.position, ped.velocity, ped.yaw)
+            } else {
+                None
+            };
+        // Arena drivers hunt people on foot too. A walker keeps the driver's ID, as the
+        // objectives do, and the empty car with the same ID is not an enemy.
+        let mut foes = Vec::new();
+        if self.mission_runtime.is_none() {
+            let local = foot_target
+                .as_ref()
+                .filter(|_| self.vehicles.first().is_some_and(|v| v.regen.is_none()))
+                .map(|body| (self.vehicles[0].id, body.clone()));
+            let peers = self
+                .remote_pedestrians
+                .iter()
+                .filter(|p| !p.is_dead())
+                .filter_map(|p| Some((p.peer_id, walker(p.team, p.position, p.velocity, p.yaw)?)));
+            for (id, mut body) in local.into_iter().chain(peers) {
+                body.id = id;
+                body.occupied = true;
+                body.regen = None;
+                foes.push(body);
+            }
+            if !foes.is_empty() {
+                let walking: Vec<u32> = foes.iter().map(|b| b.id).collect();
+                foes.extend(
+                    vehicles_snapshot
+                        .iter()
+                        .filter(|v| !walking.contains(&v.id))
+                        .cloned(),
+                );
+            }
+        }
+        let foes: &[VehicleState] = if foes.is_empty() {
+            &vehicles_snapshot
         } else {
-            None
+            &foes
         };
         let mission_target = |name: &str| {
             if name.eq_ignore_ascii_case("user") && foot_target.is_some() {
@@ -3949,7 +4107,7 @@ impl SimSession {
                 .and_then(|rt| rt.actor_name(target))
                 .and_then(mission_target),
             Some((ActorOrder::Sit | ActorOrder::Follow(_), _)) => None,
-            _ => ai::combat_target(v, &vehicles_snapshot, &self.mode_runtime),
+            _ => ai::combat_target(v, foes, &self.mode_runtime),
         };
         for (vi, wlist) in self.vehicle_weapons.iter_mut().enumerate() {
             let shooter = &vehicles_snapshot[vi];
@@ -3960,6 +4118,15 @@ impl SimSession {
                 player_tgt_clone.as_ref()
             } else {
                 bot_targets[vi] = controller_target(shooter);
+                if self.mission_runtime.is_none() {
+                    let bot = &mut self.vehicles[vi];
+                    let foe = bot_targets[vi].map(|t| t.id);
+                    if foe != bot.bot_foe || bot.bot_foe_hold <= 0. {
+                        bot.bot_foe = foe;
+                        bot.bot_foe_hold = 5.;
+                    }
+                    bot.bot_foe_hold -= dt;
+                }
                 bot_targets[vi]
             };
             for w in wlist {
@@ -4022,18 +4189,13 @@ impl SimSession {
                             if let Some(rt) = &mut self.mission_runtime {
                                 rt.board_user(&mut self.vehicles[vi]);
                                 self.sync_driver_teams();
-                            } else {
-                                if let Some(team) = self.pedestrian.driver_team {
-                                    self.vehicles[vi].team = team;
-                                }
-                                self.vehicles[vi].seat_driver(true, None);
-                                let car = &self.vehicles[vi];
-                                self.mode_runtime.change_body(
-                                    self.vehicles[0].id,
-                                    car.id,
-                                    car.objective_position(),
-                                );
                             }
+                            let vi = if self.mission_runtime.is_none() {
+                                self.take_chassis(vi);
+                                0
+                            } else {
+                                vi
+                            };
                             self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
                             self.interaction_delay = 0.5;
                             self.reset_boarding_controls();
@@ -4288,9 +4450,28 @@ impl SimSession {
                 // setAgg changes the tactic row, not gun accuracy or damage.
                 // Unprofiled controllers start at row 4 (0x100256ea).
                 let arena_goal = (order.is_none() && self.mission_runtime.is_none()).then(|| {
+                    // mbrawl.slc PC 3613: up to 12 s to reach a pad, then up to 9 s of fighting.
+                    if !modes::needs_repair(veh, self.mode_runtime.mode) {
+                        veh.bot_repair = 0.;
+                    } else {
+                        let mut pick = |max: u32| {
+                            0.1 * (1 + ai::crt_draw(&mut self.ai_gun_rng) % (max * 10)) as f32
+                        };
+                        if veh.bot_repair >= 0. {
+                            veh.bot_repair = if veh.bot_repair == 0. {
+                                pick(12)
+                            } else if veh.bot_repair > dt {
+                                veh.bot_repair - dt
+                            } else {
+                                -pick(9)
+                            };
+                        } else {
+                            veh.bot_repair = (veh.bot_repair + dt).min(0.);
+                        }
+                    }
                     compute_bot_goal(
                         &vehicles_snapshot[vi],
-                        &vehicles_snapshot,
+                        foes,
                         &self.mode_runtime,
                         &self.world,
                         true,
@@ -4308,6 +4489,17 @@ impl SimSession {
                                     .and_then(|name| rt.actor_aggression(name))
                             });
                         Some((profile, matches!(route, Some(mission::Route::Ram))))
+                    }
+                    // The bomb holder only rams (third argument 2, mpotat.slc PC 3563).
+                    (None, None)
+                        if arena_goal.is_some_and(|g| g.1)
+                            && self
+                                .mode_runtime
+                                .potato
+                                .as_ref()
+                                .is_some_and(|p| p.carrier_vehicle_id == Some(veh.id)) =>
+                    {
+                        Some((veh.bot_aggression, true))
                     }
                     // Keep checkpoint, repair and objective navigation in control.
                     (None, None)
@@ -4374,7 +4566,11 @@ impl SimSession {
                             }
                             (Some(point), false)
                         }
-                        Some((ActorOrder::Guard(pos), _)) => (Some(*pos), false),
+                        // Stop short of whoever is being guarded instead of ramming them.
+                        Some((ActorOrder::Guard(pos), _)) => {
+                            let near = pos.distance_squared(veh.position) < 15. * 15.;
+                            (Some(*pos).filter(|_| !near), false)
+                        }
                         Some((ActorOrder::Attack(_), _)) => {
                             (bot_targets[vi].map(|v| v.position), true)
                         }
@@ -4704,7 +4900,10 @@ impl SimSession {
             if Some(veh.id) != p_vid && !veh.destroyed {
                 // Bot recovery uses the port's horizontal speed and timer.
                 // Mission isFlipped has its own 3D speed gate (0x1001122d).
-                if veh.overturned && veh.speed_mps < 4.0 {
+                // Below 0.25 the wheels no longer drive, so a car on its side is stuck as well.
+                let tipped = veh.overturned
+                    || (veh.up().y <= 0.25 && veh.spec.locomotion == ChassisLocomotion::Wheeled);
+                if tipped && veh.speed_mps < 4.0 {
                     veh.bot_overturned_timer += dt;
                     if veh.bot_overturned_timer > 4.5 {
                         veh.recover_upright(&self.world);
@@ -4726,6 +4925,22 @@ impl SimSession {
                 } else if veh.bot_tactic.is_none() {
                     ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
                 }
+            }
+            // mbrawl.slc PC 3510: a driver gives up on a car that cannot move after 2 s.
+            if self.mission_runtime.is_none()
+                && Some(veh.id) != p_vid
+                && veh.occupied
+                && veh.is_active()
+                && drives_bot(veh.id)
+                && !veh.has_forward_drive()
+                && veh.speed_mps < 1.
+            {
+                veh.bot_dead_drive += dt;
+                if veh.bot_dead_drive >= 2. {
+                    veh.driver_lost |= std::mem::take(&mut veh.occupied);
+                }
+            } else {
+                veh.bot_dead_drive = 0.;
             }
             if ev.regen_started && self.mission_runtime.is_none() {
                 // +0x198 (Melee = Instant Action + Online MP), wreck, pending and ownership gates at 0x100a0629.
@@ -4988,6 +5203,15 @@ impl SimSession {
             }
             hit_ped.map(|position| (position, hit_local))
         };
+        self.launched.clear();
+        if self.local_peer_id.is_some() {
+            let fired = self.projectiles.iter();
+            self.launched.extend(
+                fired
+                    .filter(|p| p.id >= first_round && !p.cosmetic)
+                    .cloned(),
+            );
+        }
         weapons::step_with_decoys(
             dt,
             weapons::ProjectileWorld::Live {
@@ -5281,10 +5505,6 @@ impl SimSession {
                 && self.player_control == ControlMode::OnFoot
                 && !respawn_on_foot
                 && self.mission_runtime.is_none()
-                && matches!(
-                    self.mode_runtime.mode,
-                    GameMode::CaptureTheTrout | GameMode::HotPotato
-                )
             {
                 // Only the parked shell died. The PEDO is still carrying.
                 continue;

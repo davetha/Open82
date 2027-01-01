@@ -527,6 +527,7 @@ mod native {
                                     launch_cfg.initial_camera_mode,
                                     launch_cfg.initial_game_mode,
                                     launch_cfg.bots_enabled,
+                                    true,
                                 )
                                 .map(
                                     |(_, summary, fog, sim, art)| {

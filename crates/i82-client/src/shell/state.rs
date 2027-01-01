@@ -837,6 +837,9 @@ impl ShellState {
         } else if self.screen != ShellScreen::Main {
             self.screen = ShellScreen::Main;
             self.dirty = true;
+        } else if matches!(self.match_result, Some(MatchResultSummary::Mission { .. })) {
+            self.screen = ShellScreen::MatchResult;
+            self.dirty = true;
         } else if self.has_launched_game {
             self.open = false;
             self.dirty = true;
@@ -949,6 +952,113 @@ where
     deserialize_or_with(deserializer, default_music_volume)
 }
 
+/// The last Instant Action and Host choices. Room passwords are left out on purpose.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LobbyChoices {
+    ia_arena_idx: usize,
+    ia_mode_idx: usize,
+    ia_bots: usize,
+    ia_skill: u8,
+    ia_time_limit_min: u32,
+    ia_condition_limit: u32,
+    ia_low_gravity: bool,
+    ia_weather: usize,
+    ia_custom_roster: Vec<CustomBotConfig>,
+    ia_use_custom_roster: bool,
+    host_room_name: String,
+    host_room_desc: String,
+    host_arena_idx: usize,
+    host_mode_idx: usize,
+    host_max_players: usize,
+    host_ai_bots: u8,
+    host_ai_skill: u8,
+    host_time_limit_min: u32,
+    host_condition_limit: u32,
+    host_potato_timer_sec: u32,
+    host_max_weight_idx: usize,
+    host_max_value: u32,
+    host_restrict_flags: Vec<String>,
+    host_sync_launch: bool,
+    host_team_count: u8,
+    host_auto_respawn: bool,
+}
+
+impl Default for LobbyChoices {
+    fn default() -> Self {
+        Self::of(&ShellState::new(
+            true,
+            "m10".into(),
+            GameMode::KillFest,
+            None,
+            KeyBindings::default(),
+        ))
+    }
+}
+
+impl LobbyChoices {
+    pub fn of(shell: &ShellState) -> Self {
+        Self {
+            ia_arena_idx: shell.ia_arena_idx,
+            ia_mode_idx: shell.ia_mode_idx,
+            ia_bots: shell.ia_bots,
+            ia_skill: shell.ia_skill,
+            ia_time_limit_min: shell.ia_time_limit_min,
+            ia_condition_limit: shell.ia_condition_limit,
+            ia_low_gravity: shell.ia_low_gravity,
+            ia_weather: shell.ia_weather,
+            ia_custom_roster: shell.ia_custom_roster.clone(),
+            ia_use_custom_roster: shell.ia_use_custom_roster,
+            host_room_name: shell.host_room_name.clone(),
+            host_room_desc: shell.host_room_desc.clone(),
+            host_arena_idx: shell.host_arena_idx,
+            host_mode_idx: shell.host_mode_idx,
+            host_max_players: shell.host_max_players,
+            host_ai_bots: shell.host_ai_bots,
+            host_ai_skill: shell.host_ai_skill,
+            host_time_limit_min: shell.host_time_limit_min,
+            host_condition_limit: shell.host_condition_limit,
+            host_potato_timer_sec: shell.host_potato_timer_sec,
+            host_max_weight_idx: shell.host_max_weight_idx,
+            host_max_value: shell.host_max_value,
+            host_restrict_flags: shell.host_restrict_flags.clone(),
+            host_sync_launch: shell.host_sync_launch,
+            host_team_count: shell.host_team_count,
+            host_auto_respawn: shell.host_auto_respawn,
+        }
+    }
+
+    pub fn restore(self, shell: &mut ShellState) {
+        shell.ia_arena_idx = self.ia_arena_idx;
+        shell.ia_mode_idx = self.ia_mode_idx;
+        shell.ia_bots = self.ia_bots;
+        shell.ia_skill = self.ia_skill;
+        shell.ia_time_limit_min = self.ia_time_limit_min;
+        shell.ia_condition_limit = self.ia_condition_limit;
+        shell.ia_low_gravity = self.ia_low_gravity;
+        shell.ia_weather = self.ia_weather;
+        shell.ia_custom_roster = self.ia_custom_roster;
+        shell.ia_use_custom_roster = self.ia_use_custom_roster;
+        shell.host_room_name = self.host_room_name;
+        shell.host_room_desc = self.host_room_desc;
+        shell.host_arena_idx = self.host_arena_idx;
+        shell.host_mode_idx = self.host_mode_idx;
+        shell.host_max_players = self.host_max_players;
+        shell.host_ai_bots = self.host_ai_bots;
+        shell.host_ai_skill = self.host_ai_skill;
+        shell.host_time_limit_min = self.host_time_limit_min;
+        shell.host_condition_limit = self.host_condition_limit;
+        shell.host_potato_timer_sec = self.host_potato_timer_sec;
+        shell.host_max_weight_idx = self.host_max_weight_idx;
+        shell.host_max_value = self.host_max_value;
+        shell.host_restrict_flags = self.host_restrict_flags;
+        shell.host_sync_launch = self.host_sync_launch;
+        shell.host_team_count = self.host_team_count;
+        shell.host_auto_respawn = self.host_auto_respawn;
+        shell.ia_bots = shell.ia_bots.min(7);
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ShellPersistedSettings {
@@ -1006,6 +1116,8 @@ pub struct ShellPersistedSettings {
     pub trip_skill: Option<u8>,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub trip_save_slots: Vec<Option<TripSaveSlot>>,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub lobby: Option<LobbyChoices>,
 }
 
 impl Default for ShellPersistedSettings {
@@ -1038,6 +1150,7 @@ impl Default for ShellPersistedSettings {
             last_trip_mission: None,
             trip_skill: None,
             trip_save_slots: Vec::new(),
+            lobby: None,
         }
     }
 }

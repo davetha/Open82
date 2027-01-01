@@ -3360,6 +3360,7 @@ pub fn spawn_playable_arena(
     cam_mode: CameraMode,
     game_mode: GameMode,
     bots_enabled: bool,
+    scripts: bool,
 ) -> Result<
     (
         Entity,
@@ -3396,8 +3397,16 @@ pub fn spawn_playable_arena(
         .map_err(|e| e.to_string())?;
     let mrm = MrmTerrain::parse(&mrm_bytes).map_err(|e| e.to_string())?;
 
-    let sim =
-        SimSession::from_arena_with_mode(&msa_name, &msa, mrm, vfs, None, game_mode, bots_enabled);
+    let sim = SimSession::from_arena_scripted(
+        &msa_name,
+        &msa,
+        mrm,
+        vfs,
+        None,
+        game_mode,
+        bots_enabled,
+        scripts && bots_enabled,
+    );
 
     let mut textures = TextureCache::for_arena(render_cfg, msa.world.weather);
     let initial_player_vid = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
@@ -3647,6 +3656,7 @@ pub fn setup_initial_scene(
                 launch.0.initial_camera_mode,
                 launch.0.initial_game_mode,
                 launch.0.bots_enabled,
+                true,
             ) {
                 Ok((_root, summary, fog, active_sim, art)) => {
                     clear_color.0 = fog.color;
@@ -4958,7 +4968,7 @@ pub fn step_simulation_system(
                         }
                         if let Some(pid) = projectile_id
                             && let Some(p) =
-                                sim_res.session.projectiles.iter().find(|p| p.id == *pid)
+                                sim_res.session.launched.iter().find(|p| p.id == *pid)
                         {
                             let tgt_json = match p.target_vehicle_id {
                                 Some(tid) => {
@@ -12075,6 +12085,16 @@ pub fn process_pending_reload(
     );
 
     let spawn_bots = preserved_peer_id.is_none();
+    // An Instant Action game on a story map is not that story.
+    let scripts = !shell_state
+        .as_deref()
+        .and_then(|s| s.last_launch.as_ref())
+        .is_some_and(|l| {
+            !l.is_mission
+                && l.level
+                    .trim_end_matches(".msa")
+                    .eq_ignore_ascii_case(next_level.trim_end_matches(".msa"))
+        });
     #[cfg(target_arch = "wasm32")]
     wasm_entry::write_last_stage(&format!("spawn_arena_start:{next_level}"));
     match spawn_playable_arena(
@@ -12088,6 +12108,7 @@ pub fn process_pending_reload(
         preserved_cam,
         preserved_mode,
         spawn_bots,
+        scripts,
     ) {
         Ok((_root, summary, fog, mut new_sim, art)) => {
             #[cfg(target_arch = "wasm32")]
@@ -12123,7 +12144,15 @@ pub fn process_pending_reload(
             {
                 new_sim.session.set_team_count(preserved_team_count);
             }
-            apply_local_team_and_relocate(&mut new_sim.session, preserved_team);
+            // The team of the last match means nothing to a new solo game, and a mission has its own.
+            if preserved_peer_id.is_some() {
+                apply_local_team_and_relocate(&mut new_sim.session, preserved_team);
+            } else if new_sim.session.mission_runtime.is_none() {
+                let sides = new_sim.session.mode_runtime.mode == GameMode::CaptureTheTrout
+                    || new_sim.session.mode_runtime.team_count >= 2;
+                let team = if sides { preserved_team.max(1) } else { 0 };
+                apply_local_team_and_relocate(&mut new_sim.session, team);
+            }
             new_sim.persisted_time_limit_min = preserved_time_limit;
             new_sim.persisted_condition_limit = preserved_condition_limit;
             new_sim.persisted_team_count = preserved_team_count;
@@ -13324,7 +13353,6 @@ mod wasm_entry {
     static WASM_BRIDGE_QUEUE: OnceLock<Mutex<Vec<WasmBridgeCmd>>> = OnceLock::new();
     static WASM_PLAYER_POSE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_MATCH_RESULT_JSON: OnceLock<Mutex<String>> = OnceLock::new();
-    static WASM_OUTBOUND_MP: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     static WASM_AUDIO_STATE_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_DEBUG_INFO_JSON: OnceLock<Mutex<String>> = OnceLock::new();
     static WASM_AUDIO_EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -13555,12 +13583,6 @@ mod wasm_entry {
                 sh.dirty = true;
             }
             WASM_SHELL_MENU_OPEN.store(sh.open, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn queue_outbound_mp_json(json: String) {
-        if let Some(q) = WASM_OUTBOUND_MP.get() {
-            q.lock().unwrap().push(json);
         }
     }
 
@@ -15128,76 +15150,6 @@ mod wasm_entry {
         }
 
         if let Some(sim) = active_sim.as_deref()
-            && !sim.session.remote_vehicle_ids.is_empty()
-            && ((sim.session.sim_time * 60.0) as u64).is_multiple_of(15)
-        {
-            let mr = &sim.session.mode_runtime;
-            let trouts_json: Vec<serde_json::Value> = mr
-                .trouts
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "team": t.team,
-                        "carrier": t.carrier_vehicle_id.map(|id| sim.session.to_wire_vid(id)),
-                        "pos": [t.position.x, t.position.y, t.position.z],
-                        "at_home": t.at_home,
-                    })
-                })
-                .collect();
-            let potato_json = mr
-                .potato
-                .as_ref()
-                .map(|p| {
-                    serde_json::json!({
-                        "carrier": p.carrier_vehicle_id.map(|id| sim.session.to_wire_vid(id)),
-                        "timer": p.timer,
-                    })
-                })
-                .unwrap_or(serde_json::Value::Null);
-            let scores_json: Vec<serde_json::Value> = mr
-                .scores
-                .iter()
-                .map(|s| {
-                    let (net_kills, net_saves) = mr.net_kills_and_saves(s);
-                    serde_json::json!({
-                        "vid": sim.session.to_wire_vid(s.vehicle_id),
-                        "score": s.score,
-                        "kills": s.kills,
-                        "net_kills": net_kills,
-                        "deaths": s.deaths,
-                        "catches": s.catches,
-                        "saves": s.saves,
-                        "net_saves": net_saves,
-                        "laps": s.laps,
-                        "next_checkpoint": s.next_checkpoint,
-                        "cash": s.cash,
-                        "wins": s.wins,
-                        "losses": s.losses,
-                        "carries": s.carries,
-                    })
-                })
-                .collect();
-            let remaining_sec = mr
-                .match_exit_deadline
-                .map(|d| (d - f64::from(mr.match_time)).max(0.0));
-            let sync_pkt = serde_json::json!({
-                "type": "mode_sync",
-                "mode": mr.mode.slug(),
-                "team_count": mr.team_count,
-                "team_scores": mr.team_scores,
-                "banner": mr.status_banner,
-                "match_over": mr.match_over,
-                "match_exit_due": mr.match_exit_due(),
-                "match_exit_remaining_sec": remaining_sec,
-                "match_time": mr.match_time,
-                "trouts": trouts_json,
-                "potato": potato_json,
-                "scores": scores_json,
-            });
-            queue_outbound_mp_json(sync_pkt.to_string());
-        }
-
-        if let Some(sim) = active_sim.as_deref()
             && let Some(res_lock) = WASM_MATCH_RESULT_JSON.get()
             && (sim.session.mode_runtime.match_over
                 || ((sim.session.sim_time * 60.0) as u64).is_multiple_of(15))
@@ -16168,15 +16120,6 @@ mod wasm_entry {
     }
 
     #[wasm_bindgen]
-    pub fn drain_mp_events_json() -> String {
-        let items = WASM_OUTBOUND_MP
-            .get()
-            .map(|q| std::mem::take(&mut *q.lock().unwrap()))
-            .unwrap_or_default();
-        format!("[{}]", items.join(","))
-    }
-
-    #[wasm_bindgen]
     pub fn get_audio_state_json() -> String {
         WASM_AUDIO_STATE_JSON
             .get()
@@ -16648,7 +16591,6 @@ mod wasm_entry {
         let _ = WASM_BRIDGE_QUEUE.set(Mutex::new(Vec::new()));
         let _ = WASM_PLAYER_POSE_JSON.set(Mutex::new(String::new()));
         let _ = WASM_MATCH_RESULT_JSON.set(Mutex::new(String::new()));
-        let _ = WASM_OUTBOUND_MP.set(Mutex::new(Vec::new()));
         let _ = WASM_AUDIO_STATE_JSON.set(Mutex::new(String::new()));
         let _ = WASM_AUDIO_EVENTS.set(Mutex::new(Vec::new()));
         let _ = WASM_SHELL_HOST_ACTIONS.set(Mutex::new(Vec::new()));
@@ -20779,6 +20721,7 @@ Vehicle_Data {
                     CameraMode::Chase,
                     GameMode::KillFest,
                     true,
+                    true,
                 )
                 .unwrap();
                 world.flush();
@@ -20837,6 +20780,7 @@ Vehicle_Data {
                 &config,
                 CameraMode::Chase,
                 GameMode::KillFest,
+                true,
                 true,
             )
             .unwrap();

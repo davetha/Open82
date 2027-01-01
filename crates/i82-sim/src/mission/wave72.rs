@@ -460,8 +460,12 @@ fn wave72_t17_team_swap() {
         &mut view,
         &mut vec![],
     );
-    let nearest = probe.vehicle_index(probe.globals[dst], &view).unwrap();
-    assert_eq!(view.vehicles[nearest].team, 2);
+    // Guns and people on foot count too; the ally never does.
+    let nearest = probe.globals[dst];
+    assert!(nearest >= 0);
+    if let Some(vi) = probe.vehicle_index(nearest, &view) {
+        assert_eq!(view.vehicles[vi].team, 2);
+    }
     // Keep the ally in radar range for the friendly selection probe.
     sim.events.clear();
     sim.events.push(SimEvent::VehicleHit {

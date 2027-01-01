@@ -757,6 +757,29 @@ impl ModeRuntime {
         simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) {
+        // The result is already on screen. Later wrecks still happen, but no longer count.
+        let closed = (self.match_over && !teams.mission).then(|| {
+            (
+                self.scores.clone(),
+                self.team_scores,
+                self.penalties.clone(),
+            )
+        });
+        self.score_kill(victim_id, attacker_id, teams, roster, simtext, events);
+        if let Some(ledger) = closed {
+            (self.scores, self.team_scores, self.penalties) = ledger;
+        }
+    }
+
+    fn score_kill(
+        &mut self,
+        victim_id: u32,
+        attacker_id: Option<u32>,
+        teams: KillTeams,
+        roster: Roster<'_>,
+        simtext: Option<&SimTextTable>,
+        events: &mut Vec<SimEvent>,
+    ) {
         let vehicles = roster.cars;
         // A projectile can outlive the driver's stay in an ambient car.
         if let Some(v) = vehicles
@@ -1037,6 +1060,11 @@ impl ModeRuntime {
             potato.giveback_timers.remove(&to);
             potato.carrier_vehicle_id = Some(to);
             potato.position = mount;
+        } else if let Some(potato) = &mut self.potato
+            && let Some(time) = potato.giveback_timers.remove(&from)
+        {
+            // The no-give-back time belongs to the driver, not to the car they left.
+            potato.giveback_timers.insert(to, time);
         }
         for trout in &mut self.trouts {
             if trout.carrier_vehicle_id == Some(from) {
@@ -1412,8 +1440,10 @@ impl ModeRuntime {
                 // The catch callback retires the flag at 0x100782f9.
                 self.trouts[ti].retire(None, self.objective_elapsed);
                 let idx = (carrier.team() as usize).min(4);
-                self.team_scores[idx] += 1;
-                if let Some(r) = self.scores.iter_mut().find(|r| r.vehicle_id == cid) {
+                self.team_scores[idx] += i32::from(!self.match_over);
+                if !self.match_over
+                    && let Some(r) = self.scores.iter_mut().find(|r| r.vehicle_id == cid)
+                {
                     // Exact DLL 0x10043e30: CTF catch scores +1
                     r.catches += 1;
                     r.score += 1;
@@ -1702,19 +1732,24 @@ pub(super) fn find_nearest_enemy<'a>(
     bot: &VehicleState,
     all_vehicles: &'a [VehicleState],
 ) -> Option<&'a VehicleState> {
-    all_vehicles
-        .iter()
-        .filter(|v| {
+    let enemies = || {
+        all_vehicles.iter().filter(|v| {
             v.id != bot.id
                 && v.is_active()
                 && v.occupied
                 && (v.team == 0 || bot.team == 0 || v.team != bot.team)
         })
-        .min_by(|a, b| {
-            a.position
-                .distance_squared(bot.position)
-                .total_cmp(&b.position.distance_squared(bot.position))
-        })
+    };
+    if bot.bot_foe_hold > 0.
+        && let Some(held) = enemies().find(|v| Some(v.id) == bot.bot_foe)
+    {
+        return Some(held);
+    }
+    enemies().min_by(|a, b| {
+        a.position
+            .distance_squared(bot.position)
+            .total_cmp(&b.position.distance_squared(bot.position))
+    })
 }
 
 pub fn compute_bot_goal(
@@ -1724,6 +1759,22 @@ pub fn compute_bot_goal(
     world: &SimWorld,
 ) -> (Option<Vec3>, bool) {
     bot_goal(bot, all_vehicles, mode, world, true)
+}
+
+// mbrawl.slc PC 3501 and mpotat.slc PC 3533 use hpLesser(actor,1,50).
+// 0x10010fc0 tests combined HP, including while carrying the potato.
+pub(super) fn needs_repair(bot: &VehicleState, mode: GameMode) -> bool {
+    match mode {
+        GameMode::KillFest | GameMode::HotPotato => bot.condition_fraction() < 0.5,
+        _ => bot.condition_fraction() < 0.35 || bot.armor < 0.35 * bot.spec.max_armor,
+    }
+}
+
+fn nearest_pad(from: Vec3, world: &SimWorld) -> Option<Vec3> {
+    world.regen_pads.iter().map(|p| p.position).min_by(|a, b| {
+        a.distance_squared(from)
+            .total_cmp(&b.distance_squared(from))
+    })
 }
 
 pub(super) fn bot_goal(
@@ -1738,29 +1789,16 @@ pub(super) fn bot_goal(
     let mut goal: Option<Vec3> = None;
     let mut allow_fire_at_goal = false;
 
-    // mbrawl.slc PC 3501 and mpotat.slc PC 3533 use hpLesser(actor,1,50).
-    // 0x10010fc0 tests combined HP, including while carrying the potato.
-    let needs_repair = match mode.mode {
-        GameMode::KillFest | GameMode::HotPotato => bot.condition_fraction() < 0.5,
-        _ => bot.condition_fraction() < 0.35 || bot.armor < 0.35 * bot.spec.max_armor,
-    };
     if multiplayer
-        && needs_repair
+        && needs_repair(bot, mode.mode)
+        && bot.bot_repair >= 0.
         && !world.regen_pads.is_empty()
         && !mode
             .trouts
             .iter()
             .any(|t| t.carrier_vehicle_id == Some(bot.id))
     {
-        goal = world
-            .regen_pads
-            .iter()
-            .min_by(|a, b| {
-                a.position
-                    .distance_squared(bot.position)
-                    .total_cmp(&b.position.distance_squared(bot.position))
-            })
-            .map(|p| p.position);
+        goal = nearest_pad(bot.position, world);
     } else {
         match mode.mode {
             GameMode::CaptureTheTrout => {
@@ -1824,9 +1862,20 @@ pub(super) fn bot_goal(
                         all_vehicles
                             .iter()
                             .find(|v| v.id == cid && v.occupied && v.is_active())
-                    }) {
-                        let away = (bot.position - carrier.position).normalize_or(Vec3::Z);
-                        goal = Some(bot.position + away * 70.0);
+                    }) && p
+                        .recipient(carrier, all_vehicles)
+                        .is_some_and(|v| v.id == bot.id)
+                    {
+                        // Only the holder's target runs, to the nearest pad (mpotat.slc PC 3497).
+                        goal = nearest_pad(bot.position, world)
+                            .map(|pad| crate::ai::evade_goal(bot, pad, carrier))
+                            .or_else(|| {
+                                let away = (bot.position - carrier.position).normalize_or(Vec3::Z);
+                                Some(bot.position + away * 70.0)
+                            });
+                    } else {
+                        goal = nearest_enemy.map(|v| v.position);
+                        allow_fire_at_goal = true;
                     }
                 }
             }

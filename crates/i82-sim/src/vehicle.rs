@@ -1121,6 +1121,16 @@ pub struct VehicleState {
     pub(crate) bot_nav_triangle: Option<usize>,
     #[serde(skip)]
     pub(crate) bot_tactic: Option<crate::ai::AttackTactic>,
+    /// The arena scripts keep a chosen enemy for five seconds (mbrawl.slc PC 3520).
+    #[serde(skip)]
+    pub(crate) bot_foe: Option<u32>,
+    #[serde(skip)]
+    pub(crate) bot_foe_hold: f32,
+    /// Above zero: time left to reach a repair pad. Below: time to fight before trying again.
+    #[serde(skip)]
+    pub(crate) bot_repair: f32,
+    #[serde(skip)]
+    pub(crate) bot_dead_drive: f32,
     /// Zero-based aggression row selected in the retail AI editor.
     #[serde(default)]
     pub bot_aggression: Option<i32>,
@@ -1195,6 +1205,9 @@ pub struct VehicleState {
     /// An arena bot was shot or ejected out of this car and needs a new one.
     #[serde(skip)]
     pub(crate) driver_lost: bool,
+    /// The local player's own build, wherever it ends up. A borrowed car is not.
+    #[serde(default)]
+    pub own_build: bool,
 }
 
 pub(crate) const RETAIL_SEED: u32 = 0xacdc_3494; // 0x10274e50
@@ -1497,6 +1510,10 @@ impl VehicleState {
             bot_seeker: None,
             bot_nav_triangle: None,
             bot_tactic: None,
+            bot_foe: None,
+            bot_foe_hold: 0.,
+            bot_repair: 0.,
+            bot_dead_drive: 0.,
             bot_aggression: None,
             bot_lock_progress: 0.0,
             bot_weapon_bursts: Vec::new(),
@@ -1531,6 +1548,7 @@ impl VehicleState {
             headshot_hit: None,
             crash_death: None,
             driver_lost: false,
+            own_build: false,
             fire_driver: None,
             prior_fire_x: Vec::new(),
             shield_flash_timers: [0.0; 7],
@@ -2557,7 +2575,7 @@ fn step_special_chassis(
         v.in_water = world.water_level > 0.01 && v.position.y < world.water_level;
     }
     if !anchored
-        && let Some((hit, ..)) =
+        && let Some((hit, contact, prop)) =
             resolve_pill_world_collision(v.position, v.rotation, &v.spec, world)
     {
         v.position += hit.push_out;
@@ -2565,6 +2583,17 @@ fn step_special_chassis(
         v.velocity += hit.normal * closing;
         if closing > 9.5 {
             ev.wall_impact_speed = closing;
+        }
+        let mass = v.spec.mass_kg;
+        let damage = impact_damage(wall_effective_speed(1.2 * closing * mass, mass));
+        if damage > 0. && hit.normal.y.abs() < 0.7 {
+            v.dent(contact, -hit.normal);
+            if let Some(id) = prop {
+                ev.structure_hit = Some((id, damage, -hit.normal));
+            }
+            if v.apply_damage(damage, 1) {
+                v.crash_death = Some(None);
+            }
         }
     }
     v.speed_mps = v.velocity.with_y(0.0).length();
@@ -5177,6 +5206,8 @@ mod tests {
         sim.pedestrian.position = sim.vehicles[j].position + Vec3::X * 2.;
         sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
         sim.step(FIXED_DT, &switch);
+        // Boarding trades places: the driver stays car 0, the old car takes the other slot.
+        let j = i;
         assert_eq!(sim.player_vehicle_index(), Some(j));
         assert!(sim.vehicles[j].engine_running);
         assert_eq!(
@@ -5246,7 +5277,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut driver = first;
+        let driver = first;
         for (id, x, material, name) in [(98, 42., 1, "Ice"), (99, 54., 2, "Packed-Dirt")] {
             // Keep the tire samples fixed while the handoff clock runs.
             sim.advance_interaction_delay(0.5);
@@ -5286,7 +5317,6 @@ mod tests {
             sim.advance_interaction_delay(0.5);
             sim.pedestrian.position = target.position + Vec3::X * 2.;
             sim.pedestrian.yaw = -std::f32::consts::FRAC_PI_2;
-            driver = sim.vehicles.len();
             sim.vehicles.push(target);
             sim.vehicle_weapons.push(vec![]);
             sim.vehicle_specials.push(vec![]);

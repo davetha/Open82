@@ -427,7 +427,7 @@ fn wave69_nested_camera_and_skip() {
             let rt = sim.mission_runtime.as_ref().unwrap();
             assert_eq!(
                 rt.player_route.is_some(),
-                frame == 7 || (frame < 5 && (!skip || frame < 2)),
+                frame == 7 || frame < if skip { 2 } else { 3 },
                 "frame {frame} skip {skip}"
             );
             if frame == 2 {

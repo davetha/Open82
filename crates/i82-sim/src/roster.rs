@@ -5,7 +5,7 @@ use i82_formats::ascii::parse_carlist;
 use i82_vfs::VfsProvider;
 
 /// One occupied slot in a custom solo arena lineup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CustomBotConfig {
     pub name: String,
     pub vdf_file: String,
