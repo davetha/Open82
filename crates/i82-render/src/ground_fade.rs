@@ -23,7 +23,8 @@ const FADE_WIDTH: f32 = 32.0;
 const TERRAIN_SORT_BIAS: f32 = -40_000.0;
 const ROAD_SORT_BIAS: f32 = -30_000.0;
 
-/// Tags a terrain or road mesh whose material becomes a [`FadingGroundMaterial`].
+/// Tags a terrain or road mesh whose material becomes a [`FadingGroundMaterial`], or whose
+/// Enhanced material dissolves at the same place.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct FadingGround {
     fade: GroundFade,
@@ -31,9 +32,10 @@ pub struct FadingGround {
 }
 
 impl FadingGround {
-    /// `None` outside Classic lighting, where the enhanced haze hides the edge instead.
+    /// `None` where something else hides the edge. Enhanced ground is solid, so it dissolves
+    /// in a fine pattern instead of blending.
     pub(crate) fn for_arena(world: &WorldData, cfg: &I82RenderConfig) -> Option<Self> {
-        if cfg.enhanced_lighting || cfg.hardware_raytracing || cfg.realism.aerial_haze {
+        if cfg.hardware_raytracing || cfg.realism.real_sky {
             return None;
         }
         // Blended ground cannot carry reflections.
@@ -42,12 +44,31 @@ impl FadingGround {
         }
         let (_, fog_end, clip) = crate::effective_fog_range(world, cfg);
         let scale = clip / world.clipping_plane.max(150.0);
+        let solid = cfg.enhanced_lighting || cfg.realism.aerial_haze;
+        let [r, g, b, _] = world.fog.color_rgba;
+        let bright = crate::realism::AerialHaze::is_daylit(Color::srgb_u8(r, g, b));
+        // Bright haze thickens slowly and needs the whole draw distance to close.
+        let end = if cfg.realism.aerial_haze && bright {
+            fog_end.max(clip) * cfg.realism.reach()
+        } else {
+            clip
+        };
         Some(Self {
             fade: GroundFade {
-                params: Vec4::new(clip / fog_end, FADE_WIDTH * scale / fog_end, 0.0, 0.0),
+                params: if solid {
+                    // Dots show more than a blend does, so they get half the room.
+                    Vec4::new(end, FADE_WIDTH * 0.5 * scale, 1.0, 0.0)
+                } else {
+                    Vec4::new(clip / fog_end, FADE_WIDTH * scale / fog_end, 0.0, 0.0)
+                },
             },
             sort_bias: TERRAIN_SORT_BIAS,
         })
+    }
+
+    /// Where solid ground dissolves: meters to its end, and how long it takes.
+    pub(crate) fn solid_edge(self) -> Option<Vec4> {
+        (self.fade.params.z > 0.0).then_some(self.fade.params)
     }
 
     pub(crate) fn road(self) -> Self {
@@ -58,7 +79,8 @@ impl FadingGround {
     }
 }
 
-/// Distances are multiples of the camera's fog end, so live fog changes carry over.
+/// Distances are multiples of the camera's fog end, so live fog changes carry over, or plain
+/// meters where z is 1.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 struct GroundFade {
     params: Vec4,
@@ -117,6 +139,13 @@ impl MaterialExtension for PropClipExtension {
             AssetPath::from_path_buf(embedded_path!("prop_clip.wesl")).with_source("embedded"),
         )
     }
+
+    fn prepass_fragment_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("prop_clip_prepass.wesl"))
+                .with_source("embedded"),
+        )
+    }
 }
 
 pub struct GroundFadePlugin;
@@ -125,6 +154,7 @@ impl Plugin for GroundFadePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "ground_fade.wesl");
         embedded_asset!(app, "prop_clip.wesl");
+        embedded_asset!(app, "prop_clip_prepass.wesl");
         app.add_plugins(MaterialPlugin::<FadingGroundMaterial>::default())
             .add_plugins(MaterialPlugin::<ClippedPropMaterial>::default())
             .add_systems(
@@ -147,6 +177,7 @@ fn refit_ground_fade(
     mut ground: Query<&mut FadingGround>,
     mut fading: ResMut<Assets<FadingGroundMaterial>>,
     mut clipped: ResMut<Assets<ClippedPropMaterial>>,
+    grounds: Option<ResMut<Assets<crate::outdoor::surface::GroundMaterial>>>,
 ) {
     let Some(fresh) = reach
         .filter(|r| r.far != ArenaFogReach::far(&r.world, &cfg))
@@ -162,6 +193,23 @@ fn refit_ground_fade(
     }
     for (_, material) in clipped.iter_mut() {
         material.extension.fade = fresh.fade;
+    }
+    if let (Some(mut grounds), Some(edge)) = (grounds, fresh.solid_edge()) {
+        for (_, material) in grounds.iter_mut() {
+            material.extension.set_edge(edge);
+        }
+    }
+}
+
+fn clipped_material(base: &StandardMaterial, fade: GroundFade) -> ClippedPropMaterial {
+    let mut base = base.clone();
+    // The depth pass only runs a shader, and so only leaves out the same dots, for cut-outs.
+    if fade.params.z > 0.0 && base.alpha_mode == AlphaMode::Opaque {
+        base.alpha_mode = AlphaMode::Mask(0.0);
+    }
+    ExtendedMaterial {
+        base,
+        extension: PropClipExtension { fade },
     }
 }
 
@@ -186,12 +234,9 @@ fn swap_prop_materials(
         let Some(base) = standard.get(&material.0) else {
             continue;
         };
-        let handle = made.entry(material.0.id()).or_insert_with(|| {
-            clipped.add(ExtendedMaterial {
-                base: base.clone(),
-                extension: PropClipExtension { fade: fade.fade },
-            })
-        });
+        let handle = made
+            .entry(material.0.id())
+            .or_insert_with(|| clipped.add(clipped_material(base, fade.fade)));
         commands
             .entity(entity)
             .remove::<MeshMaterial3d<StandardMaterial>>()
@@ -201,16 +246,33 @@ fn swap_prop_materials(
 
 fn swap_ground_materials(
     mut commands: Commands,
-    ground: Query<(Entity, &FadingGround, &MeshMaterial3d<StandardMaterial>)>,
+    ground: Query<
+        (Entity, &FadingGround, &MeshMaterial3d<StandardMaterial>),
+        // Those get the edge with their own material.
+        Without<crate::outdoor::surface::PendingGround>,
+    >,
     standard: Res<Assets<StandardMaterial>>,
     mut fading: ResMut<Assets<FadingGroundMaterial>>,
+    mut clipped: ResMut<Assets<ClippedPropMaterial>>,
 ) {
     let mut made: HashMap<(AssetId<StandardMaterial>, u32), Handle<FadingGroundMaterial>> =
+        HashMap::default();
+    let mut solid: HashMap<AssetId<StandardMaterial>, Handle<ClippedPropMaterial>> =
         HashMap::default();
     for (entity, ground, material) in &ground {
         let Some(base) = standard.get(&material.0) else {
             continue;
         };
+        if ground.solid_edge().is_some() {
+            let handle = solid
+                .entry(material.0.id())
+                .or_insert_with(|| clipped.add(clipped_material(base, ground.fade)));
+            commands
+                .entity(entity)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(handle.clone()));
+            continue;
+        }
         let handle = made
             .entry((material.0.id(), ground.sort_bias.to_bits()))
             .or_insert_with(|| {
@@ -299,7 +361,15 @@ mod tests {
         assert!((alpha(184.0) - 0.5).abs() < 1e-3);
         assert!(alpha(200.0) < 1e-3);
 
+        // Enhanced ground dissolves over the same meters.
+        assert_eq!(
+            FadingGround::for_arena(&world, &cfg).unwrap().solid_edge(),
+            None
+        );
         cfg.enhanced_lighting = true;
+        let edge = FadingGround::for_arena(&world, &cfg).unwrap().solid_edge();
+        assert_eq!(edge, Some(Vec4::new(200.0, 16.0, 1.0, 0.0)));
+        cfg.realism.real_sky = true;
         assert_eq!(FadingGround::for_arena(&world, &cfg), None);
     }
 }

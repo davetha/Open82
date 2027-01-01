@@ -21,6 +21,8 @@ struct GroundParams {
     tint: vec4<f32>,
     // Roughness of A, B (or the least a road may have) and rock, and how far a road edge frays, in meters.
     finish: vec4<f32>,
+    // Meters to where the ground is gone, and over how many it dissolves. 0 = nowhere.
+    edge: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ground: GroundParams;
@@ -169,6 +171,13 @@ fn fray(uv: vec2<f32>, at: vec2<f32>) -> bool {
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     let p = in.world_position.xyz;
+    // Must leave out the same dots as ground_prepass.wesl.
+    if ground.edge.y > 0.0 {
+        let dots = fract(52.9829189 * fract(dot(floor(in.position.xy), vec2(0.06711056, 0.00583715))));
+        if (ground.edge.x - distance(p, view.world_position.xyz)) / ground.edge.y <= dots {
+            discard;
+        }
+    }
 @if(VERTEX_UVS_A) {
     if ground.tint.w > 0.0 && fray(in.uv, p.xz) {
         discard;

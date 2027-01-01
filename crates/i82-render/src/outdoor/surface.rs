@@ -513,6 +513,14 @@ struct GroundParams {
     look: Vec4,
     tint: Vec4,
     finish: Vec4,
+    /// Where the ground dissolves: meters to its end, and how long it takes. 0 = nowhere.
+    edge: Vec4,
+}
+
+impl GroundSkin {
+    pub(crate) fn set_edge(&mut self, edge: Vec4) {
+        self.params.edge = edge;
+    }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -650,6 +658,7 @@ impl GroundArt {
                 look: Vec4::new(0.0, 0.0, self.wetness, 0.0),
                 tint: Vec4::new(1.0, 1.0, 1.0, road.unwrap_or(0.0)),
                 finish: Vec4::splat(0.9),
+                edge: Vec4::ZERO,
             },
             color_a: blank.clone(),
             color_b: blank.clone(),
@@ -721,7 +730,12 @@ pub(super) fn mean_color(name: &str, vfs: &dyn VfsProvider) -> Option<Vec3> {
 
 pub(super) fn swap_ground(
     mut commands: Commands,
-    pending: Query<(Entity, &PendingGround, &MeshMaterial3d<StandardMaterial>)>,
+    pending: Query<(
+        Entity,
+        &PendingGround,
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&crate::ground_fade::FadingGround>,
+    )>,
     standard: Res<Assets<StandardMaterial>>,
     wet: Option<Res<crate::night::WetArena>>,
     mut grounds: ResMut<Assets<GroundMaterial>>,
@@ -729,7 +743,8 @@ pub(super) fn swap_ground(
     let deferred = wet.is_some_and(|w| w.0);
     let mut made: HashMap<(AssetId<StandardMaterial>, u32), Handle<GroundMaterial>> =
         HashMap::new();
-    for (entity, skin, material) in &pending {
+    for (entity, skin, material, fading) in &pending {
+        let edge = fading.and_then(|f| f.solid_edge());
         let Some(base) = standard.get(&material.0) else {
             continue;
         };
@@ -739,6 +754,7 @@ pub(super) fn swap_ground(
                 let mut extension = skin.0.clone();
                 let tint = base.base_color.to_linear();
                 let road = extension.params.tint.w;
+                extension.params.edge = edge.unwrap_or(Vec4::ZERO);
                 extension.params.tint = Vec4::new(tint.red, tint.green, tint.blue, road);
                 grounds.add(ExtendedMaterial {
                     base: StandardMaterial {
@@ -747,6 +763,9 @@ pub(super) fn swap_ground(
                         depth_map: None,
                         alpha_mode: if road > 0.0 {
                             AlphaMode::Mask(0.5)
+                        } else if edge.is_some() {
+                            // The depth pass has to leave out the same dots.
+                            AlphaMode::Mask(0.0)
                         } else {
                             AlphaMode::Opaque
                         },

@@ -1,4 +1,5 @@
 import bevy_pbr::prepass::io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
 @if(PREPASS_FRAGMENT)
 import bevy_pbr::prepass::io::FragmentOutput;
 @if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS)
@@ -10,6 +11,7 @@ struct GroundParams {
     look: vec4<f32>,
     tint: vec4<f32>,
     finish: vec4<f32>,
+    edge: vec4<f32>,
 }
 
 @if(MAY_DISCARD)
@@ -32,13 +34,22 @@ fn vnoise(p: vec2<f32>) -> f32 {
     );
 }
 
-// Must cut the same holes as `fray` in ground.wesl.
+// Must cut the same holes as ground.wesl.
 fn cut(in: VertexOutput) {
+// The sun's shadow view is flat and keeps all.
+@if(MAY_DISCARD) {
+    if ground.edge.y > 0.0 && view.clip_from_view[3].w < 0.5 {
+        let dots = fract(52.9829189 * fract(dot(floor(in.position.xy), vec2(0.06711056, 0.00583715))));
+        if (ground.edge.x - distance(in.world_position.xyz, view.world_position.xyz)) / ground.edge.y <= dots {
+            discard;
+        }
+    }
+}
 @if(MAY_DISCARD && VERTEX_UVS_A) {
     let at = in.world_position.xz;
     let inside = min(in.uv.x, 1.0 - in.uv.x) * ground.tint.w;
     let line = vnoise(at * 0.7) * 0.6 + vnoise(at * 3.1) * 0.25 + vnoise(at * 13.0) * 0.15;
-    if inside < line * ground.finish.w {
+    if ground.tint.w > 0.0 && inside < line * ground.finish.w {
         discard;
     }
 }
