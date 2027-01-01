@@ -1229,7 +1229,14 @@ pub fn rebuild_shell_ui_system(
                     );
                 }
                 ShellScreen::Multiplayer => {
-                    render_multiplayer_screen(&mut commands, upper_bay, shell, &net, &chrome);
+                    render_multiplayer_screen(
+                        &mut commands,
+                        upper_bay,
+                        shell,
+                        &catalog,
+                        &net,
+                        &chrome,
+                    );
                 }
                 ShellScreen::HostMp => {
                     render_host_mp_screen(&mut commands, upper_bay, shell, &catalog, &chrome);
@@ -1253,6 +1260,7 @@ pub fn rebuild_shell_ui_system(
                         &mut art,
                         vfs.provider.as_ref(),
                         &mut images,
+                        false,
                     );
                 }
                 ShellScreen::LostFeatures => {
@@ -2627,6 +2635,7 @@ fn render_multiplayer_screen(
     commands: &mut Commands,
     parent: Entity,
     shell: &ShellState,
+    catalog: &ShellCatalogRes,
     net: &ShellNetClient,
     chrome: &ShellChromeSprites,
 ) {
@@ -2804,7 +2813,10 @@ fn render_multiplayer_screen(
             ChildOf(local_row),
             Text::new(format!(
                 "{local_role}{} (YOU) | {} | T{} | {}ms",
-                shell.player_name, shell.garage.vehicle_vdf, net.local_team, net.last_rtt_ms
+                shell.player_name,
+                catalog.car_name(&shell.garage.vehicle_vdf),
+                net.local_team,
+                net.last_rtt_ms
             )),
             TextFont {
                 font_size: FontSize::Px(11.0),
@@ -2859,12 +2871,17 @@ fn render_multiplayer_screen(
             commands.spawn((
                 ChildOf(prow),
                 Text::new(format!(
-                    "{role}{} | {} | T{} | {} | {}ms",
+                    "{role}{} | {} | T{} | {}{}",
                     peer.name,
-                    peer.vehicle,
+                    catalog.car_name(&peer.vehicle),
                     peer.team,
                     if peer.ready { "READY" } else { "WAIT" },
-                    peer.ping_ms
+                    // Others report theirs only once they drive.
+                    if peer.ping_ms > 0 {
+                        format!(" | {}ms", peer.ping_ms)
+                    } else {
+                        String::new()
+                    }
                 )),
                 TextFont {
                     font_size: FontSize::Px(11.0),
@@ -4508,6 +4525,8 @@ fn render_chassis_screen(
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(10.0),
+                row_gap: Val::Px(4.0),
+                flex_wrap: FlexWrap::Wrap,
                 ..default()
             },
         ))
@@ -4783,6 +4802,7 @@ fn render_repaint_screen(
     art: &mut ShellArtCache,
     vfs: &dyn i82_vfs::VfsProvider,
     images: &mut Assets<Image>,
+    upright: bool,
 ) {
     let car = shell.current_vehicle(catalog);
     let active_paint = shell
@@ -4801,6 +4821,7 @@ fn render_repaint_screen(
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::SpaceBetween,
             align_items: AlignItems::Center,
+            flex_wrap: FlexWrap::Wrap,
             ..default()
         },
         children![
@@ -4833,11 +4854,7 @@ fn render_repaint_screen(
             Node {
                 width: Val::Percent(100.0),
                 display: Display::Grid,
-                grid_template_columns: vec![
-                    GridTrack::flex(1.0),
-                    GridTrack::flex(1.0),
-                    GridTrack::flex(1.0),
-                ],
+                grid_template_columns: vec![GridTrack::flex(1.0); if upright { 2 } else { 3 }],
                 row_gap: Val::Px(8.0),
                 column_gap: Val::Px(10.0),
                 overflow: Overflow::clip(),
@@ -4879,12 +4896,17 @@ fn render_repaint_screen(
                 BorderColor::all(normal_bd),
                 Node {
                     width: Val::Percent(100.0),
-                    height: Val::Px(110.0),
+                    height: Val::Px(if upright { 148.0 } else { 110.0 }),
                     padding: UiRect::all(Val::Px(8.0)),
                     border: UiRect::all(Val::Px(if is_active { 1.5 } else { 1.0 })),
-                    flex_direction: FlexDirection::Row,
+                    flex_direction: if upright {
+                        FlexDirection::Column
+                    } else {
+                        FlexDirection::Row
+                    },
                     align_items: AlignItems::Center,
                     column_gap: Val::Px(10.0),
+                    row_gap: Val::Px(4.0),
                     overflow: Overflow::clip(),
                     ..default()
                 },
@@ -6067,13 +6089,24 @@ fn render_mobile_shell(
         ShellScreen::InstantAction => {
             render_instant_action_screen(commands, body, shell, catalog, art, vfs, images, chrome);
         }
-        ShellScreen::Multiplayer => render_multiplayer_screen(commands, body, shell, net, chrome),
+        ShellScreen::Multiplayer => {
+            render_multiplayer_screen(commands, body, shell, catalog, net, chrome)
+        }
         ShellScreen::HostMp => render_host_mp_screen(commands, body, shell, catalog, chrome),
         ShellScreen::Chassis => {
             render_chassis_screen(commands, body, shell, catalog, art, vfs, images, chrome);
         }
         ShellScreen::Repaint => {
-            render_repaint_screen(commands, body, shell, catalog, art, vfs, images);
+            render_repaint_screen(
+                commands,
+                body,
+                shell,
+                catalog,
+                art,
+                vfs,
+                images,
+                vp.portrait,
+            );
         }
         ShellScreen::LostFeatures => {
             render_lost_features_screen(commands, body, shell, catalog, chrome);

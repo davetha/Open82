@@ -1141,6 +1141,10 @@ pub struct VehicleState {
     #[serde(skip)]
     pub(crate) cheat_invincible: bool,
     #[serde(skip)]
+    pub(crate) match_finished: bool,
+    #[serde(skip)]
+    pub(crate) last_input: VehicleInput,
+    #[serde(skip)]
     pub(crate) cheat_stranded: bool,
     /// ACTR+0x2dc -> +0x138, cleared by the constructor at 0x10025fb4.
     // Controller save/restore at 0x10027461 / 0x100276d0.
@@ -1340,7 +1344,7 @@ impl VehicleState {
     }
 
     pub(crate) fn invincible(&self) -> bool {
-        self.mission_invincible || self.cheat_invincible
+        self.mission_invincible || self.cheat_invincible || self.match_finished
     }
 
     pub fn is_regenerating(&self) -> bool {
@@ -1573,6 +1577,8 @@ impl VehicleState {
             mission_hidden: false,
             mission_invincible: false,
             cheat_invincible: false,
+            match_finished: false,
+            last_input: VehicleInput::default(),
             cheat_stranded: false,
             script_controlled: false,
             damage_scale: 1.,
@@ -1999,6 +2005,13 @@ impl VehicleState {
                 *next += 1;
             }
         }
+    }
+
+    /// The MaGMA darts in this car: id, age and place.
+    pub fn magma_darts(&self) -> impl Iterator<Item = (u64, f32, Vec3)> + '_ {
+        self.magma_fields
+            .iter()
+            .map(|f| (f.id, f.age, self.position + self.rotation * f.local))
     }
 
     pub(crate) fn beacons(&self) -> impl Iterator<Item = (u64, Vec3)> + '_ {

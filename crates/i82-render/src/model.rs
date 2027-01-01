@@ -24,8 +24,8 @@ use crate::{
     VehicleCockpitRadarPanel, VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel,
     VehicleCockpitWindshield, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp,
     VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
-    VehicleWheelRimMesh,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -868,6 +868,28 @@ fn prepare_mesh_for_rt(mut mesh: Mesh, hardware_raytracing: bool) -> Mesh {
         mesh.remove_attribute(Mesh::ATTRIBUTE_COLOR);
     }
     mesh
+}
+
+/// Every triangle carries one corner of the whole picture.
+fn shock_skin_mesh(nodes: &StaticNodeFaces<'_>) -> Mesh {
+    let mut positions = Vec::new();
+    for (at, mesh, faces) in nodes {
+        for face in faces {
+            let corner = |i: usize| mesh.vertices.get(face.vertex_indices[i] as usize);
+            if let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) {
+                positions.extend([a, b, c].map(|v| at.transform_point3(Vec3::from_array(*v))));
+            }
+        }
+    }
+    let count = positions.len();
+    let uvs: Vec<[f32; 2]> = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].repeat(count / 3);
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![Vec3::Y; count])
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
 }
 
 fn build_submesh(mesh: &SbxMesh, faces: &[(usize, &SbxFace)]) -> Option<Mesh> {
@@ -4335,6 +4357,15 @@ pub fn spawn_vehicle_with_cockpit_opt(
             Transform::IDENTITY,
             bevy::light::NotShadowCaster,
             ChildOf(regen_root),
+        ));
+        commands.spawn((
+            Mesh3d(meshes.add(shock_skin_mesh(&regen_node_faces))),
+            MeshMaterial3d(regen_mat.clone()),
+            Transform::from_scale(Vec3::splat(1.1)),
+            Visibility::Hidden,
+            VehicleShockSkin,
+            bevy::light::NotShadowCaster,
+            ChildOf(car_root),
         ));
     }
 

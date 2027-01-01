@@ -37,9 +37,13 @@ pub enum PuffKind {
     Flare,
     /// Type 0x16, `pfx_dust.tga`: gas from a chip karpoon.
     Gas,
+    /// Type 0x0e, `pfx_flame.tga`: a L.A.R.S. strike throws these about.
+    Blaze,
+    /// Type 0x14, `pfx_flame.tga`: from a car a HaVIK dart sticks in.
+    Spark,
 }
 
-const KINDS: usize = 12;
+pub const KINDS: usize = 14;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
 const RIBBON: usize = KINDS;
 /// Marks trail entries that belong to a flare's slot instead of a projectile.
@@ -97,7 +101,8 @@ impl Puff {
             PuffKind::Steam => 1.5 + r,
             PuffKind::Soot => 5.0 + 2.0 * r,
             PuffKind::Gas => 3.0 + r,
-            PuffKind::Fire => 1.5 + r,
+            PuffKind::Fire | PuffKind::Blaze => 1.5 + r,
+            PuffKind::Spark => 3.0,
         };
         let (vel, accel) = match kind {
             PuffKind::Paint => {
@@ -105,10 +110,12 @@ impl Puff {
                 (vel, -vel / life)
             }
             PuffKind::Chaff => (vel, -vel),
+            PuffKind::Blaze => (vel, -vel / life),
+            PuffKind::Spark => (vel, Vec3::Y * -9.81),
             PuffKind::Soot => (vel, Vec3::Y * -0.1),
             _ => (vel, Vec3::ZERO),
         };
-        let spins = !matches!(kind, PuffKind::Missile | PuffKind::Flare);
+        let spins = !matches!(kind, PuffKind::Missile | PuffKind::Flare | PuffKind::Spark);
         Self {
             kind,
             pos,
@@ -127,7 +134,7 @@ impl Puff {
         self.pos += self.vel * dt;
         let next = self.vel + self.accel * dt;
         // The brake only stops a puff, it never throws it back.
-        self.vel = if next.dot(self.vel) > 0.0 {
+        self.vel = if self.kind == PuffKind::Spark || next.dot(self.vel) > 0.0 {
             next
         } else {
             Vec3::ZERO
@@ -159,6 +166,8 @@ impl Puff {
             PuffKind::Fire => 1.2 + 1.2 * k,
             PuffKind::Flare => 2.0,
             PuffKind::Gas => 0.2 + 4.3 * k,
+            PuffKind::Blaze => 10.0,
+            PuffKind::Spark => 0.2,
         }
     }
 
@@ -171,7 +180,8 @@ impl Puff {
             PuffKind::Paint => (0.0, 1.0),
             PuffKind::Chaff => (0.0, 0.25),
             PuffKind::Steam => (0.5, 0.5),
-            PuffKind::Soot | PuffKind::Fire => (0.2, 0.8),
+            PuffKind::Soot | PuffKind::Fire | PuffKind::Blaze => (0.2, 0.8),
+            PuffKind::Spark => return 1.0,
             PuffKind::Flare => (0.2, 0.3),
             PuffKind::Gas => (0.0, 1.0),
         };
@@ -184,7 +194,7 @@ impl Puff {
     }
 }
 
-fn unit(rng: &mut u32) -> f32 {
+pub(crate) fn unit(rng: &mut u32) -> f32 {
     *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     ((*rng >> 16) as f32) / 65_536.0
 }
@@ -227,7 +237,7 @@ fn ribbon_alpha(t: f32) -> f32 {
 }
 
 #[derive(Default)]
-struct Batch {
+pub(crate) struct Batch {
     pos: Vec<[f32; 3]>,
     uv: Vec<[f32; 2]>,
     color: Vec<[f32; 4]>,
@@ -235,7 +245,21 @@ struct Batch {
 }
 
 impl Batch {
-    fn quad(&mut self, corners: [Vec3; 4], uv: [[f32; 2]; 4], colors: [[f32; 4]; 4]) {
+    /// One empty triangle, because Bevy warns about meshes without any.
+    pub(crate) fn empty() -> Self {
+        Self {
+            pos: vec![[0.0; 3]; 3],
+            uv: vec![[0.0; 2]; 3],
+            color: vec![[0.0; 4]; 3],
+            index: vec![0, 0, 0],
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub(crate) fn quad(&mut self, corners: [Vec3; 4], uv: [[f32; 2]; 4], colors: [[f32; 4]; 4]) {
         let base = self.pos.len() as u32;
         self.pos.extend(corners.map(|c| c.to_array()));
         self.uv.extend(uv);
@@ -333,7 +357,7 @@ fn queue(commands: &mut Commands, kind: PuffKind, pos: Vec3, vel: Vec3) {
 }
 
 impl ShotPuffs {
-    fn add(&mut self, kind: PuffKind, pos: Vec3, vel: Vec3) {
+    pub(crate) fn add(&mut self, kind: PuffKind, pos: Vec3, vel: Vec3) {
         let burning = |k: PuffKind| matches!(k, PuffKind::Fire | PuffKind::Soot);
         let full =
             burning(kind) && self.puffs.iter().filter(|p| burning(p.kind)).count() >= MAX_FIRE;
@@ -522,16 +546,7 @@ pub fn shot_puffs_system(
                 PrimitiveTopology::TriangleList,
                 RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
             );
-            // One empty triangle, because Bevy warns about meshes without any.
-            fill(
-                &mut mesh,
-                Batch {
-                    pos: vec![[0.0; 3]; 3],
-                    uv: vec![[0.0; 2]; 3],
-                    color: vec![[0.0; 4]; 3],
-                    index: vec![0, 0, 0],
-                },
-            );
+            fill(&mut mesh, Batch::empty());
             let mesh = meshes.add(mesh);
             let entity = commands
                 .spawn((
@@ -622,7 +637,7 @@ pub fn gas_haze_system(
     }
 }
 
-fn fill(mesh: &mut Mesh, batch: Batch) {
+pub(crate) fn fill(mesh: &mut Mesh, batch: Batch) {
     mesh.insert_attribute(
         Mesh::ATTRIBUTE_NORMAL,
         vec![[0.0f32, 1.0, 0.0]; batch.pos.len()],

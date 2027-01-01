@@ -128,6 +128,7 @@ pub mod screen_drops;
 pub mod shell;
 mod shock_ring;
 pub mod storm_bolt;
+pub mod strikes;
 pub mod wrecks;
 
 use std::collections::HashMap;
@@ -219,7 +220,7 @@ use i82_render::{
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, PedestrianState, ROLL_DURATION};
 use i82_sim::vehicle::VehicleState;
-use i82_sim::weapons::{HazardKind, SimEvent, WeaponClass};
+use i82_sim::weapons::{BlastLook, HazardKind, SimEvent, WeaponClass};
 use i82_sim::{CameraMode, FIXED_DT, PlayerCommand, SimSession};
 use i82_ui::{
     DrivingHudPlugin, HudArtwork, HudState, LensFlareOverlayState, MAX_LAMP_FLARES,
@@ -599,7 +600,6 @@ pub struct ActiveSim {
     pub mp_status: String,
     pub pending_sbx_explosions: Vec<(Vec3, f32)>,
     pub pending_muzzle_flashes: Vec<(Vec3, Quat, u8)>,
-    pub pending_sbx_props: Vec<(&'static str, Vec3, f32, f32)>,
     pub pending_water_wakes: Vec<(Vec3, Vec3)>,
     /// Wave 142A/B (R2): vehicle-local `paintdmg.tga` hit queue captured per fixed sim step.
     pub pending_paint_dents: Vec<(u32, i82_sim::vehicle::PaintDentHit)>,
@@ -1743,10 +1743,11 @@ pub struct VfxAssets {
     pub flare_mat: Handle<StandardMaterial>,
     pub chaff_mat: Handle<StandardMaterial>,
     /// One per `puffs::PuffKind`, then the rocket ribbon.
-    pub puff_mats: [Handle<StandardMaterial>; 13],
+    pub puff_mats: [Handle<StandardMaterial>; puffs::KINDS + 1],
     pub lars_wave_mat: Handle<StandardMaterial>,
     pub laser_flare_mat: Handle<StandardMaterial>,
-    pub havik_fx_mat: Handle<StandardMaterial>,
+    /// `havik_fx.tga` in three places.
+    pub havik_skin_mats: [Handle<StandardMaterial>; 3],
     pub water_wake_mat: Handle<StandardMaterial>,
     pub water_spray_mat: Handle<StandardMaterial>,
     pub water_spry_mat: Handle<StandardMaterial>,
@@ -1816,6 +1817,7 @@ impl VfxAssets {
         let havik_tex = load(&mut tex, images, "tfx_havk.bmp")
             .or_else(|| load(&mut tex, images, "tfx_havik.tga"))
             .or_else(|| lasr_tex.clone());
+        let havik_skin_tex = load(&mut tex, images, "havik_fx.tga");
         let lightning_tex = load(&mut tex, images, "lightning.tga").or_else(|| havik_tex.clone());
         let electric_tex = load(&mut tex, images, "electric.tga").or_else(|| lightning_tex.clone());
         let wake_tex = load(&mut tex, images, "wfx_wake.tga")
@@ -1908,6 +1910,8 @@ impl VfxAssets {
             (fire_tex.clone(), AlphaMode::Blend),
             (flare_tex.clone(), AlphaMode::Add),
             (dust_tex.clone(), AlphaMode::Blend),
+            (flame_tex.clone(), AlphaMode::Add),
+            (flame_tex.clone(), AlphaMode::Add),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
         let mut slot = 0;
@@ -1987,16 +1991,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            lars_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.96, 0.65, 0.95),
-                base_color_texture: lars_tex,
-                emissive: LinearRgba::new(9.5, 8.2, 3.2, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            lars_mat: materials.add(strikes::material(lars_tex)),
             flame_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(1.0, 0.92, 0.72, 0.92),
                 base_color_texture: flame_tex,
@@ -2105,16 +2100,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            lars_wave_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.92, 0.65, 0.85),
-                base_color_texture: lars_wave_tex,
-                emissive: LinearRgba::new(7.5, 4.5, 1.2, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            lars_wave_mat: materials.add(strikes::material(lars_wave_tex)),
             laser_flare_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(1.0, 0.35, 0.25, 0.92),
                 base_color_texture: laser_flare_tex,
@@ -2125,16 +2111,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            havik_fx_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.45, 0.82, 1.0, 0.92),
-                base_color_texture: havik_tex,
-                emissive: LinearRgba::new(2.0, 5.5, 9.0, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            havik_skin_mats: strikes::skin_materials(havik_skin_tex, materials),
             water_wake_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.86, 0.94, 1.0, 0.78),
                 base_color_texture: wake_tex,
@@ -2302,16 +2279,7 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            lightning_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.76, 0.90, 1.0, 0.96),
-                base_color_texture: lightning_tex,
-                emissive: LinearRgba::new(4.5, 7.2, 11.0, 1.0),
-                alpha_mode: AlphaMode::Add,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            lightning_mat: materials.add(strikes::material(lightning_tex)),
             electric_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.84, 0.93, 1.0, 0.96),
                 base_color_texture: electric_tex,
@@ -3500,7 +3468,6 @@ pub fn spawn_playable_arena(
             mp_status: "SOLO + BOTS".to_string(),
             pending_sbx_explosions: Vec::new(),
             pending_muzzle_flashes: Vec::new(),
-            pending_sbx_props: Vec::new(),
             pending_water_wakes: Vec::new(),
             pending_paint_dents: Vec::new(),
             pending_score_ticker: None,
@@ -4636,6 +4603,7 @@ pub fn step_simulation_system(
     sim_res.pad_special_held = pad_special;
     if sim_res.session.mission_runtime.is_none()
         && !sim_res.session.mp_auto_respawn
+        && !sim_res.session.mode_runtime.match_over
         && sim_res.session.awaiting_respawn()
     {
         let before = sim_res.dead_for;
@@ -5321,9 +5289,13 @@ pub fn step_simulation_system(
         for ev in &step_events {
             match ev {
                 SimEvent::Explosion {
+                    look: BlastLook::Unseen,
+                    ..
+                } => {}
+                SimEvent::Explosion {
                     position,
                     radius,
-                    ring,
+                    look,
                 } => {
                     // A car's own explosion is drawn with its `VehicleDestroyed`.
                     if step_events.iter().any(|e| {
@@ -5334,7 +5306,7 @@ pub fn step_simulation_system(
                     sim_res
                         .pending_sbx_explosions
                         .push((*position + Vec3::Y * 0.7, (*radius).max(2.5)));
-                    if *ring {
+                    if *look == BlastLook::Ring {
                         shock_ring::spawn(&mut commands, vfx_assets, sim_res.arena_root, *position);
                     }
                     // Wave 43A (A2): retail 8-frame xplna01..08.tga animated explosion billboard
@@ -5495,126 +5467,21 @@ pub fn step_simulation_system(
                 }
                 SimEvent::LarsImpact { position } => {
                     sim_res.pending_sbx_explosions.push((*position, 18.0));
-                    commands.spawn((
-                        ExplosionFlash {
-                            age: 0.0,
-                            max_age: 1.45,
-                            max_radius: 45.0,
-                        },
-                        Mesh3d(vfx_assets.decal_mesh.clone()),
-                        MeshMaterial3d(vfx_assets.lars_wave_mat.clone()),
-                        Transform::from_translation(*position + Vec3::Y * 0.4),
-                        ChildOf(sim_res.arena_root),
-                    ));
-                    // Towering vertical L.A.R.S. orbital strike beam column (tfx_lars.tga)
-                    commands.spawn((
-                        ExplosionFlash {
-                            age: 0.0,
-                            max_age: 1.25,
-                            max_radius: 32.0,
-                        },
-                        Mesh3d(vfx_assets.laser_beam_mesh.clone()),
-                        MeshMaterial3d(vfx_assets.lars_mat.clone()),
-                        Transform::from_translation(*position + Vec3::Y * 72.0)
-                            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-                        ChildOf(sim_res.arena_root),
-                    ));
                 }
                 SimEvent::KarpoonHit { class, position } => {
-                    if *class == WeaponClass::KarpoonMagma {
-                        sim_res.pending_sbx_props.push((
-                            "a_magma.sbx",
-                            *position + Vec3::Y * 1.5,
-                            4.0,
-                            1.0,
-                        ));
-                    }
-                    if *class == WeaponClass::KarpoonHavik {
-                        // Retail DLL 0x101af43a..0x101af470 & 0x1018929e:
-                        // 0.35 s sky-to-car jagged lightning.tga bolt (Y + 100 m down to impact)
-                        // plus a 0.7x forked side branch.
-                        let mut prev = *position + Vec3::new(0.0, 100.0, 0.0);
-                        let segs = 6usize;
-                        for seg in 1..=segs {
-                            let frac = seg as f32 / segs as f32;
-                            let jitter = if seg == segs {
-                                Vec3::ZERO
-                            } else {
-                                let ph = sim_res.session.sim_time * 31.0 + seg as f32 * 2.1;
-                                Vec3::new(ph.sin() * 3.8, 0.0, (ph * 1.37).cos() * 3.8)
-                            };
-                            let next = *position + Vec3::Y * (100.0 * (1.0 - frac)) + jitter;
-                            let delta = next - prev;
-                            let len = delta.length().max(0.5);
-                            let mid = (prev + next) * 0.5;
-                            let rot = Quat::from_rotation_arc(Vec3::Z, delta / len);
-                            commands.spawn((
-                                ParticleVfx {
-                                    velocity: Vec3::ZERO,
-                                    age: 0.0,
-                                    max_age: 0.35,
-                                    start_scale: 1.0,
-                                    end_scale: 0.35,
-                                    gravity: 0.0,
-                                },
-                                Mesh3d(vfx_assets.unit_beam_mesh.clone()),
-                                MeshMaterial3d(vfx_assets.lightning_mat.clone()),
-                                Transform::from_translation(mid)
-                                    .with_rotation(rot)
-                                    .with_scale(Vec3::new(0.65, 0.65, len)),
-                                ChildOf(sim_res.arena_root),
-                            ));
-                            if seg == 3 {
-                                let fork_end = next + Vec3::new(11.0, -24.0, -8.5);
-                                let fdelta = fork_end - next;
-                                let flen = fdelta.length().max(0.5);
-                                let frot = Quat::from_rotation_arc(Vec3::Z, fdelta / flen);
-                                commands.spawn((
-                                    ParticleVfx {
-                                        velocity: Vec3::ZERO,
-                                        age: 0.0,
-                                        max_age: 0.245,
-                                        start_scale: 0.7,
-                                        end_scale: 0.2,
-                                        gravity: 0.0,
-                                    },
-                                    Mesh3d(vfx_assets.unit_beam_mesh.clone()),
-                                    MeshMaterial3d(vfx_assets.lightning_mat.clone()),
-                                    Transform::from_translation((next + fork_end) * 0.5)
-                                        .with_rotation(frot)
-                                        .with_scale(Vec3::new(0.45, 0.45, flen)),
-                                    ChildOf(sim_res.arena_root),
-                                ));
-                            }
-                            prev = next;
-                        }
-                    }
-                    if *class == WeaponClass::KarpoonChip {
-                        let hit = sim_res.session.vehicles.iter().min_by(|a, b| {
-                            let gap = |v: &VehicleState| v.position.distance_squared(*position);
-                            gap(a).total_cmp(&gap(b))
-                        });
-                        if let Some(car) = hit {
+                    let hit = sim_res.session.vehicles.iter().min_by(|a, b| {
+                        let gap = |v: &VehicleState| v.position.distance_squared(*position);
+                        gap(a).total_cmp(&gap(b))
+                    });
+                    match (class, hit) {
+                        (WeaponClass::KarpoonChip, Some(car)) => {
                             puffs::chip_gas(&mut commands, car.id);
                         }
-                        continue;
-                    }
-                    for k in 0..5 {
-                        let a = (k as f32) * std::f32::consts::TAU / 5.0;
-                        commands.spawn((
-                            ParticleVfx {
-                                velocity: Vec3::new(a.cos() * 2.5, 2.2, a.sin() * 2.5),
-                                age: 0.0,
-                                max_age: 0.95,
-                                start_scale: 0.9,
-                                end_scale: 2.8,
-                                gravity: -0.5,
-                            },
-                            Mesh3d(vfx_assets.billboard_mesh.clone()),
-                            MeshMaterial3d(vfx_assets.havik_fx_mat.clone()),
-                            Transform::from_translation(*position + Vec3::Y * 1.1),
-                            ChildOf(sim_res.arena_root),
-                        ));
+                        (WeaponClass::KarpoonHavik, Some(car)) => {
+                            let out = (*position - car.position).with_y(0.0).normalize_or_zero();
+                            strikes::havik(&mut commands, *position, out);
+                        }
+                        _ => {}
                     }
                 }
                 SimEvent::PaintSplat { position } => {
@@ -7903,19 +7770,19 @@ pub fn sync_sim_visuals_system(
                 tf.translation = p.position;
                 let dir = p.velocity.normalize_or(Vec3::Z);
                 tf.look_to(dir, Vec3::Y);
-                if p.class == WeaponClass::OrbitalUplink {
-                    let w = lars_beam_width(p.remaining_life);
-                    tf.scale = Vec3::new(w, w, 42.0);
-                }
                 existing_proj.insert(pv.projectile_id, e);
             } else {
                 commands.entity(e).despawn();
             }
         }
         for p in &sim.projectiles {
-            // Flames are ribbons (`sync_no2_flames_system`), paint is puffs (`puffs`).
+            // Flames are ribbons (`sync_no2_flames_system`), paint is puffs (`puffs`), and the
+            // L.A.R.S. beam stands still (`strikes`).
             if existing_proj.contains_key(&p.id)
-                || matches!(p.class, WeaponClass::Flame | WeaponClass::DropperPaint)
+                || matches!(
+                    p.class,
+                    WeaponClass::Flame | WeaponClass::DropperPaint | WeaponClass::OrbitalUplink
+                )
             {
                 continue;
             }
@@ -7981,11 +7848,6 @@ pub fn sync_sim_visuals_system(
                     | WeaponClass::RadarMissile
                     | WeaponClass::Mortar => (vfx.rocket_mesh.clone(), vfx.rocket_mat.clone()),
                     WeaponClass::Laser => (vfx.laser_beam_mesh.clone(), vfx.laser_mat.clone()),
-                    WeaponClass::OrbitalUplink => {
-                        let w = lars_beam_width(p.remaining_life);
-                        tf.scale = Vec3::new(w, w, 42.0);
-                        (vfx.laser_beam_mesh.clone(), vfx.lars_mat.clone())
-                    }
                     WeaponClass::AcidThrower => {
                         tf.scale = Vec3::splat(1.15);
                         (vfx.billboard_mesh.clone(), vfx.acid_spray_mat.clone())
@@ -9439,16 +9301,12 @@ pub fn spawn_sbx_vfx_system(
     let Some(mut sim_res) = active_sim else {
         return;
     };
-    if sim_res.pending_sbx_explosions.is_empty()
-        && sim_res.pending_muzzle_flashes.is_empty()
-        && sim_res.pending_sbx_props.is_empty()
-    {
+    if sim_res.pending_sbx_explosions.is_empty() && sim_res.pending_muzzle_flashes.is_empty() {
         return;
     }
     let root = sim_res.arena_root;
     let explosions = std::mem::take(&mut sim_res.pending_sbx_explosions);
     let flashes = std::mem::take(&mut sim_res.pending_muzzle_flashes);
-    let extra_props = std::mem::take(&mut sim_res.pending_sbx_props);
     let lit = render_cfg.is_some_and(|c| c.realism.dynamic_lights);
     let mut fallback_cache = i82_render::model::SbxVfxPrototypeCache::default();
     let cache = vfx_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
@@ -9490,27 +9348,6 @@ pub fn spawn_sbx_vfx_system(
                     1 => 1.35,
                     _ => 0.95,
                 },
-            });
-        }
-    }
-
-    for (model_name, pos, max_age, scale) in extra_props {
-        if let Some(ent) = cache.spawn(
-            &mut commands,
-            Some(root),
-            Transform::from_translation(pos),
-            model_name,
-            ModelLod::All,
-            lit,
-            vfs.provider.as_ref(),
-            &mut meshes,
-            &mut materials,
-            &mut images,
-        ) {
-            commands.entity(ent).insert(ExplosionFlash {
-                age: 0.0,
-                max_age,
-                max_radius: scale,
             });
         }
     }
@@ -11891,9 +11728,10 @@ pub fn sync_sky_to_camera(
         ),
     >,
     mut sky_q: Query<
-        (&mut Transform, &SkyFollowCamera),
+        (&mut Transform, &SkyFollowCamera, &mut Visibility),
         (Without<VehicleSteeringWheel>, Without<FirstPersonPedArm>),
     >,
+    mut viewers: Query<&mut Camera, With<Camera3d>>,
     mut steer_q: Query<
         (&VehicleSteeringWheel, &mut Transform),
         (Without<SkyFollowCamera>, Without<FirstPersonPedArm>),
@@ -11911,10 +11749,29 @@ pub fn sync_sky_to_camera(
         return;
     };
     let p = cam_tf.translation;
-    for (mut tf, follow) in &mut sky_q {
+    // 0x1019c005: below the underground height there is no sky or skyline, only black.
+    let buried = ug_cfg
+        .as_deref()
+        .is_some_and(|c| c.altitude_blend(p.y) >= 1.0);
+    for (mut tf, follow, mut visible) in &mut sky_q {
         tf.translation.x = p.x;
         tf.translation.y = p.y + follow.y_offset;
         tf.translation.z = p.z;
+        visible.set_if_neq(if buried {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+    }
+    for mut camera in &mut viewers {
+        let dark = matches!(camera.clear_color, ClearColorConfig::Custom(Color::BLACK));
+        if buried != dark && (buried || !matches!(camera.clear_color, ClearColorConfig::Default)) {
+            camera.clear_color = if buried {
+                ClearColorConfig::Custom(Color::BLACK)
+            } else {
+                ClearColorConfig::Default
+            };
+        }
     }
 
     if let Some(sim_res) = active_sim.as_deref() {
@@ -13192,6 +13049,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         .insert_resource(PendingSceneReload::default())
         .init_resource::<No2FlameState>()
         .init_resource::<puffs::ShotPuffs>()
+        .init_resource::<strikes::Strikes>()
         .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, setup_initial_scene)
         .add_systems(
@@ -13259,6 +13117,12 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 scene::mission_voice_system.after(step_simulation_system),
                 shock_ring::update.after(step_simulation_system),
+                (
+                    strikes::strikes_system.before(puffs::shot_puffs_system),
+                    strikes::shock_skin_system.after(sync_sim_visuals_system),
+                    strikes::magma_rings_system,
+                )
+                    .after(step_simulation_system),
                 hand_over_next_build_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system
@@ -16880,6 +16744,7 @@ mod wasm_entry {
         })
         .init_resource::<No2FlameState>()
         .init_resource::<puffs::ShotPuffs>()
+        .init_resource::<strikes::Strikes>()
         .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
         .add_systems(
@@ -16948,6 +16813,12 @@ mod wasm_entry {
             (
                 scene::mission_voice_system.after(step_simulation_system),
                 shock_ring::update.after(step_simulation_system),
+                (
+                    strikes::strikes_system.before(puffs::shot_puffs_system),
+                    strikes::shock_skin_system.after(sync_sim_visuals_system),
+                    strikes::magma_rings_system,
+                )
+                    .after(step_simulation_system),
                 hand_over_next_build_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system
@@ -16996,21 +16867,6 @@ mod wasm_entry {
                 ..default()
             }),
         ));
-    }
-}
-
-/// Retail DLL 0x1018abea..0x1018ad60 (Wave 108A): L.A.R.S. warning beam holds `0.5 m` width for
-/// `1.0 s`, widens linearly as `0.5 + 7.5 * t` (`0.5 -> 8.0 m`) over the second second, and stays
-/// at full `8.0 m` width into the `1.5 s` strike phase (282 fixed 80 Hz steps = `3.525 s`).
-fn lars_beam_width(remaining_life: f32) -> f32 {
-    const LARS_TOTAL_SECS: f32 = 282.0 / 80.0;
-    let elapsed = (LARS_TOTAL_SECS - remaining_life).max(0.0);
-    if elapsed < 1.0 {
-        0.5
-    } else if elapsed < 2.0 {
-        0.5 + 7.5 * (elapsed - 1.0)
-    } else {
-        8.0
     }
 }
 
@@ -20469,16 +20325,6 @@ Vehicle_Data {
             "descending chaff should blossom into full burst cloud, got {}",
             chaff_burst.scale.x
         );
-    }
-
-    #[test]
-    fn wave109_lars_beam_width_matches_dll_three_stage_expansion() {
-        let total = 282.0 / 80.0;
-        assert!((lars_beam_width(total) - 0.5).abs() < 1e-5);
-        assert!((lars_beam_width(total - 0.5) - 0.5).abs() < 1e-5);
-        assert!((lars_beam_width(total - 1.5) - 4.25).abs() < 1e-5);
-        assert!((lars_beam_width(total - 2.0) - 8.0).abs() < 1e-5);
-        assert!((lars_beam_width(0.0) - 8.0).abs() < 1e-5);
     }
 
     #[test]

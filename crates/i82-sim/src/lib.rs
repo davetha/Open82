@@ -3170,6 +3170,10 @@ impl SimSession {
     }
 
     // The on-foot player has no chassis to carry the mission damage guard.
+    fn match_finished(&self) -> bool {
+        self.mode_runtime.match_over && self.mission_runtime.is_none()
+    }
+
     fn user_invincible(&self) -> bool {
         (self.local_peer_id.is_none() && self.cheat_god_mode)
             || self
@@ -4177,6 +4181,13 @@ impl SimSession {
         } else {
             cmd
         };
+        // 0x100d86d0: with the winner known the player's keys are dead and the car is safe.
+        let finished = self.match_finished();
+        let hands_off = PlayerCommand::default();
+        let cmd = if finished { &hands_off } else { cmd };
+        for car in &mut self.vehicles {
+            car.match_finished = finished && car.is_player;
+        }
         let freeze = self.cheat_freeze_ai && self.local_peer_id.is_none();
         let syrup = self.cheat_syrup && self.local_peer_id.is_none();
         // Keep the existing public f32 mission clock. Accumulate its
@@ -4233,6 +4244,7 @@ impl SimSession {
                 *burst = (*burst - dt).max(0.);
             }
         }
+        self.respawn_requested &= !finished;
         let player_motion = match self.player_control {
             ControlMode::InVehicle(_) => self.player_vehicle_index().map(|i| {
                 let car = &self.vehicles[i];
@@ -5056,6 +5068,17 @@ impl SimSession {
             }
         }
 
+        // 0x10026cd4: after the match a bot holds its last gas and steering, and no longer fires.
+        for (veh, input) in self.vehicles.iter_mut().zip(&mut bot_inputs) {
+            if finished && Some(veh.id) != p_vid {
+                *input = VehicleInput {
+                    fire: false,
+                    ..veh.last_input
+                };
+            }
+            veh.last_input = *input;
+        }
+
         let mut warnings = [0; 2];
         for (by, &(target, lamp)) in &self.remote_seeking {
             if Some(target) == self.local_peer_id
@@ -5068,7 +5091,7 @@ impl SimSession {
         // 0x10026862 walks weapons at +0x20 only. The five specials
         // at +0x58 are activated separately by input or replicated state.
         // Do not synthesize special key presses from AI driving or alarms.
-        if (solo_ai || host_ai) && !freeze {
+        if (solo_ai || host_ai) && !freeze && !finished {
             for (vi, b_in) in bot_inputs.iter().enumerate() {
                 let vid = self.vehicles[vi].id;
                 if Some(vid) != p_vid
@@ -5915,7 +5938,7 @@ impl SimSession {
                 visual_explosions.push(SimEvent::Explosion {
                     position: *position,
                     radius: 7.5,
-                    ring: true,
+                    look: weapons::BlastLook::Ring,
                 });
             }
         }

@@ -48,10 +48,26 @@ pub enum WeaponClass {
     BouncingMissile,
 }
 
+/// What an explosion shows, after the table at 0x10083a40.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlastLook {
+    /// Type 0.
+    #[default]
+    Plain,
+    /// Types 1 to 4, with the shock ring.
+    Ring,
+    /// The L.A.R.S. strike only does damage; its column and rings are drawn by themselves.
+    Unseen,
+}
+
 impl WeaponClass {
     /// Rocket, infrared and radar hits pass type 0 (0x101c39eb, 0x101b04d6, 0x101c415b).
-    pub fn has_shock_ring(self) -> bool {
-        !matches!(self, Self::Rocket | Self::IrMissile | Self::RadarMissile)
+    pub fn blast_look(self) -> BlastLook {
+        match self {
+            Self::Rocket | Self::IrMissile | Self::RadarMissile => BlastLook::Plain,
+            Self::OrbitalUplink => BlastLook::Unseen,
+            _ => BlastLook::Ring,
+        }
     }
 
     pub fn classify(id: &str, name: &str) -> Self {
@@ -1376,9 +1392,8 @@ pub enum SimEvent {
     Explosion {
         position: Vec3,
         radius: f32,
-        /// Draws the shock ring: types 1 to 4 of the table at 0x10083a40.
         #[serde(default)]
-        ring: bool,
+        look: BlastLook,
     },
     VehicleHit {
         target_id: u32,
@@ -1465,6 +1480,10 @@ pub enum SimEvent {
         position: Vec3,
     },
     PaintSplat {
+        position: Vec3,
+    },
+    /// The beam has reached its full width, 1.5 s before it does damage.
+    LarsBeam {
         position: Vec3,
     },
     LarsImpact {
@@ -2734,7 +2753,7 @@ pub(crate) fn step_with_decoys(
                 let explosion = SimEvent::Explosion {
                     position,
                     radius: proj.splash_radius,
-                    ring: proj.class.has_shock_ring(),
+                    look: proj.class.blast_look(),
                 };
                 if proj.cosmetic || (local && proj.class != WeaponClass::IrMissile) {
                     visual_explosions.push(explosion);
@@ -2853,6 +2872,15 @@ pub(crate) fn step_with_decoys(
             }
             shell_hit
         } else {
+            if proj.class == WeaponClass::OrbitalUplink {
+                // 0x1018acd7
+                let full = LARS_DELAY - 2. * warning_ticks(1.) as f32 * crate::FIXED_DT;
+                if proj.remaining_life > full && proj.remaining_life - dt <= full {
+                    events.push(SimEvent::LarsBeam {
+                        position: proj.position + proj.velocity * proj.remaining_life,
+                    });
+                }
+            }
             advance_projectile(proj, dt, world, vehicles)
         };
         if impact.is_some() || (!round && proj.remaining_life <= 0.) {
@@ -2891,7 +2919,7 @@ pub(crate) fn step_with_decoys(
                     sink.push(SimEvent::Explosion {
                         position: hit_pos,
                         radius: proj.splash_radius,
-                        ring: proj.class.has_shock_ring(),
+                        look: proj.class.blast_look(),
                     });
                 }
                 apply_projectile_hit(proj, hit_pos, hit_target_idx, vehicles, events, blasts);
@@ -2963,7 +2991,7 @@ fn detonate(
     let explosion = SimEvent::Explosion {
         position: blast_pos,
         radius: mine_blast_r,
-        ring: true,
+        look: BlastLook::Ring,
     };
     if hcosmetic {
         visual_explosions.push(explosion);
@@ -3231,7 +3259,7 @@ pub(crate) fn death_blast(
         events.push(SimEvent::Explosion {
             position: blast_pos,
             radius: DEATH_BLAST_RADIUS,
-            ring: true,
+            look: BlastLook::Ring,
         });
         for veh in vehicles.iter_mut() {
             if !veh.is_active() {
@@ -3369,7 +3397,7 @@ fn apply_status_at(
                 veh.attach_havik();
                 events.push(SimEvent::KarpoonHit {
                     class: WeaponClass::KarpoonHavik,
-                    position: veh.position,
+                    position,
                 });
             } else {
                 deflect(veh, 5, events);

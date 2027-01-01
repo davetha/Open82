@@ -714,6 +714,11 @@ pub fn event_audio_cue_with_pos_opts_for(
         SimEvent::HazardDropped { kind, position, .. } => (*kind
             == i82_sim::weapons::HazardKind::ProximityMine)
             .then(|| ("wminedrp.wav".to_string(), 0.72, 0.25, Some(*position))),
+        SimEvent::Explosion {
+            look: i82_sim::weapons::BlastLook::Unseen,
+            ..
+        }
+        | SimEvent::LarsImpact { .. } => None,
         SimEvent::Explosion { position, .. } => {
             Some(("xplosion.wav".to_string(), 0.85, 0.28, Some(*position)))
         }
@@ -812,7 +817,7 @@ pub fn event_audio_cue_with_pos_opts_for(
             Some(("wkarhit.wav".to_string(), 0.78, 0.25, Some(*position)))
         }
         SimEvent::PaintSplat { .. } => None,
-        SimEvent::LarsImpact { position } => {
+        SimEvent::LarsBeam { position } => {
             Some(("wlarfirc.wav".to_string(), 0.95, 0.40, Some(*position)))
         }
         SimEvent::BulletRicochet { position, .. } => Some((
@@ -2083,7 +2088,7 @@ mod tests {
         let explosion = |position| SimEvent::Explosion {
             position,
             radius: 1.0,
-            ring: false,
+            look: i82_sim::weapons::BlastLook::Plain,
         };
         play_sim_events_audio(
             &mut world.commands(),

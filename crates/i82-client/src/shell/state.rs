@@ -623,6 +623,17 @@ pub struct ShellCatalogRes {
     pub loaded: bool,
 }
 
+impl ShellCatalogRes {
+    /// The car's name as the garage shows it; the file name for one it lacks.
+    pub fn car_name<'a>(&'a self, vdf: &'a str) -> &'a str {
+        self.garage
+            .vehicles
+            .iter()
+            .find(|v| v.vdf.eq_ignore_ascii_case(vdf))
+            .map_or(vdf, |v| v.name.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TripSaveSlot {

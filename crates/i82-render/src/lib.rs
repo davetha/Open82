@@ -385,6 +385,11 @@ pub struct VehicleRegenGlow {
     pub light: Entity,
 }
 
+/// The body drawn once more, a tenth larger, with sparks over every triangle while a HaVIK dart
+/// sticks in the car (0x101af830). Hidden otherwise.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct VehicleShockSkin;
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct VehicleSteeringWheel {
     pub base_rotation: Quat,
