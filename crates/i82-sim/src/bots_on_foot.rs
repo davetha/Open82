@@ -3,7 +3,9 @@
 
 use crate::mission::MissionRuntime;
 use crate::weapons::{self, BlastSource, Projectile, WeaponClass};
-use crate::{PedestrianState, RemotePedestrian, SimEvent, SimSession, SimWorld, VehicleState};
+use crate::{
+    FIRST_BOT_ID, PedestrianState, RemotePedestrian, SimEvent, SimSession, SimWorld, VehicleState,
+};
 use glam::Vec3;
 
 /// PC 3235: a driver looks no further than this for another car.
@@ -45,18 +47,25 @@ impl BotOnFoot {
 
 impl SimSession {
     pub(crate) fn step_bots_on_foot(&mut self, blasts: &[BlastSource], dt: f32) {
-        let alone = self.local_peer_id.is_none() && self.mission_runtime.is_none();
+        let online = self.local_peer_id.is_some();
+        let steers = self.mission_runtime.is_none() && (!online || self.mp_is_host);
+        if steers && online {
+            // Walking bots of the host before us come back as ours.
+            let (first, last) = (FIRST_BOT_ID, u32::from(self.mp_ai_bots));
+            self.remote_pedestrians
+                .retain(|p| !(first..first + last).contains(&p.peer_id));
+        }
         let mut bots = std::mem::take(&mut self.bots_on_foot);
         if bots.is_empty() {
             return;
         }
-        if !alone {
+        if !steers {
             self.remote_pedestrians
                 .retain(|p| !bots.iter().any(|b| b.id == p.peer_id));
         }
         // A new car or a new match ends the walk.
         bots.retain(|b| {
-            alone
+            steers
                 && self
                     .vehicles
                     .iter()
@@ -99,8 +108,11 @@ impl SimSession {
                 let origin = bot.ped.position + Vec3::Y * 1.45 + dir * 0.6;
                 let shot = self.next_id;
                 self.next_id += 1;
-                self.projectiles
-                    .push(Projectile::handgun(shot, bot.id, origin, dir));
+                let round = Projectile::handgun(shot, bot.id, origin, dir);
+                if online {
+                    self.launched.push(round.clone());
+                }
+                self.projectiles.push(round);
                 self.events.push(SimEvent::WeaponFired {
                     vehicle_id: bot.id,
                     class: WeaponClass::Slug,
@@ -115,14 +127,13 @@ impl SimSession {
                 .iter()
                 .any(|v| v.id == b.id && v.driver_lost && !v.occupied)
         });
-        if alone {
-            self.remote_pedestrians = bots
-                .iter()
-                .filter_map(|b| {
-                    let car = self.vehicles.iter().find(|v| v.id == b.id)?;
-                    Some(b.pose(&car.driver_name))
-                })
-                .collect();
+        if steers {
+            self.remote_pedestrians
+                .retain(|p| online && !bots.iter().any(|b| b.id == p.peer_id));
+            self.remote_pedestrians.extend(bots.iter().filter_map(|b| {
+                let car = self.vehicles.iter().find(|v| v.id == b.id)?;
+                Some(b.pose(&car.driver_name))
+            }));
         }
         self.bots_on_foot = bots;
     }
@@ -136,6 +147,8 @@ impl SimSession {
                     && (!v.driver_lost || v.id == id)
                     && !v.mission_hidden
                     && v.regen.is_none()
+                    // A player on foot wants to come back to the car they parked.
+                    && !self.remote_vehicle_ids.contains(&v.id)
                     && v.velocity.length() <= 2.
             })
             .map(|(i, v)| (i, v.position.distance(from)))
@@ -164,14 +177,48 @@ impl SimSession {
             .iter()
             .filter(|b| b.id != bot.id && b.alive())
             .map(|b| (b.ped.driver_team.unwrap_or(0), b.ped.position));
+        let walkers = self
+            .remote_pedestrians
+            .iter()
+            .filter(|p| self.remote_vehicle_ids.contains(&p.peer_id) && !p.is_dead())
+            .map(|p| (p.team, p.position));
         cars.chain(user)
             .chain(others)
+            .chain(walkers)
             .filter(|&(t, _)| t == 0 || team == 0 || t != team)
             .map(|(_, at)| at)
             .min_by(|a, b| {
                 a.distance_squared(bot.ped.position)
                     .total_cmp(&b.distance_squared(bot.ped.position))
             })
+    }
+
+    /// Another player's machine saw them hit this bot. False if it is not on foot.
+    pub(crate) fn hit_bot_on_foot(
+        &mut self,
+        id: u32,
+        attacker: u32,
+        amount: f32,
+        class: WeaponClass,
+    ) -> bool {
+        let Some(bot) = self.bots_on_foot.iter_mut().find(|b| b.id == id) else {
+            return false;
+        };
+        if class == WeaponClass::AcidThrower || !bot.alive() {
+            return true;
+        }
+        let damage = crate::difficulty::pedestrian_damage(class.contact_damage(amount), 1.);
+        let mut hits = vec![(0, damage, Some(attacker))];
+        let killer = bot.ped.take_hits(&mut hits, false);
+        self.events.push(SimEvent::PedestrianShot {
+            position: bot.ped.position,
+            damage: amount,
+        });
+        if let Some(killer) = killer {
+            bot.ped.collapse();
+            self.record_kill(id, killer);
+        }
+        true
     }
 
     fn hurt_bot_on_foot(&mut self, bot: &mut BotOnFoot, blasts: &[BlastSource]) {

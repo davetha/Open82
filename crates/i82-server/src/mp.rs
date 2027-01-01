@@ -89,6 +89,9 @@ pub struct BotPose {
     /// Seconds left on the newest MaGMA dart in this car.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnet: Option<f32>,
+    /// Set while the driver is out of the car.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walker: Option<i82_sim::BotWalker>,
 }
 
 impl BotPose {
@@ -106,6 +109,10 @@ impl BotPose {
             && all_finite(self.vel)
             && (0.9..=1.1).contains(&self.rot.iter().map(|v| v * v).sum::<f32>())
             && self.steer.is_finite()
+            && self
+                .walker
+                .as_ref()
+                .is_none_or(|w| all_finite(w.pos) && all_finite(w.vel) && w.yaw.is_finite())
     }
 }
 
@@ -4612,6 +4619,7 @@ Vehicle_Data {
                 wheel_blown: 0,
                 seeking: None,
                 magnet: None,
+                walker: None,
             });
         }
         guest.send(&packet).await;
@@ -5729,6 +5737,7 @@ Vehicle_Data {
                     wheel_blown: 0,
                     seeking: None,
                     magnet: None,
+                    walker: None,
                 });
             }
         }

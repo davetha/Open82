@@ -2,12 +2,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::audio::{AudioPlayer, AudioSinkPlayback, PlaybackSettings, Volume};
+use bevy::audio::{AudioPlayer, AudioSinkPlayback, PlaybackMode, PlaybackSettings, Volume};
 use bevy::audio::{AudioSink, AudioSource};
 use bevy::prelude::*;
 use i82_sim::vehicle::TireAudio;
 use i82_sim::weapons::{SimEvent, WeaponClass};
 use i82_vfs::VfsProvider;
+
+/// One playing world sound.
+#[derive(Debug)]
+struct PlayingCopy {
+    started: f32,
+    ends: f32,
+    place: Option<Vec3>,
+}
 
 #[derive(Resource, Default)]
 pub struct I82AudioBank {
@@ -39,6 +47,8 @@ pub struct I82AudioBank {
     pub last_road_pitch: f32,
     pub last_sticky_vol: f32,
     pub last_played_time: HashMap<String, f32>,
+    seconds: HashMap<String, f32>,
+    copies: HashMap<String, Vec<PlayingCopy>>,
     /// Retail per-WAV volume overrides (`0.0..=1.0`) parsed from `master.vol`
     /// and the active level's `<level>.vol` (`Sound_Data { SoundName / SoundVolume }`).
     pub sound_volumes: HashMap<String, f32>,
@@ -72,6 +82,8 @@ impl I82AudioBank {
             last_road_pitch: -1.0,
             last_sticky_vol: -1.0,
             last_played_time: HashMap::new(),
+            seconds: HashMap::new(),
+            copies: HashMap::new(),
             sound_volumes: HashMap::new(),
         }
     }
@@ -122,6 +134,8 @@ impl I82AudioBank {
             return None;
         };
         let bytes = transcode_ima_adpcm_wav_to_pcm16(&raw_bytes).unwrap_or(raw_bytes);
+        self.seconds
+            .insert(key.clone(), wav_seconds(&bytes).unwrap_or(0.0));
         let handle = audio_assets.add(AudioSource {
             bytes: Arc::from(bytes),
         });
@@ -137,6 +151,39 @@ impl I82AudioBank {
             return false;
         }
         self.last_played_time.insert(key, now_secs);
+        true
+    }
+
+    /// At most two copies of a file play at once (0x101eefae). `min_interval` holds back repeats
+    /// from the same spot only, so that two crashes in one moment are both heard. The browser
+    /// does not know the length of a file here and counts the copies in `app.js`.
+    pub fn allow_copy(
+        &mut self,
+        wav: &str,
+        place: Option<Vec3>,
+        now_secs: f32,
+        min_interval: f32,
+    ) -> bool {
+        const SAME_SPOT: f32 = 6.0;
+        let key = wav.trim().to_ascii_lowercase();
+        let seconds = self.seconds.get(&key).copied().unwrap_or(0.1);
+        let copies = self.copies.entry(key).or_default();
+        copies.retain(|c| now_secs < c.ends.max(c.started + min_interval));
+        let repeat = copies.iter().any(|c| {
+            now_secs - c.started < min_interval
+                && match (c.place, place) {
+                    (Some(a), Some(b)) => a.distance(b) < SAME_SPOT,
+                    (a, b) => a.is_none() && b.is_none(),
+                }
+        });
+        if repeat || copies.iter().filter(|c| now_secs < c.ends).count() >= 2 {
+            return false;
+        }
+        copies.push(PlayingCopy {
+            started: now_secs,
+            ends: now_secs + seconds,
+            place,
+        });
         true
     }
 }
@@ -212,6 +259,8 @@ pub struct MusicAudioMarker;
 pub struct NativeWorldLoopMarker {
     pub key: String,
     pub wav: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    dial: Option<stereo::PanDial>,
 }
 
 /// Desired state of one looping world voice on native desktop.
@@ -221,6 +270,8 @@ pub struct WorldLoopVoice {
     pub wav: String,
     pub pitch: f32,
     pub vol: f32,
+    /// -1 left to 1 right; `None` for a sound without a place, which keeps its own channels.
+    pub pan: Option<f32>,
 }
 
 /// Decode Microsoft IMA ADPCM (`wFormatTag == 17`) WAVs (used by all 589 retail
@@ -1289,6 +1340,9 @@ pub fn sync_native_world_loops<F: bevy::ecs::query::QueryFilter>(
                 && marker.wav.eq_ignore_ascii_case(want.wav.trim())
             {
                 live_keys.insert(marker.key.clone());
+                if let (Some(dial), Some(pan)) = (&marker.dial, want.pan) {
+                    dial.set(pan);
+                }
                 if let Some(mut sink) = sink {
                     let vol =
                         (want.vol * bank.sfx_volume * bank.volume_scale(&want.wav)).clamp(0.0, 1.0);
@@ -1314,14 +1368,31 @@ pub fn sync_native_world_loops<F: bevy::ecs::query::QueryFilter>(
                 let mut settings = PlaybackSettings::LOOP;
                 settings.volume = Volume::Linear(vol);
                 settings.speed = want.pitch.clamp(0.45, 2.5);
-                commands.spawn((
-                    NativeWorldLoopMarker {
-                        key: want.key.clone(),
-                        wav: wav_key,
-                    },
-                    AudioPlayer::new(handle),
-                    settings,
-                ));
+                let dial = want.pan.map(stereo::PanDial::new);
+                let marker = NativeWorldLoopMarker {
+                    key: want.key.clone(),
+                    wav: wav_key,
+                    dial: dial.clone(),
+                };
+                if let Some(dial) = dial
+                    && let Some(source) = audio_assets.get(&handle).cloned()
+                {
+                    // The sound starts itself over; Bevy's own loop would replay the first round
+                    // with its old direction.
+                    settings.mode = PlaybackMode::Once;
+                    let shot = stereo::StereoShot {
+                        source,
+                        dial,
+                        again: true,
+                    };
+                    commands.queue(move |world: &mut World| {
+                        let mut shots = world.resource_mut::<Assets<stereo::StereoShot>>();
+                        let player = AudioPlayer(shots.add(shot));
+                        world.spawn((marker, player, settings));
+                    });
+                } else {
+                    commands.spawn((marker, AudioPlayer::new(handle), settings));
+                }
             }
         }
     }
@@ -1680,26 +1751,50 @@ pub fn event_distance_gain(distance: f32) -> f32 {
 mod stereo {
     use super::*;
     use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     pub fn register_stereo_audio(app: &mut App) {
         app.add_audio_source::<StereoShot>();
     }
 
+    /// Direction of a playing sound, which the game turns while the mixer reads it.
+    #[derive(Debug, Clone)]
+    pub(super) struct PanDial(Arc<AtomicU32>);
+
+    impl PanDial {
+        pub fn new(pan: f32) -> Self {
+            Self(Arc::new(AtomicU32::new(pan.to_bits())))
+        }
+
+        pub fn set(&self, pan: f32) {
+            self.0.store(pan.to_bits(), Ordering::Relaxed);
+        }
+
+        /// Equal-power gains for the left and the right ear.
+        fn ears(&self) -> (f32, f32) {
+            let pan = f32::from_bits(self.0.load(Ordering::Relaxed));
+            let (right, left) = ((pan + 1.0) * std::f32::consts::FRAC_PI_4).sin_cos();
+            (left, right)
+        }
+    }
+
     #[derive(Asset, TypePath)]
     pub(super) struct StereoShot {
         pub source: AudioSource,
-        pub pan: f32,
+        pub dial: PanDial,
+        /// Start over at the end.
+        pub again: bool,
     }
 
     impl Decodable for StereoShot {
         type Decoder = StereoDecoder;
 
         fn decoder(&self) -> StereoDecoder {
-            let (right, left) = ((self.pan + 1.0) * std::f32::consts::FRAC_PI_4).sin_cos();
             StereoDecoder {
                 input: self.source.decoder(),
-                left,
-                right,
+                again: self.again.then(|| self.source.clone()),
+                ears: self.dial.ears(),
+                dial: self.dial.clone(),
                 pending: None,
             }
         }
@@ -1707,8 +1802,9 @@ mod stereo {
 
     pub(super) struct StereoDecoder {
         input: <AudioSource as Decodable>::Decoder,
-        left: f32,
-        right: f32,
+        again: Option<AudioSource>,
+        dial: PanDial,
+        ears: (f32, f32),
         pending: Option<f32>,
     }
 
@@ -1719,14 +1815,25 @@ mod stereo {
             if let Some(right) = self.pending.take() {
                 return Some(right);
             }
+            let first = match self.input.next() {
+                Some(sample) => sample,
+                None => {
+                    self.input = self.again.as_ref()?.decoder();
+                    self.input.next()?
+                }
+            };
             let channels = self.input.channels().get();
-            let mut mono = self.input.next()?;
+            let mut mono = first;
             for _ in 1..channels {
                 mono += self.input.next()?;
             }
             mono /= f32::from(channels);
-            self.pending = Some(mono * self.right);
-            Some(mono * self.left)
+            // About 20 ms to a new direction, so that turning makes no clicks.
+            let (left, right) = self.dial.ears();
+            self.ears.0 += (left - self.ears.0) * 0.002;
+            self.ears.1 += (right - self.ears.1) * 0.002;
+            self.pending = Some(mono * self.ears.1);
+            Some(mono * self.ears.0)
         }
     }
 
@@ -1745,6 +1852,9 @@ mod stereo {
         }
 
         fn total_duration(&self) -> Option<std::time::Duration> {
+            if self.again.is_some() {
+                return None;
+            }
             self.input.total_duration()
         }
     }
@@ -1798,7 +1908,6 @@ pub fn mission_voice_seconds(vfs: &dyn VfsProvider, clip: &str) -> f32 {
 }
 
 /// Length of an uncompressed WAV.
-#[cfg(not(target_arch = "wasm32"))]
 fn wav_seconds(bytes: &[u8]) -> Option<f32> {
     let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let (mut at, mut rate) = (12, 0);
@@ -1879,12 +1988,16 @@ pub fn play_sim_events_audio_for(
             {
                 let (gain, pan) =
                     event_stereo_mix_for(ev, &wav, source, listener_pos, listener_right);
-                if gain == 0.0 || !bank.allow_one_shot(&wav, now_secs, min_int) {
+                // Guns that loop are held by the caller for as long as they fire.
+                if gain == 0.0 || is_looping_weapon_wav(&wav) {
                     continue;
                 }
                 let Some(handle) = bank.load_or_get(&wav, vfs, audio_assets) else {
                     continue;
                 };
+                if !bank.allow_copy(&wav, source, now_secs, min_int) {
+                    continue;
+                }
                 let vol_mix = bank.volume_scale(&wav);
                 let volume = (bank.sfx_volume * (vol_scale * gain * vol_mix)).clamp(0.0, 1.0);
                 let settings = PlaybackSettings::DESPAWN
@@ -1895,7 +2008,11 @@ pub fn play_sim_events_audio_for(
                 if pan.abs() > 0.02
                     && let Some(source) = audio_assets.get(&handle).cloned()
                 {
-                    let shot = stereo::StereoShot { source, pan };
+                    let shot = stereo::StereoShot {
+                        source,
+                        dial: stereo::PanDial::new(pan),
+                        again: false,
+                    };
                     commands.queue(move |world: &mut World| {
                         let mut shots = world.resource_mut::<Assets<stereo::StereoShot>>();
                         let player = AudioPlayer(shots.add(shot));
@@ -3257,6 +3374,46 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn two_copies_of_a_sound_at_most_and_repeats_held_back_per_spot() {
+        let mut bank = I82AudioBank::new();
+        bank.seconds.insert("rockhit.wav".into(), 1.3);
+        let here = Some(Vec3::ZERO);
+        let there = Some(Vec3::X * 40.);
+        let mut ask = |place, now| bank.allow_copy("RockHit.wav", place, now, 0.28);
+        assert!(ask(here, 1.0));
+        assert!(!ask(here, 1.1), "the same crash again");
+        assert!(ask(there, 1.1), "another crash at the same moment");
+        assert!(!ask(here, 1.5), "two are still playing");
+        assert!(ask(here, 2.35), "the first one is over");
+    }
+
+    #[test]
+    fn a_looping_voice_starts_over_and_follows_its_direction() {
+        use bevy::audio::Decodable;
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(8000_u32.to_le_bytes());
+        wav.extend(16000_u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(200_u32.to_le_bytes());
+        wav.extend([0x00, 0x40].repeat(100));
+        let size = wav.len() as u32 - 8;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        let dial = stereo::PanDial::new(-1.0);
+        let shot = stereo::StereoShot {
+            source: AudioSource { bytes: wav.into() },
+            dial: dial.clone(),
+            again: true,
+        };
+        let mut sound = shot.decoder();
+        let first: Vec<f32> = sound.by_ref().take(2).collect();
+        assert!(first[0] > 0.49 && first[1].abs() < 1e-3, "{first:?}");
+        dial.set(1.0);
+        let later: Vec<f32> = sound.skip(20_000).take(2).collect();
+        assert!(later[0].abs() < 1e-3 && later[1] > 0.49, "{later:?}");
+    }
+
+    #[test]
     fn wave177_native_world_loops_spawn_update_and_despawn_ambient_siren_and_nearby_engines() {
         struct StubVfs;
         impl VfsProvider for StubVfs {
@@ -3284,6 +3441,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(I82AudioBank::new());
         world.insert_resource(Assets::<AudioSource>::default());
+        world.insert_resource(Assets::<stereo::StereoShot>::default());
         let vfs = StubVfs;
 
         let voices = vec![
@@ -3292,18 +3450,21 @@ mod tests {
                 wav: "adeserta.wav".into(),
                 pitch: 1.0,
                 vol: 0.14,
+                pan: None,
             },
             WorldLoopVoice {
                 key: "siren_2".into(),
                 wav: "siren.wav".into(),
                 pitch: 1.0,
                 vol: 0.35,
+                pan: Some(-0.5),
             },
             WorldLoopVoice {
                 key: "eng_2".into(),
                 wav: "engxohig.wav".into(),
                 pitch: 1.25,
                 vol: 0.28,
+                pan: Some(0.5),
             },
         ];
 

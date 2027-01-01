@@ -27,6 +27,8 @@ pub struct PendingShellActions {
     pub actions: Vec<ShellAction>,
     pub last_hovered_key: Option<String>,
     pub hover_entered: bool,
+    /// The pause menu was open in the last frame.
+    pub was_paused: bool,
     /// The file window that is open beside the game, if any.
     #[cfg(not(target_arch = "wasm32"))]
     pub dialog: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<ShellAction>>>>,
@@ -4997,7 +4999,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / 3D Explosions)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,

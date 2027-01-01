@@ -1021,6 +1021,19 @@ fn shell_button_system(
     mut exit: MessageWriter<AppExit>,
 ) {
     let now_secs = time.elapsed_secs();
+    // The pause menu has its own sounds (0x10148362, 0x101488e5).
+    let paused = shell.as_deref().is_some_and(|s| s.in_pause_menu());
+    if std::mem::replace(&mut pending_actions.was_paused, paused) != paused && paused {
+        play_shell_sfx(
+            &mut commands,
+            audio_bank.as_deref_mut(),
+            audio_assets.as_deref_mut(),
+            vfs.provider.as_ref(),
+            now_secs,
+            "bswitchn.wav",
+            0.65,
+        );
+    }
     if pending_actions.hover_entered {
         pending_actions.hover_entered = false;
         if shell.as_deref().is_some_and(|s| s.open) {
@@ -1030,8 +1043,8 @@ fn shell_button_system(
                 audio_assets.as_deref_mut(),
                 vfs.provider.as_ref(),
                 now_secs,
-                "btover.wav",
-                1.0,
+                if paused { "wpselect.wav" } else { "btover.wav" },
+                if paused { 0.65 } else { 1.0 },
             );
         }
     }
@@ -1085,7 +1098,11 @@ fn shell_button_system(
             audio_assets.as_deref_mut(),
             vfs.provider.as_ref(),
             now_secs,
-            "btclick.wav",
+            if paused {
+                "bswitchn.wav"
+            } else {
+                "btclick.wav"
+            },
             0.65,
         );
     }
@@ -4049,7 +4066,8 @@ fn handle_ws_packet(
                     .unwrap_or(0) as u32;
                 let amount = v.get("amount").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                 let wcls = v.get("weapon_class").and_then(|s| s.as_str()).unwrap_or("");
-                let parked = v.get("on_foot").and_then(|b| b.as_bool()) == Some(false);
+                let on_foot = v.get("on_foot").and_then(|b| b.as_bool());
+                let (parked, person) = (on_foot == Some(false), on_foot == Some(true));
                 let push = v
                     .get("push")
                     .and_then(|p| serde_json::from_value::<[f32; 3]>(p.clone()).ok())
@@ -4074,7 +4092,7 @@ fn handle_ws_packet(
                     sim.session.apply_remote_damage(from, amount, Some(wcls));
                 } else if target >= 1000 && net.is_host() {
                     sim.session
-                        .apply_remote_bot_damage(target, from, amount, Some(wcls));
+                        .apply_remote_bot_damage(target, from, amount, Some(wcls), person);
                 }
             }
         }
@@ -4111,6 +4129,10 @@ fn apply_host_bots(
             .get("destroyed")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let walker: Option<i82_sim::BotWalker> = b
+            .get("walker")
+            .and_then(|w| serde_json::from_value(w.clone()).ok());
+        let foot = walker.as_ref();
         session.upsert_remote_peer_state(
             bid,
             bname,
@@ -4121,10 +4143,10 @@ fn apply_host_bots(
             brot,
             bvel,
             bdest,
-            false,
-            Vec3::ZERO,
-            0.0,
-            Vec3::ZERO,
+            foot.is_some(),
+            foot.map_or(Vec3::ZERO, |w| w.pos.into()),
+            foot.map_or(0.0, |w| w.yaw),
+            foot.map_or(Vec3::ZERO, |w| w.vel.into()),
             true,
         );
         let _ = session.try_apply_remote_vdf_by_name(bid, &bveh, vfs);
@@ -4133,7 +4155,7 @@ fn apply_host_bots(
         let bsteer = b.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
         let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-        session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, 0);
+        session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, foot.map_or(0, |w| w.anim));
         session.set_remote_seeking(bid, json_seeking(b));
         session.set_remote_magnet(bid, json_f32(b, "magnet"));
     }
@@ -4524,6 +4546,18 @@ mod tests {
             let id = b["peer_id"].as_u64().unwrap() as u32;
             assert!(guest.vehicles.iter().any(|v| v.id == id), "bot {id}");
         }
+
+        // A bot on foot leaves an empty car and walks as a person, until it drives again.
+        let mut walking = bots.clone();
+        walking[0]["walker"] =
+            serde_json::json!({"pos": [1, 2, 3], "yaw": 0.5, "vel": [0, 0, 5], "anim": 1});
+        apply_host_bots(&mut guest, &walking, &vfs);
+        let id = bots[0]["peer_id"].as_u64().unwrap() as u32;
+        let person = &guest.remote_pedestrians[0];
+        assert_eq!((person.peer_id, person.anim), (id, 1));
+        assert!(guest.vehicles.iter().any(|v| v.id == id && !v.occupied));
+        apply_host_bots(&mut guest, bots, &vfs);
+        assert!(guest.remote_pedestrians.is_empty());
 
         // Without teams everybody is an enemy.
         let at = guest.vehicles[0].position;

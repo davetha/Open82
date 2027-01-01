@@ -1044,6 +1044,11 @@ impl ShellState {
         }
     }
 
+    /// The page that Escape opens in a running game.
+    pub fn in_pause_menu(&self) -> bool {
+        self.open && self.screen == ShellScreen::Main && self.has_launched_game && !self.game_over()
+    }
+
     /// A finished game: its results can be looked at, but it can't be resumed.
     pub fn game_over(&self) -> bool {
         self.has_launched_game && self.match_result.is_some()

@@ -118,6 +118,7 @@ pub mod base_signs;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 pub mod ground_strips;
+mod lost_blast;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_dialog;
 pub mod pad_map;
@@ -570,6 +571,8 @@ pub struct ActiveSim {
     pub show_wireframe_map: bool,
     pub mp_status: String,
     pub pending_sbx_explosions: Vec<(Vec3, f32)>,
+    /// Looping guns of others, with the time and the place of their last shot.
+    gun_loops: HashMap<(u32, String), (f32, Vec3)>,
     pub pending_muzzle_flashes: Vec<(Vec3, Quat, u8)>,
     pub pending_water_wakes: Vec<(Vec3, Vec3)>,
     /// Wave 142A/B (R2): vehicle-local `paintdmg.tga` hit queue captured per fixed sim step.
@@ -3487,6 +3490,7 @@ pub fn spawn_playable_arena(
             show_wireframe_map: false,
             mp_status: "SOLO + BOTS".to_string(),
             pending_sbx_explosions: Vec::new(),
+            gun_loops: HashMap::new(),
             pending_muzzle_flashes: Vec::new(),
             pending_water_wakes: Vec::new(),
             pending_paint_dents: Vec::new(),
@@ -5309,6 +5313,26 @@ pub fn step_simulation_system(
     let local_handgun = |vehicle_id: u32, sound: &str| {
         Some(vehicle_id) == driver && sound.eq_ignore_ascii_case("h45chxxx.wav")
     };
+    let now = time.elapsed_secs();
+    for ev in &step_events {
+        if let SimEvent::WeaponFired {
+            vehicle_id,
+            sound,
+            position,
+            ..
+        } = ev
+            && Some(*vehicle_id) != driver
+            && is_looping_weapon_wav(sound)
+        {
+            sim_res
+                .gun_loops
+                .insert((*vehicle_id, sound.to_ascii_lowercase()), (now, *position));
+        }
+    }
+    // Guns fire at least every 0.2 s; streams from other players arrive ten times a second.
+    sim_res
+        .gun_loops
+        .retain(|_, (last, _)| now - *last < GUN_LOOP_HOLD_SECS);
     let fired = step_events.iter().any(|ev| {
         matches!(ev,
             SimEvent::WeaponFired { vehicle_id, sound, .. } if local_handgun(*vehicle_id, sound)
@@ -6304,6 +6328,10 @@ pub fn step_simulation_system(
                 let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
                 voices_buf.push((key, wav.to_string(), 1.0, (gain * mix).clamp(0.0, 1.0), pan));
             }
+            for (key, wav, gain, pan) in gun_noises(&sim_res, listener_pos, listener_right) {
+                let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(&wav));
+                voices_buf.push((key, wav, 1.0, (gain * 0.65 * mix).clamp(0.0, 1.0), pan));
+            }
             voices_buf.sort_by(|a, b| b.3.total_cmp(&a.3));
             voices_buf.truncate(12);
             if let Some(wav) = lock_tone(&sim_res.session) {
@@ -6356,7 +6384,10 @@ pub fn step_simulation_system(
                         listener_pos,
                         listener_right,
                     );
-                    if dist_scale > 0.0 && bank.allow_one_shot(&wav, now_secs, min_int) {
+                    if dist_scale > 0.0
+                        && !is_looping_weapon_wav(&wav)
+                        && bank.allow_copy(&wav, ev_pos, now_secs, min_int)
+                    {
                         let vol_mix = bank.volume_scale(&wav);
                         let rate = i82_audio::event_speed(ev, &wav, now_secs);
                         wasm_entry::queue_audio_event_json(format!(
@@ -6487,6 +6518,7 @@ pub fn step_simulation_system(
                     wav: ambient_wav,
                     pitch: 1.0,
                     vol: ambient_vol,
+                    pan: None,
                 });
             }
             if cur_player_siren.active {
@@ -6495,6 +6527,7 @@ pub fn step_simulation_system(
                     wav: "siren.wav".to_string(),
                     pitch: 1.0,
                     vol: 0.42,
+                    pan: None,
                 });
             }
             if !on_foot_val {
@@ -6504,6 +6537,7 @@ pub fn step_simulation_system(
                         wav: extra_wav.clone(),
                         pitch: 1.0,
                         vol: 0.42,
+                        pan: None,
                     });
                 }
                 if let Some(pidx) = sim_res.session.player_vehicle_index() {
@@ -6514,6 +6548,7 @@ pub fn step_simulation_system(
                             wav: "vfirblaz.wav".to_string(),
                             pitch: 1.0,
                             vol: 0.48,
+                            pan: None,
                         });
                     }
                 }
@@ -6523,7 +6558,7 @@ pub fn step_simulation_system(
                     continue;
                 }
                 if v.is_active() && v.engine_running {
-                    let (gain, _) = i82_audio::positional_stereo_mix(
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
                         15.0,
                         100.0,
@@ -6541,11 +6576,12 @@ pub fn step_simulation_system(
                             wav: ewav,
                             pitch: i82_audio::retail_engine_pitch(v.rpm),
                             vol: (i82_audio::RETAIL_ENGINE_BASE_VOL * gain).clamp(0.0, 1.0),
+                            pan: Some(pan),
                         });
                     }
                 }
                 if v.siren_active() {
-                    let (gain, _) = i82_audio::positional_stereo_mix(
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
                         6.0,
                         64.0,
@@ -6558,11 +6594,12 @@ pub fn step_simulation_system(
                             wav: "siren.wav".to_string(),
                             pitch: 1.0,
                             vol: (0.42 * gain).clamp(0.0, 1.0),
+                            pan: Some(pan),
                         });
                     }
                 }
                 if v.is_active() && v.threats.fire_timer > 0.0 {
-                    let (gain, _) = i82_audio::positional_stereo_mix(
+                    let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
                         5.0,
                         100.0,
@@ -6575,16 +6612,27 @@ pub fn step_simulation_system(
                             wav: "vfirblaz.wav".to_string(),
                             pitch: 1.0,
                             vol: (0.45 * gain).clamp(0.0, 1.0),
+                            pan: Some(pan),
                         });
                     }
                 }
             }
-            for (key, wav, vol, _) in car_noises(&sim_res.session, listener_pos, listener_right) {
+            for (key, wav, vol, pan) in car_noises(&sim_res.session, listener_pos, listener_right) {
                 native_loops.push(WorldLoopVoice {
                     key,
                     wav: wav.to_string(),
                     pitch: 1.0,
                     vol,
+                    pan: Some(pan),
+                });
+            }
+            for (key, wav, vol, pan) in gun_noises(&sim_res, listener_pos, listener_right) {
+                native_loops.push(WorldLoopVoice {
+                    key,
+                    wav,
+                    pitch: 1.0,
+                    vol,
+                    pan: Some(pan),
                 });
             }
             native_loops.sort_by(|a, b| b.vol.total_cmp(&a.vol));
@@ -6594,6 +6642,7 @@ pub fn step_simulation_system(
                     wav: wav.to_string(),
                     pitch: 1.0,
                     vol: 0.6,
+                    pan: None,
                 };
                 native_loops.insert(0, tone);
             }
@@ -9335,10 +9384,12 @@ pub fn spawn_sbx_vfx_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     render_cfg: Option<Res<I82RenderConfig>>,
+    audio_bank: Option<Res<I82AudioBank>>,
 ) {
     let Some(mut sim_res) = active_sim else {
         return;
     };
+    let lost = audio_bank.is_some_and(|b| b.lost_features_audio);
     if sim_res.pending_sbx_explosions.is_empty() && sim_res.pending_muzzle_flashes.is_empty() {
         return;
     }
@@ -9350,8 +9401,20 @@ pub fn spawn_sbx_vfx_system(
     let cache = vfx_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
 
     for (pos, radius) in explosions {
-        // No ball models: the code for `exbd_*.six` (0x10084a30) is never called, and the
-        // original does not name `xblastsph` or `xfirsph1` at all.
+        // The original starts no ball models, and does not name `xblastsph` or `xfirsph1` at all.
+        if lost && radius < 15. {
+            lost_blast::spawn(
+                &mut commands,
+                cache,
+                root,
+                pos,
+                radius.min(8.),
+                &vfs,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        }
         if lit {
             commands.spawn((TransientLight::explosion(pos, radius), ChildOf(root)));
         }
@@ -13137,6 +13200,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 scene::mission_voice_system.after(step_simulation_system),
                 shock_ring::update.after(step_simulation_system),
+                lost_blast::update.after(step_simulation_system),
                 (
                     strikes::strikes_system.before(puffs::shot_puffs_system),
                     strikes::shock_skin_system.after(sync_sim_visuals_system),
@@ -14278,6 +14342,7 @@ mod wasm_entry {
             "whacfire.wav",
             "esmarx.wav",
             "btover.wav",
+            "bswitchn.wav",
             "sirenon.wav",
             "sirenoff.wav",
             "siren.wav",
@@ -14814,6 +14879,7 @@ mod wasm_entry {
                                 attacker_id,
                                 amount,
                                 weapon_class.as_deref(),
+                                false,
                             );
                         }
                     }
@@ -16833,6 +16899,7 @@ mod wasm_entry {
             (
                 scene::mission_voice_system.after(step_simulation_system),
                 shock_ring::update.after(step_simulation_system),
+                lost_blast::update.after(step_simulation_system),
                 (
                     strikes::strikes_system.before(puffs::shot_puffs_system),
                     strikes::shock_skin_system.after(sync_sim_visuals_system),
@@ -17055,6 +17122,28 @@ fn lock_tone(sim: &SimSession) -> Option<&'static str> {
 }
 
 /// Horns and attached darts on every car, as (voice, sound, gain, pan).
+const GUN_LOOP_HOLD_SECS: f32 = 0.25;
+
+/// Guns of other cars that sound for as long as they fire.
+fn gun_noises(sim: &ActiveSim, ear: Vec3, right: Vec3) -> Vec<(String, String, f32, f32)> {
+    let mut out = Vec::new();
+    for ((id, wav), (_, fired_at)) in &sim.gun_loops {
+        let place = sim
+            .session
+            .vehicles
+            .iter()
+            .find(|v| v.id == *id)
+            .map_or(*fired_at, |v| v.position);
+        let range = i82_audio::SampleDistances::for_wav(wav);
+        let (gain, pan) =
+            i82_audio::positional_stereo_mix(place, range.min_dist, range.max_dist, ear, right);
+        if gain > 0.015 {
+            out.push((format!("{wav}_{id}"), wav.clone(), 0.72 * gain, pan));
+        }
+    }
+    out
+}
+
 fn car_noises(sim: &SimSession, ear: Vec3, right: Vec3) -> Vec<(String, &'static str, f32, f32)> {
     let mut out = Vec::new();
     for v in &sim.vehicles {

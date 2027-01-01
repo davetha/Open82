@@ -317,3 +317,52 @@ fn a_bot_on_foot_takes_the_nearest_empty_car() {
     assert!(sim.vehicles[vi + 1].id == 99 && !sim.vehicles[vi + 1].occupied);
     assert!(sim.bots_on_foot.is_empty() && sim.remote_pedestrians.is_empty());
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_host_bot_walks_for_everyone_and_dies_by_a_guest() {
+    const GUEST: u32 = 102;
+    let game = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+    let vfs = i82_vfs::LocalDirProvider::open(game).unwrap();
+    let mut host = load(GameMode::KillFest);
+    host.set_local_peer_id(Some(101));
+    join(&mut host, GUEST, "Guest");
+    host.set_mp_ai_config(1, 1, true, &vfs);
+    for _ in 0..10 {
+        host.step(FIXED_DT, &PlayerCommand::default());
+    }
+    let bot = host.mp_bot_poses()[0].peer_id;
+    assert!(host.mp_bot_poses()[0].walker.is_none());
+    let vi = host.vehicles.iter().position(|v| v.id == bot).unwrap();
+    let at = host.vehicles[0].position + Vec3::X * 25.;
+    let ground = host.world.sample_ground(at).height;
+    let car = &mut host.vehicles[vi];
+    let top = car.spec.bbox_max.y;
+    car.reset_at(
+        at.with_y(ground + top),
+        Quat::from_rotation_z(std::f32::consts::PI),
+    );
+    for _ in 0..3 {
+        host.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert!(!host.vehicles[vi].occupied);
+    let walker = host.mp_bot_poses()[0].walker.clone().expect("on foot");
+    assert!(Vec3::from(walker.pos).distance(host.vehicles[vi].position) < 6.);
+    assert_eq!(host.remote_pedestrians.len(), 1);
+
+    host.apply_remote_bot_damage(bot, GUEST, 100_000., None, true);
+    let row = |id| {
+        let rows = &host.mode_runtime.scores;
+        rows.iter().find(|r| r.vehicle_id == id).unwrap().clone()
+    };
+    assert_eq!((row(GUEST).kills, row(bot).deaths), (1, 1));
+    assert!(!host.vehicles[vi].destroyed, "the car took the shot");
+    for _ in 0..900 {
+        host.step(FIXED_DT, &PlayerCommand::default());
+        if host.vehicles[vi].occupied {
+            break;
+        }
+    }
+    assert!(host.vehicles[vi].occupied && host.mp_bot_poses()[0].walker.is_none());
+    assert!(host.remote_pedestrians.is_empty());
+}

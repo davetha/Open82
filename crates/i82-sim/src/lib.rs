@@ -436,6 +436,17 @@ pub struct MpBotPose<'a> {
     /// Seconds left on the newest MaGMA dart in this car.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnet: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walker: Option<BotWalker>,
+}
+
+/// A bot that left its car.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotWalker {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub vel: [f32; 3],
+    pub anim: u8,
 }
 
 /// Whom a missile seeker is locking onto, and its lamp: 0 for radar, 1 for heat.
@@ -2065,6 +2076,16 @@ impl SimSession {
                         .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
                     seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
                     magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
+                    walker: self
+                        .bots_on_foot
+                        .iter()
+                        .find(|b| b.id == id)
+                        .map(|b| BotWalker {
+                            pos: b.ped.position.to_array(),
+                            yaw: b.ped.yaw,
+                            vel: b.ped.velocity.to_array(),
+                            anim: b.ped.anim_state as u8,
+                        }),
                 })
             })
             .collect()
@@ -3596,8 +3617,17 @@ impl SimSession {
         attacker_id: u32,
         amount: f32,
         weapon_class: Option<&str>,
+        person: bool,
     ) {
-        if self.remote_vehicle_ids.contains(&attacker_id) {
+        if !self.remote_vehicle_ids.contains(&attacker_id) {
+            return;
+        }
+        if person && self.is_host_bot(target_id) {
+            let class = weapon_class.map_or(WeaponClass::Slug, WeaponClass::from_slug);
+            let start = self.events.len();
+            self.hit_bot_on_foot(target_id, attacker_id, amount, class);
+            self.keep_net_events(start);
+        } else {
             self.hit_host_bot(target_id, attacker_id, amount, weapon_class);
         }
     }
@@ -5309,7 +5339,7 @@ impl SimSession {
             .map(|b| b.id)
             .collect();
         // Kill Fest and Scored share the script that sends drivers out on foot (0x10007450).
-        let may_walk = solo_ai
+        let may_walk = (solo_ai || host_ai)
             && self.mission_runtime.is_none()
             && matches!(
                 self.mode_runtime.mode,
@@ -5366,6 +5396,10 @@ impl SimSession {
                     && drives_bot(veh.id)
                     && !walking.contains(&veh.id)
             };
+            if host_ai && bot_ids.contains(&veh.id) && !veh.occupied {
+                // Also for a bot that was on foot when its host left the room.
+                veh.driver_lost = true;
+            }
             if Some(veh.id) == p_vid && std::mem::take(&mut veh.driver_lost) {
                 // The player took the empty car before its driver came back.
                 veh.regen = None;
@@ -8025,8 +8059,8 @@ mod tests {
                 .carrier_vehicle_id,
             None, // 0x10044ffd requires two eligible holders.
         );
-        host.apply_remote_bot_damage(FIRST_BOT_ID, 102, 100_000.0, None);
-        host.apply_remote_bot_damage(FIRST_BOT_ID, 102, 100_000.0, None);
+        host.apply_remote_bot_damage(FIRST_BOT_ID, 102, 100_000.0, None, false);
+        host.apply_remote_bot_damage(FIRST_BOT_ID, 102, 100_000.0, None, false);
         assert!(host.vehicles[2].destroyed);
         assert_eq!(
             host.mode_runtime
