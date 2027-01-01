@@ -2,6 +2,7 @@
 mod native {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
     use bevy::anti_alias::fxaa::Fxaa;
@@ -23,6 +24,7 @@ mod native {
         pathtracer::{Pathtracer, PathtracingPlugin},
         prelude::SolariPlugins,
     };
+    use bevy::time::TimeUpdateStrategy;
     use bevy::window::ExitCondition;
     use bevy::winit::WinitPlugin;
     use clap::{Parser, ValueEnum};
@@ -842,6 +844,11 @@ mod native {
                 let fps = fps.max(1);
                 let sim_dt_per_frame = 1.0 / fps as f32;
                 let substeps = ((sim_dt_per_frame / FIXED_DT).round() as u32).max(1);
+                // Legs, smoke and rain follow the video's clock, not the time a frame takes to render.
+                let set_clock = |sub_apps: &mut bevy::app::SubApps, secs: f32| {
+                    let step = TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(secs));
+                    sub_apps.main.insert_resource(step);
+                };
                 let base_orbit_center: Vec3 = sub_apps
                     .main
                     .world()
@@ -943,8 +950,10 @@ mod native {
                         }
                     }
 
+                    set_clock(&mut sub_apps, substeps as f32 * FIXED_DT);
                     for _ in 0..settle_ticks {
                         pump(&mut sub_apps);
+                        set_clock(&mut sub_apps, 0.0);
                     }
                     let frame_path = dir.join(format!("frame_{frame_idx:05}.png"));
                     capture_one(&mut sub_apps, frame_path)?;

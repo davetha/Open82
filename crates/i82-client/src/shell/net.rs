@@ -61,7 +61,11 @@ pub enum NetEvent {
 pub struct ShellNetClient {
     pub server_base_url: String,
     events: Arc<Mutex<VecDeque<NetEvent>>>,
+    /// Only the current connection writes here, so an old one cannot close a new room.
+    ws_events: Arc<Mutex<VecDeque<NetEvent>>>,
     ws_handle: Option<PlatformWs>,
+    /// Why the server refused us. The connection closes right after, with a vaguer reason.
+    pub refused: Option<String>,
     pub ws_connected: bool,
     pub rooms: Vec<RoomSummaryDto>,
     pub rooms_loading: bool,
@@ -111,7 +115,9 @@ impl ShellNetClient {
         Self {
             server_base_url: default_base_url,
             events: Arc::new(Mutex::new(VecDeque::new())),
+            ws_events: Arc::new(Mutex::new(VecDeque::new())),
             ws_handle: None,
+            refused: None,
             ws_connected: false,
             rooms: Vec::new(),
             rooms_loading: false,
@@ -322,7 +328,7 @@ impl ShellNetClient {
     pub fn connect_ws(&mut self, join_packet_json: String) {
         self.disconnect_ws();
         let url = self.ws_url();
-        let events = self.events.clone();
+        let events = self.ws_events.clone();
         match PlatformWs::connect(&url, join_packet_json, events) {
             Ok(ws) => {
                 self.ws_handle = Some(ws);
@@ -338,6 +344,8 @@ impl ShellNetClient {
         if let Some(ws) = self.ws_handle.take() {
             ws.close();
         }
+        self.ws_events = Arc::new(Mutex::new(VecDeque::new()));
+        self.refused = None;
         self.ws_connected = false;
         self.last_sent_custom_vdf = None;
         self.last_sent_vdf_peer_count = 0;
@@ -362,14 +370,29 @@ impl ShellNetClient {
     }
 
     pub fn drain_events(&self) -> Vec<NetEvent> {
-        let mut q = self.events.lock().unwrap();
-        q.drain(..).collect()
+        let mut all: Vec<_> = self.events.lock().unwrap().drain(..).collect();
+        all.extend(self.ws_events.lock().unwrap().drain(..));
+        all
+    }
+
+    /// 0 for whoever joined first. The same on every machine.
+    pub fn place_in_room(&self) -> usize {
+        let Some(own) = self.local_peer_id else {
+            return 0;
+        };
+        self.peers.iter().filter(|p| p.peer_id < own).count()
+    }
+
+    /// Earlier packets are still waiting to leave, so a newer position can take their place.
+    pub fn upload_is_behind(&self) -> bool {
+        self.ws_handle.as_ref().is_some_and(PlatformWs::is_behind)
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PlatformWs {
     outbound: std::sync::mpsc::Sender<String>,
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -381,7 +404,6 @@ impl PlatformWs {
         events: Arc<Mutex<VecDeque<NetEvent>>>,
     ) -> Result<Self, String> {
         use std::io::ErrorKind;
-        use std::net::TcpStream;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
@@ -391,14 +413,16 @@ impl PlatformWs {
         let closed_bg = closed.clone();
 
         let _ = tx.send(first_message);
+        let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let waiting_bg = waiting.clone();
 
         std::thread::Builder::new()
             .name("open82-ws".to_string())
             .spawn(move || {
                 let host_port = parse_ws_host_port(&url_owned);
-                let stream = match host_port.and_then(|hp| {
-                    TcpStream::connect(&hp).map_err(|e| format!("TCP connect {hp}: {e}"))
-                }) {
+                let stream = match host_port
+                    .and_then(|hp| connect_soon(&hp).map_err(|e| format!("TCP connect {hp}: {e}")))
+                {
                     Ok(s) => s,
                     Err(err) => {
                         events.lock().unwrap().push_back(NetEvent::WsClosed(err));
@@ -443,6 +467,7 @@ impl PlatformWs {
                                 .push_back(NetEvent::WsClosed(format!("WS send: {err}")));
                             return;
                         }
+                        waiting_bg.fetch_sub(1, Ordering::Relaxed);
                     }
                     match socket.read() {
                         Ok(tungstenite::Message::Text(txt)) => {
@@ -480,18 +505,39 @@ impl PlatformWs {
 
         Ok(Self {
             outbound: tx,
+            waiting,
             closed,
         })
     }
 
     fn send(&self, text: String) {
+        self.waiting
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.outbound.send(text);
+    }
+
+    fn is_behind(&self) -> bool {
+        self.waiting.load(std::sync::atomic::Ordering::Relaxed) > 8
     }
 
     fn close(self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+// The system's own limit is minutes for a server that never answers.
+#[cfg(not(target_arch = "wasm32"))]
+fn connect_soon(host_port: &str) -> std::io::Result<std::net::TcpStream> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let mut last = std::io::Error::other("no address found");
+    for address in host_port.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, std::time::Duration::from_secs(8)) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -527,7 +573,6 @@ struct PlatformWs {
     _on_open: wasm_bindgen::closure::Closure<dyn FnMut()>,
     _on_msg: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::MessageEvent)>,
     _on_close: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::CloseEvent)>,
-    _on_err: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::ErrorEvent)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -582,22 +627,13 @@ impl PlatformWs {
         }) as Box<dyn FnMut(web_sys::CloseEvent)>);
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
 
-        let ev_err = events.clone();
-        let on_err = Closure::wrap(Box::new(move |_e: web_sys::ErrorEvent| {
-            ev_err
-                .lock()
-                .unwrap()
-                .push_back(NetEvent::WsClosed("WebSocket error".into()));
-        }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
-        ws.set_onerror(Some(on_err.as_ref().unchecked_ref()));
-
+        // An error is always followed by a close event, which knows more.
         Ok(Self {
             ws,
             pending,
             _on_open: on_open,
             _on_msg: on_msg,
             _on_close: on_close,
-            _on_err: on_err,
         })
     }
 
@@ -609,7 +645,14 @@ impl PlatformWs {
         }
     }
 
+    fn is_behind(&self) -> bool {
+        self.ws.buffered_amount() > 8192
+    }
+
     fn close(self) {
+        self.ws.set_onopen(None);
+        self.ws.set_onmessage(None);
+        self.ws.set_onclose(None);
         let _ = self.ws.close();
     }
 }

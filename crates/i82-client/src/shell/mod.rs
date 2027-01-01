@@ -2769,6 +2769,13 @@ fn shell_net_and_art_poll_system(
                     net.ws_connected = true;
                 }
                 NetEvent::WsClosed(reason) => {
+                    let reason = net.refused.take().unwrap_or(reason);
+                    if net.local_peer_id.is_some()
+                        && let Some(sim) = active_sim.as_deref_mut()
+                    {
+                        let line = format!("Connection to the other players lost: {reason}");
+                        sim.session.push_feed(line);
+                    }
                     leave_multiplayer(&mut net, active_sim.as_deref_mut());
                     net.last_error = Some(reason.clone());
                     if let Some(sh) = shell.as_deref_mut() {
@@ -2876,6 +2883,7 @@ fn shell_net_and_art_poll_system(
             sim.session.set_low_gravity(net.room_low_gravity());
             sim.session.set_lost_weather(net.room_weather());
             crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
+            sim.session.place_for_match(net.place_in_room());
             sim.session.set_mp_ai_config(
                 net.room_ai_bots,
                 net.room_ai_difficulty,
@@ -3011,7 +3019,7 @@ fn shell_net_and_art_poll_system(
             .or_else(|| sim.session.vehicles.first().map(|v| (0, v)))
     {
         net.state_send_accum += time.delta_secs();
-        if net.state_send_accum >= 0.05 {
+        if net.state_send_accum >= 0.05 && !net.upload_is_behind() {
             net.state_send_accum = 0.0;
             let pos = player.position;
             let rot = player.rotation;
@@ -3271,6 +3279,7 @@ fn handle_ws_packet(
                 sim.session.set_low_gravity(net.room_low_gravity());
                 sim.session.set_lost_weather(net.room_weather());
                 crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
+                sim.session.place_for_match(net.place_in_room());
                 sim.session
                     .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
             }
@@ -3323,7 +3332,13 @@ fn handle_ws_packet(
             if net.local_peer_id == Some(pid) {
                 net.local_team = team;
                 if let Some(sim) = active_sim {
-                    crate::apply_local_team_and_relocate(&mut sim.session, team);
+                    // A fresh car at the new base is only for the start; later it would be a
+                    // free repair.
+                    if sim.session.mode_runtime.match_time < 15. {
+                        crate::apply_local_team_and_relocate(&mut sim.session, team);
+                    } else {
+                        sim.session.set_local_team(team);
+                    }
                 }
             }
         }
@@ -3411,6 +3426,11 @@ fn handle_ws_packet(
                     .iter()
                     .filter_map(|f| f.as_str().map(str::to_string))
                     .collect();
+            }
+            // Those belong to the game that was running when we joined.
+            if ty != "match_changed" || arena != net.current_arena {
+                net.pending_broken_props.clear();
+                net.pending_hazards.clear();
             }
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
@@ -3639,6 +3659,9 @@ fn handle_ws_packet(
                 .unwrap_or("Multiplayer server rejected request")
                 .to_string();
             net.last_error = Some(msg.clone());
+            if v.get("fatal").and_then(|f| f.as_bool()) == Some(true) {
+                net.refused = Some(msg.clone());
+            }
             if let Some(sh) = shell {
                 sh.status_message = Some(msg);
                 sh.dirty = true;

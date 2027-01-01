@@ -441,6 +441,15 @@ impl SimWorld {
             self.arena_gravity
         };
     }
+
+    /// People fall at the original's fixed rate unless the low gravity option is on.
+    pub(crate) fn ped_gravity(&self) -> f32 {
+        if self.gravity < self.arena_gravity {
+            crate::pedestrian::PED_GRAVITY * self.gravity / self.arena_gravity
+        } else {
+            crate::pedestrian::PED_GRAVITY
+        }
+    }
 }
 
 // State of the weather object, separate from terrain and tire materials.
@@ -683,6 +692,8 @@ pub struct SimWorld {
     pub(crate) bunker_colliders: BTreeMap<u32, SolidBoxCollider>,
     /// Mesh collider that takes over when a prop with an `H_DEAD` wreck breaks.
     pub(crate) wrecks: BTreeMap<u32, usize>,
+    /// The leaves of each gate where they stand when it is open.
+    pub(crate) open_leaves: BTreeMap<u32, usize>,
     pub mesh_colliders: Vec<MeshCollider>,
     pub breakables: Vec<BreakableProp>,
     pub gates: Vec<GateInstance>,
@@ -745,6 +756,58 @@ fn node_has_moving_anim(node: &i82_formats::sbx::SbxNode) -> bool {
         } => rotations.len() > 1 || positions.len() > 1 || scales.len() > 1,
         SbxNodeAnim::VertexMorph { frames, .. } => frames.len() > 1,
     })
+}
+
+// The model with clip 0 at its end: where the original's gate leaves are solid once open.
+fn open_pose(model: &SbxModel) -> SbxModel {
+    let mut open = model.clone();
+    for node in &mut open.nodes {
+        let base = Mat4::from_cols_array_2d(&node.local_transform);
+        for anim in &node.animations {
+            match anim {
+                SbxNodeAnim::Transform {
+                    id: 0,
+                    rotations,
+                    positions,
+                    scales,
+                    ..
+                } => {
+                    let (mut scale, mut rotation, mut position) =
+                        base.to_scale_rotation_translation();
+                    // Keys hold the inverse of the rotation in the rows.
+                    if let Some(q) = rotations
+                        .last()
+                        .map(|k| Quat::from_array(k.value))
+                        .filter(|q| q.length_squared() > 1e-10)
+                    {
+                        rotation = q.normalize().conjugate();
+                    }
+                    if let Some(k) = positions.last() {
+                        position = Vec3::from_array(k.value);
+                    }
+                    if let Some(s) = scales
+                        .last()
+                        .map(|k| Vec3::from_array(k.value))
+                        .filter(|s| s.is_finite() && s.abs().min_element() > 1e-3)
+                    {
+                        scale = s;
+                    }
+                    node.local_transform =
+                        Mat4::from_scale_rotation_translation(scale, rotation, position)
+                            .to_cols_array_2d();
+                }
+                SbxNodeAnim::VertexMorph { id: 0, frames, .. } => {
+                    if let (Some(mesh), Some(last)) = (&mut node.mesh, frames.last())
+                        && last.vertices.len() == mesh.vertices.len()
+                    {
+                        mesh.vertices.clone_from(&last.vertices);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    open
 }
 
 fn node_or_ancestor_is_animated(model: &SbxModel, ni: usize) -> bool {
@@ -1181,6 +1244,7 @@ impl SimWorld {
         let mut bunker_colliders = BTreeMap::new();
         let mut bunker_bounds: HashMap<String, (Vec3, Vec3)> = HashMap::new();
         let mut wrecks: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut open_leaves: BTreeMap<u32, usize> = BTreeMap::new();
         let mut mesh_colliders = Vec::new();
         let mut breakables = Vec::new();
         let mut gates = Vec::new();
@@ -1514,6 +1578,26 @@ impl SimWorld {
                 }
                 if has_moving_gate_anim {
                     gates.push(gate(pos, leaf_idx));
+                    let (_, _, _, _, floors, walls) = extract_mesh_tris_and_coll_boxes(
+                        &open_pose(&model),
+                        &qualities,
+                        pos,
+                        rot,
+                        true,
+                        true,
+                        false,
+                    );
+                    if let Some(mut leaf) = make_mesh_collider(
+                        Some(placement_idx as u32),
+                        format!("{file_low}#open"),
+                        is_support,
+                        floors,
+                        walls,
+                    ) {
+                        leaf.active = false;
+                        open_leaves.insert(placement_idx as u32, mesh_colliders.len());
+                        mesh_colliders.push(leaf);
+                    }
                 }
                 continue;
             }
@@ -1714,6 +1798,7 @@ impl SimWorld {
             breakable_boxes,
             bunker_colliders,
             wrecks,
+            open_leaves,
             mesh_colliders,
             breakables,
             gates,
@@ -3502,15 +3587,23 @@ impl SimWorld {
                 gate.open_progress = (gate.open_progress - advance).max(0.0);
             }
 
-            if let Some(ci) = gate.collider_idx
-                && let Some(mc) = self.mesh_colliders.get_mut(ci)
-            {
-                let active = gate.open_progress <= 0.40
-                    && !self
-                        .breakables
-                        .iter()
-                        .any(|p| p.prop_id == gate.prop_id && p.broken);
-                if active != mc.active {
+            // The original moves the solid leaves with the clip. Ours stand in the closed or the
+            // open pose and are out of the way in between.
+            let broken = self
+                .breakables
+                .iter()
+                .any(|p| p.prop_id == gate.prop_id && p.broken);
+            for (index, active) in [
+                (gate.collider_idx, gate.open_progress <= 0.40),
+                (
+                    self.open_leaves.get(&gate.prop_id).copied(),
+                    gate.open_progress >= 0.95,
+                ),
+            ] {
+                let active = active && !broken;
+                if let Some(mc) = index.and_then(|i| self.mesh_colliders.get_mut(i))
+                    && active != mc.active
+                {
                     mc.set_active(active);
                     self.gate_revision = self.gate_revision.wrapping_add(1);
                 }

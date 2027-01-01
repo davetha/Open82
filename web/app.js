@@ -838,16 +838,19 @@ const touch = { steer: 0, gas: 0, brake: 0, handbrake: false, fire: false, spec:
 const gpPrevButtons = new Map();
 let gpWasDriving = false;
 
+let gpIndex = null;
+let gpBackUsed = false;
 function pollPhysicalGamepad(menuOpen) {
   if (!navigator.getGamepads) return false;
-  const pads = navigator.getGamepads();
-  let pad = null;
-  for (const p of pads) {
-    if (p && p.connected) {
-      pad = p;
-      break;
-    }
-  }
+  // Keyboards and wheels can report themselves as a first, silent pad: take the one in use.
+  const pads = [...navigator.getGamepads()].filter((p) => p?.connected);
+  const inUse = (p) => p.buttons.some((b) => b?.pressed) || p.axes.some((a) => Math.abs(a) > 0.5);
+  const pad =
+    pads.find((p) => p.mapping === "standard" && inUse(p)) ||
+    pads.find((p) => p.index === gpIndex) ||
+    pads.find((p) => p.mapping === "standard") ||
+    pads[0];
+  gpIndex = pad?.index ?? null;
   if (!pad) {
     if (gpWasDriving) {
       gpWasDriving = false;
@@ -869,6 +872,8 @@ function pollPhysicalGamepad(menuOpen) {
   if (justPressed(9)) {
     wasm.open_shell_menu?.();
   }
+  const look = (i) => (menuOpen ? 0 : Number(pad.axes?.[i] || 0));
+  wasm.set_gamepad_look?.(look(2), -look(3));
   if (!menuOpen) {
     const rawSteer = Number(pad.axes?.[0] || 0);
     const steer = Math.abs(rawSteer) < 0.12 ? 0 : Math.max(-1, Math.min(1, rawSteer));
@@ -882,12 +887,18 @@ function pollPhysicalGamepad(menuOpen) {
       wasm.set_gamepad_input?.(gas, brake, steer, handbrake, fire, spec, Math.abs(steer) > 0.01);
       gpWasDriving = anyInput;
     }
-    if (justPressed(3)) wasm.trigger_action?.("exit_enter");
-    if (justPressed(15)) wasm.trigger_action?.("cycle_weapon");
-    if (justPressed(14)) wasm.trigger_action?.("cycle_special");
-    if (justPressed(12)) wasm.trigger_action?.("cycle_camera");
-    if (justPressed(13)) wasm.trigger_action?.("horn");
-    if (justPressed(8)) wasm.trigger_action?.("scoreboard");
+    // Same layout as the desktop's gamepad.rs. Back held gives the second set; alone, the scores.
+    const back = btn(8);
+    const actions = back
+      ? { 12: "map", 13: "headlights", 14: "group_weapons", 15: "target_friendly", 3: "poetry" }
+      : { 3: "exit_enter", 15: "cycle_weapon", 14: "cycle_special", 12: "cycle_camera", 13: "horn", 11: "target_enemy" };
+    if (justPressed(8)) gpBackUsed = false;
+    for (const [button, action] of Object.entries(actions)) {
+      if (!justPressed(button)) continue;
+      gpBackUsed ||= back;
+      wasm.trigger_action?.(action);
+    }
+    if (!back && prev[8] && !gpBackUsed) wasm.trigger_action?.("scoreboard");
   }
   gpPrevButtons.set(pad.index, pad.buttons.map((b) => Boolean(b?.pressed)));
   return gpWasDriving;

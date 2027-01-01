@@ -112,6 +112,8 @@ pub struct PedestrianState {
     // PEDO +0x358 retains the takeoff support through the airborne state.
     #[serde(default)]
     pub(crate) fall_origin: Option<f32>,
+    /// In the air because of our own jump key, which the original does not have.
+    pub(crate) jumped: bool,
     #[serde(default)]
     pub anim_state: PedAnimState,
     /// Seconds into the override. Loop fall, hold the final collapse pose.
@@ -175,6 +177,7 @@ impl Default for PedestrianState {
             run_speed: 6.84,
             jump_height: 2.0,
             fall_origin: None,
+            jumped: false,
             anim_state: PedAnimState::Locomotion,
             anim_time: 0.,
             handgun_cooldown: 0.0,
@@ -216,7 +219,7 @@ const ROLL_SPEEDS: [f32; 2] = [3.754_583 / 1.511_111, 4.576_651 / 1.511_111];
 // 0x10092434 indexes clip 23 on Taurus (0x1026eec8 + 0x28).
 // PEDO advances the clip clock as a stored float at 0x10097889.
 pub const HANDGUN_INTERVAL: f32 = 0.45;
-const PED_GRAVITY: f32 = 9.8;
+pub(crate) const PED_GRAVITY: f32 = 9.8;
 // Reach past the chassis box. The running game stops a walker 2.03 m from the
 // center line of a Dover, whose half width is 1.15 m.
 const TOUCH_RADIUS: f32 = 0.88;
@@ -1072,8 +1075,10 @@ impl PedestrianState {
             };
             self.velocity = (horizontal + change).with_y(self.velocity.y);
             if self.grounded && input.jump {
+                // Low gravity keeps the same takeoff, so the jump goes higher.
                 self.velocity.y = (2.0 * PED_GRAVITY * self.jump_height).sqrt();
                 self.grounded = false;
+                self.jumped = true;
             }
         }
 
@@ -1692,7 +1697,7 @@ impl PedestrianState {
             // 0x10096bde..0x10096cb9 integrates and limits velocity first.
             self.set_anim(PedAnimState::Falling);
             self.fall_origin.get_or_insert(start.y);
-            self.velocity.y = (self.velocity.y - PED_GRAVITY * dt).max(-40.);
+            self.velocity.y = (self.velocity.y - world.ped_gravity() * dt).max(-40.);
         }
         let mut pos = start + self.velocity * dt;
         let travel = (pos - start).with_y(0.).length();
@@ -1765,8 +1770,14 @@ impl PedestrianState {
             if let Some(origin) = self.fall_origin.take()
                 && !supported
             {
+                // The running speed of a jump would make landing on a gentle slope fatal.
+                let landing = if self.jumped {
+                    Vec3::Y * self.velocity.y
+                } else {
+                    self.velocity
+                };
                 // 0x100989cc stores the support height before requesting state 10.
-                if !self.cheat_invincible && fatal_landing(origin - ground.height, self.velocity) {
+                if !self.cheat_invincible && fatal_landing(origin - ground.height, landing) {
                     self.health = 0.;
                     self.velocity = Vec3::ZERO;
                     self.set_anim(PedAnimState::Collapse);
@@ -1778,6 +1789,7 @@ impl PedestrianState {
             pos.y = ground.height;
             self.velocity.y = 0.0;
             self.grounded = true;
+            self.jumped = false;
         } else {
             if supported {
                 self.set_anim(PedAnimState::Falling);

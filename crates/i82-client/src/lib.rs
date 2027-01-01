@@ -586,6 +586,8 @@ pub struct ActiveSim {
     pub look_yaw_offset: f32,
     handgun: PovHandgun,
     pub gamepad_input: Option<(f32, f32, f32, bool, bool, bool, bool)>,
+    /// Right stick as `(x, y)`, y up.
+    pub gamepad_look: (f32, f32),
     /// Controller shake wanted by the last tick: strong motor, weak motor, milliseconds.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) rumble: Option<(f32, f32, u32)>,
@@ -3558,6 +3560,7 @@ pub fn spawn_playable_arena(
             look_yaw_offset: 0.0,
             handgun: default(),
             gamepad_input: None,
+            gamepad_look: (0.0, 0.0),
             #[cfg(not(target_arch = "wasm32"))]
             rumble: None,
             key_pedals: [0.0; 2],
@@ -4430,10 +4433,17 @@ pub fn step_simulation_system(
         || kb.steer_left == KeyCode::Numpad4
         || kb.steer_right == KeyCode::Numpad6;
     // Retail 0x100c2d40..0x100c2dbf: snapped side look (+90° left / -90° right) wins over simultaneous Look Back (180°).
+    let (look_x, look_y) = sim_res.gamepad_look;
     sim_res.look_yaw_offset = resolve_snapped_look_yaw(
-        keys.pressed(kb.look_left) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft)),
-        keys.pressed(kb.look_right) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowRight)),
-        keys.pressed(kb.look_back) || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
+        look_x < -0.5
+            || keys.pressed(kb.look_left)
+            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowLeft)),
+        look_x > 0.5
+            || keys.pressed(kb.look_right)
+            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowRight)),
+        look_y < -0.5
+            || keys.pressed(kb.look_back)
+            || (retail_numpad_driving && keys.pressed(KeyCode::ArrowDown)),
     );
     if keys.just_pressed(KeyCode::F5)
         || keys.just_pressed(KeyCode::KeyB)
@@ -4655,7 +4665,10 @@ pub fn step_simulation_system(
                 cmd.cycle_target_enemy = keys.just_pressed(kb.target_enemy) || act("target_enemy");
                 cmd.cycle_target_friendly =
                     keys.just_pressed(kb.target_friendly) || act("target_friendly");
-                cmd.fire_in_car_handgun = keys.pressed(kb.handgun);
+                // On a pad, A while looking out of the side window is the pistol.
+                let pad_handgun = look_x.abs() > 0.5 && sim_res.gamepad_input.is_some_and(|g| g.4);
+                cmd.fire_in_car_handgun = keys.pressed(kb.handgun) || pad_handgun;
+                cmd.vehicle.fire &= !pad_handgun;
                 cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
                 cmd.target_view = sim_res.cam_mode == CameraMode::Target;
                 for (slot_i, kc) in kb.hardpoints.into_iter().enumerate() {
@@ -4720,10 +4733,12 @@ pub fn step_simulation_system(
                 cmd.pedestrian.jump = keys.just_pressed(KeyCode::Space);
                 cmd.pedestrian.roll_left = keys.just_pressed(KeyCode::KeyQ)
                     || keys.just_pressed(kb.ped_roll_left)
-                    || act("roll_left");
+                    || act("roll_left")
+                    || act("cycle_special");
                 cmd.pedestrian.roll_right = keys.just_pressed(KeyCode::KeyE)
                     || keys.just_pressed(kb.ped_roll_right)
-                    || act("roll_right");
+                    || act("roll_right")
+                    || act("cycle_weapon");
                 cmd.pedestrian.fire_handgun = ped_fire_held;
                 // Wave 44B: mirror analog gamepad / mobile touch controls cleanly when on foot
                 if let Some((gt, gb, gs, ghb, _gfire, _gspec, _analog)) = sim_res.gamepad_input {
@@ -13346,6 +13361,7 @@ mod wasm_entry {
         SetLocalTeam(i32),
         SetLocalPingMs(u32),
         SetGamepadInput(f32, f32, f32, bool, bool, bool, bool),
+        SetGamepadLook(f32, f32),
         TriggerAction(String),
         SetMatchOptions {
             time_limit_min: u32,
@@ -14722,6 +14738,11 @@ mod wasm_entry {
                     WasmBridgeCmd::SetLocalPingMs(ms) => {
                         if let Some(sim) = active_sim.as_deref_mut() {
                             sim.session.set_local_ping_ms(ms);
+                        }
+                    }
+                    WasmBridgeCmd::SetGamepadLook(x, y) => {
+                        if let Some(sim) = active_sim.as_deref_mut() {
+                            sim.gamepad_look = (x, y);
                         }
                     }
                     WasmBridgeCmd::SetGamepadInput(t, b, s, hb, fire, spec, analog_steer) => {
@@ -16136,6 +16157,12 @@ mod wasm_entry {
             use_special,
             analog,
         ));
+    }
+
+    /// Right stick, y up.
+    #[wasm_bindgen]
+    pub fn set_gamepad_look(x: f32, y: f32) {
+        push_bridge_cmd(WasmBridgeCmd::SetGamepadLook(x, y));
     }
 
     #[wasm_bindgen]

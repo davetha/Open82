@@ -12,12 +12,21 @@ const STICK_DEADZONE: f32 = 0.12;
 
 /// Buttons that trigger a game action once per press.
 const ACTIONS: [(GamepadButton, &str); 6] = [
+    (GamepadButton::RightThumb, "target_enemy"),
     (GamepadButton::North, "exit_enter"),
     (GamepadButton::DPadRight, "cycle_weapon"),
     (GamepadButton::DPadLeft, "cycle_special"),
     (GamepadButton::DPadUp, "cycle_camera"),
     (GamepadButton::DPadDown, "horn"),
-    (GamepadButton::Select, "scoreboard"),
+];
+
+/// The same pad buttons while Back is held. Back on its own shows the scores.
+const WITH_BACK: [(GamepadButton, &str); 5] = [
+    (GamepadButton::DPadUp, "map"),
+    (GamepadButton::DPadDown, "headlights"),
+    (GamepadButton::DPadLeft, "group_weapons"),
+    (GamepadButton::DPadRight, "target_friendly"),
+    (GamepadButton::North, "poetry"),
 ];
 
 /// `(gas, brake, steer, handbrake, fire, special, steer is analog)`, or `None` at rest.
@@ -51,6 +60,7 @@ pub fn read_gamepads(
     mut sim: Option<ResMut<ActiveSim>>,
     mut rumble: MessageWriter<GamepadRumbleRequest>,
     mut was_driving: Local<bool>,
+    mut back_used: Local<bool>,
 ) {
     if let Some(shell) = shell.as_deref_mut()
         && pads
@@ -72,12 +82,32 @@ pub fn read_gamepads(
         *was_driving = input.is_some();
         sim.gamepad_input = input;
     }
+    let look = |axis| {
+        pads.iter()
+            .filter_map(|(_, p)| p.get(axis))
+            .find(|v| v.abs() > 0.3)
+            .filter(|_| !menu_open)
+            .unwrap_or(0.0)
+    };
+    sim.gamepad_look = (
+        look(GamepadAxis::RightStickX),
+        look(GamepadAxis::RightStickY),
+    );
     for (entity, pad) in &pads {
         if !menu_open {
-            for (button, action) in ACTIONS {
+            let back = pad.pressed(GamepadButton::Select);
+            let actions = if back { &WITH_BACK[..] } else { &ACTIONS[..] };
+            if pad.just_pressed(GamepadButton::Select) {
+                *back_used = false;
+            }
+            for &(button, action) in actions {
                 if pad.just_pressed(button) {
+                    *back_used |= back;
                     sim.pending_actions.push(action.to_string());
                 }
+            }
+            if pad.just_released(GamepadButton::Select) && !*back_used {
+                sim.pending_actions.push("scoreboard".to_string());
             }
         }
         if let Some((strong_motor, weak_motor, ms)) = shake {

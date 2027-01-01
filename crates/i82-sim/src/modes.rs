@@ -186,6 +186,8 @@ pub struct ModeRuntime {
     /// represent in Scored and CTT. Kill Fest uses score for net kills.
     #[serde(default)]
     pub penalties: std::collections::BTreeMap<u32, [u32; 2]>,
+    /// Points of players who left. The original keeps them in the team total (0x100443ad).
+    departed: [i32; 5],
     // Shared scan at 0x10030c78, independent of the time of a drop.
     #[serde(default)]
     objective_elapsed: f64,
@@ -630,6 +632,7 @@ impl ModeRuntime {
             team_scores: [0; 5],
             scores,
             penalties: Default::default(),
+            departed: [0; 5],
             objective_elapsed: 0.,
             match_ticks: 0.,
             match_time: 0.0,
@@ -1074,6 +1077,15 @@ impl ModeRuntime {
         }
     }
 
+    pub(crate) fn keep_departed_points(&mut self, vehicle_id: u32) {
+        let row = self.scores.iter().find(|r| r.vehicle_id == vehicle_id);
+        if let Some(row) = row.filter(|_| !self.match_over)
+            && let Some(total) = self.departed.get_mut(row.team as usize)
+        {
+            *total = total.wrapping_add(row.points(self.mode));
+        }
+    }
+
     // 0x10044436..0x10044542 and 0x1004457a..0x10044642.
     // Compare running team sums, except for Race which compares each
     // team’s running maximum (0x10044481..bd, 0x10044647..83).
@@ -1084,7 +1096,8 @@ impl ModeRuntime {
         }
         let teams = self.mode == GameMode::CaptureTheTrout || self.team_count >= 2;
         let race = self.mode == GameMode::Race;
-        let mut totals = [0i32; 5];
+        // A race compares the best single driver, so nobody's points add up there.
+        let mut totals = if race { [0; 5] } else { self.departed };
         let mut leaders: [Option<&ScoreRow>; 5] = [None; 5];
         let mut best = -i32::MAX;
         let mut winner: Option<&ScoreRow> = None;
@@ -1348,7 +1361,8 @@ impl ModeRuntime {
         for (ti, trout) in self.trouts.iter_mut().enumerate() {
             if let Some(cid) = trout.carrier_vehicle_id {
                 let former = roster.find(cid);
-                if let Some(carrier) = former.filter(|v| v.active()) {
+                // Somebody who changed to the trout's own team can neither score nor return it.
+                if let Some(carrier) = former.filter(|v| v.active() && v.team() != trout.team) {
                     trout.position = carrier.mount();
                     trout.at_home = false;
                     carried_by_team.push((cid, ti));

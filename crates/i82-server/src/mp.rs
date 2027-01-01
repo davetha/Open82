@@ -25,7 +25,7 @@ const PACKET_BURST: f64 = 600.0;
 /// Non-fatal warnings a rate-limited socket receives before its drops go quiet.
 const RATE_LIMIT_WARNINGS: u32 = 3;
 /// Broken props remembered per room, mirroring the 120-hazard cap.
-const MAX_BROKEN_PROPS: usize = 512;
+const MAX_BROKEN_PROPS: usize = 4096;
 /// Ceilings for the attacker-authoritative combat numbers (retail tops out at 70000, L.A.R.S.).
 const MAX_DAMAGE_AMOUNT: f32 = 100_000.0;
 const MAX_FIRE_SPLASH: f32 = 80.0;
@@ -37,6 +37,8 @@ const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
 const PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// WebSocket close status sent to a kicked socket: 1008, policy violation.
 const KICKED_CLOSE_CODE: u16 = 1008;
+/// Sent to a socket whose join was refused, with the reason.
+const REFUSED_CLOSE_CODE: u16 = 4003;
 
 /// Key, name, description, arena and mode of the rooms which are always open.
 const OFFICIAL_ROOMS: [(&str, &str, &str, &str, &str); 3] = [
@@ -2187,12 +2189,20 @@ impl MpHub {
                                     }
                                 }
                                 Err(err_msg) => {
+                                    // A close reason may hold 123 bytes.
+                                    let short: String = err_msg.chars().take(40).collect();
                                     let err_json = serde_json::to_string(&ServerPacket::Error {
                                         message: err_msg,
                                         fatal: true,
                                     })
                                     .unwrap_or_default();
                                     let _ = socket.send(Message::Text(err_json.into())).await;
+                                    let _ = socket
+                                        .send(Message::Close(Some(CloseFrame {
+                                            code: REFUSED_CLOSE_CODE,
+                                            reason: short.into(),
+                                        })))
+                                        .await;
                                     break;
                                 }
                             }
@@ -5206,8 +5216,18 @@ Vehicle_Data {
             .get_mut(ROOM)
             .expect("room")
             .broken_props
-            .extend(0..508);
-        for prop_id in [7, 508, 508, 509, 510, 511, 512, 511] {
+            .extend(0..MAX_BROKEN_PROPS as u32 - 4);
+        let last = MAX_BROKEN_PROPS as u32 - 1;
+        for prop_id in [
+            7,
+            last - 3,
+            last - 3,
+            last - 2,
+            last - 1,
+            last,
+            last + 1,
+            last,
+        ] {
             taurus
                 .send(&ClientPacket::BreakProp {
                     prop_id,
@@ -5229,7 +5249,7 @@ Vehicle_Data {
                 .collect();
             assert_eq!(
                 relayed,
-                [508, 509, 510, 511],
+                [last - 3, last - 2, last - 1, last],
                 "repeats and ids past the cap are not relayed: {seen:?}"
             );
         }
@@ -5237,7 +5257,7 @@ Vehicle_Data {
             let rooms = hub.rooms.read().await;
             let room = &rooms[ROOM];
             assert_eq!(room.broken_props.len(), MAX_BROKEN_PROPS);
-            assert!(room.broken_props.contains(&511) && !room.broken_props.contains(&512));
+            assert!(room.broken_props.contains(&last) && !room.broken_props.contains(&(last + 1)));
         }
 
         // 5. KickPeer is host-only, and a real kick ends the target's connection on the server

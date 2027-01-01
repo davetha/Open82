@@ -1155,6 +1155,13 @@ impl SimSession {
                 };
                 let driver = retail_roster.get(idx);
                 let team = driver.filter(|d| d.team > 0).map_or(team, |d| d.team);
+                // Everybody starts at their own base.
+                let (start, rotation) = if is_team_mode {
+                    let taken: Vec<_> = vehicles.iter().map(|v| (v.id, v.position)).collect();
+                    pick_team_spawn(&world, team, true, &taken, next_vid, idx + 1)
+                } else {
+                    (sp.position, sp.rotation)
+                };
                 let bot_name = driver.map(|r| r.name.clone()).unwrap_or_else(|| {
                     if team == 1 {
                         format!("Wingman {}", idx + 1)
@@ -1163,14 +1170,7 @@ impl SimSession {
                     }
                 });
                 let mut veh = VehicleState::spawn(
-                    next_vid,
-                    team,
-                    bot_name,
-                    true,
-                    false,
-                    spec,
-                    sp.position,
-                    sp.rotation,
+                    next_vid, team, bot_name, true, false, spec, start, rotation,
                 );
                 veh.bot_aggression = driver.and_then(|r| r.aggression);
                 veh.contact_damage_bonus = contact;
@@ -1647,7 +1647,7 @@ impl SimSession {
             for i in 0..need {
                 let vid = base_vid + i as u32;
                 let idx = current_bots.len() + i;
-                let (mut pos, rot) = spawns
+                let (mut pos, mut rot) = spawns
                     .get(idx % spawns.len().max(1))
                     .map(|s| (s.position, s.rotation))
                     .unwrap_or_else(|| {
@@ -1670,6 +1670,11 @@ impl SimSession {
                 let team = driver
                     .filter(|d| custom.is_some() || d.team > 0)
                     .map_or(team, |d| d.team);
+                if is_team_mode {
+                    let taken: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
+                    (pos, rot) = pick_team_spawn(&self.world, team, true, &taken, vid, idx + 1);
+                    pos.y = self.world.sample_ground(pos).height + 0.04;
+                }
                 let bot_name = driver
                     .map(|r| r.name.clone())
                     .unwrap_or_else(|| format!("Driver {}", idx + 1));
@@ -1784,6 +1789,14 @@ impl SimSession {
         if self.local_peer_id.is_some() {
             self.remove_mp_slots_from(0);
         }
+        if next.is_none() {
+            // Nobody will move these cars again, and they would keep the solo bots away.
+            let mut gone = self.remote_vehicle_ids.clone();
+            gone.extend(self.remote_pedestrians.iter().map(|p| p.peer_id));
+            for id in gone {
+                self.remove_remote_vehicle(id);
+            }
+        }
         for car in &mut self.vehicles {
             if car.regen.take().is_some() {
                 car.mission_hidden = false;
@@ -1880,8 +1893,10 @@ impl SimSession {
             let (spec, weapons, specials, contact) = self.bot_loadout(slot, driver, vfs);
             let team = self.mp_bot_team(id);
             let occupied: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
-            let (mut pos, rot) =
-                pick_team_spawn(&self.world, team, team > 0, &occupied, id, slot + 1);
+            let (mut pos, rot) = {
+                // The first markers are for the people, see `place_for_match`.
+                pick_team_spawn(&self.world, team, team > 0, &occupied, id, slot + 8)
+            };
             if occupied.iter().any(|(_, p)| p.distance_squared(pos) < 16.0)
                 || self.world.spawn_points.is_empty()
             {
@@ -1923,6 +1938,10 @@ impl SimSession {
         }
         for slot in 0..self.mp_ai_bots {
             let id = FIRST_BOT_ID + u32::from(slot);
+            let trouts = &self.mode_runtime.trouts;
+            if trouts.iter().any(|t| t.carrier_vehicle_id == Some(id)) {
+                continue;
+            }
             let team = self.mp_bot_team(id);
             if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
                 v.team = team;
@@ -2656,6 +2675,24 @@ impl SimSession {
         }
     }
 
+    /// Online, every machine would put its own player on the same first marker. `place` is the
+    /// player's place in the room.
+    pub fn place_for_match(&mut self, place: usize) {
+        if self.mission_runtime.is_some() || self.mode_runtime.match_time > 15. {
+            return;
+        }
+        let Some(index) = self.player_vehicle_index() else {
+            return;
+        };
+        let mode = &self.mode_runtime;
+        let teams = mode.mode == GameMode::CaptureTheTrout || mode.team_count >= 2;
+        let others: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
+        let car = &self.vehicles[index];
+        let (mut pos, rot) = pick_team_spawn(&self.world, car.team, teams, &others, car.id, place);
+        pos.y = self.world.sample_ground(pos).height + 0.08;
+        self.vehicles[index].reset_at(pos, rot);
+    }
+
     pub fn respawn_player_vehicle(&mut self) {
         let is_team_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout
             || (self.mode_runtime.mode == GameMode::KillFest && self.mode_runtime.team_count >= 2);
@@ -2825,18 +2862,20 @@ impl SimSession {
     pub fn set_local_team(&mut self, team: i32) {
         // N2: allow team = 0 for FFA rooms so client matches server/peers instead of clamping to Blue (1)
         let clamped = team.clamp(0, 4);
-        if let Some(pidx) = self.player_vehicle_index() {
+        let id = if let Some(pidx) = self.player_vehicle_index() {
             self.vehicles[pidx].team = clamped;
-            self.balance_mp_bots();
-            let pid = self.vehicles[pidx].id;
-            if let Some(row) = self
-                .mode_runtime
-                .scores
-                .iter_mut()
-                .find(|r| r.vehicle_id == pid)
-            {
-                row.team = clamped;
-            }
+            self.vehicles[pidx].id
+        } else {
+            self.pedestrian.driver_team = Some(clamped);
+            let Some(car) = self.vehicles.first() else {
+                return;
+            };
+            car.id
+        };
+        self.balance_mp_bots();
+        let rows = &mut self.mode_runtime.scores;
+        if let Some(row) = rows.iter_mut().find(|r| r.vehicle_id == id) {
+            row.team = clamped;
         }
     }
 
@@ -3521,6 +3560,7 @@ impl SimSession {
         self.remote_generations.remove(&vehicle_id);
         self.remote_pedestrians.retain(|p| p.peer_id != vehicle_id);
         self.balance_mp_bots();
+        self.mode_runtime.keep_departed_points(vehicle_id);
         self.mode_runtime
             .scores
             .retain(|r| r.vehicle_id != vehicle_id);
@@ -7310,7 +7350,8 @@ mod tests {
             1
         );
         host.set_local_peer_id(None);
-        assert_eq!(host.vehicles.len(), 2);
+        // The bot and the guest leave with the room.
+        assert_eq!(host.vehicles.len(), 1);
         assert!(!host.mp_is_host);
     }
 
@@ -13940,7 +13981,13 @@ Springs = 0
             .find(|p| p.prop_id == id)
             .unwrap();
         assert!(prop.broken && prop.hp == 0.0 && prop.impact_velocity == velocity);
-        let waiting: Vec<usize> = sim.world.wrecks.values().copied().collect();
+        let waiting: Vec<usize> = sim
+            .world
+            .wrecks
+            .values()
+            .chain(sim.world.open_leaves.values())
+            .copied()
+            .collect();
         assert!(
             sim.world
                 .mesh_colliders
@@ -13951,7 +13998,8 @@ Springs = 0
         let fresh = load_test_session("t09").unwrap();
         assert_eq!(fresh.world.sample_ground(probe).height, before.height);
         // Wrecks and opened gates wait for their moment.
-        let ordinary = |m: &&world::MeshCollider| !m.name.contains('#') || m.name.ends_with("#door");
+        let ordinary =
+            |m: &&world::MeshCollider| !m.name.contains('#') || m.name.ends_with("#door");
         assert!(
             fresh
                 .world
