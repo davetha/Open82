@@ -1106,7 +1106,8 @@ impl WeaponCatalog {
         }
 
         // Only a bare stock car gets the kit. A car with its own guns keeps what it was given.
-        let ensure_starter_kit = ensure_starter_kit && weapons.is_empty() && specials.is_empty();
+        let ensure_starter_kit =
+            ensure_starter_kit && vdf.weapons.is_empty() && specials.is_empty();
         if ensure_starter_kit {
             for (id, mount) in [
                 ("Light_Machine_Gun", "Front"),

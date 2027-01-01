@@ -2985,6 +2985,29 @@ pub fn build_layered_vfs(
     }
 }
 
+/// Mount and name of everything a car shows on the outside. Bumpers fire nothing, so they are
+/// not among the weapons; they come last to leave the numbers of the turrets alone.
+fn visible_weapons(sim: &SimSession, vi: usize) -> Vec<(String, String)> {
+    let slots = sim.vehicle_weapons.get(vi).into_iter().flatten();
+    let spec = &sim.vehicles[vi].spec;
+    let bumpers = [
+        (spec.has_front_bumper, "Structo_Bumper"),
+        (spec.has_carbide_cutters, "Carbide_Cutters"),
+    ];
+    slots
+        .map(|w| (w.mount.clone(), w.id.clone()))
+        .chain(
+            (bumpers.into_iter().filter(|(fitted, _)| *fitted))
+                .map(|(_, name)| ("Bumper".to_string(), name.to_string())),
+        )
+        .collect()
+}
+
+fn weapon_signature(weapons: &[(String, String)]) -> String {
+    let parts: Vec<String> = weapons.iter().map(|(m, n)| format!("{m}:{n}")).collect();
+    parts.join(",")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sim_vehicle_mesh(
     commands: &mut Commands,
@@ -3056,11 +3079,7 @@ pub fn spawn_sim_vehicle_mesh(
         images,
     )
     .ok()?;
-    let weapon_sig = active_weapons
-        .iter()
-        .map(|(m, n)| format!("{m}:{n}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let weapon_sig = weapon_signature(active_weapons);
     commands.entity(entity).insert(SimVehicleVisual {
         vehicle_id,
         vdf_file: actual_vdf.to_string(),
@@ -3386,16 +3405,7 @@ pub fn spawn_playable_arena(
     let mut textures = TextureCache::for_arena(render_cfg, msa.world.weather);
     let initial_player_vid = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
     for (vi, veh) in sim.vehicles.iter().enumerate() {
-        let wlist: Vec<(String, String)> = sim
-            .vehicle_weapons
-            .get(vi)
-            .map(|slots| {
-                slots
-                    .iter()
-                    .map(|w| (w.mount.clone(), w.id.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let wlist = visible_weapons(&sim, vi);
         if spawn_sim_vehicle_mesh(
             commands,
             root,
@@ -7666,17 +7676,7 @@ pub fn sync_sim_visuals_system(
                 (v.wheel_spin, v.steer_angle, v.wheel_travel, v.wheel_blown),
             );
             seen_vids.insert(v.id, entity);
-            let wsig = sim
-                .vehicle_weapons
-                .get(vi)
-                .map(|slots| {
-                    slots
-                        .iter()
-                        .map(|w| format!("{}:{}", w.mount, w.id))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
+            let wsig = weapon_signature(&visible_weapons(sim, vi));
             let paint_now_ready = !vis.paint_loaded
                 && paint_override_ready_in_vfs(
                     v.spec.paint_override.as_deref(),
@@ -7784,16 +7784,7 @@ pub fn sync_sim_visuals_system(
                     });
                 }
             }
-            let wlist: Vec<(String, String)> = sim
-                .vehicle_weapons
-                .get(vi)
-                .map(|slots| {
-                    slots
-                        .iter()
-                        .map(|w| (w.mount.clone(), w.id.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let wlist = visible_weapons(sim, vi);
             let is_player_veh =
                 matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id);
             let _ = spawn_sim_vehicle_mesh(
@@ -7818,16 +7809,7 @@ pub fn sync_sim_visuals_system(
         }
         for vi in missing_vids {
             let v = &sim.vehicles[vi];
-            let wlist: Vec<(String, String)> = sim
-                .vehicle_weapons
-                .get(vi)
-                .map(|slots| {
-                    slots
-                        .iter()
-                        .map(|w| (w.mount.clone(), w.id.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let wlist = visible_weapons(sim, vi);
             let is_player_veh =
                 matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id);
             let _ = spawn_sim_vehicle_mesh(

@@ -42,6 +42,10 @@ pub enum ModelLod {
     WeaponInternal,
     WeaponTop,
     WeaponTurret,
+    /// One half of a bumper weapon.
+    Bumper {
+        left: bool,
+    },
     Wheel {
         left: bool,
     },
@@ -684,6 +688,7 @@ pub fn should_render_node(model: &SbxModel, node_idx: usize, lod: ModelLod) -> b
                     && !has_anc("H_TOP")
             }
         }
+        ModelLod::Bumper { left } => has_anc(if left { "H_BUMPERL" } else { "H_BUMPERR" }),
         ModelLod::WeaponTop => {
             if has_anc("H_COLL") || has_anc("H_LIGHTS") || has_anc("H_LGTC") {
                 return false;
@@ -4659,30 +4664,38 @@ pub fn spawn_vehicle_with_cockpit_opt(
             let mount_low = mount.to_ascii_lowercase();
             let prefix = hardpoint_prefix(mount);
 
-            // Wave 42B: center front bumpers (gbumper.sbx / gcarbide.sbx) cleanly across BUMPL/BUMPR
-            // instead of skewing both halves onto the left bumper dummy, and mount real 3D dropper
-            // models (gdoil/gdfire/gdmine/gdpspray.sbx) at GND1/GND2 hardpoints.
-            let (slot_idx, mount_tf) = if prefix == "bump" {
-                let left_i = dummies.iter().position(|(n, _)| n.contains("bumpl"));
-                let right_i = dummies.iter().position(|(n, _)| n.contains("bumpr"));
-                match (left_i, right_i) {
-                    (Some(li), Some(ri)) if !used[li] => {
-                        let mut tf = dummies[li].1;
-                        tf.translation =
-                            (dummies[li].1.translation + dummies[ri].1.translation) * 0.5;
-                        used[ri] = true;
-                        (Some(li), Some(tf))
-                    }
-                    _ => {
-                        let idx = dummies
-                            .iter()
-                            .enumerate()
-                            .find(|(i, (name, _))| !used[*i] && name.contains("bump"))
-                            .map(|(i, _)| i);
-                        (idx, idx.map(|i| dummies[i].1))
-                    }
+            // 0x1005c700, 0x101c809d: a bumper has a half for each side of the car, and the mount
+            // takes the place of that half's own origin.
+            if prefix == "bump" {
+                let Some(model) = (wdf.geometry_files.first())
+                    .and_then(|name| SbxModel::parse(&resolve_sbx_bytes(name, vfs).ok()?).ok())
+                else {
+                    continue;
+                };
+                for (name, left) in [("bumpl", true), ("bumpr", false)] {
+                    let Some((_, tf)) = dummies.iter().find(|(n, _)| n.contains(name)) else {
+                        continue;
+                    };
+                    let half = if left { "H_BUMPERL" } else { "H_BUMPERR" };
+                    let own = (model.find_node(half))
+                        .map_or(Mat4::IDENTITY, |i| model.world_transform(i).inverse());
+                    spawn_sbx_model(
+                        commands,
+                        Some(car_root),
+                        safe_transform_from_mat4(tf.to_matrix() * own),
+                        &model,
+                        ModelLod::Bumper { left },
+                        None,
+                        vfs,
+                        textures,
+                        meshes,
+                        materials,
+                        images,
+                    )?;
                 }
-            } else {
+                continue;
+            }
+            let (slot_idx, mount_tf) = {
                 let numbered = mount_low
                     .chars()
                     .find(char::is_ascii_digit)
