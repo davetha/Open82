@@ -1924,9 +1924,6 @@ impl Emitters {
                 let id = *next_id;
                 *next_id += 1;
                 spawned_proj_id = Some(id);
-                events.push(SimEvent::FeedMessage(
-                    "L.A.R.S. Orbital Strike incoming!".to_string(),
-                ));
                 projectiles.push(Projectile {
                     id,
                     owner_vehicle_id: shooter.id,

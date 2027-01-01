@@ -110,6 +110,13 @@ pub struct ShellNetClient {
     pub vdf_keepalive_accum: f32,
 }
 
+/// `Request::post` already carries a text Content-Type, and `insert` would only add a second one.
+fn create_room_request(url: String, body_json: String) -> ehttp::Request {
+    let mut req = ehttp::Request::post(url, body_json.into_bytes());
+    req.headers = ehttp::Headers::new(&[("Accept", "*/*"), ("Content-Type", "application/json")]);
+    req
+}
+
 impl ShellNetClient {
     pub fn new(default_base_url: String) -> Self {
         Self {
@@ -291,8 +298,7 @@ impl ShellNetClient {
     pub fn create_room(&mut self, body_json: String) {
         self.last_error = None;
         let events = self.events.clone();
-        let mut req = ehttp::Request::post(self.http_url("/api/rooms"), body_json.into_bytes());
-        req.headers.insert("content-type", "application/json");
+        let req = create_room_request(self.http_url("/api/rooms"), body_json);
         ehttp::fetch(req, move |res| {
             let mut q = events.lock().unwrap();
             match res {
@@ -734,6 +740,19 @@ pub fn launch_local_server_binary(game_dir: Option<&std::path::PathBuf>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_room_sends_one_content_type() {
+        let req = create_room_request("http://host/api/rooms".into(), "{}".into());
+        let types: Vec<_> = req
+            .headers
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(types, ["application/json"]);
+    }
 
     #[test]
     fn wave162_net_ws_url_normalization() {

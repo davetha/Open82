@@ -1162,10 +1162,15 @@ impl SimSession {
                 );
                 let team = if !is_team_mode {
                     0
-                } else if idx == 2 {
-                    1
                 } else {
-                    2
+                    // Fill the smaller side; the first bot is an opponent.
+                    let on = |t| {
+                        vehicles
+                            .iter()
+                            .filter(|v| v.occupied && v.team == t)
+                            .count()
+                    };
+                    if on(1) < on(2) { 1 } else { 2 }
                 };
                 let driver = retail_roster.get(idx);
                 let team = driver.filter(|d| d.team > 0).map_or(team, |d| d.team);
@@ -3843,6 +3848,12 @@ impl SimSession {
         Self::append_line(&mut self.feed, msg);
     }
 
+    /// Takes a line off the screen that no longer holds; the history keeps it.
+    pub fn retract_feed(&mut self, msg: &str) {
+        self.classic_feed_entries.retain(|(line, ..)| line != msg);
+        self.classic_feed.retain(|line| line != msg);
+    }
+
     /// Retail NH7 (`0x100fada0`): centered alert feed line expiring at 5.0 s.
     pub fn push_alert_feed(&mut self, msg: String) {
         if self.classic_feed_entries.len() == 6 {
@@ -6281,7 +6292,12 @@ impl SimSession {
                 .potato
                 .as_ref()
                 .is_some_and(|p| p.carrier_vehicle_id == p_vid);
-        let potato_timer = self.mode_runtime.potato.as_ref().map(|p| p.timer);
+        let potato_timer = self
+            .mode_runtime
+            .potato
+            .as_ref()
+            .filter(|p| p.carrier_vehicle_id.is_some())
+            .map(|p| p.timer);
 
         let (target_name, target_distance) = self
             .target_lock

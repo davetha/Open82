@@ -1408,17 +1408,15 @@ fn render_bottom_hardware_keys(
 }
 
 fn pause_title(shell: &ShellState) -> String {
+    let name = level_title(&shell.active_level);
     let story = TRIP_MISSIONS
         .iter()
         .chain(TRAINING_MISSIONS)
-        .find(|m| m.0.eq_ignore_ascii_case(&shell.active_level));
-    match story {
-        Some(mission) => format!("PAUSED  |  {}", mission.1),
-        None => format!(
-            "PAUSED  |  {} ({})",
-            shell.active_level.to_ascii_uppercase(),
-            shell.active_mode.label()
-        ),
+        .any(|m| m.0.eq_ignore_ascii_case(&shell.active_level));
+    if story {
+        format!("PAUSED  |  {name}")
+    } else {
+        format!("PAUSED  |  {name} ({})", shell.active_mode.label())
     }
 }
 

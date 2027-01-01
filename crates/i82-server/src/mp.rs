@@ -1114,6 +1114,19 @@ fn validate_custom_vdf_for_room_with_classes(
         ));
     }
 
+    // The garage never puts two parts on one square, so such a file was edited by hand.
+    // Only the giant robot really carries its guns that way.
+    let robot = def.chassis.trim().eq_ignore_ascii_case("crobot.cdf");
+    let mut squares = std::collections::HashSet::new();
+    for part in def.weapons.iter().chain(&def.specials).chain(&def.shields) {
+        if !robot && !squares.insert((part.mount.trim().to_ascii_lowercase(), part.x, part.y)) {
+            return Err(format!(
+                "You have an illegal vehicle! {} shares a square with another part",
+                part.name
+            ));
+        }
+    }
+
     for flag in &room.restrict_flags {
         match flag.trim().to_ascii_lowercase().as_str() {
             "no_specials" => {
@@ -3619,6 +3632,12 @@ Vehicle_Data {
             validate_custom_vdf_for_room(Some(legal_vdf), &room).is_ok(),
             "legal vehicle under max_value and without banned parts should pass"
         );
+        let gun =
+            "Hood {\n            Name = 50_Cal_MG\n            X = 0\n            Y = 0\n        }";
+        let stacked = legal_vdf.replace(gun, &format!("{gun}\n        {gun}"));
+        assert_ne!(stacked, legal_vdf);
+        let err = validate_custom_vdf_for_room(Some(&stacked), &room).unwrap_err();
+        assert!(err.contains("shares a square"), "{err}");
         assert!(validate_custom_vdf_for_room(None, &room).is_ok());
 
         let missile_vdf = "\
@@ -4189,7 +4208,7 @@ Vehicle_Data {
         );
 
         // G5: retail-shaped VDF with 2 specials + Armor under Specials {} must pass
-        let retail_armor_specials = "Vehicle_Object\nVehicle_Data {\n Variant_Name = R\n Chassis = colightn.cdf\n Specials {\n  Top {\n   Name = Armor\n  }\n  Back1 {\n   Name = NO2_Special_1\n  }\n  Top {\n   Name = SuCCLeR_Special_2\n  }\n }\n}";
+        let retail_armor_specials = "Vehicle_Object\nVehicle_Data {\n Variant_Name = R\n Chassis = colightn.cdf\n Specials {\n  Top {\n   Name = Armor\n  }\n  Back1 {\n   Name = NO2_Special_1\n  }\n  Top {\n   Name = SuCCLeR_Special_2\n   X = 2\n  }\n }\n}";
         assert!(
             validate_custom_vdf_for_room_with_classes(
                 Some(retail_armor_specials),

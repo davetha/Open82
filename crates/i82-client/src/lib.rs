@@ -1022,9 +1022,10 @@ impl KeyBindings {
     }
 }
 
+const RESPAWN_HINT: &str = "Press FIRE to get back in the fight.";
+
 /// Keeps a remote peer or MP bot's scoreboard `vehicle_name` in sync with its loaded
 /// `VehiclePhysicsSpec.name` after late-arriving stock/custom `.vdf` + `.cdf` assets resolve.
-#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn sync_remote_score_vehicle_name(session: &mut SimSession, vehicle_id: u32) {
     let Some(name) = session
         .vehicles
@@ -4591,11 +4592,12 @@ pub fn step_simulation_system(
         let before = sim_res.dead_for;
         sim_res.dead_for += time.delta_secs();
         if before < 2.0 && sim_res.dead_for >= 2.0 {
-            sim_res
-                .session
-                .push_feed("Press FIRE to get back in the fight.".to_string());
+            sim_res.session.push_feed(RESPAWN_HINT.to_string());
         }
     } else {
+        if sim_res.dead_for >= 2.0 {
+            sim_res.session.retract_feed(RESPAWN_HINT);
+        }
         sim_res.dead_for = 0.0;
     }
     if player_inactive_or_pending || sim_res.session.player_control == ControlMode::OnFoot {
@@ -10289,6 +10291,7 @@ pub fn sync_world_name_labels_system(
             && ndc.z > 0.0
             && ndc.x.abs() <= 0.96
             && ndc.y.abs() <= 0.92
+            && (label.at_near_plane || !sim.label_hidden(cam_pos, world_pt))
         {
             entries.push((
                 dist,

@@ -543,7 +543,7 @@ impl GarageEditorState {
             .filter(|p| !p.trim().is_empty())
             .or_else(|| car.paints.first().cloned());
 
-        let mut unknown = Vec::new();
+        let (mut unknown, mut misfits) = (Vec::new(), Vec::new());
         let all_weapons = weapons_with_lost(catalog, include_lost);
         let spaces = grid_for_vehicle(catalog, car)
             .map(|g| g.spaces)
@@ -556,12 +556,24 @@ impl GarageEditorState {
         {
             if let Some(wp) = find_weapon(&all_weapons, &item.name) {
                 let space_name = vdf_mount_to_space_name(&item.mount, &spaces);
-                self.placements.push(PlacedPart {
-                    space_name,
-                    part_id: wp.id.clone(),
-                    x: item.x.max(0) as u32,
-                    y: item.y.max(0) as u32,
-                });
+                let (x, y) = (item.x.max(0) as u32, item.y.max(0) as u32);
+                let fits = spaces.is_empty()
+                    || spaces
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&space_name))
+                        .is_some_and(|s| {
+                            self.can_place_in_grid(&spaces, s, wp, x, y, &all_weapons)
+                        });
+                if fits {
+                    self.placements.push(PlacedPart {
+                        space_name,
+                        part_id: wp.id.clone(),
+                        x,
+                        y,
+                    });
+                } else {
+                    misfits.push(item.name.clone());
+                }
             } else {
                 unknown.push(item.name.clone());
             }
@@ -570,6 +582,9 @@ impl GarageEditorState {
         let mut loaded = car.name.clone();
         if !unknown.is_empty() {
             loaded = format!("{loaded} (left out unknown parts: {})", unknown.join(", "));
+        }
+        if !misfits.is_empty() {
+            loaded = format!("{loaded} (did not fit: {})", misfits.join(", "));
         }
         Ok((veh_idx, loaded))
     }
@@ -1697,6 +1712,50 @@ mod tests {
 
     /// Every shipped part mounts on some vehicle, and wherever it fits, a click on any square it
     /// would cover mounts it.
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn shipped_cars_load_whole_and_stacked_guns_do_not() {
+        use i82_vfs::VfsProvider;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        let vfs = i82_vfs::LocalDirProvider::open(dir).expect("open vfs");
+        let catalog = i82_sim::catalog::build_garage_catalog(&vfs, Some(dir.as_ref()));
+        let load = |text: &str| {
+            let mut garage = GarageEditorState::default();
+            garage
+                .load_from_vdf_text(text, &catalog.vehicles, &catalog, false)
+                .map(|(_, name)| (name, garage.placements.len()))
+        };
+        // Every stock car loads whole. A few cars made for one mission do not.
+        let offered: std::collections::HashSet<String> = catalog
+            .vehicles
+            .iter()
+            .flat_map(|v| v.variants.iter().map(|x| &x.vdf).chain([&v.vdf]))
+            .map(|f| f.to_ascii_lowercase())
+            .filter(|f| f.ends_with("stock.vdf"))
+            .collect();
+        assert!(offered.len() > 30, "{}", offered.len());
+        for file in &offered {
+            let text = i82_formats::ascii::decode_i82_text(&vfs.read_bytes(file).unwrap());
+            let (name, _) = load(&text).unwrap();
+            assert!(!name.contains("did not fit"), "{file}: {name}");
+        }
+
+        let armed = catalog
+            .vehicles
+            .iter()
+            .flat_map(|v| &v.variants)
+            .find(|v| !v.weapons.is_empty())
+            .unwrap();
+        let stock = i82_formats::ascii::decode_i82_text(&vfs.read_bytes(&armed.vdf).unwrap());
+        let start = stock.find("Weapons {").unwrap() + "Weapons {".len();
+        let end = start + stock[start..].find('}').unwrap() + 1;
+        let first_gun = &stock[start..end];
+        let stacked = format!("{}{first_gun}{}", &stock[..start], &stock[start..]);
+        let (name, parts) = load(&stacked).unwrap();
+        assert!(name.contains("did not fit"), "{name}");
+        assert_eq!(parts, load(&stock).unwrap().1);
+    }
+
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn every_shipped_part_can_be_mounted_by_clicking_a_square_it_covers() {

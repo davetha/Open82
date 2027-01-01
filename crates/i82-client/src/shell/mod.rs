@@ -3683,6 +3683,8 @@ fn handle_ws_packet(
                             }
                         }
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::sync_remote_score_vehicle_name(&mut sim.session, pid);
                     if let Some(pm) = p.get("ping_ms").and_then(|x| x.as_u64())
                         && let Some(lp) = net.peers.iter_mut().find(|x| x.peer_id == pid)
                     {
@@ -3891,6 +3893,8 @@ fn apply_host_bots(
             true,
         );
         let _ = session.try_apply_remote_vdf_by_name(bid, &bveh, vfs);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::sync_remote_score_vehicle_name(session, bid);
         let bsteer = b.get("steer").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
         let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;

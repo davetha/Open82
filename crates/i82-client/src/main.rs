@@ -101,8 +101,8 @@ mod native {
         #[arg(long, value_enum, default_value = "drive")]
         mode: CliMode,
 
-        #[arg(long, default_value = "ctt")]
-        game_mode: String,
+        #[arg(long, default_value = "ctt", value_parser = parse_game_mode)]
+        game_mode: GameMode,
 
         #[arg(long)]
         scoreboard: bool,
@@ -196,6 +196,11 @@ mod native {
         /// Show the live onscreen diagnostic/FPS debug overlay (also toggleable in-game via F9).
         #[arg(long)]
         debug_overlay: bool,
+    }
+
+    fn parse_game_mode(s: &str) -> Result<GameMode, String> {
+        GameMode::parse(s)
+            .ok_or_else(|| "expected ctt, potato, killfest, scored or race".to_string())
     }
 
     fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -1032,7 +1037,7 @@ mod native {
             camera_override: cli.cam,
             look_at: cli.look_at,
             initial_camera_mode,
-            initial_game_mode: GameMode::from_str_lossy(&cli.game_mode),
+            initial_game_mode: cli.game_mode,
             initial_keybindings,
             bots_enabled: !cli.no_bots,
             render_config: I82RenderConfig {

@@ -25,7 +25,12 @@ pub enum GameMode {
 
 impl GameMode {
     pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
+        Self::parse(s).unwrap_or_default()
+    }
+
+    /// The mode a name stands for, or nothing for an unknown name.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
             "ctt" | "ctf" | "trout" | "capturethetrout" | "capture_the_trout" => {
                 Self::CaptureTheTrout
             }
@@ -33,8 +38,8 @@ impl GameMode {
             "killfest" | "kill_fest" | "dm" | "deathmatch" => Self::KillFest,
             "scored" | "cash" | "salvage" => Self::Scored,
             "race" => Self::Race,
-            _ => Self::CaptureTheTrout,
-        }
+            _ => return None,
+        })
     }
 
     pub fn slug(self) -> &'static str {

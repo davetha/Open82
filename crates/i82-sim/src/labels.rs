@@ -36,6 +36,15 @@ impl SimSession {
             .map_or(fallback, |table| messages::entry(table, id))
     }
 
+    /// A label stands 2 m in front of its actor (0x100c0bcb), so hills and walls hide it.
+    pub fn label_hidden(&self, eye: glam::Vec3, actor: glam::Vec3) -> bool {
+        let to = actor - eye;
+        let depth = (to.length() - 2.).max(0.);
+        self.world
+            .weapon_contact(eye, eye + to.normalize_or_zero() * depth, u32::MAX)
+            .is_some()
+    }
+
     /// VHCL 0x100c08d0. The local actor and an immune actor bypass
     /// acquisition. A selected driver only changes draw depth.
     pub fn world_label_for_vehicle(&self, vehicle_id: u32) -> Option<WorldLabel<'_>> {

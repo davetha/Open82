@@ -4568,8 +4568,9 @@ mod tests {
         let fixed = rt.path_anchor(9).unwrap();
         rt.globals[73] = 1;
         through(&mut sim, 5480);
+        // The original announces the strike with its warning sound only.
         assert!(
-            sim.events
+            !sim.events
                 .iter()
                 .any(|e| matches!(e,SimEvent::FeedMessage(msg) if msg.contains("Orbital Strike")))
         );

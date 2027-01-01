@@ -93,7 +93,7 @@ impl UndergroundLightingConfig {
         );
         // Retail R8: obey Underground_Light_Ambiant / Diffuse (m08 = 0.0/0.0 pitch black tunnels)
         let underground_ambient_brightness = if hdr_mode {
-            (ug_light.ambient * 1600.0).clamp(15.0, 500.0)
+            (ug_light.ambient * 1600.0).clamp(45.0, 500.0)
         } else {
             (ug_light.ambient * 950.0).clamp(10.0, 450.0)
         };
@@ -617,11 +617,9 @@ pub(crate) fn spawn_haze_shell(
     ));
 }
 
-/// `(sun, ambient)` scale that brings Enhanced daytime ground to about Classic's
-/// brightness. Night maps, the only ones with blue-tinted light, stay as they are.
-fn enhanced_daylight([r, _, b]: [u8; 3]) -> (f32, f32) {
-    if r < b { (1.0, 1.0) } else { (0.25, 0.7) }
-}
+/// `(sun, ambient)` scale that brings Enhanced ground to about Classic's brightness,
+/// by day, at dusk and at night.
+const ENHANCED_LIGHT: (f32, f32) = (0.25, 0.7);
 
 /// Least moonlight under the realistic sky, enough to show a road without neon.
 const NIGHT_LUX: f32 = 3_600.0;
@@ -668,7 +666,7 @@ pub(crate) fn spawn_sky_with_fog(
         sun.shadow_maps_enabled = true;
         sun.shadow_depth_bias = 0.025;
         sun.shadow_normal_bias = 1.6;
-        let (sun_scale, ambient_scale) = enhanced_daylight(light.color_rgb);
+        let (sun_scale, ambient_scale) = ENHANCED_LIGHT;
         sun.illuminance *= 1.18 * sun_scale;
         lighting.surface_sun_illuminance = sun.illuminance;
         // WebGL2 supports one directional light and one cascade. The client's
@@ -680,7 +678,10 @@ pub(crate) fn spawn_sky_with_fog(
             && !(cfg.realism.aerial_haze && AerialHaze::is_daylit(lighting.surface_fog_color))
             && msa.world.weather != WeatherKind::Thunderstorm;
         let ambient = lighting.surface_ambient_color.to_srgba();
-        let tint = if directional_fill { 0.18 } else { 0.32 };
+        // Coloured light, such as m12's orange, sets the mood of a map: leave it its colour.
+        let high = ambient.red.max(ambient.green).max(ambient.blue).max(1e-3);
+        let low = ambient.red.min(ambient.green).min(ambient.blue);
+        let tint = if directional_fill { 0.18 } else { 0.32 } * low / high;
         lighting.surface_ambient_color = Color::srgb(
             ambient.red + (0.68 - ambient.red) * tint,
             ambient.green + (0.82 - ambient.green) * tint,
@@ -702,7 +703,6 @@ pub(crate) fn spawn_sky_with_fog(
             lighting.surface_ambient_brightness = 260.0;
         }
         if real_sky.is_some_and(|s| s.mood == Mood::Night) {
-            // t24 and t25 author grey light, which was dimmed above as if it were daylight.
             sun.illuminance = sun.illuminance.max(NIGHT_LUX);
             lighting.surface_sun_illuminance = sun.illuminance;
         }
@@ -1153,21 +1153,5 @@ mod tests {
             has_masked_horizon,
             "m10 horizon panorama must use AlphaMode::Mask(0.5) in raster mode (R9)"
         );
-    }
-
-    #[test]
-    fn enhanced_dims_daytime_but_not_blue_tinted_night_maps() {
-        // m10, t03, m07 and m12 are day; m04, t01 and t09 are night.
-        for day in [
-            [255, 255, 255],
-            [255, 245, 255],
-            [200, 200, 200],
-            [234, 119, 43],
-        ] {
-            assert_eq!(enhanced_daylight(day), (0.25, 0.7));
-        }
-        for night in [[230, 240, 255], [170, 190, 225], [75, 75, 255]] {
-            assert_eq!(enhanced_daylight(night), (1.0, 1.0));
-        }
     }
 }
