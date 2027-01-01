@@ -5,6 +5,7 @@ pub mod net;
 pub mod own_cars;
 pub mod paint;
 pub mod save;
+pub mod standings;
 pub mod state;
 pub mod trip;
 pub mod ui;
@@ -302,6 +303,7 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     state.garage.paint = saved.paint;
     state.saved_custom_vdf = saved.custom_vdf;
     state.own_cars = saved.own_cars;
+    state.standings = saved.standings;
     let Some(vdf) = saved.vehicle_vdf.filter(|v| !v.is_empty()) else {
         return false;
     };
@@ -449,6 +451,7 @@ fn persist_shell_settings(
             shell.saved_custom_vdf.clone()
         },
         own_cars: shell.own_cars.clone(),
+        standings: shell.standings.clone(),
     };
     settings.save(shell.game_dir.as_ref())
 }
@@ -3142,8 +3145,15 @@ fn shell_button_system(
             }
             ShellAction::TripCustomize => shell.open_trip_garage(&catalog),
             ShellAction::TripGarageLeave(buy) => shell.close_trip_garage(&catalog, buy),
-            ShellAction::QuitApp => {
+            ShellAction::QuitApp if discard_ok => {
                 exit.write(AppExit::Success);
+            }
+            ShellAction::QuitApp => {
+                shell.discard_confirm = true;
+                shell.status_message = Some(
+                    "Are you sure you want to exit Interstate '82? Press again to exit.".into(),
+                );
+                shell.dirty = true;
             }
         }
         if let Some(before) = trip_build
@@ -3524,6 +3534,8 @@ fn shell_net_and_art_poll_system(
             && (sim.results_now || sim.session.mode_runtime.match_exit_due());
         if exit_due && !sh.prev_match_over {
             let rows = build_arena_result_rows(&sim.session);
+            let me = sh.player_name.trim().to_string();
+            standings::record(&mut sh.standings, &rows, &me);
             sh.match_result = Some(MatchResultSummary::Arena {
                 level: sh.active_level.clone(),
                 mode_label: sim.session.mode_runtime.mode.label().to_string(),

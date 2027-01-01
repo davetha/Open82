@@ -5742,13 +5742,18 @@ pub fn step_simulation_system(
                                 ChildOf(sim_res.arena_root),
                             ));
                         }
-                        WeaponClass::Rocket
-                        | WeaponClass::BouncingMissile
+                        // 0x101beb98..0x101bf532: only machine guns and rockets name a flash.
+                        WeaponClass::Rocket => {
+                            sim_res
+                                .pending_muzzle_flashes
+                                .push((*position, shooter_rot, 1));
+                        }
+                        WeaponClass::BouncingMissile
                         | WeaponClass::IrMissile
                         | WeaponClass::RadarMissile => {
                             sim_res
                                 .pending_muzzle_flashes
-                                .push((*position, shooter_rot, 1));
+                                .push((*position, shooter_rot, 3));
                         }
                         WeaponClass::Mortar => {
                             sim_res
@@ -9203,7 +9208,7 @@ impl TransientLight {
     fn muzzle(pos: Vec3, rot: Quat, kind: u8) -> Self {
         let intensity = match kind {
             2 => 3_600_000.0,
-            1 => 2_400_000.0,
+            1 | 3 => 2_400_000.0,
             _ => 900_000.0,
         };
         Self {
@@ -9454,7 +9459,9 @@ pub fn spawn_sbx_vfx_system(
             commands.spawn((TransientLight::muzzle(pos, rot, kind), ChildOf(root)));
         }
         let model_name = match kind {
-            2 => "mfcannon.sbx",
+            // On the disc, but no weapon uses it.
+            2 if lost => "mfcannon.sbx",
+            2 | 3 => continue,
             1 => "mfrocket.sbx",
             _ => "mfmachgn.sbx",
         };

@@ -1313,6 +1313,15 @@ pub fn rebuild_shell_ui_system(
                 ShellScreen::MatchResult => {
                     render_match_result_screen(&mut commands, upper_bay, shell, &net, &chrome, 4);
                 }
+                ShellScreen::Standings => render_standings_screen(
+                    &mut commands,
+                    upper_bay,
+                    shell,
+                    &mut art,
+                    vfs.provider.as_ref(),
+                    &mut images,
+                    1.0,
+                ),
                 ShellScreen::Main | ShellScreen::Garage => {}
             }
         }
@@ -1500,7 +1509,7 @@ fn bottom_key_slots(
             ("CHASSIS", ShellAction::Nav(ShellScreen::Chassis)),
             ("EQUIP & DRIVE", ShellAction::GarageEquipAndDrive),
         ],
-        ShellScreen::Open82Extras => [
+        ShellScreen::Open82Extras | ShellScreen::Standings => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
             ("LOST VAULT", ShellAction::Nav(ShellScreen::LostFeatures)),
@@ -1764,6 +1773,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         ShellScreen::Options => "OPTIONS  -  GRAPHICS / AUDIO / KEYS",
         ShellScreen::Credits => "INTERSTATE '82  -  CREDITS",
         ShellScreen::MatchResult => "DEBRIEFING  -  MISSION & MATCH RESULTS",
+        ShellScreen::Standings => "STANDINGS",
     };
     commands.spawn((
         ChildOf(header),
@@ -5975,6 +5985,14 @@ fn render_open82_extras_screen(
     spawn_push_btn(
         commands,
         grid,
+        "Standings",
+        "RANKING",
+        ShellAction::Nav(ShellScreen::Standings),
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
         "Lost Features Vault",
         if shell.lost_features {
             "ENABLED"
@@ -6078,6 +6096,7 @@ fn render_mobile_shell(
         ShellScreen::Options => "OPTIONS",
         ShellScreen::Credits => "CREDITS",
         ShellScreen::MatchResult => "DEBRIEFING",
+        ShellScreen::Standings => "STANDINGS",
     };
     commands.spawn((
         ChildOf(hdr),
@@ -6346,6 +6365,10 @@ fn render_mobile_shell(
         }
         ShellScreen::MatchResult => {
             render_match_result_screen(commands, body, shell, net, chrome, 2)
+        }
+        ShellScreen::Standings => {
+            let scale = ((vp.width - 24.0) / 426.0).min(1.0);
+            render_standings_screen(commands, body, shell, art, vfs, images, scale)
         }
     }
 
@@ -7550,6 +7573,15 @@ fn render_match_result_screen(
                     chrome,
                 );
             }
+            // Manual: "After a multiplayer game there is a Standings button".
+            spawn_push_btn(
+                commands,
+                btns,
+                "Standings",
+                "RANKING",
+                ShellAction::Nav(ShellScreen::Standings),
+                chrome,
+            );
             spawn_push_btn(
                 commands,
                 btns,
@@ -7569,6 +7601,112 @@ fn render_match_result_screen(
                 },
                 TextColor(C_DIM),
             ));
+        }
+    }
+}
+
+/// Places of `smpstsbg.rim` and the two lists on it, from `standingswindow` in `result.ldl`.
+fn render_standings_screen(
+    commands: &mut Commands,
+    parent: Entity,
+    shell: &ShellState,
+    art: &mut ShellArtCache,
+    vfs: &dyn i82_vfs::VfsProvider,
+    images: &mut Assets<Image>,
+    scale: f32,
+) {
+    let px = |v: f32| Val::Px(v * scale);
+    let panel = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(C_CRT_BG),
+            Node {
+                width: px(426.0),
+                height: px(462.0),
+                flex_shrink: 0.0,
+                align_self: AlignSelf::Center,
+                ..default()
+            },
+        ))
+        .id();
+    if let Some(image) = art.ensure("smpstsbg.rim", vfs, images) {
+        commands.spawn((
+            ChildOf(panel),
+            ImageNode {
+                image,
+                image_mode: NodeImageMode::Stretch,
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+        ));
+    }
+    let mut text = |at: [f32; 3], size: f32, color: Color, line: String| {
+        commands.spawn((
+            ChildOf(panel),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(at[0]),
+                top: px(at[1]),
+                width: px(at[2]),
+                height: px(size * 1.4),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            children![(
+                Text::new(line),
+                TextFont {
+                    font_size: FontSize::Px(size * scale),
+                    ..default()
+                },
+                TextLayout::linebreak(LineBreak::NoWrap),
+                TextColor(color),
+            )],
+        ));
+    };
+    text([165.0, 9.0, 200.0], 17.0, C_AMBER, "Standings".into());
+    let me = shell.player_name.trim();
+    let ranked = || shell.standings.iter().enumerate();
+    let lists = [
+        (
+            "The Best".to_string(),
+            35.0,
+            7,
+            ranked().collect::<Vec<_>>(),
+        ),
+        (
+            format!("{me}'s Standings"),
+            225.0,
+            8,
+            ranked().filter(|(_, s)| s.name == me).collect(),
+        ),
+    ];
+    for (title, top, lines, rows) in lists {
+        text([35.0, top, 356.0], 12.0, C_MINT, title);
+        let columns = [(36.0, 33.0), (74.0, 116.0), (196.0, 132.0), (333.0, 58.0)];
+        for ((x, w), head) in columns.into_iter().zip(["Rank", "Name", "Make", "Skill"]) {
+            text([x, top + 21.0, w], 11.0, C_RETAIL_LABEL, head.into());
+        }
+        if rows.is_empty() {
+            let hint = "Finish a match against someone to get in here.";
+            text([74.0, top + 45.0, 300.0], 11.0, C_DIM, hint.into());
+        }
+        for (line, (rank, row)) in rows.into_iter().take(lines).enumerate() {
+            let y = top + 43.0 + 18.0 * line as f32;
+            let color = if row.name == me { C_AMBER } else { C_PHOSPHOR };
+            let cells = [
+                (rank + 1).to_string(),
+                row.name.clone(),
+                row.make.clone(),
+                format!("{:.0}", row.skill),
+            ];
+            for ((x, w), cell) in columns.into_iter().zip(cells) {
+                text([x, y, w], 11.0, color, cell);
+            }
         }
     }
 }

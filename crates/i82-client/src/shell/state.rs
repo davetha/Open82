@@ -30,6 +30,7 @@ pub enum ShellScreen {
     Options,
     Credits,
     MatchResult,
+    Standings,
 }
 
 #[derive(Debug, Clone)]
@@ -752,6 +753,7 @@ pub struct ShellState {
     /// The player's own build from the settings, until the car list has loaded.
     pub saved_custom_vdf: Option<String>,
     pub own_cars: Vec<super::own_cars::OwnCar>,
+    pub standings: Vec<super::standings::Standing>,
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
     pub trip_save_slots: [Option<TripSaveSlot>; 6],
@@ -902,6 +904,7 @@ impl ShellState {
             garage_snapshot: None,
             saved_custom_vdf: None,
             own_cars: Vec::new(),
+            standings: Vec::new(),
             trip_confirm: None,
             discard_confirm: false,
             delete_confirm: None,
@@ -1403,6 +1406,8 @@ pub struct ShellPersistedSettings {
     pub custom_vdf: Option<String>,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub own_cars: Vec<super::own_cars::OwnCar>,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub standings: Vec<super::standings::Standing>,
 }
 
 impl Default for ShellPersistedSettings {
@@ -1444,6 +1449,7 @@ impl Default for ShellPersistedSettings {
             lobby: None,
             custom_vdf: None,
             own_cars: Vec::new(),
+            standings: Vec::new(),
         }
     }
 }
