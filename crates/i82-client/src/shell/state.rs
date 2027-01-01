@@ -9,6 +9,7 @@ use i82_sim::catalog::{ArenaInfo, GarageCatalog};
 use i82_sim::modes::GameMode;
 
 use crate::KeyBindings;
+use crate::pad_map::PadMap;
 use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
 use crate::shell::trip::{TripCar, TripGarage};
 
@@ -683,6 +684,9 @@ pub struct ShellState {
     pub open_dropdown: Option<DropdownId>,
     pub dropdown_page: usize,
     pub rebinding_key: Option<&'static str>,
+    pub pad_map: PadMap,
+    /// The job that waits for a controller button.
+    pub rebinding_pad: Option<u8>,
     pub options_tab: u8,
     pub lost_features: bool,
     pub lost_audio_page: usize,
@@ -816,6 +820,8 @@ impl ShellState {
             open_dropdown: None,
             dropdown_page: 0,
             rebinding_key: None,
+            pad_map: PadMap::default(),
+            rebinding_pad: None,
             options_tab: 0,
             lost_features: false,
             lost_audio_page: 0,
@@ -970,8 +976,7 @@ impl ShellState {
             self.dirty = true;
             return;
         }
-        if self.rebinding_key.is_some() {
-            self.rebinding_key = None;
+        if self.rebinding_key.take().is_some() || self.rebinding_pad.take().is_some() {
             self.dirty = true;
             return;
         }
@@ -1271,6 +1276,8 @@ pub struct ShellPersistedSettings {
     /// Lost Feature: shows each bot's plan next to its name.
     pub bot_thoughts: bool,
     #[serde(deserialize_with = "deserialize_or_default")]
+    pub pad_map: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub bail_out_dive: bool,
     #[serde(deserialize_with = "deserialize_or_one")]
     pub particle_detail: f32,
@@ -1322,6 +1329,7 @@ impl Default for ShellPersistedSettings {
             profanity_vo: false,
             subtitles_enabled: true,
             bot_thoughts: false,
+            pad_map: Vec::new(),
             bail_out_dive: false,
             particle_detail: 1.0,
             vehicle_vdf: None,

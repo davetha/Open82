@@ -3667,6 +3667,17 @@ impl SimSession {
         }
     }
 
+    /// Whether the car behind [`Self::last_car_file`] carries a weapon or special.
+    pub fn last_car_armed(&self) -> bool {
+        let id = self.last_car.0.max(1);
+        self.vehicles
+            .iter()
+            .position(|v| v.id == id)
+            .is_some_and(|i| {
+                !self.vehicle_weapons[i].is_empty() || !self.vehicle_specials[i].is_empty()
+            })
+    }
+
     /// File of the car the player last sat in, or of their parked one.
     pub fn last_car_file(&self) -> &str {
         if self.last_car.0 != 0 {
@@ -6000,6 +6011,15 @@ impl SimSession {
         }
         car.seeker_powered()
             && WeaponSlot::in_tracking_range(self.pedestrian.position, car.position)
+    }
+
+    /// The F3 view looks for a target first and buzzes when there is none (0x100c67f0).
+    pub fn find_target_for_view(&mut self) -> bool {
+        let found = self.ensure_enemy_target();
+        if !found {
+            self.events.push(SimEvent::TargetKey { found });
+        }
+        found
     }
 
     /// F3 explicitly requests an immediate search if the old pointer is invalid.

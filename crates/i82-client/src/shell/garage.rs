@@ -430,6 +430,60 @@ impl GarageEditorState {
             .position(|v| !v.weapons.is_empty() || !v.specials.is_empty())
             .unwrap_or(0);
         self.load_variant(car, default_idx, catalog, include_lost);
+        if self.placements.is_empty() {
+            self.fit_starter_kit(car, catalog, include_lost);
+        }
+    }
+
+    /// The car as a mission hands it out: its own file, with the starter kit if that is bare.
+    pub fn load_as_handed_out(
+        &mut self,
+        car: &VehicleCatalogEntry,
+        catalog: &GarageCatalog,
+        include_lost: bool,
+    ) {
+        let own = car
+            .variants
+            .iter()
+            .position(|v| v.vdf.eq_ignore_ascii_case(&car.vdf))
+            .unwrap_or(0);
+        self.load_variant(car, own, catalog, include_lost);
+        if self.placements.is_empty() {
+            self.fit_starter_kit(car, catalog, include_lost);
+        }
+    }
+
+    /// Every stock car file is unarmed. One that is handed out ready to drive gets the same kit
+    /// the simulation gives a bare car (`build_session_loadout`), as parts you can take off.
+    fn fit_starter_kit(
+        &mut self,
+        car: &VehicleCatalogEntry,
+        catalog: &GarageCatalog,
+        include_lost: bool,
+    ) {
+        let weapons = weapons_with_lost(catalog, include_lost);
+        let spaces = grid_for_vehicle(catalog, car)
+            .map(|g| g.spaces)
+            .unwrap_or_default();
+        for (id, bays) in [
+            ("Light_Machine_Gun", ["frontspace", "roofspace"]),
+            ("Rocket_Launcher", ["roofspace", "frontspace"]),
+            ("IR_Missile_Launcher", ["roofspace", "frontspace"]),
+            ("Oil_Dropper", ["rearspace1", "rearspace2"]),
+            ("gspno2_1", ["intspace1", "intspace2"]),
+            ("gspflar1", ["intspace1", "intspace2"]),
+        ] {
+            let Some(part) = find_weapon(&weapons, id) else {
+                continue;
+            };
+            let _fitted = bays.iter().any(|bay| {
+                spaces
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(bay))
+                    .is_some_and(|s| self.try_auto_place_in_grid(&spaces, s, part, &weapons))
+            });
+        }
+        self.dirty_custom_vdf = false;
     }
 
     pub fn load_variant(
@@ -1750,6 +1804,24 @@ mod tests {
             let text = i82_formats::ascii::decode_i82_text(&vfs.read_bytes(file).unwrap());
             let (name, _) = load(&text).unwrap();
             assert!(!name.contains("did not fit"), "{file}: {name}");
+        }
+
+        // A car picked in the menu is never unarmed, and its text says so.
+        for car in &catalog.vehicles {
+            let mut garage = GarageEditorState::default();
+            garage.load_vehicle(car, &catalog, false);
+            let text = garage.build_vdf_text(car, &catalog.vehicles, &catalog, false);
+            let parsed = i82_formats::ascii::parse_vdf(&text).unwrap();
+            assert!(!garage.dirty_custom_vdf);
+            assert!(
+                !parsed.weapons.is_empty() || !parsed.specials.is_empty(),
+                "{}: unarmed",
+                car.vdf
+            );
+            garage.load_as_handed_out(car, &catalog, false);
+            let parts: Vec<_> = garage.placements.iter().map(|p| &p.part_id).collect();
+            println!("KIT {} {parts:?}", car.vdf);
+            assert!(!parts.is_empty(), "{}: no kit", car.vdf);
         }
 
         let armed = catalog

@@ -18,6 +18,7 @@ use i82_sim::catalog::{build_garage_catalog, scan_arenas, scan_unreferenced_audi
 use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, HudState, LensFlareOverlayState};
 
+use crate::pad_map::{JOBS, PadMap, button_name};
 use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{PartDrop, grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
@@ -222,16 +223,7 @@ fn setup_shell_system(
         {
             net.server_base_url = url.trim().to_string();
         }
-        // Only command-line graphics flags can have changed this before the menu exists, and
-        // they win over the saved choice.
-        if GraphicsPreset::from_config(&render_cfg) == GraphicsPreset::Classic1999 {
-            saved.graphics_preset_enum().apply(&mut render_cfg);
-            render_cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
-            render_cfg.authentic_1999_fog = saved.fog_1999;
-        }
-        render_cfg.long_view |= saved.long_view;
-        render_cfg.car_shine = saved.car_shine;
-        render_cfg.water_reflections = saved.water_reflections;
+        apply_saved_graphics(&saved, &mut render_cfg);
         if let Some(ho) = hud_opts.as_deref_mut() {
             ho.show_helper_banners = saved.show_helper_banners;
         }
@@ -250,6 +242,7 @@ fn setup_shell_system(
         state.profanity_vo = saved.profanity_vo;
         state.subtitles_enabled = saved.subtitles_enabled;
         state.bot_thoughts = saved.bot_thoughts;
+        state.pad_map = PadMap::from_saved(&saved.pad_map);
         state.bail_out_dive = saved.bail_out_dive;
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
         if let Some(lobby) = saved.lobby.clone() {
@@ -265,6 +258,20 @@ fn setup_shell_system(
     let start_open = state.open;
     commands.insert_resource(state);
     spawn_shell_root(&mut commands, start_open, bg_img);
+}
+
+/// Also called before the first arena is built, so `--level` starts with the saved look.
+pub(crate) fn apply_saved_graphics(saved: &ShellPersistedSettings, cfg: &mut I82RenderConfig) {
+    // Only command-line graphics flags can have changed this before the menu exists, and
+    // they win over the saved choice.
+    if GraphicsPreset::from_config(cfg) == GraphicsPreset::Classic1999 {
+        saved.graphics_preset_enum().apply(cfg);
+        cfg.realism = i82_render::RealismOptions::from_bits(saved.realism_bits);
+        cfg.authentic_1999_fog = saved.fog_1999;
+    }
+    cfg.long_view |= saved.long_view;
+    cfg.car_shine = saved.car_shine;
+    cfg.water_reflections = saved.water_reflections;
 }
 
 /// Campaign, car, name and controls. Returns whether a car variant was saved.
@@ -339,7 +346,11 @@ fn restore_or_default_vehicle(
         state
             .garage
             .load_vehicle(car, &catalog.garage, state.lost_features);
-        if has_explicit_variant && saved_var < car.variants.len() {
+        // Loading the default again would take its starter kit off.
+        if has_explicit_variant
+            && saved_var < car.variants.len()
+            && saved_var != state.garage.variant_idx
+        {
             state
                 .garage
                 .load_variant(car, saved_var, &catalog.garage, state.lost_features);
@@ -403,6 +414,7 @@ fn persist_shell_settings(
         profanity_vo: shell.profanity_vo,
         subtitles_enabled: shell.subtitles_enabled,
         bot_thoughts: shell.bot_thoughts,
+        pad_map: shell.pad_map.buttons().to_vec(),
         bail_out_dive: shell.bail_out_dive,
         particle_detail: shell.particle_detail,
         vehicle_vdf: Some(garage.vehicle_vdf.clone()).filter(|v| !v.is_empty()),
@@ -2558,6 +2570,7 @@ fn shell_button_system(
             }
             ShellAction::OptionsSetTab(t) => {
                 shell.options_tab = t;
+                shell.rebinding_pad = None;
                 shell.dirty = true;
             }
             ShellAction::OptionsCyclePreset => {
@@ -2750,6 +2763,35 @@ fn shell_button_system(
             }
             ShellAction::OptionsStartRebind(id) => {
                 shell.rebinding_key = Some(id);
+                shell.dirty = true;
+            }
+            ShellAction::OptionsStartPadRebind(job) => {
+                shell.rebinding_pad = Some(job);
+                shell.dirty = true;
+            }
+            ShellAction::OptionsAssignPad(button) => {
+                // Start cancels, like Escape does for the keys.
+                if let Some(job) = shell.rebinding_pad.take()
+                    && usize::from(button) != crate::pad_map::START
+                {
+                    let other = shell.pad_map.assign(job, button);
+                    let label = |job| JOBS.iter().find(|j| j.0 == job).map(|j| j.1);
+                    let done = format!(
+                        "{} is now on {}",
+                        label(job).unwrap_or("That"),
+                        button_name(button)
+                    );
+                    shell.status_message = Some(match other.and_then(label) {
+                        Some(other) => format!("{done} (swapped with {other})"),
+                        None => done,
+                    });
+                }
+                shell.dirty = true;
+            }
+            ShellAction::OptionsResetPad => {
+                shell.pad_map = PadMap::default();
+                shell.rebinding_pad = None;
+                shell.status_message = Some("Controller buttons are back to normal.".into());
                 shell.dirty = true;
             }
             ShellAction::OptionsResetKeybinds => {
@@ -3172,7 +3214,7 @@ fn shell_net_and_art_poll_system(
                 sh.completed_missions.push(code);
             }
             if let Some(sim) = active_sim.as_deref() {
-                pay = sh.bank_mission(&sim.session, vfs.provider.as_ref());
+                pay = sh.bank_mission(&sim.session, vfs.provider.as_ref(), &catalog);
             }
             sh.last_trip_mission =
                 trip_place_after(sh.last_trip_mission.as_deref(), &sh.active_level);

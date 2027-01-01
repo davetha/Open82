@@ -8589,7 +8589,12 @@ fn wave123_drop_lock() {
         sim.vehicles[1].position = start + Vec3::Z * 300.;
         sim.update_target_lock(FIXED_DT);
         assert_eq!(sim.target_lock.targeted_vehicle_id, None);
-        assert!(!sim.ensure_enemy_target());
+        sim.events.clear();
+        assert!(!sim.find_target_for_view());
+        assert!(matches!(
+            sim.events[..],
+            [crate::SimEvent::TargetKey { found: false }]
+        ));
         sim.vehicles[1].position.z -= 1.;
         assert!(sim.ensure_enemy_target());
         sim.update_target_lock(2.);

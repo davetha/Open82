@@ -7,6 +7,7 @@ use i82_sim::catalog::{LOST_VEHICLES, TRAINING_MISSIONS, TRIP_MISSIONS};
 use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
+use crate::pad_map::{JOBS, button_name};
 use crate::shell::art::ShellArtCache;
 use crate::shell::drag::BayCell;
 use crate::shell::garage::{
@@ -296,6 +297,10 @@ pub enum ShellAction {
     OptionsToggleDebugOverlay,
     OptionsTestPoetry,
     OptionsStartRebind(&'static str),
+    OptionsStartPadRebind(u8),
+    /// The controller button that was pressed while a job waits for one.
+    OptionsAssignPad(u8),
+    OptionsResetPad,
     OptionsResetKeybinds,
     OptionsRetailKeybinds,
     OptionsKeybindPage(i32),
@@ -1655,6 +1660,8 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
     ));
     let hint = if shell.rebinding_key.is_some() {
         "PRESS ANY KEY TO BIND (ESC CANCELS)"
+    } else if shell.rebinding_pad.is_some() {
+        "PRESS A CONTROLLER BUTTON (ESC CANCELS)"
     } else if shell.focused_field.is_some() {
         "TYPING TEXT - ENTER OR ESC"
     } else if shell.has_launched_game && !shell.game_over() {
@@ -5206,6 +5213,7 @@ fn render_options_screen(
         (0u8, "Graphics & v5 Realism"),
         (1, "Audio / HUD / Cheats"),
         (2, "42 Key Bindings"),
+        (3, "Controller"),
     ] {
         spawn_small_btn(
             commands,
@@ -5472,6 +5480,57 @@ fn render_options_screen(
                 "Apply",
                 ShellAction::OptionsApplyCheat,
                 C_AMBER,
+                chrome,
+            );
+        }
+        3 => {
+            let grid = commands
+                .spawn((
+                    ChildOf(body),
+                    Node {
+                        width: Val::Percent(100.0),
+                        display: Display::Grid,
+                        grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
+                        row_gap: Val::Px(4.0),
+                        column_gap: Val::Px(8.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            for (job, label) in JOBS {
+                let val = if shell.rebinding_pad == Some(job) {
+                    "PRESS BUTTON..."
+                } else {
+                    button_name(shell.pad_map.button(job))
+                };
+                spawn_push_btn(
+                    commands,
+                    grid,
+                    label,
+                    val,
+                    ShellAction::OptionsStartPadRebind(job),
+                    chrome,
+                );
+            }
+            commands.spawn((
+                ChildOf(body),
+                Text::new(
+                    "Left stick steers, right stick looks around, Start opens the menu. \
+                     Hold the Scores button for the job after the slash.",
+                ),
+                TextFont {
+                    font_size: FontSize::Px(10.5),
+                    ..default()
+                },
+                TextColor(C_PHOSPHOR),
+            ));
+            let row = commands.spawn((ChildOf(body), Node::default())).id();
+            spawn_small_btn(
+                commands,
+                row,
+                "Reset Controller",
+                ShellAction::OptionsResetPad,
+                C_RED,
                 chrome,
             );
         }

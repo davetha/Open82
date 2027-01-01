@@ -51,7 +51,12 @@ impl ShellState {
 
     /// Keeps the cash and the last car driven. Returns what the mission paid, or `None` when an
     /// earlier mission was only replayed.
-    pub fn bank_mission(&mut self, session: &SimSession, vfs: &dyn VfsProvider) -> Option<i64> {
+    pub fn bank_mission(
+        &mut self,
+        session: &SimSession,
+        vfs: &dyn VfsProvider,
+        catalog: &ShellCatalogRes,
+    ) -> Option<i64> {
         let done = place(&self.active_level)?;
         if self
             .last_trip_mission
@@ -66,10 +71,19 @@ impl ShellState {
         let vdf = session.last_car_file().to_ascii_lowercase();
         // A built car is called "custom_…" and is the one we already hold.
         if let Ok(bytes) = vfs.read_bytes(&vdf) {
-            self.trip_car = Some(TripCar {
-                vdf,
-                text: i82_formats::ascii::decode_i82_text(&bytes).to_string(),
-            });
+            let mut text = i82_formats::ascii::decode_i82_text(&bytes).to_string();
+            let vehicles = self.available_vehicles(catalog);
+            // A bare stock car was driven with the starter kit, which its file does not list.
+            if session.last_car_armed()
+                && i82_formats::ascii::parse_vdf(&text)
+                    .is_ok_and(|v| v.weapons.is_empty() && v.specials.is_empty())
+                && let Some(car) = vehicles.iter().find(|v| v.vdf.eq_ignore_ascii_case(&vdf))
+            {
+                let mut garage = GarageEditorState::default();
+                garage.load_as_handed_out(car, &catalog.garage, self.lost_features);
+                text = garage.build_vdf_text(car, &vehicles, &catalog.garage, self.lost_features);
+            }
+            self.trip_car = Some(TripCar { vdf, text });
         }
         Some(i64::from(self.trip_cash) - i64::from(before))
     }
@@ -91,8 +105,11 @@ impl ShellState {
                 .iter()
                 .position(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
                 .map(|i| {
-                    self.garage
-                        .load_vehicle(&vehicles[i], &catalog.garage, self.lost_features);
+                    self.garage.load_as_handed_out(
+                        &vehicles[i],
+                        &catalog.garage,
+                        self.lost_features,
+                    );
                     (i, vehicles[i].name.clone())
                 })
                 .ok_or_else(|| "no starting car".to_string()),

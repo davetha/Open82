@@ -97,7 +97,7 @@ impl AppState {
             chassis_classes.insert(cdf_low, cls.clone());
             chassis_classes.insert(stem, cls);
         }
-        let mp = MpHub::with_vfs(chassis_classes, vfs.as_ref());
+        let mp = MpHub::with_vfs(chassis_classes, vfs.as_ref(), &vehicles);
         Ok(Self {
             vfs,
             index,

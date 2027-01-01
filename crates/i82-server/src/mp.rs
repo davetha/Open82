@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use i82_formats::ascii::{MapWeaponRestrictions, decode_i82_text, parse_msa};
+use i82_sim::catalog::{
+    VehicleCatalogEntry, default_brakes_tiers, default_engine_tiers, default_suspension_tiers,
+    default_transmission_tiers, scan_weapons,
+};
 use i82_vfs::VfsProvider;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast, watch};
@@ -1437,6 +1441,94 @@ fn all_finite(values: impl IntoIterator<Item = f32>) -> bool {
     values.into_iter().all(f32::is_finite)
 }
 
+/// Sizes and prices from the game files. Without them only the car's own text can be checked.
+#[derive(Debug, Default)]
+struct PartRules {
+    /// By id, file stem and name, in lower case.
+    parts: HashMap<String, PartShape>,
+    /// Cheapest car on each chassis file.
+    cars: HashMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PartShape {
+    width: u32,
+    height: u32,
+    mask: u32,
+    cost: u32,
+}
+
+impl PartRules {
+    fn load(vfs: &dyn VfsProvider, vehicles: &[VehicleCatalogEntry]) -> Self {
+        let mut rules = Self::default();
+        for part in scan_weapons(vfs) {
+            let shape = PartShape {
+                width: part.width,
+                height: part.height,
+                mask: part.mask,
+                cost: part.cost,
+            };
+            for key in [part.id, part.file_stem, part.name] {
+                let key = key.trim().to_ascii_lowercase();
+                rules.parts.entry(key).or_insert(shape);
+            }
+        }
+        for car in vehicles {
+            let chassis = car.chassis.trim().to_ascii_lowercase();
+            let price = rules.cars.entry(chassis).or_insert(car.cost);
+            *price = car.cost.min(*price);
+        }
+        rules
+    }
+
+    /// Refuses parts that lie over each other, and cars worth more than their text claims.
+    fn check(&self, custom_vdf: Option<&str>, room: &RoomState) -> Result<(), String> {
+        let Some(def) = custom_vdf.and_then(|raw| i82_formats::ascii::parse_vdf(raw.trim()).ok())
+        else {
+            return Ok(());
+        };
+        let chassis = def.chassis.trim().to_ascii_lowercase();
+        let mut worth = self.cars.get(&chassis).copied().unwrap_or(0);
+        for (tiers, fitted) in [
+            (default_engine_tiers(), def.engine),
+            (default_transmission_tiers(), def.transmission),
+            (default_suspension_tiers(), def.suspension),
+            (default_brakes_tiers(), def.brakes),
+        ] {
+            worth += tiers.get(fitted as usize).map_or(0, |t| t.cost);
+        }
+        let mut squares = HashSet::new();
+        for part in def.weapons.iter().chain(&def.specials).chain(&def.shields) {
+            let Some(shape) = self.parts.get(&part.name.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            worth = worth.saturating_add(shape.cost);
+            let mount = part.mount.trim().to_ascii_lowercase();
+            for i in 0..(shape.width * shape.height).min(32) {
+                if shape.mask != 0 && (shape.mask >> (31 - i)) & 1 == 0 {
+                    continue;
+                }
+                let x = i64::from(part.x) + i64::from(i % shape.width);
+                let y = i64::from(part.y) + i64::from(i / shape.width);
+                // Only the giant robot really carries its guns on top of each other.
+                if !squares.insert((mount.clone(), x, y)) && chassis != "crobot.cdf" {
+                    return Err(format!(
+                        "You have an illegal vehicle! {} lies over another part",
+                        part.name
+                    ));
+                }
+            }
+        }
+        if room.max_value > 0 && worth > room.max_value {
+            return Err(format!(
+                "You have an illegal vehicle! Vehicle value (${worth}) exceeds room limit (${})",
+                room.max_value
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MpHub {
     next_peer_id: AtomicU32,
@@ -1444,6 +1536,7 @@ pub struct MpHub {
     rooms: RwLock<HashMap<String, RoomState>>,
     map_rules: HashMap<String, MapWeaponRestrictions>,
     chassis_classes: HashMap<String, String>,
+    part_rules: PartRules,
     /// Close signal per live socket, keyed by peer id and raised by `KickPeer`. An entry exists
     /// for exactly as long as that socket's task runs.
     kick_signals: Mutex<HashMap<u32, watch::Sender<bool>>>,
@@ -1455,10 +1548,14 @@ impl MpHub {
     }
 
     pub fn with_chassis_classes(chassis_classes: HashMap<String, String>) -> Arc<Self> {
-        Self::with_maps(chassis_classes, HashMap::new())
+        Self::with_maps(chassis_classes, HashMap::new(), PartRules::default())
     }
 
-    pub fn with_vfs(chassis_classes: HashMap<String, String>, vfs: &dyn VfsProvider) -> Arc<Self> {
+    pub fn with_vfs(
+        chassis_classes: HashMap<String, String>,
+        vfs: &dyn VfsProvider,
+        vehicles: &[VehicleCatalogEntry],
+    ) -> Arc<Self> {
         let maps = vfs
             .list_by_ext("msa")
             .into_iter()
@@ -1468,12 +1565,13 @@ impl MpHub {
                 Some((map_filename(&name), level.world.restrictions))
             })
             .collect();
-        Self::with_maps(chassis_classes, maps)
+        Self::with_maps(chassis_classes, maps, PartRules::load(vfs, vehicles))
     }
 
     fn with_maps(
         chassis_classes: HashMap<String, String>,
         map_rules: HashMap<String, MapWeaponRestrictions>,
+        part_rules: PartRules,
     ) -> Arc<Self> {
         let mut initial = HashMap::new();
         for (id, name, desc, arena, mode) in OFFICIAL_ROOMS {
@@ -1529,8 +1627,14 @@ impl MpHub {
             rooms: RwLock::new(initial),
             map_rules,
             chassis_classes,
+            part_rules,
             kick_signals: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn check_car(&self, custom_vdf: Option<&str>, room: &RoomState) -> Result<(), String> {
+        validate_custom_vdf_for_room_with_classes(custom_vdf, room, Some(&self.chassis_classes))?;
+        self.part_rules.check(custom_vdf, room)
     }
 
     fn refresh_map_rules(&self, room: &mut RoomState) {
@@ -1553,14 +1657,7 @@ impl MpHub {
             let invalid: Vec<_> = room
                 .peers
                 .values()
-                .filter(|peer| {
-                    validate_custom_vdf_for_room_with_classes(
-                        peer.custom_vdf.as_deref(),
-                        room,
-                        Some(&self.chassis_classes),
-                    )
-                    .is_err()
-                })
+                .filter(|peer| self.check_car(peer.custom_vdf.as_deref(), room).is_err())
                 .map(|peer| peer.peer_id)
                 .collect();
             for id in invalid {
@@ -2084,11 +2181,7 @@ impl MpHub {
                                         r.max_players
                                     ))
                                 } else if let Err(reason) =
-                                    validate_custom_vdf_for_room_with_classes(
-                                        custom_vdf.as_deref(),
-                                        r,
-                                        Some(&self.chassis_classes),
-                                    )
+                                    self.check_car(custom_vdf.as_deref(), r)
                                 {
                                     Err(reason)
                                 } else {
@@ -2269,11 +2362,7 @@ impl MpHub {
                                         let sanitized_vdf = custom_vdf
                                             .filter(|v| !v.trim().is_empty());
                                         if let Err(reason) =
-                                            validate_custom_vdf_for_room_with_classes(
-                                                sanitized_vdf.as_deref(),
-                                                r,
-                                                Some(&self.chassis_classes),
-                                            )
+                                            self.check_car(sanitized_vdf.as_deref(), r)
                                         {
                                             Some(reason)
                                         } else if let Some(peer) = r.peers.get_mut(&peer_id) {
@@ -4228,10 +4317,55 @@ Vehicle_Data {
     }
 
     #[tokio::test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    async fn wave260_part_rules_take_every_shipped_car_and_no_stacked_guns() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+        let vfs = i82_vfs::LocalDirProvider::open(dir).expect("the game files");
+        let vehicles = i82_sim::catalog::scan_vehicles(&vfs, Some(dir.as_ref()));
+        let hub = MpHub::with_vfs(HashMap::new(), &vfs, &vehicles);
+        let mut rooms = hub.rooms.write().await;
+        let room = rooms.get_mut("official-circle-trout").unwrap();
+        let mut shipped: Vec<_> = vehicles
+            .iter()
+            .flat_map(|v| {
+                v.variants
+                    .iter()
+                    .map(|x| x.vdf.clone())
+                    .chain([v.vdf.clone()])
+            })
+            .collect();
+        shipped.sort();
+        shipped.dedup();
+        assert!(shipped.len() > 60, "{}", shipped.len());
+        let mut refused = Vec::new();
+        for file in &shipped {
+            let text = decode_i82_text(&vfs.read_bytes(file).unwrap()).to_string();
+            if let Err(e) = hub.part_rules.check(Some(&text), room) {
+                refused.push(format!("{file}: {e}"));
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+
+        let car = |x: u32| {
+            format!(
+                "Vehicle_Object\nVehicle_Data {{\n Cost = 1.00\n Chassis = colightn.cdf\n Weapons {{\n  \
+                 Top {{\n   Name = Rocket_Launcher\n   X = 0\n   Y = 0\n  }}\n  \
+                 Top {{\n   Name = Rocket_Launcher\n   X = {x}\n   Y = 0\n  }}\n }}\n}}"
+            )
+        };
+        let stacked = hub.part_rules.check(Some(&car(1)), room).unwrap_err();
+        assert!(stacked.contains("lies over"), "{stacked}");
+        assert_eq!(hub.part_rules.check(Some(&car(8)), room), Ok(()));
+        room.max_value = 15_000;
+        let pricey = hub.part_rules.check(Some(&car(8)), room).unwrap_err();
+        assert!(pricey.contains("exceeds room limit"), "{pricey}");
+    }
+
+    #[tokio::test]
     async fn wave53_retail_map_rules_and_custom_vdf_classes() {
         let vfs = i82_vfs::MemoryOverlayProvider::new();
         vfs.insert("M10.MSA", b"World_Data {\nNo_Armor\nNo_Shields\nNo_Specials\nNo_Droppers\nNo_Mortars\nNo_Bumpers\nNo_Energy_Weapons\nNo_Liquid_Throwers: 1\n}".to_vec());
-        let hub = MpHub::with_vfs(HashMap::new(), &vfs);
+        let hub = MpHub::with_vfs(HashMap::new(), &vfs, &[]);
         let rooms = hub.rooms.read().await;
         let room = &rooms["official-circle-trout"];
         assert_eq!(room.restrict_flags.len(), 8);
@@ -4265,7 +4399,7 @@ Vehicle_Data {
             "m10.msa",
             b"World_Data {\nNo_Mortars\nNo_Shields\n}".to_vec(),
         );
-        let hub = MpHub::with_vfs(HashMap::new(), &vfs);
+        let hub = MpHub::with_vfs(HashMap::new(), &vfs, &[]);
         let req = serde_json::from_str(r#"{"name":"wave53","arena":"M10.msa","mode":"killfest","restrict_flags":["NO_SHIELDS","no_slug"]}"#).unwrap();
         let created = hub.create_room(req).await.unwrap();
         assert_eq!(

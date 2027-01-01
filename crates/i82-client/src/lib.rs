@@ -119,6 +119,7 @@ mod gamepad;
 pub mod ground_strips;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_dialog;
+pub mod pad_map;
 pub mod preload;
 pub mod puffs;
 pub mod scene;
@@ -144,6 +145,10 @@ use bevy::camera::CameraMainTextureUsages;
 use bevy::camera::CameraProjection;
 use bevy::camera::primitives::Frustum;
 use bevy::camera::{CameraOutputMode, Hdr, Viewport};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::core_pipeline::prepass::{
+    DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass,
+};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::light::EnvironmentMapLight;
@@ -3568,6 +3573,11 @@ pub fn setup_initial_scene(
     audio_bank: Option<ResMut<I82AudioBank>>,
 ) {
     *render_cfg = launch.0.render_config.clone();
+    if let Some(saved) =
+        crate::shell::state::ShellPersistedSettings::load(launch.0.resolved_game_dir.as_ref())
+    {
+        crate::shell::apply_saved_graphics(&saved, &mut render_cfg);
+    }
     let vfx = VfxAssets::create(
         vfs.provider.as_ref(),
         &mut meshes,
@@ -4416,7 +4426,7 @@ pub fn step_simulation_system(
     } else if keys.just_pressed(kb.view_chase) {
         sim_res.cam_mode = CameraMode::Chase;
     } else if keys.just_pressed(kb.view_target) {
-        if sim_res.session.ensure_enemy_target() {
+        if sim_res.session.find_target_for_view() {
             sim_res.cam_mode = CameraMode::Target;
         }
     } else if keys.just_pressed(kb.view_cinematic) {
@@ -4452,6 +4462,8 @@ pub fn step_simulation_system(
         || act("scoreboard")
     {
         sim_res.show_scoreboard = !sim_res.show_scoreboard;
+        // Map and scores are one setting in the original (0x1005f767), so one replaces the other.
+        sim_res.show_wireframe_map = false;
     }
     if keys.just_pressed(kb.respawn) || act("respawn") {
         let carrying_obj = sim_res.session.player_vehicle_index().is_some_and(|pidx| {
@@ -4557,6 +4569,7 @@ pub fn step_simulation_system(
     }
     if keys.just_pressed(kb.map) || act("map") {
         sim_res.show_wireframe_map = !sim_res.show_wireframe_map;
+        sim_res.show_scoreboard = false;
     }
     if keys.just_pressed(kb.mute_audio)
         && let Some(bank) = audio_bank.as_deref_mut()
@@ -12917,6 +12930,18 @@ fn sync_enhanced_camera_fx_system(
                     ContactShadows,
                     MotionBlur,
                 )>();
+                // The effects bring these along, and Bevy leaves them behind.
+                if !use_hw_rt && render_cfg.realism.bits() == 0 {
+                    commands
+                        .entity(cam_ent)
+                        .remove::<(
+                            DepthPrepass,
+                            NormalPrepass,
+                            MotionVectorPrepass,
+                            DeferredPrepass,
+                        )>()
+                        .insert(Msaa::default());
+                }
             }
         }
     }
@@ -13356,6 +13381,7 @@ mod wasm_entry {
         std::sync::atomic::AtomicBool::new(false);
     /// The pad button that was pressed in a menu, plus one.
     static WASM_MENU_PAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static PAD_MAP: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static WASM_ESCAPE_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     static WASM_TOUCH_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -13482,7 +13508,13 @@ mod wasm_entry {
         WASM_OPEN_MENU_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Standard gamepad buttons: 0 = A, 12 to 15 = D-pad up, down, left, right.
+    /// The real button for each job of `pad_map::JOBS`.
+    #[wasm_bindgen]
+    pub fn pad_map() -> Vec<u8> {
+        PAD_MAP.lock().expect("pad map").clone()
+    }
+
+    /// Any button pressed while a menu is open, numbered as in the standard gamepad.
     #[wasm_bindgen]
     pub fn menu_pad(button: u32) {
         WASM_MENU_PAD.store(button + 1, std::sync::atomic::Ordering::Relaxed);
@@ -13516,6 +13548,7 @@ mod wasm_entry {
         vfs: Res<ActiveVfs>,
         mut sim: Option<ResMut<ActiveSim>>,
         mut pad_menu: ResMut<super::shell::ui::PadMenu>,
+        mut shell_actions: ResMut<super::shell::ui::PendingShellActions>,
     ) {
         if let Some(sh) = shell.as_deref_mut() {
             let on_foot = sim
@@ -13552,7 +13585,13 @@ mod wasm_entry {
                 sh.escape_or_skip(sim.as_deref_mut());
             }
             match WASM_MENU_PAD.swap(0, std::sync::atomic::Ordering::Relaxed) {
+                0 => {}
+                n if sh.rebinding_pad.is_some() => {
+                    let assign = super::shell::ui::ShellAction::OptionsAssignPad(n as u8 - 1);
+                    shell_actions.actions.push(assign);
+                }
                 1 => pad_menu.press = true,
+                2 => sh.handle_escape(),
                 13 => pad_menu.step = Some(Vec2::NEG_Y),
                 14 => pad_menu.step = Some(Vec2::Y),
                 15 => pad_menu.step = Some(Vec2::NEG_X),
@@ -13591,6 +13630,10 @@ mod wasm_entry {
                 sh.dirty = true;
             }
             WASM_SHELL_MENU_OPEN.store(sh.open, std::sync::atomic::Ordering::Relaxed);
+            let mut map = PAD_MAP.lock().expect("pad map");
+            if map[..] != sh.pad_map.buttons()[..] {
+                *map = sh.pad_map.buttons().to_vec();
+            }
         }
     }
 
