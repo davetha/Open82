@@ -5154,6 +5154,20 @@ fn render_lost_features_screen(
         ShellAction::LostToggleThoughts,
         chrome,
     );
+    if !catalog.garage.lost_texts.is_empty() {
+        commands.spawn((
+            ChildOf(parent),
+            Text::new(format!(
+                "OBJECTIVES NOBODY WAS EVER GIVEN\n{}",
+                catalog.garage.lost_texts.join("\n")
+            )),
+            TextFont {
+                font_size: FontSize::Px(10.5),
+                ..default()
+            },
+            TextColor(C_PHOSPHOR),
+        ));
+    }
     let split = commands
         .spawn((
             ChildOf(parent),

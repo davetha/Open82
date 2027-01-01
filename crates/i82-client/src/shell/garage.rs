@@ -2044,6 +2044,7 @@ mod tests {
             poetry_clips: vec![],
             credits_lines: vec![],
             lost_audio_clips: vec![],
+            lost_texts: vec![],
         };
         let vdf_text = g.build_vdf_text(&car, std::slice::from_ref(&car), &catalog, false);
         let parsed = parse_vdf(&vdf_text).expect("valid retail VDF");

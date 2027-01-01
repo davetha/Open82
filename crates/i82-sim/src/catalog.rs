@@ -124,6 +124,9 @@ pub struct GarageCatalog {
     pub credits_lines: Vec<String>,
     #[serde(default)]
     pub lost_audio_clips: Vec<String>,
+    /// Objectives in the mission files that no script ever shows.
+    #[serde(default)]
+    pub lost_texts: Vec<String>,
 }
 
 /// The other lines of `Poetry_Data` in `master.vol`: thanks, and no time for poems.
@@ -882,6 +885,7 @@ pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> G
         poetry_clips: scan_poetry_clips(game_dir, vfs),
         credits_lines: scan_credits_lines(game_dir, vfs),
         lost_audio_clips: scan_unreferenced_audio_clips(vfs),
+        lost_texts: unused_objectives(vfs),
     }
 }
 
@@ -892,10 +896,29 @@ const UNUSED_CLIPS: &str = "an001x05 an004x16 an005v06 an005x01 an006v11 an006v1
     an021x14 an022v12 an023x06 an023x11 an025x06 an102x05 an103x02 an103x05 an103x10 an114v18 \
     an114x06 an114x13 an116x01 an116x03 an116x06 an123v16 an123v17 an123v18 an123x04 an124x04 \
     an218v23 an218v24 an218v25 bchaincl bpowline bwolvesh carroll envdrop1 ep006v00 ep006x01 \
-    ep013x00 ep014x00 gngrov04 gnskyv09 gnskyv11 gnskyx24 gntauv31 gntauv34 gntauv49 gntauv63 \
+    ep013x00 ep014x00 gncopv04 gncopv05 gngrov04 gnskyv09 gnskyv11 gnskyx24 gntauv31 gntauv34 gntauv49 gntauv63 \
     gntaux34 gntaux50 gntaux51 gntaux57 gntaux59 gntaux63 gntaux69 gntaux88 sirenoff sirenon \
     tmudimpa tsanimpa twatimpa wfiredrp wind wlarfirb wmcan \
     a49under avegtraf blavapit brivlarg brockamb btoxicws wgrdfire";
+
+/// Objective rows that the script of their mission never brings up, one-based.
+const UNUSED_OBJECTIVES: [(&str, usize); 4] = [("t01", 2), ("t01", 3), ("t06", 2), ("t16", 4)];
+
+pub fn unused_objectives(vfs: &dyn VfsProvider) -> Vec<String> {
+    let text = |(level, row): (&str, usize)| {
+        let bytes = vfs.read_bytes(&format!("{level}.obx")).ok()?;
+        let all = i82_formats::ascii::decode_i82_text(&bytes);
+        // The goal, and sometimes what is said when it is missed.
+        let lines: Vec<String> = (all.split("Objective:").nth(row)?)
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        Some(format!("{}: {}", level.to_uppercase(), lines.join(" / ")))
+    };
+    UNUSED_OBJECTIVES.into_iter().filter_map(text).collect()
+}
 
 /// The Lost Vault's audio list, with the sounds nobody ever heard first.
 pub fn scan_unreferenced_audio_clips(vfs: &dyn VfsProvider) -> Vec<String> {

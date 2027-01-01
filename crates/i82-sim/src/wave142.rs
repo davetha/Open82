@@ -591,3 +591,16 @@ fn wave286_a_player_alone_holds_no_potato() {
     let potato = sim.mode_runtime.potato.as_ref().unwrap();
     assert_eq!(potato.carrier_vehicle_id, None);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave287_objectives_nobody_was_given() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+    if !dir.is_dir() {
+        return;
+    }
+    let texts = crate::catalog::unused_objectives(&i82_vfs::LocalDirProvider::open(&dir).unwrap());
+    let levels: Vec<&str> = texts.iter().map(|t| &t[..5]).collect();
+    assert_eq!(levels, ["T01: ", "T01: ", "T06: ", "T16: "]);
+    assert!(texts.iter().all(|t| t.len() > 20));
+}
