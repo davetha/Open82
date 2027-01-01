@@ -2457,6 +2457,24 @@ pub struct ParticleVfx {
 #[derive(Component)]
 pub struct RainStreak;
 
+/// The bonnet view keeps clear of the ground. On a car's roof the bonnet is lower than that
+/// height, and a lifted eye would sit inside the floor pan.
+fn hood_eye(world: &i82_sim::world::SimWorld, rot: Quat, eye: Vec3) -> Vec3 {
+    let clear = if (rot * Vec3::Y).y > 0.0 { 0.9 } else { 0.15 };
+    eye.with_y(eye.y.max(world.sample_ground(eye).height + clear))
+}
+
+/// Bursts of rain, snow or acid spray per second.
+const VFX_BURSTS: f64 = 30.0;
+
+/// The bursts due since the last frame, so that a fast screen gets no denser rain.
+fn vfx_bursts(done: &mut u64, now: f64) -> std::ops::Range<u64> {
+    let end = (now.max(0.0) * VFX_BURSTS) as u64;
+    let start = (*done).clamp(end.saturating_sub(3), end);
+    *done = end;
+    start..end
+}
+
 /// Marker for spinning billboard particles (e.g. ejected brass shell casings, R10).
 #[derive(Component)]
 pub struct SpinningParticle {
@@ -4155,11 +4173,7 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
         if mode == CameraMode::Interior {
             (raw_pos, target)
         } else if mode == CameraMode::Hood {
-            let min_y = sim.world.sample_ground(raw_pos).height + 0.9;
-            (
-                Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
-                target,
-            )
+            (hood_eye(&sim.world, rot, raw_pos), target)
         } else {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
@@ -4234,11 +4248,7 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
             return (raw_pos, target);
         }
         if mode == CameraMode::Hood {
-            let min_y = sim.world.sample_ground(raw_pos).height + 0.9;
-            return (
-                Vec3::new(raw_pos.x, raw_pos.y.max(min_y), raw_pos.z),
-                target,
-            );
+            return (hood_eye(&sim.world, v.rotation, raw_pos), target);
         }
         let pivot = v.position + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
         let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
@@ -10953,13 +10963,22 @@ pub fn sync_vehicle_paint_damage_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_vfx_and_extras_system(
     mut commands: Commands,
-    (time, active_sim, vfx, mut hud_state, mut target_overlay, mut hulk_burn_state): (
+    (
+        time,
+        active_sim,
+        vfx,
+        mut hud_state,
+        mut target_overlay,
+        mut hulk_burn_state,
+        mut bursts_done,
+    ): (
         Res<Time>,
         Option<ResMut<ActiveSim>>,
         Option<Res<VfxAssets>>,
         Option<ResMut<HudState>>,
         Option<ResMut<i82_ui::RetailTargetOverlay>>,
         Local<std::collections::HashMap<u32, (f32, f32)>>,
+        Local<u64>,
     ),
     cam_q: Query<
         (&Camera, &GlobalTransform),
@@ -11272,10 +11291,12 @@ pub fn step_vfx_and_extras_system(
         }
     }
 
-    let tick_phase = (time.elapsed_secs() * 24.0) as u32;
+    let bursts = vfx_bursts(&mut bursts_done, time.elapsed_secs_f64());
     if let Some(vfx_a) = vfx
-        && tick_phase.is_multiple_of(2)
+        && !bursts.is_empty()
     {
+        let burst = bursts.start as u32;
+        let since = bursts.clone().count() as f32 / VFX_BURSTS as f32;
         // Missile, mortar, rocket and karpoon trails are in `puffs`.
         for p in &sim.projectiles {
             if p.class == WeaponClass::AcidThrower {
@@ -11306,8 +11327,8 @@ pub fn step_vfx_and_extras_system(
             let is_snow = sim.world.weather == i82_formats::ascii::WeatherKind::Snowing;
             let focus = sim.player_position();
             let count = if is_snow { 5 } else { 8 };
-            for k in 0..count {
-                let seed = time.elapsed_secs() * 19.3 + k as f32 * 7.13;
+            for (batch, k) in bursts.flat_map(|batch| (0..count).map(move |k| (batch, k))) {
+                let seed = (batch as f64 / VFX_BURSTS * 19.3) as f32 + k as f32 * 7.13;
                 let rx = (seed * 3.7).sin() * 28.0;
                 let rz = (seed * 5.3).cos() * 28.0;
                 let ry = 14.0 + (seed * 2.1).sin().abs() * 12.0;
@@ -11415,7 +11436,7 @@ pub fn step_vfx_and_extras_system(
 
         for (idx, (wake_pos, veh_vel)) in pending_wakes.into_iter().enumerate() {
             // Retail DLL 0x100cb610 / 0x1019cd34: spawn per-wheel water wakes & spray on the water plane.
-            let mat = if (idx as u32 + tick_phase).is_multiple_of(2) {
+            let mat = if (idx as u32 + burst).is_multiple_of(2) {
                 vfx_a.water_spray_mat.clone()
             } else {
                 vfx_a.water_wake_mat.clone()
@@ -11440,7 +11461,7 @@ pub fn step_vfx_and_extras_system(
             if v.mission_hidden {
                 continue;
             }
-            if tick_phase.is_multiple_of(4)
+            if burst.is_multiple_of(2)
                 && let Some(track) = sim_res.skid_tracks.get(&v.id)
                 && let Some(sample) = track.samples.last()
             {
@@ -11470,12 +11491,12 @@ pub fn step_vfx_and_extras_system(
                 // every 0.3 s for up to 20 s (1..4 puffs per burst depending on detail), each
                 // spawning its own rising black pfx_smk2.tga smoke column at half-life.
                 let entry = hulk_burn_state.entry(v.id).or_insert((0.0, 0.3));
-                entry.0 += dt;
-                entry.1 += dt;
+                entry.0 += since;
+                entry.1 += since;
                 if entry.0 <= 20.0 && entry.1 >= 0.3 {
                     entry.1 -= 0.3;
                     let at = Transform::from_translation(v.position).with_rotation(v.rotation);
-                    let seed = v.id.wrapping_mul(7919) ^ tick_phase.wrapping_mul(131);
+                    let seed = v.id.wrapping_mul(7919) ^ burst.wrapping_mul(131);
                     wrecks::wreck_fire(&mut commands, sim, &at, cam_pos, seed);
                 }
             } else {
@@ -11485,7 +11506,7 @@ pub fn step_vfx_and_extras_system(
             if !v.destroyed
                 && v.threats.fire_timer <= 0.0
                 && let Some(gray_u8) = v.damage_smoke_gray(sim.world.particle_detail)
-                && tick_phase.is_multiple_of(6)
+                && burst.is_multiple_of(3)
             {
                 // Retail DLL 0x10057219 / 0x10061980..0x10061a66 (R8): living damaged cars with
                 // 0 < condition < 0.5 emit pfx_smk2.tga at ~0.2 s intervals from front headlight
@@ -11509,7 +11530,7 @@ pub fn step_vfx_and_extras_system(
             } else if sim.world.particle_detail > 0.01
                 && v.in_water
                 && v.velocity.length_squared() > 4.0
-                && tick_phase.is_multiple_of(3)
+                && burst.is_multiple_of(3)
             {
                 // Retail DLL 0x100cb610 / 0x1018da5b..0x1018db70: spawn water spray/wakes and
                 // droplets (tfx_watr.tga, tfx_spry.tga, wfx_wake.tga, pfx_drop.tga) at the water
@@ -11517,7 +11538,7 @@ pub fn step_vfx_and_extras_system(
                 let water_y = sim.world.water_level.max(v.position.y + 0.1) + 0.15;
                 let rear = v.position - v.forward() * (v.spec.half_length * 0.7);
                 let wake_pos = Vec3::new(rear.x, water_y, rear.z);
-                let mat = match (tick_phase / 3) % 3 {
+                let mat = match (burst / 3) % 3 {
                     0 => vfx_a.water_spray_mat.clone(),
                     1 => vfx_a.water_spry_mat.clone(),
                     _ => vfx_a.water_wake_mat.clone(),
@@ -11536,9 +11557,9 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(wake_pos).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
-                if v.velocity.length_squared() > 16.0 && tick_phase.is_multiple_of(6) {
+                if v.velocity.length_squared() > 16.0 && burst.is_multiple_of(3) {
                     let side = v.right()
-                        * if (tick_phase / 6).is_multiple_of(2) {
+                        * if (burst / 3).is_multiple_of(2) {
                             1.1
                         } else {
                             -1.1
@@ -11559,7 +11580,7 @@ pub fn step_vfx_and_extras_system(
                         ChildOf(sim_res.arena_root),
                     ));
                 }
-            } else if v.grounded && v.speed_mps > 12.0 && tick_phase.is_multiple_of(6) {
+            } else if v.grounded && v.speed_mps > 12.0 && burst.is_multiple_of(3) {
                 // Wave 43A + 89B (DLL 0x1018da5b..0x1018db00): retail surface-specific wheel roost
                 // (tfx_dirt, tfx_ldrt, tfx_gras + pfx_leaf, tfx_snow, pfx_acid, pfx_dust).
                 let ground = sim.world.sample_ground(v.position);
@@ -11599,9 +11620,9 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(rear).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
-                if roost_kind == SurfaceRoostKind::Grass && tick_phase.is_multiple_of(12) {
+                if roost_kind == SurfaceRoostKind::Grass && burst.is_multiple_of(6) {
                     let jitter = v.right()
-                        * if (tick_phase / 12).is_multiple_of(2) {
+                        * if (burst / 6).is_multiple_of(2) {
                             0.85
                         } else {
                             -0.85
@@ -17747,6 +17768,18 @@ mod tests {
             assert!(vp.physical_position.x >= (w * 60) / 100);
             assert!(vp.physical_position.x + vp.physical_size.x < w);
             assert!(vp.physical_position.y + vp.physical_size.y < h);
+        }
+    }
+
+    #[test]
+    fn wave295_rain_does_not_depend_on_the_picture_rate() {
+        for fps in [30., 60., 144., 240.] {
+            let frames = (fps * 10.) as u32;
+            let mut done = 0;
+            let made: usize = (1..=frames)
+                .map(|n| vfx_bursts(&mut done, f64::from(n) / fps).count())
+                .sum();
+            assert!((299..=301).contains(&made), "{fps}: {made}");
         }
     }
 

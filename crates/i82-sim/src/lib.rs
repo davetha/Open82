@@ -4225,6 +4225,15 @@ impl SimSession {
         if !self.vehicles[idx].is_active() || !self.vehicles[idx].occupied {
             return false;
         }
+        // A borrowed craft sinks to walking height by itself once nobody makes it climb.
+        let car = &self.vehicles[idx];
+        if !forced
+            && car.spec.locomotion == ChassisLocomotion::HoverAircraft
+            && car.position.y - self.world.sample_ground(car.position).height > 6.
+        {
+            self.push_feed("Too high to get out - let it sink first".to_string());
+            return false;
+        }
         let Some(mut ped) = self
             .pedestrian
             .dismount(&self.vehicles[idx], &self.world, forced)
@@ -13439,6 +13448,44 @@ mod tests {
         for _ in 0..ticks {
             step_vehicle(v, input, world, FIXED_DT);
             assert!(v.position.is_finite() && v.velocity.is_finite() && v.rotation.is_finite());
+        }
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave295_nobody_steps_out_of_a_craft_high_up() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        for file in ["ufogen01.vdf", "helgen01.vdf"] {
+            let Some(mut sim) = wave49_test_strip() else {
+                return;
+            };
+            let vfs = LocalDirProvider::open(&dir).unwrap();
+            let (spec, _, _, _) = load_vehicle_spec_and_loadout(file, &vfs, &sim.catalog, false);
+            sim.cheat_freeze_ai = true;
+            sim.vehicles.truncate(1);
+            sim.vehicle_weapons.truncate(1);
+            sim.vehicles[0].spec = spec;
+            sim.vehicles[0].reset_at(Vec3::new(2064., 10., 1520.), Quat::IDENTITY);
+            let run = |sim: &mut SimSession, cmd: &PlayerCommand, ticks: usize| {
+                for _ in 0..ticks {
+                    sim.step(FIXED_DT, cmd);
+                }
+            };
+            let out = PlayerCommand {
+                toggle_exit_enter: true,
+                ..Default::default()
+            };
+            let mut climb = PlayerCommand::default();
+            climb.vehicle.handbrake = true;
+            run(&mut sim, &climb, 240);
+            run(&mut sim, &out, 1);
+            assert_ne!(sim.player_control, ControlMode::OnFoot, "{file} high up");
+            run(&mut sim, &PlayerCommand::default(), 800);
+            sim.vehicles[0].velocity = Vec3::Z * 9.;
+            run(&mut sim, &out, 1);
+            assert_eq!(sim.player_control, ControlMode::OnFoot, "{file} low");
+            run(&mut sim, &PlayerCommand::default(), 320);
+            assert!(sim.pedestrian.health > 0., "{file}");
         }
     }
 

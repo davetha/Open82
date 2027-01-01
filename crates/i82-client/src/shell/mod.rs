@@ -1227,9 +1227,7 @@ fn shell_button_system(
             ShellAction::OptionsRetailKeybinds => Some(true),
             _ => None,
         };
-        if let Some(retail) = all_keys
-            && keys_ok != all_keys
-        {
+        if all_keys.is_some() && keys_ok != all_keys {
             // The button itself asks: a message bar would push it from under the pointer.
             shell.keys_confirm = all_keys;
             shell.dirty = true;
@@ -2729,10 +2727,9 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::LostLaunchVehicle(vdf) => {
-                shell.lost_features = true;
-                if let Some(bank) = audio_bank.as_deref_mut() {
-                    bank.lost_features_audio = true;
-                }
+                // Borrowed for this drive only: the switch and the garage stay as they are.
+                let switch = std::mem::replace(&mut shell.lost_features, true);
+                let (picked, own) = (shell.ia_vehicle_idx, shell.garage.clone());
                 let vehicles = shell.available_vehicles(&catalog);
                 if let Some((i, car)) = vehicles
                     .iter()
@@ -2745,6 +2742,11 @@ fn shell_button_system(
                         .load_vehicle(car, &catalog.garage, shell.lost_features);
                 }
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                if !switch {
+                    shell.lost_features = false;
+                    shell.ia_vehicle_idx = picked;
+                    shell.garage = own;
+                }
                 queue_arena_launch(
                     shell,
                     &mut pending,
@@ -2757,10 +2759,9 @@ fn shell_button_system(
                 );
             }
             ShellAction::LostLaunchOrphanVault => {
-                shell.lost_features = true;
-                if let Some(bank) = audio_bank.as_deref_mut() {
-                    bank.lost_features_audio = true;
-                }
+                // Borrowed for this drive only: the switch and the garage stay as they are.
+                let switch = std::mem::replace(&mut shell.lost_features, true);
+                let (picked, own) = (shell.ia_vehicle_idx, shell.garage.clone());
                 let vehicles = shell.available_vehicles(&catalog);
                 if let Some((i, car)) = vehicles
                     .iter()
@@ -2773,6 +2774,11 @@ fn shell_button_system(
                         .load_vehicle(car, &catalog.garage, shell.lost_features);
                 }
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                if !switch {
+                    shell.lost_features = false;
+                    shell.ia_vehicle_idx = picked;
+                    shell.garage = own;
+                }
                 queue_arena_launch(
                     shell,
                     &mut pending,

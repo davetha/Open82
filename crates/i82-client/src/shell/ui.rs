@@ -1433,6 +1433,27 @@ fn bottom_key_slots(
     net: &ShellNetClient,
     mobile: bool,
 ) -> [(&'static str, ShellAction); 4] {
+    let mut keys = page_key_slots(shell, net, mobile);
+    // A solo drive would throw a waiting player out of the room.
+    if net.ws_connected && !shell.has_launched_game {
+        for key in &mut keys {
+            if matches!(key.1, ShellAction::ResumeOrQuickDrive) {
+                *key = if shell.screen == ShellScreen::Chassis {
+                    ("BACK TO ROOM", ShellAction::GarageEquipAndDrive)
+                } else {
+                    ("BACK TO ROOM", ShellAction::Nav(ShellScreen::Multiplayer))
+                };
+            }
+        }
+    }
+    keys
+}
+
+fn page_key_slots(
+    shell: &ShellState,
+    net: &ShellNetClient,
+    mobile: bool,
+) -> [(&'static str, ShellAction); 4] {
     if shell.trip_garage.is_some() {
         let other = if shell.screen == ShellScreen::Repaint {
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage))
