@@ -1500,6 +1500,12 @@ pub fn format_gear_glyph(gear: i8) -> &'static str {
 /// Retail's 90 degree view across a 4:3 screen, as half the height at unit distance.
 pub const RETAIL_TAN_HALF_FOV: f32 = 0.75;
 
+/// How much wider the dashboard view gets. It is made for a 4:3 picture, and an upright phone
+/// must still see its ends.
+pub fn cockpit_widening(aspect: f32) -> f32 {
+    (4.0 / 3.0 / aspect.max(0.4)).max(1.0)
+}
+
 /// Target box in HUD px: 1.2r x 0.8r (`0x10153c40..0x10153ed8`).
 fn target_box_px(overlay: Option<&RetailTargetOverlay>) -> Vec2 {
     let r = overlay
@@ -4680,6 +4686,7 @@ fn update_driving_hud_images_and_radar(
         (&MapBlipNode, &mut Node, &mut BackgroundColor),
         (Without<RadarBlipNode>, Without<HudImageRole>),
     >,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
     let Some(state) = state else {
         return;
@@ -4834,10 +4841,13 @@ fn update_driving_hud_images_and_radar(
                 let in_cockpit = state.cam_mode == CameraMode::Interior
                     && snap.control_mode != ControlMode::OnFoot;
                 let look = i82_sim::vehicle::COCKPIT_LOOK;
+                let wide = windows
+                    .single()
+                    .map_or(1.0, |w| cockpit_widening(w.width() / w.height().max(1.0)));
                 set_top(
                     &mut node,
                     Val::Percent(if in_cockpit {
-                        50.0 * look.y / look.z / RETAIL_TAN_HALF_FOV
+                        50.0 * look.y / look.z / RETAIL_TAN_HALF_FOV / wide
                     } else {
                         0.0
                     }),

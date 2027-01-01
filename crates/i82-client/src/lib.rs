@@ -11746,6 +11746,10 @@ pub fn camera_controller_system(
         let target_near = if in_interior { 0.05_f32 } else { 0.2_f32 };
         let mut target_fov =
             resolve_camera_fov_rad_for_aspect(mission_fov_degrees, persp.aspect_ratio);
+        if in_interior && mission_fov_degrees.is_none() {
+            let widen = i82_ui::cockpit_widening(persp.aspect_ratio);
+            target_fov = 2.0 * ((target_fov * 0.5).tan() * widen).atan();
+        }
         if active_sim.as_ref().is_some_and(|s| s.binoculars) {
             target_fov *= 0.2;
         }

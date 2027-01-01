@@ -1589,6 +1589,7 @@ fn render_pause_strip(
                 right: Val::Px(28.0),
                 top: Val::Px(10.0),
                 height: Val::Px(36.0),
+                flex_shrink: 0.0,
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.5)),
                 flex_direction: FlexDirection::Row,
@@ -5186,15 +5187,18 @@ fn render_options_screen(
             ChildOf(parent),
             Node {
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                flex_shrink: 0.0,
                 column_gap: Val::Px(6.0),
+                row_gap: Val::Px(4.0),
                 ..default()
             },
         ))
         .id();
     for (idx, lbl) in [
-        (0u8, "Graphics & v5 Realism"),
-        (1, "Audio / HUD / Cheats"),
-        (2, "42 Key Bindings"),
+        (0u8, "Graphics"),
+        (1, "Audio & HUD"),
+        (2, "Keys"),
         (3, "Controller"),
     ] {
         spawn_small_btn(
@@ -5758,7 +5762,7 @@ fn render_open82_extras_screen(
     spawn_push_btn(
         commands,
         grid,
-        "Load Custom .MSA Map",
+        "Load Custom Map",
         "COMMUNITY",
         ShellAction::PickCustomMap,
         chrome,
@@ -5815,6 +5819,10 @@ fn render_mobile_shell(
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
+                flex_wrap: FlexWrap::Wrap,
+                flex_shrink: 0.0,
+                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(4.0),
                 ..default()
             },
         ))
@@ -5972,8 +5980,8 @@ fn render_mobile_shell(
                 TextColor(C_RETAIL_GREEN),
             ));
 
-            // 2-column (portrait) or 4-column (landscape) large touch button grid (>=50px tall)
-            let cols = if vp.portrait { 2 } else { 4 };
+            // 2-column (portrait) or 3-column (landscape) large touch button grid (>=50px tall)
+            let cols = if vp.portrait { 2 } else { 3 };
             let btn_h = if vp.portrait { 62.0 } else { 50.0 };
             let grid = commands
                 .spawn((
@@ -6396,35 +6404,7 @@ fn render_mobile_garage(
         C_MINT,
         chrome,
     );
-    spawn_mobile_chip_btn(
-        commands,
-        tabs,
-        "Chassis",
-        ShellAction::Nav(ShellScreen::Chassis),
-        C_PHOSPHOR,
-        chrome,
-    );
-    spawn_mobile_chip_btn(
-        commands,
-        tabs,
-        "Paint",
-        ShellAction::Nav(ShellScreen::Repaint),
-        C_PHOSPHOR,
-        chrome,
-    );
     // Wave 214: Mobile internal upgrade cycling (Engine / Trans / Susp / Brakes) matching Desktop Garage
-    let upg_row = commands
-        .spawn((
-            ChildOf(parent),
-            Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: Val::Px(6.0),
-                row_gap: Val::Px(4.0),
-                ..default()
-            },
-        ))
-        .id();
     let parts = &catalog.garage;
     for (short_lbl, tier, slot, tiers) in [
         ("ENG", shell.garage.engine, 0u8, parts.engine_tiers.len()),
@@ -6451,7 +6431,7 @@ fn render_mobile_garage(
         let lbl = format!("{short_lbl} T{}", tier + 1);
         spawn_mobile_chip_btn(
             commands,
-            upg_row,
+            tabs,
             &lbl,
             ShellAction::GarageCycleUpgrade(slot, step),
             if tier > 0 { C_RETAIL_GREEN } else { C_PHOSPHOR },
@@ -6465,6 +6445,8 @@ fn render_mobile_garage(
             Node {
                 width: Val::Percent(100.0),
                 flex_grow: 1.0,
+                // On a low screen the page scrolls rather than squeezing the grid away.
+                flex_shrink: 0.0,
                 flex_direction: if vp.portrait {
                     FlexDirection::Column
                 } else {
