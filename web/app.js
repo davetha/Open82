@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=257";
+import init, * as wasm from "./pkg/i82_client.js?v=258";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -875,6 +875,10 @@ function pollPhysicalGamepad(menuOpen) {
   if (justPressed(9)) {
     wasm.open_shell_menu?.();
   }
+  if (menuOpen) {
+    for (const button of [0, 12, 13, 14, 15]) if (justPressed(button)) wasm.menu_pad?.(button);
+    if (justPressed(1)) wasm.press_shell_escape?.();
+  }
   const look = (i) => (menuOpen ? 0 : Number(pad.axes?.[i] || 0));
   wasm.set_gamepad_look?.(look(2), -look(3));
   if (!menuOpen) {
@@ -893,7 +897,7 @@ function pollPhysicalGamepad(menuOpen) {
     // Same layout as the desktop's gamepad.rs. Back held gives the second set; alone, the scores.
     const back = btn(8);
     const actions = back
-      ? { 12: "map", 13: "headlights", 14: "group_weapons", 15: "target_friendly", 3: "poetry" }
+      ? { 2: "respawn", 12: "map", 13: "headlights", 14: "group_weapons", 15: "target_friendly", 3: "poetry" }
       : { 3: "exit_enter", 15: "cycle_weapon", 14: "cycle_special", 12: "cycle_camera", 13: "horn", 11: "target_enemy" };
     if (justPressed(8)) gpBackUsed = false;
     for (const [button, action] of Object.entries(actions)) {
@@ -1427,7 +1431,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=257", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=258", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
