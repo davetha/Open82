@@ -222,6 +222,12 @@ impl LocalDirProvider {
                             archive_label: archive_label.clone(),
                         },
                     };
+                    // t12fuzzrunner.vd is a complete car the game never found, for want of one letter.
+                    if key.ends_with(".vd") {
+                        let mut renamed = local.clone();
+                        renamed.name.push('f');
+                        entries.entry(format!("{key}f")).or_insert(renamed);
+                    }
                     entries.insert(key, local);
                 }
                 archives.push(archive);

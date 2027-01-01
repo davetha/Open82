@@ -1189,6 +1189,12 @@ pub struct VehicleState {
     /// VehicleHit index for this step's fatal driver shot.
     #[serde(skip)]
     pub(crate) headshot_hit: Option<usize>,
+    /// Killed by a contact this step. Holds the other car, or nobody for a wall or a fall.
+    #[serde(skip)]
+    pub(crate) crash_death: Option<Option<u32>>,
+    /// An arena bot was shot or ejected out of this car and needs a new one.
+    #[serde(skip)]
+    pub(crate) driver_lost: bool,
 }
 
 pub(crate) const RETAIL_SEED: u32 = 0xacdc_3494; // 0x10274e50
@@ -1523,6 +1529,8 @@ impl VehicleState {
             next_field: 0,
             damage_rng: damage_seed(),
             headshot_hit: None,
+            crash_death: None,
+            driver_lost: false,
             fire_driver: None,
             prior_fire_x: Vec::new(),
             shield_flash_timers: [0.0; 7],
@@ -3515,7 +3523,9 @@ fn integrate_vehicle(
         let closing = (-impact_velocity.dot(contact_normal)).max(0.0);
         if drop_height > 30.0 && !v.destroyed {
             // Exact 0x100630d8 (ds:0x1022d308 = 30.0 m): fatal fall!
-            v.apply_damage(v.spec.max_armor + v.spec.max_internal + 5000.0, 3);
+            if v.apply_damage(v.spec.max_armor + v.spec.max_internal + 5000.0, 3) {
+                v.crash_death = Some(None);
+            }
         } else if !v.destroyed {
             // Exact DLL 0x10063144..0x10063558 impact damage formula
             let mut dmg = 0.0_f32;
@@ -3530,7 +3540,9 @@ fn integrate_vehicle(
                 if let Some(point) = corner_point {
                     v.dent(point, -contact_normal);
                 }
-                v.apply_actor_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 });
+                if v.apply_actor_damage(dmg, if bottomed_out_wheels >= 2 { 2 } else { 3 }) {
+                    v.crash_death = Some(None);
+                }
                 v.roll_suspension_damage(dmg, bottomed_out_wheels > 0);
             }
         }
@@ -3891,7 +3903,9 @@ fn integrate_vehicle(
                 // With a second actor, 0x101d129b falls through to the
                 // modified self share at 0x101d140f. An anonymous wall
                 // takes 0x101d1437 and uses the original [ebp-0x20].
-                v.apply_damage(if bumper { 0.2 * damage } else { damage }, 1);
+                if v.apply_damage(if bumper { 0.2 * damage } else { damage }, 1) {
+                    v.crash_death = Some(None);
+                }
             }
         }
     }
@@ -4421,8 +4435,12 @@ pub(crate) fn resolve_vehicle_contact(
         }
     }
 
-    a.apply_damage(contact.damage_a, a.id ^ b.id);
-    b.apply_damage(contact.damage_b, b.id ^ (a.id << 1));
+    if a.apply_damage(contact.damage_a, a.id ^ b.id) {
+        a.crash_death = Some(Some(b.id));
+    }
+    if b.apply_damage(contact.damage_b, b.id ^ (a.id << 1)) {
+        b.crash_death = Some(Some(a.id));
+    }
 
     // 0x101d0e2b: each live body receives the full kick, independent of mass.
     if pass > 0 && !a.destroyed && !b.destroyed {

@@ -458,6 +458,8 @@ pub enum ClientPacket {
         trouts: serde_json::Value,
         #[serde(default)]
         potato: serde_json::Value,
+        #[serde(default)]
+        result: serde_json::Value,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         scores: Vec<ModeScoreEntry>,
     },
@@ -642,6 +644,8 @@ pub enum ServerPacket {
         trouts: serde_json::Value,
         #[serde(default)]
         potato: serde_json::Value,
+        #[serde(default)]
+        result: serde_json::Value,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         scores: Vec<ModeScoreEntry>,
     },
@@ -2480,6 +2484,7 @@ impl MpHub {
                             match_time,
                             trouts,
                             potato,
+                            result,
                             scores,
                         } => {
                             if let Some(rk) = &joined_room {
@@ -2503,6 +2508,7 @@ impl MpHub {
                                         match_time,
                                         trouts,
                                         potato,
+                                        result,
                                         scores,
                                     })
                                 {
@@ -3162,6 +3168,7 @@ mod tests {
             match_time: Some(123.5),
             trouts: serde_json::json!([]),
             potato: serde_json::Value::Null,
+            result: serde_json::Value::Null,
             scores: vec![extended_entry.clone()],
         };
         let mode_sync_json =
@@ -3203,6 +3210,7 @@ mod tests {
             match_time: Some(240.0),
             trouts: serde_json::Value::Null,
             potato: serde_json::Value::Null,
+            result: serde_json::Value::Null,
             scores: vec![extended_entry.clone()],
         };
         let srv_sync_json = serde_json::to_string(&srv_sync).expect("serialize server mode_sync");
@@ -4698,6 +4706,7 @@ Vehicle_Data {
             match_time: None,
             trouts: serde_json::Value::Null,
             potato: serde_json::Value::Null,
+            result: serde_json::Value::Null,
             scores: Vec::new(),
         }
     }

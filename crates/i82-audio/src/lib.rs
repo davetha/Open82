@@ -708,7 +708,9 @@ pub fn event_audio_cue_with_pos_opts_for(
         SimEvent::Explosion { position, .. } => {
             Some(("xplosion.wav".to_string(), 0.85, 0.28, Some(*position)))
         }
-        SimEvent::VehicleDestroyed { on_foot: true, .. } | SimEvent::DriverKilled { .. } => None,
+        SimEvent::VehicleDestroyed { on_foot: true, .. }
+        | SimEvent::DriverKilled { .. }
+        | SimEvent::PotatoDetonated { .. } => None,
         SimEvent::VehicleDestroyed { position, .. } => {
             Some(("cardeath.wav".to_string(), 0.90, 0.35, Some(*position)))
         }

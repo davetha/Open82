@@ -21,9 +21,9 @@ use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, KEYBIND_LABELS,
-    LOST_AUDIO_PER_PAGE, LOW_GRAVITY_FLAG, LaunchSpec, MatchResultSummary, ShellCatalogRes,
-    ShellPersistedSettings, ShellScreen, ShellState, TextFieldId, WEIGHT_CLASS_LIMITS,
-    next_campaign_mission, set_keybind,
+    LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary, ONLINE_GAME_MODES,
+    ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId,
+    WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index, next_campaign_mission, set_keybind,
 };
 use crate::shell::ui::{
     PendingShellActions, ShellAction, rebuild_shell_ui_system, shell_pointer_hit_test_system,
@@ -766,6 +766,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
         pending.next_time_limit_min = Some(0);
         pending.next_condition_limit = Some(0);
         pending.next_low_gravity = Some(false);
+        pending.next_weather = Some(Default::default());
         pending.clear_custom_ai_roster = true;
         pending.next_custom_ai_roster = None;
     } else {
@@ -784,6 +785,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
             pending.next_time_limit_min = Some(tl);
         }
         pending.next_low_gravity = Some(spec.low_gravity);
+        pending.next_weather = Some(spec.weather);
         if let Some(cl) = spec.condition_limit {
             pending.next_condition_limit = Some(cl);
         }
@@ -833,6 +835,7 @@ fn queue_arena_launch(
             time_limit_min: None,
             condition_limit: None,
             low_gravity: false,
+            weather: Default::default(),
             custom_ai_roster: None,
         },
     );
@@ -1124,6 +1127,7 @@ fn shell_button_system(
                             time_limit_min: Some(p.time_limit_min),
                             condition_limit: Some(p.condition_limit),
                             low_gravity: shell.ia_low_gravity && shell.lost_features,
+                            weather: shell.ia_lost_weather(),
                             custom_ai_roster: None,
                         },
                     );
@@ -1154,6 +1158,7 @@ fn shell_button_system(
                         time_limit_min: Some(shell.ia_time_limit_min),
                         condition_limit: Some(shell.ia_condition_limit),
                         low_gravity: shell.ia_low_gravity && shell.lost_features,
+                        weather: shell.ia_lost_weather(),
                         custom_ai_roster: roster,
                     },
                 );
@@ -1200,6 +1205,22 @@ fn shell_button_system(
             }
             ShellAction::ToggleIaLowGravity => {
                 shell.ia_low_gravity = !shell.ia_low_gravity;
+                shell.dirty = true;
+            }
+            ShellAction::CycleIaWeather => {
+                shell.ia_weather = (shell.ia_weather + 1) % LOST_WEATHERS.len();
+                shell.dirty = true;
+            }
+            ShellAction::HostCycleWeather => {
+                let next =
+                    (lost_weather_index(&shell.host_restrict_flags) + 1) % LOST_WEATHERS.len();
+                shell
+                    .host_restrict_flags
+                    .retain(|f| !f.starts_with("weather_"));
+                let flag = LOST_WEATHERS[next].1;
+                if !flag.is_empty() {
+                    shell.host_restrict_flags.push(flag.to_string());
+                }
                 shell.dirty = true;
             }
             ShellAction::ToggleIaCustomRoster => {
@@ -1319,7 +1340,7 @@ fn shell_button_system(
                         shell.host_arena_idx = idx.min(len - 1);
                     }
                     DropdownId::HostMode => {
-                        shell.host_mode_idx = idx.min(ALL_GAME_MODES.len() - 1);
+                        shell.host_mode_idx = idx.min(ONLINE_GAME_MODES.len() - 1);
                     }
                     DropdownId::HostMaxPlayers => {
                         const MAXP: [usize; 4] = [2, 4, 6, 8];
@@ -1468,12 +1489,12 @@ fn shell_button_system(
             }
             ShellAction::MpHostCycleMode(d) => {
                 if net.is_host() {
-                    let cur = ALL_GAME_MODES
+                    let cur = ONLINE_GAME_MODES
                         .iter()
                         .position(|m| m.slug().eq_ignore_ascii_case(&net.current_mode))
                         .unwrap_or(0);
-                    let next = (cur as i32 + d).rem_euclid(ALL_GAME_MODES.len() as i32) as usize;
-                    let next_mode = ALL_GAME_MODES[next].slug();
+                    let next = (cur as i32 + d).rem_euclid(ONLINE_GAME_MODES.len() as i32) as usize;
+                    let next_mode = ONLINE_GAME_MODES[next].slug();
                     net.send_ws_json(
                         serde_json::json!({
                             "type": "set_match",
@@ -1505,7 +1526,7 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::HostCycleMode(d) => {
-                let len = ALL_GAME_MODES.len();
+                let len = ONLINE_GAME_MODES.len();
                 shell.host_mode_idx =
                     (shell.host_mode_idx as i32 + d).rem_euclid(len as i32) as usize;
                 shell.dirty = true;
@@ -1562,12 +1583,12 @@ fn shell_button_system(
                     .get(shell.host_arena_idx % arenas.len().max(1))
                     .map(|a| a.0.clone())
                     .unwrap_or_else(|| "m10".to_string());
-                let mode = ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()].slug();
+                let mode = ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()].slug();
                 let max_weight_class =
                     WEIGHT_CLASS_LIMITS[shell.host_max_weight_idx % WEIGHT_CLASS_LIMITS.len()].0;
-                // The low-gravity button is only shown with Lost Features on.
+                // These buttons are only shown with Lost Features on.
                 let mut rules = shell.host_restrict_flags.clone();
-                rules.retain(|f| f != LOW_GRAVITY_FLAG || shell.lost_features);
+                rules.retain(|f| !is_lost_rule(f) || shell.lost_features);
                 let body = serde_json::json!({
                     "name": shell.host_room_name,
                     "description": shell.host_room_desc,
@@ -2593,7 +2614,8 @@ fn shell_net_and_art_poll_system(
                             .get(sh.host_arena_idx % arenas.len().max(1))
                             .map(|a| a.0.clone())
                             .unwrap_or_else(|| "m10".to_string());
-                        let mode = ALL_GAME_MODES[sh.host_mode_idx % ALL_GAME_MODES.len()].slug();
+                        let mode =
+                            ONLINE_GAME_MODES[sh.host_mode_idx % ONLINE_GAME_MODES.len()].slug();
                         let pkt = build_join_packet_json(sh, &catalog, &room_id, &arena, mode);
                         net.connect_ws(pkt);
                         sh.status_message = Some(format!("Created & joining room '{name}'"));
@@ -2733,6 +2755,7 @@ fn shell_net_and_art_poll_system(
             sim.session.set_condition_limit(net.room_condition_limit);
             sim.session.set_team_count(net.room_team_count);
             sim.session.set_low_gravity(net.room_low_gravity());
+            sim.session.set_lost_weather(net.room_weather());
             crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
             sim.session.set_mp_ai_config(
                 net.room_ai_bots,
@@ -3110,6 +3133,7 @@ fn handle_ws_packet(
                 sim.session.set_condition_limit(net.room_condition_limit);
                 sim.session.set_team_count(net.room_team_count);
                 sim.session.set_low_gravity(net.room_low_gravity());
+                sim.session.set_lost_weather(net.room_weather());
                 crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
                 sim.session
                     .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
@@ -3381,7 +3405,8 @@ fn handle_ws_packet(
                             .map(|x| x as u8),
                     );
                     if !net.is_host()
-                        && let Some(bots) = p.get("bots").and_then(|b| b.as_array())
+                        && let Some(bots) =
+                            v.get("bots").or(p.get("bots")).and_then(|b| b.as_array())
                     {
                         apply_host_bots(&mut sim.session, bots, vfs);
                     }
@@ -3635,6 +3660,12 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
             .map(|left| f64::from(mr.match_time) + if due { -1. } else { left });
         if let Some(banner) = v.get("banner").and_then(|s| s.as_str()) {
             mr.status_banner = banner.to_string();
+        }
+        if let Some(end) = v
+            .get("result")
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+        {
+            session.apply_match_end(end);
         }
     }
 }

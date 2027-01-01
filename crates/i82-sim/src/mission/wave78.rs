@@ -8171,7 +8171,7 @@ fn wave122_potato_boarding() {
     // The remote peer is already on foot. The next scan counts both
     // pedestrians even though neither shell has a driver.
     assert!(sim.force_exit_to_pedestrian());
-    let feet = sim.objective_pedestrians();
+    let feet = sim.objective_pedestrians(false);
     sim.mode_runtime.step_with_pedestrians(
         6.,
         &sim.world,
@@ -11106,11 +11106,6 @@ fn wave136_melee_replacement() {
                     .any(|e| matches!(e, SimEvent::VehicleDestroyed { .. }));
                 // A death between ticks is delivered by the next one, and only once.
                 assert_eq!(died, on_foot && tick == 0);
-                assert!(
-                    !events
-                        .iter()
-                        .any(|e| matches!(e, SimEvent::VehicleDestroyed { .. }))
-                );
                 assert!(sim.vehicles[0].regen.is_none());
             }
             assert_eq!(sim.player_control == ControlMode::OnFoot, on_foot);

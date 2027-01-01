@@ -162,6 +162,18 @@ impl ScoreRow {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MatchEnd {
+    pub vehicle_id: u32,
+    pub name: String,
+    pub team: i32,
+    pub cash: i32,
+    pub limit: i32,
+    pub tied: bool,
+    pub teams: bool,
+    pub timed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModeRuntime {
     pub mode: GameMode,
@@ -195,6 +207,12 @@ pub struct ModeRuntime {
     pub match_exit_deadline: Option<f64>,
     /// Open82 standings while playing, then the localized match result.
     pub status_banner: String,
+    /// How the match ended, for peers to word from their own side.
+    #[serde(default)]
+    pub result: Option<MatchEnd>,
+    /// Another machine runs the Hot Potato fuse, so this copy never detonates.
+    #[serde(skip)]
+    pub(crate) remote_fuse: bool,
 }
 
 // Object rewards belong to a loaded arena, not to a network score row.
@@ -481,7 +499,9 @@ impl ModeRuntime {
                     home_pos: tz.position,
                     position: tz.position,
                     carrier_vehicle_id: None,
-                    at_home: true,
+                    // 0x10031816 builds a flag only for a team somebody plays on.
+                    // The next scan restores it when one joins.
+                    at_home: vehicles.iter().any(|v| v.team == tz.team && v.occupied),
                     dropped_timer: 0.0,
                 });
             }
@@ -619,6 +639,8 @@ impl ModeRuntime {
             match_over: false,
             match_exit_deadline: None,
             status_banner,
+            result: None,
+            remote_fuse: false,
         }
     }
 
@@ -1027,12 +1049,7 @@ impl ModeRuntime {
     // 0x10044436..0x10044542 and 0x1004457a..0x10044642.
     // Compare running team sums, except for Race which compares each
     // team’s running maximum (0x10044481..bd, 0x10044647..83).
-    fn match_result(
-        &self,
-        limit: i32,
-        viewer: Option<(u32, i32)>,
-        simtext: Option<&SimTextTable>,
-    ) -> Option<String> {
+    fn match_result(&self, limit: i32) -> Option<MatchEnd> {
         let timed = self.time_expired();
         if !timed && limit == 0 {
             return None;
@@ -1079,52 +1096,70 @@ impl ModeRuntime {
             winner = leader;
         }
         let winner = winner?;
+        Some(MatchEnd {
+            vehicle_id: winner.vehicle_id,
+            name: winner.player_name.clone(),
+            team: winner.team,
+            cash: winner.cash,
+            limit,
+            tied,
+            teams,
+            timed,
+        })
+    }
+
+    /// The closing line, worded for this viewer.
+    pub fn result_line(
+        &self,
+        end: &MatchEnd,
+        viewer: Option<(u32, i32)>,
+        simtext: Option<&SimTextTable>,
+    ) -> String {
+        let MatchEnd {
+            tied,
+            teams,
+            timed,
+            limit,
+            ..
+        } = *end;
         if let Some(table) = simtext {
             let id = if tied {
                 11
             } else if teams {
-                if viewer.is_some_and(|(_, team)| team == winner.team) {
+                if viewer.is_some_and(|(_, team)| team == end.team) {
                     12
                 } else {
-                    13 + winner.team as u32
+                    13 + end.team as u32
                 }
-            } else if viewer.is_some_and(|(id, _)| id == winner.vehicle_id) {
+            } else if viewer.is_some_and(|(id, _)| id == end.vehicle_id) {
                 19
             } else {
-                return Some(format!(
-                    "{} {}",
-                    winner.player_name,
-                    messages::entry(table, 18)
-                ));
+                return format!("{} {}", end.name, messages::entry(table, 18));
             };
-            return Some(messages::entry(table, id).into());
+            return messages::entry(table, id).into();
         }
-        Some(if tied {
+        if tied {
             format!("DRAW - {} tied!", self.mode.label())
         } else if teams {
             format!(
                 "VICTORY - {} has won! ({} leads)",
-                Self::team_name(winner.team),
-                winner.player_name
+                Self::team_name(end.team),
+                end.name
             )
         } else if timed {
-            format!("TIME UP! Match Winner: {}", winner.player_name)
+            format!("TIME UP! Match Winner: {}", end.name)
         } else {
             match self.mode {
-                GameMode::Race => format!("VICTORY - {} wins the Race!", winner.player_name),
+                GameMode::Race => format!("VICTORY - {} wins the Race!", end.name),
                 GameMode::KillFest => {
-                    format!("VICTORY - {} reached {limit} kills!", winner.player_name)
+                    format!("VICTORY - {} reached {limit} kills!", end.name)
                 }
                 GameMode::Scored => {
-                    format!("VICTORY - {} reached ${}!", winner.player_name, winner.cash)
+                    format!("VICTORY - {} reached ${}!", end.name, end.cash)
                 }
-                _ => format!(
-                    "VICTORY - {} wins {}!",
-                    winner.player_name,
-                    self.mode.label()
-                ),
+                _ => format!("VICTORY - {} wins {}!", end.name, self.mode.label()),
             }
-        })
+        }
     }
 
     pub fn step(
@@ -1255,9 +1290,10 @@ impl ModeRuntime {
                 self.status_banner = format!("Scored Salvage | Leader: {leader}");
             }
         }
-        if let Some(result) = self.match_result(limit, viewer, simtext) {
+        if let Some(end) = self.match_result(limit) {
             self.match_over = true;
-            self.status_banner = result;
+            self.status_banner = self.result_line(&end, viewer, simtext);
+            self.result = Some(end);
             events.push(SimEvent::FeedMessage(self.status_banner.clone()));
         }
         if !self.match_over && self.time_limit_sec > 0. && !self.time_expired() {
@@ -1317,6 +1353,14 @@ impl ModeRuntime {
                     "{}'s trout returned home!",
                     Self::team_name(trout.team)
                 )));
+            }
+            if scan
+                && !roster
+                    .iter()
+                    .any(|v| v.team() == trout.team && (v.car.occupied || v.foot.is_some()))
+            {
+                trout.at_home = false;
+                continue;
             }
             let Some(base) = world.trout_zones.iter().find(|z| z.team == trout.team) else {
                 continue;
@@ -1438,9 +1482,10 @@ impl ModeRuntime {
         if let Some(victim) = holder {
             potato.position = victim.mount();
             potato.timer = (potato.timer - dt).max(0.);
-            if potato.timer <= 0. {
+            if potato.timer <= 0. && !self.remote_fuse {
                 let cid = victim.car.id;
                 expired = Some(cid);
+                events.push(SimEvent::PotatoDetonated { vehicle_id: cid });
                 events.push(SimEvent::VehicleDestroyed {
                     target_id: cid,
                     attacker_id: None,

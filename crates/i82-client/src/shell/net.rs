@@ -156,6 +156,11 @@ impl ShellNetClient {
             .any(|f| f == crate::shell::state::LOW_GRAVITY_FLAG)
     }
 
+    pub fn room_weather(&self) -> i82_formats::ascii::WeatherKind {
+        use crate::shell::state::{LOST_WEATHERS, lost_weather_index};
+        LOST_WEATHERS[lost_weather_index(&self.room_restrict_flags)].0
+    }
+
     pub fn is_host(&self) -> bool {
         self.local_peer_id.is_some() && self.local_peer_id == self.host_peer_id
     }

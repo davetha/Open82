@@ -597,3 +597,137 @@ fn wave243_respawn_button_brings_a_wreck_back() {
     sim.step(FIXED_DT, &Default::default());
     assert!(sim.vehicles[0].regen.is_some() || !sim.awaiting_respawn());
 }
+
+fn ledger(sim: &SimSession, id: u32) -> (i32, i32) {
+    let row = sim.mode_runtime.scores.iter().find(|r| r.vehicle_id == id);
+    row.map(|r| (r.kills as i32, r.deaths as i32)).unwrap()
+}
+
+#[test]
+fn wave244_a_lethal_ram_scores_for_the_other_car() {
+    let mut sim = arena();
+    sim.mode_runtime =
+        crate::modes::ModeRuntime::new(GameMode::KillFest, &sim.world, &sim.vehicles);
+    let at = sim.vehicles[1].position;
+    sim.vehicles[0].position = at - Vec3::Z * 9.;
+    sim.vehicles[0].velocity = Vec3::Z * 45.;
+    (sim.vehicles[1].armor, sim.vehicles[1].internal) = (0., 1.);
+    let mut events = Vec::new();
+    for _ in 0..30 {
+        events.extend(sim.step(FIXED_DT, &Default::default()));
+        if sim.vehicles[1].destroyed {
+            break;
+        }
+    }
+    assert_eq!(deaths(&events), [(2, Some(1), false)]);
+    assert_eq!(ledger(&sim, 2).1, 1);
+    assert_eq!(ledger(&sim, 1).0, 1);
+}
+
+#[test]
+fn wave244_a_dead_peer_on_foot_blocks_nothing() {
+    let mut sim = online_arena();
+    sim.remote_pedestrians.push(crate::RemotePedestrian {
+        peer_id: 9,
+        ..Default::default()
+    });
+    sim.mode_runtime.mode = GameMode::HotPotato;
+    assert_eq!(sim.objective_pedestrians(false).len(), 1);
+    sim.remote_pedestrians[0].anim = crate::PedAnimState::Collapse as u8;
+    assert!(sim.objective_pedestrians(false).is_empty());
+    assert_eq!(sim.objective_pedestrians(true).len(), 1);
+}
+
+#[test]
+fn wave244_a_near_miss_hurts_a_peer_on_foot() {
+    let mut sim = online_arena();
+    let at = sim.vehicles[0].position + Vec3::X * 40.;
+    sim.remote_pedestrians.push(crate::RemotePedestrian {
+        peer_id: 9,
+        position: at,
+        ..Default::default()
+    });
+    let ground = sim.world.sample_ground(at + Vec3::Z * 3.).height;
+    sim.projectiles.push(crate::Projectile {
+        splash_radius: 6.5,
+        ..super::wave67::shot(
+            Vec3::new(at.x, ground + 0.5, at.z + 3.),
+            Vec3::NEG_Y * 60.,
+            crate::WeaponClass::Rocket,
+            2600.,
+        )
+    });
+    let mut hit = 0.;
+    for _ in 0..10 {
+        for e in sim.step(FIXED_DT, &Default::default()) {
+            if let SimEvent::VehicleHit {
+                target_id: 9,
+                attacker_id: 1,
+                damage,
+                ..
+            } = e
+            {
+                hit += damage;
+            }
+        }
+    }
+    assert!(hit > 1000., "{hit}");
+}
+
+#[test]
+fn wave244_a_bot_returns_after_losing_its_driver() {
+    let mut sim = arena();
+    sim.bots_enabled = true;
+    sim.headshot_kill(1, 1, None);
+    assert!(!sim.vehicles[1].occupied);
+    for _ in 0..300 {
+        sim.step(FIXED_DT, &Default::default());
+    }
+    assert!(sim.vehicles[1].occupied && !sim.vehicles[1].driver_lost);
+}
+
+#[test]
+fn wave244_only_the_host_counts_a_potato_loss() {
+    let mut sim = online_arena();
+    let at = sim.vehicles[0].position + Vec3::X * 60.;
+    peer(&mut sim, 9, at, false);
+    sim.step(FIXED_DT, &Default::default());
+    let before = ledger(&sim, 1);
+    sim.apply_remote_damage(9, 1., Some(crate::weapons::POTATO_SLUG));
+    let events = sim.step(FIXED_DT, &Default::default());
+    assert!(sim.vehicles[0].destroyed);
+    assert_eq!(ledger(&sim, 1), before);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SimEvent::PotatoDetonated { vehicle_id: 1 }))
+    );
+}
+
+#[test]
+fn wave244_the_result_is_worded_for_the_viewer() {
+    let mut sim = online_arena();
+    sim.simtext = None;
+    sim.local_peer_id = Some(7);
+    let end = |id| crate::modes::MatchEnd {
+        vehicle_id: id,
+        name: "Ace".into(),
+        team: 99,
+        ..Default::default()
+    };
+    sim.apply_match_end(end(7));
+    assert_eq!(sim.mode_runtime.result.as_ref().unwrap().vehicle_id, 1);
+    sim.apply_match_end(end(9));
+    assert!(sim.mode_runtime.status_banner.contains("Ace"));
+}
+
+#[test]
+fn wave244_lost_weather_gives_way_to_the_map() {
+    use i82_formats::ascii::WeatherKind;
+    let mut sim = arena();
+    let own = sim.world.weather;
+    sim.set_lost_weather(WeatherKind::Windy);
+    assert_eq!(sim.world.weather_loop(), Some("wind.wav"));
+    sim.set_lost_weather(WeatherKind::None);
+    assert_eq!(sim.world.weather, own);
+}

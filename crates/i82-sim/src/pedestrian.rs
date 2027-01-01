@@ -25,7 +25,7 @@ pub struct PedestrianInput {
     pub interact_vehicle: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemotePedestrian {
     pub peer_id: u32,
     pub name: String,
@@ -36,6 +36,13 @@ pub struct RemotePedestrian {
     pub grounded: bool,
     #[serde(default)]
     pub anim: u8,
+}
+
+impl RemotePedestrian {
+    /// The wire pose has no health. A dead peer sends the collapse clip.
+    pub fn is_dead(&self) -> bool {
+        self.anim == PedAnimState::Collapse as u8
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

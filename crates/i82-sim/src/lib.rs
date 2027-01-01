@@ -375,6 +375,8 @@ impl RegenRequest {
             if n == 0 {
                 return None;
             }
+            // A roster may use a team this arena has no markers for.
+            let team = team.filter(|t| world.spawn_points.iter().any(|s| s.team == *t));
             // 0x10048079 selects a cursor, 0x10031314 advances it before testing.
             *rng = rng.wrapping_mul(214013).wrapping_add(2531011);
             let start = ((*rng >> 16) & 0x7fff) as usize + 1;
@@ -452,7 +454,7 @@ pub struct SimSession {
     spawn_rng: u32,
     ai_gun_rng: u32,
     weather_state: world::WeatherState,
-    wind: Vec3,
+    pub wind: Vec3,
     pub remote_vehicle_ids: Vec<u32>,
     pub(crate) arena_fence: fence::ArenaFence,
     remote_generations: std::collections::HashMap<u32, u64>,
@@ -470,6 +472,10 @@ pub struct SimSession {
     pub match_potato_timer_sec: u32,
     pub match_condition_limit: u32,
     pub low_gravity: bool,
+    /// Lost Features weather, or `None` for the map's own.
+    pub lost_weather: i82_formats::ascii::WeatherKind,
+    /// New raindrops on the screen, as fractions of its size. The client takes them.
+    pub screen_drops: Vec<glam::Vec2>,
     pub match_team_count: u8,
     pub mode_runtime: ModeRuntime,
     solo_cash: modes::SoloCash,
@@ -655,7 +661,9 @@ impl SimSession {
         for &(i, j) in &strikes {
             let damage = self.vehicles[i].contact_damage_bonus * dt;
             let seed = self.vehicles[j].id ^ (self.vehicles[i].id << 1);
-            self.vehicles[j].apply_actor_damage(damage, seed);
+            if self.vehicles[j].apply_actor_damage(damage, seed) {
+                self.vehicles[j].crash_death = Some(Some(self.vehicles[i].id));
+            }
         }
         // Four impulse passes, then at most eight position-only sweeps.
         const MAX_PASSES: usize = vehicle::IMPULSE_PASSES + 8;
@@ -1190,6 +1198,8 @@ impl SimSession {
             match_potato_timer_sec: 60,
             match_condition_limit: 0,
             low_gravity: false,
+            lost_weather: Default::default(),
+            screen_drops: Vec::new(),
             match_team_count: 0,
             mode_runtime,
             solo_cash,
@@ -2260,6 +2270,20 @@ impl SimSession {
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    /// The host's result in this player's own words, such as "You have won!".
+    pub fn apply_match_end(&mut self, mut end: modes::MatchEnd) {
+        end.vehicle_id = self.from_wire_vid(end.vehicle_id);
+        end.team = end.team.clamp(0, 4);
+        let viewer = self
+            .player_vehicle_index()
+            .or((!self.vehicles.is_empty()).then_some(0))
+            .map(|i| (self.vehicles[i].id, self.vehicles[i].team));
+        self.mode_runtime.status_banner =
+            self.mode_runtime
+                .result_line(&end, viewer, self.simtext.as_ref());
+        self.mode_runtime.result = Some(end);
+    }
+
     pub fn apply_authoritative_mode_sync(
         &mut self,
         team_scores: [i32; 5],
@@ -2770,6 +2794,16 @@ impl SimSession {
         self.world.set_low_gravity(self.low_gravity);
     }
 
+    /// Two of these weathers ship in the DLL but no map uses them. Missions keep their own.
+    pub fn set_lost_weather(&mut self, kind: i82_formats::ascii::WeatherKind) {
+        self.lost_weather = if self.mission_runtime.is_none() {
+            kind
+        } else {
+            Default::default()
+        };
+        self.world.set_weather(self.lost_weather);
+    }
+
     pub fn set_condition_limit(&mut self, condition_limit: u32) {
         self.match_condition_limit = condition_limit.min(999);
         self.apply_persisted_match_options();
@@ -2888,6 +2922,38 @@ impl SimSession {
                 .is_some_and(|rt| rt.is_invincible("USER"))
     }
 
+    // The host already charged the loss, so nothing is scored here.
+    fn detonate_potato(&mut self) {
+        let on_foot = self.player_control == ControlMode::OnFoot;
+        let index = self.player_vehicle_index().unwrap_or(0);
+        let Some(car) = self.vehicles.get_mut(index) else {
+            return;
+        };
+        if on_foot && self.pedestrian.health <= 0. || !on_foot && car.destroyed {
+            return;
+        }
+        let target_id = car.id;
+        let position = if on_foot {
+            self.pedestrian.position
+        } else {
+            car.destroy();
+            car.position
+        };
+        if on_foot {
+            self.foot_death();
+        }
+        self.events.push(SimEvent::PotatoDetonated {
+            vehicle_id: target_id,
+        });
+        self.events.push(SimEvent::VehicleDestroyed {
+            target_id,
+            attacker_id: None,
+            position,
+            message: "You held the hot potato too long!".to_string(),
+            on_foot,
+        });
+    }
+
     fn headshot_kill(&mut self, index: usize, attacker: u32, firing: Option<i32>) {
         let id = self.vehicles[index].id;
         self.events.push(SimEvent::HelperMessage(format!(
@@ -2912,7 +2978,8 @@ impl SimSession {
         } else if let Some(rt) = &mut self.mission_runtime {
             rt.kill_driver(&mut self.vehicles[index]);
         } else {
-            self.vehicles[index].occupied = false;
+            let car = &mut self.vehicles[index];
+            car.driver_lost |= std::mem::take(&mut car.occupied);
         }
     }
 
@@ -2956,6 +3023,10 @@ impl SimSession {
     }
 
     fn take_remote_damage(&mut self, attacker_id: u32, amount: f32, weapon_class: Option<&str>) {
+        if weapon_class == Some(weapons::POTATO_SLUG) {
+            self.detonate_potato();
+            return;
+        }
         let from_handgun = weapon_class == Some(weapons::HANDGUN_SLUG);
         let wclass = weapon_class
             .map(WeaponClass::from_slug)
@@ -3114,7 +3185,8 @@ impl SimSession {
         }
     }
 
-    fn objective_pedestrians(&self) -> Vec<modes::FootActor> {
+    // A kill still needs the body's place. Everyone else only meets the living.
+    fn objective_pedestrians(&self, with_dead: bool) -> Vec<modes::FootActor> {
         if !matches!(
             self.mode_runtime.mode,
             GameMode::CaptureTheTrout | GameMode::HotPotato
@@ -3123,6 +3195,7 @@ impl SimSession {
         }
         let mut feet = Vec::new();
         if self.player_control == ControlMode::OnFoot
+            && (with_dead || self.pedestrian.health > 0.)
             && let Some(car) = self.vehicles.first()
         {
             feet.push(modes::FootActor {
@@ -3131,11 +3204,16 @@ impl SimSession {
                 position: self.pedestrian.position,
             });
         }
-        feet.extend(self.remote_pedestrians.iter().map(|p| modes::FootActor {
-            id: p.peer_id,
-            team: p.team,
-            position: p.position,
-        }));
+        feet.extend(
+            self.remote_pedestrians
+                .iter()
+                .filter(|p| with_dead || !p.is_dead())
+                .map(|p| modes::FootActor {
+                    id: p.peer_id,
+                    team: p.team,
+                    position: p.position,
+                }),
+        );
         feet
     }
 
@@ -3149,7 +3227,7 @@ impl SimSession {
         attacker: Option<u32>,
         teams: modes::KillTeams,
     ) {
-        let pedestrians = self.objective_pedestrians();
+        let pedestrians = self.objective_pedestrians(true);
         // PEDO, CAR and BUNK call the named formatter only in Melee
         // mode 1 (0x1009ab0b, 0x10068014, 0x10052804). Objective
         // deaths have separate ledger messages.
@@ -3696,6 +3774,7 @@ impl SimSession {
             player_motion,
             dt,
             &mut self.effects_rng,
+            &mut self.screen_drops,
         );
         if let Some(rt) = &mut self.mission_runtime {
             rt.clear_hit_sources();
@@ -4496,9 +4575,17 @@ impl SimSession {
             let requested = if Some(veh.id) == p_vid {
                 cmd.vehicle.fire || self.mp_auto_respawn || self.respawn_requested
             } else {
-                veh.occupied && drives_bot(veh.id)
+                (veh.occupied || veh.driver_lost) && drives_bot(veh.id)
             };
-            if veh.destroyed && self.mission_runtime.is_none() && veh.regen.is_none() && requested {
+            if Some(veh.id) == p_vid && std::mem::take(&mut veh.driver_lost) {
+                // The player took the empty car before its driver came back.
+                veh.regen = None;
+            }
+            if (veh.destroyed || veh.driver_lost)
+                && self.mission_runtime.is_none()
+                && veh.regen.is_none()
+                && requested
+            {
                 veh.regen = Some(RegenRequest {
                     from_wreck: true,
                     ..Default::default()
@@ -4515,7 +4602,30 @@ impl SimSession {
                 // +0x754 stage 3 drops the old car from the scene at .8 s.
                 veh.mission_hidden = request.from_ped || (!wreck && request.age + dt >= 0.8);
                 living_positions.retain(|&(id, _)| id != veh.id);
-                if let Some(index) = request.advance(
+                if wreck && self.world.spawn_points.is_empty() {
+                    // The race courses have no markers at all, so nothing would ever come.
+                    let (mut pos, rot) = pick_team_spawn(
+                        &self.world,
+                        veh.team,
+                        false,
+                        &living_positions,
+                        veh.id,
+                        vi,
+                    );
+                    pos.y = self.world.sample_ground(pos).height + 0.08;
+                    veh.regen = None;
+                    veh.mission_hidden = false;
+                    veh.reset_at(pos, rot);
+                    self.emitters.retire_mounts(veh.id);
+                    veh.reset_replacement_state(
+                        &mut self.vehicle_weapons[vi],
+                        &mut self.vehicle_specials[vi],
+                        now,
+                    );
+                    veh.occupied |= std::mem::take(&mut veh.driver_lost);
+                    player_replaced |= Some(veh.id) == p_vid;
+                    living_positions.push((veh.id, veh.position));
+                } else if let Some(index) = request.advance(
                     dt,
                     &self.world,
                     regen_team(veh.team),
@@ -4523,6 +4633,7 @@ impl SimSession {
                     &mut self.spawn_rng,
                 ) {
                     veh.regenerate(&self.world, &self.world.spawn_points[index]);
+                    veh.occupied |= std::mem::take(&mut veh.driver_lost);
                     self.emitters.retire_mounts(veh.id);
                     veh.reset_replacement_state(
                         &mut self.vehicle_weapons[vi],
@@ -4610,7 +4721,7 @@ impl SimSession {
             }
             if ev.chip_ejection && !veh.destroyed {
                 if !veh.is_player && self.mission_runtime.is_none() {
-                    veh.occupied = false;
+                    veh.driver_lost |= std::mem::take(&mut veh.occupied);
                 }
                 self.events
                     .push(SimEvent::DriverEjected { vehicle_id: veh.id });
@@ -4666,6 +4777,31 @@ impl SimSession {
             }
         }
         let pedestrian_cuts = self.resolve_vehicle_collisions(dt);
+        // 0x10079110 credits the other actor of a fatal contact (0x100795ee), and CAR +0x88
+        // then scores and blasts like any other death (0x100680b1, 0x10068489).
+        for i in 0..self.vehicles.len() {
+            let car = &mut self.vehicles[i];
+            let Some(attacker) = car.crash_death.take() else {
+                continue;
+            };
+            let position = car.position;
+            self.events.push(SimEvent::VehicleDestroyed {
+                target_id: car.id,
+                attacker_id: attacker,
+                position,
+                message: format!("{} crashed and burned!", car.driver_name),
+                on_foot: false,
+            });
+            if !self.vehicles[i].spec.is_bunker() {
+                weapons::death_blast(
+                    position,
+                    attacker,
+                    &mut self.vehicles,
+                    &mut self.events,
+                    &mut blasts,
+                );
+            }
+        }
         #[cfg(test)]
         mission::wave75::trace_pairs(self);
 
@@ -4729,7 +4865,7 @@ impl SimSession {
                 let peers = self
                     .remote_pedestrians
                     .iter()
-                    .filter(|p| p.peer_id != shot.owner_vehicle_id)
+                    .filter(|p| p.peer_id != shot.owner_vehicle_id && !p.is_dead())
                     .map(|p| (Some(p.peer_id), p.position));
                 let (position, peer) =
                     weapons::beam_pedestrian(p_start, p_end, local.into_iter().chain(peers))?;
@@ -4794,7 +4930,7 @@ impl SimSession {
             let hit_local = hit_ped.is_some();
             if !hit_local && !p_cosmetic {
                 for rp in &self.remote_pedestrians {
-                    if rp.peer_id == p_owner {
+                    if rp.peer_id == p_owner || rp.is_dead() {
                         continue;
                     }
                     let center = rp.position + Vec3::Y * 0.95;
@@ -5010,6 +5146,33 @@ impl SimSession {
                 respawn_on_foot = true;
             }
         }
+        // A peer never runs our blasts, so the splash on their body is ours to report.
+        for blast in &blasts {
+            let (
+                Some(attacker_id),
+                Some(&SimEvent::Explosion {
+                    position: center,
+                    radius,
+                }),
+            ) = (blast.owner, self.events.get(blast.event))
+            else {
+                continue;
+            };
+            for peer in self.remote_pedestrians.iter().filter(|p| !p.is_dead()) {
+                let damage = blast.damage
+                    * weapons::splash_falloff(blast.class, peer.position.distance(center), radius);
+                if damage > 0. {
+                    self.events.push(SimEvent::VehicleHit {
+                        target_id: peer.peer_id,
+                        attacker_id,
+                        damage,
+                        position: peer.position,
+                        weapon_class: blast.class,
+                        from_handgun: false,
+                    });
+                }
+            }
+        }
         // BUNK +88 constructs a visual effect at 0x10052b9b, without
         // CAR's radial damage call. Keep it out of the PEDO splash pass.
         for event in &self.events {
@@ -5117,8 +5280,9 @@ impl SimSession {
             self.foot_death();
         }
 
-        let pedestrians = self.objective_pedestrians();
+        let pedestrians = self.objective_pedestrians(false);
         let before_mode = self.events.len();
+        self.mode_runtime.remote_fuse = self.local_peer_id.is_some() && !self.mp_is_host;
         let before_tick = self.mode_runtime.match_time;
         let expired = self.mode_runtime.step_with_pedestrians(
             dt,

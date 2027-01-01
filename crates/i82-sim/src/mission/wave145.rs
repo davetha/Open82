@@ -79,7 +79,12 @@ fn wave145_messages() {
         ),
         Some(2)
     );
-    let SimEvent::VehicleDestroyed { message, .. } = &events[0] else {
+    let [
+        SimEvent::PotatoDetonated { vehicle_id: 2 },
+        SimEvent::VehicleDestroyed { message, .. },
+        ..,
+    ] = &events[..]
+    else {
         panic!("missing expiry")
     };
     assert_eq!(message, "Red held the hot potato too long!");

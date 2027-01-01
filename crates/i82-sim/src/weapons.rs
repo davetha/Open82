@@ -1387,6 +1387,10 @@ pub enum SimEvent {
         #[serde(default)]
         on_foot: bool,
     },
+    /// The fuse ran out. Only the host counts it, so the holder reports no kill.
+    PotatoDetonated {
+        vehicle_id: u32,
+    },
     /// A .45 headshot. The car survives, so it leaves no wreck.
     DriverKilled {
         vehicle_id: u32,
@@ -3053,6 +3057,8 @@ pub(crate) fn seeker_warnings(car: &mut VehicleState, levels: [u8; 2], events: &
 
 /// Wire name of a .45 hit. Older clients read an unknown name as a slug.
 pub const HANDGUN_SLUG: &str = "handgun";
+/// The host's order to a remote Hot Potato holder whose fuse ran out.
+pub const POTATO_SLUG: &str = "hot_potato";
 
 // Peer packets carry the authoritative damage amount, but the receiver
 // owns the victim's shields and the outgoing car's pending flag. A

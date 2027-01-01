@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use bevy::prelude::*;
+use i82_formats::ascii::WeatherKind;
 use i82_render::I82RenderConfig;
 use i82_render::realism::RealismOptions;
 use i82_sim::CustomBotConfig;
@@ -41,6 +42,7 @@ pub struct LaunchSpec {
     pub time_limit_min: Option<u32>,
     pub condition_limit: Option<u32>,
     pub low_gravity: bool,
+    pub weather: WeatherKind,
     pub custom_ai_roster: Option<Vec<CustomBotConfig>>,
 }
 
@@ -146,6 +148,28 @@ pub const RETAIL_RESTRICT_FLAGS: &[(&str, &str)] = &[
 /// restriction flags, which the server already sends to every player.
 pub const LOW_GRAVITY_FLAG: &str = "low_gravity";
 
+/// The Lost Features weathers, with the room rule that carries each one.
+pub const LOST_WEATHERS: &[(WeatherKind, &str, &str)] = &[
+    (WeatherKind::None, "", "MAP DEFAULT"),
+    (WeatherKind::Raining, "weather_rain", "RAIN"),
+    (WeatherKind::Thunderstorm, "weather_storm", "THUNDERSTORM"),
+    (WeatherKind::Snowing, "weather_snow", "SNOW"),
+    (WeatherKind::Windy, "weather_wind", "WIND"),
+    (WeatherKind::Bugs, "weather_bugs", "BUGS"),
+];
+
+pub fn lost_weather_index(flags: &[String]) -> usize {
+    LOST_WEATHERS
+        .iter()
+        .position(|(_, flag, _)| flags.iter().any(|f| f == flag))
+        .unwrap_or(0)
+}
+
+/// Rules that only exist while Lost Features are on.
+pub fn is_lost_rule(flag: &str) -> bool {
+    flag == LOW_GRAVITY_FLAG || flag.starts_with("weather_")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsPreset {
     Classic1999,
@@ -227,6 +251,14 @@ impl GraphicsPreset {
         }
     }
 }
+
+/// Cash is never paid online (0x10042092), so a Scored room could not be won.
+pub const ONLINE_GAME_MODES: &[GameMode] = &[
+    GameMode::KillFest,
+    GameMode::CaptureTheTrout,
+    GameMode::HotPotato,
+    GameMode::Race,
+];
 
 pub const ALL_GAME_MODES: &[GameMode] = &[
     GameMode::KillFest,
@@ -449,6 +481,8 @@ pub struct ShellState {
     pub ia_time_limit_min: u32,
     pub ia_condition_limit: u32,
     pub ia_low_gravity: bool,
+    /// Index into [`LOST_WEATHERS`].
+    pub ia_weather: usize,
     pub ia_custom_roster: Vec<CustomBotConfig>,
     pub ia_use_custom_roster: bool,
     pub host_room_name: String,
@@ -519,6 +553,14 @@ pub struct ShellState {
 }
 
 impl ShellState {
+    pub fn ia_lost_weather(&self) -> WeatherKind {
+        if self.lost_features {
+            LOST_WEATHERS[self.ia_weather % LOST_WEATHERS.len()].0
+        } else {
+            WeatherKind::None
+        }
+    }
+
     pub fn new(
         start_in_menu: bool,
         initial_level: String,
@@ -540,6 +582,7 @@ impl ShellState {
             ia_skill: 1,
             ia_time_limit_min: 0,
             ia_low_gravity: false,
+            ia_weather: 0,
             ia_condition_limit: 0,
             ia_custom_roster: vec![
                 CustomBotConfig {

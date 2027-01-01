@@ -14,9 +14,9 @@ use crate::shell::garage::{
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
-    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE,
-    LOW_GRAVITY_FLAG, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
-    WEIGHT_CLASS_LIMITS, get_keybind,
+    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS,
+    LOW_GRAVITY_FLAG, ONLINE_GAME_MODES, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen,
+    ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, lost_weather_index,
 };
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
@@ -163,6 +163,8 @@ pub enum ShellAction {
     CycleIaCondition(i32),
     ToggleIaCustomRoster,
     ToggleIaLowGravity,
+    CycleIaWeather,
+    HostCycleWeather,
     CycleCustomBotLevel(usize, i32),
     CycleCustomBotVehicle(usize),
     CycleCustomBotTeam(usize),
@@ -2037,6 +2039,14 @@ fn render_instant_action_screen(
             ShellAction::ToggleIaLowGravity,
             chrome,
         );
+        spawn_push_btn(
+            commands,
+            left,
+            "Weather [LOST]",
+            LOST_WEATHERS[shell.ia_weather % LOST_WEATHERS.len()].2,
+            ShellAction::CycleIaWeather,
+            chrome,
+        );
     }
     spawn_push_btn(
         commands,
@@ -2977,7 +2987,7 @@ fn render_host_mp_screen(
         .get(shell.host_arena_idx % arenas.len().max(1))
         .map(|a| a.1.as_str())
         .unwrap_or("m10");
-    let mode_lbl = ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()].label();
+    let mode_lbl = ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()].label();
     let skill_lbl = match shell.host_ai_skill {
         0 => "Easy",
         2 => "Hard",
@@ -3193,8 +3203,16 @@ fn render_host_mp_screen(
             ShellAction::HostToggleRestrict(LOW_GRAVITY_FLAG),
             chrome,
         );
+        spawn_push_btn(
+            commands,
+            form,
+            "Weather [LOST]",
+            LOST_WEATHERS[lost_weather_index(&shell.host_restrict_flags)].2,
+            ShellAction::HostCycleWeather,
+            chrome,
+        );
     }
-    if ALL_GAME_MODES[shell.host_mode_idx % ALL_GAME_MODES.len()] == GameMode::KillFest {
+    if ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()] == GameMode::KillFest {
         spawn_push_btn(
             commands,
             form,
@@ -4692,7 +4710,7 @@ fn render_lost_features_screen(
     commands.spawn((
         ChildOf(right),
         Text::new(format!(
-            "UNREFERENCED AUDIO ({total} CLIPS - PAGE {}/{total_pages})",
+            "LOST AUDIO, UNUSED FIRST ({total} CLIPS - PAGE {}/{total_pages})",
             page + 1
         )),
         TextFont {
@@ -6763,17 +6781,14 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::IaMode | DropdownId::HostMode => {
-            let sel = if dd == DropdownId::IaMode {
-                shell.ia_mode_idx
+            let (modes, sel) = if dd == DropdownId::IaMode {
+                (ALL_GAME_MODES, shell.ia_mode_idx)
             } else {
-                shell.host_mode_idx
+                (ONLINE_GAME_MODES, shell.host_mode_idx)
             };
             (
                 "SELECT GAME MODE".to_string(),
-                ALL_GAME_MODES
-                    .iter()
-                    .map(|m| m.label().to_string())
-                    .collect(),
+                modes.iter().map(|m| m.label().to_string()).collect(),
                 sel,
                 false,
             )

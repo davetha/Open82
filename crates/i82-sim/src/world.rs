@@ -423,6 +423,15 @@ fn configured_gravity(vfs: &dyn VfsProvider) -> f32 {
 pub const LOW_GRAVITY: f32 = 9.8;
 
 impl SimWorld {
+    /// Lost Features weather. `None` restores what the map asks for.
+    pub fn set_weather(&mut self, kind: WeatherKind) {
+        self.weather = if kind == WeatherKind::None {
+            self.arena_weather
+        } else {
+            kind
+        };
+    }
+
     pub fn set_low_gravity(&mut self, on: bool) {
         self.gravity = if on {
             self.arena_gravity.min(LOW_GRAVITY)
@@ -449,6 +458,7 @@ impl WeatherState {
         player: Option<(Vec3, Vec3)>,
         dt: f32,
         rng: &mut u32,
+        drops: &mut Vec<glam::Vec2>,
     ) -> Vec3 {
         // 0x100c9554, 0x100c97cf. The first update belongs to the
         // weather object, even when it is created after simulation start.
@@ -489,8 +499,12 @@ impl WeatherState {
                     1.
                 } / speed;
                 while self.particle_delay < 0. {
-                    draw();
-                    draw();
+                    let mut across = || f32::from(draw() % 1000) * 0.001;
+                    let at = glam::Vec2::new(across(), across());
+                    // Nobody collects them on a server or in a test.
+                    if drops.len() < 64 {
+                        drops.push(at);
+                    }
                     self.particle_delay += period;
                 }
             }
@@ -650,6 +664,7 @@ pub struct SimWorld {
     pub gravity: f32,
     /// `gravity` as loaded, before the Lost Features low-gravity option.
     arena_gravity: f32,
+    arena_weather: WeatherKind,
     /// Global particle setting (DLL 0x102edd18 + 0x188). Independent of wet physics.
     pub particle_detail: f32,
     pub weather: i82_formats::ascii::WeatherKind,
@@ -1612,6 +1627,7 @@ impl SimWorld {
             water_level: msa.water.level,
             gravity: configured_gravity(vfs),
             arena_gravity: configured_gravity(vfs),
+            arena_weather: msa.world.weather,
             particle_detail: 1.0,
             weather: msa.world.weather,
             music_track: msa.music_track,
@@ -3257,6 +3273,15 @@ impl SimWorld {
         )
     }
 
+    /// `wind.wav` ships but nothing in the retail game plays it.
+    pub fn weather_loop(&self) -> Option<&'static str> {
+        if self.rain_effects() {
+            Some("envrain2.wav")
+        } else {
+            (self.weather == WeatherKind::Windy).then_some("wind.wav")
+        }
+    }
+
     // 0x1009a712 compares the two actor axes, even at the same position.
     pub fn activate_switch_near(
         &mut self,
@@ -3579,6 +3604,7 @@ fn wave112_weather_clocks_and_draw_order() {
     use crate::vehicle::{RETAIL_SEED, retail_draw};
     let forward = Some((Vec3::Z * 4., Vec3::Z));
     let reverse = Some((-Vec3::Z * 4., Vec3::Z));
+    let mut drops = Vec::new();
     for (kind, player, draws) in [
         (WeatherKind::None, forward, 0),
         (WeatherKind::Snowing, forward, 1),
@@ -3589,9 +3615,12 @@ fn wave112_weather_clocks_and_draw_order() {
     ] {
         let mut state = WeatherState::default();
         let mut rng = RETAIL_SEED;
-        assert_eq!(state.advance(kind, player, 0.5, &mut rng), Vec3::ZERO);
+        assert_eq!(
+            state.advance(kind, player, 0.5, &mut rng, &mut drops),
+            Vec3::ZERO
+        );
         assert_eq!(rng, RETAIL_SEED);
-        let wind = state.advance(kind, player, 0.5, &mut rng);
+        let wind = state.advance(kind, player, 0.5, &mut rng, &mut drops);
         let mut expected = RETAIL_SEED;
         let mut roll = 0;
         for _ in 0..draws {
@@ -3605,8 +3634,14 @@ fn wave112_weather_clocks_and_draw_order() {
     }
     let mut storm = WeatherState::default();
     let mut rng = RETAIL_SEED;
+    assert_eq!(drops.len(), 2 + 3 + 1);
+    assert!(
+        drops
+            .iter()
+            .all(|d| d.min_element() >= 0. && d.max_element() < 1.)
+    );
     let mut tick = |state: &mut WeatherState, dt| {
-        state.advance(WeatherKind::Thunderstorm, None, dt, &mut rng);
+        state.advance(WeatherKind::Thunderstorm, None, dt, &mut rng, &mut drops);
     };
     tick(&mut storm, 1.);
     for _ in 0..11 {
@@ -3625,7 +3660,7 @@ fn wave112_weather_clocks_and_draw_order() {
     tick(&mut storm, 0.1);
     assert!((3.0..13.0).contains(&storm.storm_delay) && !storm.flash);
     assert_eq!(
-        storm.advance(WeatherKind::Snowing, forward, 0.5, &mut rng),
+        storm.advance(WeatherKind::Snowing, forward, 0.5, &mut rng, &mut drops),
         Vec3::ZERO
     );
 }

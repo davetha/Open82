@@ -81,8 +81,13 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
     let remaining_sec = mr
         .match_exit_deadline
         .map(|d| (d - f64::from(mr.match_time)).max(0.0));
+    let result = mr.result.clone().filter(|_| mr.match_over).map(|mut end| {
+        end.vehicle_id = session.to_wire_vid(end.vehicle_id);
+        end
+    });
     serde_json::json!({
         "type": "mode_sync",
+        "result": result,
         "mode": mr.mode.slug(),
         "team_count": mr.team_count,
         "team_scores": mr.team_scores,
@@ -103,6 +108,7 @@ mod gamepad;
 pub mod ground_strips;
 pub mod preload;
 pub mod scene;
+pub mod screen_drops;
 pub mod shell;
 pub mod storm_bolt;
 
@@ -420,6 +426,7 @@ pub struct PendingSceneReload {
     pub next_time_limit_min: Option<u32>,
     pub next_condition_limit: Option<u32>,
     pub next_low_gravity: Option<bool>,
+    pub next_weather: Option<i82_formats::ascii::WeatherKind>,
     pub next_custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
     pub clear_custom_ai_roster: bool,
 }
@@ -1703,6 +1710,8 @@ pub struct VfxAssets {
     /// Retail `wfx_rain.tga` (DLL `0x1019cb20`, `arg2 == 0`): 0.4 s expanding water raindrop ripple.
     pub rain_ripple_mat: Handle<StandardMaterial>,
     pub snow_mat: Handle<StandardMaterial>,
+    pub bug_mat: Handle<StandardMaterial>,
+    pub screen_drop_tex: Option<Handle<Image>>,
     pub burn_decal_mat: Handle<StandardMaterial>,
     pub bullet_spark_mat: Handle<StandardMaterial>,
     pub acid_spray_mat: Handle<StandardMaterial>,
@@ -2100,7 +2109,7 @@ impl VfxAssets {
             }),
             water_drop_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.92, 0.98, 1.0, 0.88),
-                base_color_texture: water_drop_tex,
+                base_color_texture: water_drop_tex.clone(),
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -2134,6 +2143,17 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
+            // No bug art shipped, so these are leaf sprites tinted nearly black.
+            bug_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.05, 0.06, 0.02),
+                base_color_texture: leaf_burst_tex.clone(),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+            screen_drop_tex: water_drop_tex,
             leaf_burst_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.90, 0.96, 0.84, 0.86),
                 base_color_texture: leaf_burst_tex,
@@ -2386,7 +2406,9 @@ pub fn ped_anim_code_to_clip(code: u8) -> usize {
 }
 
 pub(crate) fn ped_animation_code(ped: &PedestrianState) -> u8 {
-    if ped.swimming {
+    if ped.health <= 0.0 {
+        i82_sim::PedAnimState::Collapse as u8
+    } else if ped.swimming {
         6
     } else if ped.roll_timer > 0.0 {
         if ped.roll_dir < 0.0 { 3 } else { 4 }
@@ -5052,7 +5074,12 @@ pub fn step_simulation_system(
                         attacker_id,
                         on_foot,
                         ..
-                    } if Some(*target_id) == own_vid && (*on_foot || p_vid.is_some()) => {
+                    } if Some(*target_id) == own_vid
+                        && (*on_foot || p_vid.is_some())
+                        && !evs.iter().any(|e| {
+                            matches!(e, SimEvent::PotatoDetonated { vehicle_id } if vehicle_id == target_id)
+                        }) =>
+                    {
                         let att_json = match attacker_id {
                             Some(aid) => {
                                 format!(
@@ -5063,6 +5090,15 @@ pub fn step_simulation_system(
                             None => String::new(),
                         };
                         queue_outbound_mp_json(format!("{{\"type\":\"killed\"{att_json}}}"));
+                    }
+                    SimEvent::PotatoDetonated { vehicle_id }
+                        if sim_res.session.remote_vehicle_ids.contains(vehicle_id) =>
+                    {
+                        queue_outbound_mp_json(format!(
+                            "{{\"type\":\"damage\",\"target_peer_id\":{},\"amount\":1.0,\"weapon_class\":\"{}\",\"bot_id\":null}}",
+                            vehicle_id,
+                            i82_sim::weapons::POTATO_SLUG
+                        ));
                     }
                     SimEvent::DriverKilled {
                         vehicle_id,
@@ -6083,11 +6119,7 @@ pub fn step_simulation_system(
         let skid_vol = tire_mix.skid_vol;
         let road_vol = tire_mix.road_vol;
         let road_pitch = tire_mix.road_pitch;
-        let weather_ambient = sim_res
-            .session
-            .world
-            .rain_effects()
-            .then(|| "envrain2.wav".to_string());
+        let weather_ambient = sim_res.session.world.weather_loop().map(str::to_string);
         let msa_loop_ambient = weather_ambient.or_else(|| {
             sim_res
                 .session
@@ -6424,11 +6456,7 @@ pub fn step_simulation_system(
         );
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let weather_ambient = sim_res
-                .session
-                .world
-                .rain_effects()
-                .then(|| "envrain2.wav".to_string());
+            let weather_ambient = sim_res.session.world.weather_loop().map(str::to_string);
             let msa_loop_ambient = weather_ambient.or_else(|| {
                 sim_res
                     .session
@@ -9859,6 +9887,17 @@ pub fn animate_pedestrian_rig_system(
     for mut rig in &mut rig_q {
         if let Some(id) = rig.peer_id {
             if let Some(rp) = sim.remote_pedestrians.iter().find(|rp| rp.peer_id == id) {
+                if rp.is_dead()
+                    && let Some((clip, duration)) = i82_sim::PedAnimState::Collapse.clip()
+                {
+                    if rig.clip != clip {
+                        (rig.clip, rig.phase) = (clip, 0.0);
+                    }
+                    rig.phase = (rig.phase + dt).min(duration);
+                    rig.override_duration = Some(duration);
+                    rig.recoil = None;
+                    continue;
+                }
                 rig.override_duration = None;
                 let code = if rp.anim == 0 && !rp.grounded {
                     2
@@ -11128,6 +11167,52 @@ pub fn step_vfx_and_extras_system(
             }
         }
 
+        // Retail never drew these two, so the look is ours: blown leaves and dust, and a swarm.
+        let windy = sim.world.weather == i82_formats::ascii::WeatherKind::Windy;
+        if windy || sim.world.weather == i82_formats::ascii::WeatherKind::Bugs {
+            let focus = sim.player_position();
+            let gust = sim.wind.normalize_or(Vec3::X);
+            for k in 0..3 {
+                let seed = time.elapsed_secs() * 19.3 + k as f32 * 7.13;
+                let spread = Vec3::new(
+                    (seed * 3.7).sin() * 24.0,
+                    0.4 + (seed * 2.1).sin().abs() * 5.0,
+                    (seed * 5.3).cos() * 24.0,
+                );
+                let (velocity, age, scale, mat) = if windy {
+                    let dust = k == 0;
+                    (
+                        gust * 17.0 + Vec3::Y * (seed * 1.3).sin(),
+                        1.4,
+                        if dust { 1.6 } else { 0.3 },
+                        if dust {
+                            vfx_a.dust_mat.clone()
+                        } else {
+                            vfx_a.leaf_burst_mat.clone()
+                        },
+                    )
+                } else {
+                    let drift = Vec3::new((seed * 1.9).sin(), 0.2, (seed * 2.7).cos());
+                    (drift * 2.2, 1.8, 0.13, vfx_a.bug_mat.clone())
+                };
+                commands.spawn((
+                    ParticleVfx {
+                        velocity,
+                        gravity: 0.0,
+                        age: 0.0,
+                        max_age: age,
+                        start_scale: scale,
+                        end_scale: scale,
+                    },
+                    Mesh3d(vfx_a.billboard_mesh.clone()),
+                    MeshMaterial3d(mat),
+                    Transform::from_translation(focus + spread - velocity * age * 0.4)
+                        .with_rotation(cam_rot),
+                    ChildOf(sim_res.arena_root),
+                ));
+            }
+        }
+
         for (idx, (wake_pos, veh_vel)) in pending_wakes.into_iter().enumerate() {
             // Retail DLL 0x100cb610 / 0x1019cd34: spawn per-wheel water wakes & spray on the water plane.
             let mat = if (idx as u32 + tick_phase).is_multiple_of(2) {
@@ -11925,6 +12010,11 @@ pub fn process_pending_reload(
         .next_low_gravity
         .take()
         .unwrap_or_else(|| active_sim.as_ref().is_some_and(|s| s.session.low_gravity));
+    let lost_weather = pending.next_weather.take().unwrap_or_else(|| {
+        active_sim
+            .as_ref()
+            .map_or_else(Default::default, |s| s.session.lost_weather)
+    });
     if pending.clear_custom_ai_roster {
         pending.clear_custom_ai_roster = false;
         preserved_custom_roster = None;
@@ -12007,6 +12097,7 @@ pub fn process_pending_reload(
                 new_sim.session.bail_out_dive = sh.bail_out_dive;
             }
             new_sim.session.set_low_gravity(low_gravity);
+            new_sim.session.set_lost_weather(lost_weather);
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim
                 .session
@@ -12919,6 +13010,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 sync_no2_flames_system.after(step_simulation_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
+                screen_drops::screen_drops_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_debug_overlay_system,
             ),
@@ -14023,6 +14115,7 @@ mod wasm_entry {
             "bhawkcry.wav",
             "bplaneov.wav",
             "envrain2.wav",
+            "wind.wav",
             "bthunder.wav",
             "phitvehi.wav",
             "regen.wav",
@@ -16596,6 +16689,7 @@ mod wasm_entry {
                 sync_no2_flames_system.after(step_simulation_system),
                 ground_strips::sync_ground_strips_system.after(step_simulation_system),
                 storm_bolt::expire_storm_bolts,
+                screen_drops::screen_drops_system.after(step_simulation_system),
                 sync_decoy_visuals_system.after(step_simulation_system),
                 sync_mission_actors_system.after(step_simulation_system),
             ),

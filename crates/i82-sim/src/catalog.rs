@@ -874,13 +874,31 @@ pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> G
     }
 }
 
+/// Sounds on the disc that no other retail file or the game code names.
+const UNUSED_CLIPS: &str = "an001x05 an004x16 an005v06 an005x01 an006v11 an006v12 an006v22 an008x01 an008x11 an008x20 \
+    an010v23 an012v13 an012v15 an012x07 an012x13 an012x15 an014x00 an015v06 an016v10 an016x02 \
+    an017x01 an017x03 an017x05 an017x10 an020v03 an020v12 an020x04 an021x00 an021x01 an021x04 \
+    an021x14 an022v12 an023x06 an023x11 an025x06 an102x05 an103x02 an103x05 an103x10 an114v18 \
+    an114x06 an114x13 an116x01 an116x03 an116x06 an123v16 an123v17 an123v18 an123x04 an124x04 \
+    an218v23 an218v24 an218v25 bchaincl bpowline bwolvesh carroll envdrop1 ep006v00 ep006x01 \
+    ep013x00 ep014x00 gngrov04 gnskyv09 gnskyv11 gnskyx24 gntauv31 gntauv34 gntauv49 gntauv63 \
+    gntaux34 gntaux50 gntaux51 gntaux57 gntaux59 gntaux63 gntaux69 gntaux88 sirenoff sirenon \
+    tmudimpa tsanimpa twatimpa wfiredrp wind wlarfirb wmcan";
+
+/// The Lost Vault's audio list, with the sounds nobody ever heard first.
 pub fn scan_unreferenced_audio_clips(vfs: &dyn VfsProvider) -> Vec<String> {
+    let unused = |clip: &String| {
+        UNUSED_CLIPS
+            .split_whitespace()
+            .any(|name| clip.strip_suffix(".wav") == Some(name))
+    };
     let mut clips: Vec<String> = vfs
         .list_by_ext("wav")
         .into_iter()
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| {
-            s.starts_with("ep")
+            unused(s)
+                || s.starts_with("ep")
                 || s.starts_with("gn")
                 || s.starts_with("ta")
                 || s.starts_with("sk")
@@ -893,7 +911,7 @@ pub fn scan_unreferenced_audio_clips(vfs: &dyn VfsProvider) -> Vec<String> {
                 || s.contains("heli")
         })
         .collect();
-    clips.sort();
+    clips.sort_by_key(|clip| (!unused(clip), clip.clone()));
     clips.dedup();
     clips
 }

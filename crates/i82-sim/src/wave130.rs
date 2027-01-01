@@ -37,6 +37,8 @@ fn duel(mode: GameMode, teams: u8) -> SimSession {
     }
     sim.mode_runtime = ModeRuntime::new(mode, &sim.world, &sim.vehicles);
     sim.mode_runtime.team_count = teams;
+    // Only the host runs the Hot Potato fuse online.
+    sim.mp_is_host = true;
     sim
 }
 
