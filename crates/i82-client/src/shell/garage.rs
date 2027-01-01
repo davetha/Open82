@@ -146,7 +146,7 @@ pub fn lost_vault_garage_vehicles() -> Vec<VehicleCatalogEntry> {
             engine_power: 1200.0,
             engine_power_tiers: vec![1200.0, 1400.0, 1600.0, 1800.0],
             coef_drag: 4.0,
-            snap_file: "cftbik01.rim".into(),
+            snap_file: String::new(),
             silhouette_file: "svcwcr04.rim".into(),
             paints: vec![],
             custom_paints: vec![],
@@ -200,7 +200,7 @@ pub fn lost_vault_garage_vehicles() -> Vec<VehicleCatalogEntry> {
             engine_power: 1400.0,
             engine_power_tiers: vec![1400.0, 1550.0, 1700.0, 1900.0],
             coef_drag: 8.0,
-            snap_file: "cftbik02.rim".into(),
+            snap_file: String::new(),
             silhouette_file: "svcwcr04.rim".into(),
             paints: vec![],
             custom_paints: vec![],
@@ -221,7 +221,7 @@ pub fn lost_vault_garage_vehicles() -> Vec<VehicleCatalogEntry> {
             engine_power: 1800.0,
             engine_power_tiers: vec![1800.0, 2100.0, 2400.0, 2800.0],
             coef_drag: 10.0,
-            snap_file: "cftbik01.rim".into(),
+            snap_file: String::new(),
             silhouette_file: "svcwcr04.rim".into(),
             paints: vec![],
             custom_paints: vec![],
@@ -1727,7 +1727,8 @@ pub fn weapons_with_lost(catalog: &GarageCatalog, include_lost: bool) -> Vec<Wea
 pub fn vehicles_with_lost(catalog: &GarageCatalog, include_lost: bool) -> Vec<VehicleCatalogEntry> {
     let mut list = catalog.vehicles.clone();
     if include_lost {
-        for lv in lost_vault_garage_vehicles() {
+        let lost = lost_vault_garage_vehicles().into_iter();
+        for lv in lost.chain(catalog.mission_only_vehicles.iter().cloned()) {
             if !list.iter().any(|v| v.vdf.eq_ignore_ascii_case(&lv.vdf)) {
                 list.push(lv);
             }
@@ -1791,6 +1792,27 @@ mod tests {
         default_brakes_tiers, default_engine_tiers, default_suspension_tiers,
         default_transmission_tiers,
     };
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave292_ranks_light_drill_is_in_the_garage_once() {
+        let dir =
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82"));
+        let vfs = i82_vfs::LocalDirProvider::open(dir).expect("game files");
+        let catalog = i82_sim::catalog::build_garage_catalog(&vfs, Some(dir));
+        let drill = |lost| {
+            let mut cars = vehicles_with_lost(&catalog, lost);
+            cars.retain(|c| c.vdf == "t07rank.vdf");
+            cars
+        };
+        assert!(drill(false).is_empty());
+        let cars = drill(true);
+        assert_eq!(cars.len(), 1);
+        assert!(cars[0].name.starts_with("[LOST]"));
+        assert_eq!(cars[0].snap_file, "drlsnap.rim");
+        assert_eq!(cars[0].variants.len(), 1);
+        assert!(!cars[0].variants[0].weapons.is_empty());
+    }
 
     /// Every shipped part mounts on some vehicle, and wherever it fits, a click on any square it
     /// would cover mounts it.
@@ -2053,6 +2075,7 @@ mod tests {
             credits_lines: vec![],
             lost_audio_clips: vec![],
             lost_texts: vec![],
+            ..Default::default()
         };
         let vdf_text = g.build_vdf_text(&car, std::slice::from_ref(&car), &catalog, false);
         let parsed = parse_vdf(&vdf_text).expect("valid retail VDF");

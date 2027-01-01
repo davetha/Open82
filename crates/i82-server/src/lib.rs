@@ -14,9 +14,9 @@ use i82_formats::image_fmt::{RimfPixelFormat, decode_bmp, decode_tga, parse_rimf
 pub use i82_sim::catalog::{
     ArenaInfo, GarageCatalog, InstantPresetEntry, UpgradeTierInfo, VehicleCatalogEntry,
     VehicleVariantEntry, WeaponCatalogEntry, default_brakes_tiers, default_engine_tiers,
-    default_suspension_tiers, default_transmission_tiers, scan_arenas, scan_chassis_grids,
-    scan_credits_lines, scan_instant_presets, scan_poetry_clips, scan_unreferenced_audio_clips,
-    scan_vehicles, scan_weapons,
+    default_suspension_tiers, default_transmission_tiers, scan_all_vehicles, scan_arenas,
+    scan_chassis_grids, scan_credits_lines, scan_instant_presets, scan_poetry_clips,
+    scan_unreferenced_audio_clips, scan_weapons,
 };
 use i82_vfs::{LocalDirProvider, VfsError, VfsIndex, VfsProvider, ZfsArchive, sha256_hex};
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -64,6 +64,7 @@ pub struct AppState {
     pub index: Arc<VfsIndex>,
     pub arenas: Arc<Vec<ArenaInfo>>,
     pub vehicles: Arc<Vec<VehicleCatalogEntry>>,
+    pub mission_only_vehicles: Arc<Vec<VehicleCatalogEntry>>,
     pub weapons: Arc<Vec<WeaponCatalogEntry>>,
     pub grids: Arc<BTreeMap<String, ChassisGridDef>>,
     pub instant_presets: Arc<Vec<InstantPresetEntry>>,
@@ -79,7 +80,8 @@ impl AppState {
         let vfs = Arc::new(LocalDirProvider::open(&game_dir)?);
         let index = Arc::new(vfs.build_index(compute_hashes)?);
         let arenas = Arc::new(scan_arenas(vfs.as_ref()));
-        let vehicles = Arc::new(scan_vehicles(vfs.as_ref(), Some(&game_dir)));
+        let (vehicles, mission_only) = scan_all_vehicles(vfs.as_ref(), Some(&game_dir));
+        let (vehicles, mission_only_vehicles) = (Arc::new(vehicles), Arc::new(mission_only));
         let weapons = Arc::new(scan_weapons(vfs.as_ref()));
         let grids = Arc::new(scan_chassis_grids(vfs.as_ref()));
         let instant_presets = Arc::new(scan_instant_presets(Some(&game_dir), vfs.as_ref()));
@@ -103,6 +105,7 @@ impl AppState {
             index,
             arenas,
             vehicles,
+            mission_only_vehicles,
             weapons,
             grids,
             instant_presets,
@@ -262,6 +265,7 @@ async fn get_garage_catalog(State(state): State<AppState>) -> Response {
         credits_lines: scan_credits_lines(Some(&state.game_dir), state.vfs.as_ref()),
         lost_audio_clips: scan_unreferenced_audio_clips(state.vfs.as_ref()),
         lost_texts: i82_sim::catalog::unused_objectives(state.vfs.as_ref()),
+        mission_only_vehicles: state.mission_only_vehicles.as_ref().clone(),
     };
     json_response(&catalog, None)
 }

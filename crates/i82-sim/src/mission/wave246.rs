@@ -224,3 +224,52 @@ fn wave281_a_driver_on_foot_takes_an_occupied_car() {
         assert_eq!(walks, !players_car);
     }
 }
+
+/// Cutter blades go for whoever is in their way (0x101a130e), computer drivers on foot included.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave292_cutters_hurt_a_bot_on_foot() {
+    let Some(mut sim) = arena(GameMode::KillFest) else {
+        return;
+    };
+    let all = bots(&sim);
+    for &i in &all {
+        sim.vehicles[i].position += Vec3::X * 400.;
+    }
+    sim.throw_out_driver(all[0]);
+    let car = &mut sim.vehicles[0];
+    car.spec.has_carbide_cutters = true;
+    car.contact_damage_bonus = 7000.;
+    car.velocity = Vec3::ZERO;
+    let points = &car.spec.weapon_hardpoints;
+    let (_, mount) = points.iter().find(|(n, _)| n.contains("bumpl")).unwrap();
+    let nose = car.position + car.rotation * (*mount + Vec3::new(0., 0.2, 0.6));
+    let ped = &mut sim.bots_on_foot[0].ped;
+    ped.position = nose - Vec3::Y * crate::pedestrian::HALF_HEIGHT;
+    let before = ped.health;
+    sim.resolve_vehicle_collisions(FIXED_DT);
+    sim.step_bots_on_foot(&[], FIXED_DT);
+    assert!(sim.bots_on_foot[0].ped.health < before);
+}
+
+/// Touching a car always gives 2 m/s away from it (0x10095d07), so nobody stays on a roof.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave292_nobody_stays_on_a_roof() {
+    let Some(mut sim) = arena(GameMode::KillFest) else {
+        return;
+    };
+    for &i in &bots(&sim) {
+        sim.vehicles[i].position += Vec3::X * 400.;
+    }
+    assert!(sim.exit_to_pedestrian(true));
+    sim.vehicles[0].velocity = Vec3::ZERO;
+    sim.pedestrian.position = sim.vehicles[0].position + Vec3::Y * 2.;
+    sim.pedestrian.grounded = false;
+    for _ in 0..240 {
+        sim.step(FIXED_DT, &Default::default());
+    }
+    let away = sim.pedestrian.position - sim.vehicles[0].position;
+    assert!(sim.pedestrian.grounded && sim.pedestrian.health > 0.);
+    assert!(away.with_y(0.).length() > 0.9, "{away}");
+}

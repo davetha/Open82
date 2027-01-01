@@ -11635,13 +11635,57 @@ fn player_figure(team: i32, peer_id: u32) -> &'static str {
     by_team.unwrap_or(&figures[peer_id as usize % figures.len()])
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Seconds a dead person lies there, also when they are back in the game by then (`0x10099562`).
+const BODY_TIME: f32 = 15.0;
+
+/// A dead person's figure, and how long it has been lying there.
+#[derive(Component, Default)]
+pub struct FallenBody(f32);
+
+#[derive(Debug, PartialEq)]
+enum BodyFate {
+    Lies,
+    Hidden,
+    /// The person lives again elsewhere. This figure stays as the body, a new one follows them.
+    LeftBehind,
+    Gone,
+}
+
+fn body_fate(still_dead: bool, age: f32) -> BodyFate {
+    match (still_dead, age < BODY_TIME) {
+        (true, true) => BodyFate::Lies,
+        (true, false) => BodyFate::Hidden,
+        (false, true) => BodyFate::LeftBehind,
+        (false, false) => BodyFate::Gone,
+    }
+}
+
+/// Bodies whose owner has moved on.
+pub fn clear_fallen_bodies_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut bodies: Query<(Entity, &mut FallenBody), Without<RemotePedestrianVisual>>,
+) {
+    for (ent, mut body) in &mut bodies {
+        body.0 += time.delta_secs();
+        if body.0 >= BODY_TIME {
+            commands.entity(ent).despawn();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_remote_pedestrians_system(
     mut commands: Commands,
     time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
     vfs: Res<ActiveVfs>,
-    mut rped_q: Query<(Entity, &RemotePedestrianVisual, &mut Transform)>,
+    mut rped_q: Query<(
+        Entity,
+        &RemotePedestrianVisual,
+        &mut Transform,
+        Option<&mut FallenBody>,
+    )>,
     mut own_q: Query<(Entity, &mut PedestrianVisual)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -11654,12 +11698,38 @@ pub fn sync_remote_pedestrians_system(
     let sim = &sim_res.session;
     let dt = time.delta_secs().min(0.05);
     let mut seen_rpeds: HashMap<u32, Entity> = HashMap::new();
-    for (ent, rp_vis, mut tf) in &mut rped_q {
-        if let Some(rp) = sim
+    for (ent, rp_vis, mut tf, body) in &mut rped_q {
+        let person = sim
             .remote_pedestrians
             .iter()
-            .find(|p| p.peer_id == rp_vis.peer_id)
-        {
+            .find(|p| p.peer_id == rp_vis.peer_id);
+        let dead = person.is_some_and(|p| p.is_dead());
+        match body {
+            Some(mut body) => {
+                body.0 += time.delta_secs();
+                match body_fate(dead, body.0) {
+                    BodyFate::Lies => {}
+                    BodyFate::Hidden => {
+                        commands.entity(ent).insert(Visibility::Hidden);
+                    }
+                    BodyFate::LeftBehind => {
+                        commands
+                            .entity(ent)
+                            .remove::<(RemotePedestrianVisual, PedRig)>();
+                        continue;
+                    }
+                    BodyFate::Gone => {
+                        commands.entity(ent).despawn();
+                        continue;
+                    }
+                }
+            }
+            None if dead => {
+                commands.entity(ent).insert(FallenBody::default());
+            }
+            None => {}
+        }
+        if let Some(rp) = person {
             tf.translation = tf
                 .translation
                 .lerp(rp.position, (14.0 * dt).clamp(0.15, 1.0));
@@ -13406,7 +13476,9 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 )
                     .after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
-                sync_remote_pedestrians_system.after(step_simulation_system),
+                (sync_remote_pedestrians_system, clear_fallen_bodies_system)
+                    .chain()
+                    .after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
                 process_pending_reload.run_if(preload::ready),
@@ -17116,7 +17188,9 @@ mod wasm_entry {
                 )
                     .after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
-                sync_remote_pedestrians_system.after(step_simulation_system),
+                (sync_remote_pedestrians_system, clear_fallen_bodies_system)
+                    .chain()
+                    .after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
                 sync_sky_to_camera.after(camera_controller_system),
                 process_pending_reload,
@@ -17674,6 +17748,14 @@ mod tests {
             assert!(vp.physical_position.x + vp.physical_size.x < w);
             assert!(vp.physical_position.y + vp.physical_size.y < h);
         }
+    }
+
+    #[test]
+    fn wave292_bodies_lie_for_fifteen_seconds() {
+        assert_eq!(body_fate(true, 14.), BodyFate::Lies);
+        assert_eq!(body_fate(false, 4.), BodyFate::LeftBehind);
+        assert_eq!(body_fate(true, 15.), BodyFate::Hidden);
+        assert_eq!(body_fate(false, 20.), BodyFate::Gone);
     }
 
     #[test]

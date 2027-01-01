@@ -667,6 +667,8 @@ struct CutterStrikes {
     vehicles: Vec<(usize, usize)>,
     pedestrian: Vec<usize>,
     props: Vec<(usize, u32, Vec3)>,
+    /// Mission people and computer drivers on foot.
+    people: Vec<(usize, u32, Vec3)>,
     blades: Vec<CuttingBlade>,
 }
 
@@ -692,6 +694,14 @@ impl SimSession {
     // when the first obstruction is scenery.
     fn cutter_strikes(&self) -> CutterStrikes {
         let mut strikes = CutterStrikes::default();
+        let mut people = Vec::new();
+        if self.vehicles.iter().any(|v| v.spec.has_carbide_cutters) {
+            if let Some(rt) = &self.mission_runtime {
+                people.extend(rt.standing_people());
+            }
+            let bots = self.bots_on_foot.iter().filter(|b| b.alive());
+            people.extend(bots.map(|b| (b.id, &b.ped)));
+        }
         for (i, car) in self.vehicles.iter().enumerate() {
             let cutting = car.cutter_hits(|from, delta| {
                 let world = self.world.weapon_contact(from, from + delta, car.id);
@@ -717,7 +727,18 @@ impl SimSession {
                     strikes.pedestrian.push(i);
                     return true;
                 }
-                if let Some(j) = victim {
+                let mut person = None;
+                for &(id, ped) in &people {
+                    if let Some(t) = ped.cutter_entry(from, delta)
+                        && first.is_none_or(|best| t < best)
+                    {
+                        first = Some(t);
+                        person = Some((i, id, from + delta * t));
+                    }
+                }
+                if let Some(person) = person {
+                    strikes.people.push(person);
+                } else if let Some(j) = victim {
                     strikes.vehicles.push((i, j));
                 } else if let Some((t, Some(id))) = world {
                     strikes.props.push((i, id, from + delta * t));
@@ -748,8 +769,24 @@ impl SimSession {
             vehicles: strikes,
             pedestrian,
             props,
+            people,
             ..
         } = self.cutter_strikes();
+        for (i, target_id, position) in people {
+            self.events.push(SimEvent::GateSound {
+                sound: "wcarbcut.wav".into(),
+                position,
+            });
+            self.events.push(SimEvent::VehicleHit {
+                target_id,
+                attacker_id: self.vehicles[i].id,
+                damage: self.vehicles[i].contact_damage_bonus * dt,
+                position,
+                weapon_class: WeaponClass::ContactCutters,
+                from_handgun: false,
+                person: true,
+            });
+        }
         for (i, id, position) in props {
             // 0x101a13a1 plays before damage dispatch, even on scenery.
             self.events.push(SimEvent::GateSound {

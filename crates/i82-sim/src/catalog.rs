@@ -127,6 +127,8 @@ pub struct GarageCatalog {
     /// Objectives in the mission files that no script ever shows.
     #[serde(default)]
     pub lost_texts: Vec<String>,
+    #[serde(default)]
+    pub mission_only_vehicles: Vec<VehicleCatalogEntry>,
 }
 
 /// The other lines of `Poetry_Data` in `master.vol`: thanks, and no time for poems.
@@ -551,7 +553,18 @@ pub fn scan_retail_custom_paints(game_dir: Option<&Path>) -> BTreeMap<String, Ve
     by_prefix
 }
 
+/// Cars only a mission uses, whose chassis the car list never offers: Rank's light drill.
+const MISSION_ONLY_CARS: [&str; 1] = ["t07rank.vdf"];
+
 pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<VehicleCatalogEntry> {
+    scan_all_vehicles(vfs, game_dir).0
+}
+
+/// The cars of `carlist.def`, and the mission-only ones.
+pub fn scan_all_vehicles(
+    vfs: &dyn VfsProvider,
+    game_dir: Option<&Path>,
+) -> (Vec<VehicleCatalogEntry>, Vec<VehicleCatalogEntry>) {
     let retail_custom_paints = scan_retail_custom_paints(game_dir);
     let mut entries: Vec<(String, String)> = Vec::new();
     if let Ok(bytes) = vfs.read_bytes("carlist.def") {
@@ -572,6 +585,9 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
             }
         }
     }
+
+    let listed = entries.len();
+    entries.extend(MISSION_ONLY_CARS.map(|vdf| ("Lost".to_string(), vdf.to_string())));
 
     let mut all_variants_by_cdf: BTreeMap<String, Vec<VehicleVariantEntry>> = BTreeMap::new();
     for file in vfs.list_by_ext("vdf") {
@@ -627,7 +643,9 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
     }
 
     let mut out = Vec::new();
-    for (class, vdf_file) in entries {
+    let mut mission_only = Vec::new();
+    for (i, (class, vdf_file)) in entries.into_iter().enumerate() {
+        let lost = i >= listed;
         let Ok(vdf_bytes) = vfs.read_bytes(&vdf_file) else {
             continue;
         };
@@ -645,11 +663,19 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
         let Ok(cdf) = parse_cdf(&decode_i82_text(&cdf_bytes)) else {
             continue;
         };
-        let prefix: String = vdf_file.chars().take(3).collect();
+        let prefix: String = if lost {
+            cdf.chassis
+                .code_name
+                .clone()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        } else {
+            vdf_file.chars().take(3).collect()
+        };
         let snap_file = format!("{prefix}snap.rim");
         let grid_key = if vdf_file.starts_with("gol") || cdf_file.contains("golf") {
             "Small".to_string()
-        } else if class.eq_ignore_ascii_case("Other") {
+        } else if lost || class.eq_ignore_ascii_case("Other") {
             "Other".to_string()
         } else {
             class.clone()
@@ -671,7 +697,7 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
             .cloned()
             .unwrap_or_default();
         let weapons = vdf.weapons.iter().map(|w| w.name.clone()).collect();
-        let variants = all_variants_by_cdf
+        let mut variants = all_variants_by_cdf
             .get(&cdf_file)
             .cloned()
             .unwrap_or_default();
@@ -680,9 +706,18 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
         } else {
             vdf.cost.unwrap_or(0.0).max(0.0) as u32
         };
-        out.push(VehicleCatalogEntry {
+        // Its two files hold the same car.
+        if lost {
+            variants.truncate(1);
+        }
+        let list = if lost { &mut mission_only } else { &mut out };
+        list.push(VehicleCatalogEntry {
             vdf: vdf_file,
-            name: cdf.chassis.name,
+            name: if lost {
+                format!("[LOST] {}", cdf.chassis.name)
+            } else {
+                cdf.chassis.name
+            },
             description: cdf.chassis.description,
             class,
             grid_key,
@@ -707,7 +742,7 @@ pub fn scan_vehicles(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> Vec<Vehi
             variants,
         });
     }
-    out
+    (out, mission_only)
 }
 
 pub fn scan_weapons(vfs: &dyn VfsProvider) -> Vec<WeaponCatalogEntry> {
@@ -873,8 +908,10 @@ pub fn scan_credits_lines(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec
 }
 
 pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> GarageCatalog {
+    let (vehicles, mission_only_vehicles) = scan_all_vehicles(vfs, game_dir);
     GarageCatalog {
-        vehicles: scan_vehicles(vfs, game_dir),
+        vehicles,
+        mission_only_vehicles,
         weapons: scan_weapons(vfs),
         grids: scan_chassis_grids(vfs),
         instant_presets: scan_instant_presets(game_dir, vfs),

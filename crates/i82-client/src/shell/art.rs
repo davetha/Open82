@@ -44,6 +44,24 @@ impl ShellArtCache {
         self.pixels.get(&name.trim().to_ascii_lowercase()).copied()
     }
 
+    /// The garage photo of a car, or a blank one with a question mark: the game never took
+    /// pictures of its helicopter, saucer and robot.
+    pub fn car_photo(
+        &mut self,
+        name: &str,
+        vfs: &dyn VfsProvider,
+        images: &mut Assets<Image>,
+    ) -> Handle<Image> {
+        if let Some(photo) = self.ensure(name, vfs, images) {
+            return photo;
+        }
+        let blank = self.handles.entry("?".into()).or_insert_with(|| {
+            let (w, h, rgba) = blank_photo();
+            insert_rgba_image(images, w, h, rgba)
+        });
+        blank.clone()
+    }
+
     pub fn ensure(
         &mut self,
         name: &str,
@@ -235,4 +253,27 @@ fn insert_rgba_image(
         RenderAssetUsages::RENDER_WORLD,
     );
     images.add(img)
+}
+
+/// White paper, a dark picture in it, and a question mark.
+fn blank_photo() -> (u32, u32, Vec<u8>) {
+    const MARK: [u8; 7] = [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0, 0b00100];
+    let (w, h) = (220u32, 183u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let in_picture = (34..180).contains(&x) && (18..130).contains(&y);
+            // Clear around the paper, as the real photos are.
+            let on_paper = (24..190).contains(&x) && (8..176).contains(&y);
+            let (col, row) = (x.wrapping_sub(77) / 12, y.wrapping_sub(32) / 12);
+            let in_mark = col < 5 && row < 7 && MARK[row as usize] >> (4 - col) & 1 == 1;
+            rgba.extend(match (in_picture, in_mark) {
+                (true, true) => [110, 130, 120, 255],
+                (true, false) => [22, 26, 26, 255],
+                _ if on_paper => [215, 215, 210, 255],
+                _ => [0; 4],
+            });
+        }
+    }
+    (w, h, rgba)
 }

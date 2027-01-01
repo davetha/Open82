@@ -2602,10 +2602,8 @@ fn render_instant_action_screen(
             },
         ))
         .id();
-    if let Some(snap) = art
-        .ensure(&car.snap_file, vfs, images)
-        .or_else(|| art.ensure("litsnap.rim", vfs, images))
     {
+        let snap = art.car_photo(&car.snap_file, vfs, images);
         commands.spawn((
             ChildOf(veh_card),
             ImageNode {
@@ -4362,10 +4360,8 @@ fn render_garage_screen(
 
     // 6) Right Column: Polaroid (558,32, 220x183), Vehicle Info (`svcwbg02.rim`: 558,215, 218x206),
     //    Cash Box (`svcwbg03.rim`: 558,421, 218x83)
-    if let Some(snap) = art
-        .ensure(&car.snap_file, vfs, images)
-        .or_else(|| art.ensure("litsnap.rim", vfs, images))
     {
+        let snap = art.car_photo(&car.snap_file, vfs, images);
         commands.spawn((
             ChildOf(parent),
             ImageNode {
@@ -4793,10 +4789,8 @@ fn render_chassis_screen(
                 },
             ))
             .id();
-        if let Some(icon) = art
-            .ensure(&v.snap_file, vfs, images)
-            .or_else(|| art.ensure("litsnap.rim", vfs, images))
         {
+            let icon = art.car_photo(&v.snap_file, vfs, images);
             commands.spawn((
                 ChildOf(card),
                 ImageNode {
@@ -5859,9 +5853,7 @@ fn render_open82_extras_screen(
     let totals = shell
         .garage
         .compute_totals(&car, &catalog.garage, shell.lost_features);
-    let snap = art
-        .ensure(&car.snap_file, vfs, images)
-        .or_else(|| art.ensure("litsnap.rim", vfs, images));
+    let snap = Some(art.car_photo(&car.snap_file, vfs, images));
 
     let hero = commands
         .spawn((
@@ -6186,10 +6178,8 @@ fn render_mobile_shell(
                     },
                 ))
                 .id();
-            if let Some(snap) = art
-                .ensure(&car.snap_file, vfs, images)
-                .or_else(|| art.ensure("litsnap.rim", vfs, images))
             {
+                let snap = art.car_photo(&car.snap_file, vfs, images);
                 let (sw, sh) = if vp.portrait {
                     (88.0, 68.0)
                 } else {

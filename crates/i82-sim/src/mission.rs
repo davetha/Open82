@@ -1773,6 +1773,16 @@ impl MissionRuntime {
         is_person(id).then(|| self.actor_name((id & !PERSON) as i32))?
     }
 
+    /// Everyone on foot who can be hurt, by the id their hits carry.
+    pub(crate) fn standing_people(&self) -> impl Iterator<Item = (u32, &PedestrianState)> {
+        self.pedestrians
+            .iter()
+            .filter(|&(&id, ped)| {
+                ped.health > 0. && !self.actor_name(id).is_none_or(|n| self.is_hidden(n))
+            })
+            .map(|(&id, ped)| (person_id(id), ped))
+    }
+
     /// Everyone visible on foot, in the form online peers use. A driver killed in the seat
     /// (`kill_driver`) has no body of their own.
     pub(crate) fn people(&self) -> Vec<RemotePedestrian> {

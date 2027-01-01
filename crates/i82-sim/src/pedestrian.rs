@@ -982,6 +982,18 @@ impl PedestrianState {
             / (inv_sum + crate::vehicle::contact_resistance(car, point, n));
         let closing = car.velocity.dot(n).max(0.);
         self.velocity += n * (impulse * inv_ped);
+        // Nobody can stand on a car. Hop off it at the speed any touch gives, over the side
+        // or the way one is going already.
+        if !moving && n.y > 0.7 {
+            let side = car.rotation * (Vec3::X * local.x.signum());
+            let way = self.velocity.with_y(0.);
+            let way = if way.length() > 0.5 {
+                way
+            } else {
+                side.with_y(0.)
+            };
+            self.velocity = (way.normalize_or(car.forward()) + Vec3::Y) * 2.;
+        }
         // 0x10095bc0: a moving car throws a walker, and above 10 m/s the landing always kills.
         let throw = 1.3 * closing + 2.;
         if moving && throw > 4. {
