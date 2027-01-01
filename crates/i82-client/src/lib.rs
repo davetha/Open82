@@ -4307,7 +4307,7 @@ pub fn step_simulation_system(
             let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
             let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
             wasm_entry::set_audio_state_json(format!(
-                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":0,\"musicPaused\":true,\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":0,\"musicPaused\":true,\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
             ));
         }
         return;
@@ -4385,7 +4385,7 @@ pub fn step_simulation_system(
             let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
             let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
             wasm_entry::set_audio_state_json(format!(
-                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":[]}}"
             ));
         }
         return;
@@ -4565,7 +4565,6 @@ pub fn step_simulation_system(
 
     let in_freecam = sim_res.cam_mode == CameraMode::FreeCam;
     let mut cmd = PlayerCommand::default();
-    let mut horn_pressed = false;
     let mut cycled_wpn = false;
     let player_inactive_or_pending = match sim_res.session.player_control {
         ControlMode::OnFoot => sim_res.session.pedestrian.health <= 0.0,
@@ -4683,7 +4682,6 @@ pub fn step_simulation_system(
                 }
                 let horn_action = act("horn");
                 cmd.vehicle.horn = keys.pressed(kb.horn) || horn_action;
-                horn_pressed = keys.just_pressed(kb.horn) || horn_action;
             }
         } else {
             let ped_fire_held = keys.pressed(kb.fire)
@@ -4778,7 +4776,6 @@ pub fn step_simulation_system(
         fire_button,
     );
     let prev_mode = sim_res.session.player_control;
-    let prev_locked = sim_res.session.target_lock.locked;
     // Cap WebAssembly fixed-step accumulator to 6 ticks (0.075s = 13.3 FPS floor) so normal
     // 15–60 FPS WebGL2 frames never truncate real elapsed time or stall sub-tick interpolation,
     // while still preventing runaway catch-up spirals after tab switches or GC pauses.
@@ -5890,7 +5887,10 @@ pub fn step_simulation_system(
             (None, None, false)
         };
     let cur_player_siren = sim_res.session.player_siren();
-    let siren_toggle_wav = if cur_player_siren.active != sim_res.prev_player_siren_active {
+    // The original has no sound for the switch itself.
+    let siren_toggle_wav = if audio_bank.as_deref().is_some_and(|b| b.lost_features_audio)
+        && cur_player_siren.active != sim_res.prev_player_siren_active
+    {
         Some(resolve_horn_or_siren_wav(true, cur_player_siren.active))
     } else {
         None
@@ -5996,16 +5996,14 @@ pub fn step_simulation_system(
         {
             extra_one_shots.push(("twatimpa.wav", 0.72, 0.80));
         }
-        if !pv_inactive && pv.up().y < 0.0 && pv.speed_mps > 2.5 {
+        // The original is silent here; the sliding noise is ours.
+        if lost_audio && !pv_inactive && pv.up().y < 0.0 && pv.speed_mps > 2.5 {
             extra_one_shots.push((rollover_scrape_wav(), 0.58, 0.55));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             if !pv_inactive && pv.threats.fire_timer > 0.0 {
                 extra_one_shots.push(("vfirblaz.wav", 0.55, 1.40));
-            }
-            if !pv_inactive && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75) {
-                extra_one_shots.push(("eexonost.wav", 0.52, 1.80));
             }
         }
         sim_res.prev_in_water = now_in_water;
@@ -6054,7 +6052,7 @@ pub fn step_simulation_system(
                 let span = (es.max_interval - es.min_interval).max(1.0);
                 let frac =
                     ((now_secs * 17.31 + idx as f32 * 5.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                *timer = es.min_interval.max(8.0) + frac * span;
+                *timer = es.min_interval + frac * span;
                 if !is_unshipped_retail_asset(&es.file) {
                     env_periodic_wavs.push(es.file.to_ascii_lowercase());
                 }
@@ -6209,25 +6207,17 @@ pub fn step_simulation_system(
         } else {
             0.0
         };
-        let (fire_loop_vol, stall_loop_vol) = if muted || on_foot_val {
-            (0.0_f32, 0.0_f32)
+        let fire_loop_vol = if muted || on_foot_val {
+            0.0_f32
         } else if let Some(pidx) = sim_res.session.player_vehicle_index() {
             let pv = &sim_res.session.vehicles[pidx];
-            let f = if pv.is_active() && pv.threats.fire_timer > 0.0 {
+            if pv.is_active() && pv.threats.fire_timer > 0.0 {
                 0.48
             } else {
                 0.0
-            };
-            let s = if pv.is_active()
-                && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75)
-            {
-                0.44
-            } else {
-                0.0
-            };
-            (f, s)
+            }
         } else {
-            (0.0, 0.0)
+            0.0
         };
         // Retail NA1/NA2/NA7: build per-car positional looping voices (extra linked local guns,
         // other cars' running engines, per-car sirens, fire, and stall loops).
@@ -6306,29 +6296,18 @@ pub fn step_simulation_system(
                         ));
                     }
                 }
-                if v.is_active()
-                    && (v.threats.stall_timer > 0.0 || v.internal_damage.engine >= 0.75)
-                {
-                    let (gain, pan) = i82_audio::positional_stereo_mix(
-                        v.position,
-                        4.0,
-                        85.0,
-                        listener_pos,
-                        listener_right,
-                    );
-                    if gain > 0.015 {
-                        voices_buf.push((
-                            format!("stall_{}", v.id),
-                            "eexonost.wav".to_string(),
-                            1.0,
-                            (0.40 * gain).clamp(0.0, 1.0),
-                            pan,
-                        ));
-                    }
-                }
+            }
+            for (key, wav, gain, pan) in car_noises(&sim_res.session, listener_pos, listener_right)
+            {
+                let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
+                voices_buf.push((key, wav.to_string(), 1.0, (gain * mix).clamp(0.0, 1.0), pan));
             }
             voices_buf.sort_by(|a, b| b.3.total_cmp(&a.3));
             voices_buf.truncate(12);
+            if let Some(wav) = lock_tone(&sim_res.session) {
+                let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
+                voices_buf.push(("lock".to_string(), wav.to_string(), 1.0, 0.5 * mix, 0.0));
+            }
         }
         let mut voices_json = String::from("[");
         for (i, (id, wav, pitch, vol, pan)) in voices_buf.iter().enumerate() {
@@ -6360,7 +6339,7 @@ pub fn step_simulation_system(
         let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
         let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
         wasm_entry::set_audio_state_json(format!(
-            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"stallLoopWav\":\"eexonost.wav\",\"stallLoopVol\":{stall_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":{voices_json}}}"
+            "{{\"engineWav\":\"{eng_name}\",\"enginePitch\":{speed_pitch:.3},\"engineVol\":{eng_vol:.3},\"skidWav\":\"{skid_name}\",\"skidVol\":{skid_vol:.3},\"roadWav\":\"{road_name}\",\"roadVol\":{road_vol:.3},\"roadPitch\":{road_pitch:.3},\"ambientWav\":\"{ambient_wav}\",\"ambientVol\":{ambient_vol_mixed:.3},\"stickyWav\":\"{sticky_name}\",\"stickyVol\":{sticky_vol:.3},\"sirenWav\":\"siren.wav\",\"sirenVol\":{siren_vol:.3},\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":{fire_loop_vol:.3},\"weaponLoopWav\":\"{wpn_str}\",\"weaponLoopVol\":{wpn_loop_vol:.3},\"musicTrack\":{music_track_val},\"musicPaused\":{mission_music_paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"muted\":{muted},\"voices\":{voices_json}}}"
         ));
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
@@ -6398,14 +6377,6 @@ pub fn step_simulation_system(
             }
             if let Some(wav) = siren_toggle_wav {
                 queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.20);
-            } else if horn_pressed
-                && !sim_res
-                    .session
-                    .player_vehicle_index()
-                    .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren)
-            {
-                let wav = resolve_horn_or_siren_wav(false, false);
-                queue_wasm_one_shot(bank, wav, 0.54, now_secs, 0.35);
             }
             if let Some(wav) = ignition_transition_wav.as_deref() {
                 queue_wasm_one_shot(bank, wav, 0.56, now_secs, 0.30);
@@ -6422,13 +6393,6 @@ pub fn step_simulation_system(
                     "poutocar.wav"
                 };
                 queue_wasm_one_shot(bank, wav, 0.52, now_secs, 0.15);
-            }
-            if !prev_locked && sim_res.session.target_lock.locked {
-                queue_wasm_one_shot(bank, "clockon3.wav", 0.56, now_secs, 0.30);
-            } else if sim_res.session.target_lock.lock_progress > 0.08
-                && !sim_res.session.target_lock.locked
-            {
-                queue_wasm_one_shot(bank, "clockon2.wav", 0.40, now_secs, 0.42);
             }
             if play_regen_entry {
                 queue_wasm_one_shot(bank, "regen.wav", 0.56, now_secs, 0.25);
@@ -6547,16 +6511,6 @@ pub fn step_simulation_system(
                             vol: 0.48,
                         });
                     }
-                    if pv.is_active()
-                        && (pv.threats.stall_timer > 0.0 || pv.internal_damage.engine >= 0.75)
-                    {
-                        native_loops.push(WorldLoopVoice {
-                            key: "stall_local".to_string(),
-                            wav: "eexonost.wav".to_string(),
-                            pitch: 1.0,
-                            vol: 0.44,
-                        });
-                    }
                 }
             }
             for v in &sim_res.session.vehicles {
@@ -6620,7 +6574,24 @@ pub fn step_simulation_system(
                     }
                 }
             }
+            for (key, wav, vol, _) in car_noises(&sim_res.session, listener_pos, listener_right) {
+                native_loops.push(WorldLoopVoice {
+                    key,
+                    wav: wav.to_string(),
+                    pitch: 1.0,
+                    vol,
+                });
+            }
             native_loops.sort_by(|a, b| b.vol.total_cmp(&a.vol));
+            if let Some(wav) = lock_tone(&sim_res.session) {
+                let tone = WorldLoopVoice {
+                    key: "lock".to_string(),
+                    wav: wav.to_string(),
+                    pitch: 1.0,
+                    vol: 0.6,
+                };
+                native_loops.insert(0, tone);
+            }
             sync_native_world_loops(
                 &mut commands,
                 bank,
@@ -6697,23 +6668,6 @@ pub fn step_simulation_system(
                 now_secs,
                 0.20,
             );
-        } else if horn_pressed
-            && !sim_res
-                .session
-                .player_vehicle_index()
-                .is_some_and(|pi| sim_res.session.vehicles[pi].spec.has_siren)
-        {
-            let wav = resolve_horn_or_siren_wav(false, false);
-            play_one_shot(
-                &mut commands,
-                bank,
-                vfs.provider.as_ref(),
-                assets,
-                wav,
-                0.75,
-                now_secs,
-                0.35,
-            );
         }
         if let Some(wav) = ignition_transition_wav.as_deref() {
             play_one_shot(
@@ -6756,31 +6710,6 @@ pub fn step_simulation_system(
                 0.75,
                 now_secs,
                 0.15,
-            );
-        }
-        if !prev_locked && sim_res.session.target_lock.locked {
-            play_one_shot(
-                &mut commands,
-                bank,
-                vfs.provider.as_ref(),
-                assets,
-                "clockon3.wav",
-                0.76,
-                now_secs,
-                0.30,
-            );
-        } else if sim_res.session.target_lock.lock_progress > 0.08
-            && !sim_res.session.target_lock.locked
-        {
-            play_one_shot(
-                &mut commands,
-                bank,
-                vfs.provider.as_ref(),
-                assets,
-                "clockon2.wav",
-                0.55,
-                now_secs,
-                0.42,
             );
         }
         if play_regen_entry {
@@ -14105,7 +14034,9 @@ mod wasm_entry {
             "wfx_wake.tga",
             "tfx_mgma.tga",
             "tfx_havk.tga",
-            "missile.wav",
+            "wmisfire.wav",
+            "ckalarm1.wav",
+            "eexodama.wav",
             "wmcan.wav",
             "gearwalk.wav",
             "shockwav.tga",
@@ -14251,7 +14182,6 @@ mod wasm_entry {
             "bdoor49c.wav",
             "bswitchn.wav",
             "btowfall.wav",
-            "alrmshld.wav",
             "ckradar0.wav",
             "carroll.wav",
             "wkarhit.wav",
@@ -17086,6 +17016,44 @@ fn resolve_vehicle_steer_input(
     (digital_steer, false)
 }
 
+/// 0x10153590: one tone while locking, another once locked.
+fn lock_tone(sim: &SimSession) -> Option<&'static str> {
+    let car = &sim.vehicles[sim.player_vehicle_index()?];
+    if !car.is_active() {
+        return None;
+    }
+    if sim.target_lock.locked {
+        Some("clockon3.wav")
+    } else {
+        (sim.target_lock.lock_progress > 0.0).then_some("clockon2.wav")
+    }
+}
+
+/// Horns and attached darts on every car, as (voice, sound, gain, pan).
+fn car_noises(sim: &SimSession, ear: Vec3, right: Vec3) -> Vec<(String, &'static str, f32, f32)> {
+    let mut out = Vec::new();
+    for v in &sim.vehicles {
+        if v.destroyed {
+            continue;
+        }
+        let horn = (v.horn_time > 0.0).then_some("vhorn4xx.wav");
+        for wav in horn.into_iter().chain(v.dart_sounds()) {
+            let range = i82_audio::SampleDistances::for_wav(wav);
+            let (gain, pan) = i82_audio::positional_stereo_mix(
+                v.position,
+                range.min_dist,
+                range.max_dist,
+                ear,
+                right,
+            );
+            if gain > 0.015 {
+                out.push((format!("{wav}_{}", v.id), wav, 0.54 * gain, pan));
+            }
+        }
+    }
+    out
+}
+
 fn player_engine_loop_active(v: &i82_sim::vehicle::VehicleState, cranking: bool) -> bool {
     v.engine_running && v.is_active() && !cranking
 }
@@ -17104,7 +17072,8 @@ fn resolve_ignition_transition_wav(
         if run {
             return Some(start_sound.unwrap_or("elg5star.wav").to_ascii_lowercase());
         }
-        return Some("cough.wav".to_string());
+        // 0x1007d84a
+        return Some("eexonost.wav".to_string());
     }
     if was_running && !run && delay <= 0.0 {
         return Some("gearwalk.wav".to_string());
@@ -20628,7 +20597,7 @@ Vehicle_Data {
                 Some((1, false, 3.0)),
                 Some("elg5star.wav"),
             ),
-            Some("cough.wav".to_string())
+            Some("eexonost.wav".to_string())
         );
         assert_eq!(
             resolve_ignition_transition_wav(

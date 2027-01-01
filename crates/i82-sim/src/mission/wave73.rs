@@ -484,6 +484,7 @@ fn wave73_t17_displaced_driver() {
             a_id: sim.vehicles[bronco].id,
             b_id: sim.vehicles[ufo].id,
             impact_speed: 5.,
+            damage: 0.,
             position: sim.vehicles[bronco].position,
             carbide_cutters: false,
             structo_bumper: false,

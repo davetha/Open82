@@ -328,7 +328,12 @@ pub fn is_looping_weapon_wav(wav: &str) -> bool {
     let low = wav.trim().to_ascii_lowercase();
     matches!(
         low.as_str(),
-        "wlmgun.wav" | "wflamthr.wav" | "wcutlase.wav" | "wvulcan.wav" | "whmgun.wav"
+        "wlmgun.wav"
+            | "wflamthr.wav"
+            | "wcutlase.wav"
+            | "wvulcan.wav"
+            | "whmgun.wav"
+            | "wpaispla.wav"
     )
 }
 
@@ -578,8 +583,9 @@ pub fn empty_weapon_click_wav() -> &'static str {
     "wpnclick.wav"
 }
 
+/// 0x101cb0c0
 pub fn shield_deflect_wav() -> &'static str {
-    "alrmshld.wav"
+    "shield.wav"
 }
 
 pub fn radar_warning_wav() -> &'static str {
@@ -660,6 +666,11 @@ pub fn event_audio_cue_with_pos_opts(
     event_audio_cue_with_pos_opts_for(ev, lost_features_audio, None)
 }
 
+/// 50 to 100 percent, full at 3000 damage (0x101d0748, 0x10063592).
+fn impact_volume(damage: f32) -> f32 {
+    0.85 * (0.5 + 0.5 * damage / 3000.).clamp(0.5, 1.)
+}
+
 /// Maps a simulation event to a one-shot audio cue.
 ///
 /// Retail NA1: continuous looping weapon WAVs (`wlmgun`, `whmgun`, `wvulcan`, `wcutlase`,
@@ -688,7 +699,9 @@ pub fn event_audio_cue_with_pos_opts_for(
             if is_looping_weapon_wav(mapped) && local_player_vid == Some(*vehicle_id) {
                 return None;
             }
-            let min_int = if is_looping_weapon_wav(mapped) {
+            let min_int = if mapped == "wpaispla.wav" {
+                0.5
+            } else if is_looping_weapon_wav(mapped) {
                 0.14
             } else if matches!(class, WeaponClass::Slug | WeaponClass::Cannon) {
                 0.08
@@ -697,14 +710,10 @@ pub fn event_audio_cue_with_pos_opts_for(
             };
             Some((mapped.to_ascii_lowercase(), 0.72, min_int, Some(*position)))
         }
-        SimEvent::HazardDropped { kind, position, .. } => {
-            let wav = match kind {
-                i82_sim::weapons::HazardKind::OilSlick => "wfiredrp.wav",
-                i82_sim::weapons::HazardKind::FirePatch => "wfiredrp.wav",
-                i82_sim::weapons::HazardKind::ProximityMine => "wminedrp.wav",
-            };
-            Some((wav.to_string(), 0.72, 0.25, Some(*position)))
-        }
+        // The oil and fire droppers make their noise themselves.
+        SimEvent::HazardDropped { kind, position, .. } => (*kind
+            == i82_sim::weapons::HazardKind::ProximityMine)
+            .then(|| ("wminedrp.wav".to_string(), 0.72, 0.25, Some(*position))),
         SimEvent::Explosion { position, .. } => {
             Some(("xplosion.wav".to_string(), 0.85, 0.28, Some(*position)))
         }
@@ -715,7 +724,7 @@ pub fn event_audio_cue_with_pos_opts_for(
             Some(("cardeath.wav".to_string(), 0.90, 0.35, Some(*position)))
         }
         SimEvent::VehicleCollision {
-            impact_speed,
+            damage,
             position,
             structo_bumper,
             carbide_cutters,
@@ -725,19 +734,31 @@ pub fn event_audio_cue_with_pos_opts_for(
                 "wcarbcut.wav"
             } else if *structo_bumper {
                 "structo.wav"
-            } else if *impact_speed > 13.0 {
-                "rockhit.wav"
-            } else if *impact_speed > 7.5 {
-                "tconimpa.wav"
             } else {
-                "vcrashlt.wav"
+                "rockhit.wav"
             };
             Some((
                 wav.to_string(),
-                (*impact_speed / 22.0).clamp(0.35, 0.85),
+                impact_volume(*damage),
                 0.28,
                 Some(*position),
             ))
+        }
+        SimEvent::Impact {
+            sound,
+            position,
+            damage,
+        } => Some((
+            sound.to_ascii_lowercase(),
+            impact_volume(*damage),
+            0.15,
+            Some(*position),
+        )),
+        SimEvent::DamageAlarm => Some(("ckalarm1.wav".to_string(), 0.50, 0.05, None)),
+        // 0x10094830..0x100949da
+        SimEvent::TargetKey { found } => {
+            let wav = if *found { "wpselect.wav" } else { "notfit.wav" };
+            Some((wav.to_string(), 0.55, 0.10, None))
         }
         SimEvent::VehicleHit { position, .. } => {
             Some(("wmgr1.wav".to_string(), 0.48, 0.16, Some(*position)))
@@ -785,20 +806,11 @@ pub fn event_audio_cue_with_pos_opts_for(
             0.28,
             Some(*position),
         )),
-        SimEvent::KarpoonHit {
-            class, position, ..
-        } => {
-            let wav = match class {
-                WeaponClass::KarpoonHavik => "wkarhav2.wav",
-                WeaponClass::KarpoonChip => "cough.wav",
-                WeaponClass::KarpoonMagma => "magping.wav",
-                _ => "wkarhit.wav",
-            };
-            Some((wav.to_string(), 0.78, 0.25, Some(*position)))
+        // The dart's own noise loops while it is attached, see `VehicleState::dart_sounds`.
+        SimEvent::KarpoonHit { position, .. } => {
+            Some(("wkarhit.wav".to_string(), 0.78, 0.25, Some(*position)))
         }
-        SimEvent::PaintSplat { position } => {
-            Some(("wpaispla.wav".to_string(), 0.75, 0.30, Some(*position)))
-        }
+        SimEvent::PaintSplat { .. } => None,
         SimEvent::LarsImpact { position } => {
             Some(("wlarfirc.wav".to_string(), 0.95, 0.40, Some(*position)))
         }
@@ -2386,7 +2398,7 @@ mod tests {
                 empty_weapon_click_wav(),
                 "wpnclick.wav",
             ),
-            ("shield_deflect_wav", shield_deflect_wav(), "alrmshld.wav"),
+            ("shield_deflect_wav", shield_deflect_wav(), "shield.wav"),
             ("radar_warning_wav", radar_warning_wav(), "ckradar0.wav"),
             ("rollover_scrape_wav", rollover_scrape_wav(), "carroll.wav"),
             ("bullet_ricochet_wav", bullet_ricochet_wav(), "ricochet.wav"),
@@ -3142,6 +3154,7 @@ mod tests {
             a_id: 1,
             b_id: 2,
             impact_speed: 30.0,
+            damage: 0.0,
             position: Vec3::ZERO,
             structo_bumper: true,
             carbide_cutters: true,
@@ -3153,6 +3166,7 @@ mod tests {
             a_id: 1,
             b_id: 2,
             impact_speed: 10.0,
+            damage: 0.0,
             position: Vec3::ZERO,
             structo_bumper: true,
             carbide_cutters: false,
@@ -3164,6 +3178,7 @@ mod tests {
             a_id: 1,
             b_id: 2,
             impact_speed: 35.0,
+            damage: 0.0,
             position: Vec3::ZERO,
             structo_bumper: false,
             carbide_cutters: false,

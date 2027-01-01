@@ -4,6 +4,7 @@ mod cheats;
 mod difficulty;
 mod fence;
 mod labels;
+mod lamps;
 mod messages;
 pub mod mission;
 pub mod modes;
@@ -222,6 +223,9 @@ pub struct HudSnapshot {
     #[serde(default)]
     pub no_cockpit: bool,
     pub internal_damage: InternalDamage,
+    /// Transmission, engine, suspension, brakes: lit at this moment.
+    #[serde(default)]
+    pub damage_lamps: [bool; 4],
     pub threats: ThreatFlags,
     pub weapons: Vec<WeaponSlot>,
     #[serde(default)]
@@ -509,6 +513,7 @@ pub struct SimSession {
     /// Timestamped retail feed entries `(text, kind, sim_time_posted)` for 5.0 s expiry (`NH7`).
     classic_feed_entries: Vec<(String, HudFeedKind, f32)>,
     player_engine_last_state: Option<(bool, f32)>,
+    damage_lamps: lamps::DamageLamps,
     pub sim_time: f32,
     special_time_residual: f64,
     pub local_peer_id: Option<u32>,
@@ -773,6 +778,7 @@ impl SimSession {
                             impact_speed: contact.impact,
                             position: (a.position + b.position) * 0.5,
                             structo_bumper: contact.structo_bumper,
+                            damage: contact.damage,
                             carbide_cutters: strikes.contains(&(i, j)) || strikes.contains(&(j, i)),
                         });
                     }
@@ -816,6 +822,7 @@ impl SimSession {
                     position: (a.position + b.position) * 0.5,
                     carbide_cutters: true,
                     structo_bumper: false,
+                    damage: 0.,
                 });
             }
         }
@@ -1256,6 +1263,7 @@ impl SimSession {
             classic_feed: Vec::new(),
             classic_feed_entries: Vec::new(),
             player_engine_last_state: None,
+            damage_lamps: Default::default(),
             feed: vec![format!(
                 "Entered {} - \"{}\" [{}]",
                 level_name,
@@ -3061,6 +3069,7 @@ impl SimSession {
 
     fn headshot_kill(&mut self, index: usize, attacker: u32, firing: Option<i32>) {
         let id = self.vehicles[index].id;
+        self.vehicles[index].horn_time = 15.;
         self.events.push(SimEvent::HelperMessage(format!(
             ".45 headshot killed {}!",
             self.vehicles[index].driver_name
@@ -4024,10 +4033,12 @@ impl SimSession {
             self.vehicles[i].target_age = if recent { 0. } else { v.target_age + dt };
         }
         if cmd.cycle_target_enemy {
-            self.cycle_target(Some(false));
+            let found = self.cycle_target(Some(false));
+            self.events.push(SimEvent::TargetKey { found });
         }
         if cmd.cycle_target_friendly {
-            self.cycle_target(Some(true));
+            let found = self.cycle_target(Some(true));
+            self.events.push(SimEvent::TargetKey { found });
         }
 
         self.auto_target(dt, cmd.target_view);
@@ -5025,6 +5036,38 @@ impl SimSession {
                 self.events
                     .push(SimEvent::DriverEjected { vehicle_id: veh.id });
             }
+            if let Some((prop, position, damage)) = ev.contact
+                && let Some(sound) = self.world.collision_sound(prop)
+            {
+                self.events.push(SimEvent::Impact {
+                    sound,
+                    position,
+                    damage,
+                });
+            }
+            if let Some(damage) = ev.landing {
+                self.events.push(SimEvent::Impact {
+                    sound: self.world.landing_sound(veh.surface_index, veh.in_water),
+                    position: veh.position,
+                    damage,
+                });
+            }
+            let failed = veh.internal_damage.engine_failed();
+            if failed && !veh.engine_failed {
+                // 0x1007d11f, 0x1007d382
+                self.events.push(SimEvent::GateSound {
+                    sound: "eexodama.wav".into(),
+                    position: veh.position,
+                });
+            }
+            veh.engine_failed = failed;
+            veh.horn_time = if !veh.is_active() {
+                0.
+            } else if bot_inputs[vi].horn && veh.occupied && !veh.spec.has_siren {
+                veh.horn_time.max(0.35)
+            } else {
+                (veh.horn_time - dt).max(0.)
+            };
             if ev.brake_noise > 0 {
                 self.events.push(SimEvent::BrakeDamageCue {
                     vehicle_id: veh.id,
@@ -5058,6 +5101,15 @@ impl SimSession {
         // Retail NH4: track player engine on/off transition timestamp for HUD power fade.
         if let Some(pidx) = self.player_vehicle_index() {
             let cur_eng = self.vehicles[pidx].engine_running;
+            let car = &self.vehicles[pidx];
+            if car.is_active() {
+                let running = cur_eng && car.ignition_delay() == 0.;
+                if self.damage_lamps.step(&car.internal_damage, running, dt) {
+                    self.events.push(SimEvent::DamageAlarm);
+                }
+            } else {
+                self.damage_lamps = Default::default();
+            }
             match self.player_engine_last_state {
                 Some((prev, _)) if prev == cur_eng => {}
                 _ => {
@@ -5116,6 +5168,12 @@ impl SimSession {
             && let Some(h) = weapons::fire_contact(&self.hazards, self.pedestrian.position)
         {
             foot_hits.push((0, self.pedestrian.health, Some(h.owner_vehicle_id)));
+            if self.pedestrian.health > 0. {
+                // 0x1009561d
+                self.events.push(SimEvent::MissionVo {
+                    clip: "gntauv64.wav".into(),
+                });
+            }
         }
         let local_vid_for_ped = self.vehicles.first().map(|v| v.id).unwrap_or(1);
         // A car checks the strip in +0x38 (0x100618e7). Existing
@@ -5884,7 +5942,7 @@ impl SimSession {
         nearest.or(first)
     }
 
-    fn cycle_target(&mut self, friendly_only: Option<bool>) {
+    fn cycle_target(&mut self, friendly_only: Option<bool>) -> bool {
         if let Some(id) = self.next_target(friendly_only, false)
             && let Some(i) = self.vehicles.iter().position(|v| v.id == id)
         {
@@ -5893,9 +5951,12 @@ impl SimSession {
                 targeted_vehicle_id: Some(self.vehicles[i].id),
                 ..Default::default()
             };
-        } else if friendly_only == Some(true) {
+            return true;
+        }
+        if friendly_only == Some(true) {
             self.push_helper("No other friendly vehicles to target.".to_string());
         }
+        false
     }
 
     fn update_target_lock(&mut self, dt: f32) {
@@ -6267,6 +6328,7 @@ impl SimSession {
                 respawn_pending: v.regen.is_some(),
                 no_cockpit: v.spec.no_cockpit,
                 internal_damage: v.internal_damage,
+                damage_lamps: self.damage_lamps.lit,
                 threats: v.threats,
                 weapons: self.vehicle_weapons[pidx].clone(),
                 weapon_states,
@@ -6336,6 +6398,7 @@ impl SimSession {
                 respawn_pending: false,
                 no_cockpit: false,
                 internal_damage: InternalDamage::default(),
+                damage_lamps: Default::default(),
                 threats: ThreatFlags::default(),
                 weapons: Vec::new(),
                 weapon_states: Vec::new(),
@@ -6593,8 +6656,8 @@ impl SimSession {
                         text: text.clone(),
                         completed: false,
                     });
-                    self.events
-                        .push(SimEvent::HelperMessage(format!("OBJECTIVE: {text}")));
+                    // 0x1014d2a0 shows the line for 5 s, even when it is withdrawn at once.
+                    self.events.push(SimEvent::FeedMessage(text));
                 }
                 MissionAction::ObjectiveCompleted { index, text } => {
                     self.events.push(SimEvent::MissionObjective {

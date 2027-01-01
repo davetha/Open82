@@ -53,6 +53,21 @@ pub struct ObjectDef {
     pub extra_properties: Vec<(String, String)>,
 }
 
+impl ObjectDef {
+    /// 0x1000c4da runs an object's death without asking whether weapons can hurt it, so a mission
+    /// script can also bring down a named structure that has a wreck but no damage flags.
+    pub fn is_script_breakable(&self, name: &str, model: &crate::sbx::SbxModel) -> bool {
+        let name = name.trim();
+        self.class == ObjectClass::Structure
+            && self.bsp_collision
+            && !(self.window || self.breakaway || self.destructible || self.explodes)
+            && !name.is_empty()
+            && !name.eq_ignore_ascii_case("untitled")
+            && !name.eq_ignore_ascii_case("none")
+            && model.find_node("H_DEAD").is_some()
+    }
+}
+
 pub fn parse_stf(input: &str) -> Result<ObjectDef> {
     let nodes = parse_tree(input, FORMAT, false)?;
     let mut class = None;

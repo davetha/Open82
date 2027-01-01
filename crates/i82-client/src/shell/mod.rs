@@ -1958,6 +1958,14 @@ fn shell_button_system(
             ShellAction::GarageRevert => {
                 if let Some(snap) = shell.garage_snapshot.clone() {
                     shell.garage = snap;
+                    let vdf = shell.garage.vehicle_vdf.clone();
+                    if let Some(i) = shell
+                        .available_vehicles(&catalog)
+                        .iter()
+                        .position(|v| v.vdf.eq_ignore_ascii_case(&vdf))
+                    {
+                        shell.ia_vehicle_idx = i;
+                    }
                     shell.status_message = Some("Reverted unsaved Garage changes.".to_string());
                     shell.dirty = true;
                 }
@@ -2062,9 +2070,13 @@ fn shell_button_system(
                 let car = shell.current_vehicle(&catalog);
                 let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 if let Some(grid) = grid_for_vehicle(&catalog.garage, &car) {
-                    shell
+                    let removed = shell
                         .garage
                         .evict_locked_internal_parts(&grid.spaces, &all_weapons);
+                    if !removed.is_empty() {
+                        shell.status_message =
+                            Some(format!("No room left for: {}.", removed.join(", ")));
+                    }
                 }
                 shell.garage.dirty_custom_vdf = true;
                 shell.dirty = true;
@@ -2075,6 +2087,16 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::GarageEquipAndDrive => {
+                if shell.has_launched_game
+                    && active_sim
+                        .as_deref()
+                        .is_some_and(|s| s.session.mission_runtime.is_some())
+                {
+                    shell.status_message =
+                        Some("You can't change cars during a mission.".to_string());
+                    shell.dirty = true;
+                    continue;
+                }
                 // Enforce all active multiplayer room rules (budget, weight class, weapon bans)
                 // using the single shared `room_rule_violations` validator (Wave 210).
                 if net.ws_connected {
@@ -2618,7 +2640,7 @@ fn shell_button_system(
                         None,
                     );
                 } else {
-                    shell.screen = ShellScreen::Main;
+                    shell.screen = ShellScreen::Credits;
                     shell.dirty = true;
                 }
             }

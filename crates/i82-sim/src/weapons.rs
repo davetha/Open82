@@ -603,15 +603,17 @@ impl WeaponSlot {
             }
             WeaponClass::Cannon => "wcanfire.wav",
             WeaponClass::Rocket => "wrockfire.wav",
-            WeaponClass::IrMissile | WeaponClass::RadarMissile => "missile.wav",
+            // 0x101bf80e, 0x101bf9b2 and their turreted copies.
+            WeaponClass::IrMissile | WeaponClass::RadarMissile => "wmisfire.wav",
             WeaponClass::Flame => "wflamthr.wav",
             WeaponClass::AcidThrower => "wacidthr.wav",
             WeaponClass::Laser => "wcutlase.wav",
             WeaponClass::OrbitalUplink => "wlarfira.wav",
             WeaponClass::Mortar => "wmortarx.wav",
-            WeaponClass::DropperOil | WeaponClass::DropperSmoke => "wsmodrop.wav",
+            // 0x101b3c11, 0x101b3c4c.
+            WeaponClass::DropperOil | WeaponClass::DropperFire => "wpaispla.wav",
+            WeaponClass::DropperSmoke => "wsmodrop.wav",
             WeaponClass::DropperMine | WeaponClass::DropperPopUpMine => "wminedrp.wav",
-            WeaponClass::DropperFire => "wfiredrp.wav",
             WeaponClass::DropperPaint => "wpaidrop.wav",
             WeaponClass::ContactCutters => "wcarbcut.wav",
             WeaponClass::KarpoonChip | WeaponClass::KarpoonHavik | WeaponClass::KarpoonMagma => {
@@ -1408,6 +1410,21 @@ pub enum SimEvent {
         carbide_cutters: bool,
         #[serde(default)]
         structo_bumper: bool,
+        /// Before armour, bumpers and the split between the cars. Sets the loudness.
+        #[serde(default)]
+        damage: f32,
+    },
+    /// A car struck something that is not a car, or came down hard.
+    Impact {
+        sound: String,
+        position: Vec3,
+        damage: f32,
+    },
+    /// The worst flashing damage lamp on the player's dashboard came on.
+    DamageAlarm,
+    /// A target key was pressed.
+    TargetKey {
+        found: bool,
     },
     DriverEjected {
         vehicle_id: u32,
@@ -3339,6 +3356,13 @@ fn apply_status_at(
         WeaponClass::KarpoonChip => {
             if !veh.spec.shields.air_freshener {
                 veh.chip_ages.push(0.);
+                if veh.occupied {
+                    // 0x101a3d5b: the driver coughs.
+                    events.push(SimEvent::GateSound {
+                        sound: "cough.wav".into(),
+                        position: veh.position,
+                    });
+                }
                 events.push(SimEvent::KarpoonHit {
                     class: WeaponClass::KarpoonChip,
                     position: veh.position,

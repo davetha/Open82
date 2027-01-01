@@ -518,7 +518,11 @@ pub fn spawn_arena(
                     && !trimmed_name.eq_ignore_ascii_case("untitled")
                     && !trimmed_name.eq_ignore_ascii_case("none");
                 let is_breakable_prop =
-                    stf_def.window || stf_def.breakaway || stf_def.destructible || stf_def.explodes;
+                    stf_def.window
+                        || stf_def.breakaway
+                        || stf_def.destructible
+                        || stf_def.explodes
+                        || stf_def.is_script_breakable(trimmed_name, model);
                 let allow_world_batch = !is_named_actor
                     && !is_breakable_prop
                     && stf_def.class != ObjectClass::Gate

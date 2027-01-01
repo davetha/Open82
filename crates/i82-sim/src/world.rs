@@ -182,6 +182,9 @@ pub(crate) struct WallSweep {
     pub(crate) deviation: f64,
 }
 
+/// Hit points of a prop that only a mission script can destroy.
+pub const SCRIPT_ONLY_HP: f32 = f32::MAX;
+
 #[derive(Debug, Clone)]
 pub struct BreakableProp {
     pub prop_id: u32,
@@ -200,6 +203,12 @@ pub struct BreakableProp {
     pub sound: String,
     pub broken: bool,
     pub impact_velocity: Vec3,
+}
+
+impl BreakableProp {
+    pub fn script_only(&self) -> bool {
+        self.max_hp == SCRIPT_ONLY_HP
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1498,7 +1507,11 @@ impl SimWorld {
                 );
 
             // 0x100b2a9d and 0x100b2ada keep a collision object when the model has a wreck.
-            if (stf_def.destructible || stf_def.explodes) && model.find_node("H_DEAD").is_some() {
+            let script_only = stf_def.is_script_breakable(&placement.name, &model);
+            if script_only
+                || (stf_def.destructible || stf_def.explodes)
+                    && model.find_node("H_DEAD").is_some()
+            {
                 let (_, _, floors, walls, _, _) = extract_mesh_tris_and_coll_boxes(
                     &model, &qualities, pos, rot, true, false, true,
                 );
@@ -1552,8 +1565,12 @@ impl SimWorld {
                     mesh_colliders.push(mc);
                 }
 
-                if stf_def.destructible || stf_def.explodes {
-                    let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
+                if stf_def.destructible || stf_def.explodes || script_only {
+                    let max_hp = if script_only {
+                        SCRIPT_ONLY_HP
+                    } else {
+                        stf_def.hit_points.unwrap_or(100.0).max(1.0)
+                    };
                     breakables.push(BreakableProp {
                         prop_id: placement_idx as u32,
                         team: placement.team,
@@ -3363,6 +3380,9 @@ impl SimWorld {
         // 0x100794ed adds 1.5 * 2^52 before the integer dispatch.
         let amount = amount.round_ties_even();
         if amount <= 0. {
+            return false;
+        }
+        if self.breakables[i].script_only() {
             return false;
         }
         if self.breakables[i].hp > amount {

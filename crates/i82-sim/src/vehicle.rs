@@ -917,8 +917,12 @@ pub struct InternalDamage {
 }
 
 impl InternalDamage {
-    fn tier(damage: f32) -> usize {
+    pub(crate) fn tier(damage: f32) -> usize {
         (damage * 4.).round().clamp(0., 4.) as usize
+    }
+
+    pub(crate) fn engine_failed(&self) -> bool {
+        Self::tier(self.engine) == 4
     }
 
     fn engine_multiplier(&self) -> f32 {
@@ -1286,6 +1290,11 @@ pub struct VehicleState {
     /// An arena bot was shot or ejected out of this car and needs a new one.
     #[serde(skip)]
     pub(crate) driver_lost: bool,
+    /// Seconds of horn left. A dead driver leans on it for 15 (0x100617bc).
+    #[serde(skip)]
+    pub horn_time: f32,
+    #[serde(skip)]
+    pub(crate) engine_failed: bool,
     /// The local player's own build, wherever it ends up. A borrowed car is not.
     #[serde(default)]
     pub own_build: bool,
@@ -1629,6 +1638,8 @@ impl VehicleState {
             headshot_hit: None,
             crash_death: None,
             driver_lost: false,
+            horn_time: 0.,
+            engine_failed: false,
             own_build: false,
             fire_driver: None,
             prior_fire_x: Vec::new(),
@@ -1906,6 +1917,17 @@ impl VehicleState {
         if self.ignition_delay == 0. {
             self.engine_running = false;
         }
+    }
+
+    /// What the darts stuck to this car sound like (0x101b0bc0).
+    pub fn dart_sounds(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (!self.chip_ages.is_empty()).then_some("chiphiss.wav"),
+            (self.havik_count() > 0).then_some("wkarhav2.wav"),
+            (self.threats.magma_beacon_timer > 0.).then_some("magping.wav"),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub(crate) fn havik_count(&self) -> usize {
@@ -2225,6 +2247,7 @@ impl VehicleState {
     }
 
     pub fn reset_at(&mut self, pos: Vec3, rot: Quat) {
+        self.horn_time = 0.;
         let (yaw, pitch, roll) = vehicle_angles(rot);
         self.position = pos;
         self.rotation = rot;
@@ -2412,6 +2435,10 @@ pub(crate) struct PairStep {
 pub struct VehicleStepEvents {
     pub regen_started: bool,
     pub wall_impact_speed: f32,
+    /// What a loud enough contact struck, where, and its damage.
+    pub(crate) contact: Option<(Option<u32>, Vec3, f32)>,
+    /// Damage of a hard landing.
+    pub(crate) landing: Option<f32>,
     pub(crate) structure_hit: Option<(u32, f32, Vec3)>,
     pub surface_damage: f32,
     pub burned_out: bool,
@@ -2666,7 +2693,11 @@ fn step_special_chassis(
             ev.wall_impact_speed = closing;
         }
         let mass = v.spec.mass_kg;
-        let damage = impact_damage(wall_effective_speed(1.2 * closing * mass, mass));
+        let effective = wall_effective_speed(1.2 * closing * mass, mass);
+        let damage = impact_damage(effective);
+        if effective > 5. {
+            ev.contact = Some((prop, contact, damage));
+        }
         if damage > 0. && hit.normal.y.abs() < 0.7 {
             v.dent(contact, -hit.normal);
             if let Some(id) = prop {
@@ -2970,6 +3001,8 @@ fn integrate_vehicle(
     let mut ev = VehicleStepEvents {
         regen_started: false,
         wall_impact_speed: 0.0,
+        contact: None,
+        landing: None,
         structure_hit: None,
         surface_damage: 0.0,
         burned_out: false,
@@ -3645,6 +3678,10 @@ fn integrate_vehicle(
             if up_world.dot(contact_normal) < 0.0 && prev_speed > 10.0 {
                 dmg += (prev_speed - 10.0) * prev_speed * 5.0;
             }
+            // 0x10063558..0x10063611
+            if closing > 8. {
+                ev.landing = Some(dmg);
+            }
             if dmg > 0.0 {
                 // 0x100632fd excludes wheel-only bottom-outs.
                 if let Some(point) = corner_point {
@@ -3999,6 +4036,9 @@ fn integrate_vehicle(
                     ev.wall_impact_speed = impact;
                 }
                 let damage = impact_damage(effective);
+                if effective > 5. {
+                    ev.contact = Some((prop, contact_pt, damage));
+                }
                 if damage > 0. {
                     v.dent(contact_pt + hit.push_out, -hit.normal);
                 }
@@ -4253,6 +4293,8 @@ pub(crate) struct VehicleContact {
     pub impact: f32,
     pub audible: bool,
     pub structo_bumper: bool,
+    /// Unsplit, before the bumpers.
+    pub damage: f32,
     damage_a: f32,
     damage_b: f32,
 }
@@ -4523,6 +4565,7 @@ pub(crate) fn resolve_vehicle_contact(
             };
             contact.audible = effective > 5.;
             let base_dmg = impact_damage(effective);
+            contact.damage = base_dmg;
             if base_dmg > 0. {
                 // Retail tests the unsplit damage on pass zero for both cars.
                 a.dent(p_contact, n);

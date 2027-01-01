@@ -5946,18 +5946,35 @@ fn render_mobile_garage(
             },
         ))
         .id();
-    for (short_lbl, tier, slot) in [
-        ("ENG", shell.garage.engine, 0u8),
-        ("TRN", shell.garage.transmission, 1),
-        ("SUS", shell.garage.suspension, 2),
-        ("BRK", shell.garage.brakes, 3),
+    let parts = &catalog.garage;
+    for (short_lbl, tier, slot, tiers) in [
+        ("ENG", shell.garage.engine, 0u8, parts.engine_tiers.len()),
+        (
+            "TRN",
+            shell.garage.transmission,
+            1,
+            parts.transmission_tiers.len(),
+        ),
+        (
+            "SUS",
+            shell.garage.suspension,
+            2,
+            parts.suspension_tiers.len(),
+        ),
+        ("BRK", shell.garage.brakes, 3, parts.brakes_tiers.len()),
     ] {
+        // A phone has one button per part, so the top level goes back to the first.
+        let step = if tier as usize + 1 >= tiers {
+            -(tier as i32)
+        } else {
+            1
+        };
         let lbl = format!("{short_lbl} T{}", tier + 1);
         spawn_mobile_chip_btn(
             commands,
             upg_row,
             &lbl,
-            ShellAction::GarageCycleUpgrade(slot, 1),
+            ShellAction::GarageCycleUpgrade(slot, step),
             if tier > 0 { C_RETAIL_GREEN } else { C_PHOSPHOR },
             chrome,
         );
@@ -6430,6 +6447,19 @@ fn render_match_result_screen(
                     commands,
                     btns,
                     &format!("Next Mission ({})", next.to_ascii_uppercase()),
+                    "CONTINUE",
+                    ShellAction::ResultNextMission,
+                    chrome,
+                );
+            } else if *succeeded
+                && i82_sim::catalog::TRIP_MISSIONS
+                    .last()
+                    .is_some_and(|m| m.0.eq_ignore_ascii_case(level))
+            {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    "Credits",
                     "CONTINUE",
                     ShellAction::ResultNextMission,
                     chrome,

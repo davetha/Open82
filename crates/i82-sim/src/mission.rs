@@ -2066,7 +2066,7 @@ impl MissionRuntime {
             .iter()
             .enumerate()
             .filter_map(move |(i, b)| {
-                if !b.weapon_only || team.is_some_and(|t| t != b.team) {
+                if !b.weapon_only || b.script_only() || team.is_some_and(|t| t != b.team) {
                     return None;
                 }
                 let named = self.script.objects.iter().position(|n| {
@@ -2118,7 +2118,10 @@ impl MissionRuntime {
             .breakables
             .iter()
             .find(|b| !b.name.is_empty() && b.name.eq_ignore_ascii_case(name))
-            .map(|b| (b.center, b.broken))
+            .map(|b| {
+                let placed = self.placements.get(&obj_id).filter(|_| b.script_only());
+                (placed.copied().unwrap_or(b.center), b.broken)
+            })
             .or_else(|| {
                 view.world
                     .gates
@@ -5859,3 +5862,5 @@ mod wave246;
 mod wave247;
 #[cfg(test)]
 mod wave248;
+#[cfg(test)]
+mod wave249;

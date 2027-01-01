@@ -454,8 +454,10 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
   if (!ctx || ctx.state !== "running" || !key || webAudio.missing.has(key)) return;
   const buf = webAudio.buffers.get(key);
   if (!buf) {
+    // A sound that arrives long after its moment is worse than none.
+    const asked = performance.now();
     loadWavBuffer(key).then((b) => {
-      if (b) playOneShotWav(key, volume, pan);
+      if (b && performance.now() - asked < 300) playOneShotWav(key, volume, pan);
     });
     return;
   }
@@ -655,7 +657,6 @@ function tickAudioFrame() {
       syncLoopVoice("sticky", st.stickyWav, silenceLoops ? 0 : st.stickyVol * sfxScale, 1.0);
       syncLoopVoice("siren", st.sirenWav, silenceLoops ? 0 : st.sirenVol * sfxScale, 1.0);
       syncLoopVoice("fireLoop", st.fireLoopWav, silenceLoops ? 0 : st.fireLoopVol * sfxScale, 1.0);
-      syncLoopVoice("stallLoop", st.stallLoopWav, silenceLoops ? 0 : st.stallLoopVol * sfxScale, 1.0);
       syncLoopVoice("weaponLoop", silenceLoops ? "" : st.weaponLoopWav, silenceLoops ? 0 : (st.weaponLoopVol ?? 0.42) * sfxScale, 1.0);
       syncPositionalVoices(st.voices, silenceLoops);
       syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused) || !audioRunning, st.musicVol ?? 0.30);

@@ -4722,15 +4722,10 @@ fn update_driving_hud_images_and_radar(
     let show_crank_status = snap.ignition_delay > 0.0
         && hud_warnings_active
         && snap.control_mode != ControlMode::OnFoot;
-    let dmg = if hud_warnings_active {
-        [
-            snap.internal_damage.transmission,
-            snap.internal_damage.engine,
-            snap.internal_damage.suspension,
-            snap.internal_damage.brakes,
-        ]
+    let damage_lamps = if hud_warnings_active {
+        snap.damage_lamps
     } else {
-        [0.0; 4]
+        [false; 4]
     };
     // H5: retail left-to-right threat order [acid, fire, radar, heat]
     let threats = if hud_warnings_active {
@@ -5033,11 +5028,10 @@ fn update_driving_hud_images_and_radar(
                 if let Some(h) = art.internal_icons.get(idx).and_then(|o| o.as_ref()) {
                     set_image_handle(&mut img_node, h);
                 }
-                let d = dmg[idx.min(3)];
                 // Retail NH8 (`0x10140f09..0x101412d8`): two-state red damage lamps (idle 0x66550000, lit 0xaaff0000).
                 set_image_color(
                     &mut img_node,
-                    if d > 0.12 {
+                    if damage_lamps[idx.min(3)] {
                         hud_blend(Color::srgb(1.0, 0.0, 0.0), BLEND_AA, 1.0)
                     } else {
                         hud_blend(Color::srgb(0.333, 0.0, 0.0), BLEND_66, 1.0)
@@ -5519,6 +5513,7 @@ mod tests {
             respawn_pending: false,
             no_cockpit: false,
             internal_damage: Default::default(),
+            damage_lamps: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
             weapon_states: Vec::new(),
@@ -5743,6 +5738,7 @@ mod tests {
             respawn_pending: false,
             no_cockpit: false,
             internal_damage: Default::default(),
+            damage_lamps: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
             weapon_states: Vec::new(),
@@ -5900,6 +5896,7 @@ mod tests {
                 respawn_pending: false,
                 no_cockpit: false,
                 internal_damage: Default::default(),
+                damage_lamps: Default::default(),
                 threats: Default::default(),
                 weapons: Vec::new(),
                 weapon_states: Vec::new(),

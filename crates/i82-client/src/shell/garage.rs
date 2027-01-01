@@ -740,11 +740,12 @@ impl GarageEditorState {
     }
 
     /// Evicts any mounted internal parts overlapping newly locked upgrade cells.
+    /// Returns the names of the parts that no longer fit.
     pub fn evict_locked_internal_parts(
         &mut self,
         spaces: &[GridSpace],
         weapons: &[WeaponCatalogEntry],
-    ) {
+    ) -> Vec<String> {
         let locked_checker: Vec<(String, u32, u32)> = {
             let mut v = Vec::new();
             for sp in spaces {
@@ -761,8 +762,9 @@ impl GarageEditorState {
             v
         };
         if locked_checker.is_empty() {
-            return;
+            return Vec::new();
         }
+        let mut removed = Vec::new();
         self.placements.retain(|pl| {
             if !pl.space_name.to_ascii_lowercase().starts_with("intspace") {
                 return true;
@@ -779,12 +781,14 @@ impl GarageEditorState {
                                 && *ly == pl.y + dy
                         })
                     {
+                        removed.push(wp.name.clone());
                         return false;
                     }
                 }
             }
             true
         });
+        removed
     }
 
     pub fn can_place(
