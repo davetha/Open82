@@ -8,6 +8,7 @@ mod messages;
 pub mod mission;
 pub mod modes;
 pub mod pedestrian;
+mod road_route;
 mod roster;
 pub mod vehicle;
 #[cfg(test)]
@@ -122,6 +123,8 @@ pub struct PlayerCommand {
     pub cycle_target_enemy: bool,
     pub cycle_target_friendly: bool,
     pub toggle_exit_enter: bool,
+    /// The "Escape Menu" key, the only one that skips a scene (0x1000b46b).
+    pub skip_scene: bool,
 }
 
 /// Actor references accepted by the extended target validator. Driver
@@ -3456,6 +3459,29 @@ impl SimSession {
     }
 
     pub fn step(&mut self, dt: f32, cmd: &PlayerCommand) -> Vec<SimEvent> {
+        // 0x1005f747: the script's own inputs replace the player's during a scene.
+        let watching;
+        let presented = self
+            .mission_runtime
+            .as_ref()
+            .is_some_and(MissionRuntime::is_presented);
+        let scene = self
+            .mission_runtime
+            .as_ref()
+            .is_some_and(MissionRuntime::scene_playing);
+        let cmd = if scene {
+            watching = PlayerCommand {
+                vehicle: VehicleInput {
+                    handbrake: true,
+                    ..Default::default()
+                },
+                skip_scene: cmd.skip_scene,
+                ..Default::default()
+            };
+            &watching
+        } else {
+            cmd
+        };
         let freeze = self.cheat_freeze_ai && self.local_peer_id.is_none();
         let syrup = self.cheat_syrup && self.local_peer_id.is_none();
         // Keep the existing public f32 mission clock. Accumulate its
@@ -3932,7 +3958,8 @@ impl SimSession {
 
         // Vehicle integration precedes the VM. A skip must give this frame's
         // input back to the driver before consuming last frame's path.
-        let any_keypress = cmd.vehicle.throttle > 0.05
+        let any_keypress = cmd.skip_scene
+            || cmd.vehicle.throttle > 0.05
             || cmd.vehicle.brake > 0.05
             || cmd.vehicle.steer.abs() > 0.05
             || cmd.vehicle.fire
@@ -3946,6 +3973,11 @@ impl SimSession {
             || cmd.toggle_exit_enter
             || cmd.pedestrian.move_forward.abs() > 0.05
             || cmd.pedestrian.fire_handgun;
+        let any_keypress = if presented {
+            cmd.skip_scene
+        } else {
+            any_keypress
+        };
         let p_vid = match self.player_control {
             ControlMode::InVehicle(id) => Some(id),
             ControlMode::OnFoot => None,
@@ -3961,9 +3993,10 @@ impl SimSession {
             if Some(veh.id) == p_vid {
                 bot_inputs[vi] = cmd.vehicle;
                 if !any_keypress
-                    && let Some((point, speed)) =
+                    && let Some((point, speed, roads)) =
                         self.mission_runtime.as_ref().and_then(|rt| rt.player_route)
                 {
+                    ai::refresh_goto_path(veh, roads.then_some(point), &self.world);
                     let mut input = ai::drive(
                         veh,
                         (Some(point), false),
@@ -5909,6 +5942,9 @@ impl SimSession {
                     let clip = resolve_profanity_vo_clip(&clip, self.profanity_vo);
                     self.events.push(SimEvent::MissionVo { clip });
                 }
+                MissionAction::StopVoice => {
+                    self.events.push(SimEvent::MissionVoStop);
+                }
                 MissionAction::TriggerGate { name } => {
                     // The script issues any positional sound separately via objFrom.
                     self.world.trigger_gate(&name);
@@ -6010,19 +6046,21 @@ impl SimSession {
             }
         }
         if let Some(runtime) = &mut self.mission_runtime {
+            let view = MissionWorldView {
+                vehicles: &mut self.vehicles,
+                world: &self.world,
+                pedestrian: &mut self.pedestrian,
+                control: &mut self.player_control,
+                sim_time: self.sim_time,
+                difficulty: self.ai_skill,
+                any_keypress,
+                potato: self.mode_runtime.potato.as_ref(),
+                recent_attacks: &recent_attacks,
+            };
             if refresh_beacon {
-                runtime.refresh_beacon(&MissionWorldView {
-                    vehicles: &mut self.vehicles,
-                    world: &self.world,
-                    pedestrian: &mut self.pedestrian,
-                    control: &mut self.player_control,
-                    sim_time: self.sim_time,
-                    difficulty: self.ai_skill,
-                    any_keypress,
-                    potato: self.mode_runtime.potato.as_ref(),
-                    recent_attacks: &recent_attacks,
-                });
+                runtime.refresh_beacon(&view);
             }
+            runtime.aim_scene_camera(&view, dt);
             let pedestrian =
                 (self.player_control == ControlMode::OnFoot).then_some(&self.pedestrian);
             runtime.fire_artillery(

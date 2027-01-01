@@ -443,6 +443,30 @@ pub(super) fn refresh_bot_nav_path(
     bot.bot_path.drain(..reached);
 }
 
+// 0x1001be40. A scripted goto is searched once per path point, on the open
+// ground only. On a nav mesh the point itself stays the target.
+pub(super) fn refresh_goto_path(bot: &mut VehicleState, goal: Option<Vec3>, world: &SimWorld) {
+    let Some(goal) =
+        goal.filter(|_| nav_triangle(world, bot.position, bot.bot_nav_triangle).is_none())
+    else {
+        bot.bot_path.clear();
+        return;
+    };
+    if bot.bot_path.last() != Some(&goal) {
+        bot.bot_path = crate::road_route::find(world, bot.position, goal);
+        if bot.bot_path.is_empty() {
+            bot.bot_path.push(goal);
+        }
+    }
+    let reached = bot
+        .bot_path
+        .iter()
+        .take_while(|p| (**p - bot.position).with_y(0.).length_squared() < 121.)
+        .count()
+        .min(bot.bot_path.len() - 1);
+    bot.bot_path.drain(..reached);
+}
+
 // Class 11, 0x101c2a50..0x101c2d74. This is a firing decision, not a
 // simulation of the shell. The sight uses a literal 9.8 even on maps
 // with scaled gravity, and flattens only the shell's displacement.

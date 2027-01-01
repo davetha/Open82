@@ -12233,6 +12233,7 @@ fn wave140_nav_and_radio() {
         points: vec![[0.; 3]],
     });
     rt.cb_remaining_secs = 0.1;
+    rt.voice_playing = true;
     assert!(!builtin123(&mut sim, "isCBEmpty", &[]).0);
     builtin123(&mut sim, "stopCB", &[]);
     assert!(builtin123(&mut sim, "isCBEmpty", &[]).0);

@@ -149,6 +149,8 @@ pub enum ShellAction {
     LaunchTrip(&'static str),
     TripSaveToSlot(usize),
     TripLoadFromSlot(usize),
+    ExportSave,
+    ImportSave,
     LaunchTraining(&'static str),
     LaunchInstantPreset(usize),
     LaunchInstantAction,
@@ -1643,6 +1645,15 @@ fn render_trip_screen(
                 C_MINT,
                 chrome,
             );
+        }
+    }
+    // Browser progress lives in the browser alone; the desktop game keeps an ordinary file.
+    if cfg!(target_arch = "wasm32") {
+        for (label, action) in [
+            ("EXPORT SAVE FILE", ShellAction::ExportSave),
+            ("IMPORT SAVE FILE", ShellAction::ImportSave),
+        ] {
+            spawn_small_btn(commands, slots_bar, label, action, C_MINT, chrome);
         }
     }
 

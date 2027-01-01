@@ -658,6 +658,7 @@ mod native {
                     target_internal_frac: 1.0,
                     target_armor_frac: 1.0,
                     mission_beacon_dist_m: beacon_dist,
+                    scene: false,
                     mission_notification,
                     is_scripted_mission: active_sim.session.mission_runtime.is_some()
                         && active_sim.session.mode_runtime.mode != GameMode::Race,
@@ -905,30 +906,37 @@ mod native {
                                         cmd.vehicle.fire = true;
                                     }
                                 }
-                                active_sim.session.step(FIXED_DT, &cmd);
+                                let events = active_sim.session.step(FIXED_DT, &cmd);
+                                active_sim.follow_scene(&events);
                             }
                             active_sim.snapshot_previous_poses();
                             if !matches!(mode, CliMode::Fly) {
-                                new_cam_pose = Some(chase_camera_pose(
-                                    &active_sim.session,
-                                    active_sim.cam_mode,
-                                ));
+                                new_cam_pose =
+                                    Some(active_sim.scene.camera(1.).unwrap_or_else(|| {
+                                        let (eye, target) = chase_camera_pose(
+                                            &active_sim.session,
+                                            active_sim.cam_mode,
+                                        );
+                                        Transform::from_translation(eye).looking_at(target, Vec3::Y)
+                                    }));
                             }
                         }
-                        if let Some((cpos, ctarget)) = new_cam_pose {
+                        if let Some(pose) = new_cam_pose {
                             let mut q = world.query_filtered::<&mut Transform, With<Camera3d>>();
                             for mut tf in q.iter_mut(world) {
-                                *tf =
-                                    Transform::from_translation(cpos).looking_at(ctarget, Vec3::Y);
+                                *tf = pose;
                             }
                         }
                         if let Some(active_sim) = world.get_resource::<ActiveSim>() {
                             let snap = active_sim.session.hud_snapshot();
                             let beacon_dist = mission_beacon_dist_m(&active_sim.session);
                             let cam_mode = active_sim.cam_mode;
+                            let scene = active_sim.scene.playing();
                             if let Some(mut hud) = world.get_resource_mut::<HudState>() {
                                 hud.snapshot = snap;
                                 hud.cam_mode = cam_mode;
+                                hud.scene = scene;
+                                hud.visible = !scene;
                                 hud.mission_beacon_dist_m = beacon_dist;
                             }
                         }

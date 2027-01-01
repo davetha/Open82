@@ -724,6 +724,12 @@ impl ShellState {
             .unwrap_or_else(|| list[0].clone())
     }
 
+    pub fn escape_or_skip(&mut self, sim: Option<&mut crate::ActiveSim>) {
+        if self.open || self.ingame_chat_open || !sim.is_some_and(|s| s.scene.escape()) {
+            self.handle_escape();
+        }
+    }
+
     pub fn handle_escape(&mut self) {
         if self.ingame_chat_open {
             self.ingame_chat_open = false;

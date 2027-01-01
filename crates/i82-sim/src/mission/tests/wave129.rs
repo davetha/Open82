@@ -69,7 +69,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                 }
             }
             "a02" => {
-                if t == 4400 || t == 4800 {
+                if t == 4400 || t == 5000 {
                     let path = if t == 4400 { 4 } else { 2 };
                     stage_trip_car(
                         &mut sim.vehicles[0],
@@ -78,8 +78,8 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
                         0.,
                     );
                 }
-                if matches!(t, 4900 | 5020 | 5140) {
-                    let i = actor(&sim, &format!("Racer{}", 1 + (t - 4900) / 120));
+                if matches!(t, 5100 | 5220 | 5340) {
+                    let i = actor(&sim, &format!("Racer{}", 1 + (t - 5100) / 120));
                     let v = &mut sim.vehicles[i];
                     v.armor = 0.;
                     v.internal = 1.;
@@ -200,7 +200,7 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             assert_eq!(rt.globals[12], 3);
             assert_eq!(
                 kills,
-                [(4902, 2, Some(1)), (5022, 3, Some(1)), (5142, 4, Some(1))]
+                [(5102, 2, Some(1)), (5222, 3, Some(1)), (5342, 4, Some(1))]
             );
         }
         "t05" => {
@@ -239,8 +239,8 @@ fn wave129_training_laps() {
     run(
         "a01",
         &[&[2], &[1, 2], &[], &[3], &[4], &[5], &[6], &[]],
-        4709,
-        4949,
+        4759,
+        4999,
         true,
     )
 }
@@ -250,8 +250,8 @@ fn wave129_training_racers() {
     run(
         "a02",
         &[&[1], &[2], &[3], &[4], &[5], &[]],
-        5271,
-        5512,
+        5726,
+        5967,
         true,
     )
 }

@@ -1,6 +1,7 @@
 pub mod art;
 pub mod garage;
 pub mod net;
+pub mod save;
 pub mod state;
 pub mod ui;
 
@@ -201,9 +202,6 @@ fn setup_shell_system(
 
     let mut has_explicit_variant = false;
     if let Some(saved) = ShellPersistedSettings::load(state.game_dir.as_ref()) {
-        if !saved.player_name.trim().is_empty() {
-            state.player_name = saved.player_name.clone();
-        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(url) = saved.server_base_url.as_deref()
             && !url.trim().is_empty()
@@ -235,30 +233,11 @@ fn setup_shell_system(
             bank.muted = saved.muted;
             bank.lost_features_audio = saved.lost_features;
         }
-        state.lost_features = saved.lost_features;
         state.profanity_vo = saved.profanity_vo;
         state.subtitles_enabled = saved.subtitles_enabled;
         state.bail_out_dive = saved.bail_out_dive;
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
-        if let Some(kb_json) = saved.keybindings_json.as_deref() {
-            state.keybindings.apply_json(kb_json);
-        }
-        state.completed_missions = saved.completed_missions;
-        state.last_trip_mission = saved.last_trip_mission;
-        state.trip_skill = saved.trip_skill.unwrap_or(1).min(2);
-        for (i, slot) in saved.trip_save_slots.into_iter().take(6).enumerate() {
-            state.trip_save_slots[i] = slot;
-        }
-        if let Some(vdf) = saved.vehicle_vdf
-            && !vdf.is_empty()
-        {
-            state.garage.vehicle_vdf = vdf;
-            if let Some(vi) = saved.variant_idx {
-                state.garage.variant_idx = vi;
-                has_explicit_variant = true;
-            }
-            state.garage.paint = saved.paint;
-        }
+        has_explicit_variant = restore_player(&mut state, saved);
     }
 
     if !catalog.garage.vehicles.is_empty() && state.garage.placements.is_empty() {
@@ -268,6 +247,58 @@ fn setup_shell_system(
     let start_open = state.open;
     commands.insert_resource(state);
     spawn_shell_root(&mut commands, start_open, bg_img);
+}
+
+/// Campaign, car, name and controls. Returns whether a car variant was saved.
+fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool {
+    if !saved.player_name.trim().is_empty() {
+        state.player_name = saved.player_name;
+    }
+    if let Some(keys) = saved.keybindings_json.as_deref() {
+        state.keybindings.apply_json(keys);
+    }
+    state.lost_features = saved.lost_features;
+    state.completed_missions = saved.completed_missions;
+    state.last_trip_mission = saved.last_trip_mission;
+    state.trip_skill = saved.trip_skill.unwrap_or(1).min(2);
+    for (own, slot) in state.trip_save_slots.iter_mut().zip(saved.trip_save_slots) {
+        *own = slot;
+    }
+    let Some(vdf) = saved.vehicle_vdf.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    state.garage.vehicle_vdf = vdf;
+    state.garage.paint = saved.paint;
+    if let Some(variant) = saved.variant_idx {
+        state.garage.variant_idx = variant;
+    }
+    saved.variant_idx.is_some()
+}
+
+/// Replaces the player's progress on this device with a save file's.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn import_save(
+    shell: &mut ShellState,
+    catalog: &ShellCatalogRes,
+    sim: Option<&mut ActiveSim>,
+    text: &str,
+) -> Result<(), String> {
+    let file = save::parse(text)?;
+    let mut own = ShellPersistedSettings::load(shell.game_dir.as_ref()).unwrap_or_default();
+    save::merge(&mut own, file);
+    own.save(shell.game_dir.as_ref());
+    shell.trip_save_slots = std::array::from_fn(|_| None);
+    shell.keybindings = KeyBindings::default();
+    let explicit_variant = restore_player(shell, own);
+    if !catalog.garage.vehicles.is_empty() {
+        restore_or_default_vehicle(shell, catalog, explicit_variant);
+    }
+    if let Some(sim) = sim {
+        sim.keybindings = shell.keybindings.clone();
+    }
+    shell.status_message = Some("Save file imported.".into());
+    shell.dirty = true;
+    Ok(())
 }
 
 fn restore_or_default_vehicle(
@@ -645,10 +676,12 @@ fn shell_input_system(
     }
 
     if esc_pressed || keys.just_pressed(KeyCode::Escape) {
-        shell.handle_escape();
+        shell.escape_or_skip(active_sim.as_deref_mut());
     }
     if let Some(hud) = hud_state.as_deref_mut() {
-        hud.visible = !shell.open;
+        let scene = active_sim.as_deref().is_some_and(|s| s.scene.playing());
+        hud.visible = !shell.open && !scene;
+        hud.scene = !shell.open && scene;
     }
 }
 
@@ -1054,6 +1087,13 @@ fn shell_button_system(
                     );
                 }
             }
+            // The page takes over, after the settings below are stored.
+            #[cfg(target_arch = "wasm32")]
+            ShellAction::ExportSave => crate::wasm_entry::request_save_file(true),
+            #[cfg(target_arch = "wasm32")]
+            ShellAction::ImportSave => crate::wasm_entry::request_save_file(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::ExportSave | ShellAction::ImportSave => {}
             ShellAction::LaunchTraining(code) => {
                 queue_arena_launch(
                     shell,

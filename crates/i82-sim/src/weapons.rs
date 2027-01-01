@@ -1463,6 +1463,8 @@ pub enum SimEvent {
         text: String,
         completed: bool,
     },
+    /// `killCB`: stop the current line.
+    MissionVoStop,
     MissionVo {
         clip: String,
     },

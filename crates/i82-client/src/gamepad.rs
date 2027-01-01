@@ -48,7 +48,7 @@ fn driving_input(pad: &Gamepad) -> Option<(f32, f32, f32, bool, bool, bool, bool
 pub fn read_gamepads(
     pads: Query<(Entity, &Gamepad)>,
     mut shell: Option<ResMut<ShellState>>,
-    sim: Option<ResMut<ActiveSim>>,
+    mut sim: Option<ResMut<ActiveSim>>,
     mut rumble: MessageWriter<GamepadRumbleRequest>,
     mut was_driving: Local<bool>,
 ) {
@@ -57,7 +57,7 @@ pub fn read_gamepads(
             .iter()
             .any(|(_, p)| p.just_pressed(GamepadButton::Start))
     {
-        shell.handle_escape();
+        shell.escape_or_skip(sim.as_deref_mut());
     }
     let Some(mut sim) = sim else {
         return;

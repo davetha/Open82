@@ -943,6 +943,8 @@ pub struct HudState {
     pub mission_beacon_dist_m: Option<f32>,
     pub mission_notification: Option<String>,
     pub is_scripted_mission: bool,
+    /// A scripted scene is playing: only messages stay on screen (0x10141e07).
+    pub scene: bool,
 }
 
 pub struct DrivingHudPlugin;
@@ -969,6 +971,7 @@ impl Plugin for DrivingHudPlugin {
                         .after(update_driving_hud_images_and_radar),
                     sync_lens_flare_ghosts_system,
                     sync_cockpit_duplicate_visibility,
+                    show_messages_in_scenes,
                     sync_shield_hud_icons_system,
                     sync_compact_hud_scale_system,
                     sync_mirror_hud
@@ -3453,6 +3456,37 @@ fn sync_retail_bitmap_hud_system(
     }
 }
 
+fn show_messages_in_scenes(
+    state: Option<Res<HudState>>,
+    mut texts: Query<(&HudTextRole, &mut Visibility), Without<HudBitmapBanner>>,
+    mut banners: Query<(&HudBitmapBanner, &mut Visibility)>,
+) {
+    let scene = state.as_deref().filter(|s| s.scene);
+    // Visible children show although the rest of the HUD is hidden.
+    let show = |feed: bool, notice: bool| match scene {
+        Some(s) if feed || (notice && s.mission_notification.is_some()) => Visibility::Visible,
+        _ => Visibility::Inherited,
+    };
+    for (role, mut vis) in &mut texts {
+        let (feed, notice) = (
+            *role == HudTextRole::FeedTop,
+            *role == HudTextRole::PromptBanner,
+        );
+        if feed || notice {
+            vis.set_if_neq(show(feed, notice));
+        }
+    }
+    for (role, mut vis) in &mut banners {
+        let (feed, notice) = (
+            *role == HudBitmapBanner::FeedTop,
+            *role == HudBitmapBanner::PromptBanner,
+        );
+        if feed || notice {
+            vis.set_if_neq(show(feed, notice));
+        }
+    }
+}
+
 fn sync_lens_flare_ghosts_system(
     state: Option<Res<HudState>>,
     art: Res<HudArtwork>,
@@ -5622,6 +5656,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
 
@@ -5757,6 +5792,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -5925,6 +5961,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
 
@@ -6001,6 +6038,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: Some(214.6),
             mission_notification: Some("Proceed to Checkpoint 1 — stay alert".to_string()),
+            scene: false,
             is_scripted_mission: true,
         });
         app.update();
@@ -6080,6 +6118,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: true,
         });
         app.insert_resource(HudDisplayOptions {
@@ -6237,6 +6276,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: true,
         });
         app.update();
@@ -6377,6 +6417,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -6514,6 +6555,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -6655,6 +6697,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -6727,6 +6770,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -6893,6 +6937,7 @@ mod tests {
             target_armor_frac: 1.0,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
         app.update();
@@ -7099,6 +7144,7 @@ mod tests {
             target_armor_frac: 0.5,
             mission_beacon_dist_m: None,
             mission_notification: None,
+            scene: false,
             is_scripted_mission: false,
         });
 

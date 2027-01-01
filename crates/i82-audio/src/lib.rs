@@ -828,8 +828,10 @@ pub fn event_audio_cue_with_pos_opts_for(
             // (DLL has no hardcoded override for the 5 specials; `wsmodrop.wav` belongs to cut `gdsmoke.wdf`).
             Some(("mortar.wav".to_string(), 0.72, 0.20, Some(*position)))
         }
-        SimEvent::MissionVo { clip } => Some((clip.clone(), 0.88, 0.25, None)),
-        SimEvent::MissionObjective { .. }
+        // One voice at a time: see `MissionVoice`.
+        SimEvent::MissionVo { .. }
+        | SimEvent::MissionVoStop
+        | SimEvent::MissionObjective { .. }
         | SimEvent::MissionResult { .. }
         | SimEvent::FeedMessage(_)
         | SimEvent::HelperMessage(_) => None,
@@ -1666,6 +1668,69 @@ mod stereo {
 #[cfg(not(target_arch = "wasm32"))]
 pub use stereo::register_stereo_audio;
 
+/// The mission line being spoken.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Component)]
+pub struct MissionVoice;
+
+/// Starts a mission line and returns how long it takes, 0 if it cannot be played. A muted line
+/// still takes its time, so that scenes keep their pace.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn play_mission_voice(
+    commands: &mut Commands,
+    bank: &mut I82AudioBank,
+    vfs: &dyn VfsProvider,
+    audio_assets: &mut Assets<AudioSource>,
+    clip: &str,
+) -> f32 {
+    let Some(handle) = bank.load_or_get(clip, vfs, audio_assets) else {
+        warn!("Voice clip {clip} is missing");
+        return 0.0;
+    };
+    let seconds = audio_assets
+        .get(&handle)
+        .and_then(|source| wav_seconds(&source.bytes))
+        .unwrap_or(0.0);
+    if !bank.muted {
+        let volume = (bank.sfx_volume * 0.88 * bank.volume_scale(clip)).clamp(0.0, 1.0);
+        commands.spawn((
+            MissionVoice,
+            AudioPlayer::new(handle),
+            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),
+        ));
+    }
+    seconds
+}
+
+/// Length of a mission line for a game without sound, 0 if the clip is missing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mission_voice_seconds(vfs: &dyn VfsProvider, clip: &str) -> f32 {
+    let Ok(raw) = vfs.read_bytes(&clip.trim().to_ascii_lowercase()) else {
+        warn!("Voice clip {clip} is missing");
+        return 0.0;
+    };
+    wav_seconds(&transcode_ima_adpcm_wav_to_pcm16(&raw).unwrap_or(raw)).unwrap_or(0.0)
+}
+
+/// Length of an uncompressed WAV.
+#[cfg(not(target_arch = "wasm32"))]
+fn wav_seconds(bytes: &[u8]) -> Option<f32> {
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let (mut at, mut rate) = (12, 0);
+    while let (Some(id), Some(size)) = (bytes.get(at..at + 4), word(at + 4)) {
+        match id {
+            b"fmt " => rate = word(at + 16)?,
+            b"data" if rate > 0 => {
+                let size = (size as usize).min(bytes.len() - at - 8);
+                return Some(size as f32 / rate as f32);
+            }
+            _ => {}
+        }
+        at += 8 + size as usize + (size as usize & 1);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn play_sim_events_audio(
     commands: &mut Commands,
@@ -1966,16 +2031,19 @@ mod tests {
             ),
             (0.8, 0.)
         );
-        let vo = SimEvent::MissionVo {
-            clip: "radio.wav".into(),
-        };
-        assert_eq!(mix(vo, Vec3::splat(999.)), (1., 0.));
         assert_eq!(
             event_audio_cue(&SimEvent::DriverEjected { vehicle_id: 2 })
                 .unwrap()
                 .0,
             "pintocar.wav"
         );
+    }
+
+    #[test]
+    fn wav_length_comes_from_the_data_chunk() {
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x04\0\0\0\x08\0\0\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\0";
+        assert_eq!(wav_seconds(wav), Some(0.5));
+        assert_eq!(wav_seconds(&wav[..30]), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

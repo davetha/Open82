@@ -5,7 +5,10 @@ use crate::world::BreakableProp;
 use crate::{Projectile, SimEvent, SimWorld, VehicleState, WeaponCatalog, WeaponSlot};
 use glam::{Quat, Vec2, Vec3};
 use i82_formats::slc::{ObxObjectives, SlcOpcode, SlcScript};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+mod camera;
+use camera::SceneCamera;
 
 // Recorded pairs only. In particular, an x-only clip does not imply an a variant.
 const VO_PAIRS: [&str; 35] = [
@@ -32,6 +35,8 @@ pub fn resolve_profanity_vo_clip(name: &str, profanity_vo: bool) -> String {
 const MAX_STEPS_PER_THREAD_TICK: usize = 1000;
 const TIMER_TICKS_PER_SEC: f32 = 10.0;
 const DEFAULT_CB_CLIP_SECS: f32 = 1.6;
+/// A line whose length the host never reports must not hold up the mission for ever.
+const HOST_VOICE_TIMEOUT: f32 = 12.;
 const REGEN_NAMES: [&str; 8] = [
     "regen1", "regen2", "regen3", "regen4", "regen5", "regen6", "regen7", "regen8",
 ];
@@ -204,6 +209,7 @@ pub enum MissionAction {
     PlayVoiceOver {
         clip: String,
     },
+    StopVoice,
     TriggerGate {
         name: String,
     },
@@ -321,7 +327,8 @@ pub struct MissionRuntime {
     deferred_skip: bool,
     camera_depth: usize,
     player_route_cancelled: bool,
-    pub(crate) player_route: Option<(Vec3, f32)>,
+    // Point, speed, and whether to follow the road mesh there (goto, not exactPath).
+    pub(crate) player_route: Option<(Vec3, f32, bool)>,
     pending_exits: BTreeMap<i32, u32>,
     pub(crate) user_team: Option<i32>,
     driver_teams: HashMap<i32, i32>,
@@ -333,6 +340,12 @@ pub struct MissionRuntime {
     user_hits: Vec<(u32, ShotSource)>,
     respawn_victim: Option<(u32, usize, String)>,
     pub(crate) team_updates: BTreeMap<u32, i32>,
+    /// The host shows scripted scenes: cameras take their real time, speech its real length,
+    /// and the player has no control meanwhile. Headless sessions skip all of that.
+    presented: bool,
+    scene_camera: SceneCamera,
+    voices: VecDeque<String>,
+    voice_playing: bool,
     camera_callbacks: bool,
     camera_command: Option<(usize, usize, Vec<i32>)>,
     camera_issued: bool,
@@ -422,6 +435,10 @@ impl MissionRuntime {
             user_hits: Vec::new(),
             respawn_victim: None,
             team_updates: BTreeMap::new(),
+            presented: false,
+            scene_camera: SceneCamera::default(),
+            voices: VecDeque::new(),
+            voice_playing: false,
             camera_callbacks: false,
             camera_command: None,
             camera_issued: false,
@@ -1296,6 +1313,114 @@ impl MissionRuntime {
         }
     }
 
+    pub fn present_scenes(&mut self) {
+        self.presented = true;
+        self.set_camera_callbacks(true);
+    }
+
+    pub(crate) fn is_presented(&self) -> bool {
+        self.presented
+    }
+
+    /// Whether the player is watching a scene instead of driving.
+    pub fn scene_playing(&self) -> bool {
+        self.presented && self.camera_depth > 0
+    }
+
+    /// Eye, rotation (+Z forward) and shot number. A new number is a cut.
+    pub fn scene_view(&self) -> Option<(Vec3, Quat, u32)> {
+        let (eye, rotation) = self.scene_camera.pose?;
+        self.scene_playing()
+            .then_some((eye, rotation, self.scene_camera.number))
+    }
+
+    /// The host started the line of the last `MissionVo` event, or failed to (0 seconds).
+    pub fn voice_length(&mut self, seconds: f32) {
+        if self.voice_playing {
+            self.cb_remaining_secs = seconds.clamp(0., 120.);
+        }
+    }
+
+    // 0x101f1370. Lines wait their turn; 1 interrupts, 5 and 6 are dropped while someone speaks.
+    fn say(&mut self, clip: i32, priority: i32, actions: &mut Vec<MissionAction>) {
+        let Some(clip) = self.script.string_at(clip).filter(|c| !c.is_empty()) else {
+            return;
+        };
+        let clip = clip.to_owned();
+        if self.voice_playing {
+            match priority {
+                1 => self.hush(actions),
+                5 | 6 => return,
+                _ => {}
+            }
+        }
+        self.voices.push_back(clip);
+        self.next_voice(actions);
+    }
+
+    fn next_voice(&mut self, actions: &mut Vec<MissionAction>) {
+        if self.voice_playing {
+            return;
+        }
+        if let Some(clip) = self.voices.pop_front() {
+            self.voice_playing = true;
+            // Until the host reports the real length.
+            self.cb_remaining_secs = if self.presented {
+                HOST_VOICE_TIMEOUT
+            } else {
+                DEFAULT_CB_CLIP_SECS
+            };
+            actions.push(MissionAction::PlayVoiceOver { clip });
+        }
+    }
+
+    // 0x101f1830
+    fn hush(&mut self, actions: &mut Vec<MissionAction>) {
+        self.voices.clear();
+        if std::mem::take(&mut self.voice_playing) {
+            actions.push(MissionAction::StopVoice);
+        }
+        self.cb_remaining_secs = 0.;
+    }
+
+    // Runs after this tick's teleports: a cut usually follows one in the same pass.
+    pub(crate) fn aim_scene_camera(&mut self, view: &MissionWorldView<'_>, dt: f32) {
+        let Some(shot) = self.scene_camera.issued.take() else {
+            return;
+        };
+        let mut camera = std::mem::take(&mut self.scene_camera);
+        let done = camera.aim(
+            &shot,
+            |path| self.script.paths.get(path).map(|p| p.points.as_slice()),
+            |id| self.actor_pose(id, view),
+            |x, z| view.world.terrain.sample(x, z).map(|s| s.height),
+            dt,
+        );
+        self.scene_camera = camera;
+        if done && self.presented {
+            self.pending_camera = None;
+        }
+    }
+
+    fn actor_pose(&self, id: i32, view: &MissionWorldView<'_>) -> Option<(Vec3, Quat)> {
+        let (position, _) = self.resolve_actor_pos(id, view)?;
+        let user = self
+            .actor_name(id)
+            .is_some_and(|name| name.eq_ignore_ascii_case("user"));
+        let rotation = if user && *view.control == ControlMode::OnFoot {
+            Quat::from_rotation_y(view.pedestrian.yaw)
+        } else if let Some(ped) = self.pedestrians.get(&id) {
+            Quat::from_rotation_y(ped.yaw)
+        } else if let Some(i) = self.vehicle_index(id, view) {
+            view.vehicles[i].rotation
+        } else if let Some(gun) = self.artillery.get(&id) {
+            Quat::from_rotation_y(gun.shooter.yaw)
+        } else {
+            Quat::IDENTITY
+        };
+        Some((position, rotation))
+    }
+
     pub fn pending_camera_transition(&self) -> Option<u64> {
         self.pending_camera
     }
@@ -1532,6 +1657,10 @@ impl MissionRuntime {
         // hide is reissued while waiting (t14 PCs 6422 and 6451).
         self.hidden_actors.clear();
         self.cb_remaining_secs = (self.cb_remaining_secs - dt).max(0.0);
+        if self.cb_remaining_secs <= 0. {
+            self.voice_playing = false;
+            self.next_voice(&mut actions);
+        }
         for tidx in 0..self.threads.len() {
             if self.threads[tidx].finished {
                 continue;
@@ -1940,6 +2069,13 @@ impl MissionRuntime {
                 ped.script_controlled = true;
             }
         }
+        let shot = camera::Shot::parse(&name, |i| {
+            args.get(i).map_or(0, |c| self.read_cell(tidx, *c))
+        });
+        if let Some(shot) = shot {
+            let site = (tidx, self.threads[tidx].pc);
+            self.scene_camera.issue(shot, site);
+        }
         let arg_val =
             |i: usize| -> i32 { args.get(i).map(|c| self.read_cell(tidx, *c)).unwrap_or(0) };
         // 0x1000bd00, 0x1000c56f and 0x1000c640 multiply seconds by
@@ -1994,6 +2130,9 @@ impl MissionRuntime {
                         self.player_route_cancelled = false;
                     }
                     self.camera_depth = self.camera_depth.saturating_add(1);
+                    if self.camera_depth == 1 {
+                        self.scene_camera.pose = None;
+                    }
                     self.player_route = None;
                 } else if name == "popCam" {
                     self.camera_depth = self.camera_depth.saturating_sub(1);
@@ -2415,10 +2554,10 @@ impl MissionRuntime {
                     if self.camera_depth > 0
                         && !self.player_route_cancelled
                         && matches!(*view.control, ControlMode::InVehicle(_))
-                        && name == "exactPath"
+                        && (name == "exactPath" || self.presented && name == "goto")
                         && actor.eq_ignore_ascii_case("user")
                     {
-                        self.player_route = Some((point, speed));
+                        self.player_route = Some((point, speed, name == "goto"));
                     }
                     self.actor_orders.insert(actor, ActorOrder::Goto(point));
                 }
@@ -2602,37 +2741,22 @@ impl MissionRuntime {
                 self.beacons.clear();
                 self.announce(view.sim_time, delay, false, quip, actions);
             }
-            "cb" | "cbPrior" => {
-                if let Some(clip) = self.script.string_at(arg_val(0))
-                    && !clip.is_empty()
-                {
-                    self.cb_remaining_secs = DEFAULT_CB_CLIP_SECS;
-                    actions.push(MissionAction::PlayVoiceOver {
-                        clip: clip.to_owned(),
-                    });
-                }
-            }
+            "cb" => self.say(arg_val(0), 3, actions),
+            "cbPrior" => self.say(arg_val(0), arg_val(1), actions),
+            // 0x1000b78a and 0x1000b8ed: the dead do not talk.
             "cbFrom" | "cbFromPrior" => {
-                let clip_id = if args.len() >= 2 {
-                    arg_val(1)
-                } else {
-                    arg_val(0)
-                };
-                if let Some(clip) = self.script.string_at(clip_id)
-                    && !clip.is_empty()
-                {
-                    self.cb_remaining_secs = DEFAULT_CB_CLIP_SECS;
-                    actions.push(MissionAction::PlayVoiceOver {
-                        clip: clip.to_owned(),
-                    });
+                let dead = self
+                    .resolve_actor_pos(arg_val(1), view)
+                    .is_some_and(|(_, dead)| dead);
+                if !dead {
+                    let priority = if name == "cbFrom" { 3 } else { arg_val(2) };
+                    self.say(arg_val(0), priority, actions);
                 }
             }
             "isCBEmpty" => {
-                self.threads[tidx].cond = self.cb_remaining_secs <= 0.0;
+                self.threads[tidx].cond = !self.voice_playing;
             }
-            "killCB" | "stopCB" => {
-                self.cb_remaining_secs = 0.0;
-            }
+            "killCB" | "stopCB" => self.hush(actions),
             "isInVehicle" => {
                 // Occupancy survives a fatal hit. The t11 survivor thread
                 // distinguishes dying aboard from getting out on foot.
@@ -3066,7 +3190,7 @@ mod tests {
             ("t12", 1500, 0, &[&[1][..], &[1, 2], &[]]),
             (
                 "t16",
-                4300,
+                4700,
                 12,
                 &[&[1][..], &[2], &[2, 5], &[2, 6], &[2, 7], &[2, 8], &[]],
             ),
@@ -5037,6 +5161,27 @@ mod tests {
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn t03_opening_ends_once_the_car_follows_the_road() {
+        let Some(mut sim) = load_test_session_mode("t03", GameMode::KillFest, true) else {
+            return;
+        };
+        sim.mission_runtime.as_mut().unwrap().present_scenes();
+        let end = (0..45 * 80).find(|_| {
+            let events = sim.step(FIXED_DT, &crate::PlayerCommand::default());
+            let rt = sim.mission_runtime.as_mut().unwrap();
+            if events
+                .iter()
+                .any(|e| format!("{e:?}").contains("MissionVo"))
+            {
+                rt.voice_length(3.);
+            }
+            !rt.scene_playing()
+        });
+        assert!(end.is_some_and(|t| t > 10 * 80), "{end:?}");
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave61_t09_full_demolition_victory_and_t14_phase_six() {
         let Some(mut sim) = load_test_session_mode("t09", GameMode::KillFest, true) else {
             return;
@@ -5076,7 +5221,7 @@ mod tests {
                 assert_eq!(sim.active_mission_beacon(), Some(target(&sim, name).1));
                 demolish(&mut sim, name);
             }
-            tick(&mut sim, 6 * 80);
+            tick(&mut sim, 12 * 80);
             let rt = sim.mission_runtime.as_ref().unwrap();
             assert!(
                 rt.completed_objectives().contains(&objective),

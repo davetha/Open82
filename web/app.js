@@ -458,12 +458,13 @@ function playOneShotWav(wav, volume = 0.75, pan = 0) {
   src.start(now);
 }
 
-async function playVoClip(clipName, vol = 0.8) {
+// `line` numbers a mission line. The game waits for its length, so it is always reported.
+async function playVoClip(clipName, vol = 0.8, line = 0) {
   const clean = String(clipName || "").split(/[\\/]/).pop()?.trim() || "";
   if (!clean) return;
   const rawVol = Number(vol);
   const effVol = Math.max(0, Math.min(1, Number.isFinite(rawVol) ? rawVol : 0.8));
-  if (effVol <= 0.004) return;
+  if (effVol <= 0.004 && !line) return;
   const seq = ++webAudio.voSeq;
   const key = clean.toLowerCase();
   const localRaw = await readLocalAudioBytes(key);
@@ -471,6 +472,16 @@ async function playVoClip(clipName, vol = 0.8) {
   if (!webAudio.voAudio) webAudio.voAudio = new Audio();
   webAudio.voAudio.pause();
   webAudio.voAudio.volume = effVol;
+  webAudio.voLine = line;
+  webAudio.voHeld = false;
+  const report = (seconds) => {
+    if (line && seq === webAudio.voSeq) wasm.report_voice_length?.(line, seconds);
+  };
+  webAudio.voAudio.onloadedmetadata = () => {
+    if (Number.isFinite(webAudio.voAudio.duration)) report(webAudio.voAudio.duration);
+  };
+  webAudio.voAudio.onended = () => report(0);
+  webAudio.voAudio.onerror = () => report(0);
   if (webAudio.voObjectUrl) {
     URL.revokeObjectURL(webAudio.voObjectUrl);
     webAudio.voObjectUrl = null;
@@ -494,6 +505,48 @@ async function playVoClip(clipName, vol = 0.8) {
     }
   });
 }
+
+function exportSave() {
+  const text = wasm.export_save?.();
+  if (!text) {
+    alert("There is nothing saved in this browser yet.");
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `open82-save-${new Date().toISOString().slice(0, 10)}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function importSave() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".json,application/json";
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > 1_000_000) throw "This is not an Open82 save file.";
+      const text = await file.text();
+      const what = wasm.describe_save(text);
+      if (confirm(`Replace the progress in this browser with this save file?\n\n${what}`)) {
+        wasm.import_save(text);
+      }
+    } catch (err) {
+      alert(typeof err === "string" ? err : `The save file could not be read: ${err}`);
+    }
+  };
+  input.click();
+}
+
+setInterval(() => {
+  if (!window.__open82WasmExports) return;
+  const request = wasm.take_save_request?.();
+  if (request === 1) exportSave();
+  if (request === 2) importSave();
+}, 100);
 
 function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
   if (!trackNum || trackNum <= 0 || pausedOrMuted || musicVol <= 0.005) {
@@ -572,6 +625,18 @@ function tickAudioFrame() {
       syncPositionalVoices(st.voices, silenceLoops);
       syncMusicTrack(st.musicTrack || 0, muted || Boolean(st.musicPaused) || !audioRunning, st.musicVol ?? 0.30);
     }
+    // The game waits in the menu, so a mission line does too.
+    const line = webAudio.voLine ? webAudio.voAudio : null;
+    if (line) {
+      const menuOpen = wasm.is_shell_menu_open?.() ?? false;
+      if (menuOpen && !line.paused) {
+        line.pause();
+        webAudio.voHeld = true;
+      } else if (!menuOpen && webAudio.voHeld) {
+        webAudio.voHeld = false;
+        line.play().catch(() => {});
+      }
+    }
     // Always drain events so hovers never pile up while AudioContext is still locked!
     const evRaw = wasm.drain_audio_events_json?.();
     if (muted && webAudio.creditsVoice) {
@@ -582,6 +647,18 @@ function tickAudioFrame() {
         if (ev?.stopCredits) {
           webAudio.creditsCancelled = true;
           stopCreditsAudio();
+          continue;
+        }
+        if (ev?.stopLine) {
+          if (webAudio.voLine) {
+            webAudio.voSeq++;
+            webAudio.voAudio?.pause();
+          }
+          webAudio.voLine = 0;
+          continue;
+        }
+        if (ev?.line) {
+          playVoClip(ev.vo, (ev.vol ?? 0.8) * sfxScale, ev.line);
           continue;
         }
         if (!audioRunning || muted) continue;

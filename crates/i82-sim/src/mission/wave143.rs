@@ -358,6 +358,8 @@ fn wave143_voice() {
                 .any(|e| matches!(e,SimEvent::MissionVo{clip} if clip==expected))
         );
         sim.profanity_vo = true;
+        // The second line would wait for the first.
+        sim.mission_runtime.as_mut().unwrap().voice_length(0.);
     }
     println!(
         "MISSION w143 voice {} {}",

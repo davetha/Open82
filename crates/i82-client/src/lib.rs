@@ -102,6 +102,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
 mod gamepad;
 pub mod ground_strips;
 pub mod preload;
+pub mod scene;
 pub mod shell;
 pub mod storm_bolt;
 
@@ -423,45 +424,6 @@ pub struct PendingSceneReload {
     pub clear_custom_ai_roster: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct MissionCameraHost {
-    pub active_generation: Option<u64>,
-    pub elapsed: f32,
-}
-
-impl MissionCameraHost {
-    pub const HOLD_SECS: f32 = 0.75;
-
-    /// Drive Wave 66A's opt-in `MissionRuntime` camera acknowledgement lifecycle.
-    /// Interrupted transitions reset the hold timer for the newer generation so a stale
-    /// completion never clears its successor; Space/Enter skips immediately.
-    pub fn sync(
-        &mut self,
-        rt: &mut i82_sim::mission::MissionRuntime,
-        dt: f32,
-        skip_pressed: bool,
-    ) -> Option<u64> {
-        let Some(generation) = rt.pending_camera_transition() else {
-            self.active_generation = None;
-            self.elapsed = 0.0;
-            return None;
-        };
-        if self.active_generation != Some(generation) {
-            self.active_generation = Some(generation);
-            self.elapsed = 0.0;
-        }
-        self.elapsed += dt.max(0.0);
-        if (skip_pressed || self.elapsed >= Self::HOLD_SECS)
-            && rt.complete_camera_transition(generation)
-        {
-            self.active_generation = None;
-            self.elapsed = 0.0;
-            return Some(generation);
-        }
-        None
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 struct PendingLaserDamage {
     attacker_id: u32,
@@ -628,7 +590,7 @@ pub struct ActiveSim {
     pub thunder_flash_timer: f32,
     pub thunder_sound_delay: f32,
     pub keybindings: KeyBindings,
-    pub mission_camera: MissionCameraHost,
+    pub scene: scene::Scene,
     pub subtitles: i82_formats::ascii::SubtitleTable,
     pub laser_mp: LaserMpCoalescer,
 }
@@ -1610,6 +1572,20 @@ impl ActiveSim {
             (prev_pos.lerp(pos, alpha), prev_rot.slerp(rot, alpha))
         } else {
             (pos, rot)
+        }
+    }
+
+    /// After every step: the scene's camera, and the lines to speak.
+    pub fn follow_scene(&mut self, events: &[SimEvent]) {
+        if let Some(rt) = &self.session.mission_runtime {
+            self.scene.after_step(rt, &mut self.cam_mode, FIXED_DT);
+        }
+        for ev in events {
+            match ev {
+                SimEvent::MissionVo { clip } => self.scene.say(Some(clip)),
+                SimEvent::MissionVoStop => self.scene.say(None),
+                _ => {}
+            }
         }
     }
 
@@ -3492,7 +3468,7 @@ pub fn spawn_playable_arena(
 
     let mut sim = sim;
     if let Some(rt) = sim.mission_runtime.as_mut() {
-        rt.set_camera_callbacks(true);
+        rt.present_scenes();
     }
     let init_player_ignition = sim.player_vehicle_index().map(|pi| {
         let v = &sim.vehicles[pi];
@@ -3555,7 +3531,7 @@ pub fn spawn_playable_arena(
             thunder_flash_timer: 0.0,
             thunder_sound_delay: -1.0,
             keybindings: KeyBindings::default(),
-            mission_camera: MissionCameraHost::default(),
+            scene: scene::Scene::default(),
             subtitles: if vfs.exists("subtitle.txt") {
                 vfs.read_bytes("subtitle.txt")
                     .ok()
@@ -3716,6 +3692,7 @@ pub fn setup_initial_scene(
             target_armor_frac: 1.0,
             mission_beacon_dist_m: beacon_dist,
             mission_notification,
+            scene: false,
             is_scripted_mission: active_sim.session.mission_runtime.is_some()
                 && active_sim.session.mode_runtime.mode != GameMode::Race,
         });
@@ -4682,7 +4659,11 @@ pub fn step_simulation_system(
     pending.fire_handgun |= cmd.pedestrian.fire_handgun;
     pending.interact_vehicle |= cmd.toggle_exit_enter;
 
-    let cam_skip_pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
+    let fire_button = sim_res.gamepad_input.is_some_and(|g| g.4);
+    sim_res.scene.other_keys(
+        keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter),
+        fire_button,
+    );
     let prev_mode = sim_res.session.player_control;
     let prev_locked = sim_res.session.target_lock.locked;
     // Cap WebAssembly fixed-step accumulator to 6 ticks (0.075s = 13.3 FPS floor) so normal
@@ -4721,6 +4702,7 @@ pub fn step_simulation_system(
             sub_cmd.pedestrian.roll_left = false;
             sub_cmd.pedestrian.roll_right = false;
         }
+        sub_cmd.skip_scene = sim_res.scene.skipping();
         let was_driving = sim_res.session.player_control != ControlMode::OnFoot;
         let evs = sim_res.session.step(FIXED_DT, &sub_cmd);
         // Wave 142A/B host hooks: capture single-step score ticker & paint dents after EVERY step.
@@ -4743,14 +4725,7 @@ pub fn step_simulation_system(
                 sim_res.cam_mode = CameraMode::Chase;
             }
         }
-        {
-            let sim_mut = &mut *sim_res;
-            if let Some(rt) = sim_mut.session.mission_runtime.as_mut() {
-                sim_mut
-                    .mission_camera
-                    .sync(rt, FIXED_DT, first_substep && cam_skip_pressed);
-            }
-        }
+        sim_res.follow_scene(&evs);
         // Observe even short airborne or slip breaks between rendered frames.
         if let Some(assets) = vfx.as_deref() {
             sim_res.step_skids(
@@ -5957,7 +5932,10 @@ pub fn step_simulation_system(
         }
     }
 
-    let listener_pos = sim_res.session.player_position();
+    let listener_pos = sim_res
+        .scene
+        .camera(1.)
+        .map_or_else(|| sim_res.session.player_position(), |c| c.translation);
     let sticky_muted = audio_bank.as_deref().is_some_and(|b| b.muted);
     #[cfg(target_arch = "wasm32")]
     let sticky_sfx_scale = 1.0;
@@ -6204,12 +6182,6 @@ pub fn step_simulation_system(
         if !muted && let Some(bank) = audio_bank.as_deref_mut() {
             let lost_audio = bank.lost_features_audio;
             for ev in &step_events {
-                if let SimEvent::MissionVo { clip } = ev {
-                    wasm_entry::queue_audio_event_json(format!(
-                        "{{\"vo\":\"{clip}\",\"vol\":0.84}}"
-                    ));
-                    continue;
-                }
                 if let Some((wav, vol, min_int, ev_pos)) =
                     i82_audio::event_audio_cue_with_pos_opts_for(ev, lost_audio, local_player_vid)
                 {
@@ -6740,7 +6712,8 @@ pub fn step_simulation_system(
         hud.fog_1999 = render_cfg.authentic_1999_fog;
         hud.muted = muted;
         hud.look_yaw_offset = sim_res.look_yaw_offset;
-        hud.visible = true;
+        hud.scene = sim_res.scene.playing();
+        hud.visible = !hud.scene;
         hud.show_scoreboard = sim_res.show_scoreboard;
         hud.show_wireframe_map = sim_res.show_wireframe_map;
         hud.mp_status = sim_res.mp_status.clone();
@@ -6754,7 +6727,8 @@ pub fn step_simulation_system(
             look_yaw_offset: sim_res.look_yaw_offset,
             fog_1999: render_cfg.authentic_1999_fog,
             muted,
-            visible: true,
+            scene: sim_res.scene.playing(),
+            visible: !sim_res.scene.playing(),
             show_scoreboard: sim_res.show_scoreboard,
             show_wireframe_map: sim_res.show_wireframe_map,
             mp_status: sim_res.mp_status.clone(),
@@ -11476,6 +11450,12 @@ pub fn camera_controller_system(
             sim_res.chase_pitch += (target_pitch - sim_res.chase_pitch) * alpha_pitch;
         }
 
+        if let Some(view) = sim_res.scene.camera(sim_res.interp_alpha()) {
+            *tf = view;
+            (cam.yaw, cam.pitch, _) = tf.rotation.to_euler(EulerRot::YXZ);
+            return;
+        }
+
         let (desired_pos, look_target) = chase_camera_pose_from_sim(sim_res);
         // Lock camera translation directly to the interpolated vehicle pivot (matching retail
         // 0x100c2de6). Exponentially lagging world-space camera translation behind a moving car
@@ -12008,6 +11988,7 @@ pub fn process_pending_reload(
                 target_armor_frac: 1.0,
                 mission_beacon_dist_m: beacon_dist,
                 mission_notification,
+                scene: false,
                 is_scripted_mission: new_sim.session.mission_runtime.is_some()
                     && new_sim.session.mode_runtime.mode != GameMode::Race,
             });
@@ -12478,7 +12459,10 @@ fn rear_view_viewport_for_mode(size: UVec2, cam_mode: CameraMode) -> Option<View
 }
 
 fn rear_view_pose(sim: &ActiveSim) -> Option<Transform> {
-    if sim.show_wireframe_map || !matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Chase) {
+    if sim.show_wireframe_map
+        || sim.scene.playing()
+        || !matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Chase)
+    {
         return None;
     }
     let v = &sim.session.vehicles[sim.session.player_vehicle_index()?];
@@ -12869,6 +12853,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         .add_systems(
             Update,
             (
+                scene::mission_voice_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system.after(camera_controller_system),
                 sync_retail_hud_overlays_system.after(step_simulation_system),
@@ -13188,6 +13173,61 @@ mod wasm_entry {
             .and_then(|m| m.lock().unwrap().take())
     }
 
+    /// 1 = the player wants to export, 2 = import.
+    static SAVE_REQUEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static SAVE_FILE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn request_save_file(export: bool) {
+        let request = if export { 1 } else { 2 };
+        SAVE_REQUEST.store(request, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[wasm_bindgen]
+    pub fn take_save_request() -> u8 {
+        SAVE_REQUEST.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[wasm_bindgen]
+    pub fn export_save() -> Option<String> {
+        use crate::shell::{save, state::ShellPersistedSettings};
+        ShellPersistedSettings::load(None).map(|s| save::export(&s))
+    }
+
+    /// What importing this file would replace, to ask the player. Fails on any other file.
+    #[wasm_bindgen]
+    pub fn describe_save(text: &str) -> Result<String, JsValue> {
+        use crate::shell::{save, state::ShellPersistedSettings};
+        let file = save::parse(text).map_err(|e| JsValue::from_str(&e))?;
+        let own = ShellPersistedSettings::load(None).unwrap_or_default();
+        Ok(format!(
+            "In this file: {}.\nIn this browser: {}.",
+            save::describe(&file),
+            save::describe(&own)
+        ))
+    }
+
+    #[wasm_bindgen]
+    pub fn import_save(text: String) {
+        *SAVE_FILE.lock().expect("save file") = Some(text);
+    }
+
+    static VOICE_LENGTH: std::sync::Mutex<Option<(u32, f32)>> = std::sync::Mutex::new(None);
+    static VOICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// The page says how long a mission line takes, 0 if it cannot play it.
+    #[wasm_bindgen]
+    pub fn report_voice_length(line: u32, seconds: f32) {
+        *VOICE_LENGTH.lock().expect("voice length") = Some((line, seconds));
+    }
+
+    pub(crate) fn take_voice_length() -> Option<(u32, f32)> {
+        VOICE_LENGTH.lock().expect("voice length").take()
+    }
+
+    pub(crate) fn next_voice_id() -> u32 {
+        VOICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
     #[wasm_bindgen]
     pub fn is_shell_menu_open() -> bool {
         WASM_SHELL_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -13212,6 +13252,7 @@ mod wasm_entry {
         mut shell: Option<ResMut<super::shell::state::ShellState>>,
         mut catalog: Option<ResMut<super::shell::state::ShellCatalogRes>>,
         vfs: Res<ActiveVfs>,
+        mut sim: Option<ResMut<ActiveSim>>,
     ) {
         if let Some(sh) = shell.as_deref_mut() {
             if WASM_OPEN_MENU_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -13220,7 +13261,15 @@ mod wasm_entry {
                 sh.dirty = true;
             }
             if WASM_ESCAPE_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                sh.handle_escape();
+                sh.escape_or_skip(sim.as_deref_mut());
+            }
+            let file = SAVE_FILE.lock().expect("save file").take();
+            if let (Some(file), Some(cat)) = (file, catalog.as_deref())
+                && let Err(err) = crate::shell::import_save(sh, cat, sim.as_deref_mut(), &file)
+            {
+                error!("Save file not imported: {err}");
+                sh.status_message = Some(err);
+                sh.dirty = true;
             }
             if WASM_REFRESH_CATALOG_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed)
                 && let Some(cat) = catalog.as_deref_mut()
@@ -16441,6 +16490,7 @@ mod wasm_entry {
         .add_systems(
             Update,
             (
+                scene::mission_voice_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system.after(camera_controller_system),
                 sync_retail_hud_overlays_system.after(step_simulation_system),
@@ -17003,128 +17053,6 @@ mod tests {
     }
 
     #[test]
-    fn wave67_mission_camera_host_acks_handles_interruption_and_skip() {
-        use i82_formats::mrm::{MrmBounds, MrmTerrain};
-        use i82_formats::slc::{
-            ObxObjectives, SlcInstruction, SlcOpcode, SlcScript, SlcThreadInit,
-        };
-        use i82_sim::mission::{MissionRuntime, MissionWorldView};
-        use i82_sim::pedestrian::{ControlMode, PedestrianState};
-        use i82_sim::world::SimWorld;
-
-        let make_script = |with_interrupt: bool| {
-            use SlcOpcode::*;
-            let ops: Vec<(SlcOpcode, i32)> = if with_interrupt {
-                vec![
-                    (CallBuiltin, 0), // camTransDir -> gen 1
-                    (YieldJump, 2),
-                    (CallBuiltin, 1), // camTransObj -> interrupts with gen 2
-                    (YieldJump, 4),
-                    (CallBuiltin, 2), // isCamDone
-                    (JumpIfFalse, 4),
-                    (YieldJump, 6),
-                ]
-            } else {
-                vec![
-                    (CallBuiltin, 0), // camTransDir -> gen 1
-                    (YieldJump, 2),
-                    (CallBuiltin, 2), // isCamDone
-                    (JumpIfFalse, 2),
-                    (YieldJump, 4),
-                ]
-            };
-            SlcScript {
-                commands: ["camTransDir", "camTransObj", "isCamDone"]
-                    .map(String::from)
-                    .into(),
-                objects: vec![],
-                strings: vec![],
-                paths: vec![],
-                globals: vec![],
-                threads: vec![SlcThreadInit {
-                    initial_pc: 0,
-                    param_count: 0,
-                    initial_slots: vec![],
-                }],
-                instructions: ops
-                    .into_iter()
-                    .map(|(op, arg)| SlcInstruction {
-                        opcode: op as i32,
-                        arg,
-                    })
-                    .collect(),
-            }
-        };
-
-        let terrain = MrmTerrain {
-            version: 1,
-            bounds: MrmBounds {
-                x0: 0,
-                z0: 0,
-                x1: 4096,
-                z1: 4096,
-            },
-            textures: vec![],
-            tiles: vec![],
-            normal_count: 0,
-            normal_table: vec![],
-            splines: vec![],
-            spline_flags: vec![],
-        };
-        let world = SimWorld::from_arena(
-            "flat",
-            &Default::default(),
-            terrain,
-            &MemoryOverlayProvider::new(),
-        );
-        let mut ped = PedestrianState::default();
-        let mut control = ControlMode::InVehicle(0);
-        let mut vehicles = Vec::new();
-        let mut view = MissionWorldView {
-            vehicles: &mut vehicles,
-            world: &world,
-            pedestrian: &mut ped,
-            control: &mut control,
-            sim_time: 0.0,
-            difficulty: i82_sim::modes::AiSkill::Medium,
-            any_keypress: false,
-            recent_attacks: &[],
-            potato: None,
-        };
-
-        // 1) Timed completion with mid-hold interruption resets hold timer for newer generation.
-        let mut rt = MissionRuntime::new(make_script(true), ObxObjectives::default());
-        rt.set_camera_callbacks(true);
-        let mut host = MissionCameraHost::default();
-        let _ = rt.step(&mut view, 0.05);
-        let first = rt.pending_camera_transition().expect("camTransDir pending");
-        assert!(host.sync(&mut rt, 0.5, false).is_none());
-        assert_eq!(host.active_generation, Some(first));
-        // Next step interrupts with camTransObj -> new generation replaces first.
-        let _ = rt.step(&mut view, 0.05);
-        let second = rt.pending_camera_transition().expect("camTransObj pending");
-        assert_ne!(first, second);
-        // 0.35s would have expired first (0.5 + 0.35 >= 0.75), but must NOT complete second yet.
-        assert!(host.sync(&mut rt, 0.35, false).is_none());
-        assert_eq!(host.active_generation, Some(second));
-        assert_eq!(rt.pending_camera_transition(), Some(second));
-        // Remaining 0.45s completes second cleanly.
-        assert_eq!(host.sync(&mut rt, 0.45, false), Some(second));
-        assert!(rt.pending_camera_transition().is_none());
-
-        // 2) Explicit Space/Enter skip completes immediately on the first tick.
-        let mut rt_skip = MissionRuntime::new(make_script(false), ObxObjectives::default());
-        rt_skip.set_camera_callbacks(true);
-        let mut host_skip = MissionCameraHost::default();
-        let _ = rt_skip.step(&mut view, 0.05);
-        let gen_id = rt_skip
-            .pending_camera_transition()
-            .expect("camTransDir pending");
-        assert_eq!(host_skip.sync(&mut rt_skip, 0.0125, true), Some(gen_id));
-        assert!(rt_skip.pending_camera_transition().is_none());
-    }
-
-    #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
     fn wave226_chase_camera_does_not_collapse_on_m10_ramps() {
         use i82_formats::mrm::MrmTerrain;
@@ -17323,31 +17251,43 @@ mod tests {
         sim.mission_runtime
             .as_mut()
             .expect("t17 mission runtime")
-            .set_camera_callbacks(true);
-        let mut host = MissionCameraHost::default();
-        let mut acked_gens = Vec::new();
+            .present_scenes();
+        let mut scene = scene::Scene::default();
+        let mut mode = CameraMode::Interior;
+        let (mut scenes, mut shots) = (0, 0);
         let mut saw_beacon = false;
         let ufo_idx = sim.vehicles.iter().position(|v| {
             v.mission_driver.as_deref() == Some("ALEXUFO")
                 || v.spec.name.eq_ignore_ascii_case("ALEXUFO")
         });
-        for t in 0..4500 {
+        for t in 0..12_000 {
             let mut cmd = i82_sim::PlayerCommand::default();
             // t17 starts on foot; once the intro allows boarding, walk to vehicles[0] and tap [X]
             // near the door so the script launches the Solarzano UFO encounter and reveals Objective 1.
-            if sim.player_control == ControlMode::OnFoot && !acked_gens.is_empty() {
+            if sim.player_control == ControlMode::OnFoot && scenes > 0 {
                 let d = (sim.vehicles[0].position - sim.pedestrian.position).with_y(0.0);
                 cmd.pedestrian.turn_yaw = (d.x.atan2(d.z) - sim.pedestrian.yaw) / i82_sim::FIXED_DT;
                 cmd.pedestrian.move_forward = if d.length() > 2.2 { 1.0 } else { 0.0 };
                 cmd.pedestrian.sprint = true;
                 cmd.toggle_exit_enter = d.length() < 4.5 && t % 8 == 0;
             }
-            let _ = sim.step(i82_sim::FIXED_DT, &cmd);
-            if let Some(rt) = sim.mission_runtime.as_mut()
-                && let Some(g) = host.sync(rt, i82_sim::FIXED_DT, false)
+            let events = sim.step(i82_sim::FIXED_DT, &cmd);
+            let rt = sim.mission_runtime.as_mut().unwrap();
+            if events
+                .iter()
+                .any(|e| matches!(e, SimEvent::MissionVo { .. }))
             {
-                acked_gens.push(g);
+                rt.voice_length(0.5);
             }
+            let before = scene.playing();
+            scene.after_step(rt, &mut mode, i82_sim::FIXED_DT);
+            if scene.playing() {
+                assert_eq!(mode, CameraMode::Chase);
+            } else if before {
+                assert_eq!(mode, CameraMode::Interior);
+                scenes += 1;
+            }
+            shots += usize::from(scene.camera(1.).is_some());
             if let Some(beacon) = sim.active_mission_beacon() {
                 saw_beacon = true;
                 assert!(beacon.length() > 10.0 && beacon.is_finite());
@@ -17357,14 +17297,14 @@ mod tests {
                         "t17 initial mission beacon must track live ALEXUFO target position"
                     );
                 }
-                if !acked_gens.is_empty() && sim.player_control != ControlMode::OnFoot {
+                if scenes > 0 && sim.player_control != ControlMode::OnFoot {
                     break;
                 }
             }
         }
         assert!(
-            !acked_gens.is_empty(),
-            "MissionCameraHost must acknowledge t17 intro camera transition via delayed timer"
+            scenes > 0 && shots > 80,
+            "the t17 intro must show its camera and end by itself"
         );
         assert!(
             sim.player_control != ControlMode::OnFoot,

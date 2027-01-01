@@ -1,6 +1,6 @@
 mod contacts;
 mod surfaces;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 pub use surfaces::SurfaceQuality;
 
@@ -327,6 +327,24 @@ fn road_tile(x: f32) -> i32 {
         .clamp(0, i82_formats::mrm::GRID_TILES as i32 - 1)
 }
 
+// 0x100e04b0 marks the 16 m squares under both edges of a road.
+pub(crate) fn square(p: Vec2) -> (i32, i32) {
+    let p = (p / 16.).floor().as_ivec2();
+    (p.x, p.y)
+}
+
+fn road_squares(tiles: &RoadTiles) -> HashSet<(i32, i32)> {
+    let mut squares = HashSet::new();
+    for tri in tiles.values().flatten() {
+        let [a, b, c] = tri.points;
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            let steps = (p.distance(q) / 4.).ceil().max(1.) as usize;
+            squares.extend((0..=steps).map(|i| square(p.lerp(q, i as f32 / steps as f32))));
+        }
+    }
+    squares
+}
+
 // Project the same five-metre lanes and 12-step cubic strips used by the renderer.
 // Bin triangles once so each wheel only checks roads crossing its current tile.
 fn add_road(tiles: &mut RoadTiles, road: &i82_formats::ascii::RoadDef, material: Material) {
@@ -621,6 +639,7 @@ pub struct SimWorld {
     bsp_breakaways: Vec<bool>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
+    pub(crate) road_cells: HashSet<(i32, i32)>,
     collider_grid: ColliderSpatialGrid,
     pub level_name: String,
     pub description: String,
@@ -1583,6 +1602,7 @@ impl SimWorld {
             box_props,
             entity_audio,
             texture_materials,
+            road_cells: road_squares(&road_tiles),
             road_tiles,
             collider_grid,
             level_name: level_str,
@@ -2203,28 +2223,39 @@ impl SimWorld {
                     if a.max(b).cmplt(base).any() || a.min(b).cmpgt(base + Vec2::splat(16.)).any() {
                         continue;
                     }
-                    // 0x100e5140 samples the two normal Ys in each
-                    // quadrant. The split changes the sample pair.
-                    let split = tile.diagonal_mask & (1 << q) != 0;
-                    let steep = |x, z| {
-                        self.terrain
-                            .sample(base.x + x, base.y + z)
-                            .is_some_and(|s| s.normal[1] <= 0.74)
-                    };
-                    let flags = if steep(if split { 12. } else { 4. }, 4.) {
-                        0x40
-                    } else {
-                        0
-                    } | if steep(if split { 4. } else { 12. }, 12.) {
-                        0x20
-                    } else {
-                        0
-                    };
+                    let flags = self.steep_flags(tile, q, base);
                     probe_edges(a - base, b - base, flags, &mut first);
                 }
             }
         }
         first.is_finite().then_some(first)
+    }
+
+    // 0x100e5140 samples the two normal Ys in each quadrant.
+    // The split changes the sample pair.
+    fn steep_flags(&self, tile: &i82_formats::mrm::MrmTile, quadrant: i32, base: Vec2) -> u8 {
+        let split = tile.diagonal_mask & (1 << quadrant) != 0;
+        let steep = |x, z| {
+            self.terrain
+                .sample(base.x + x, base.y + z)
+                .is_some_and(|s| s.normal[1] <= 0.74)
+        };
+        let first = steep(if split { 12. } else { 4. }, 4.);
+        let second = steep(if split { 4. } else { 12. }, 12.);
+        u8::from(first) * 0x40 | u8::from(second) * 0x20
+    }
+
+    pub(crate) fn steep_square(&self, (x, z): (i32, i32)) -> bool {
+        let base = Vec2::new(x as f32, z as f32) * 16.;
+        let origin = Vec2::new(self.terrain.bounds.x0 as f32, self.terrain.bounds.z0 as f32);
+        let local = ((base - origin) / 16.).round().as_ivec2();
+        let [Ok(tx), Ok(tz)] = [local.x >> 1, local.y >> 1].map(usize::try_from) else {
+            return false;
+        };
+        let quadrant = (local.y & 1) * 2 + (local.x & 1);
+        self.terrain
+            .tile_at(tx, tz)
+            .is_some_and(|tile| self.steep_flags(tile, quadrant, base) != 0)
     }
 
     fn solid_ray_except(
