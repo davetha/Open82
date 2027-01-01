@@ -546,6 +546,14 @@ impl WeaponSlot {
         }
     }
 
+    /// 0x1004dba9: a bunker has twelve times the shots, except for lasers.
+    pub(crate) fn stock_bunker(&mut self) {
+        if self.class != WeaponClass::Laser {
+            self.max_ammo *= 12;
+            self.ammo *= 12;
+        }
+    }
+
     fn loaded(&self) -> bool {
         self.max_ammo > 0
             && (self.ammo > 0 || (self.class == WeaponClass::Flame && self.recharge_accum > 0.))
@@ -1799,7 +1807,6 @@ impl Emitters {
         let fallback = target
             .filter(|v| self.aim_points.is_empty() && v.is_active())
             .map(AimPoint::car);
-        let laser = slot.class == WeaponClass::Laser;
         assisted_aim(
             muzzle,
             bore,
@@ -1809,7 +1816,7 @@ impl Emitters {
                 .iter()
                 .copied()
                 .chain(fallback)
-                .map(|p| (p.id, if laser { p.laser } else { p.shot })),
+                .map(|p| (p.id, p.at)),
         )
     }
 
@@ -2210,27 +2217,20 @@ pub(crate) const PROJECTILE_RADIUS: f32 = 0.35;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AimPoint {
     pub id: u32,
-    /// 0x101a4c10: the laser takes the middle of the bounding sphere.
-    pub laser: Vec3,
-    /// 0x101bcc35: shots take a car's origin, which sits lower.
-    pub shot: Vec3,
+    /// 0x101bcc35 (shots), 0x101a4b6d (laser): the origin, not the middle of the body.
+    pub at: Vec3,
 }
 
 impl AimPoint {
     pub fn car(car: &VehicleState) -> Self {
         Self {
             id: car.id,
-            laser: car.hull_center(),
-            shot: car.position,
+            at: car.position,
         }
     }
 
     pub fn person(id: u32, at: Vec3) -> Self {
-        Self {
-            id,
-            laser: at,
-            shot: at,
-        }
+        Self { id, at }
     }
 }
 

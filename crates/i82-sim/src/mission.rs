@@ -649,7 +649,10 @@ impl MissionRuntime {
                     continue;
                 }
                 let (spec, weapons, _, _) = loadouts.entry(file.clone()).or_insert_with(|| {
-                    crate::load_vehicle_spec_and_loadout(&file, vfs, catalog, false)
+                    let mut loadout =
+                        crate::load_vehicle_spec_and_loadout(&file, vfs, catalog, false);
+                    loadout.1.iter_mut().for_each(WeaponSlot::stock_bunker);
+                    loadout
                 });
                 let position = Vec3::from_array(obj.position);
                 let mut shooter = VehicleState::spawn(
@@ -1114,6 +1117,14 @@ impl MissionRuntime {
             self.pedestrians.remove(&id);
         }
         true
+    }
+
+    /// A manned gun counts as a person for the aim help.
+    pub(crate) fn bunker_aims(&self) -> impl Iterator<Item = crate::weapons::AimPoint> {
+        self.artillery
+            .values()
+            .filter(|gun| !gun.is_dead())
+            .map(|gun| crate::weapons::AimPoint::person(gun.owner_id(), gun.pivot()))
     }
 
     pub fn artillery(&self, name: &str) -> Option<&Artillery> {

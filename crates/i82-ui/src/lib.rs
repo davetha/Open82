@@ -1172,11 +1172,29 @@ pub struct UiScaleOverride(pub Option<f32>);
 pub fn retail_hud_ui_scale(width: f32, height: f32) -> f32 {
     let sx = width / 960.0;
     let sy = height / 720.0;
-    sx.min(sy).clamp(0.38, 3.0)
+    // Upright the width alone would make the letters five pixels high.
+    let least = if height > width { 0.9 } else { 0.38 };
+    sx.min(sy).clamp(least, 3.0)
+}
+
+/// A rev or speed gauge and its place from the left on a wide screen, in per cent.
+#[derive(Component)]
+struct GaugeBox(f32);
+
+const GAUGE_BOTTOM: f32 = 6.04;
+
+/// Upright the gauges stand above the two rows of icons, out at the sides of the car.
+fn gauge_place(wide_left: f32, upright: bool) -> (f32, f32) {
+    match (upright, wide_left < 50.0) {
+        (false, _) => (wide_left, GAUGE_BOTTOM),
+        (true, true) => (1.2, 13.5),
+        (true, false) => (67.7, 13.5),
+    }
 }
 
 fn sync_compact_hud_scale_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut gauges: Query<(&GaugeBox, &mut Node)>,
     scale_override: Option<Res<UiScaleOverride>>,
     ui_scale: Option<ResMut<UiScale>>,
 ) {
@@ -1186,6 +1204,13 @@ fn sync_compact_hud_scale_system(
     let Ok(win) = windows.single() else {
         return;
     };
+    for (gauge, mut node) in &mut gauges {
+        let (left, bottom) = gauge_place(gauge.0, win.height() > win.width());
+        set_left(&mut node, Val::Percent(left));
+        if node.bottom != Val::Percent(bottom) {
+            node.bottom = Val::Percent(bottom);
+        }
+    }
     let target = scale_override
         .as_deref()
         .and_then(|o| o.0)
@@ -3051,10 +3076,11 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 ChildOf(root),
                 HudCockpitDuplicate,
                 HudVehicleOnly,
+                GaugeBox(left_pct),
                 Node {
                     position_type: PositionType::Absolute,
                     left: Val::Percent(left_pct),
-                    bottom: Val::Percent(6.04),
+                    bottom: Val::Percent(GAUGE_BOTTOM),
                     width: Val::Px(135.0),
                     height: Val::Px(66.0),
                     ..default()
@@ -7249,6 +7275,8 @@ mod tests {
         assert!((retail_hud_ui_scale(1280.0, 720.0) - 1.0).abs() < 0.01);
         assert!((retail_hud_ui_scale(1920.0, 1080.0) - 1.5).abs() < 0.01);
         assert!(retail_hud_ui_scale(3840.0, 2160.0) >= 2.9);
+        assert!((retail_hud_ui_scale(390.0, 844.0) - 0.9).abs() < 0.01);
+        assert!((retail_hud_ui_scale(844.0, 390.0) - 0.54).abs() < 0.01);
 
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());

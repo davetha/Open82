@@ -4584,9 +4584,13 @@ impl SimSession {
             targets.extend(
                 self.vehicles
                     .iter()
-                    .filter(|v| v.is_active())
+                    // The list holds drivers, not cars (0x1009187f).
+                    .filter(|v| v.is_active() && v.occupied)
                     .map(weapons::AimPoint::car),
             );
+            if let Some(rt) = &self.mission_runtime {
+                targets.extend(rt.bunker_aims());
+            }
             if self.player_control == ControlMode::OnFoot && self.pedestrian.health > 0. {
                 targets.push(weapons::AimPoint::person(
                     u32::MAX,
@@ -5230,7 +5234,16 @@ impl SimSession {
                         true,
                     )
                 });
+                let holds_potato = (self.mode_runtime.potato.as_ref())
+                    .is_some_and(|p| p.carrier_vehicle_id == Some(veh.id));
+                // mbrawl.slc PC 3413, 3472: beyond 150 m a driver only drives there.
+                let far = arena_goal.is_some_and(|g| g.1)
+                    && !holds_potato
+                    && self.mode_runtime.mode != GameMode::CaptureTheTrout
+                    && bot_targets[vi]
+                        .is_some_and(|foe| foe.position.distance(veh.position) > 150.);
                 let attack = match (order, &self.mission_runtime) {
+                    _ if far => None,
                     (Some((ActorOrder::Attack(_), route)), Some(rt)) => {
                         let profile = rt
                             .actor_aggression(
@@ -5244,14 +5257,7 @@ impl SimSession {
                         Some((profile, matches!(route, Some(mission::Route::Ram))))
                     }
                     // The bomb holder only rams (third argument 2, mpotat.slc PC 3563).
-                    (None, None)
-                        if arena_goal.is_some_and(|g| g.1)
-                            && self
-                                .mode_runtime
-                                .potato
-                                .as_ref()
-                                .is_some_and(|p| p.carrier_vehicle_id == Some(veh.id)) =>
-                    {
+                    (None, None) if arena_goal.is_some_and(|g| g.1) && holds_potato => {
                         Some((veh.bot_aggression, true))
                     }
                     // Keep checkpoint, repair and objective navigation in control.
@@ -5303,7 +5309,18 @@ impl SimSession {
                         ..Default::default()
                     };
                 } else {
-                    let mut speed_limit = None;
+                    // The same script, PC 3425 and 3684 (to a repair pad).
+                    let to_pad = arena_goal.is_some_and(|g| !g.1)
+                        && modes::needs_repair(veh, self.mode_runtime.mode)
+                        && matches!(
+                            self.mode_runtime.mode,
+                            GameMode::KillFest | GameMode::Scored | GameMode::HotPotato
+                        );
+                    let mut speed_limit = if far {
+                        Some(24.)
+                    } else {
+                        to_pad.then_some(30.)
+                    };
                     let mut at_follow = None;
                     let mut goal = match order {
                         Some((ActorOrder::Goto(pos), route)) => {
@@ -5376,6 +5393,7 @@ impl SimSession {
                     {
                         goal.0 = Some(waypoint);
                     }
+                    goal.1 &= !far;
                     let path_goal = match (veh.bot_tactic, bot_targets[vi]) {
                         (Some(_), Some(enemy)) => Some(enemy.position),
                         _ => goal.0,
@@ -6183,6 +6201,8 @@ impl SimSession {
         // indices merge direct rounds with blasts in dispatch order.
         let mut respawn_on_foot = pending.foot;
         let mut foot_death = None;
+        // Nobody sat in the car that killed the player.
+        let mut driverless = false;
         if pending.foot {
             foot_death = self.foot_death_event(local_vid_for_ped, Some(local_vid_for_ped));
         } else if self.player_control == ControlMode::OnFoot && !dead_on_foot {
@@ -6206,6 +6226,7 @@ impl SimSession {
                     position: ped_pos,
                 });
             }
+            let mut run_over_by = fatal_landing.flatten();
             for v in &mut self.vehicles {
                 self.pedestrian.vehicle_touch(v);
                 if let Some((damage, bumper)) = self.pedestrian.car_impact(v) {
@@ -6218,6 +6239,7 @@ impl SimSession {
                         self.world.pedestrian_impact(ped_pos)
                     });
                     if damage > 0. {
+                        run_over_by = Some(v.id);
                         foot_hits.push((self.events.len(), damage, Some(v.id)));
                         self.events.push(SimEvent::HelperMessage(format!(
                             "Run over by {}!",
@@ -6234,6 +6256,12 @@ impl SimSession {
                     .take_hits(&mut foot_hits, self.user_invincible())
             };
             if let Some(owner) = death {
+                driverless = owner.is_some()
+                    && owner == run_over_by
+                    && self
+                        .vehicles
+                        .iter()
+                        .any(|v| Some(v.id) == owner && !v.occupied);
                 foot_death = self.foot_death_event(local_vid_for_ped, owner);
                 respawn_on_foot = true;
             }
@@ -6418,6 +6446,7 @@ impl SimSession {
                     *attacker_id,
                     modes::KillTeams {
                         on_foot: foot_death == Some(i),
+                        driverless: driverless && foot_death == Some(i),
                         mission: self.mission_runtime.is_some(),
                         firing: self
                             .mission_runtime
@@ -14669,6 +14698,72 @@ Springs = 0
         assert_eq!(shoot(&mut sim, "grlfirit", 36.0), Some(WeaponClass::Rocket));
         assert_eq!(shoot(&mut sim, "gdmine", -12.0), None);
         assert!(sim.hazards.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave300_a_driver_far_away_only_approaches() {
+        for (gap, far) in [(300.0, true), (60.0, false)] {
+            let Some(mut sim) = wave53_bot_strip() else {
+                return;
+            };
+            sim.mode_runtime.mode = GameMode::KillFest;
+            sim.vehicles[1].bot_aggression = Some(3);
+            sim.vehicles[0].position = sim.vehicles[1].position - Vec3::Z * gap;
+            let mut fastest: f32 = 0.0;
+            let mut fights = false;
+            for _ in 0..(6.0 / FIXED_DT) as usize {
+                sim.step(FIXED_DT, &PlayerCommand::default());
+                fastest = fastest.max(sim.vehicles[1].speed_mps);
+                fights |= sim.vehicles[1].bot_tactic.is_some();
+            }
+            assert_eq!(fights, !far, "gap {gap}");
+            if far {
+                assert!((15.0..26.0).contains(&fastest), "{fastest}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave300_an_empty_car_costs_no_point() {
+        let Some(mut sim) = wave53_bot_strip() else {
+            return;
+        };
+        sim.mode_runtime.mode = GameMode::KillFest;
+        sim.vehicles[1].position.x += 400.0;
+        for car in &sim.vehicles {
+            sim.mode_runtime.insert_score_row(car);
+        }
+        let car = &mut sim.vehicles[0];
+        car.occupied = false;
+        car.velocity = car.forward() * 25.0;
+        let ahead = car.position + car.forward() * 5.0;
+        sim.pedestrian.position = ahead.with_y(sim.world.sample_ground(ahead).height);
+        sim.pedestrian.health = sim.pedestrian.max_health;
+        sim.player_control = ControlMode::OnFoot;
+        for _ in 0..(4.0 / FIXED_DT) as usize {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        let rows = &sim.mode_runtime.scores;
+        let row = rows.iter().find(|r| r.vehicle_id == 1).unwrap();
+        assert_eq!((row.deaths, row.score), (1, 0));
+    }
+
+    #[test]
+    fn wave300_aim_help_goes_to_the_origin_of_a_car() {
+        let mut car = VehicleState::spawn(
+            7,
+            1,
+            "driver",
+            true,
+            false,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::new(3.0, 4.0, 5.0),
+            Quat::IDENTITY,
+        );
+        car.position.y = 4.0;
+        assert_eq!(weapons::AimPoint::car(&car).at, car.position);
     }
 
     #[test]

@@ -1684,42 +1684,6 @@ impl ActiveSim {
     }
 }
 
-/// Retail `i82sim.unpacked.dll` surface-spray particle categories (`0x1018da5b..0x1018db70`):
-/// distinguishes light dirt / sand (`tfx_ldrt.tga` at `0x103a6bfc`), dark dirt / mud
-/// (`tfx_dirt.tga` at `0x103a6bf8`), grass (`tfx_gras.tga` + `pfx_leaf.tga`), snow (`tfx_snow.tga`),
-/// acid (`pfx_acid.tga`), and paved dust (`pfx_dust.tga`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SurfaceRoostKind {
-    Acid,
-    Snow,
-    Grass,
-    LightDirt,
-    DarkDirt,
-    Dust,
-}
-
-pub(crate) fn classify_surface_roost(surface_name: &str) -> SurfaceRoostKind {
-    let surf = surface_name.to_ascii_lowercase();
-    if surf.contains("acid") || surf.contains("toxic") || surf.contains("slime") {
-        SurfaceRoostKind::Acid
-    } else if surf.contains("snow") || surf.contains("ice") {
-        SurfaceRoostKind::Snow
-    } else if surf.contains("gras") || surf.contains("turf") || surf.contains("lawn") {
-        SurfaceRoostKind::Grass
-    } else if surf.contains("sand")
-        || surf.contains("ldrt")
-        || surf.contains("desert")
-        || surf.contains("grav")
-        || surf.contains("rock")
-    {
-        SurfaceRoostKind::LightDirt
-    } else if surf.contains("dirt") || surf.contains("mud") {
-        SurfaceRoostKind::DarkDirt
-    } else {
-        SurfaceRoostKind::Dust
-    }
-}
-
 #[derive(Resource)]
 pub struct VfxAssets {
     pub billboard_mesh: Handle<Mesh>,
@@ -1735,7 +1699,6 @@ pub struct VfxAssets {
     pub flame_mat: Handle<StandardMaterial>,
     pub oil_fire_mat: Handle<StandardMaterial>,
     pub smoke_mat: Handle<StandardMaterial>,
-    pub tire_smoke_mat: Handle<StandardMaterial>,
     pub dust_mat: Handle<StandardMaterial>,
     /// Retail 16-frame animated NO2 exhaust flame sequence (`GrdFir01.bmp..GrdFir16.bmp`,
     /// DLL `0x10184290`, 25 fps / 0.04 s per frame, additive blend).
@@ -1745,7 +1708,6 @@ pub struct VfxAssets {
     pub oil_fire_fade_mats: [Handle<StandardMaterial>; 8],
     /// Retail DLL `0x10061980` (R8): 8 grayscale `pfx_smk2.tga` tints (`RGB = trunc(510 * cond)`)
     /// for living damaged vehicles (`0 < cond < 0.5`, emitted every `0.2 s` at headlight midpoint).
-    pub living_damage_smoke_mats: [Handle<StandardMaterial>; 8],
     pub skid_mat: Handle<StandardMaterial>,
     pub brass_mat: Handle<StandardMaterial>,
     /// Oil and fire trails (`tfx_oil.tga`), faintest first.
@@ -1764,13 +1726,7 @@ pub struct VfxAssets {
     pub havik_skin_mats: [Handle<StandardMaterial>; 3],
     pub water_wake_mat: Handle<StandardMaterial>,
     pub water_spray_mat: Handle<StandardMaterial>,
-    pub water_spry_mat: Handle<StandardMaterial>,
-    pub water_drop_mat: Handle<StandardMaterial>,
-    pub dirt_roost_mat: Handle<StandardMaterial>,
-    pub light_dirt_roost_mat: Handle<StandardMaterial>,
-    pub grass_roost_mat: Handle<StandardMaterial>,
     pub leaf_burst_mat: Handle<StandardMaterial>,
-    pub snow_roost_mat: Handle<StandardMaterial>,
     pub xplna_mats: [Handle<StandardMaterial>; 8],
     pub paint_spray_mat: Handle<StandardMaterial>,
     pub chip_gas_tex: Option<Handle<Image>>,
@@ -1950,6 +1906,15 @@ impl VfxAssets {
             (smoke_tex.clone(), AlphaMode::Blend),
             (flame_tex.clone(), AlphaMode::Blend),
             (flare_tex.clone(), AlphaMode::Add),
+            (dust_tex.clone(), AlphaMode::Blend),
+            (tsmk_tex.clone(), AlphaMode::Blend),
+            (water_spray_tex.clone(), AlphaMode::Blend),
+            (dirt_roost_tex.clone(), AlphaMode::Blend),
+            (light_dirt_roost_tex.clone(), AlphaMode::Blend),
+            (snow_roost_tex.clone(), AlphaMode::Blend),
+            (water_spry_tex.clone(), AlphaMode::Blend),
+            (grass_roost_tex.clone(), AlphaMode::Blend),
+            (leaf_burst_tex.clone(), AlphaMode::Blend),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
         let mut slot = 0;
@@ -1977,20 +1942,6 @@ impl VfxAssets {
                 // The picture has a black heart; added light would leave a hollow ring.
                 base_color: Color::WHITE.with_alpha(alpha),
                 base_color_texture: fire_tex.clone(),
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            })
-        });
-        let living_damage_smoke_mats = std::array::from_fn(|bucket| {
-            // Retail 0x10061980: cond in (0, 0.5) -> RGB = trunc(510 * cond) in [0, 255].
-            let cond = ((bucket as f32 + 0.5) / 8.0) * 0.5;
-            let gray = ((510.0 * cond).trunc().clamp(16.0, 255.0)) / 255.0;
-            materials.add(StandardMaterial {
-                base_color: Color::srgba(gray, gray, gray, 0.62),
-                base_color_texture: smoke_tex.clone(),
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -2058,15 +2009,6 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            tire_smoke_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.74, 0.76, 0.80, 0.42),
-                base_color_texture: tsmk_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
             dust_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.84, 0.74, 0.58, 0.45),
                 base_color_texture: dust_tex,
@@ -2078,7 +2020,6 @@ impl VfxAssets {
             }),
             grdfir_mats,
             oil_fire_fade_mats,
-            living_damage_smoke_mats,
             skid_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.12, 0.12, 0.12, 0.65),
                 base_color_texture: skid_tex,
@@ -2168,51 +2109,6 @@ impl VfxAssets {
                 cull_mode: None,
                 ..default()
             }),
-            water_spry_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.90, 0.97, 1.0, 0.84),
-                base_color_texture: water_spry_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            water_drop_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.92, 0.98, 1.0, 0.88),
-                base_color_texture: water_drop_tex.clone(),
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            dirt_roost_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.76, 0.62, 0.44, 0.78),
-                base_color_texture: dirt_roost_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            light_dirt_roost_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.90, 0.80, 0.62, 0.78),
-                base_color_texture: light_dirt_roost_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            grass_roost_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.88, 0.94, 0.82, 0.72),
-                base_color_texture: grass_roost_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
             // No bug art shipped, so these are leaf sprites tinted nearly black.
             bug_mat: materials.add(StandardMaterial {
                 base_color: Color::srgb(0.05, 0.06, 0.02),
@@ -2227,15 +2123,6 @@ impl VfxAssets {
             leaf_burst_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.90, 0.96, 0.84, 0.86),
                 base_color_texture: leaf_burst_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            snow_roost_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.95, 0.98, 1.0, 0.84),
-                base_color_texture: snow_roost_tex,
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -2942,7 +2829,8 @@ const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
     ("sd23bbd7", 44.0, -306.0, 5.3),
     ("mlssgn14", -24.0, -318.0, 5.3),
     ("mlssgn20", -4.0, -318.0, 5.3),
-    ("sd23bbd0", 0.0, -330.0, 5.3),
+    // Made to hang from a ceiling. It reaches 24 m down, to just above the signs before it.
+    ("sd23bbd0", 0.0, -330.0, 41.3),
     ("a_pinet2", 42.0, -255.0, 5.3),
 ];
 
@@ -3013,8 +2901,9 @@ pub fn synthesize_m07a_overlay_from_m07(
     for (idx, &(stem, lane, ahead, py)) in LOST_MUSEUM_LAYOUT.iter().enumerate() {
         let px = spawn_x + lane;
         let pz = spawn_z + ahead;
+        let up = if stem == "sd23bbd0" { -1.0 } else { 1.0 };
         patched.push_str(&format!(
-            "\r\nObject_Header {{\r\n\tTransform {{\r\n\t\t1.000000; 0.000000; 0.000000;\r\n\t\t0.000000; 1.000000; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t{px:.4}; {py:.4}; {pz:.4};\r\n\t}}\r\n\tFile: lost_orph{idx}.stf\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_{stem}\r\n\tTeam: 0\r\n}}\r\n"
+            "\r\nObject_Header {{\r\n\tTransform {{\r\n\t\t{up:.6}; 0.000000; 0.000000;\r\n\t\t0.000000; {up:.6}; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t{px:.4}; {py:.4}; {pz:.4};\r\n\t}}\r\n\tFile: lost_orph{idx}.stf\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_{stem}\r\n\tTeam: 0\r\n}}\r\n"
         ));
     }
     overlay.insert("m07a.msa", patched.into_bytes());
@@ -9787,7 +9676,8 @@ pub fn sync_bunker_visuals_system(
                                 (h - 0.5) * 14.0,
                             ),
                             age: 0.0,
-                            max_age: 3.4 + h,
+                            // 0x10052e1d
+                            max_age: 10.0,
                             floor_y,
                             emit_fire_smoke: true,
                             travel_accum: 1.5,
@@ -11377,8 +11267,6 @@ pub fn step_vfx_and_extras_system(
         && !bursts.is_empty()
     {
         let burst = bursts.start as u32;
-        // A slow picture covers several bursts, and any of them may be the second or third.
-        let every = |n: u64| bursts.clone().any(|b| b.is_multiple_of(n));
         let since = bursts.clone().count() as f32 / VFX_BURSTS as f32;
         // Missile, mortar, rocket and karpoon trails are in `puffs`.
         for p in &sim.projectiles {
@@ -11500,31 +11388,8 @@ pub fn step_vfx_and_extras_system(
             if v.mission_hidden {
                 continue;
             }
-            if every(2)
-                && let Some(track) = sim_res.skid_tracks.get(&v.id)
-                && let Some(sample) = track.samples.last()
-            {
-                for contact in sample.centers {
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: -v.forward() * 1.4 + Vec3::Y * 1.3,
-                            age: 0.0,
-                            max_age: 0.45,
-                            start_scale: 0.42,
-                            end_scale: 1.35,
-                            gravity: -0.4,
-                        },
-                        Mesh3d(vfx_a.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_a.tire_smoke_mat.clone()),
-                        Transform::from_translation(contact + Vec3::Y * 0.16)
-                            .with_rotation(cam_rot),
-                        ChildOf(sim_res.arena_root),
-                    ));
-                }
-            }
             // NO2 twin-tailpipe animated 16-frame GrdFir01..16.bmp flame ribbons are driven
             // directly by `sync_no2_flames_system` (DLL 0x10184290 / 0x10059aa0).
-            let wind = sim.particle_wind();
             if v.destroyed {
                 // Retail DLL 0x10185ea0 (R8): wrecked hulk emits pfx_oilfire.tga fire bursts
                 // every 0.3 s for up to 20 s (1..4 puffs per burst depending on detail), each
@@ -11540,148 +11405,6 @@ pub fn step_vfx_and_extras_system(
                 }
             } else {
                 hulk_burn_state.remove(&v.id);
-            }
-            // A burning car's flames come from `puffs`.
-            if !v.destroyed
-                && v.threats.fire_timer <= 0.0
-                && let Some(gray_u8) = v.damage_smoke_gray(sim.world.particle_detail)
-                && every(3)
-            {
-                // Retail DLL 0x10057219 / 0x10061980..0x10061a66 (R8): living damaged cars with
-                // 0 < condition < 0.5 emit pfx_smk2.tga at ~0.2 s intervals from front headlight
-                // midpoint with grayscale tint RGB = trunc(510 * condition).
-                let bucket = ((usize::from(gray_u8) * 8) / 256).min(7);
-                let hood = v.position + v.forward() * (v.spec.half_length * 0.85) + Vec3::Y * 0.82;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: Vec3::new(0.0, 2.2, 0.0) + wind,
-                        age: 0.0,
-                        max_age: 1.45,
-                        start_scale: 0.55,
-                        end_scale: 2.3,
-                        gravity: -0.1,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(vfx_a.living_damage_smoke_mats[bucket].clone()),
-                    Transform::from_translation(hood).with_rotation(cam_rot),
-                    ChildOf(sim_res.arena_root),
-                ));
-            } else if sim.world.particle_detail > 0.01
-                && v.in_water
-                && v.velocity.length_squared() > 4.0
-                && every(3)
-            {
-                // Retail DLL 0x100cb610 / 0x1018da5b..0x1018db70: spawn water spray/wakes and
-                // droplets (tfx_watr.tga, tfx_spry.tga, wfx_wake.tga, pfx_drop.tga) at the water
-                // plane height whenever speed^2 > 4.0.
-                let water_y = sim.world.water_level.max(v.position.y + 0.1) + 0.15;
-                let rear = v.position - v.forward() * (v.spec.half_length * 0.7);
-                let wake_pos = Vec3::new(rear.x, water_y, rear.z);
-                let mat = match (burst / 3) % 3 {
-                    0 => vfx_a.water_spray_mat.clone(),
-                    1 => vfx_a.water_spry_mat.clone(),
-                    _ => vfx_a.water_wake_mat.clone(),
-                };
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: -v.velocity * 0.15 + Vec3::Y * 3.8,
-                        age: 0.0,
-                        max_age: 0.62,
-                        start_scale: 0.65,
-                        end_scale: 2.35,
-                        gravity: 9.8,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(mat),
-                    Transform::from_translation(wake_pos).with_rotation(cam_rot),
-                    ChildOf(sim_res.arena_root),
-                ));
-                if v.velocity.length_squared() > 16.0 && every(3) {
-                    let side = v.right()
-                        * if (burst / 3).is_multiple_of(2) {
-                            1.1
-                        } else {
-                            -1.1
-                        };
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: -v.velocity * 0.1 + side * 2.2 + Vec3::Y * 5.2,
-                            age: 0.0,
-                            max_age: 0.55,
-                            start_scale: 0.38,
-                            end_scale: 0.95,
-                            gravity: 14.0,
-                        },
-                        Mesh3d(vfx_a.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_a.water_drop_mat.clone()),
-                        Transform::from_translation(wake_pos + side * 0.5 + Vec3::Y * 0.25)
-                            .with_rotation(cam_rot),
-                        ChildOf(sim_res.arena_root),
-                    ));
-                }
-            } else if v.grounded && v.speed_mps > 12.0 && every(3) {
-                // Wave 43A + 89B (DLL 0x1018da5b..0x1018db00): retail surface-specific wheel roost
-                // (tfx_dirt, tfx_ldrt, tfx_gras + pfx_leaf, tfx_snow, pfx_acid, pfx_dust).
-                let ground = sim.world.sample_ground(v.position);
-                let surf = sim
-                    .world
-                    .surface_def(ground.surface_index)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("");
-                let roost_kind = classify_surface_roost(surf);
-                // Wave 138B (DLL 0x100cba5e..0x100cbaac): rain replaces dry surface roost with water spray.
-                let roost_mat = if sim.world.rain_effects()
-                    && !matches!(roost_kind, SurfaceRoostKind::Acid | SurfaceRoostKind::Snow)
-                {
-                    vfx_a.water_spry_mat.clone()
-                } else {
-                    match roost_kind {
-                        SurfaceRoostKind::Acid => vfx_a.acid_spray_mat.clone(),
-                        SurfaceRoostKind::Snow => vfx_a.snow_roost_mat.clone(),
-                        SurfaceRoostKind::Grass => vfx_a.grass_roost_mat.clone(),
-                        SurfaceRoostKind::LightDirt => vfx_a.light_dirt_roost_mat.clone(),
-                        SurfaceRoostKind::DarkDirt => vfx_a.dirt_roost_mat.clone(),
-                        SurfaceRoostKind::Dust => vfx_a.dust_mat.clone(),
-                    }
-                };
-                let rear = v.position - v.forward() * (v.spec.half_length + 0.3) + Vec3::Y * 0.30;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: -v.forward() * 1.8 + Vec3::Y * 1.4,
-                        age: 0.0,
-                        max_age: 0.55,
-                        start_scale: 0.65,
-                        end_scale: 2.0,
-                        gravity: -0.4,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(roost_mat),
-                    Transform::from_translation(rear).with_rotation(cam_rot),
-                    ChildOf(sim_res.arena_root),
-                ));
-                if roost_kind == SurfaceRoostKind::Grass && burst.is_multiple_of(6) {
-                    let jitter = v.right()
-                        * if (burst / 6).is_multiple_of(2) {
-                            0.85
-                        } else {
-                            -0.85
-                        };
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: -v.forward() * 1.2 + jitter * 1.6 + Vec3::Y * 2.8,
-                            age: 0.0,
-                            max_age: 0.65,
-                            start_scale: 0.42,
-                            end_scale: 0.88,
-                            gravity: 5.2,
-                        },
-                        Mesh3d(vfx_a.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_a.leaf_burst_mat.clone()),
-                        Transform::from_translation(rear + jitter * 0.4 + Vec3::Y * 0.2)
-                            .with_rotation(cam_rot),
-                        ChildOf(sim_res.arena_root),
-                    ));
-                }
             }
         }
     }
@@ -19597,17 +19320,6 @@ Vehicle_Data {
                 "retail DLL particle texture {tex} must exist in VFS"
             );
         }
-        assert_eq!(classify_surface_roost("Sand"), SurfaceRoostKind::LightDirt);
-        assert_eq!(
-            classify_surface_roost("Gravel"),
-            SurfaceRoostKind::LightDirt
-        );
-        assert_eq!(classify_surface_roost("Dirt"), SurfaceRoostKind::DarkDirt);
-        assert_eq!(classify_surface_roost("Mud"), SurfaceRoostKind::DarkDirt);
-        assert_eq!(classify_surface_roost("Grass"), SurfaceRoostKind::Grass);
-        assert_eq!(classify_surface_roost("Snow"), SurfaceRoostKind::Snow);
-        assert_eq!(classify_surface_roost("Acid"), SurfaceRoostKind::Acid);
-        assert_eq!(classify_surface_roost("Asphalt"), SurfaceRoostKind::Dust);
 
         // 2) SimSession remote_peer_generation mismatch drops stale client retry even if conn_gen==0
         let Ok(msa_bytes) = vfs.read_bytes("m02.msa") else {

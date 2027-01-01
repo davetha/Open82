@@ -25,6 +25,39 @@ pub struct GroundContact {
     /// Parsed surface metadata. Wheel contact does not consume this as DPS.
     pub damage_per_sec: f32,
     pub on_driveable_prop: bool,
+    /// What a wheel throws up here.
+    pub throws: WheelThrows,
+}
+
+/// `Particle` of a ground in `terr_sq.def` (0x100b41bb).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WheelThrows {
+    #[default]
+    Nothing,
+    LightDust,
+    DarkDust,
+    LightDirt,
+    DarkDirt,
+    TireSmoke,
+    Leaves,
+    Grass,
+    Snow,
+}
+
+impl WheelThrows {
+    fn parse(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "dust_light" => Self::LightDust,
+            "dust_dark" => Self::DarkDust,
+            "dirt_light" => Self::LightDirt,
+            "dirt_dark" => Self::DarkDirt,
+            "tire_smoke" => Self::TireSmoke,
+            "leaves" => Self::Leaves,
+            "grass" => Self::Grass,
+            "snow" => Self::Snow,
+            _ => Self::Nothing,
+        }
+    }
 }
 
 impl Default for GroundContact {
@@ -37,6 +70,7 @@ impl Default for GroundContact {
             rolling_resistance: 0.03,
             damage_per_sec: 0.0,
             on_driveable_prop: false,
+            throws: WheelThrows::Nothing,
         }
     }
 }
@@ -274,6 +308,7 @@ struct Material {
     damage: f32,
     audio_index: u8,
     plant: u8,
+    throws: WheelThrows,
 }
 
 // terr_sq.def IDs are two bytes (including digits and underscores). Audio consumers
@@ -287,6 +322,7 @@ fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], 
         damage,
         audio,
         plant,
+        particle,
         ..
     } in surfaces::qualities(text)
     {
@@ -316,6 +352,7 @@ fn parse_materials(text: &str, surfaces: &mut Vec<SurfaceDef>) -> Vec<([u8; 2], 
                 damage,
                 audio_index,
                 plant,
+                throws: WheelThrows::parse(&particle),
             },
         ));
     }
@@ -2087,6 +2124,7 @@ impl SimWorld {
                         damage: def.map_or(0.0, |d| d.damage as f32),
                         audio_index: s.surface_index,
                         plant: 0,
+                        throws: WheelThrows::Nothing,
                     }
                 });
             GroundContact {
@@ -2097,6 +2135,7 @@ impl SimWorld {
                 rolling_resistance: material.resistance,
                 damage_per_sec: material.damage,
                 on_driveable_prop: false,
+                throws: material.throws,
             }
         } else {
             GroundContact::default()
@@ -2142,6 +2181,8 @@ impl SimWorld {
             contact.normal = best_prop_normal;
             contact.damage_per_sec = 0.0;
             contact.on_driveable_prop = true;
+            // Decks and ramps are hard ground.
+            contact.throws = WheelThrows::TireSmoke;
         }
 
         (contact, terrain.map(|_| contact.surface_index))

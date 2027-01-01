@@ -7,7 +7,6 @@ use glam::Vec3;
 pub(crate) struct Emitters {
     pub(super) dt: f32,
     pub(super) gun_rng: u32,
-    /// Laser and shots aim at different points of a car (`AimPoint`).
     pub(crate) aim_points: Vec<AimPoint>,
     jets: Vec<Jet>,
     flame_sights: Vec<(u32, String, Vec3, bool)>,

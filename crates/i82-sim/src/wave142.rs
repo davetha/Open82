@@ -43,8 +43,15 @@ fn wave142_roster() {
                 .collect::<Vec<_>>(),
         );
         sim.step(FIXED_DT, &PlayerCommand::default());
+        // Farther than 150 m from every enemy they only drive there (wave 300).
+        let cars = &sim.vehicles;
+        let near = |bot: &VehicleState| {
+            cars.iter()
+                .any(|c| c.id != bot.id && c.occupied && c.position.distance(bot.position) < 145.)
+        };
+        let bots = || cars.iter().filter(|c| c.bot_aggression.is_some());
         assert!(
-            sim.vehicles.iter().any(|c| c.bot_tactic.is_some()),
+            bots().any(|c| c.bot_tactic.is_some()) || !bots().any(near),
             "{level}"
         );
     }

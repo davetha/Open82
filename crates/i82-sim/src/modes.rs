@@ -509,6 +509,9 @@ impl Actor<'_> {
 #[derive(Default)]
 pub(crate) struct KillTeams {
     pub on_foot: bool,
+    /// An empty car did it: its number has no score record (0x100423eb), so nobody gains or
+    /// loses a point.
+    pub driverless: bool,
     pub firing: Option<i32>,
     pub victim: Option<i32>,
     pub mission: bool,
@@ -1008,7 +1011,8 @@ impl ModeRuntime {
             .iter()
             .find(|t| t.carrier_vehicle_id == Some(victim_id))
             .map(|t| t.team);
-        let suicide = attacker_id.is_none() || attacker_id == Some(victim_id);
+        let suicide =
+            !teams.driverless && (attacker_id.is_none() || attacker_id == Some(victim_id));
         let victim = self.scores.iter_mut().find(|r| r.vehicle_id == victim_id);
         let tracked = victim.is_some();
         if let Some(row) = victim {
@@ -1041,7 +1045,10 @@ impl ModeRuntime {
         // parked prop) cannot supply a kill. A distinct unknown attacker
         // is not the null attacker used for environmental deaths.
         let credited = attacker_id.unwrap_or(victim_id);
-        if tracked && let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == credited) {
+        if tracked
+            && !teams.driverless
+            && let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == credited)
+        {
             let penalty = suicide || is_friendly_kill;
             match self.mode {
                 GameMode::KillFest => {

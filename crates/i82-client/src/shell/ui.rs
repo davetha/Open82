@@ -5345,8 +5345,11 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         left,
-        "Launch m07a.mrm Orphan Vault",
-        &format!("{} MODELS", crate::LOST_MUSEUM_LAYOUT.len()),
+        &format!(
+            "Launch m07a.mrm Orphan Vault ({} Models)",
+            crate::LOST_MUSEUM_LAYOUT.len()
+        ),
+        "DRIVE",
         ShellAction::LostLaunchOrphanVault,
         chrome,
     );
@@ -5591,9 +5594,9 @@ fn render_options_screen(
                     grid,
                     name,
                     if desktop_only {
-                        "Desktop only"
+                        "Desktop\nonly"
                     } else if waits {
-                        "Needs Enhanced"
+                        "Needs\nEnhanced"
                     } else {
                         on_off((rbits & bit) != 0)
                     },
@@ -7724,8 +7727,10 @@ fn render_standings_screen(
             text([x, top + 21.0, w], 11.0, C_RETAIL_LABEL, head.into());
         }
         if rows.is_empty() {
-            let hint = "Finish a match against someone to get in here.";
-            text([74.0, top + 45.0, 300.0], 11.0, C_DIM, hint.into());
+            // Two lines, so that it stays inside the Name column.
+            for (y, hint) in [(43.0, "Finish a match"), (61.0, "to get in here")] {
+                text([74.0, top + y, 116.0], 11.0, C_DIM, hint.into());
+            }
         }
         for (line, (rank, row)) in rows.into_iter().take(lines).enumerate() {
             let y = top + 43.0 + 18.0 * line as f32;
@@ -7784,7 +7789,6 @@ fn spawn_push_btn_with_icon(
             BorderColor::all(normal_bd),
             Node {
                 width: Val::Percent(100.0),
-                min_height: Val::Px(32.0),
                 border: UiRect::all(Val::Px(1.0)),
                 padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
                 flex_direction: FlexDirection::Row,
@@ -7802,6 +7806,8 @@ fn spawn_push_btn_with_icon(
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
+                // Here and not on the button, which may then not shrink below its text.
+                min_height: Val::Px(20.0),
                 overflow: Overflow::clip(),
                 ..default()
             },

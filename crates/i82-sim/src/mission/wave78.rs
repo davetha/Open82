@@ -7360,7 +7360,7 @@ fn wave119_laser_turret() {
     // Fixed mounts scan the roster, even with no selected target.
     let car = &sim.vehicles[0];
     let from = car.position + car.spec.muzzle_local_for_mount("Top1", false) + Vec3::Z * 0.85;
-    let center = target.spec.bbox_center;
+    // The aim point of a car is its origin.
     for (offset, assisted) in [
         (Vec3::Z * 150., true),
         (Vec3::Z * 150.01, false),
@@ -7368,7 +7368,7 @@ fn wave119_laser_turret() {
         (Vec3::new(3., 0., 50.), true),
         (Vec3::NEG_Z * 20., false),
     ] {
-        target.position = from + offset - center;
+        target.position = from + offset;
         assert!(fire108(&mut sim, &mut fixed, Some(&target)));
         let ray = sim.projectiles.pop().unwrap();
         assert!((ray.velocity.length() - 100.).abs() < 2e-5);
@@ -7387,7 +7387,7 @@ fn wave119_laser_turret() {
     }
     sim.projectiles.clear();
     sim.vehicle_weapons[0] = vec![fixed];
-    target.position = from + Vec3::new(3., 0., 50.) - center;
+    target.position = from + Vec3::new(3., 0., 50.);
     target.velocity = Vec3::ZERO;
     sim.vehicles.push(target);
     sim.vehicle_weapons.push(vec![]);
