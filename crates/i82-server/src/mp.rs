@@ -1242,7 +1242,6 @@ fn validate_custom_vdf_for_room_with_classes(
                         || low.contains("auto")
                         || low.contains("slug")
                         || low.contains("homekeeper")
-                        || low.contains("karpoon")
                 }) {
                     return Err(format!("Vehicle violates room rule no_slug ({})", w.name));
                 }

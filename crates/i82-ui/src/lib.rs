@@ -1263,7 +1263,7 @@ fn sync_cockpit_duplicate_visibility(
         .is_some_and(|s| s.snapshot.control_mode == ControlMode::OnFoot);
     let hide_all_cockpit = state
         .as_ref()
-        .is_some_and(|s| s.cam_mode == CameraMode::Interior && !on_foot);
+        .is_some_and(|s| s.cam_mode == CameraMode::Interior && !on_foot && !s.snapshot.no_cockpit);
     for (mut node, vehicle_only) in &mut dup_q {
         let hide = hide_all_cockpit || (on_foot && vehicle_only.is_some());
         let target = if hide { Display::None } else { Display::Flex };
@@ -5517,6 +5517,7 @@ mod tests {
             max_internal: 100.0,
             destroyed: false,
             respawn_pending: false,
+            no_cockpit: false,
             internal_damage: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
@@ -5740,6 +5741,7 @@ mod tests {
             max_internal: 100.0,
             destroyed: false,
             respawn_pending: false,
+            no_cockpit: false,
             internal_damage: Default::default(),
             threats: Default::default(),
             weapons: Vec::new(),
@@ -5896,6 +5898,7 @@ mod tests {
                 max_internal: 100.0,
                 destroyed: false,
                 respawn_pending: false,
+                no_cockpit: false,
                 internal_damage: Default::default(),
                 threats: Default::default(),
                 weapons: Vec::new(),

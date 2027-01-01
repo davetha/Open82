@@ -29,12 +29,12 @@ mod native {
     use i82_client::{
         ActiveSim, ActiveVfs, CameraOverride, ClientLaunchConfig, KeyBindings, LaunchConfigRes,
         No2FlameState, VfxAssets, animate_pedestrian_rig_system, build_layered_vfs,
-        chase_camera_pose, compute_camera_transform, mission_beacon_dist_m, run_interactive_app,
-        spawn_playable_arena, spawn_vehicle_showcase, step_flying_debris_system,
-        step_vfx_and_extras_system, sync_breakable_props_system, sync_cockpit_lamps_system,
-        sync_decoy_visuals_system, sync_dynamic_lights_system, sync_mission_actors_system,
-        sync_no2_flames_system, sync_race_checkpoints_system, sync_sim_visuals_system,
-        sync_sky_to_camera,
+        chase_camera_pose, collapse_props_system, compute_camera_transform, mission_beacon_dist_m,
+        run_interactive_app, spawn_playable_arena, spawn_vehicle_showcase,
+        step_flying_debris_system, step_vfx_and_extras_system, sync_breakable_props_system,
+        sync_cockpit_lamps_system, sync_decoy_visuals_system, sync_dynamic_lights_system,
+        sync_mission_actors_system, sync_no2_flames_system, sync_race_checkpoints_system,
+        sync_sim_visuals_system, sync_sky_to_camera,
     };
     #[cfg(feature = "raytracing")]
     use i82_client::{i82_solari_lighting, sync_raytracing_meshes_system};
@@ -460,7 +460,7 @@ mod native {
                     sync_race_checkpoints_system,
                     animate_pedestrian_rig_system,
                     sync_mission_actors_system,
-                    sync_breakable_props_system,
+                    (sync_breakable_props_system, collapse_props_system).chain(),
                     step_flying_debris_system.after(sync_breakable_props_system),
                     step_vfx_and_extras_system.after(sync_sim_visuals_system),
                     sync_sky_to_camera,

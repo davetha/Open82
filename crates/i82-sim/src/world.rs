@@ -145,6 +145,8 @@ pub struct MeshCollider {
     pub max_z: f32,
     pub floor_tris: Vec<MeshTri>,
     pub wall_tris: Vec<MeshTri>,
+    /// Sloped faces of a solid building. Wheels never climb these, so they stop a car.
+    pub(crate) bank_tris: Vec<MeshTri>,
     pub(crate) activation: u32,
 }
 
@@ -679,6 +681,8 @@ pub struct SimWorld {
     prop_origins: BTreeMap<u32, Vec3>,
     pub(crate) breakable_boxes: BTreeMap<u32, Vec<SolidBoxCollider>>,
     pub(crate) bunker_colliders: BTreeMap<u32, SolidBoxCollider>,
+    /// Mesh collider that takes over when a prop with an `H_DEAD` wreck breaks.
+    pub(crate) wrecks: BTreeMap<u32, usize>,
     pub mesh_colliders: Vec<MeshCollider>,
     pub breakables: Vec<BreakableProp>,
     pub gates: Vec<GateInstance>,
@@ -778,6 +782,11 @@ pub(crate) fn make_mesh_collider(
     let center = (min_p + max_p) * 0.5;
     let half = (max_p - min_p) * 0.5;
     let bounding_radius_xz = (half.x.powi(2) + half.z.powi(2)).sqrt() + 1.0;
+    let bank_tris = floor_tris
+        .iter()
+        .filter(|t| !is_support && t.faces_up && t.normal.y < 0.95 && t.max_y - t.min_y >= 0.45)
+        .cloned()
+        .collect();
     Some(MeshCollider {
         prop_id,
         active: true,
@@ -793,6 +802,7 @@ pub(crate) fn make_mesh_collider(
         max_z: max_p.z,
         floor_tris,
         wall_tris,
+        bank_tris,
         activation: 0,
     })
 }
@@ -815,11 +825,26 @@ pub(crate) const WALKER_CLEARANCE: Clearance = Clearance {
 // A pole is a zero-width segment at 0x101d3230; keep just enough width for a box.
 const POLE_HALF_WIDTH: f32 = 0.05;
 
+/// Centre, half size and turn of a collision box in the model's own space.
+type LocalBox = (Vec3, Vec3, Quat);
+
+fn local_box_bounds(boxes: &[LocalBox]) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for &(center, half, turn) in boxes {
+        let m = Mat3::from_quat(turn);
+        let reach = m.x_axis.abs() * half.x + m.y_axis.abs() * half.y + m.z_axis.abs() * half.z;
+        min = min.min(center - reach);
+        max = max.max(center + reach);
+    }
+    (min, max)
+}
+
 /// Retail `0x100b0857..0x100b0bf5`, for objects without `BSP_Collision`. Under
 /// `H_COLL`, `H_POL*` is a vertical pole spanning the model height, `H_BOX*` is a
 /// box, and other names are ignored (case matters). Without `H_COLL`, one box
 /// covers the whole LOD1 model.
-fn retail_collision_boxes(model: &SbxModel) -> Vec<(Vec3, Vec3)> {
+fn retail_collision_boxes(model: &SbxModel) -> Vec<LocalBox> {
     let has_ancestor = |mut ni: usize, names: &[&str]| {
         for _ in 0..=model.nodes.len() {
             if names
@@ -859,12 +884,12 @@ fn retail_collision_boxes(model: &SbxModel) -> Vec<(Vec3, Vec3)> {
             && !has_ancestor(
                 ni,
                 &[
-                    "H_COLL", "H_HULK", "H_CHUNK", "H_DAMAGE", "H_ANIM", "H_VPIT", "H_LIGHTS",
-                    "H_LGTC",
+                    "H_COLL", "H_HULK", "H_CHUNK", "H_CHUNKS", "H_DAMAGE", "H_DEAD", "H_DEATH",
+                    "H_ANIM", "H_VPIT", "H_LIGHTS", "H_LGTC",
                 ],
             )
     });
-    let as_box = |(min, max): (Vec3, Vec3)| ((min + max) * 0.5, (max - min) * 0.5);
+    let as_box = |(min, max): (Vec3, Vec3)| ((min + max) * 0.5, (max - min) * 0.5, Quat::IDENTITY);
 
     let Some(coll) = model.find_node("H_COLL") else {
         // Flat road decals have a zero-height box, which a car never touches.
@@ -879,14 +904,33 @@ fn retail_collision_boxes(model: &SbxModel) -> Vec<(Vec3, Vec3)> {
         if node.name.starts_with("H_POL") {
             if let Some((min, max)) = visible {
                 let at = model.world_transform(ni).transform_point3(Vec3::ZERO);
-                let (center, half) = as_box((at.with_y(at.y + min.y), at.with_y(at.y + max.y)));
+                let (center, half, _) = as_box((at.with_y(at.y + min.y), at.with_y(at.y + max.y)));
                 out.push((
                     center,
                     half + Vec3::new(POLE_HALF_WIDTH, 0., POLE_HALF_WIDTH),
+                    Quat::IDENTITY,
                 ));
             }
         } else if node.name.starts_with("H_BOX") {
-            out.extend(bounds(&|i| i == ni).map(as_box));
+            // 0x10108790 measures the box along the node's own axes, and 0x100b0a8b
+            // hands the node's turn on with it.
+            let (scale, turn, at) = model.world_transform(ni).to_scale_rotation_translation();
+            let Some(mesh) = node.mesh.as_ref().filter(|_| turn.is_finite()) else {
+                continue;
+            };
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for &v in &mesh.vertices {
+                let p = Vec3::from_array(v) * scale;
+                if p.is_finite() {
+                    min = min.min(p);
+                    max = max.max(p);
+                }
+            }
+            if min.is_finite() && max.is_finite() {
+                let (center, half, _) = as_box((min, max));
+                out.push((at + turn * center, half, turn));
+            }
         }
     }
     out
@@ -900,8 +944,9 @@ fn extract_mesh_tris_and_coll_boxes(
     world_rot: Quat,
     extract_tris: bool,
     split_animated_leaves: bool,
+    wreck: bool,
 ) -> (
-    Vec<(Vec3, Vec3)>,
+    Vec<LocalBox>,
     Vec<(Vec3, Vec3)>,
     Vec<MeshTri>,
     Vec<MeshTri>,
@@ -928,24 +973,28 @@ fn extract_mesh_tris_and_coll_boxes(
         let mut cur = ni;
         let mut in_coll = false;
         let mut skip_lod1 = false;
+        let mut in_wreck = false;
         let mut guard = 0;
         while guard <= model.nodes.len() {
             let n = &model.nodes[cur].name;
             if n.eq_ignore_ascii_case("H_COLL") {
                 in_coll = true;
             }
-            if n.eq_ignore_ascii_case("H_HULK")
-                || n.eq_ignore_ascii_case("H_CHUNK")
-                || n.eq_ignore_ascii_case("H_DAMAGE")
-                || n.eq_ignore_ascii_case("H_ANIM")
-                || n.eq_ignore_ascii_case("H_VPIT")
-                || n.eq_ignore_ascii_case("H_LIGHTS")
-                || n.eq_ignore_ascii_case("H_LGTC")
-                || (has_lod1
-                    && (n.eq_ignore_ascii_case("H_LOD2") || n.eq_ignore_ascii_case("H_LOD3")))
+            let lower_detail =
+                has_lod1 && (n.eq_ignore_ascii_case("H_LOD2") || n.eq_ignore_ascii_case("H_LOD3"));
+            // Wrecks hang under `H_DAMAGE` in some models, so only the detail level matters there.
+            if lower_detail
+                || !wreck
+                    && [
+                        "H_HULK", "H_CHUNK", "H_CHUNKS", "H_DAMAGE", "H_ANIM", "H_VPIT",
+                        "H_LIGHTS", "H_LGTC",
+                    ]
+                    .iter()
+                    .any(|s| n.eq_ignore_ascii_case(s))
             {
                 skip_lod1 = true;
             }
+            in_wreck |= n.eq_ignore_ascii_case("H_DEAD") || n.eq_ignore_ascii_case("H_DEATH");
             match model.nodes[cur].parent {
                 Some(p) if p < model.nodes.len() && p != cur => cur = p,
                 _ => break,
@@ -970,7 +1019,7 @@ fn extract_mesh_tris_and_coll_boxes(
         let local_center = (min_pt + max_pt) * 0.5;
         let half_extents = span * 0.5;
 
-        if in_coll || skip_lod1 {
+        if in_coll || skip_lod1 || in_wreck != wreck {
             continue;
         }
 
@@ -1046,6 +1095,25 @@ fn extract_mesh_tris_and_coll_boxes(
     )
 }
 
+// The gun's own model, hull and barrels, in its own axes.
+fn bunker_box(vdf_file: &str, vfs: &dyn VfsProvider) -> (Vec3, Vec3) {
+    vfs.read_bytes(vdf_file)
+        .ok()
+        .and_then(|b| i82_formats::ascii::parse_vdf(&decode_i82_text(&b)).ok())
+        .and_then(|vdf| {
+            let stem = vdf.chassis.trim().to_ascii_lowercase();
+            let cdf = format!("{}.cdf", stem.trim_end_matches(".cdf"));
+            let cdf = vfs.read_bytes(&cdf).ok()?;
+            let cdf = i82_formats::ascii::parse_cdf(&decode_i82_text(&cdf)).ok()?;
+            let geom = cdf.entity.geometry_files.first()?;
+            let bytes = resolve_sbx_bytes(&geom.trim().to_ascii_lowercase(), vfs)?;
+            crate::vehicle::model_bounds(&SbxModel::parse(&bytes).ok()?)
+        })
+        .map(|(min, max)| ((min + max) * 0.5, (max - min) * 0.5))
+        // Size of the small armoured bunker, for a gun whose model is missing.
+        .unwrap_or((Vec3::Y * 1.6, Vec3::new(3.4, 1.8, 3.4)))
+}
+
 // PEDO 0x10092dd0..0x10092e0b trims the model by .1 on X/Z,
 // and fixes Y to .65..1.4 before the same sphere builder as CAR.
 fn pedestrian_pad_sphere(vfs: &dyn VfsProvider, has_pads: bool) -> (Vec3, f32) {
@@ -1111,6 +1179,8 @@ impl SimWorld {
         let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
         let mut bunker_colliders = BTreeMap::new();
+        let mut bunker_bounds: HashMap<String, (Vec3, Vec3)> = HashMap::new();
+        let mut wrecks: BTreeMap<u32, usize> = BTreeMap::new();
         let mut mesh_colliders = Vec::new();
         let mut breakables = Vec::new();
         let mut gates = Vec::new();
@@ -1158,15 +1228,18 @@ impl SimWorld {
             }
 
             if file_low.contains("bnk") && file_low.ends_with(".vdf") {
-                // Retail m01/m12 static armored bunker emplacements (t14bnk01.vdf)
+                let (center, half_extents) = *bunker_bounds
+                    .entry(file_low.clone())
+                    .or_insert_with(|| bunker_box(&file_low, vfs));
                 bunker_colliders.insert(
                     bunker_id(placement_idx),
                     SolidBoxCollider {
-                        center: pos + Vec3::Y * 1.6,
-                        half_extents: Vec3::new(3.4, 1.8, 3.4),
+                        center: pos + rot * center,
+                        half_extents,
                         rotation: rot,
                         inv_rotation: rot.inverse(),
-                        bounding_radius_xz: 5.0,
+                        // The wall-mounted guns are tipped, so any axis can lie flat.
+                        bounding_radius_xz: half_extents.length() + 0.2,
                     },
                 );
                 continue;
@@ -1251,13 +1324,8 @@ impl SimWorld {
             if stf_def.window || stf_def.breakaway {
                 bsp_breakaways[placement_idx] = stf_def.bsp_collision;
                 let (boxes, _, _, _, _, _) =
-                    extract_mesh_tris_and_coll_boxes(&model, &[], pos, rot, false, false);
-                let mut min_p = Vec3::splat(f32::INFINITY);
-                let mut max_p = Vec3::splat(f32::NEG_INFINITY);
-                for (lc, he) in &boxes {
-                    min_p = min_p.min(*lc - *he);
-                    max_p = max_p.max(*lc + *he);
-                }
+                    extract_mesh_tris_and_coll_boxes(&model, &[], pos, rot, false, false, false);
+                let (min_p, max_p) = local_box_bounds(&boxes);
                 let (local_center, half_extents) = if min_p.is_finite() && max_p.is_finite() {
                     (
                         (min_p + max_p) * 0.5,
@@ -1269,11 +1337,6 @@ impl SimWorld {
                 let world_center = pos + rot * local_center;
                 let bounding_radius_xz =
                     (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 0.5;
-                let default_snd = if stf_def.window {
-                    "bglasslg.wav"
-                } else {
-                    "vcrashlt.wav"
-                };
                 let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
                 breakables.push(BreakableProp {
                     prop_id: placement_idx as u32,
@@ -1289,10 +1352,11 @@ impl SimWorld {
                     explodes: stf_def.explodes,
                     hp: max_hp,
                     max_hp,
+                    // Defaults set at 0x100b04e2 and 0x100b04ad.
                     sound: stf_def
-                        .break_sound
+                        .breakaway_sound
                         .clone()
-                        .unwrap_or_else(|| default_snd.to_string()),
+                        .unwrap_or_else(|| "bcactusx.wav".to_string()),
                     broken: false,
                     impact_velocity: Vec3::ZERO,
                 });
@@ -1366,7 +1430,22 @@ impl SimWorld {
                     rot,
                     use_mesh_collision,
                     has_moving_gate_anim,
+                    false,
                 );
+
+            // 0x100b2a9d and 0x100b2ada keep a collision object when the model has a wreck.
+            if (stf_def.destructible || stf_def.explodes) && model.find_node("H_DEAD").is_some() {
+                let (_, _, floors, walls, _, _) = extract_mesh_tris_and_coll_boxes(
+                    &model, &qualities, pos, rot, true, false, true,
+                );
+                if let Some(mut wreck) =
+                    make_mesh_collider(None, format!("{file_low}#wreck"), false, floors, walls)
+                {
+                    wreck.active = false;
+                    wrecks.insert(placement_idx as u32, mesh_colliders.len());
+                    mesh_colliders.push(wreck);
+                }
+            }
 
             if use_mesh_collision
                 && (!floor_tris.is_empty()
@@ -1411,11 +1490,6 @@ impl SimWorld {
 
                 if stf_def.destructible || stf_def.explodes {
                     let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
-                    let default_snd = if stf_def.explodes {
-                        "btowfall.wav"
-                    } else {
-                        "vcrashlt.wav"
-                    };
                     breakables.push(BreakableProp {
                         prop_id: placement_idx as u32,
                         team: placement.team,
@@ -1431,9 +1505,9 @@ impl SimWorld {
                         hp: max_hp,
                         max_hp,
                         sound: stf_def
-                            .break_sound
+                            .death_sound
                             .clone()
-                            .unwrap_or_else(|| default_snd.to_string()),
+                            .unwrap_or_else(|| "cardeath.wav".to_string()),
                         broken: false,
                         impact_velocity: Vec3::ZERO,
                     });
@@ -1445,23 +1519,13 @@ impl SimWorld {
             }
 
             if (stf_def.destructible || stf_def.explodes) && !boxes.is_empty() {
-                let mut min_p = Vec3::splat(f32::INFINITY);
-                let mut max_p = Vec3::splat(f32::NEG_INFINITY);
-                for (lc, he) in &boxes {
-                    min_p = min_p.min(*lc - *he);
-                    max_p = max_p.max(*lc + *he);
-                }
+                let (min_p, max_p) = local_box_bounds(&boxes);
                 let local_center = (min_p + max_p) * 0.5;
                 let half_extents = ((max_p - min_p) * 0.5).max(Vec3::splat(1.0));
                 let world_center = pos + rot * local_center;
                 let bounding_radius_xz =
                     (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 1.0;
                 let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
-                let default_snd = if stf_def.explodes {
-                    "btowfall.wav"
-                } else {
-                    "vcrashlt.wav"
-                };
                 breakables.push(BreakableProp {
                     prop_id: placement_idx as u32,
                     team: placement.team,
@@ -1477,9 +1541,9 @@ impl SimWorld {
                     hp: max_hp,
                     max_hp,
                     sound: stf_def
-                        .break_sound
+                        .death_sound
                         .clone()
-                        .unwrap_or_else(|| default_snd.to_string()),
+                        .unwrap_or_else(|| "cardeath.wav".to_string()),
                     broken: false,
                     impact_velocity: Vec3::ZERO,
                 });
@@ -1495,8 +1559,9 @@ impl SimWorld {
                 box_props.extend(std::iter::repeat_n(placement_idx as u32, boxes.len()));
                 &mut box_colliders
             };
-            for (local_center, half_extents) in boxes {
+            for (local_center, half_extents, turn) in boxes {
                 let world_center = pos + rot * local_center;
+                let rot = (rot * turn).normalize();
                 let bounding_radius_xz =
                     (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 0.5;
                 destination.push(SolidBoxCollider {
@@ -1648,6 +1713,7 @@ impl SimWorld {
                 .collect(),
             breakable_boxes,
             bunker_colliders,
+            wrecks,
             mesh_colliders,
             breakables,
             gates,
@@ -2835,7 +2901,7 @@ impl SimWorld {
 
         for mc in meshes {
             if !mc.active
-                || mc.wall_tris.is_empty()
+                || (mc.wall_tris.is_empty() && mc.bank_tris.is_empty())
                 || max_y < mc.min_y
                 || min_y > mc.max_y
                 || pos.x + radius < mc.min_x
@@ -2847,7 +2913,8 @@ impl SimWorld {
             }
             // Best push from the faces the sample is behind.
             let mut behind: Option<(Vec3, Vec3)> = None;
-            for tri in &mc.wall_tris {
+            let banks = clearance.hull_top.map_or(&[][..], |_| &mc.bank_tris[..]);
+            for tri in mc.wall_tris.iter().chain(banks) {
                 if tri.max_y <= min_y
                     || max_y < tri.min_y
                     || pos.x + radius < tri.min_x
@@ -2888,7 +2955,13 @@ impl SimWorld {
                     if mc.is_support
                         && mc.floor_tris.iter().any(|ft| {
                             tri_height_at_xz(ft, closest.x, closest.z).is_some_and(|h| {
-                                h <= pos.y + 1.50
+                                // A level deck this far up is a low building, not a ramp.
+                                let reach = if ft.normal.y > 0.995 && !backface {
+                                    0.9
+                                } else {
+                                    1.50
+                                };
+                                h <= pos.y + reach
                                     && h >= closest.y - 0.25
                                     && ft.max_y >= tri.max_y - 0.25
                             })
@@ -3011,6 +3084,13 @@ impl SimWorld {
             if mesh.prop_id == Some(prop.prop_id) {
                 mesh.set_active(false);
             }
+        }
+        if let Some(wreck) = self
+            .wrecks
+            .get(&prop.prop_id)
+            .and_then(|&i| self.mesh_colliders.get_mut(i))
+        {
+            wreck.set_active(true);
         }
         events.push(crate::SimEvent::PropBroken {
             prop_id: prop.prop_id,
@@ -3785,7 +3865,9 @@ mod scenery_box_tests {
     use super::*;
     use i82_formats::sbx::{SbxMesh, SbxNode};
 
-    fn model(nodes: &[(&str, Option<usize>, &[[f32; 3]])]) -> SbxModel {
+    type ModelNode<'a> = (&'a str, Option<usize>, &'a [[f32; 3]]);
+
+    fn model(nodes: &[ModelNode]) -> SbxModel {
         let node = |&(name, parent, verts): &(&str, Option<usize>, &[[f32; 3]])| SbxNode {
             name: name.into(),
             parent,
@@ -3830,7 +3912,7 @@ mod scenery_box_tests {
         assert!((pole[0].1.y - 7.65).abs() < 1e-4);
         assert_eq!(
             coll("H_BOX1", &[[0.; 3], [2.; 3]]),
-            [(Vec3::ONE, Vec3::ONE)]
+            [(Vec3::ONE, Vec3::ONE, Quat::IDENTITY)]
         );
         // The retail name check is case-sensitive (sd03fw00 ships an `H_POl1`).
         assert!(coll("H_POl1", &[]).is_empty());

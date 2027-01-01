@@ -591,6 +591,20 @@ impl PedestrianState {
         car.angular_velocity = Vec3::Z * (3. * sign);
     }
 
+    /// Input that runs straight to a point and stops there.
+    pub(crate) fn walk_toward(&self, to: Vec3, dt: f32) -> PedestrianInput {
+        let way = (to - self.position).with_y(0.);
+        if way.length_squared() < 4. || dt <= 0. {
+            return PedestrianInput::default();
+        }
+        let turn = way.x.atan2(way.z) - self.yaw;
+        PedestrianInput {
+            turn_yaw: turn.sin().atan2(turn.cos()) / dt,
+            move_forward: 1.,
+            ..Default::default()
+        }
+    }
+
     // 0x10095bd0: touching a vehicle replaces the pedestrian velocity with
     // 2 m/s (plus 1.3 x closing speed) along the contact normal. The car
     // keeps its own motion. Measured the same against a parked retail car.

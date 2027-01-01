@@ -218,6 +218,9 @@ pub struct HudSnapshot {
     pub destroyed: bool,
     #[serde(default)]
     pub respawn_pending: bool,
+    /// The restored lost vehicles have no dashboard, so their driver keeps the plain HUD.
+    #[serde(default)]
+    pub no_cockpit: bool,
     pub internal_damage: InternalDamage,
     pub threats: ThreatFlags,
     pub weapons: Vec<WeaponSlot>,
@@ -4327,7 +4330,16 @@ impl SimSession {
         } else if !dead_on_foot && !pending.foot {
             let health = self.pedestrian.health;
             let before = self.pedestrian.position;
-            self.pedestrian.step(cmd.pedestrian, &self.world, dt);
+            // A scene can send the player somewhere on foot too (t08 PC 6774).
+            let walk = self
+                .mission_runtime
+                .as_ref()
+                .filter(|rt| rt.scene_playing())
+                .and_then(|rt| rt.player_route);
+            let input = walk.map_or(cmd.pedestrian, |(to, ..)| {
+                self.pedestrian.walk_toward(to, dt)
+            });
+            self.pedestrian.step(input, &self.world, dt);
             // 0x10097809: a walker is put back where it stood.
             let fences = &self.world.terrain.splines;
             let at = self.pedestrian.position;
@@ -6213,6 +6225,7 @@ impl SimSession {
                 max_internal: v.spec.max_internal,
                 destroyed: v.destroyed,
                 respawn_pending: v.regen.is_some(),
+                no_cockpit: v.spec.no_cockpit,
                 internal_damage: v.internal_damage,
                 threats: v.threats,
                 weapons: self.vehicle_weapons[pidx].clone(),
@@ -6281,6 +6294,7 @@ impl SimSession {
                 max_internal: self.pedestrian.max_health,
                 destroyed: self.pedestrian.health <= 0.0,
                 respawn_pending: false,
+                no_cockpit: false,
                 internal_damage: InternalDamage::default(),
                 threats: ThreatFlags::default(),
                 weapons: Vec::new(),
@@ -13926,15 +13940,26 @@ Springs = 0
             .find(|p| p.prop_id == id)
             .unwrap();
         assert!(prop.broken && prop.hp == 0.0 && prop.impact_velocity == velocity);
+        let waiting: Vec<usize> = sim.world.wrecks.values().copied().collect();
         assert!(
             sim.world
                 .mesh_colliders
                 .iter()
-                .all(|m| m.active == (m.prop_id != Some(id)))
+                .enumerate()
+                .all(|(i, m)| waiting.contains(&i) || m.active == (m.prop_id != Some(id)))
         );
         let fresh = load_test_session("t09").unwrap();
         assert_eq!(fresh.world.sample_ground(probe).height, before.height);
-        assert!(fresh.world.mesh_colliders.iter().all(|m| m.active));
+        // Wrecks and opened gates wait for their moment.
+        let ordinary = |m: &&world::MeshCollider| !m.name.contains('#') || m.name.ends_with("#door");
+        assert!(
+            fresh
+                .world
+                .mesh_colliders
+                .iter()
+                .filter(ordinary)
+                .all(|m| m.active)
+        );
         assert!(fresh.world.breakables.iter().all(|p| !p.broken));
     }
 

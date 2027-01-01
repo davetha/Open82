@@ -169,6 +169,9 @@ pub struct VehiclePhysicsSpec {
     /// Retail `H_WEAPONS` hardpoint dummy positions (`(lowercase_name, local_pos)`), e.g. `gnf1`, `gnt1`, `gnr1`, `gnd1`.
     #[serde(default)]
     pub weapon_hardpoints: Vec<(String, Vec3)>,
+    /// Nothing to draw around the driver in the interior view.
+    #[serde(default)]
+    pub no_cockpit: bool,
     pub has_front_bumper: bool,
     pub has_carbide_cutters: bool,
     pub has_siren: bool,
@@ -195,6 +198,46 @@ fn pick_tier(values: &[f32], tier: u32, fallback: f32) -> f32 {
 }
 
 #[allow(clippy::type_complexity)]
+/// Bounds of the drawn model, without wrecks, debris, cockpit or light volumes.
+pub(crate) fn model_bounds(model: &SbxModel) -> Option<(Vec3, Vec3)> {
+    const SKIP: [&str; 12] = [
+        "H_HULK", "H_CHUNK", "H_CHUNKS", "H_DAMAGE", "H_DEAD", "H_DEATH", "H_ANIM", "H_VPIT",
+        "H_LIGHTS", "H_LGTC", "H_COLL", "H_POV",
+    ];
+    let has_lod1 = model.find_node("H_LOD1").is_some();
+    let drawn = |mut ni: usize| {
+        for _ in 0..=model.nodes.len() {
+            let name = &model.nodes[ni].name;
+            if SKIP.iter().any(|s| name.eq_ignore_ascii_case(s))
+                || has_lod1
+                    && (name.eq_ignore_ascii_case("H_LOD2") || name.eq_ignore_ascii_case("H_LOD3"))
+            {
+                return false;
+            }
+            match model.nodes[ni].parent {
+                Some(p) if p < model.nodes.len() && p != ni => ni = p,
+                _ => break,
+            }
+        }
+        true
+    };
+    let mut bounds: Option<(Vec3, Vec3)> = None;
+    for (ni, node) in model.nodes.iter().enumerate() {
+        let Some(mesh) = node.mesh.as_ref().filter(|_| drawn(ni)) else {
+            continue;
+        };
+        let m = model.world_transform(ni);
+        for &v in &mesh.vertices {
+            let p = m.transform_point3(Vec3::from_array(v));
+            if p.is_finite() {
+                let (min, max) = bounds.unwrap_or((p, p));
+                bounds = Some((min.min(p), max.max(p)));
+            }
+        }
+    }
+    bounds
+}
+
 fn extract_sbx_vehicle_geometry(
     model: &SbxModel,
     robot: bool,
@@ -585,7 +628,8 @@ impl VehiclePhysicsSpec {
             inertia_dyn.y * 2.0,
             inertia_dyn.z * 6.0,
         );
-        let he = he.max(Vec3::new(0.85, 0.55, 1.6));
+        // Retail uses the real half size (0x10058adf). The floor only guards against bad models.
+        let he = he.max(Vec3::new(0.4, 0.3, 0.8));
         let bounding_radius = he.length().max(2.2);
 
         let mut shields = ShieldFlags::default();
@@ -667,12 +711,18 @@ impl VehiclePhysicsSpec {
             }
         }
         let pov_local = if locomotion == ChassisLocomotion::HoverAircraft {
-            Vec3::new(0.0, bbox_max.y * 0.68, bbox_max.z * 0.45)
+            // Nobody was meant to fly these, so they have no viewpoint. Sit in the nose.
+            Vec3::new(0.0, bbox_max.y * 0.68, bbox_max.z + 0.1)
         } else {
             pov_local
         };
+        let (cockpit_eye, cockpit_look) = if locomotion == ChassisLocomotion::HoverAircraft {
+            (pov_local, pov_local + COCKPIT_LOOK)
+        } else {
+            (cockpit_eye, cockpit_look)
+        };
 
-        Self {
+        let mut spec = Self {
             name,
             vdf_file: vdf_file.to_string(),
             cdf_file: cdf_file.to_string(),
@@ -712,6 +762,7 @@ impl VehiclePhysicsSpec {
             cockpit_look,
             ped_door_local,
             weapon_hardpoints,
+            no_cockpit: locomotion == ChassisLocomotion::HoverAircraft,
             has_front_bumper: vdf.weapons.iter().any(|w| {
                 w.name.eq_ignore_ascii_case("Structo_Bumper")
                     || w.name.eq_ignore_ascii_case("gbumper")
@@ -731,7 +782,36 @@ impl VehiclePhysicsSpec {
             engine_perf_sound: cdf.chassis.engine_performance.clone(),
             engine_tier: (vdf.engine as u8).clamp(0, 3),
             start_sound: cdf.chassis.engine_start.clone(),
+        };
+        if vdf.variant_name.to_ascii_lowercase().contains("cut bike") {
+            spec.fit_cut_motorcycle();
         }
+        spec
+    }
+
+    /// The restored motorcycle rides on a sports car chassis. Give it the size, guns and
+    /// view of the bike that is drawn (`spawn_cut_motorcycle`); the wheels and weight
+    /// stay the car's, or it would fall over.
+    fn fit_cut_motorcycle(&mut self) {
+        self.bbox_min = Vec3::new(-0.4, self.bbox_min.y, -1.1);
+        self.bbox_max = Vec3::new(0.4, 1.84, 1.74);
+        self.bbox_center = (self.bbox_min + self.bbox_max) * 0.5;
+        self.half_width = 0.5;
+        self.collision_radius = 0.5;
+        self.half_length = (self.bbox_max.z - self.bbox_min.z) * 0.5;
+        self.half_height = (self.bbox_max.y - self.bbox_min.y) * 0.5;
+        self.pov_local = Vec3::new(0.0, 1.9, -0.3);
+        self.no_cockpit = true;
+        self.cockpit_eye = self.pov_local;
+        self.cockpit_look = self.pov_local + COCKPIT_LOOK;
+        self.weapon_hardpoints = [
+            ("gnf1", Vec3::new(0.0, 1.05, 1.20)),
+            ("gnt1", Vec3::new(0.0, 1.15, -0.35)),
+            ("gnd1", Vec3::new(0.0, 0.65, -0.95)),
+            ("gnr1", Vec3::new(0.0, 0.65, -0.95)),
+        ]
+        .map(|(name, at)| (name.to_string(), at))
+        .to_vec();
     }
 
     pub fn from_vdf_cdf(
@@ -800,6 +880,7 @@ impl VehiclePhysicsSpec {
             cockpit_look: Vec3::new(0.35, 1.45, -0.21) + COCKPIT_LOOK,
             ped_door_local: Vec3::new(1.10, 0.0, -0.31),
             weapon_hardpoints: Vec::new(),
+            no_cockpit: false,
             has_front_bumper: false,
             has_carbide_cutters: false,
             has_siren: false,

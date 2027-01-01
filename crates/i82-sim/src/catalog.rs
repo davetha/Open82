@@ -868,7 +868,8 @@ const UNUSED_CLIPS: &str = "an001x05 an004x16 an005v06 an005x01 an006v11 an006v1
     an218v23 an218v24 an218v25 bchaincl bpowline bwolvesh carroll envdrop1 ep006v00 ep006x01 \
     ep013x00 ep014x00 gngrov04 gnskyv09 gnskyv11 gnskyx24 gntauv31 gntauv34 gntauv49 gntauv63 \
     gntaux34 gntaux50 gntaux51 gntaux57 gntaux59 gntaux63 gntaux69 gntaux88 sirenoff sirenon \
-    tmudimpa tsanimpa twatimpa wfiredrp wind wlarfirb wmcan";
+    tmudimpa tsanimpa twatimpa wfiredrp wind wlarfirb wmcan \
+    a49under avegtraf blavapit brivlarg brockamb btoxicws wgrdfire";
 
 /// The Lost Vault's audio list, with the sounds nobody ever heard first.
 pub fn scan_unreferenced_audio_clips(vfs: &dyn VfsProvider) -> Vec<String> {

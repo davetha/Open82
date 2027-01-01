@@ -1861,7 +1861,10 @@ impl MissionRuntime {
             }
             self.step_thread(tidx, view, &mut actions);
         }
-        if view.any_keypress || *view.control == ControlMode::OnFoot || self.ending.is_some() {
+        // While a scene plays, a key only matters if its script asks (t11 "turn back", PC 0-80).
+        let scene = self.scene_playing();
+        let stop = !scene && (view.any_keypress || *view.control == ControlMode::OnFoot);
+        if stop || self.ending.is_some() {
             self.cancel_player_route();
         }
         view.any_keypress = keypress;
@@ -2752,7 +2755,7 @@ impl MissionRuntime {
                     // A persistent order must not seize control after a skip.
                     if self.camera_depth > 0
                         && !self.player_route_cancelled
-                        && matches!(*view.control, ControlMode::InVehicle(_))
+                        && (self.presented || matches!(*view.control, ControlMode::InVehicle(_)))
                         && (name == "exactPath" || self.presented && name == "goto")
                         && actor.eq_ignore_ascii_case("user")
                     {
@@ -5852,3 +5855,5 @@ mod wave245;
 
 #[cfg(test)]
 mod wave246;
+#[cfg(test)]
+mod wave247;

@@ -107,7 +107,8 @@ pub fn trip_place_after(current: Option<&str>, level: &str) -> Option<String> {
     if current_place.is_some_and(|i| i > done) {
         return current.map(str::to_string);
     }
-    trip.get(done + 1).map(|m| m.0.to_string())
+    // The last mission has nothing after it; an empty place would mean "not started".
+    trip.get(done + 1).or(trip.last()).map(|m| m.0.to_string())
 }
 
 #[cfg(test)]
@@ -118,7 +119,96 @@ fn wave245_trip_place_never_moves_back() {
     assert_eq!(after(Some("t08"), "t03").as_deref(), Some("t08"));
     assert_eq!(after(Some("t08"), "t08").as_deref(), Some("t09"));
     assert_eq!(after(None, "t01").as_deref(), Some("t03"));
-    assert_eq!(after(Some("t25"), "t25"), None);
+    assert_eq!(after(Some("t25"), "t25").as_deref(), Some("t25"));
+    assert_eq!(after(Some("t25"), "t01").as_deref(), Some("t25"));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TripSlotUse {
+    Save,
+    Load,
+}
+
+impl ShellState {
+    pub fn trip_place(&self) -> String {
+        self.last_trip_mission.clone().unwrap_or_else(|| {
+            let level = self.active_level.to_ascii_lowercase();
+            if level.starts_with('t') {
+                level
+            } else {
+                "t01".to_string()
+            }
+        })
+    }
+
+    /// What using this slot would throw away, if anything.
+    pub fn trip_slot_warning(&self, action: TripSlotUse, idx: usize) -> Option<String> {
+        let slot = self.trip_save_slots.get(idx)?.as_ref()?;
+        let has =
+            |list: &[String], code: &String| list.iter().any(|m| m.eq_ignore_ascii_case(code));
+        match action {
+            TripSlotUse::Save => (slot.mission != self.trip_place()
+                || !slot.completed.iter().all(|m| has(&self.completed_missions, m)))
+            .then(|| {
+                format!(
+                    "Slot {} holds {} ({}/17 cleared). Press SAVE again to replace it.",
+                    idx + 1,
+                    slot.mission.to_ascii_uppercase(),
+                    trip_cleared(&slot.completed)
+                )
+            }),
+            TripSlotUse::Load => (!self.trip_save_slots.iter().flatten().any(|s| {
+                self.completed_missions
+                    .iter()
+                    .all(|m| has(&s.completed, m))
+            }))
+            .then(|| {
+                format!(
+                    "Your progress ({}, {}/17 cleared) is not in any slot. Press LOAD again to drop it.",
+                    self.trip_place().to_ascii_uppercase(),
+                    trip_cleared(&self.completed_missions)
+                )
+            }),
+        }
+    }
+
+    /// Takes over campaign progress that another browser tab stored since we last did.
+    pub fn adopt_progress(&mut self, saved: ShellPersistedSettings) {
+        self.completed_missions = saved.completed_missions;
+        self.last_trip_mission = saved.last_trip_mission;
+        self.trip_save_slots = std::array::from_fn(|_| None);
+        for (own, slot) in self.trip_save_slots.iter_mut().zip(saved.trip_save_slots) {
+            *own = slot;
+        }
+        self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wave247_slot_buttons_warn_before_losing_progress() {
+    let mut shell = ShellState::new(
+        true,
+        "m10".into(),
+        GameMode::KillFest,
+        None,
+        KeyBindings::default(),
+    );
+    shell.completed_missions = vec!["t01".into(), "t03".into()];
+    shell.last_trip_mission = Some("t04".into());
+    assert!(shell.trip_slot_warning(TripSlotUse::Save, 0).is_none());
+    let slot = |mission: &str, done: &[&str]| {
+        Some(TripSaveSlot {
+            mission: mission.into(),
+            completed: done.iter().map(|m| m.to_string()).collect(),
+        })
+    };
+    shell.trip_save_slots[0] = slot("t03", &["t01"]);
+    assert!(shell.trip_slot_warning(TripSlotUse::Save, 0).is_some());
+    assert!(shell.trip_slot_warning(TripSlotUse::Load, 0).is_some());
+    shell.trip_save_slots[1] = slot("t04", &["t01", "t03"]);
+    assert!(shell.trip_slot_warning(TripSlotUse::Save, 1).is_none());
+    assert!(shell.trip_slot_warning(TripSlotUse::Load, 0).is_none());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,9 +649,13 @@ pub struct ShellState {
     pub keybind_page: usize,
     pub garage: GarageEditorState,
     pub garage_snapshot: Option<GarageEditorState>,
+    /// The player's own build from the settings, until the car list has loaded.
+    pub saved_custom_vdf: Option<String>,
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
     pub trip_save_slots: [Option<TripSaveSlot>; 6],
+    /// A save slot button that would throw progress away, waiting for a second press.
+    pub trip_confirm: Option<(TripSlotUse, usize)>,
     pub profanity_vo: bool,
     pub subtitles_enabled: bool,
     pub poetry_idx: usize,
@@ -677,6 +771,8 @@ impl ShellState {
             keybind_page: 0,
             garage: GarageEditorState::default(),
             garage_snapshot: None,
+            saved_custom_vdf: None,
+            trip_confirm: None,
             completed_missions: Vec::new(),
             last_trip_mission: None,
             trip_save_slots: std::array::from_fn(|_| None),
@@ -1118,6 +1214,9 @@ pub struct ShellPersistedSettings {
     pub trip_save_slots: Vec<Option<TripSaveSlot>>,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub lobby: Option<LobbyChoices>,
+    /// The car built in the garage, when it is not one of the stock variants.
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub custom_vdf: Option<String>,
 }
 
 impl Default for ShellPersistedSettings {
@@ -1151,13 +1250,42 @@ impl Default for ShellPersistedSettings {
             trip_skill: None,
             trip_save_slots: Vec::new(),
             lobby: None,
+            custom_vdf: None,
         }
     }
 }
 
+/// The settings text this tab last read at the start, or wrote.
+#[cfg(target_arch = "wasm32")]
+static LAST_STORED: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
 impl ShellPersistedSettings {
     #[cfg(target_arch = "wasm32")]
     const STORAGE_KEY: &'static str = "open82_settings_v1";
+
+    #[cfg(target_arch = "wasm32")]
+    fn stored_text() -> Option<String> {
+        let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten())?;
+        storage.get_item(Self::STORAGE_KEY).ok().flatten()
+    }
+
+    /// The settings another tab of this browser has stored since we last read or wrote them.
+    #[cfg(target_arch = "wasm32")]
+    pub fn changed_elsewhere() -> Option<Self> {
+        let now = Self::stored_text()?;
+        let mut last = LAST_STORED.lock().expect("last stored");
+        if last.as_ref().is_none_or(|l| l.as_ref() == Some(&now)) {
+            return None;
+        }
+        let other = serde_json::from_str(&now).ok()?;
+        *last = Some(Some(now));
+        Some(other)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn changed_elsewhere() -> Option<Self> {
+        None
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn native_path(game_dir: Option<&PathBuf>) -> Option<PathBuf> {
@@ -1267,7 +1395,12 @@ impl ShellPersistedSettings {
         {
             let _ = game_dir;
             let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten())?;
-            let raw = storage.get_item(Self::STORAGE_KEY).ok().flatten()?;
+            let raw = Self::stored_text();
+            LAST_STORED
+                .lock()
+                .expect("last stored")
+                .get_or_insert_with(|| raw.clone());
+            let raw = raw?;
             match serde_json::from_str(&raw) {
                 Ok(settings) => Some(settings),
                 Err(err) => {
@@ -1304,41 +1437,38 @@ impl ShellPersistedSettings {
         }
     }
 
-    pub fn save(&self, game_dir: Option<&PathBuf>) {
-        let raw = match serde_json::to_string_pretty(self) {
-            Ok(raw) => raw,
-            Err(err) => {
-                error!("Failed to serialize settings: {err}");
-                return;
-            }
-        };
+    /// Stores everything. The error is a message for the player.
+    pub fn save(&self, game_dir: Option<&PathBuf>) -> Result<(), String> {
+        let result = self.store(game_dir);
+        if let Err(err) = &result {
+            error!("Failed to save settings: {err}");
+        }
+        result.map_err(|err| format!("Your progress and settings could not be saved: {err}"))
+    }
+
+    fn store(&self, game_dir: Option<&PathBuf>) -> Result<(), String> {
+        let raw = serde_json::to_string_pretty(self).map_err(|err| err.to_string())?;
         #[cfg(target_arch = "wasm32")]
         {
             let _ = game_dir;
-            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-                && let Err(err) = storage.set_item(Self::STORAGE_KEY, &raw)
-            {
-                error!("Failed to save settings to {}: {err:?}", Self::STORAGE_KEY);
-            }
+            let storage = web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .ok_or("this browser blocks storage for this page")?;
+            storage
+                .set_item(Self::STORAGE_KEY, &raw)
+                .map_err(|_| "this browser's storage is full or blocked")?;
+            *LAST_STORED.lock().expect("last stored") = Some(Some(raw));
+            Ok(())
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(path) = Self::native_path(game_dir) else {
-                error!("Failed to resolve settings path for save");
-                return;
-            };
-            if let Some(parent) = path.parent()
-                && let Err(err) = std::fs::create_dir_all(parent)
-            {
-                error!(
-                    "Failed to create settings directory {}: {err}",
-                    parent.display()
-                );
-                return;
+            let path = Self::native_path(game_dir).ok_or("no home folder to save in")?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("{}: {err}", parent.display()))?;
             }
-            if let Err(err) = Self::write_atomic(&path, raw.as_bytes()) {
-                error!("Failed to save settings {}: {err}", path.display());
-            }
+            Self::write_atomic(&path, raw.as_bytes())
+                .map_err(|err| format!("{}: {err}", path.display()))
         }
     }
 
@@ -1481,10 +1611,14 @@ mod tests {
         let dir = make_temp_settings_dir("corrupt");
         let settings_path = dir.join("open82_settings.json");
 
-        let mut initial = ShellPersistedSettings::default();
-        initial.player_name = "Skeeter".to_string();
-        initial.completed_missions = vec!["t01".into(), "t02".into()];
-        initial.save(Some(&dir));
+        let initial = ShellPersistedSettings {
+            player_name: "Skeeter".to_string(),
+            completed_missions: vec!["t01".into(), "t02".into()],
+            ..Default::default()
+        };
+        initial.save(Some(&dir)).expect("saved");
+        let blocked = settings_path.join("not-a-folder");
+        assert!(initial.save(Some(&blocked)).is_err());
 
         let loaded = ShellPersistedSettings::load(Some(&dir)).expect("valid save must load");
         assert_eq!(loaded.player_name, "Skeeter");

@@ -175,6 +175,7 @@ pub fn build_router(state: AppState, serve_assets: bool, web_dir: Option<&Path>)
         let site = Router::new()
             .fallback_service(ServeDir::new(web_dir))
             .layer(axum::middleware::map_response(revalidate_site))
+            .layer(axum::middleware::from_fn(refuse_hidden_files))
             .layer(CompressionLayer::new().compress_when(worth_compressing()));
         router = router.fallback_service(site);
     }
@@ -187,6 +188,18 @@ fn worth_compressing() -> impl Predicate {
     SizeAbove::new(32)
         .and(NotForContentType::const_new("image/png"))
         .and(NotForContentType::const_new("image/jpeg"))
+}
+
+/// Tools can leave dot folders in the web folder; those are never part of the site.
+async fn refuse_hidden_files(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_ascii_lowercase();
+    if path.replace("%2e", ".").replace("%2f", "/").contains("/.") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(request).await
 }
 
 /// File names in the web build never change, so without this browsers keep running an old build
@@ -1413,6 +1426,15 @@ mod tests {
             assert_eq!(art.header("x-file-size"), Some("500"), "{name}");
         }
         assert_eq!(get(server.addr, "/missing.js").await.status, 404);
+        fs::create_dir_all(web.path.join(".notes")).unwrap();
+        fs::write(web.path.join(".notes/a.json"), "{}").unwrap();
+        for path in [
+            "/.notes/a.json",
+            "/%2Enotes/a.json",
+            "/pkg/%2f.notes/a.json",
+        ] {
+            assert_eq!(get(server.addr, path).await.status, 404, "{path}");
+        }
         assert_eq!(
             get(server.addr, "/health").await.status,
             200,

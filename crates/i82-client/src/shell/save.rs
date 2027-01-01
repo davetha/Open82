@@ -56,6 +56,11 @@ pub fn parse(text: &str) -> Result<ShellPersistedSettings, String> {
     {
         return Err("This save file is damaged.".into());
     }
+    if let Some(car) = &settings.custom_vdf
+        && (car.len() > 8192 || i82_formats::ascii::parse_vdf(car).is_err())
+    {
+        return Err("The car in this save file is damaged.".into());
+    }
     Ok(settings)
 }
 
@@ -79,6 +84,7 @@ pub fn merge(own: &mut ShellPersistedSettings, file: ShellPersistedSettings) {
     own.vehicle_vdf = file.vehicle_vdf;
     own.variant_idx = file.variant_idx;
     own.paint = file.paint;
+    own.custom_vdf = file.custom_vdf;
     own.keybindings_json = file.keybindings_json;
     own.completed_missions = file.completed_missions;
     own.last_trip_mission = file.last_trip_mission;

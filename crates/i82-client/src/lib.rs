@@ -71,6 +71,7 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
                 "net_saves": net_saves,
                 "laps": s.laps,
                 "next_checkpoint": s.next_checkpoint,
+                "last_lap_secs": s.last_lap_secs,
                 "cash": s.cash,
                 "wins": s.wins,
                 "losses": s.losses,
@@ -9705,6 +9706,95 @@ pub fn advance_switch_anim_progress(
     }
 }
 
+fn arena_textures(
+    cfg: Option<&I82RenderConfig>,
+    weather: i82_formats::ascii::WeatherKind,
+) -> TextureCache {
+    cfg.map(|cfg| TextureCache::for_arena(cfg, weather))
+        .unwrap_or_default()
+}
+
+/// A broken tower or hangar part that is still falling.
+#[derive(Component)]
+pub struct CollapsingProp {
+    age: f32,
+    duration: f32,
+    wreck: SbxModel,
+    transform: Transform,
+}
+
+/// Length of the longest clip under `H_ANIM`, or zero when nothing there moves.
+fn collapse_duration(model: &SbxModel) -> f32 {
+    use i82_formats::sbx::SbxNodeAnim;
+    let falls = |mut ni: usize| {
+        for _ in 0..=model.nodes.len() {
+            if model.nodes[ni].name.eq_ignore_ascii_case("H_ANIM") {
+                return true;
+            }
+            match model.nodes[ni].parent {
+                Some(p) if p < model.nodes.len() && p != ni => ni = p,
+                _ => break,
+            }
+        }
+        false
+    };
+    (0..model.nodes.len())
+        .filter(|&ni| !model.nodes[ni].animations.is_empty() && falls(ni))
+        .flat_map(|ni| &model.nodes[ni].animations)
+        .filter_map(|a| match a {
+            SbxNodeAnim::Transform { duration, .. } => Some(*duration),
+            SbxNodeAnim::VertexMorph { .. } => None,
+        })
+        .fold(0.0, f32::max)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn collapse_props_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    active_sim: Option<Res<ActiveSim>>,
+    vfs: Res<ActiveVfs>,
+    mut falling: Query<(Entity, &mut CollapsingProp)>,
+    mut nodes: Query<(&SbxAnimatedNode, &mut Transform)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    render_cfg: Option<Res<I82RenderConfig>>,
+) {
+    let Some(sim_res) = active_sim.filter(|_| !falling.is_empty()) else {
+        return;
+    };
+    let dt = time.delta_secs().min(0.1);
+    for (root, mut prop) in &mut falling {
+        prop.age += dt;
+        if prop.age >= prop.duration {
+            commands.entity(root).despawn();
+            if let Err(e) = spawn_sbx_model(
+                &mut commands,
+                Some(sim_res.arena_root),
+                prop.transform,
+                &prop.wreck,
+                ModelLod::Dead,
+                None,
+                vfs.provider.as_ref(),
+                &mut arena_textures(render_cfg.as_deref(), sim_res.session.world.weather),
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            ) {
+                warn!("wreck model failed to load: {e}");
+            }
+            continue;
+        }
+        for (anim, mut tf) in nodes.iter_mut().filter(|(a, _)| a.rig_root == root) {
+            if let Some(clip) = anim.clips.first() {
+                let length = sbx_clip_duration(clip).max(1e-3);
+                *tf = sample_sbx_clip_clamped(clip, prop.age / length, anim.base_transform);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_breakable_props_system(
     mut commands: Commands,
@@ -9727,6 +9817,7 @@ pub fn sync_breakable_props_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    render_cfg: Option<Res<I82RenderConfig>>,
 ) {
     let Some(sim_res) = active_sim else {
         return;
@@ -9780,7 +9871,7 @@ pub fn sync_breakable_props_system(
         }
     }
     let breakables = &sim_res.session.world.breakables;
-    let mut textures = TextureCache::new();
+    let mut textures = arena_textures(render_cfg.as_deref(), sim_res.session.world.weather);
 
     for (entity, bp) in &breakable_q {
         let Some(prop) = breakables
@@ -9846,8 +9937,33 @@ pub fn sync_breakable_props_system(
             && let Ok(model) = SbxModel::parse(&bytes)
             && model.find_node("H_DEAD").is_some()
         {
-            // Retail 0x100b2aa7: replace destroyed towers/trailers/structures with permanent H_DEAD ruins
+            // Retail 0x100b2aa7: replace destroyed towers/trailers/structures with permanent H_DEAD
+            // ruins, after playing the H_ANIM fall (0x100b28df) when there is one.
             commands.entity(entity).despawn();
+            let duration = collapse_duration(&model);
+            if duration > 0.0
+                && let Ok(root) = spawn_sbx_model(
+                    &mut commands,
+                    Some(sim_res.arena_root),
+                    bp.initial_transform,
+                    &model,
+                    ModelLod::Collapse,
+                    None,
+                    vfs.provider.as_ref(),
+                    &mut textures,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                )
+            {
+                commands.entity(root).insert(CollapsingProp {
+                    age: 0.0,
+                    duration,
+                    wreck: model,
+                    transform: bp.initial_transform,
+                });
+                continue;
+            }
             let _ = spawn_sbx_model(
                 &mut commands,
                 Some(sim_res.arena_root),
@@ -11505,6 +11621,7 @@ pub fn sync_remote_pedestrians_system(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    render_cfg: Option<Res<I82RenderConfig>>,
 ) {
     let Some(sim_res) = active_sim else {
         return;
@@ -11535,7 +11652,7 @@ pub fn sync_remote_pedestrians_system(
         .filter(|p| !seen_rpeds.contains_key(&p.peer_id))
         .collect();
     if !missing_rpeds.is_empty() {
-        let mut textures = TextureCache::new();
+        let mut textures = arena_textures(render_cfg.as_deref(), sim_res.session.world.weather);
         let ped_models = ["skye.sbx", "dickie.sbx", "sheriff.sbx", "taurus.sbx"];
         for rp in missing_rpeds {
             let chosen = rp
@@ -13087,7 +13204,9 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 animate_world_props_and_uvs_system.after(step_simulation_system),
                 sync_bunker_visuals_system.after(step_simulation_system),
                 sync_mission_actors_system.after(step_simulation_system),
-                sync_breakable_props_system.after(step_simulation_system),
+                (sync_breakable_props_system, collapse_props_system)
+                    .chain()
+                    .after(step_simulation_system),
                 step_flying_debris_system.after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
                 sync_remote_pedestrians_system.after(step_simulation_system),
@@ -16711,7 +16830,9 @@ mod wasm_entry {
                     .after(step_simulation_system),
                 animate_world_props_and_uvs_system.after(step_simulation_system),
                 sync_bunker_visuals_system.after(step_simulation_system),
-                sync_breakable_props_system.after(step_simulation_system),
+                (sync_breakable_props_system, collapse_props_system)
+                    .chain()
+                    .after(step_simulation_system),
                 step_flying_debris_system.after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
                 sync_remote_pedestrians_system.after(step_simulation_system),

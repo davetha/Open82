@@ -44,7 +44,8 @@ pub struct ObjectDef {
     pub destructible: bool,
     pub explodes: bool,
     pub hit_points: Option<f32>,
-    pub break_sound: Option<String>,
+    pub breakaway_sound: Option<String>,
+    pub death_sound: Option<String>,
     pub open_sound: Option<String>,
     pub close_sound: Option<String>,
     pub trigger_radius: Option<f32>,
@@ -63,7 +64,8 @@ pub fn parse_stf(input: &str) -> Result<ObjectDef> {
     let mut destructible = false;
     let mut explodes = false;
     let mut hit_points = None;
-    let mut break_sound = None;
+    let mut breakaway_sound = None;
+    let mut death_sound = None;
     let mut open_sound = None;
     let mut close_sound = None;
     let mut trigger_radius = None;
@@ -118,10 +120,10 @@ pub fn parse_stf(input: &str) -> Result<ObjectDef> {
                                 trigger_radius = Some(parse_f32(v, FORMAT, k)?);
                             } else if k.eq_ignore_ascii_case("Hit_Points") {
                                 hit_points = Some(parse_f32(v, FORMAT, k)?);
-                            } else if k.eq_ignore_ascii_case("Death_Sound")
-                                || k.eq_ignore_ascii_case("Breakaway_Sound")
-                            {
-                                break_sound = Some(v.to_owned());
+                            } else if k.eq_ignore_ascii_case("Death_Sound") {
+                                death_sound = Some(v.to_owned());
+                            } else if k.eq_ignore_ascii_case("Breakaway_Sound") {
+                                breakaway_sound = Some(v.to_owned());
                             } else if k.eq_ignore_ascii_case("Open_Sound") {
                                 open_sound = Some(v.to_owned());
                             } else if k.eq_ignore_ascii_case("Close_Sound") {
@@ -134,10 +136,10 @@ pub fn parse_stf(input: &str) -> Result<ObjectDef> {
                                 if let Ok(hp) = parse_f32(v, FORMAT, k) {
                                     hit_points = Some(hp);
                                 }
-                            } else if k.eq_ignore_ascii_case("Death_Sound")
-                                || k.eq_ignore_ascii_case("Breakaway_Sound")
-                            {
-                                break_sound = Some(v.to_owned());
+                            } else if k.eq_ignore_ascii_case("Death_Sound") {
+                                death_sound = Some(v.to_owned());
+                            } else if k.eq_ignore_ascii_case("Breakaway_Sound") {
+                                breakaway_sound = Some(v.to_owned());
                             } else if k.eq_ignore_ascii_case("Open_Sound") {
                                 open_sound = Some(v.to_owned());
                             } else if k.eq_ignore_ascii_case("Close_Sound") {
@@ -166,7 +168,8 @@ pub fn parse_stf(input: &str) -> Result<ObjectDef> {
         destructible,
         explodes,
         hit_points,
-        break_sound,
+        breakaway_sound,
+        death_sound,
         open_sound,
         close_sound,
         trigger_radius,

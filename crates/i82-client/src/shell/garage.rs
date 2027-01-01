@@ -488,10 +488,21 @@ impl GarageEditorState {
     ) -> Result<(usize, String), String> {
         let parsed = i82_formats::ascii::parse_vdf(vdf_text).map_err(|e| format!("{e}"))?;
         let wanted_chassis = parsed.chassis.trim().to_ascii_lowercase();
+        // The restored bike shares a car's chassis, so the variant's name goes first.
+        let same_chassis =
+            |v: &VehicleCatalogEntry| v.chassis.trim().eq_ignore_ascii_case(&wanted_chassis);
         let (veh_idx, car) = vehicles
             .iter()
             .enumerate()
-            .find(|(_, v)| v.chassis.trim().eq_ignore_ascii_case(&wanted_chassis))
+            .find(|(_, v)| {
+                same_chassis(v)
+                    && v.variants.iter().any(|var| {
+                        var.variant_name
+                            .trim()
+                            .eq_ignore_ascii_case(parsed.variant_name.trim())
+                    })
+            })
+            .or_else(|| vehicles.iter().enumerate().find(|(_, v)| same_chassis(v)))
             .or_else(|| {
                 let stem = wanted_chassis.trim_end_matches(".cdf");
                 vehicles.iter().enumerate().find(|(_, v)| {
@@ -1076,7 +1087,14 @@ pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -
     for flag in restrict_flags {
         match flag.trim().to_ascii_lowercase().as_str() {
             "no_specials" if wp.item_type == 1 => return true,
-            "no_droppers" if low_mount.contains("dropper") => return true,
+            // 0x10029cf9 lists the paint sprayer with the droppers.
+            "no_droppers"
+                if low_mount.contains("dropper")
+                    || wp.item_type == 0
+                        && (low_name.contains("paint") || low_name.contains("spray")) =>
+            {
+                return true;
+            }
             "no_mortars" if low_id.contains("mort") || low_name.contains("mortar") => return true,
             "no_shields" if wp.item_type == 2 && low_id != "garmor" => return true,
             "no_armor" if low_id == "garmor" || low_name.contains("armor") => return true,
@@ -1089,12 +1107,14 @@ pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -
                 return true;
             }
             "no_missiles"
-                if low_id.contains("mis")
-                    || low_name.contains("rocket")
-                    || low_name.contains("mortar")
-                    || low_name.contains("missile")
-                    || low_name.contains("aim-nein")
-                    || low_name.contains("dr. radar") =>
+                // Missile shielding is not a missile (shell DLL 0x100298d0).
+                if wp.item_type != 2
+                    && (low_id.contains("mis")
+                        || low_name.contains("rocket")
+                        || low_name.contains("mortar")
+                        || low_name.contains("missile")
+                        || low_name.contains("aim-nein")
+                        || low_name.contains("dr. radar")) =>
             {
                 return true;
             }
@@ -1124,8 +1144,7 @@ pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -
                     || low_id.starts_with("gccanno")
                     || low_name.contains("machine")
                     || low_name.contains("cannon")
-                    || low_name.contains("mg")
-                    || low_name.contains("karpoon") =>
+                    || low_name.contains("mg") =>
             {
                 return true;
             }

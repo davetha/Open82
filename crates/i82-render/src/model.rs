@@ -36,11 +36,15 @@ pub enum ModelLod {
     Hulk,
     VpitHood,
     Dead,
+    /// The falling model a tower or hangar plays once before its wreck.
+    Collapse,
     All,
     WeaponInternal,
     WeaponTop,
     WeaponTurret,
-    Wheel { left: bool },
+    Wheel {
+        left: bool,
+    },
 }
 
 fn ancestor_names(model: &SbxModel, mut idx: usize) -> Vec<&str> {
@@ -636,6 +640,7 @@ pub fn should_render_node(model: &SbxModel, node_idx: usize, lod: ModelLod) -> b
             }
             true
         }
+        ModelLod::Collapse => has_anc("H_ANIM"),
         ModelLod::All => !has_anc("H_COLL") && !has_anc("H_LIGHTS") && !has_anc("H_LGTC"),
         ModelLod::WeaponInternal => {
             if has_anc("H_COLL") || has_anc("H_LIGHTS") || has_anc("H_LGTC") {

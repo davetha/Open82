@@ -22,7 +22,7 @@ use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_
 use crate::shell::state::{
     ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, KEYBIND_LABELS,
     LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary, ONLINE_GAME_MODES,
-    ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId,
+    ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId, TripSlotUse,
     WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index, next_campaign_mission, set_keybind,
     trip_place_after,
 };
@@ -268,11 +268,12 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     for (own, slot) in state.trip_save_slots.iter_mut().zip(saved.trip_save_slots) {
         *own = slot;
     }
+    state.garage.paint = saved.paint;
+    state.saved_custom_vdf = saved.custom_vdf;
     let Some(vdf) = saved.vehicle_vdf.filter(|v| !v.is_empty()) else {
         return false;
     };
     state.garage.vehicle_vdf = vdf;
-    state.garage.paint = saved.paint;
     if let Some(variant) = saved.variant_idx {
         state.garage.variant_idx = variant;
     }
@@ -290,7 +291,7 @@ pub(crate) fn import_save(
     let file = save::parse(text)?;
     let mut own = ShellPersistedSettings::load(shell.game_dir.as_ref()).unwrap_or_default();
     save::merge(&mut own, file);
-    own.save(shell.game_dir.as_ref());
+    own.save(shell.game_dir.as_ref())?;
     shell.trip_save_slots = std::array::from_fn(|_| None);
     shell.keybindings = KeyBindings::default();
     let explicit_variant = restore_player(shell, own);
@@ -330,6 +331,20 @@ fn restore_or_default_vehicle(
         if saved_paint.is_some() {
             state.garage.paint = saved_paint;
         }
+        if let Some(build) = state.saved_custom_vdf.take() {
+            let mut garage = state.garage.clone();
+            match garage.load_from_vdf_text(
+                &build,
+                std::slice::from_ref(car),
+                &catalog.garage,
+                state.lost_features,
+            ) {
+                Ok(_) => state.garage = garage,
+                Err(e) => {
+                    state.status_message = Some(format!("Your custom car was not loaded: {e}"))
+                }
+            }
+        }
     } else {
         state.select_default_vehicle(catalog);
     }
@@ -345,7 +360,7 @@ fn persist_shell_settings(
     mirror: Option<&RearViewMirrorEnabled>,
     lens_flare: Option<&LensFlareOverlayState>,
     audio_bank: Option<&I82AudioBank>,
-) {
+) -> Result<(), String> {
     let settings = ShellPersistedSettings {
         player_name: shell.player_name.clone(),
         server_base_url: Some(net.server_base_url.clone()),
@@ -368,8 +383,8 @@ fn persist_shell_settings(
         subtitles_enabled: shell.subtitles_enabled,
         bail_out_dive: shell.bail_out_dive,
         particle_detail: shell.particle_detail,
-        vehicle_vdf: catalog.loaded.then(|| shell.garage.vehicle_vdf.clone()),
-        variant_idx: catalog.loaded.then_some(shell.garage.variant_idx),
+        vehicle_vdf: Some(shell.garage.vehicle_vdf.clone()).filter(|v| !v.is_empty()),
+        variant_idx: Some(shell.garage.variant_idx),
         paint: shell.garage.paint.clone(),
         keybindings_json: Some(shell.keybindings.to_json()),
         completed_missions: shell.completed_missions.clone(),
@@ -377,8 +392,13 @@ fn persist_shell_settings(
         trip_skill: Some(shell.trip_skill),
         trip_save_slots: shell.trip_save_slots.to_vec(),
         lobby: Some(state::LobbyChoices::of(shell)),
+        custom_vdf: if catalog.loaded {
+            (shell.garage.dirty_custom_vdf).then(|| shell.current_loadout(catalog).1)
+        } else {
+            shell.saved_custom_vdf.clone()
+        },
     };
-    settings.save(shell.game_dir.as_ref());
+    settings.save(shell.game_dir.as_ref())
 }
 
 fn cycle_mp_chat_channel(shell: &mut ShellState, net: &ShellNetClient) {
@@ -1003,6 +1023,24 @@ fn shell_button_system(
         if !matches!(action, ShellAction::FocusField(_)) {
             shell.focused_field = None;
         }
+        if let Some(saved) = ShellPersistedSettings::changed_elsewhere() {
+            shell.adopt_progress(saved);
+        }
+        let confirmed = shell.trip_confirm.take();
+        let slot_use = match action {
+            ShellAction::TripSaveToSlot(idx) => Some((TripSlotUse::Save, idx)),
+            ShellAction::TripLoadFromSlot(idx) => Some((TripSlotUse::Load, idx)),
+            _ => None,
+        };
+        if let Some((kind, idx)) = slot_use
+            && confirmed != slot_use
+            && let Some(warning) = shell.trip_slot_warning(kind, idx)
+        {
+            shell.trip_confirm = slot_use;
+            shell.status_message = Some(warning);
+            shell.dirty = true;
+            continue;
+        }
         // Solo games used to start inside the room: mission scripts then never ran.
         if net.ws_connected
             && matches!(
@@ -1020,7 +1058,12 @@ fn shell_button_system(
         }
         match action {
             ShellAction::Nav(screen) => {
-                if screen == ShellScreen::Garage && shell.screen != ShellScreen::Garage {
+                let in_garage = matches!(
+                    shell.screen,
+                    ShellScreen::Garage | ShellScreen::Chassis | ShellScreen::Repaint
+                );
+                if screen == ShellScreen::Garage && (!in_garage || shell.garage_snapshot.is_none())
+                {
                     shell.garage_snapshot = Some(shell.garage.clone());
                 }
                 shell.screen = screen;
@@ -1105,14 +1148,8 @@ fn shell_button_system(
                 );
             }
             ShellAction::TripSaveToSlot(idx) => {
+                let cur_mission = shell.trip_place();
                 if let Some(slot) = shell.trip_save_slots.get_mut(idx) {
-                    let cur_mission = shell.last_trip_mission.clone().unwrap_or_else(|| {
-                        if shell.active_level.to_ascii_lowercase().starts_with('t') {
-                            shell.active_level.to_ascii_lowercase()
-                        } else {
-                            "t01".to_string()
-                        }
-                    });
                     *slot = Some(crate::shell::state::TripSaveSlot {
                         mission: cur_mission.clone(),
                         completed: shell.completed_missions.clone(),
@@ -2155,7 +2192,24 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::LostToggleMaster => {
+                // The lists below change length, and the choices are positions in them.
+                let before = shell.available_arenas(&catalog);
                 shell.lost_features = !shell.lost_features;
+                let arenas = shell.available_arenas(&catalog);
+                let moved = |idx: usize| {
+                    let id = &before.get(idx)?.0;
+                    arenas.iter().position(|(a, _)| a.eq_ignore_ascii_case(id))
+                };
+                shell.ia_arena_idx = moved(shell.ia_arena_idx).unwrap_or(0);
+                shell.host_arena_idx = moved(shell.host_arena_idx).unwrap_or(0);
+                let vehicles = shell.available_vehicles(&catalog);
+                match vehicles
+                    .iter()
+                    .position(|v| v.vdf.eq_ignore_ascii_case(&shell.garage.vehicle_vdf))
+                {
+                    Some(i) => shell.ia_vehicle_idx = i,
+                    None => shell.select_default_vehicle(&catalog),
+                }
                 if let Some(bank) = audio_bank.as_deref_mut() {
                     bank.lost_features_audio = shell.lost_features;
                 }
@@ -2598,7 +2652,7 @@ fn shell_button_system(
                 exit.write(AppExit::Success);
             }
         }
-        persist_shell_settings(
+        if let Err(err) = persist_shell_settings(
             shell,
             &catalog,
             &net,
@@ -2607,7 +2661,10 @@ fn shell_button_system(
             mirror.as_deref(),
             lens_flare.as_deref(),
             audio_bank.as_deref(),
-        );
+        ) {
+            shell.status_message = Some(err);
+            shell.dirty = true;
+        }
     }
 }
 
@@ -2622,7 +2679,21 @@ fn shell_net_and_art_poll_system(
     mut pending: ResMut<PendingSceneReload>,
     mut active_sim: Option<ResMut<ActiveSim>>,
     vfs: Res<ActiveVfs>,
+    mut catalog_retry: Local<(Option<f32>, u32)>,
 ) {
+    if let Some(wait) = catalog_retry.0.as_mut() {
+        *wait -= time.delta_secs();
+        if shell
+            .as_ref()
+            .is_some_and(|s| s.screen == ShellScreen::Garage)
+        {
+            *wait = wait.min(1.0);
+        }
+        if *wait <= 0.0 {
+            catalog_retry.0 = None;
+            net.fetch_remote_catalog();
+        }
+    }
     if art.poll_async_uploads(&mut images)
         && let Some(sh) = shell.as_deref_mut()
     {
@@ -2644,6 +2715,8 @@ fn shell_net_and_art_poll_system(
                 }
                 NetEvent::RoomCreated { room_id, name } => {
                     if let Some(sh) = shell.as_deref_mut() {
+                        // Your own room asks for its password like any other.
+                        sh.join_password = sh.host_password.trim().to_string();
                         let arenas = sh.available_arenas(&catalog);
                         let arena = arenas
                             .get(sh.host_arena_idx % arenas.len().max(1))
@@ -2678,6 +2751,12 @@ fn shell_net_and_art_poll_system(
                     }
                 }
                 NetEvent::CatalogError(err) => {
+                    // Both lists can fail at once; one retry asks for both again.
+                    if catalog_retry.0.is_none() {
+                        catalog_retry.1 += 1;
+                        catalog_retry.0 = Some((3.0 * catalog_retry.1 as f32).min(30.0));
+                    }
+                    let err = format!("{err}. Trying again...");
                     net.last_error = Some(err.clone());
                     if let Some(sh) = shell.as_deref_mut() {
                         sh.status_message = Some(err);
@@ -2824,6 +2903,9 @@ fn shell_net_and_art_poll_system(
     {
         let next = next_campaign_mission(&sh.active_level);
         if succeeded {
+            if let Some(saved) = ShellPersistedSettings::changed_elsewhere() {
+                sh.adopt_progress(saved);
+            }
             let code = sh.active_level.to_ascii_lowercase();
             if !sh
                 .completed_missions
@@ -2834,10 +2916,11 @@ fn shell_net_and_art_poll_system(
             }
             sh.last_trip_mission =
                 trip_place_after(sh.last_trip_mission.as_deref(), &sh.active_level);
-            if let Some(mut saved) = ShellPersistedSettings::load(sh.game_dir.as_ref()) {
-                saved.completed_missions = sh.completed_missions.clone();
-                saved.last_trip_mission = sh.last_trip_mission.clone();
-                saved.save(sh.game_dir.as_ref());
+            let mut saved = ShellPersistedSettings::load(sh.game_dir.as_ref()).unwrap_or_default();
+            saved.completed_missions = sh.completed_missions.clone();
+            saved.last_trip_mission = sh.last_trip_mission.clone();
+            if let Err(err) = saved.save(sh.game_dir.as_ref()) {
+                sh.status_message = Some(err);
             }
         }
         sh.match_result = Some(MatchResultSummary::Mission {
@@ -3713,6 +3796,16 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
         .into_iter()
         .flatten()
     {
+        if let (Some(vid), Some(lap)) = (
+            s.get("vid").and_then(|x| x.as_u64()),
+            s.get("last_lap_secs").and_then(|x| x.as_f64()),
+        ) {
+            let id = session.from_wire_vid(vid as u32);
+            let rows = &mut session.mode_runtime.scores;
+            if let Some(row) = rows.iter_mut().find(|r| r.vehicle_id == id) {
+                row.last_lap_secs = lap as f32;
+            }
+        }
         let get = |key| s.get(key).and_then(|x| x.as_i64());
         if let (Some(vid), Some(kills), Some(saves)) = (
             s.get("vid").and_then(|x| x.as_u64()),

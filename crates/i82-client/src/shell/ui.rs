@@ -2024,7 +2024,10 @@ fn render_instant_action_screen(
         &if shell.ia_condition_limit == 0 {
             "Unlimited".into()
         } else {
-            format!("{}", shell.ia_condition_limit)
+            score_limit_label(
+                ALL_GAME_MODES[shell.ia_mode_idx % ALL_GAME_MODES.len()],
+                shell.ia_condition_limit,
+            )
         },
         DropdownId::IaCondition,
         shell.open_dropdown == Some(DropdownId::IaCondition),
@@ -3142,7 +3145,10 @@ fn render_host_mp_screen(
     let cond_lbl = if shell.host_condition_limit == 0 {
         "Unlimited".to_string()
     } else {
-        format!("{} Pts/Laps", shell.host_condition_limit)
+        score_limit_label(
+            ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()],
+            shell.host_condition_limit,
+        )
     };
     spawn_dropdown_row(
         commands,
@@ -6813,7 +6819,7 @@ fn render_dropdown_overlay(
             };
             (
                 "SELECT AI BOT COUNT".to_string(),
-                (0..=8)
+                (0..=7)
                     .map(|n| {
                         if n == 0 {
                             "0 Bots (Solo)".to_string()
@@ -6875,7 +6881,10 @@ fn render_dropdown_overlay(
                         if s == 0 {
                             "Unlimited".into()
                         } else {
-                            format!("{s} Points / Laps")
+                            score_limit_label(
+                                ALL_GAME_MODES[shell.ia_mode_idx % ALL_GAME_MODES.len()],
+                                s,
+                            )
                         }
                     })
                     .collect(),
@@ -6965,7 +6974,10 @@ fn render_dropdown_overlay(
                         if s == 0 {
                             "Unlimited".into()
                         } else {
-                            format!("{s} Points / Laps")
+                            score_limit_label(
+                                ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()],
+                                s,
+                            )
                         }
                     })
                     .collect(),
@@ -7372,4 +7384,24 @@ fn spawn_text_field(
         },
         TextColor(if focused { C_MINT } else { C_PHOSPHOR }),
     ));
+}
+
+/// A limit in what the mode counts. Scored multiplies it by 800, as the original does.
+fn score_limit_label(mode: GameMode, limit: u32) -> String {
+    let (one, many) = match mode {
+        GameMode::Scored => return format!("${},000", limit * 800 / 1000),
+        GameMode::KillFest => ("kill", "kills"),
+        GameMode::HotPotato => ("win", "wins"),
+        GameMode::CaptureTheTrout => ("catch", "catches"),
+        GameMode::Race => ("lap", "laps"),
+    };
+    format!("{limit} {}", if limit == 1 { one } else { many })
+}
+
+#[cfg(test)]
+#[test]
+fn wave247_score_limits_say_what_they_count() {
+    assert_eq!(score_limit_label(GameMode::Scored, 10), "$8,000");
+    assert_eq!(score_limit_label(GameMode::KillFest, 1), "1 kill");
+    assert_eq!(score_limit_label(GameMode::Race, 5), "5 laps");
 }

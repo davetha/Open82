@@ -98,6 +98,7 @@ const webAudio = {
   buffers: new Map(),
   loading: new Map(),
   missing: new Set(),
+  retryAt: new Map(),
   localFiles: new Map(),
   localFolderMounted: false,
   noticeDismissed: false,
@@ -173,6 +174,7 @@ function onLocalFilesMounted(sawZfs) {
   webAudio.localFolderMounted = true;
   webAudio.noticeDismissed = false;
   webAudio.missing.clear();
+  webAudio.retryAt.clear();
   hideAudioNotice();
   if (webAudio.musicEl && !webAudio.musicIsLocal) {
     webAudio.musicEl.pause();
@@ -235,14 +237,19 @@ window.addEventListener("keydown", (e) => {
 async function loadWavBuffer(rawKey) {
   const key = (rawKey || "").trim().toLowerCase();
   if (!key || webAudio.missing.has(key)) return null;
+  if (performance.now() < (webAudio.retryAt.get(key)?.at ?? 0)) return null;
   if (webAudio.buffers.has(key)) return webAudio.buffers.get(key);
   if (webAudio.loading.has(key)) return webAudio.loading.get(key);
   const p = (async () => {
+    let downloaded = false;
     try {
       let raw = await readLocalAudioBytes(key);
       if (!raw) {
         let resp = await fetch(`/assets/file/${encodeURIComponent(key)}`);
         if (!resp.ok) resp = await fetch(`/assets/vo/${encodeURIComponent(key)}`);
+        if (!resp.ok && (resp.status >= 500 || resp.status === 429)) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
         if (!resp.ok) {
           webAudio.missing.add(key);
           console.warn(`[open82 audio] Missing audio asset ${key} (HTTP ${resp.status})`);
@@ -257,6 +264,7 @@ async function loadWavBuffer(rawKey) {
         }
         raw = new Uint8Array(await resp.arrayBuffer());
       }
+      downloaded = true;
       const pcm = decodeImaAdpcmWavToPcm16(raw);
       const copy = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
       const buf = await webAudio.ctx.decodeAudioData(copy);
@@ -264,7 +272,10 @@ async function loadWavBuffer(rawKey) {
       hideAudioNotice();
       return buf;
     } catch (err) {
-      webAudio.missing.add(key);
+      // A dropped connection or a restarting server is worth another try; a broken file is not.
+      const tries = (webAudio.retryAt.get(key)?.tries ?? 0) + 1;
+      if (downloaded || tries > 8) webAudio.missing.add(key);
+      else webAudio.retryAt.set(key, { tries, at: performance.now() + 3000 * tries });
       console.warn(`[open82 audio] Failed to load audio ${key}:`, err);
       if (webAudio.buffers.size === 0) {
         showAudioNotice(
@@ -1266,7 +1277,25 @@ window.addEventListener("keydown", (e) => {
     renderDebugOverlay();
   }
 });
+// The game cannot go on. Says so over the loading picture, with a way out.
+function showFatal(text) {
+  if (bootStatus.classList.contains("is-error")) return;
+  bootStatus.classList.add("is-error");
+  const reload = document.createElement("button");
+  reload.textContent = "Reload the page";
+  reload.style.cssText = "display: block; margin: 8px auto 0; padding: 6px 14px; font: inherit; cursor: pointer;";
+  reload.addEventListener("click", () => location.reload());
+  bootStatus.replaceChildren(text, reload);
+  splash.classList.remove("is-hidden");
+}
+canvas.addEventListener("webglcontextlost", () => {
+  showFatal("The browser took the graphics card away from the game. Progress up to your last finished mission is kept.");
+});
 window.addEventListener("error", (e) => {
+  // The engine leaves the page's event loop with ordinary exceptions; only a wasm trap is a crash.
+  if (e?.error instanceof WebAssembly.RuntimeError) {
+    showFatal(`The game crashed (${e.error.message}). Progress up to your last finished mission is kept.`);
+  }
   debugState.jsErrors.push(e?.message || String(e));
   renderDebugOverlay();
 });
@@ -1297,6 +1326,7 @@ if (typeof window.fetch === "function") {
 const bootBar = document.getElementById("boot-bar");
 let bootFrac = 0.06;
 function bootProgress(frac, text) {
+  if (bootStatus.classList.contains("is-error")) return;
   bootFrac = Math.max(bootFrac, Math.min(frac, 1));
   bootBar.style.width = `${bootFrac * 100}%`;
   bootStatus.textContent = text;
@@ -1353,7 +1383,7 @@ function hideSplashWhenReady() {
     if (stalled) console.warn(`[open82] Loading stalled at ${key} files; showing the game anyway`);
     if (stalled || idle >= 5 || (info && !info.menu_open)) {
       clearInterval(timer);
-      splash.classList.add("is-hidden");
+      if (!bootStatus.classList.contains("is-error")) splash.classList.add("is-hidden");
     }
   }, 100);
 }
@@ -1361,6 +1391,12 @@ function hideSplashWhenReady() {
 async function main() {
   try {
     probeWebGl2();
+    if (debugState.webgl === "NO WEBGL2 CONTEXT") {
+      showFatal(
+        "This browser cannot draw the game: it needs WebGL 2. Turn on hardware acceleration in the browser settings, or use a recent Chrome, Edge, Firefox or Safari.",
+      );
+      return;
+    }
     if (debugState.enabled) startDebugWatchdog();
     dbgLog("boot");
     bindMobileControls();
@@ -1395,8 +1431,7 @@ async function main() {
     debugState.jsErrors.push(err?.message || String(err));
     debugState.enabled = true;
     renderDebugOverlay();
-    bootStatus.classList.add("is-error");
-    bootStatus.textContent = `Boot error: ${err?.message || err}`;
+    showFatal(`The game could not start: ${err?.message || err}`);
     console.error(err);
   }
 }
