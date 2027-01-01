@@ -2364,6 +2364,19 @@ fn shell_button_system(
                     }
                 }
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                if shell.has_launched_game
+                    && net.ws_connected
+                    && let Some(sim) = active_sim.as_deref_mut()
+                    && sim.session.mode_runtime.match_time > 15.0
+                    && !sim.session.mode_runtime.match_over
+                {
+                    sim.next_build = Some(vdf_text);
+                    sim.session
+                        .push_helper("You get your new car at your next respawn.".to_string());
+                    shell.open = false;
+                    shell.dirty = true;
+                    continue;
+                }
                 if shell.has_launched_game && active_sim.is_some() {
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -3393,6 +3406,7 @@ fn shell_net_and_art_poll_system(
                 "turret_yaw": turret_yaw,
                 "ang_vel": [player.angular_velocity.x, player.angular_velocity.y, player.angular_velocity.z],
                 "selected_weapon": sim.session.selected_weapon.min(255) as u8,
+                "seeking": sim.session.player_seeking(),
                 "bots": bots,
             });
             net.send_ws_json(pkt.to_string());
@@ -3866,6 +3880,7 @@ fn handle_ws_packet(
                             .and_then(|x| x.as_u64())
                             .map(|x| x as u8),
                     );
+                    sim.session.set_remote_seeking(pid, json_seeking(p));
                     if !net.is_host()
                         && let Some(bots) =
                             v.get("bots").or(p.get("bots")).and_then(|b| b.as_array())
@@ -4061,7 +4076,12 @@ fn apply_host_bots(
         let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, 0);
+        session.set_remote_seeking(bid, json_seeking(b));
     }
+}
+
+fn json_seeking(state: &serde_json::Value) -> Option<i82_sim::Seeking> {
+    serde_json::from_value(state.get("seeking")?.clone()).ok()
 }
 
 /// Takes over the host's scores, clock and match end.

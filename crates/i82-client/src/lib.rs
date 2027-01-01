@@ -622,6 +622,8 @@ pub struct ActiveSim {
     /// Positional looping `.msa` `Object_Header` `Sticky_Sound` emitters (`(pos, wav, radius)`).
     pub sticky_sounds: Vec<(Vec3, String, f32)>,
     pub persisted_custom_vdf: Option<String>,
+    /// The car equipped during an online match, for the next respawn.
+    pub next_build: Option<String>,
     pub persisted_vehicle_vdf: Option<String>,
     pub persisted_time_limit_min: u32,
     pub persisted_condition_limit: u32,
@@ -3530,6 +3532,7 @@ pub fn spawn_playable_arena(
             env_sound_timers: init_env_timers,
             sticky_sounds,
             persisted_custom_vdf: None,
+            next_build: None,
             persisted_vehicle_vdf: None,
             persisted_time_limit_min: 0,
             persisted_condition_limit: 0,
@@ -4198,6 +4201,38 @@ pub(crate) fn compute_player_tire_loop_mix(
         }
     }
     mix
+}
+
+/// A car equipped during an online match arrives with the next respawn. Swapping it on the spot
+/// would be a free repair.
+pub fn hand_over_next_build_system(
+    active_sim: Option<ResMut<ActiveSim>>,
+    #[cfg(not(target_arch = "wasm32"))] vfs: Res<ActiveVfs>,
+    mut was_waiting: Local<bool>,
+) {
+    let Some(mut sim) = active_sim else {
+        return;
+    };
+    let waiting = sim.session.awaiting_respawn();
+    let back = std::mem::replace(&mut *was_waiting, waiting) && !waiting;
+    if !back {
+        return;
+    }
+    let Some(text) = sim.next_build.take() else {
+        return;
+    };
+    #[cfg(target_arch = "wasm32")]
+    wasm_apply_custom_vdf(&text);
+    #[cfg(not(target_arch = "wasm32"))]
+    if sim
+        .session
+        .set_player_custom_vdf(&text, vfs.provider.as_ref())
+    {
+        sim.persisted_custom_vdf = Some(text);
+    } else {
+        sim.session
+            .push_helper("Your new car could not be loaded.".to_string());
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -11989,7 +12024,9 @@ pub fn process_pending_reload(
                 s.persisted_potato_timer_sec,
                 s.persisted_ai_skill,
                 s.persisted_solo_bot_count,
-                s.persisted_custom_vdf.clone(),
+                s.next_build
+                    .clone()
+                    .or_else(|| s.persisted_custom_vdf.clone()),
                 s.persisted_vehicle_vdf.clone(),
             )
         })
@@ -13161,6 +13198,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             Update,
             (
                 scene::mission_voice_system.after(step_simulation_system),
+                hand_over_next_build_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system
                     .after(camera_controller_system)
@@ -16847,6 +16885,7 @@ mod wasm_entry {
             Update,
             (
                 scene::mission_voice_system.after(step_simulation_system),
+                hand_over_next_build_system.after(step_simulation_system),
                 sync_world_name_labels_system.after(camera_controller_system),
                 sync_lens_flare_overlay_system
                     .after(camera_controller_system)

@@ -82,6 +82,8 @@ pub struct BotPose {
     pub steer: f32,
     pub flags: u8,
     pub wheel_blown: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeking: Option<(u32, u8)>,
 }
 
 impl BotPose {
@@ -132,6 +134,9 @@ pub struct ExtendedPeerState {
     pub ang_vel: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_weapon: Option<u8>,
+    /// Whom this player's missile seeker is locking onto, and the lamp it lights there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeking: Option<(u32, u8)>,
 }
 
 impl ExtendedPeerState {
@@ -4527,6 +4532,7 @@ Vehicle_Data {
                 steer: 0.0,
                 flags: 0,
                 wheel_blown: 0,
+                seeking: None,
             });
         }
         guest.send(&packet).await;
@@ -5637,6 +5643,7 @@ Vehicle_Data {
                     steer: 0.0,
                     flags: 0,
                     wheel_blown: 0,
+                    seeking: None,
                 });
             }
         }

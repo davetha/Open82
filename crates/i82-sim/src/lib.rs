@@ -430,6 +430,20 @@ pub struct MpBotPose<'a> {
     pub steer: f32,
     pub flags: u8,
     pub wheel_blown: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seeking: Option<Seeking>,
+}
+
+/// Whom a missile seeker is locking onto, and its lamp: 0 for radar, 1 for heat.
+pub type Seeking = (u32, u8);
+
+fn seeking(target: Option<u32>, seeker: Option<WeaponClass>, progress: f32) -> Option<Seeking> {
+    let lamp = match seeker? {
+        WeaponClass::RadarMissile => 0,
+        WeaponClass::IrMissile => 1,
+        _ => return None,
+    };
+    target.filter(|_| progress > 0.).map(|id| (id, lamp))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -472,6 +486,7 @@ pub struct SimSession {
     pub remote_smoothing_enabled: bool,
     remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
+    remote_seeking: std::collections::HashMap<u32, Seeking>,
     pub remote_pedestrians: Vec<RemotePedestrian>,
     pub bots_enabled: bool,
     pub ai_skill: AiSkill,
@@ -1246,6 +1261,7 @@ impl SimSession {
             remote_smoothing_enabled: false,
             remote_pose_targets: Default::default(),
             remote_ped_targets: Default::default(),
+            remote_seeking: Default::default(),
             remote_pedestrians: Vec::new(),
             bots_enabled,
             ai_skill: AiSkill::Medium,
@@ -2024,9 +2040,28 @@ impl SimSession {
                         .iter()
                         .enumerate()
                         .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
+                    seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
                 })
             })
             .collect()
+    }
+
+    /// The other player this player's missile seeker is locking onto.
+    pub fn player_seeking(&self) -> Option<Seeking> {
+        let lock = &self.target_lock;
+        let target = lock
+            .targeted_vehicle_id
+            .filter(|id| self.remote_vehicle_ids.contains(id));
+        seeking(target, self.lock_seeker, lock.lock_progress)
+    }
+
+    /// The warning lamp lights before a missile is fired (0x1014184a), so others say whom they
+    /// are locking onto.
+    pub fn set_remote_seeking(&mut self, vehicle_id: u32, seeking: Option<Seeking>) {
+        match seeking {
+            Some(s) => self.remote_seeking.insert(vehicle_id, s),
+            None => self.remote_seeking.remove(&vehicle_id),
+        };
     }
 
     pub fn strip_solo_bots(&mut self) {
@@ -2375,7 +2410,13 @@ impl SimSession {
         let viewer = self
             .player_vehicle_index()
             .or((!self.vehicles.is_empty()).then_some(0))
-            .map(|i| (self.vehicles[i].id, self.vehicles[i].team));
+            .map(|i| {
+                let car = &self.vehicles[i];
+                // Out of the car, the car no longer carries the player's team.
+                let foot = self.player_control == ControlMode::OnFoot;
+                let team = self.pedestrian.driver_team.filter(|_| foot);
+                (car.id, team.unwrap_or(car.team))
+            });
         self.mode_runtime.status_banner =
             self.mode_runtime
                 .result_line(&end, viewer, self.simtext.as_ref());
@@ -4892,6 +4933,14 @@ impl SimSession {
         }
 
         let mut warnings = [0; 2];
+        for (by, &(target, lamp)) in &self.remote_seeking {
+            if Some(target) == self.local_peer_id
+                && let Some(level) = warnings.get_mut(usize::from(lamp))
+                && self.vehicles.iter().any(|v| v.id == *by && v.is_active())
+            {
+                *level = 1;
+            }
+        }
         // 0x10026862 walks weapons at +0x20 only. The five specials
         // at +0x58 are activated separately by input or replicated state.
         // Do not synthesize special key presses from AI driving or alarms.
@@ -8438,6 +8487,18 @@ mod tests {
             (client.vehicles[0].armor - armor_before).abs() < 1.0,
             "cosmetic replayed projectile must not double-damage victim"
         );
+
+        // Another player's seeker lights the warning lamp before the missile is fired.
+        for (seeking, lamps) in [
+            (Some((102, 1)), [0, 1]),
+            (Some((103, 1)), [0, 0]),
+            (Some((102, 0)), [1, 0]),
+            (None, [0, 0]),
+        ] {
+            client.set_remote_seeking(101, seeking);
+            client.step(FIXED_DT, &PlayerCommand::default());
+            assert_eq!(client.vehicles[0].threats.warnings, lamps, "{seeking:?}");
+        }
 
         // MP-4: Remote 0-damage Paint/Karpoon damage packet still applies status effects
         client.apply_remote_damage(101, 0.0, Some("dropper_paint"));
