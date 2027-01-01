@@ -1189,6 +1189,9 @@ fn shell_button_system(
         }
         match action {
             ShellAction::Nav(screen) => {
+                if !matches!(screen, ShellScreen::Garage) {
+                    shell.changing_setup = false;
+                }
                 let in_garage = matches!(
                     shell.screen,
                     ShellScreen::Garage | ShellScreen::Chassis | ShellScreen::Repaint
@@ -1808,6 +1811,32 @@ fn shell_button_system(
                 shell.host_auto_respawn = !shell.host_auto_respawn;
                 shell.dirty = true;
             }
+            ShellAction::MpChangeSetup => {
+                let (arena, mode) = net.chosen_match();
+                let arenas = shell.available_arenas(&catalog);
+                let place = arenas.iter().position(|a| a.0.eq_ignore_ascii_case(&arena));
+                shell.host_arena_idx = place.unwrap_or(0);
+                let mode = GameMode::from_str_lossy(&mode);
+                let place = ONLINE_GAME_MODES.iter().position(|m| *m == mode);
+                shell.host_mode_idx = place.unwrap_or(0);
+                shell.host_max_players = net.room_max_players;
+                shell.host_ai_bots = net.room_ai_bots;
+                shell.host_ai_skill = net.room_ai_difficulty;
+                shell.host_time_limit_min = net.room_time_limit_min;
+                shell.host_condition_limit = net.room_condition_limit;
+                shell.host_potato_timer_sec = net.room_potato_timer_sec;
+                let class = &net.room_max_weight_class;
+                let place = WEIGHT_CLASS_LIMITS.iter().position(|w| w.0 == class);
+                shell.host_max_weight_idx = place.unwrap_or(0);
+                shell.host_max_value = net.room_max_value;
+                shell.host_restrict_flags = net.room_host_flags.clone();
+                shell.host_sync_launch = net.sync_launch;
+                shell.host_team_count = net.room_team_count;
+                shell.host_auto_respawn = net.room_auto_respawn;
+                shell.changing_setup = true;
+                shell.screen = ShellScreen::HostMp;
+                shell.dirty = true;
+            }
             ShellAction::HostCreateAndJoin => {
                 let arenas = shell.available_arenas(&catalog);
                 let arena = arenas
@@ -1820,6 +1849,34 @@ fn shell_button_system(
                 // These buttons are only shown with Lost Features on.
                 let mut rules = shell.host_restrict_flags.clone();
                 rules.retain(|f| !is_lost_rule(f) || shell.lost_features);
+                if shell.changing_setup {
+                    net.next_match = None;
+                    net.send_ws_json(
+                        serde_json::json!({
+                            "type": "set_match",
+                            "arena": arena,
+                            "mode": mode,
+                            "ai_bots": shell.host_ai_bots,
+                            "ai_difficulty": shell.host_ai_skill,
+                            "team_count": shell.host_team_count,
+                            "sync_launch": shell.host_sync_launch,
+                            "setup": {
+                                "max_players": shell.host_max_players,
+                                "time_limit_min": shell.host_time_limit_min,
+                                "condition_limit": shell.host_condition_limit,
+                                "potato_timer_sec": shell.host_potato_timer_sec,
+                                "max_value": shell.host_max_value,
+                                "max_weight_class": max_weight_class,
+                                "host_flags": rules,
+                                "auto_respawn": shell.host_auto_respawn,
+                            },
+                        })
+                        .to_string(),
+                    );
+                    shell.screen = ShellScreen::Multiplayer;
+                    shell.dirty = true;
+                    continue;
+                }
                 let body = serde_json::json!({
                     "name": shell.host_room_name,
                     "description": shell.host_room_desc,
@@ -3473,6 +3530,9 @@ fn handle_ws_packet(
     vfs: &dyn i82_vfs::VfsProvider,
 ) {
     let ty = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+    let loading = pending.next_level.is_some()
+        || shell.as_ref().is_some_and(|sh| sh.loading_level.is_some())
+        || active_sim.as_ref().is_none_or(|sim| sim.fresh);
     match ty {
         "welcome" => {
             let token = v.get("mod_token").and_then(|t| t.as_str());
@@ -3506,29 +3566,7 @@ fn handle_ws_packet(
             let team = v.get("team").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
             let ai_bots = v.get("ai_bots").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
             let ai_difficulty = v.get("ai_difficulty").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
-            let time_limit_min = v
-                .get("time_limit_min")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(10) as u32;
-            let condition_limit = v
-                .get("condition_limit")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0) as u32;
-            let potato_timer_sec = v
-                .get("potato_timer_sec")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(45) as u32;
             let team_count = v.get("team_count").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-            let auto_respawn = v
-                .get("auto_respawn")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            let max_value = v.get("max_value").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let max_weight_class = v
-                .get("max_weight_class")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
             let restrict_flags: Vec<String> = v
                 .get("restrict_flags")
                 .and_then(|a| a.as_array())
@@ -3556,14 +3594,9 @@ fn handle_ws_packet(
             net.current_mode = mode_str.clone();
             net.room_ai_bots = ai_bots;
             net.room_ai_difficulty = ai_difficulty;
-            net.room_time_limit_min = time_limit_min;
-            net.room_condition_limit = condition_limit;
-            net.room_potato_timer_sec = potato_timer_sec;
             net.room_team_count = team_count;
-            net.room_auto_respawn = auto_respawn;
-            net.room_max_value = max_value;
-            net.room_max_weight_class = max_weight_class;
             net.room_restrict_flags = restrict_flags;
+            net.take_setup(v);
             net.sync_launch = sync_launch;
             net.local_team = team;
             net.peers.clear();
@@ -3591,21 +3624,7 @@ fn handle_ws_packet(
             net.pending_hazards.clear();
             if let Some(arr) = v.get("active_hazards").and_then(|a| a.as_array()) {
                 for h in arr {
-                    let owner = h.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                    let kind = match h.get("kind").and_then(|s| s.as_str()).unwrap_or("oil") {
-                        "fire" => i82_sim::weapons::HazardKind::FirePatch,
-                        "mine" => i82_sim::weapons::HazardKind::ProximityMine,
-                        _ => i82_sim::weapons::HazardKind::OilSlick,
-                    };
-                    let pos = json_vec3(h.get("pos"));
-                    let radius = h.get("radius").and_then(|x| x.as_f64()).unwrap_or(3.0) as f32;
-                    let damage = h.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                    let life = h
-                        .get("remaining_life_sec")
-                        .and_then(|x| x.as_f64())
-                        .map(|x| x as f32);
-                    net.pending_hazards
-                        .push((owner, kind, pos, radius, damage, life));
+                    net.keep_hazard(h, json_f32(h, "remaining_life_sec"));
                 }
             }
             let player_name = shell.as_deref().map(|sh| sh.player_name.clone());
@@ -3615,7 +3634,9 @@ fn handle_ws_packet(
                     state::level_title(&arena),
                     ui::mode_name(&mode_str)
                 ));
-                if !sync_launch {
+                // Back in a synchronized match that is still running.
+                let launched = v.get("launched").and_then(|b| b.as_bool()) == Some(true);
+                if !sync_launch || launched {
                     let mode = GameMode::from_str_lossy(&mode_str);
                     let (car_vdf, vdf_text) = sh.current_loadout(catalog);
                     queue_arena_launch(
@@ -3811,6 +3832,10 @@ fn handle_ws_packet(
                     .filter_map(|f| f.as_str().map(str::to_string))
                     .collect();
             }
+            let changed = v.get("setup").is_some_and(|setup| net.take_setup(setup));
+            if changed && !net.is_host() {
+                net.announce(active_sim, "Attention! Host changed game setup".into());
+            }
             // Those belong to the game that was running when we joined.
             if ty != "match_changed" || arena != net.current_arena {
                 net.pending_broken_props.clear();
@@ -3985,7 +4010,10 @@ fn handle_ws_packet(
             }
         }
         "peer_dropped_hazard" => {
-            if let Some(sim) = active_sim {
+            if loading {
+                // The level that is still loading gets them when it starts.
+                net.keep_hazard(v, json_f32(v, "life"));
+            } else if let Some(sim) = active_sim {
                 let pid = v.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 if Some(pid) != net.local_peer_id && !sim.session.is_host_bot(pid) {
                     let kind = match v.get("kind").and_then(|s| s.as_str()).unwrap_or("oil") {
@@ -4019,8 +4047,10 @@ fn handle_ws_packet(
             }
         }
         "prop_broken" => {
-            if let Some(sim) = active_sim {
-                let prop_id = v.get("prop_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let prop_id = v.get("prop_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            if loading {
+                net.pending_broken_props.push(prop_id);
+            } else if let Some(sim) = active_sim {
                 let vel = json_vec3(v.get("velocity"));
                 sim.session.apply_remote_prop_broken(prop_id, vel);
             }
@@ -4364,6 +4394,15 @@ fn mount_i82_dir_into_overlay(
         }
     }
     count
+}
+
+/// For the waiting room, where a free-for-all has team 0.
+pub(crate) fn room_team_name(team: i32) -> &'static str {
+    if team == 0 {
+        "no team"
+    } else {
+        team_color_name(team)
+    }
 }
 
 pub(crate) fn team_color_name(team: i32) -> &'static str {

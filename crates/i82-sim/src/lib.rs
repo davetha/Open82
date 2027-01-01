@@ -5258,6 +5258,18 @@ impl SimSession {
                     ..veh.last_input
                 };
             }
+            if self.mission_runtime.is_none()
+                && Some(veh.id) != p_vid
+                && drives_bot(veh.id)
+                && veh.occupied
+                && veh.is_active()
+                && veh.grounded
+                && veh.spec.locomotion == ChassisLocomotion::Wheeled
+                && !freeze
+                && !finished
+            {
+                ai::leave_hang(veh, input, dt);
+            }
             veh.last_input = *input;
         }
 
@@ -5556,7 +5568,7 @@ impl SimSession {
                     veh.bot_stuck_timer = 0.;
                     veh.bot_path.clear();
                     veh.bot_path_timer = 0.;
-                } else {
+                } else if veh.bot_tactic.is_none() {
                     ai::update_recovery(veh, bot_inputs[vi], ev.wall_impact_speed, dt);
                 }
             }

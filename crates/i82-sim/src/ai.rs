@@ -1063,10 +1063,58 @@ pub(crate) fn path_aim(bot: &VehicleState, mut remaining: f32) -> Option<Vec3> {
     bot.bot_path.last().copied()
 }
 
+/// Watches whether a driver gets anywhere.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Hang {
+    at: Vec3,
+    /// Seconds spent on the pedal at this spot.
+    pushed: f32,
+    escape: f32,
+    whole: f32,
+    tries: u32,
+}
+
+/// The original's drivers stay in some corners for minutes: pushing up a slope, against a rock,
+/// or circling a waypoint inside their own turn. Ours then back out, each time another way.
+pub(super) fn leave_hang(bot: &mut VehicleState, input: &mut VehicleInput, dt: f32) {
+    let hang = &mut bot.bot_hang;
+    if hang.escape > 0. {
+        hang.escape -= dt;
+        if hang.escape <= 0. {
+            bot.bot_path.clear();
+            bot.bot_path_timer = 0.;
+        }
+    } else {
+        if bot.position.distance_squared(hang.at) > 36. {
+            (hang.at, hang.pushed) = (bot.position, 0.);
+            // It is free for good once it has come some way without a new escape.
+            hang.tries = hang.tries.saturating_sub(1);
+        }
+        if (input.throttle - input.brake).abs() > 0.2 {
+            hang.pushed += dt;
+        }
+        if hang.pushed < 5. {
+            return;
+        }
+        hang.pushed = 0.;
+        hang.tries += 2;
+        hang.escape = (2. + 0.5 * hang.tries as f32).min(5.);
+        hang.whole = hang.escape;
+    }
+    // A three-point turn; the next tries go on turning the same way.
+    let back = hang.escape > hang.whole * 0.45;
+    let side = if (hang.tries / 8 + bot.id).is_multiple_of(2) {
+        1.
+    } else {
+        -1.
+    };
+    (input.throttle, input.brake) = if back { (0., 1.) } else { (1., 0.) };
+    input.steer = if back { side } else { -side };
+    input.steer_is_analog = true;
+    input.handbrake = false;
+}
+
 pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impact: f32, dt: f32) {
-    // A driver in a fight may stand pushing for a moment; on a slope too steep for the car
-    // nothing else ever got it out.
-    let patience = if bot.bot_tactic.is_some() { 4. } else { 1.1 };
     if bot.bot_reverse_timer > 0.0 {
         bot.bot_reverse_timer = (bot.bot_reverse_timer - dt).max(0.0);
         bot.bot_stuck_timer = 0.0;
@@ -1079,7 +1127,7 @@ pub(super) fn update_recovery(bot: &mut VehicleState, input: VehicleInput, impac
         if impact > 2.0 || input.steer.abs() > 0.7 {
             bot.bot_stuck_timer += dt;
         }
-        if bot.bot_stuck_timer > patience {
+        if bot.bot_stuck_timer > 1.1 {
             bot.bot_reverse_timer = 1.35;
             bot.bot_stuck_timer = 0.0;
             bot.bot_path.clear();

@@ -680,6 +680,8 @@ pub struct ShellState {
     pub ia_weather: usize,
     pub ia_custom_roster: Vec<CustomBotConfig>,
     pub ia_use_custom_roster: bool,
+    /// The host's form is open for the running room, not for a new one.
+    pub changing_setup: bool,
     pub host_room_name: String,
     pub host_room_desc: String,
     pub host_password: String,
@@ -828,6 +830,7 @@ impl ShellState {
                 },
             ],
             ia_use_custom_roster: false,
+            changing_setup: false,
             host_room_name: "Open82 Arena".to_string(),
             host_room_desc: "Cross-play Desktop & Web room".to_string(),
             host_password: String::new(),

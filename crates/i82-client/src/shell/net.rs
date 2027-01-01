@@ -22,6 +22,8 @@ pub struct RoomSummaryDto {
     #[serde(default)]
     pub sync_launch: bool,
     #[serde(default)]
+    pub launched: bool,
+    #[serde(default)]
     pub persistent: bool,
     #[serde(default)]
     pub has_password: bool,
@@ -105,6 +107,9 @@ pub struct ShellNetClient {
     pub room_team_count: u8,
     pub room_auto_respawn: bool,
     pub room_restrict_flags: Vec<String>,
+    /// The host's own rules, without those of the arena.
+    pub room_host_flags: Vec<String>,
+    pub room_max_players: usize,
     pub room_max_value: u32,
     pub room_max_weight_class: String,
     pub sync_launch: bool,
@@ -169,6 +174,8 @@ impl ShellNetClient {
             room_team_count: 0,
             room_auto_respawn: false,
             room_restrict_flags: Vec::new(),
+            room_host_flags: Vec::new(),
+            room_max_players: 8,
             room_max_value: 0,
             room_max_weight_class: String::new(),
             sync_launch: false,
@@ -468,6 +475,67 @@ impl ShellNetClient {
             })
             .to_string(),
         );
+    }
+
+    /// Oil, fire or a mine for a level that is not running yet.
+    pub fn keep_hazard(&mut self, h: &serde_json::Value, life: Option<f32>) {
+        use i82_sim::weapons::HazardKind;
+        let number = |key: &str| h.get(key).and_then(|x| x.as_f64()).map(|n| n as f32);
+        let kind = match h.get("kind").and_then(|s| s.as_str()) {
+            Some("fire") => HazardKind::FirePatch,
+            Some("mine") => HazardKind::ProximityMine,
+            _ => HazardKind::OilSlick,
+        };
+        self.pending_hazards.push((
+            h.get("peer_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            kind,
+            super::json_vec3(h.get("pos")),
+            number("radius").unwrap_or(3.0),
+            number("damage").unwrap_or(0.0),
+            life,
+        ));
+    }
+
+    /// The setup part of a welcome or a changed match. True if it differs from before.
+    pub fn take_setup(&mut self, v: &serde_json::Value) -> bool {
+        let old = (
+            self.room_max_players,
+            self.room_time_limit_min,
+            self.room_condition_limit,
+            self.room_potato_timer_sec,
+            self.room_max_value,
+            self.room_max_weight_class.clone(),
+            self.room_host_flags.clone(),
+            self.room_auto_respawn,
+        );
+        let number = |key: &str| v.get(key).and_then(|x| x.as_u64()).map(|n| n as u32);
+        self.room_max_players = number("max_players").map_or(old.0, |n| n as usize);
+        self.room_time_limit_min = number("time_limit_min").unwrap_or(old.1);
+        self.room_condition_limit = number("condition_limit").unwrap_or(old.2);
+        self.room_potato_timer_sec = number("potato_timer_sec").unwrap_or(old.3);
+        self.room_max_value = number("max_value").unwrap_or(old.4);
+        if let Some(class) = v.get("max_weight_class").and_then(|s| s.as_str()) {
+            self.room_max_weight_class = class.to_string();
+        }
+        if let Some(flags) = v.get("host_flags").and_then(|a| a.as_array()) {
+            self.room_host_flags = flags
+                .iter()
+                .filter_map(|f| f.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(on) = v.get("auto_respawn").and_then(|b| b.as_bool()) {
+            self.room_auto_respawn = on;
+        }
+        old != (
+            self.room_max_players,
+            self.room_time_limit_min,
+            self.room_condition_limit,
+            self.room_potato_timer_sec,
+            self.room_max_value,
+            self.room_max_weight_class.clone(),
+            self.room_host_flags.clone(),
+            self.room_auto_respawn,
+        )
     }
 
     pub fn send_ws_json(&self, text: String) {

@@ -20,6 +20,7 @@ use crate::shell::state::{
     LOW_GRAVITY_FLAG, ONLINE_GAME_MODES, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen,
     ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
 };
+use crate::shell::{room_team_name, team_color_name};
 use crate::{ActiveVfs, RearViewMirrorEnabled};
 
 #[derive(Resource, Default)]
@@ -238,6 +239,8 @@ pub enum ShellAction {
     HostToggleSyncLaunch,
     HostToggleAutoRespawn,
     HostCreateAndJoin,
+    /// The host's form again, for the room that is open.
+    MpChangeSetup,
     GarageSelectSpace(usize),
     GarageSetPartFilter(u8),
     GarageSelectPart(usize),
@@ -1430,7 +1433,14 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
             ("BACK", ShellAction::Nav(ShellScreen::Multiplayer)),
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
-            ("CREATE ROOM", ShellAction::HostCreateAndJoin),
+            (
+                if shell.changing_setup {
+                    "APPLY SETUP"
+                } else {
+                    "CREATE ROOM"
+                },
+                ShellAction::HostCreateAndJoin,
+            ),
         ],
         ShellScreen::Garage => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
@@ -1697,6 +1707,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         ShellScreen::Training => "TRAINING  -  TAPE 1 & TAPE 2",
         ShellScreen::InstantAction => "INSTANT ACTION  -  ARENA & MODE SETUP",
         ShellScreen::Multiplayer => "MULTIPLAYER  -  V-NET ROOMS",
+        ShellScreen::HostMp if shell.changing_setup => "CHANGE SETUP",
         ShellScreen::HostMp => "HOST MULTIPLAYER GAME",
         ShellScreen::Garage => "VEHICLE CUSTOMIZATION",
         ShellScreen::Chassis => "PURCHASE CHASSIS SHOWROOM",
@@ -2769,7 +2780,12 @@ fn render_multiplayer_screen(
         let rules_str = if net.room_restrict_flags.is_empty() {
             "Open".to_string()
         } else {
-            net.room_restrict_flags.join(", ")
+            let name = |flag: &String| {
+                let known = RETAIL_RESTRICT_FLAGS.iter().find(|f| f.0 == flag);
+                known.map_or(flag.replace('_', " "), |f| f.1.to_string())
+            };
+            let names: Vec<String> = net.room_restrict_flags.iter().map(name).collect();
+            names.join(", ")
         };
         commands.spawn((
             ChildOf(left),
@@ -2841,7 +2857,7 @@ fn render_multiplayer_screen(
                 "{local_role}{} (YOU) | {} | {} | {}ms",
                 shell.player_name,
                 catalog.car_name(&shell.garage.vehicle_vdf),
-                crate::shell::team_color_name(net.local_team as i32),
+                room_team_name(net.local_team as i32),
                 net.last_rtt_ms
             )),
             TextFont {
@@ -2900,7 +2916,7 @@ fn render_multiplayer_screen(
                     "{role}{} | {} | {} | {}{}",
                     peer.name,
                     catalog.car_name_or_chassis(&peer.vehicle, peer.chassis.as_deref()),
-                    crate::shell::team_color_name(peer.team as i32),
+                    room_team_name(peer.team as i32),
                     if peer.ready { "READY" } else { "WAIT" },
                     // Others report theirs only once they drive.
                     if peer.ping_ms > 0 {
@@ -2984,15 +3000,24 @@ fn render_multiplayer_screen(
         spawn_small_btn(
             commands,
             btns,
-            &format!(
-                "Team {}",
-                crate::shell::team_color_name(net.local_team as i32)
-            ),
+            &if net.local_team == 0 {
+                "No Team".to_string()
+            } else {
+                format!("Team {}", team_color_name(net.local_team as i32))
+            },
             ShellAction::MpCycleTeam,
             C_AMBER,
             chrome,
         );
         if net.is_host() {
+            spawn_small_btn(
+                commands,
+                btns,
+                "Change Setup",
+                ShellAction::MpChangeSetup,
+                C_AMBER,
+                chrome,
+            );
             spawn_small_btn(
                 commands,
                 btns,
@@ -3119,7 +3144,11 @@ fn render_multiplayer_screen(
             let total_pages = net.rooms.len().div_ceil(per_page).max(1);
             let cur_page = shell.mp_room_page.min(total_pages - 1);
             for r in net.rooms.iter().skip(cur_page * per_page).take(per_page) {
-                let sync = if r.sync_launch { " [SYNC]" } else { "" };
+                let sync = match (r.launched, r.sync_launch) {
+                    (true, _) => " [STARTED]",
+                    (_, true) => " [SYNC]",
+                    _ => "",
+                };
                 let lock = if r.has_password { "[LOCK] " } else { "" };
                 let normal_bg = Color::srgba(0.045, 0.085, 0.13, 0.94);
                 let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
@@ -3327,51 +3356,54 @@ fn render_host_mp_screen(
             },
         ))
         .id();
-    let name_row = commands
-        .spawn((
-            ChildOf(form),
-            Node {
-                width: Val::Percent(100.0),
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(6.0),
-                ..default()
-            },
-        ))
-        .id();
-    spawn_text_field(
-        commands,
-        name_row,
-        "ROOM NAME",
-        &shell.host_room_name,
-        TextFieldId::HostRoomName,
-        shell.focused_field == Some(TextFieldId::HostRoomName),
-    );
-    spawn_text_field(
-        commands,
-        name_row,
-        "PASSWORD (OPT)",
-        &shell.host_password,
-        TextFieldId::HostPassword,
-        shell.focused_field == Some(TextFieldId::HostPassword),
-    );
-    let desc_row = commands
-        .spawn((
-            ChildOf(form),
-            Node {
-                width: Val::Percent(100.0),
-                flex_direction: FlexDirection::Row,
-                ..default()
-            },
-        ))
-        .id();
-    spawn_text_field(
-        commands,
-        desc_row,
-        "DESCRIPTION",
-        &shell.host_room_desc,
-        TextFieldId::HostRoomDesc,
-        shell.focused_field == Some(TextFieldId::HostRoomDesc),
-    );
+    // Name and password stay with the room.
+    if !shell.changing_setup {
+        let name_row = commands
+            .spawn((
+                ChildOf(form),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_text_field(
+            commands,
+            name_row,
+            "ROOM NAME",
+            &shell.host_room_name,
+            TextFieldId::HostRoomName,
+            shell.focused_field == Some(TextFieldId::HostRoomName),
+        );
+        spawn_text_field(
+            commands,
+            name_row,
+            "PASSWORD (OPT)",
+            &shell.host_password,
+            TextFieldId::HostPassword,
+            shell.focused_field == Some(TextFieldId::HostPassword),
+        );
+        let desc_row = commands
+            .spawn((
+                ChildOf(form),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    ..default()
+                },
+            ))
+            .id();
+        spawn_text_field(
+            commands,
+            desc_row,
+            "DESCRIPTION",
+            &shell.host_room_desc,
+            TextFieldId::HostRoomDesc,
+            shell.focused_field == Some(TextFieldId::HostRoomDesc),
+        );
+    }
     let cols = commands
         .spawn((
             ChildOf(form),
@@ -4862,6 +4894,10 @@ fn render_repaint_screen(
                 .is_none_or(|pixels| *seen.entry(pixels).or_insert(*paint) == *paint)
         })
         .collect();
+    let active = entries
+        .iter()
+        .position(|(paint, _)| *paint == active_paint)
+        .map_or(active_paint.to_string(), |i| format!("Paint {}", i + 1));
     commands.spawn((
         ChildOf(parent),
         BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
@@ -4886,7 +4922,7 @@ fn render_repaint_screen(
                 TextColor(C_AMBER),
             ),
             (
-                Text::new(format!("Active: {active_paint}")),
+                Text::new(format!("Active: {active}")),
                 TextFont {
                     font_size: FontSize::Px(11.5),
                     ..default()
@@ -5899,6 +5935,7 @@ fn render_mobile_shell(
         ShellScreen::Training => "TRAINING TAPES",
         ShellScreen::InstantAction => "INSTANT ACTION",
         ShellScreen::Multiplayer => "MULTIPLAYER V-NET",
+        ShellScreen::HostMp if shell.changing_setup => "CHANGE SETUP",
         ShellScreen::HostMp => "HOST GAME",
         ShellScreen::Garage => "CUSTOMIZE CAR",
         ShellScreen::Chassis => "PURCHASE CHASSIS",
@@ -7291,6 +7328,16 @@ fn render_match_result_screen(
                     "Rematch",
                     "PLAY AGAIN",
                     ShellAction::ResultRematch,
+                    chrome,
+                );
+            }
+            if *is_mp && net.ws_connected {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    "Waiting Room",
+                    "TEAMS & SETUP",
+                    ShellAction::Nav(ShellScreen::Multiplayer),
                     chrome,
                 );
             }

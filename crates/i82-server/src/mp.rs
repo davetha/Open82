@@ -525,6 +525,9 @@ pub enum ClientPacket {
         sync_launch: Option<bool>,
         #[serde(default)]
         custom_bots: Option<Vec<MpBotSpec>>,
+        /// "Change Setup": the rest of the host's form.
+        #[serde(default)]
+        setup: Option<MatchSetup>,
     },
     RestartMatch,
     Ping {
@@ -549,6 +552,20 @@ pub enum ClientPacket {
         #[serde(default)]
         target_name: Option<String>,
     },
+}
+
+/// What the host's form holds besides arena, mode, teams and bots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchSetup {
+    pub max_players: usize,
+    pub time_limit_min: u32,
+    pub condition_limit: u32,
+    pub potato_timer_sec: u32,
+    pub max_value: u32,
+    pub max_weight_class: String,
+    /// The host's own rules; the arena may add more.
+    pub host_flags: Vec<String>,
+    pub auto_respawn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -594,6 +611,11 @@ pub enum ServerPacket {
         auto_respawn: bool,
         #[serde(default)]
         sync_launch: bool,
+        /// A synchronized match is running: this player comes back to it.
+        #[serde(default)]
+        launched: bool,
+        #[serde(default)]
+        host_flags: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         custom_bots: Vec<MpBotSpec>,
         peers: Vec<PeerPose>,
@@ -732,6 +754,8 @@ pub enum ServerPacket {
         sync_launch: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         custom_bots: Vec<MpBotSpec>,
+        #[serde(default)]
+        setup: Option<MatchSetup>,
     },
     MatchRestarted {
         by_peer_id: u32,
@@ -796,6 +820,8 @@ pub struct RoomSummary {
     pub auto_respawn: bool,
     #[serde(default)]
     pub sync_launch: bool,
+    #[serde(default)]
+    pub launched: bool,
     pub persistent: bool,
     pub has_password: bool,
     pub mods: usize,
@@ -853,6 +879,8 @@ struct RoomState {
     restrict_flags: Vec<String>,
     auto_respawn: bool,
     sync_launch: bool,
+    /// A synchronized match is running, so nobody new gets in (1999 readme, line 455).
+    launched: bool,
     custom_bots: Vec<MpBotSpec>,
     persistent: bool,
     arena: String,
@@ -1645,6 +1673,7 @@ impl MpHub {
                     ),
                     auto_respawn: false,
                     sync_launch: false,
+                    launched: false,
                     custom_bots: Vec::new(),
                     persistent: true,
                     arena: arena.to_string(),
@@ -1750,6 +1779,7 @@ impl MpHub {
                 restrict_flags: r.restrict_flags.clone(),
                 auto_respawn: r.auto_respawn,
                 sync_launch: r.sync_launch,
+                launched: r.launched,
                 persistent: r.persistent,
                 has_password: !r.password.is_empty(),
                 mods: r.mods.len(),
@@ -1854,6 +1884,7 @@ impl MpHub {
             restrict_flags: restrict_flags.clone(),
             auto_respawn: req.auto_respawn,
             sync_launch: req.sync_launch,
+            launched: false,
             persistent: false,
             has_password: !password.is_empty(),
             mods: 0,
@@ -1878,6 +1909,7 @@ impl MpHub {
                 restrict_flags,
                 auto_respawn: req.auto_respawn,
                 sync_launch: req.sync_launch,
+                launched: false,
                 custom_bots,
                 persistent: false,
                 arena,
@@ -1930,6 +1962,7 @@ impl MpHub {
                 let _ = r.tx.send(RoomMessage::to_room(j));
             }
             if r.peers.is_empty() {
+                r.launched = false;
                 r.departed.clear();
                 r.host_peer_id = None;
                 r.latest_mode_sync = None;
@@ -2225,6 +2258,7 @@ impl MpHub {
                                         restrict_flags: merged_flags(&[], self.map_rules.get(&map_filename(&arena)).copied().unwrap_or_default()),
                                         auto_respawn: false,
                                         sync_launch: false,
+                                        launched: false,
                                         custom_bots: Vec::new(),
                                         persistent: false,
                                         arena: arena.clone(),
@@ -2246,6 +2280,12 @@ impl MpHub {
 
                                 if !r.password.is_empty() && r.password != supplied_pw {
                                     Err("You entered the wrong password. Please try again.".to_string())
+                                } else if r.launched
+                                    && !resume.as_ref().is_some_and(|t| {
+                                        r.departed.iter().any(|d| d.0 == *t)
+                                    })
+                                {
+                                    Err("This game has started without you. Please wait for it to end.".to_string())
                                 } else if r.peers.len() + usize::from(r.ai_bots) >= r.max_players {
                                     Err(format!(
                                         "This game is full ({}/{}). Please choose a different game to join.",
@@ -2371,6 +2411,8 @@ impl MpHub {
                                         restrict_flags: r.restrict_flags.clone(),
                                         auto_respawn: r.auto_respawn,
                                         sync_launch: r.sync_launch,
+                                        launched: r.launched,
+                                        host_flags: r.host_flags.clone(),
                                         custom_bots: r.custom_bots.clone(),
                                         peers: existing,
                                         bots: r.bot_poses.clone(),
@@ -2737,6 +2779,9 @@ impl MpHub {
                                         scores,
                                     })
                                 {
+                                    if match_over {
+                                        r.launched = false;
+                                    }
                                     r.latest_mode_sync = Some(j.clone());
                                     let _ = r.tx.send(RoomMessage::to_room(j));
                                 }
@@ -2750,6 +2795,7 @@ impl MpHub {
                             team_count,
                             sync_launch,
                             custom_bots,
+                            setup,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let rejected = {
@@ -2776,7 +2822,22 @@ impl MpHub {
                                                 r.bot_poses.clear();
                                             }
                                             r.latest_mode_sync = None;
+                                            r.launched = false;
                                             r.arena = arena.clone();
+                                            if let Some(setup) = setup {
+                                                r.max_players =
+                                                    setup.max_players.clamp(r.peers.len().max(2), 8);
+                                                r.time_limit_min = setup.time_limit_min.min(999);
+                                                r.condition_limit = setup.condition_limit.min(999);
+                                                r.potato_timer_sec =
+                                                    setup.potato_timer_sec.clamp(15, 300);
+                                                r.max_value = setup.max_value;
+                                                r.max_weight_class =
+                                                    normalize_weight_class(&setup.max_weight_class);
+                                                r.host_flags =
+                                                    normalize_restrict_flags(setup.host_flags);
+                                                r.auto_respawn = setup.auto_respawn;
+                                            }
                                             self.refresh_map_rules(r);
                                             r.mode = mode.clone();
                                             r.team_count = next_team_count;
@@ -2830,6 +2891,18 @@ impl MpHub {
                                                     team_count: r.team_count,
                                                     sync_launch: r.sync_launch,
                                                     custom_bots: r.custom_bots.clone(),
+                                                    setup: Some(MatchSetup {
+                                                        max_players: r.max_players,
+                                                        time_limit_min: r.time_limit_min,
+                                                        condition_limit: r.condition_limit,
+                                                        potato_timer_sec: r.potato_timer_sec,
+                                                        max_value: r.max_value,
+                                                        max_weight_class: r
+                                                            .max_weight_class
+                                                            .clone(),
+                                                        host_flags: r.host_flags.clone(),
+                                                        auto_respawn: r.auto_respawn,
+                                                    }),
                                                 },
                                             ) {
                                                 let _ = r.tx.send(RoomMessage::to_room(j));
@@ -2873,6 +2946,7 @@ impl MpHub {
                                             r.active_hazards.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
+                                            r.launched = r.sync_launch;
                                             for peer in r.peers.values_mut() {
                                                 peer.destroyed = false;
                                                 peer.on_foot = false;
@@ -2955,6 +3029,7 @@ impl MpHub {
                                             r.active_hazards.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
+                                            r.launched = r.sync_launch;
                                             for peer in r.peers.values_mut() {
                                                 peer.destroyed = false;
                                                 peer.on_foot = false;
@@ -3288,6 +3363,8 @@ mod tests {
         assert!(matches!(set_team, ClientPacket::SetTeam { team: 2 }));
 
         let welcome = ServerPacket::Welcome {
+            launched: false,
+            host_flags: Vec::new(),
             bots: Vec::new(),
             max_players: 8,
             peer_id: 1,
@@ -3503,6 +3580,8 @@ mod tests {
     #[tokio::test]
     async fn wave13b_room_restrictions_roundtrip() {
         let welcome = ServerPacket::Welcome {
+            launched: false,
+            host_flags: Vec::new(),
             bots: Vec::new(),
             max_players: 8,
             peer_id: 101,
@@ -3555,6 +3634,7 @@ mod tests {
         }
 
         let summary = RoomSummary {
+            launched: false,
             room: "desert-cap".to_string(),
             name: "Desert Cap".to_string(),
             description: "Compact & mid-size only".to_string(),
@@ -3776,6 +3856,7 @@ mod tests {
             ],
             auto_respawn: false,
             sync_launch: false,
+            launched: false,
             custom_bots: Vec::new(),
             persistent: false,
             arena: "m10".to_string(),
@@ -4085,6 +4166,7 @@ Vehicle_Data {
             restrict_flags: flags.into_iter().map(str::to_string).collect(),
             auto_respawn: false,
             sync_launch: false,
+            launched: false,
             custom_bots: Vec::new(),
             persistent: false,
             arena: "m10".to_string(),
@@ -4229,6 +4311,8 @@ Vehicle_Data {
             remaining_life_sec: 19.5,
         };
         let welcome = ServerPacket::Welcome {
+            launched: false,
+            host_flags: Vec::new(),
             bots: Vec::new(),
             max_players: 8,
             peer_id: 102,
@@ -4291,6 +4375,7 @@ Vehicle_Data {
             restrict_flags: flags.into_iter().map(str::to_string).collect(),
             auto_respawn: false,
             sync_launch: false,
+            launched: false,
             custom_bots: Vec::new(),
             persistent: false,
             arena: "m10".to_string(),
@@ -4515,6 +4600,7 @@ Vehicle_Data {
             team_count: None,
             sync_launch: None,
             custom_bots: None,
+            setup: None,
         })
         .await;
         host.expect("map switch", |p| matches!(p, ServerPacket::MatchChanged { restrict_flags, .. } if restrict_flags == &["no_shields", "no_slug", "no_energy_weapons"])).await;
@@ -4572,6 +4658,7 @@ Vehicle_Data {
             ai_difficulty: 0,
             sync_launch: None,
             custom_bots: None,
+            setup: None,
         };
         let one_easy = |p: &ServerPacket| {
             matches!(
@@ -5990,6 +6077,76 @@ Vehicle_Data {
     }
 
     #[tokio::test]
+    async fn wave274_a_started_match_is_closed_and_the_setup_can_change() {
+        let hub = MpHub::new();
+        let req = serde_json::from_str(
+            r#"{"name":"Closed","arena":"m10","mode":"killfest","max_players":4,"sync_launch":true}"#,
+        )
+        .unwrap();
+        let room = hub.create_room(req).await.unwrap().room;
+        let (addr, server) = serve(hub.clone()).await;
+        let mut host = Client::connect(addr).await;
+        join(&mut host, &room, "killfest", "Host").await;
+        let mut guest = Client::connect(addr).await;
+        guest.send(&join_packet(&room, "killfest", "Guest")).await;
+        let welcome = |p: &ServerPacket| matches!(p, ServerPacket::Welcome { .. });
+        let token = match guest.expect("welcome", welcome).await.pop() {
+            Some(ServerPacket::Welcome { mod_token, .. }) => mod_token,
+            other => panic!("{other:?}"),
+        };
+        host.send(&ClientPacket::SetReady { ready: true }).await;
+        guest.send(&ClientPacket::SetReady { ready: true }).await;
+        host.expect(
+            "both ready",
+            |p| matches!(p, ServerPacket::PeerReadyChanged { peer_id, .. } if *peer_id > 2),
+        )
+        .await;
+        host.send(&ClientPacket::LaunchMatch).await;
+        let launched = |p: &ServerPacket| matches!(p, ServerPacket::MatchLaunched { .. });
+        guest.expect("launch", launched).await;
+
+        // Nobody new gets in, but a dropped player comes back into the running match.
+        let refused = |p: &ServerPacket| matches!(p, ServerPacket::Error { fatal: true, .. });
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room, "killfest", "Late")).await;
+        late.expect("refusal", refused).await;
+        drop(guest);
+        let mut again = Client::connect(addr).await;
+        let mut back = join_packet(&room, "killfest", "Guest");
+        if let ClientPacket::Join { resume, .. } = &mut back {
+            *resume = Some(token);
+        }
+        again.send(&back).await;
+        again
+            .expect("return", |p| {
+                matches!(p, ServerPacket::Welcome { launched: true, .. })
+            })
+            .await;
+
+        // A new setup reaches everybody and opens the room again.
+        host.send(
+            &serde_json::from_str(
+                r#"{"type":"set_match","arena":"m10","mode":"killfest","setup":{"max_players":6,
+                "time_limit_min":25,"condition_limit":9,"potato_timer_sec":1,"max_value":50000,
+                "max_weight_class":"","host_flags":["no_mortars"],"auto_respawn":true}}"#,
+            )
+            .unwrap(),
+        )
+        .await;
+        again
+            .expect("new setup", |p| {
+                matches!(p, ServerPacket::MatchChanged { setup: Some(s), restrict_flags, .. }
+                    if s.time_limit_min == 25 && s.potato_timer_sec == 15 && s.max_players == 6
+                        && s.auto_respawn && restrict_flags == &["no_mortars"])
+            })
+            .await;
+        let mut late = Client::connect(addr).await;
+        late.send(&join_packet(&room, "killfest", "Late")).await;
+        late.expect("open again", welcome).await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn wave74_mp_race_restart_and_mode_switch_host_flow() {
         let hub = MpHub::new();
         let req = serde_json::from_str(
@@ -6025,6 +6182,7 @@ Vehicle_Data {
             ai_difficulty: 1,
             sync_launch: None,
             custom_bots: None,
+            setup: None,
         })
         .await;
         guest
@@ -6063,6 +6221,7 @@ Vehicle_Data {
             ai_difficulty: 1,
             sync_launch: None,
             custom_bots: None,
+            setup: None,
         })
         .await;
         guest

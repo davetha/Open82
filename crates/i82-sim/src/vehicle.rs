@@ -1228,6 +1228,8 @@ pub struct VehicleState {
     pub(crate) bot_repair: f32,
     #[serde(skip)]
     pub(crate) bot_dead_drive: f32,
+    #[serde(skip)]
+    pub(crate) bot_hang: crate::ai::Hang,
     /// Zero-based aggression row selected in the retail AI editor.
     #[serde(default)]
     pub bot_aggression: Option<i32>,
@@ -1663,6 +1665,7 @@ impl VehicleState {
             bot_foe_hold: 0.,
             bot_repair: 0.,
             bot_dead_drive: 0.,
+            bot_hang: Default::default(),
             bot_aggression: None,
             bot_lock_progress: 0.0,
             bot_weapon_bursts: Vec::new(),

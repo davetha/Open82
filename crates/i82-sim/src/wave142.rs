@@ -388,3 +388,30 @@ fn wave273_the_potato_target_attacks_where_no_pad_is() {
             .any(|v| v.id != target.id && Some(v.position) == goal)
     );
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave274_drivers_do_not_stay_wedged() {
+    // Without the three-point turn these had drivers wedged for 81 and 157 s.
+    std::thread::scope(|s| {
+        for level in ["m05", "m09"] {
+            s.spawn(move || {
+                let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, true) else {
+                    return;
+                };
+                let mut last = std::collections::HashMap::new();
+                for t in 0..180 * 80 {
+                    sim.step(FIXED_DT, &PlayerCommand::default());
+                    for v in sim.vehicles.iter().filter(|v| !v.is_player) {
+                        let at = last.entry(v.id).or_insert((v.position, t));
+                        if at.0.distance(v.position) > 6. || !v.occupied || v.destroyed {
+                            *at = (v.position, t);
+                        }
+                        let secs = (t - at.1) / 80;
+                        assert!(secs < 60, "{level}: {} stood at {}", v.id, v.position);
+                    }
+                }
+            });
+        }
+    });
+}
