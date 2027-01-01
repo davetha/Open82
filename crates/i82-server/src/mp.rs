@@ -533,6 +533,14 @@ pub enum ClientPacket {
     Ping {
         ts_ms: u64,
     },
+    /// On foot at the door of somebody's car (`by` absent), or the owner's answer to `by`.
+    TakeCar {
+        car_id: u32,
+        #[serde(default)]
+        by: Option<u32>,
+        #[serde(default)]
+        granted: bool,
+    },
     SetTeam {
         team: i32,
     },
@@ -581,6 +589,15 @@ pub struct ActiveHazardSnap {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerPacket {
+    CarWanted {
+        peer_id: u32,
+        car_id: u32,
+    },
+    CarTaken {
+        peer_id: u32,
+        car_id: u32,
+        granted: bool,
+    },
     Welcome {
         #[serde(default)]
         ai_bots: u8,
@@ -891,6 +908,8 @@ struct RoomState {
     /// Token, id and team of players who left, so one who comes back gets their score again.
     departed: Vec<(String, u32, i32)>,
     broken_props: HashSet<u32>,
+    /// Who has asked for which car and has no answer yet.
+    car_wanted: HashMap<u32, u32>,
     active_hazards: Vec<StoredHazard>,
     latest_mode_sync: Option<String>,
     bot_poses: Vec<BotPose>,
@@ -1081,6 +1100,40 @@ fn merged_flags(host: &[String], rules: MapWeaponRestrictions) -> Vec<String> {
 }
 
 impl RoomState {
+    /// Passes a walker's question to the car's owner, and the owner's answer to everybody.
+    fn take_car(&mut self, sender: u32, car_id: u32, by: Option<u32>, granted: bool) {
+        let bot = (car_id >= FIRST_BOT_ID && !self.peers.contains_key(&car_id)).then_some(car_id);
+        let Some(by) = by else {
+            let owner = if bot.is_some() {
+                self.host_peer_id
+                    .filter(|&h| self.combat_source(h, bot).is_some())
+            } else {
+                Some(car_id).filter(|id| self.peers.contains_key(id))
+            };
+            if let Some(owner) = owner.filter(|&o| o != sender)
+                && let Ok(j) = serde_json::to_string(&ServerPacket::CarWanted {
+                    peer_id: sender,
+                    car_id,
+                })
+            {
+                self.car_wanted.insert(sender, car_id);
+                let _ = self.tx.send(RoomMessage::to_peers(j, vec![owner]));
+            }
+            return;
+        };
+        if self.combat_source(sender, bot) == Some(car_id)
+            && self.car_wanted.get(&by) == Some(&car_id)
+            && let Ok(j) = serde_json::to_string(&ServerPacket::CarTaken {
+                peer_id: by,
+                car_id,
+                granted,
+            })
+        {
+            self.car_wanted.remove(&by);
+            let _ = self.tx.send(RoomMessage::to_room(j));
+        }
+    }
+
     fn combat_source(&self, peer_id: u32, bot_id: Option<u32>) -> Option<u32> {
         match bot_id {
             None => Some(peer_id),
@@ -1683,6 +1736,7 @@ impl MpHub {
                     peer_tokens: HashMap::new(),
                     departed: Vec::new(),
                     broken_props: HashSet::new(),
+                    car_wanted: HashMap::new(),
                     active_hazards: Vec::new(),
                     latest_mode_sync: None,
                     bot_poses: Vec::new(),
@@ -1919,6 +1973,7 @@ impl MpHub {
                 peer_tokens: HashMap::new(),
                 departed: Vec::new(),
                 broken_props: HashSet::new(),
+                car_wanted: HashMap::new(),
                 active_hazards: Vec::new(),
                 latest_mode_sync: None,
                 bot_poses: Vec::new(),
@@ -1951,6 +2006,7 @@ impl MpHub {
             // `KickPeer` removes a kicked peer here and its own socket cleanup calls in again
             // afterwards: only the call that finds the peer announces the departure.
             let gone = r.peers.remove(&peer_id);
+            r.car_wanted.remove(&peer_id);
             let was_present = gone.is_some();
             if let Some((token, peer)) = r.peer_tokens.remove(&peer_id).zip(gone) {
                 r.departed.push((token, peer_id, peer.team));
@@ -2268,6 +2324,7 @@ impl MpHub {
                                         peer_tokens: HashMap::new(),
                                         departed: Vec::new(),
                                         broken_props: HashSet::new(),
+                                        car_wanted: HashMap::new(),
                                         active_hazards: Vec::new(),
                                         latest_mode_sync: None,
                                         bot_poses: Vec::new(),
@@ -2536,13 +2593,8 @@ impl MpHub {
                                             }
                                             if let Some(p) = paint {
                                                 let trimmed = p.trim();
-                                                if trimmed.is_empty() {
-                                                    if cleared_vdf {
-                                                        peer.paint = None;
-                                                    }
-                                                } else {
-                                                    peer.paint = Some(trimmed.to_string());
-                                                }
+                                                peer.paint =
+                                                    (!trimmed.is_empty()).then(|| trimmed.to_string());
                                             } else if cleared_vdf {
                                                 peer.paint = None;
                                             }
@@ -2737,6 +2789,18 @@ impl MpHub {
                                     {
                                         let _ = r.tx.send(RoomMessage::to_room(j));
                                     }
+                                }
+                            }
+                        }
+                        ClientPacket::TakeCar {
+                            car_id,
+                            by,
+                            granted,
+                        } => {
+                            if let Some(rk) = &joined_room {
+                                let mut rooms = self.rooms.write().await;
+                                if let Some(r) = rooms.get_mut(rk) {
+                                    r.take_car(peer_id, car_id, by, granted);
                                 }
                             }
                         }
@@ -3874,6 +3938,7 @@ mod tests {
             peer_tokens: HashMap::new(),
             departed: Vec::new(),
             broken_props: HashSet::new(),
+            car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
             bot_poses: Vec::new(),
@@ -4184,6 +4249,7 @@ Vehicle_Data {
             peer_tokens: HashMap::new(),
             departed: Vec::new(),
             broken_props: HashSet::new(),
+            car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
             bot_poses: Vec::new(),
@@ -4393,6 +4459,7 @@ Vehicle_Data {
             peer_tokens: HashMap::new(),
             departed: Vec::new(),
             broken_props: HashSet::new(),
+            car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
             bot_poses: Vec::new(),
@@ -4730,6 +4797,36 @@ Vehicle_Data {
                 active.combat_source(host_id, Some(FIRST_BOT_ID)),
                 Some(FIRST_BOT_ID)
             );
+        }
+        // Wave 278: only the owner can turn a car over, and only to somebody who asked for it.
+        let take = |car_id, by, granted| ClientPacket::TakeCar {
+            car_id,
+            by,
+            granted,
+        };
+        host.send(&take(host_id, Some(guest_id), true)).await;
+        guest.send(&take(guest_id, None, false)).await;
+        for car in [FIRST_BOT_ID, host_id] {
+            guest.send(&take(car, None, false)).await;
+            host.expect("request", |p| matches!(p, ServerPacket::CarWanted { peer_id, car_id } if (*peer_id, *car_id) == (guest_id, car))).await;
+            guest.send(&take(car, Some(guest_id), true)).await;
+            host.send(&take(car, Some(guest_id), car == host_id)).await;
+            guest
+                .expect("answer", |p| match p {
+                    ServerPacket::CarTaken {
+                        peer_id,
+                        car_id,
+                        granted,
+                    } => {
+                        assert_eq!(
+                            (*peer_id, *car_id, *granted),
+                            (guest_id, car, car == host_id)
+                        );
+                        true
+                    }
+                    _ => false,
+                })
+                .await;
         }
         drop(host);
         guest.expect("host migration", |p| matches!(p, ServerPacket::HostChanged { host_peer_id } if *host_peer_id == guest_id)).await;

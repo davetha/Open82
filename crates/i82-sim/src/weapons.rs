@@ -1455,6 +1455,10 @@ pub enum SimEvent {
     DriverEjected {
         vehicle_id: u32,
     },
+    /// The player on foot asks for another player's car.
+    CarWanted {
+        car_id: u32,
+    },
     PropBroken {
         prop_id: u32,
         position: Vec3,

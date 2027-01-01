@@ -758,6 +758,7 @@ pub fn event_audio_cue_with_pos_opts_for(
             look: i82_sim::weapons::BlastLook::Unseen,
             ..
         }
+        | SimEvent::CarWanted { .. }
         | SimEvent::LarsImpact { .. } => None,
         SimEvent::Explosion { position, .. } => {
             Some(("xplosion.wav".to_string(), 0.85, 0.28, Some(*position)))

@@ -48,6 +48,8 @@ pub struct GarageEditorState {
     pub chassis_class_filter: usize,
     pub chassis_page: usize,
     pub dirty_custom_vdf: bool,
+    /// The trip allows two shields and any number of specials (shell 0x1000b52f).
+    pub trip_limits: bool,
 }
 
 impl Default for GarageEditorState {
@@ -69,6 +71,7 @@ impl Default for GarageEditorState {
             chassis_class_filter: 0,
             chassis_page: 0,
             dirty_custom_vdf: false,
+            trip_limits: false,
         }
     }
 }
@@ -921,7 +924,12 @@ impl GarageEditorState {
         if !part_allowed_in_space(part, space) {
             return false;
         }
-        // Retail part caps (P1-14): max 1 non-armor shield, max 2 specials
+        // Retail part caps (P1-14): non-armor shields and specials
+        let (max_shields, max_specials) = if self.trip_limits {
+            (2, usize::MAX)
+        } else {
+            (1, 2)
+        };
         if part.item_type == 2 && part.file_stem != "garmor" {
             let shields = self
                 .placements
@@ -929,7 +937,7 @@ impl GarageEditorState {
                 .filter_map(|p| find_weapon(weapons, &p.part_id))
                 .filter(|w| w.item_type == 2 && w.file_stem != "garmor")
                 .count();
-            if shields >= 1 {
+            if shields >= max_shields {
                 return false;
             }
         }
@@ -940,7 +948,7 @@ impl GarageEditorState {
                 .filter_map(|p| find_weapon(weapons, &p.part_id))
                 .filter(|w| w.item_type == 1)
                 .count();
-            if specials >= 2 {
+            if specials >= max_specials {
                 return false;
             }
         }
@@ -1838,6 +1846,21 @@ mod tests {
         let (name, parts) = load(&stacked).unwrap();
         assert!(name.contains("did not fit"), "{name}");
         assert_eq!(parts, load(&stock).unwrap().1);
+
+        // Wave 278: a car finished in on the trip keeps its two shields and three specials.
+        for file in ["t06dick1.vdf", "t14opp1.vdf"] {
+            let text = i82_formats::ascii::decode_i82_text(&vfs.read_bytes(file).unwrap());
+            for (trip_limits, whole) in [(false, false), (true, true)] {
+                let mut garage = GarageEditorState {
+                    trip_limits,
+                    ..Default::default()
+                };
+                let (_, name) = garage
+                    .load_from_vdf_text(&text, &catalog.vehicles, &catalog, false)
+                    .unwrap();
+                assert_eq!(!name.contains("did not fit"), whole, "{file}: {name}");
+            }
+        }
     }
 
     #[test]

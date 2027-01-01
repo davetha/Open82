@@ -23,11 +23,11 @@ use crate::shell::art::ShellArtCache;
 use crate::shell::garage::{PartDrop, grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
-    ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, KEYBIND_LABELS,
-    LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary, ONLINE_GAME_MODES,
-    ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState, TextFieldId, TripSlotUse,
-    WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index, next_campaign_mission, set_keybind,
-    trip_place_after,
+    ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, HOST_BUDGETS, HOST_POTATO_TIMES,
+    HOST_TIMES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary,
+    ONLINE_GAME_MODES, ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState,
+    TextFieldId, TripSlotUse, WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index,
+    next_campaign_mission, set_keybind, trip_place_after,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::shell::ui::PickedFor;
@@ -1315,17 +1315,15 @@ fn shell_button_system(
                     shell.last_trip_mission = Some(slot.mission.clone());
                     shell.trip_cash = slot.cash;
                     shell.trip_car = slot.car;
-                    let mission = slot.mission;
-                    queue_arena_launch(
-                        shell,
-                        &mut pending,
-                        &mission,
-                        GameMode::KillFest,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                    // The manual has you change the car now, before you drive on.
+                    shell.has_launched_game = false;
+                    shell.match_result = None;
+                    shell.status_message = Some(format!(
+                        "Loaded Slot {}. Change your car, or pick {} to drive on.",
+                        idx + 1,
+                        slot.mission.to_ascii_uppercase()
+                    ));
+                    shell.dirty = true;
                 }
             }
             // The page takes over, after the settings below are stored.
@@ -1595,22 +1593,18 @@ fn shell_button_system(
                         shell.host_max_weight_idx = idx.min(WEIGHT_CLASS_LIMITS.len() - 1);
                     }
                     DropdownId::HostBudget => {
-                        const BUDGETS: [u32; 8] = [
-                            0, 25_000, 50_000, 75_000, 100_000, 150_000, 200_000, 300_000,
-                        ];
-                        shell.host_max_value = BUDGETS[idx.min(BUDGETS.len() - 1)];
+                        shell.host_max_value = HOST_BUDGETS[idx.min(HOST_BUDGETS.len() - 1)];
                     }
                     DropdownId::HostTime => {
-                        const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
-                        shell.host_time_limit_min = TIMES[idx.min(TIMES.len() - 1)];
+                        shell.host_time_limit_min = HOST_TIMES[idx.min(HOST_TIMES.len() - 1)];
                     }
                     DropdownId::HostCondition => {
                         const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
                         shell.host_condition_limit = SCORES[idx.min(SCORES.len() - 1)];
                     }
                     DropdownId::HostPotato => {
-                        const POTATO: [u32; 6] = [15, 30, 45, 60, 90, 120];
-                        shell.host_potato_timer_sec = POTATO[idx.min(POTATO.len() - 1)];
+                        shell.host_potato_timer_sec =
+                            HOST_POTATO_TIMES[idx.min(HOST_POTATO_TIMES.len() - 1)];
                     }
                 }
                 shell.open_dropdown = None;
@@ -3447,7 +3441,8 @@ fn shell_net_and_art_poll_system(
             let custom_vdf = sim
                 .persisted_custom_vdf
                 .as_deref()
-                .filter(|_| player.own_build);
+                .filter(|_| player.own_build)
+                .or(player.build_text.as_deref());
             let (custom_vdf_wire, sent_update) = next_outbound_custom_vdf(
                 custom_vdf,
                 net.last_sent_custom_vdf.as_deref(),
@@ -3468,6 +3463,7 @@ fn shell_net_and_art_poll_system(
                 "destroyed": player.destroyed,
                 "vehicle": player.spec.vdf_file,
                 "custom_vdf": custom_vdf_wire,
+                "paint": player.spec.paint_override.as_deref().unwrap_or_default(),
                 "on_foot": on_foot,
                 "ped_pos": [ped.position.x, ped.position.y, ped.position.z],
                 "ped_yaw": ped.yaw,
@@ -3868,8 +3864,7 @@ fn handle_ws_packet(
                         .to_string();
                     let paint = p
                         .get("paint")
-                        .and_then(|s| s.as_str())
-                        .map(ToOwned::to_owned);
+                        .map(|s| s.as_str().unwrap_or_default().to_owned());
                     let pos = json_vec3(p.get("pos"));
                     let rot = json_quat(p.get("rot"));
                     let vel = json_vec3(p.get("vel"));
@@ -3878,6 +3873,9 @@ fn handle_ws_packet(
                         .and_then(|b| b.as_bool())
                         .unwrap_or(false);
                     let on_foot = p.get("on_foot").and_then(|b| b.as_bool()).unwrap_or(false);
+                    if sim.session.is_stale_state(pid, on_foot) {
+                        return;
+                    }
                     let ped_pos = json_vec3(p.get("ped_pos"));
                     let ped_yaw = p.get("ped_yaw").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
                     let ped_vel = json_vec3(p.get("ped_vel"));
@@ -4026,6 +4024,31 @@ fn handle_ws_packet(
                     let pos = json_vec3(v.get("pos"));
                     let vel = json_vec3(v.get("velocity"));
                     sim.session.spawn_remote_decoy(pid, is_flare, pos, vel);
+                }
+            }
+        }
+        kind @ ("car_wanted" | "car_taken") => {
+            let id = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as u32);
+            if let Some(sim) = active_sim
+                && let (Some(peer), Some(car)) = (id("peer_id"), id("car_id"))
+            {
+                let s = &mut sim.session;
+                let (by, local) = (s.from_wire_vid(peer), s.from_wire_vid(car));
+                if kind == "car_wanted" {
+                    let granted = s.answer_car_request(by, local);
+                    net.send_ws_json(
+                        serde_json::json!({"type": "take_car", "car_id": car, "by": peer, "granted": granted})
+                            .to_string(),
+                    );
+                } else if s.vehicles.iter().any(|v| v.id == local)
+                    && (s.remote_vehicle_ids.contains(&local))
+                {
+                    // The owner has made the change already, before answering.
+                    s.car_answered(
+                        by,
+                        local,
+                        v.get("granted").and_then(|b| b.as_bool()) == Some(true),
+                    );
                 }
             }
         }

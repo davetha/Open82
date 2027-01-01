@@ -1318,6 +1318,12 @@ pub struct VehicleState {
     /// The local player's own build, wherever it ends up. A borrowed car is not.
     #[serde(default)]
     pub own_build: bool,
+    /// Another player's garage build, kept to describe the car to others once it changes hands.
+    #[serde(skip)]
+    pub build_text: Option<std::sync::Arc<str>>,
+    /// This is the stock car that its `vdf_file` names, already loaded.
+    #[serde(skip)]
+    pub(crate) stock_build: bool,
 }
 
 /// What a car has suffered, to carry over a lost connection.
@@ -1705,6 +1711,8 @@ impl VehicleState {
             horn_time: 0.,
             engine_failed: false,
             own_build: false,
+            build_text: None,
+            stock_build: false,
             fire_driver: None,
             prior_fire_x: Vec::new(),
             shield_flash_timers: [0.0; 7],

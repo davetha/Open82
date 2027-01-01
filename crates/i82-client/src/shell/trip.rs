@@ -94,6 +94,7 @@ impl ShellState {
             .dirty_custom_vdf
             .then(|| self.current_loadout(catalog).1);
         let vehicles = self.available_vehicles(catalog);
+        self.garage.trip_limits = true;
         let loaded = match &self.trip_car {
             Some(car) => self.garage.load_from_vdf_text(
                 &car.text,

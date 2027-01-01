@@ -1624,6 +1624,12 @@ pub(crate) fn apply_local_team_and_relocate(session: &mut SimSession, team: i32)
 }
 
 impl ActiveSim {
+    /// The arms of the first-person view cannot punch, so the swing is shown from behind.
+    fn seen_from_outside(&self) -> bool {
+        self.session.player_control == ControlMode::OnFoot
+            && self.session.pedestrian.anim_state == i82_sim::PedAnimState::Punch
+    }
+
     pub fn snapshot_previous_poses(&mut self) {
         self.prev_vehicle_poses.clear();
         for v in &self.session.vehicles {
@@ -4051,7 +4057,11 @@ fn seeker_lamp_on(warning: u8, t: f32) -> bool {
 
 pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
-    let mode = sim_res.cam_mode;
+    let mode = if sim_res.seen_from_outside() {
+        CameraMode::Chase
+    } else {
+        sim_res.cam_mode
+    };
     if let Some(pidx) = sim.player_vehicle_index() {
         let v = &sim.vehicles[pidx];
         let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
@@ -5282,6 +5292,12 @@ pub fn step_simulation_system(
                     }
                     SimEvent::MissionResult { succeeded, quip } => {
                         push_mission_result(*succeeded, quip.clone());
+                    }
+                    SimEvent::CarWanted { car_id } => {
+                        queue_outbound_mp_json(format!(
+                            "{{\"type\":\"take_car\",\"car_id\":{}}}",
+                            sim_res.session.to_wire_vid(*car_id)
+                        ));
                     }
                     SimEvent::PropBroken { prop_id, .. } => {
                         let vel = sim_res
@@ -7862,6 +7878,7 @@ pub fn sync_sim_visuals_system(
         let collapsing = sim.pedestrian.anim_state == i82_sim::PedAnimState::Collapse;
         let fp_ped = sim.player_control == ControlMode::OnFoot
             && !collapsing
+            && !sim_res.seen_from_outside()
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
         if sim.player_control == ControlMode::OnFoot && !fp_ped {
             pvis.set_if_neq(Visibility::Inherited);
@@ -11906,6 +11923,7 @@ pub fn sync_sky_to_camera(
             stf.rotation = sw.base_rotation * Quat::from_rotation_z(steer_angle * 4.5);
         }
         let show_fp = sim_res.session.player_control == ControlMode::OnFoot
+            && !sim_res.seen_from_outside()
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
         let pspd = Vec3::new(
             sim_res.session.pedestrian.velocity.x,

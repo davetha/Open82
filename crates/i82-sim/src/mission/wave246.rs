@@ -50,8 +50,12 @@ fn wave246_boarding_a_bots_car_keeps_both_drivers() {
     assert!(!sim.vehicles[0].own_build && sim.vehicles[bot].own_build);
     assert_eq!(sim.vehicles[bot].id, bot_id);
     assert!(!sim.vehicles[bot].occupied);
+    assert!(
+        sim.bots_on_foot.iter().any(|b| b.id == bot_id),
+        "walks to the other car"
+    );
     // The player is not hit meanwhile.
-    for _ in 0..600 {
+    for _ in 0..2400 {
         sim.vehicles[0].cheat_invincible = true;
         sim.cheat_god_mode = true;
         sim.step(FIXED_DT, &PlayerCommand::default());

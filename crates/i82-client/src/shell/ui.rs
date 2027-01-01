@@ -16,9 +16,10 @@ use crate::shell::garage::{
 };
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
-    ALL_GAME_MODES, DropdownId, GraphicsPreset, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS,
-    LOW_GRAVITY_FLAG, ONLINE_GAME_MODES, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen,
-    ShellState, TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
+    ALL_GAME_MODES, DropdownId, GraphicsPreset, HOST_BUDGETS, HOST_POTATO_TIMES, HOST_TIMES,
+    KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LOW_GRAVITY_FLAG, ONLINE_GAME_MODES,
+    RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
+    WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
 };
 use crate::shell::{room_team_name, team_color_name};
 use crate::{ActiveVfs, RearViewMirrorEnabled};
@@ -7822,16 +7823,13 @@ fn render_dropdown_overlay(
             false,
         ),
         DropdownId::HostBudget => {
-            const BUDGETS: [u32; 8] = [
-                0, 25_000, 50_000, 75_000, 100_000, 150_000, 200_000, 300_000,
-            ];
-            let sel = BUDGETS
+            let sel = HOST_BUDGETS
                 .iter()
                 .position(|&b| b == shell.host_max_value)
                 .unwrap_or(0);
             (
                 "SELECT MAX VEHICLE BUDGET".to_string(),
-                BUDGETS
+                HOST_BUDGETS
                     .iter()
                     .map(|&b| {
                         if b == 0 {
@@ -7846,14 +7844,13 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::HostTime => {
-            const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
-            let sel = TIMES
+            let sel = HOST_TIMES
                 .iter()
                 .position(|&t| t == shell.host_time_limit_min)
                 .unwrap_or(0);
             (
                 "SELECT MATCH TIME LIMIT".to_string(),
-                TIMES
+                HOST_TIMES
                     .iter()
                     .map(|&t| {
                         if t == 0 {
@@ -7893,14 +7890,16 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::HostPotato => {
-            const POTATO: [u32; 6] = [15, 30, 45, 60, 90, 120];
-            let sel = POTATO
+            let sel = HOST_POTATO_TIMES
                 .iter()
                 .position(|&p| p == shell.host_potato_timer_sec)
                 .unwrap_or(2);
             (
                 "SELECT HOT POTATO TIMER".to_string(),
-                POTATO.iter().map(|&p| format!("{p} Seconds")).collect(),
+                HOST_POTATO_TIMES
+                    .iter()
+                    .map(|&p| format!("{p} Seconds"))
+                    .collect(),
                 sel,
                 false,
             )

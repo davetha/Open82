@@ -276,6 +276,14 @@ pub enum TextFieldId {
     CheatCode,
 }
 
+/// The host types these in the original: $4,000-$80,000, 1-999 minutes and up to 300 seconds
+/// (shell 0x10095d72, 0x100972e7).
+pub const HOST_BUDGETS: [u32; 10] = [
+    0, 4_000, 7_500, 10_000, 15_000, 20_000, 30_000, 40_000, 60_000, 80_000,
+];
+pub const HOST_TIMES: [u32; 11] = [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 240];
+pub const HOST_POTATO_TIMES: [u32; 8] = [15, 30, 45, 60, 90, 120, 180, 300];
+
 pub const WEIGHT_CLASS_LIMITS: &[(&str, &str)] = &[
     ("", "Any Class"),
     ("motorcycle", "Motorcycles"),

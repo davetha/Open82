@@ -1,5 +1,6 @@
 mod ai;
 mod bots_on_foot;
+mod car_theft;
 pub mod catalog;
 mod cheats;
 mod difficulty;
@@ -508,6 +509,10 @@ pub struct SimSession {
     remote_generations: std::collections::HashMap<u32, u64>,
     pub remote_smoothing_enabled: bool,
     remote_pose_targets: std::collections::HashMap<u32, RemotePoseTarget>,
+    /// Another player's car this player has asked for, and until when to wait for the answer.
+    wanted_car: Option<(u32, f32)>,
+    /// Players who have just been given a car, and until when old news of them may arrive.
+    boarding_peers: std::collections::HashMap<u32, f32>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
     remote_seeking: std::collections::HashMap<u32, Seeking>,
     /// Flame throwers other players hold down: car, mount, time left without news.
@@ -1289,6 +1294,8 @@ impl SimSession {
             remote_generations: Default::default(),
             remote_smoothing_enabled: false,
             remote_pose_targets: Default::default(),
+            wanted_car: None,
+            boarding_peers: Default::default(),
             remote_ped_targets: Default::default(),
             remote_seeking: Default::default(),
             remote_flames: Vec::new(),
@@ -2350,6 +2357,13 @@ impl SimSession {
         if clean.is_empty() {
             return false;
         }
+        // Every state names the car, twenty times a second.
+        if let Some(v) = self.vehicles.iter().find(|v| v.id == vehicle_id)
+            && v.stock_build
+            && v.spec.vdf_file == clean
+        {
+            return true;
+        }
         let Ok(bytes) = vfs.read_bytes(&clean) else {
             return false;
         };
@@ -2359,6 +2373,8 @@ impl SimSession {
         }
         if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) {
             v.spec.vdf_file = clean;
+            v.build_text = None;
+            v.stock_build = true;
         }
         true
     }
@@ -2414,6 +2430,7 @@ impl SimSession {
         v.armor = v.armor.min(spec.max_armor);
         v.internal = v.internal.min(spec.max_internal);
         v.spec = spec;
+        v.own_build = false;
     }
 
     pub fn set_remote_custom_vdf(
@@ -2469,6 +2486,8 @@ impl SimSession {
         );
         if let Some(idx) = self.vehicles.iter().position(|v| v.id == vehicle_id) {
             Self::replace_remote_spec(&mut self.vehicles[idx], spec);
+            self.vehicles[idx].stock_build = false;
+            self.vehicles[idx].build_text = Some(vdf_text.into());
             self.vehicles[idx].contact_damage_bonus = contact;
             self.vehicle_weapons[idx] = wpns;
             self.vehicle_specials[idx] = specs;
@@ -2710,8 +2729,9 @@ impl SimSession {
             destroyed,
         );
         if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) {
-            if let Some(p) = paint_override.filter(|s| !s.trim().is_empty()) {
-                v.spec.paint_override = Some(p);
+            if let Some(p) = paint_override {
+                // No name at all says nothing; an empty one means the car has its own paint.
+                v.spec.paint_override = Some(p).filter(|s| !s.trim().is_empty());
             }
             v.occupied = !on_foot;
         }
@@ -3875,6 +3895,7 @@ impl SimSession {
                 // A stock-to-stock change can also precede its VFS data.
                 // Don't expose the outgoing chassis and slots under a new tag.
                 Self::replace_remote_spec(v, VehiclePhysicsSpec::fallback_muscle());
+                v.stock_build = false;
                 v.contact_damage_bonus = 0.;
                 self.vehicle_weapons[idx].clear();
                 self.vehicle_specials[idx].clear();
@@ -4168,7 +4189,8 @@ impl SimSession {
                 v.is_active()
                     && (v.up().y < 0.) == push
                     && v.carjack_allowed
-                    && !self.remote_vehicle_ids.contains(&v.id)
+                    // Another player's car can be taken, but its own machine must turn it over.
+                    && !(push && self.remote_vehicle_ids.contains(&v.id))
             })
             .filter_map(|(i, v)| {
                 self.pedestrian
@@ -4200,6 +4222,9 @@ impl SimSession {
             left.driver_name.clone_from(&left.spec.name);
         }
         self.vehicles[own].regen = None;
+        for i in [own, vi] {
+            self.vehicles[i].stock_build = false;
+        }
         for p in &mut self.projectiles {
             if p.target_vehicle_id == Some(mine) {
                 p.target_vehicle_id = Some(other);
@@ -4227,22 +4252,18 @@ impl SimSession {
                 let at = self.vehicles[vi].objective_position();
                 self.mode_runtime.remove_objective_holder(other, Some(at));
             }
+            self.throw_out_driver(vi);
             self.swap_chassis(0, vi);
             let theirs = &mut self.vehicles[vi];
             if evicted {
-                // The thrown-out driver comes back in the car left behind.
+                // The thrown-out driver usually walks to the car left behind.
                 theirs.driver_lost = true;
             }
             theirs.occupied = false;
             theirs.is_player = false;
             self.target_lock = TargetLockState::default();
         }
-        if let Some(team) = self.pedestrian.driver_team {
-            self.vehicles[0].team = team;
-        }
-        self.vehicles[0].seat_driver(true, None);
-        let (id, at) = (self.vehicles[0].id, self.vehicles[0].objective_position());
-        self.mode_runtime.change_body(id, id, at);
+        self.take_wheel();
     }
 
     fn append_line(feed: &mut Vec<String>, msg: String) {
@@ -4740,26 +4761,26 @@ impl SimSession {
                             });
                             let name = car.spec.name.clone();
                             self.push_helper(format!("Pushed {name}"));
+                        } else if self.waits_for_car() {
+                        } else if let Some(vi) = self
+                            .entry_target()
+                            .filter(|&i| self.remote_vehicle_ids.contains(&self.vehicles[i].id))
+                        {
+                            self.ask_for_car(vi);
                         } else if let Some(vi) = self.entry_target()
                             && self.mission_runtime.as_mut().is_none_or(|rt| {
-                                rt.unseat_driver(&mut self.vehicles[vi], &self.world, false)
+                                rt.unseat_driver(&mut self.vehicles[vi], &self.world, true)
                             })
                         {
                             if let Some(rt) = &mut self.mission_runtime {
                                 rt.board_user(&mut self.vehicles[vi]);
                                 self.sync_driver_teams();
                             }
-                            let vi = if self.mission_runtime.is_none() {
+                            if self.mission_runtime.is_none() {
                                 self.take_chassis(vi);
-                                0
                             } else {
-                                vi
-                            };
-                            self.player_control = ControlMode::InVehicle(self.vehicles[vi].id);
-                            self.vehicles[vi].headlights_on = self.pedestrian.light_on;
-                            self.interaction_delay = 0.5;
-                            self.reset_boarding_controls();
-                            self.push_helper(format!("Entered {}", self.vehicles[vi].spec.name));
+                                self.sit_down(vi);
+                            }
                         }
                     }
                 }
@@ -9359,7 +9380,7 @@ mod tests {
             .expect("handgun projectile spawned");
         assert_eq!(hg.owner_vehicle_id, sim.vehicles[0].id);
 
-        // R6: on-foot player cannot enter a remote peer's shadow vehicle even when parked right next to it
+        // R6: a remote peer's car is not entered without its owner's answer
         sim.force_exit_to_pedestrian();
         let remote_pos = sim.vehicles.iter().find(|v| v.id == 201).unwrap().position;
         sim.pedestrian.position = remote_pos + Vec3::new(1.5, 0.0, 0.0);
@@ -9372,7 +9393,7 @@ mod tests {
         assert_eq!(
             sim.player_control,
             ControlMode::OnFoot,
-            "pedestrian must not hijack a remote MP peer's shadow car"
+            "the owner of a remote car has to turn it over first"
         );
 
         // The pedestrian is removed first. Boarding restores HP later.
