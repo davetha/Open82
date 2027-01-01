@@ -4244,6 +4244,8 @@ impl SimSession {
                 .and_then(|rt| rt.actor_name(target))
                 .and_then(mission_target),
             Some((ActorOrder::Sit | ActorOrder::Follow(_), _)) => None,
+            // Only script commands start a driver (0x100249e0). Without an order it just sits.
+            None if solo_ai && self.mission_runtime.is_some() => None,
             _ => ai::combat_target(v, foes, &self.mode_runtime),
         };
         self.bot_dice_clock += dt * BOT_DICE_HZ;
@@ -4700,7 +4702,8 @@ impl SimSession {
                     }
                     _ => None,
                 };
-                if matches!(order, Some((ActorOrder::Sit, _))) {
+                let idle = order.is_none() && solo_ai && self.mission_runtime.is_some();
+                if idle || matches!(order, Some((ActorOrder::Sit, _))) {
                     bot_inputs[vi] = VehicleInput {
                         brake: 1.0,
                         handbrake: true,

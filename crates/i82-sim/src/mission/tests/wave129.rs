@@ -226,12 +226,8 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             assert_eq!(kills, [(225, 4, Some(1)), (302, 5, Some(1))]);
         }
         "t08" => {
-            // Wave 140: VDF Armor is added to the CDF pool (0x1006db30).
-            // The times and killers hang on every shot of a long fight, so only
-            // the casualties are checked.
-            let dead: std::collections::BTreeSet<_> = kills.iter().map(|k| k.1).collect();
-            assert_eq!(dead, [5, 6].into());
-            assert_eq!(kills.len(), 2);
+            // No script command starts a driver while the player idles, so nobody fights.
+            assert_eq!(kills, []);
             assert_eq!(rt.globals[145], 4);
         }
         "t21" => {

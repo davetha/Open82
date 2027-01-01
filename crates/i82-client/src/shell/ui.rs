@@ -1254,6 +1254,15 @@ pub fn rebuild_shell_ui_system(
     }
 }
 
+/// The mission the trip has reached.
+fn next_trip_mission(shell: &ShellState) -> &'static str {
+    let place = shell.trip_place();
+    TRIP_MISSIONS
+        .iter()
+        .find(|m| m.0.eq_ignore_ascii_case(place.trim_end_matches(".msa")))
+        .map_or("t01", |m| m.0)
+}
+
 fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
     if shell.trip_garage.is_some() {
         let other = if shell.screen == ShellScreen::Repaint {
@@ -1283,6 +1292,15 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
             ("MULTIPLAYER", ShellAction::Nav(ShellScreen::Multiplayer)),
             ("OPEN82 / LOST", ShellAction::Nav(ShellScreen::Open82Extras)),
+        ],
+        ShellScreen::Trip if !shell.has_launched_game || shell.game_over() => [
+            ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
+            ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
+            ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
+            (
+                "DRIVE NOW",
+                ShellAction::LaunchTrip(next_trip_mission(shell)),
+            ),
         ],
         ShellScreen::InstantAction => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
@@ -1872,7 +1890,10 @@ fn render_trip_screen(
             Color::srgba(0.045, 0.085, 0.13, 0.94)
         };
         let hover_bg = Color::srgba(0.09, 0.17, 0.24, 0.98);
-        let normal_bd = if cleared {
+        let next = code == next_trip_mission(shell);
+        let normal_bd = if next {
+            C_AMBER
+        } else if cleared {
             C_RETAIL_GREEN
         } else {
             Color::srgba(0.22, 0.38, 0.52, 0.72)
@@ -1947,7 +1968,9 @@ fn render_trip_screen(
                 ..default()
             },
             children![(
-                Text::new(if cleared {
+                Text::new(if next {
+                    format!("{} NEXT", code.to_ascii_uppercase())
+                } else if cleared {
                     format!("{} OK", code.to_ascii_uppercase())
                 } else {
                     code.to_ascii_uppercase()
@@ -4261,7 +4284,8 @@ fn render_garage_screen(
             ));
         }
 
-        if !car.variants.is_empty() {
+        // A trip car keeps its model.
+        if !car.variants.is_empty() && shell.trip_garage.is_none() {
             let vrow = commands
                 .spawn((
                     ChildOf(info_box),
@@ -4383,7 +4407,7 @@ fn render_garage_screen(
     for (lbl, val) in [
         first,
         ("PARTS & UPG:", format!("${parts_cost}")),
-        ("TOTAL VALUE:", format!("${}", totals.cost)),
+        ("CAR AND PARTS:", format!("${}", totals.cost)),
     ] {
         let row = commands
             .spawn((

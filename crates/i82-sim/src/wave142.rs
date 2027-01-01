@@ -220,3 +220,29 @@ fn wave256_race_bots_finish_laps() {
         assert!(done >= 2, "{level} {laps:?}");
     }
 }
+
+// Roadblock7 and Roadblock8 are in the level, but no script line ever orders them.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave257_drivers_without_orders_stay_put() {
+    let Some(mut sim) = load_test_session_mode("t23", GameMode::KillFest, true) else {
+        return;
+    };
+    let places = |sim: &SimSession| -> Vec<_> {
+        let cars = sim.vehicles.iter().filter(|v| {
+            ["Roadblock7", "Roadblock8"]
+                .iter()
+                .any(|name| v.matches_actor(name))
+        });
+        cars.map(|v| v.position).collect()
+    };
+    let start = places(&sim);
+    assert_eq!(start.len(), 2);
+    for _ in 0..150 * 80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    for (a, b) in start.iter().zip(places(&sim)) {
+        assert!(a.distance(b) < 5., "{a} {b}");
+    }
+    assert!(!sim.mode_runtime.match_over);
+}

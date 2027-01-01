@@ -990,6 +990,10 @@ impl ShellState {
             self.open = true;
             self.screen = ShellScreen::Main;
             self.dirty = true;
+        } else if self.trip_garage.is_some() {
+            // Like CANCEL.
+            self.leave_trip_garage();
+            self.status_message = None;
         } else if self.screen != ShellScreen::Main {
             self.screen = ShellScreen::Main;
             self.dirty = true;

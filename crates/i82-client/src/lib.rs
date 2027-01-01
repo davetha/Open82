@@ -3565,6 +3565,7 @@ pub fn setup_initial_scene(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
+    audio_bank: Option<ResMut<I82AudioBank>>,
 ) {
     *render_cfg = launch.0.render_config.clone();
     let vfx = VfxAssets::create(
@@ -3574,9 +3575,14 @@ pub fn setup_initial_scene(
         &mut images,
     );
     commands.insert_resource(vfx);
-    let mut audio_bank = I82AudioBank::new();
-    audio_bank.load_vol_overrides(vfs.provider.as_ref(), &launch.0.level);
-    commands.insert_resource(audio_bank);
+    // The menu's startup may already have put the saved volumes in the bank.
+    if let Some(mut bank) = audio_bank {
+        bank.load_vol_overrides(vfs.provider.as_ref(), &launch.0.level);
+    } else {
+        let mut bank = I82AudioBank::new();
+        bank.load_vol_overrides(vfs.provider.as_ref(), &launch.0.level);
+        commands.insert_resource(bank);
+    }
 
     let (cam_pos, cam_target, fog, summary, maybe_sim, maybe_art) =
         if let Some(vdf_name) = &launch.0.vehicle_showcase {
@@ -5582,6 +5588,7 @@ pub fn step_simulation_system(
                     class,
                     position,
                     sound,
+                    projectile_id,
                     ..
                 } => {
                     // The POV flash is attached to the animated POF instead
@@ -5597,42 +5604,53 @@ pub fn step_simulation_system(
                             .first()
                             .is_some_and(|v| v.id == *vehicle_id)
                     {
-                        Some((session.pedestrian.yaw, session.pedestrian.velocity))
+                        Some(session.pedestrian.yaw)
                     } else {
                         session
                             .remote_pedestrians
                             .iter()
                             .find(|p| p.peer_id == *vehicle_id)
-                            .map(|p| (p.yaw, p.velocity))
+                            .map(|p| p.yaw)
                     };
-                    let (shooter_rot, shooter_vel) = on_foot
-                        .map(|(yaw, velocity)| (Quat::from_rotation_y(yaw), velocity))
+                    let shooter_rot = on_foot
+                        .map(Quat::from_rotation_y)
                         .or_else(|| {
                             session
                                 .vehicles
                                 .iter()
                                 .find(|v| v.id == *vehicle_id)
-                                .map(|v| (v.rotation, v.velocity))
+                                .map(|v| v.rotation)
                         })
-                        .unwrap_or((Quat::IDENTITY, Vec3::ZERO));
+                        .unwrap_or(Quat::IDENTITY);
                     match class {
-                        WeaponClass::Slug => {
-                            sim_res
-                                .pending_muzzle_flashes
-                                .push((*position, shooter_rot, 0));
+                        WeaponClass::Slug | WeaponClass::Cannon => {
+                            if *class == WeaponClass::Slug {
+                                sim_res
+                                    .pending_muzzle_flashes
+                                    .push((*position, shooter_rot, 0));
+                            }
                             let s1 = (sim_res.session.sim_time * 97.0).sin();
                             let s2 = (sim_res.session.sim_time * 173.3).cos();
-                            // R10: rotate shell ejection velocity into vehicle space and inherit
-                            // vehicle velocity, with randomized spin and 1.1s arc lifetime.
-                            let local_eject =
-                                Vec3::new(2.4 + s1 * 1.4, 3.8 + s2.abs() * 1.8, -1.4 + s2 * 0.9);
+                            // 0x101c8b00: thrown at 5 m/s along the gun's `_POE` node, sideways and
+                            // 30 degrees up. Light, heavy and cannon are puffs 0x11, 0x12 and 0x13.
+                            let local_eject = Quat::from_rotation_z(30f32.to_radians())
+                                * Vec3::new(5.0 + s1 * 0.8, s2 * 0.6, s1 * s2 * 0.4);
+                            let fast = projectile_id.is_some_and(|id| {
+                                let mut shots = sim_res.session.projectiles.iter();
+                                shots.any(|p| p.id == id && p.max_speed > 200.0)
+                            });
+                            let size = match class {
+                                WeaponClass::Cannon => 0.30,
+                                _ if fast => 0.20,
+                                _ => 0.15,
+                            };
                             commands.spawn((
                                 ParticleVfx {
-                                    velocity: shooter_vel + shooter_rot * local_eject,
+                                    velocity: shooter_rot * local_eject,
                                     age: 0.0,
-                                    max_age: 1.1,
-                                    start_scale: 0.16,
-                                    end_scale: 0.14,
+                                    max_age: 2.0,
+                                    start_scale: size,
+                                    end_scale: size,
                                     gravity: 19.6,
                                 },
                                 SpinningParticle {

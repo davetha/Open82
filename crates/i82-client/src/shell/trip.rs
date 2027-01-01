@@ -139,6 +139,13 @@ impl ShellState {
             let (vdf, text) = self.current_loadout(catalog);
             self.trip_car = Some(TripCar { vdf, text });
         }
+        self.leave_trip_garage();
+        self.status_message =
+            buy.then(|| format!("Car ready for the next mission. ${} left.", self.trip_cash));
+    }
+
+    /// Puts the free car back and returns to the page the trip garage was opened from.
+    pub fn leave_trip_garage(&mut self) {
         let Some(trip) = self.trip_garage.take() else {
             return;
         };
@@ -148,8 +155,6 @@ impl ShellState {
         if matches!(self.screen, ShellScreen::Garage | ShellScreen::Repaint) {
             self.screen = trip.back;
         }
-        self.status_message =
-            buy.then(|| format!("Car ready for the next mission. ${} left.", self.trip_cash));
         self.dirty = true;
     }
 

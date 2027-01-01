@@ -50,6 +50,7 @@ impl Plugin for DynaDyneShellPlugin {
         let base_url = default_server_base_url();
         app.init_resource::<ShellCatalogRes>()
             .init_resource::<PendingShellActions>()
+            .insert_resource(I82AudioBank::new())
             .insert_resource(ShellArtCache::new(base_url.clone()))
             .insert_resource(ShellNetClient::new(base_url))
             .init_resource::<ShellScroll>()
@@ -2561,6 +2562,17 @@ fn shell_button_system(
             ShellAction::OptionsCyclePreset => {
                 let next = GraphicsPreset::from_config(&render_cfg).next();
                 next.apply(&mut render_cfg);
+                if next == GraphicsPreset::Classic1999 {
+                    render_cfg.car_shine = true;
+                    render_cfg.water_reflections = true;
+                    shell.particle_detail = 1.0;
+                    if let Some(flare) = lens_flare.as_deref_mut() {
+                        flare.enabled = true;
+                    }
+                    if let Some(sim) = active_sim.as_deref_mut() {
+                        sim.session.world.particle_detail = 1.0;
+                    }
+                }
                 let later = reload_for_graphics(shell, &mut pending, &net, active_sim.as_deref());
                 shell.status_message = Some(format!("Graphics preset: {}{later}", next.label()));
                 shell.dirty = true;
