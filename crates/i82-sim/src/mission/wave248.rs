@@ -183,12 +183,31 @@ fn wave248_players_of_one_room_start_apart() {
             .filter_map(|place| {
                 let mut sim = crate::tests::load_test_session_mode("m10", mode, false)?;
                 sim.set_local_peer_id(Some(place as u32 + 1));
-                sim.place_for_match(place);
+                sim.place_for_match(place, place);
                 Some(sim.vehicles[0].position)
             })
             .collect();
         for (i, a) in starts.iter().enumerate() {
             assert!(starts[..i].iter().all(|b| a.distance(*b) > 4.), "{mode:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn two_of_one_team_start_apart_whoever_joined_between_them() {
+    for level in ["m02", "m10"] {
+        for team in [1, 2] {
+            let starts = [(0, 0), (2, 1)].map(|(place, in_team)| {
+                let mode = GameMode::CaptureTheTrout;
+                let mut sim = crate::tests::load_test_session_mode(level, mode, false).unwrap();
+                sim.set_local_peer_id(Some(place as u32 + 1));
+                sim.set_local_team(team);
+                sim.place_for_match(place, in_team);
+                assert_eq!(sim.vehicles[0].team, team);
+                sim.vehicles[0].position
+            });
+            assert!(starts[0].distance(starts[1]) > 4., "{level} team {team}");
         }
     }
 }

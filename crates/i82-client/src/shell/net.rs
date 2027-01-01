@@ -490,6 +490,15 @@ impl ShellNetClient {
         self.peers.iter().filter(|p| p.peer_id < own).count()
     }
 
+    /// The same among the players of one's own team.
+    pub fn place_in_team(&self) -> usize {
+        let Some(own) = self.local_peer_id else {
+            return 0;
+        };
+        let mates = self.peers.iter().filter(|p| p.team == self.local_team);
+        mates.filter(|p| p.peer_id < own).count()
+    }
+
     /// Earlier packets are still waiting to leave, so a newer position can take their place.
     pub fn upload_is_behind(&self) -> bool {
         self.ws_handle.as_ref().is_some_and(PlatformWs::is_behind)

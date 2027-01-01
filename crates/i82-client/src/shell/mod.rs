@@ -3204,7 +3204,8 @@ fn shell_net_and_art_poll_system(
             sim.session.set_low_gravity(net.room_low_gravity());
             sim.session.set_lost_weather(net.room_weather());
             crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
-            sim.session.place_for_match(net.place_in_room());
+            sim.session
+                .place_for_match(net.place_in_room(), net.place_in_team());
             sim.session.set_mp_ai_config(
                 net.room_ai_bots,
                 net.room_ai_difficulty,
@@ -3607,8 +3608,11 @@ fn handle_ws_packet(
             }
             let player_name = shell.as_deref().map(|sh| sh.player_name.clone());
             if let Some(sh) = shell {
-                sh.status_message =
-                    Some(format!("Joined room '{room_name}' ({arena} / {mode_str})"));
+                sh.status_message = Some(format!(
+                    "Joined room '{room_name}' ({} / {})",
+                    state::level_title(&arena),
+                    ui::mode_name(&mode_str)
+                ));
                 if !sync_launch {
                     let mode = GameMode::from_str_lossy(&mode_str);
                     let (car_vdf, vdf_text) = sh.current_loadout(catalog);
@@ -3638,7 +3642,8 @@ fn handle_ws_packet(
                 sim.session.set_low_gravity(net.room_low_gravity());
                 sim.session.set_lost_weather(net.room_weather());
                 crate::apply_local_team_and_relocate(&mut sim.session, net.local_team);
-                sim.session.place_for_match(net.place_in_room());
+                sim.session
+                    .place_for_match(net.place_in_room(), net.place_in_team());
                 sim.session
                     .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
             }

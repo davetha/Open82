@@ -2630,7 +2630,7 @@ fn render_instant_action_screen(
 }
 
 /// Players see the mode's name, not its code ("ctt").
-fn mode_name(code: &str) -> String {
+pub(super) fn mode_name(code: &str) -> String {
     i82_sim::modes::GameMode::parse(code)
         .map_or_else(|| code.to_string(), |m| m.label().to_string())
 }
@@ -2708,7 +2708,10 @@ fn render_multiplayer_screen(
                     width: Val::Percent(100.0),
                     flex_grow: 1.0,
                     flex_direction: FlexDirection::Row,
+                    // Side by side where both fit, else the chat goes below.
+                    flex_wrap: FlexWrap::Wrap,
                     column_gap: Val::Px(10.0),
+                    row_gap: Val::Px(8.0),
                     ..default()
                 },
             ))
@@ -2719,7 +2722,9 @@ fn render_multiplayer_screen(
                 BackgroundColor(C_CRT_BG),
                 BorderColor::all(C_MINT),
                 Node {
-                    width: Val::Percent(52.0),
+                    flex_basis: Val::Percent(50.0),
+                    flex_grow: 1.0,
+                    min_width: Val::Px(250.0),
                     padding: UiRect::all(Val::Px(8.0)),
                     border: UiRect::all(Val::Px(1.0)),
                     flex_direction: FlexDirection::Column,
@@ -2929,6 +2934,8 @@ fn render_multiplayer_screen(
                     ChildOf(left),
                     Node {
                         flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        row_gap: Val::Px(5.0),
                         column_gap: Val::Px(5.0),
                         ..default()
                     },
@@ -2956,6 +2963,8 @@ fn render_multiplayer_screen(
                 ChildOf(left),
                 Node {
                     flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: Val::Px(6.0),
                     column_gap: Val::Px(6.0),
                     margin: UiRect::top(Val::Auto),
                     ..default()
@@ -3003,7 +3012,9 @@ fn render_multiplayer_screen(
                 BackgroundColor(C_CRT_BG),
                 BorderColor::all(C_CRT_BORDER),
                 Node {
-                    width: Val::Percent(48.0),
+                    flex_basis: Val::Percent(40.0),
+                    flex_grow: 1.0,
+                    min_width: Val::Px(250.0),
                     padding: UiRect::all(Val::Px(8.0)),
                     border: UiRect::all(Val::Px(1.0)),
                     flex_direction: FlexDirection::Column,

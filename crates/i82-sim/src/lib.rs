@@ -2867,8 +2867,8 @@ impl SimSession {
     }
 
     /// Online, every machine would put its own player on the same first marker. `place` is the
-    /// player's place in the room.
-    pub fn place_for_match(&mut self, place: usize) {
+    /// player's place in the room, `in_team` among the players of the same team.
+    pub fn place_for_match(&mut self, place: usize, in_team: usize) {
         if self.mission_runtime.is_some() || self.mode_runtime.match_time > 15. {
             return;
         }
@@ -2879,7 +2879,18 @@ impl SimSession {
         let teams = mode.mode == GameMode::CaptureTheTrout || mode.team_count >= 2;
         let others: Vec<_> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
         let car = &self.vehicles[index];
-        let (mut pos, rot) = pick_team_spawn(&self.world, car.team, teams, &others, car.id, place);
+        let own: Vec<_> = self
+            .world
+            .spawn_points
+            .iter()
+            .filter(|p| teams && car.team > 0 && p.team == car.team)
+            .collect();
+        let (mut pos, rot) = if own.is_empty() {
+            pick_team_spawn(&self.world, car.team, teams, &others, car.id, place)
+        } else {
+            let marker = own[in_team % own.len()];
+            (marker.position, marker.rotation)
+        };
         pos.y = self.world.sample_ground(pos).height + 0.08;
         self.vehicles[index].reset_at(pos, rot);
     }
