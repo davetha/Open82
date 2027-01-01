@@ -27,12 +27,28 @@ pub enum PuffKind {
     Paint,
     /// Type 0x17, `a_chaf1.tga`.
     Chaff,
+    /// Type 0x06, the white smoke a flare leaves.
+    Steam,
+    /// Type 0x05, black smoke above a fire.
+    Soot,
+    /// `pfx_oilfire.tga` (0x10185ea0).
+    Fire,
+    /// Type 0x1c, the flare itself, drawn where the decoy is.
+    Flare,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 11;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
 const RIBBON: usize = KINDS;
+/// Marks trail entries that belong to a flare's slot instead of a projectile.
+const FLARE_ID: u64 = 1 << 63;
 const MAX_PUFFS: usize = 6000;
+/// Fire and its smoke are metres wide, so a browser gets fewer.
+const MAX_FIRE: usize = if cfg!(target_arch = "wasm32") {
+    300
+} else {
+    1200
+};
 /// 0x10198a68..0x10198c5b.
 const RIBBON_SECONDS: f32 = 1.0;
 const RIBBON_V: f32 = 0.125;
@@ -62,6 +78,7 @@ struct Puff {
     life: f32,
     turn: f32,
     spin: f32,
+    smoked: bool,
 }
 
 impl Puff {
@@ -72,7 +89,10 @@ impl Puff {
             PuffKind::Shell => 3.0 + 2.0 * r,
             PuffKind::Chip | PuffKind::Havik | PuffKind::Magma => 1.0 + 2.0 * r,
             PuffKind::Paint => 3.0 + 4.0 * r,
-            PuffKind::Chaff => 5.0,
+            PuffKind::Chaff | PuffKind::Flare => 5.0,
+            PuffKind::Steam => 1.5 + r,
+            PuffKind::Soot => 5.0 + 2.0 * r,
+            PuffKind::Fire => 1.5 + r,
         };
         let (vel, accel) = match kind {
             PuffKind::Paint => {
@@ -80,9 +100,10 @@ impl Puff {
                 (vel, -vel / life)
             }
             PuffKind::Chaff => (vel, -vel),
+            PuffKind::Soot => (vel, Vec3::Y * -0.1),
             _ => (vel, Vec3::ZERO),
         };
-        let spins = kind != PuffKind::Missile;
+        let spins = !matches!(kind, PuffKind::Missile | PuffKind::Flare);
         Self {
             kind,
             pos,
@@ -92,6 +113,7 @@ impl Puff {
             life,
             turn: if spins { unit(rng) * TAU } else { 0.0 },
             spin: if spins { unit(rng) * 4.0 - 2.0 } else { 0.0 },
+            smoked: false,
         }
     }
 
@@ -108,7 +130,13 @@ impl Puff {
         if self.kind == PuffKind::Chaff {
             self.pos.y -= 0.25 * ((self.age * self.age) - (self.age - dt).powi(2));
         }
-        self.turn += self.spin * dt;
+        let slowing = matches!(self.kind, PuffKind::Steam | PuffKind::Soot | PuffKind::Fire);
+        let left = if slowing {
+            (1.0 - self.age / self.life).max(0.0)
+        } else {
+            1.0
+        };
+        self.turn += self.spin * left * dt;
         self.age < self.life
     }
 
@@ -121,6 +149,10 @@ impl Puff {
             PuffKind::Chip | PuffKind::Havik | PuffKind::Magma => 1.5 * (PI * k).sin().max(0.0),
             PuffKind::Paint => 0.5 + 7.5 * (k - 0.5 * k * k),
             PuffKind::Chaff => 0.5 + 1.1 * t,
+            PuffKind::Steam => 2.5 + 1.5 * k,
+            PuffKind::Soot => 2.0 + 4.0 * k,
+            PuffKind::Fire => 1.2 + 1.2 * k,
+            PuffKind::Flare => 2.0,
         }
     }
 
@@ -132,6 +164,9 @@ impl Puff {
             PuffKind::Chip | PuffKind::Havik | PuffKind::Magma => (0.2, 0.2),
             PuffKind::Paint => (0.0, 1.0),
             PuffKind::Chaff => (0.0, 0.25),
+            PuffKind::Steam => (0.5, 0.5),
+            PuffKind::Soot | PuffKind::Fire => (0.2, 0.8),
+            PuffKind::Flare => (0.2, 0.3),
         };
         let k = self.age / self.life;
         if k < fade_in {
@@ -228,9 +263,60 @@ impl Default for ShotPuffs {
     }
 }
 
+/// Colour of a mesh slot's material.
+pub fn tint(slot: usize) -> Color {
+    if slot == PuffKind::Flare as usize {
+        Color::srgb_u8(200, 166, 128)
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Flames go over their own smoke.
+pub fn depth_bias(slot: usize) -> f32 {
+    if slot == PuffKind::Fire as usize {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// The original blends in plain 8-bit colours, where the bright, nearly clear edge of the fire
+/// picture vanishes. We blend in linear light, which would show it as a hard rim.
+pub fn soften_edge(image: &mut Image) {
+    use bevy::render::render_resource::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb};
+    if !matches!(image.texture_descriptor.format, Rgba8Unorm | Rgba8UnormSrgb) {
+        return;
+    }
+    for px in image.data.iter_mut().flatten().skip(3).step_by(4) {
+        let a = f32::from(*px) / 255.0;
+        *px = (a * a * 255.0) as u8;
+    }
+}
+
+/// One burning puff. It turns into black smoke halfway through its life.
+pub fn fire(commands: &mut Commands, pos: Vec3, vel: Vec3) {
+    queue(commands, PuffKind::Fire, pos, vel);
+}
+
+pub fn soot(commands: &mut Commands, pos: Vec3, vel: Vec3) {
+    queue(commands, PuffKind::Soot, pos, vel);
+}
+
+fn queue(commands: &mut Commands, kind: PuffKind, pos: Vec3, vel: Vec3) {
+    commands.queue(move |world: &mut World| {
+        if let Some(mut puffs) = world.get_resource_mut::<ShotPuffs>() {
+            puffs.add(kind, pos, vel);
+        }
+    });
+}
+
 impl ShotPuffs {
     fn add(&mut self, kind: PuffKind, pos: Vec3, vel: Vec3) {
-        if self.puffs.len() < MAX_PUFFS {
+        let burning = |k: PuffKind| matches!(k, PuffKind::Fire | PuffKind::Soot);
+        let full =
+            burning(kind) && self.puffs.iter().filter(|p| burning(p.kind)).count() >= MAX_FIRE;
+        if self.puffs.len() < MAX_PUFFS && !full {
             let puff = Puff::new(kind, pos, vel, &mut self.rng);
             self.puffs.push(puff);
         }
@@ -262,9 +348,29 @@ impl ShotPuffs {
             }
         }
         let alive = |id: &u64| sim.projectiles.iter().any(|p| p.id == *id);
-        self.last.retain(|id, _| alive(id));
+        self.last.retain(|id, _| {
+            alive(id) || (id & FLARE_ID != 0 && sim.decoys.iter().any(|d| d.is_flare))
+        });
         for (id, r) in &mut self.ribbons {
             r.live = alive(id);
+        }
+        // 0x10191ffb: a glow two metres wide, with white smoke about every metre.
+        self.puffs.retain(|p| p.kind != PuffKind::Flare);
+        for (slot, d) in sim.decoys.iter().enumerate().filter(|(_, d)| d.is_flare) {
+            let id = FLARE_ID | slot as u64;
+            if self
+                .last
+                .get(&id)
+                .is_some_and(|at| at.distance_squared(d.position) > 30.0 * 30.0)
+            {
+                self.last.remove(&id);
+            }
+            self.lay(id, PuffKind::Steam, 1.0, d.position);
+            self.add(PuffKind::Flare, d.position, Vec3::ZERO);
+            if let Some(glow) = self.puffs.last_mut() {
+                // The glow is made anew every frame, so only its place in the fade matters.
+                glow.age = glow.life * (1.0 - (d.ttl / 5.0).clamp(0.05, 0.8));
+            }
         }
         // 0x101a2370: the canister bursts once, when it starts to fall.
         for (slot, d) in sim.decoys.iter().enumerate().filter(|(_, d)| !d.is_flare) {
@@ -290,7 +396,18 @@ impl ShotPuffs {
     }
 
     fn step(&mut self, dt: f32) {
-        self.puffs.retain_mut(|p| p.step(dt));
+        let mut smoke = Vec::new();
+        self.puffs.retain_mut(|p| {
+            let alive = p.step(dt);
+            if p.kind == PuffKind::Fire && !p.smoked && p.age >= p.life * 0.5 {
+                p.smoked = true;
+                smoke.push(p.pos);
+            }
+            alive
+        });
+        for pos in smoke {
+            self.add(PuffKind::Soot, pos, Vec3::Y * 2.0);
+        }
         self.ribbons.retain(|_, r| r.step(dt));
     }
 
@@ -300,7 +417,12 @@ impl ShotPuffs {
             let half = p.size() * 0.5;
             let (s, c) = p.turn.sin_cos();
             let (x, y) = ((right * c + up * s) * half, (up * c - right * s) * half);
-            let shade = if p.kind == PuffKind::Shell { 0.74 } else { 1.0 };
+            // Linear values; the soot is the original's grey 32.
+            let shade = match p.kind {
+                PuffKind::Shell => 0.74,
+                PuffKind::Soot => 0.0144,
+                _ => 1.0,
+            };
             out[p.kind as usize].quad(
                 [p.pos - x - y, p.pos + x - y, p.pos + x + y, p.pos - x + y],
                 [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
@@ -383,6 +505,13 @@ pub fn shot_puffs_system(
     };
     state.step(time.delta_secs().min(0.1));
     state.feed(&sim.session);
+    // The fire picture has a dark heart, so nearer puffs must cover farther ones.
+    let eye = cam.translation();
+    state.puffs.sort_unstable_by(|a, b| {
+        b.pos
+            .distance_squared(eye)
+            .total_cmp(&a.pos.distance_squared(eye))
+    });
     let batches = state.batches(cam.translation(), cam.right().into(), cam.up().into());
     for (batch, (mesh, entity)) in batches.into_iter().zip(&state.slots) {
         let Ok(mut visible) = shown.get_mut(*entity) else {
@@ -445,5 +574,17 @@ mod tests {
             x = p.pos.x;
         }
         assert!((p.size() - 4.25).abs() < 0.1, "{}", p.size());
+    }
+
+    #[test]
+    fn a_fire_puff_turns_into_one_puff_of_soot() {
+        let mut s = ShotPuffs::default();
+        s.add(PuffKind::Fire, Vec3::ZERO, Vec3::Y * 2.0);
+        for _ in 0..60 {
+            s.step(0.05);
+        }
+        let kinds: Vec<_> = s.puffs.iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [PuffKind::Soot]);
+        assert!(s.puffs[0].pos.y > 2.0);
     }
 }

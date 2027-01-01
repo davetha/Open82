@@ -1,0 +1,312 @@
+//! The trip's own car and cash, and the garage between its missions.
+
+use i82_sim::SimSession;
+use i82_sim::catalog::{TRIP_MISSIONS, WeaponCatalogEntry};
+use i82_vfs::VfsProvider;
+
+use crate::shell::garage::{GarageEditorState, weapons_with_lost};
+use crate::shell::state::{ShellCatalogRes, ShellScreen, ShellState};
+
+/// The car the next mission starts with.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TripCar {
+    /// A shipped car on the same chassis, so the browser can fetch its parts.
+    pub vdf: String,
+    pub text: String,
+}
+
+/// Set while the garage shows the trip's car instead of the free one.
+#[derive(Debug, Clone)]
+pub struct TripGarage {
+    /// The free car, put back afterwards, and its text for the settings file.
+    pub free: GarageEditorState,
+    pub free_text: Option<String>,
+    free_vehicle_idx: usize,
+    worth: u32,
+    back: ShellScreen,
+}
+
+fn place(level: &str) -> Option<usize> {
+    let code = level.trim().trim_end_matches(".msa");
+    TRIP_MISSIONS
+        .iter()
+        .position(|m| m.0.eq_ignore_ascii_case(code))
+}
+
+impl ShellState {
+    /// The car for this mission. The first one names its own (`usercar.vdf`).
+    pub fn trip_launch_car(&self, level: &str) -> Option<&TripCar> {
+        place(level).filter(|&i| i > 0)?;
+        self.trip_car.as_ref()
+    }
+
+    /// Cash to start this mission with. The trip itself begins with none.
+    pub fn trip_launch_cash(&self, level: &str) -> u32 {
+        match place(level) {
+            Some(0) | None => 0,
+            Some(_) => self.trip_cash,
+        }
+    }
+
+    /// Keeps the cash and the last car driven. Returns what the mission paid, or `None` when an
+    /// earlier mission was only replayed.
+    pub fn bank_mission(&mut self, session: &SimSession, vfs: &dyn VfsProvider) -> Option<i64> {
+        let done = place(&self.active_level)?;
+        if self
+            .last_trip_mission
+            .as_deref()
+            .and_then(place)
+            .is_some_and(|now| now > done)
+        {
+            return None;
+        }
+        let before = self.trip_launch_cash(&self.active_level);
+        self.trip_cash = session.trip_cash();
+        let vdf = session.last_car_file().to_ascii_lowercase();
+        // A built car is called "custom_…" and is the one we already hold.
+        if let Ok(bytes) = vfs.read_bytes(&vdf) {
+            self.trip_car = Some(TripCar {
+                vdf,
+                text: i82_formats::ascii::decode_i82_text(&bytes).to_string(),
+            });
+        }
+        Some(i64::from(self.trip_cash) - i64::from(before))
+    }
+
+    pub fn open_trip_garage(&mut self, catalog: &ShellCatalogRes) {
+        let free = self.garage.clone();
+        let free_text = free
+            .dirty_custom_vdf
+            .then(|| self.current_loadout(catalog).1);
+        let vehicles = self.available_vehicles(catalog);
+        let loaded = match &self.trip_car {
+            Some(car) => self.garage.load_from_vdf_text(
+                &car.text,
+                &vehicles,
+                &catalog.garage,
+                self.lost_features,
+            ),
+            None => vehicles
+                .iter()
+                .position(|v| v.vdf.eq_ignore_ascii_case("litstock.vdf"))
+                .map(|i| {
+                    self.garage
+                        .load_vehicle(&vehicles[i], &catalog.garage, self.lost_features);
+                    (i, vehicles[i].name.clone())
+                })
+                .ok_or_else(|| "no starting car".to_string()),
+        };
+        self.status_message = match loaded {
+            Ok((idx, name)) => {
+                let trip = TripGarage {
+                    free,
+                    free_text,
+                    free_vehicle_idx: self.ia_vehicle_idx,
+                    worth: 0,
+                    back: self.screen,
+                };
+                self.ia_vehicle_idx = idx;
+                self.garage.part_filter = 0;
+                self.garage_snapshot = Some(self.garage.clone());
+                self.screen = ShellScreen::Garage;
+                self.trip_garage = Some(trip);
+                let worth = self.garage_cost(catalog);
+                if let Some(trip) = &mut self.trip_garage {
+                    trip.worth = worth;
+                }
+                if let Some(first) = weapons_with_lost(&catalog.garage, self.lost_features)
+                    .iter()
+                    .position(|w| w.item_type == 0 && self.part_on_sale(w))
+                {
+                    self.garage.selected_part_idx = first;
+                }
+                Some(format!("Your trip car: {name}"))
+            }
+            Err(e) => {
+                self.garage = free;
+                Some(format!("This car can't be changed: {e}"))
+            }
+        };
+        self.dirty = true;
+    }
+
+    /// Leaves the trip garage, buying the changes or dropping them.
+    pub fn close_trip_garage(&mut self, catalog: &ShellCatalogRes, buy: bool) {
+        let cash = self.trip_balance(catalog);
+        if buy && let Some(cash) = cash {
+            self.trip_cash = cash.max(0) as u32;
+            let (vdf, text) = self.current_loadout(catalog);
+            self.trip_car = Some(TripCar { vdf, text });
+        }
+        let Some(trip) = self.trip_garage.take() else {
+            return;
+        };
+        self.garage = trip.free;
+        self.ia_vehicle_idx = trip.free_vehicle_idx;
+        self.garage_snapshot = None;
+        if matches!(self.screen, ShellScreen::Garage | ShellScreen::Repaint) {
+            self.screen = trip.back;
+        }
+        self.status_message =
+            buy.then(|| format!("Car ready for the next mission. ${} left.", self.trip_cash));
+        self.dirty = true;
+    }
+
+    fn garage_cost(&self, catalog: &ShellCatalogRes) -> u32 {
+        self.garage
+            .compute_totals(
+                &self.current_vehicle(catalog),
+                &catalog.garage,
+                self.lost_features,
+            )
+            .cost
+    }
+
+    /// Cash left once this car is paid for: removed parts are refunded in full (shell 0x1001ef10).
+    pub fn trip_balance(&self, catalog: &ShellCatalogRes) -> Option<i64> {
+        let trip = self.trip_garage.as_ref()?;
+        Some(
+            i64::from(self.trip_cash) + i64::from(trip.worth)
+                - i64::from(self.garage_cost(catalog)),
+        )
+    }
+
+    /// The trip garage lists a part once its mission is reached (shell 0x1001224d).
+    pub fn part_on_sale(&self, part: &WeaponCatalogEntry) -> bool {
+        self.trip_garage.is_none()
+            || part.mission_available as usize <= place(&self.trip_place()).unwrap_or(0) + 1
+    }
+
+    /// Why the trip garage refuses the change from `before` to the present build.
+    pub fn trip_refusal(
+        &self,
+        before: &GarageEditorState,
+        catalog: &ShellCatalogRes,
+    ) -> Option<&'static str> {
+        let balance = self.trip_balance(catalog)?;
+        let mut old = self.clone();
+        old.garage = before.clone();
+        if balance < 0 && balance < old.trip_balance(catalog)? {
+            return Some("You can't afford that.");
+        }
+        let count = |build: &GarageEditorState, id: &str| {
+            build
+                .placements
+                .iter()
+                .filter(|p| p.part_id.eq_ignore_ascii_case(id))
+                .count()
+        };
+        weapons_with_lost(&catalog.garage, self.lost_features)
+            .iter()
+            .any(|w| !self.part_on_sale(w) && count(&self.garage, &w.id) > count(before, &w.id))
+            .then_some("That part is not for sale yet.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KeyBindings;
+    use i82_sim::catalog::{GarageCatalog, VehicleCatalogEntry};
+    use i82_sim::modes::GameMode;
+
+    fn shell_with(cash: u32, place: &str) -> (ShellState, ShellCatalogRes) {
+        let mut parts = crate::shell::garage::lost_vault_garage_weapons();
+        parts.truncate(2);
+        for (part, from) in parts.iter_mut().zip([1, 7]) {
+            part.cost = 500;
+            part.mission_available = from;
+        }
+        let mut car: VehicleCatalogEntry = crate::shell::garage::lost_vault_garage_vehicles()
+            .into_iter()
+            .next()
+            .expect("a lost car");
+        car.vdf = "litstock.vdf".into();
+        car.cost = 3000;
+        car.variants.clear();
+        let catalog = ShellCatalogRes {
+            garage: GarageCatalog {
+                vehicles: vec![car],
+                weapons: parts,
+                ..Default::default()
+            },
+            loaded: true,
+            ..Default::default()
+        };
+        let mut shell = ShellState::new(
+            true,
+            "m10".into(),
+            GameMode::KillFest,
+            None,
+            KeyBindings::default(),
+        );
+        shell.last_trip_mission = Some(place.into());
+        shell.trip_cash = cash;
+        shell.screen = ShellScreen::MatchResult;
+        (shell, catalog)
+    }
+
+    fn mount(shell: &mut ShellState, catalog: &ShellCatalogRes, part: usize) {
+        shell
+            .garage
+            .placements
+            .push(crate::shell::garage::PlacedPart {
+                space_name: "Roof".into(),
+                part_id: catalog.garage.weapons[part].id.clone(),
+                x: 0,
+                y: 0,
+            });
+    }
+
+    #[test]
+    fn wave255_trip_garage_charges_refunds_and_gives_the_free_car_back() {
+        let (mut shell, catalog) = shell_with(700, "t04");
+        shell.garage.variant_name = "My free car".into();
+        shell.open_trip_garage(&catalog);
+        assert_eq!(shell.trip_balance(&catalog), Some(700));
+
+        // One part is affordable, two are not.
+        let before = shell.garage.clone();
+        mount(&mut shell, &catalog, 0);
+        assert_eq!(shell.trip_refusal(&before, &catalog), None);
+        assert_eq!(shell.trip_balance(&catalog), Some(200));
+        let before = shell.garage.clone();
+        mount(&mut shell, &catalog, 0);
+        assert_eq!(
+            shell.trip_refusal(&before, &catalog),
+            Some("You can't afford that.")
+        );
+        shell.garage = before;
+
+        shell.close_trip_garage(&catalog, true);
+        assert_eq!(shell.trip_cash, 200);
+        assert_eq!(shell.screen, ShellScreen::MatchResult);
+        assert_eq!(shell.garage.variant_name, "My free car");
+        let car = shell.trip_launch_car("t04").expect("the bought car");
+        assert!(car.text.contains(&catalog.garage.weapons[0].id));
+        assert!(shell.trip_launch_car("t01").is_none());
+        assert!(shell.trip_launch_car("m04").is_none());
+        assert_eq!(shell.trip_launch_cash("t01"), 0);
+
+        // Cancelling keeps cash and car.
+        let bought = shell.trip_car.clone();
+        shell.open_trip_garage(&catalog);
+        shell.garage.placements.clear();
+        shell.close_trip_garage(&catalog, false);
+        assert_eq!((shell.trip_cash, &shell.trip_car), (200, &bought));
+    }
+
+    #[test]
+    fn wave255_trip_garage_sells_parts_from_their_mission_on() {
+        for (place, on_sale) in [("t07", false), ("t08", true)] {
+            let (mut shell, catalog) = shell_with(9000, place);
+            assert!(shell.part_on_sale(&catalog.garage.weapons[1]));
+            shell.open_trip_garage(&catalog);
+            assert_eq!(shell.part_on_sale(&catalog.garage.weapons[1]), on_sale);
+            let before = shell.garage.clone();
+            mount(&mut shell, &catalog, 1);
+            assert_eq!(shell.trip_refusal(&before, &catalog).is_none(), on_sale);
+        }
+    }
+}

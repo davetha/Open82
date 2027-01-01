@@ -4,6 +4,7 @@ pub mod garage;
 pub mod net;
 pub mod save;
 pub mod state;
+pub mod trip;
 pub mod ui;
 
 use bevy::app::AppExit;
@@ -275,6 +276,8 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     state.completed_missions = saved.completed_missions;
     state.last_trip_mission = saved.last_trip_mission;
     state.trip_skill = saved.trip_skill.unwrap_or(1).min(2);
+    state.trip_cash = saved.trip_cash;
+    state.trip_car = saved.trip_car;
     for (own, slot) in state.trip_save_slots.iter_mut().zip(saved.trip_save_slots) {
         *own = slot;
     }
@@ -371,6 +374,11 @@ fn persist_shell_settings(
     lens_flare: Option<&LensFlareOverlayState>,
     audio_bank: Option<&I82AudioBank>,
 ) -> Result<(), String> {
+    // The trip garage borrows the editor; the free car is what these settings keep.
+    let garage = shell
+        .trip_garage
+        .as_ref()
+        .map_or(&shell.garage, |t| &t.free);
     let settings = ShellPersistedSettings {
         player_name: shell.player_name.clone(),
         server_base_url: Some(net.server_base_url.clone()),
@@ -393,16 +401,20 @@ fn persist_shell_settings(
         subtitles_enabled: shell.subtitles_enabled,
         bail_out_dive: shell.bail_out_dive,
         particle_detail: shell.particle_detail,
-        vehicle_vdf: Some(shell.garage.vehicle_vdf.clone()).filter(|v| !v.is_empty()),
-        variant_idx: Some(shell.garage.variant_idx),
-        paint: shell.garage.paint.clone(),
+        vehicle_vdf: Some(garage.vehicle_vdf.clone()).filter(|v| !v.is_empty()),
+        variant_idx: Some(garage.variant_idx),
+        paint: garage.paint.clone(),
         keybindings_json: Some(shell.keybindings.to_json()),
         completed_missions: shell.completed_missions.clone(),
         last_trip_mission: shell.last_trip_mission.clone(),
         trip_skill: Some(shell.trip_skill),
         trip_save_slots: shell.trip_save_slots.to_vec(),
+        trip_cash: shell.trip_cash,
+        trip_car: shell.trip_car.clone(),
         lobby: Some(state::LobbyChoices::of(shell)),
-        custom_vdf: if catalog.loaded {
+        custom_vdf: if let Some(trip) = &shell.trip_garage {
+            trip.free_text.clone()
+        } else if catalog.loaded {
             (shell.garage.dirty_custom_vdf).then(|| shell.current_loadout(catalog).1)
         } else {
             shell.saved_custom_vdf.clone()
@@ -815,10 +827,11 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
 
     pending.next_mode = Some(spec.mode);
     if spec.is_mission {
+        let car = shell.trip_launch_car(&clean).cloned();
         pending.clear_vehicle_vdf = true;
-        pending.next_vehicle_vdf = None;
+        pending.next_vehicle_vdf = car.as_ref().map(|c| c.vdf.clone());
         pending.clear_custom_vdf = true;
-        pending.next_custom_vdf = None;
+        pending.next_custom_vdf = car.map(|c| c.text);
         pending.next_solo_bots = None;
         pending.next_ai_skill = Some(shell.trip_skill);
         pending.next_time_limit_min = Some(0);
@@ -1084,6 +1097,28 @@ fn shell_button_system(
             shell.dirty = true;
             continue;
         }
+        if shell.trip_garage.is_some()
+            && !matches!(shell.screen, ShellScreen::Garage | ShellScreen::Repaint)
+        {
+            shell.close_trip_garage(&catalog, false);
+        }
+        let trip_build = shell.trip_garage.is_some().then(|| shell.garage.clone());
+        if trip_build.is_some()
+            && matches!(
+                action,
+                ShellAction::GarageCycleVariant(_)
+                    | ShellAction::ChassisSelectVehicle(_)
+                    | ShellAction::GarageRestoreStock
+                    | ShellAction::GarageLoadVdf
+                    | ShellAction::GarageEquipAndDrive
+                    | ShellAction::Nav(ShellScreen::Chassis)
+            )
+        {
+            shell.status_message =
+                Some("On the trip you keep the car you finished the last mission in.".into());
+            shell.dirty = true;
+            continue;
+        }
         let discard_ok = std::mem::take(&mut shell.discard_confirm);
         if matches!(
             action,
@@ -1200,6 +1235,8 @@ fn shell_button_system(
                     .completed_missions
                     .retain(|m| !m.to_ascii_lowercase().starts_with('t'));
                 shell.last_trip_mission = Some("t01".into());
+                shell.trip_cash = 0;
+                shell.trip_car = None;
                 queue_arena_launch(
                     shell,
                     &mut pending,
@@ -1225,10 +1262,13 @@ fn shell_button_system(
             }
             ShellAction::TripSaveToSlot(idx) => {
                 let cur_mission = shell.trip_place();
+                let (cash, car) = (shell.trip_cash, shell.trip_car.clone());
                 if let Some(slot) = shell.trip_save_slots.get_mut(idx) {
                     *slot = Some(crate::shell::state::TripSaveSlot {
                         mission: cur_mission.clone(),
                         completed: shell.completed_missions.clone(),
+                        cash,
+                        car,
                     });
                     shell.status_message = Some(format!(
                         "Saved Trip progress ({}, {}/17 cleared) to Slot {}",
@@ -1243,6 +1283,8 @@ fn shell_button_system(
                 if let Some(Some(slot)) = shell.trip_save_slots.get(idx).cloned() {
                     shell.completed_missions = slot.completed;
                     shell.last_trip_mission = Some(slot.mission.clone());
+                    shell.trip_cash = slot.cash;
+                    shell.trip_car = slot.car;
                     let mission = slot.mission;
                     queue_arena_launch(
                         shell,
@@ -1791,6 +1833,7 @@ fn shell_button_system(
                     let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                     if let Some((widx, _)) = all_weapons.iter().enumerate().find(|(_, w)| {
                         w.item_type == u32::from(shell.garage.part_filter.min(2))
+                            && shell.part_on_sale(w)
                             && crate::shell::garage::part_allowed_in_space(w, space)
                     }) {
                         shell.garage.selected_part_idx = widx;
@@ -1806,7 +1849,7 @@ fn shell_button_system(
                     if let Some((idx, _)) = all_weapons
                         .iter()
                         .enumerate()
-                        .find(|(_, w)| w.item_type == u32::from(f))
+                        .find(|(_, w)| w.item_type == u32::from(f) && shell.part_on_sale(w))
                     {
                         shell.garage.selected_part_idx = idx;
                     }
@@ -1830,7 +1873,10 @@ fn shell_button_system(
                 let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
                 let count = all_weapons
                     .iter()
-                    .filter(|w| w.item_type == u32::from(shell.garage.part_filter.min(2)))
+                    .filter(|w| {
+                        w.item_type == u32::from(shell.garage.part_filter.min(2))
+                            && shell.part_on_sale(w)
+                    })
                     .count();
                 let pages = count.div_ceil(6).max(1) as i32;
                 shell.garage.part_page =
@@ -2801,9 +2847,23 @@ fn shell_button_system(
                     );
                 }
             }
+            ShellAction::TripCustomize => shell.open_trip_garage(&catalog),
+            ShellAction::TripGarageLeave(buy) => shell.close_trip_garage(&catalog, buy),
             ShellAction::QuitApp => {
                 exit.write(AppExit::Success);
             }
+        }
+        if let Some(before) = trip_build
+            && let Some(why) = shell.trip_refusal(&before, &catalog)
+        {
+            shell.garage = before;
+            shell.status_message = Some(why.into());
+            shell.dirty = true;
+        }
+        if shell.trip_garage.is_some()
+            && !matches!(shell.screen, ShellScreen::Garage | ShellScreen::Repaint)
+        {
+            shell.close_trip_garage(&catalog, false);
         }
         if let Err(err) = persist_shell_settings(
             shell,
@@ -3024,6 +3084,10 @@ fn shell_net_and_art_poll_system(
         }
         sh.prev_match_over = sim.session.mode_runtime.match_over;
         sh.dirty = true;
+        if sim.session.mission_runtime.is_some() {
+            sim.session
+                .set_trip_cash(sh.trip_launch_cash(&sh.active_level));
+        }
         if let Some(pid) = net.local_peer_id {
             sim.session.set_local_peer_id(Some(pid));
             sim.session.set_local_driver_name(&sh.player_name);
@@ -3063,6 +3127,7 @@ fn shell_net_and_art_poll_system(
         && let Some(sh) = shell.as_deref_mut()
     {
         let next = next_campaign_mission(&sh.active_level);
+        let mut pay = None;
         if succeeded {
             if let Some(saved) = ShellPersistedSettings::changed_elsewhere() {
                 sh.adopt_progress(saved);
@@ -3075,11 +3140,16 @@ fn shell_net_and_art_poll_system(
             {
                 sh.completed_missions.push(code);
             }
+            if let Some(sim) = active_sim.as_deref() {
+                pay = sh.bank_mission(&sim.session, vfs.provider.as_ref());
+            }
             sh.last_trip_mission =
                 trip_place_after(sh.last_trip_mission.as_deref(), &sh.active_level);
             let mut saved = ShellPersistedSettings::load(sh.game_dir.as_ref()).unwrap_or_default();
             saved.completed_missions = sh.completed_missions.clone();
             saved.last_trip_mission = sh.last_trip_mission.clone();
+            saved.trip_cash = sh.trip_cash;
+            saved.trip_car = sh.trip_car.clone();
             if let Err(err) = saved.save(sh.game_dir.as_ref()) {
                 sh.status_message = Some(err);
             }
@@ -3088,6 +3158,7 @@ fn shell_net_and_art_poll_system(
             level: sh.active_level.clone(),
             succeeded,
             quip,
+            pay,
             next_level: next,
         });
         sh.screen = ShellScreen::MatchResult;

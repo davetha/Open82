@@ -1700,7 +1700,6 @@ pub struct VfxAssets {
     /// Retail DLL `0x10185ea0` (R8): 8 alpha-bucket `pfx_oilfire.tga` & `pfx_smk2.tga` RGB(32,32,32)
     /// materials for smooth 20% fade-in / 80% fade-out flying-chunk fire columns and burning hulks.
     pub oil_fire_fade_mats: [Handle<StandardMaterial>; 8],
-    pub hulk_smoke_fade_mats: [Handle<StandardMaterial>; 8],
     /// Retail DLL `0x10061980` (R8): 8 grayscale `pfx_smk2.tga` tints (`RGB = trunc(510 * cond)`)
     /// for living damaged vehicles (`0 < cond < 0.5`, emitted every `0.2 s` at headlight midpoint).
     pub living_damage_smoke_mats: [Handle<StandardMaterial>; 8],
@@ -1714,7 +1713,7 @@ pub struct VfxAssets {
     pub flare_mat: Handle<StandardMaterial>,
     pub chaff_mat: Handle<StandardMaterial>,
     /// One per `puffs::PuffKind`, then the rocket ribbon.
-    pub puff_mats: [Handle<StandardMaterial>; 8],
+    pub puff_mats: [Handle<StandardMaterial>; 12],
     pub lars_wave_mat: Handle<StandardMaterial>,
     pub laser_flare_mat: Handle<StandardMaterial>,
     pub chip_fx_mat: Handle<StandardMaterial>,
@@ -1860,6 +1859,13 @@ impl VfxAssets {
         let rain_ripple_tex = load(&mut tex, images, "wfx_rain.tga").or_else(|| wake_tex.clone());
         let snow_tex = load(&mut tex, images, "pfx_snow.tga").or_else(|| dust_tex.clone());
         let burn_decal_tex = load(&mut tex, images, "wfx_burn.tga").or_else(|| oil_tex.clone());
+        let fire_tex = oilfire_tex
+            .as_ref()
+            .and_then(|h| images.get(h).cloned())
+            .map(|mut image| {
+                puffs::soften_edge(&mut image);
+                images.add(image)
+            });
         let puff_mats = [
             (flame_tex.clone(), AlphaMode::Blend),
             (smoke_tex.clone(), AlphaMode::Blend),
@@ -1868,12 +1874,21 @@ impl VfxAssets {
             (magma_trail_tex, AlphaMode::Add),
             (paint_tex.clone(), AlphaMode::Blend),
             (chaff_tex.clone(), AlphaMode::Blend),
+            (smoke_tex.clone(), AlphaMode::Blend),
+            (smoke_tex.clone(), AlphaMode::Blend),
+            (fire_tex, AlphaMode::Blend),
+            (flare_tex.clone(), AlphaMode::Add),
             (trail_ribbon_tex, AlphaMode::Blend),
-        ]
-        .map(|(picture, alpha_mode)| {
+        ];
+        let mut slot = 0;
+        let puff_mats = puff_mats.map(|(picture, alpha_mode)| {
+            let kind = slot;
+            slot += 1;
             materials.add(StandardMaterial {
+                base_color: puffs::tint(kind),
                 base_color_texture: picture,
                 alpha_mode,
+                depth_bias: puffs::depth_bias(kind),
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -1890,19 +1905,6 @@ impl VfxAssets {
                 // The picture has a black heart; added light would leave a hollow ring.
                 base_color: Color::WHITE.with_alpha(alpha),
                 base_color_texture: oilfire_tex.clone(),
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            })
-        });
-        let hulk_smoke_fade_mats = std::array::from_fn(|bucket| {
-            let alpha = ((bucket + 1) as f32 / 8.0).clamp(0.08, 0.92);
-            let rgb = 32.0 / 255.0;
-            materials.add(StandardMaterial {
-                base_color: Color::srgba(rgb, rgb, rgb, alpha),
-                base_color_texture: smoke_tex.clone(),
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
@@ -2013,7 +2015,6 @@ impl VfxAssets {
             }),
             grdfir_mats,
             oil_fire_fade_mats,
-            hulk_smoke_fade_mats,
             living_damage_smoke_mats,
             skid_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.12, 0.12, 0.12, 0.65),
@@ -2681,24 +2682,12 @@ pub struct ExplosionFlash {
 #[derive(Component)]
 pub struct AnimatedXplna;
 
-/// Retail DLL `0x10185ea0` (R8) fire-column & child-smoke puff envelope:
-/// ramps alpha 0..1 over the first 20% of life and fades 1..0 over the remaining 80%,
-/// spawning one `pfx_smk2.tga` black smoke puff (`RGB 32`, 5..7s, 2->6m, vy=2, ay=-0.1)
-/// when a fire puff crosses half-life.
-#[derive(Component, Clone, Copy)]
-pub struct RetailFireColumnVfx {
-    pub is_smoke: bool,
-    pub spawned_smoke: bool,
-    pub seed: u32,
-}
-
 /// Retail DLL `0x10068594..0x10068636` / `0x101915ea` (R8): 16 radial explosion parents
 /// (speed 8 m/s, 0.5 s lifetime, decel `-v0 / T`, spawning `pfx_oilfire.tga` every 0.1 s).
 #[derive(Component, Clone, Copy)]
 pub struct RadialExplosionParentVfx {
     pub initial_velocity: Vec3,
     pub emit_accum: f32,
-    pub seed: u32,
 }
 
 fn retail_fire_column_fade_bucket(t: f32) -> usize {
@@ -2719,7 +2708,6 @@ pub struct FlyingDebris {
     pub floor_y: f32,
     pub emit_fire_smoke: bool,
     pub travel_accum: f32,
-    pub puff_seed: u32,
 }
 
 #[derive(Component)]
@@ -5350,7 +5338,6 @@ pub fn step_simulation_system(
                             RadialExplosionParentVfx {
                                 initial_velocity: v0,
                                 emit_accum: 0.1,
-                                seed: k.wrapping_mul(1664525).wrapping_add(1013904223),
                             },
                             Mesh3d(vfx_assets.billboard_mesh.clone()),
                             MeshMaterial3d(vfx_assets.oil_fire_fade_mats[0].clone()),
@@ -7657,7 +7644,6 @@ pub fn sync_sim_visuals_system(
                         floor_y,
                         emit_fire_smoke: true,
                         travel_accum: 1.5,
-                        puff_seed: (v.id.wrapping_mul(31) ^ (ci as u32).wrapping_mul(997)),
                     });
                 }
             }
@@ -9598,8 +9584,6 @@ pub fn sync_bunker_visuals_system(
                             floor_y,
                             emit_fire_smoke: true,
                             travel_accum: 1.5,
-                            puff_seed: (bv.prop_id.wrapping_mul(17)
-                                ^ (idx as u32).wrapping_mul(97)),
                         });
                     }
                 }
@@ -9931,7 +9915,6 @@ pub fn sync_breakable_props_system(
                     floor_y,
                     emit_fire_smoke: false,
                     travel_accum: 0.0,
-                    puff_seed: 0,
                 });
             }
             continue;
@@ -10004,7 +9987,6 @@ pub fn sync_breakable_props_system(
                 floor_y,
                 emit_fire_smoke: false,
                 travel_accum: 0.0,
-                puff_seed: 0,
             });
     }
 }
@@ -10126,12 +10108,9 @@ pub fn animate_pedestrian_rig_system(
 pub fn step_flying_debris_system(
     mut commands: Commands,
     time: Res<Time>,
-    active_sim: Option<Res<ActiveSim>>,
-    vfx: Option<Res<VfxAssets>>,
     mut q: Query<(Entity, &mut FlyingDebris, &mut Transform)>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    let arena_root = active_sim.as_ref().map(|s| s.arena_root);
     for (entity, mut debris, mut tf) in &mut q {
         debris.age += dt;
         if debris.age >= debris.max_age {
@@ -10161,37 +10140,13 @@ pub fn step_flying_debris_system(
             } else {
                 debris.velocity = Vec3::ZERO;
                 debris.angular_velocity = Vec3::ZERO;
-                if debris.emit_fire_smoke
-                    && let (Some(vfx_a), Some(root)) = (vfx.as_deref(), arena_root)
-                {
-                    let s = debris.puff_seed.wrapping_mul(22_695_477).wrapping_add(1);
-                    let smoke_age = 5.0 + ((s % 1000) as f32) * 0.002;
-                    commands.spawn((
-                        ParticleVfx {
-                            velocity: Vec3::new(0.0, 2.0, 0.0),
-                            age: 0.0,
-                            max_age: smoke_age,
-                            start_scale: 2.0,
-                            end_scale: 6.0,
-                            gravity: 0.1,
-                        },
-                        RetailFireColumnVfx {
-                            is_smoke: true,
-                            spawned_smoke: true,
-                            seed: s,
-                        },
-                        Mesh3d(vfx_a.billboard_mesh.clone()),
-                        MeshMaterial3d(vfx_a.hulk_smoke_fade_mats[0].clone()),
-                        Transform::from_translation(tf.translation),
-                        ChildOf(root),
-                    ));
+                if debris.emit_fire_smoke {
+                    crate::puffs::soot(&mut commands, tf.translation, Vec3::Y * 2.0);
                 }
                 debris.emit_fire_smoke = false;
             }
         }
-        if debris.emit_fire_smoke
-            && let (Some(vfx_a), Some(root)) = (vfx.as_deref(), arena_root)
-        {
+        if debris.emit_fire_smoke {
             // Retail DLL 0x1006c934 / 0x10185ea0 (R8): emit one pfx_oilfire.tga puff per 1.5 m
             // of accumulated chunk travel (2.0 +- 0.5 s life, 1.2 -> 2.4 m, vy = 2, ay = 0).
             debris.travel_accum += (tf.translation - prev_pos).length();
@@ -10199,31 +10154,7 @@ pub fn step_flying_debris_system(
             while debris.travel_accum >= 1.5 && emitted < 3 {
                 debris.travel_accum -= 1.5;
                 emitted += 1;
-                debris.puff_seed = debris
-                    .puff_seed
-                    .wrapping_mul(1_664_525)
-                    .wrapping_add(1_013_904_223);
-                let jitter_ms = (debris.puff_seed % 1000) as f32;
-                let max_age = 2.0 + (jitter_ms - 500.0) * 0.001;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: Vec3::new(0.0, 2.0, 0.0),
-                        age: 0.0,
-                        max_age,
-                        start_scale: 1.2,
-                        end_scale: 2.4,
-                        gravity: 0.0,
-                    },
-                    RetailFireColumnVfx {
-                        is_smoke: false,
-                        spawned_smoke: false,
-                        seed: debris.puff_seed,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(vfx_a.oil_fire_fade_mats[0].clone()),
-                    Transform::from_translation(tf.translation),
-                    ChildOf(root),
-                ));
+                crate::puffs::fire(&mut commands, tf.translation, Vec3::Y * 2.0);
             }
         }
     }
@@ -10845,7 +10776,6 @@ pub fn step_vfx_and_extras_system(
             Option<&AnimatedXplna>,
             Option<&RainStreak>,
             Option<&SpinningParticle>,
-            Option<&mut RetailFireColumnVfx>,
             Option<&mut RadialExplosionParentVfx>,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
         ),
@@ -10916,7 +10846,6 @@ pub fn step_vfx_and_extras_system(
             (r, t)
         })
         .unwrap_or((Quat::IDENTITY, Vec3::ZERO));
-    let arena_root_opt = active_sim.as_ref().map(|s| s.arena_root);
     // Wave 220: enforce a hard global ParticleVfx cap (160 on WebGL2 wasm32, 480 on Native) so
     // long 12-car firefights on Vegas/t01 never balloon draw calls or exhaust browser memory.
     let max_particles: usize = if cfg!(target_arch = "wasm32") {
@@ -10925,9 +10854,7 @@ pub fn step_vfx_and_extras_system(
         480
     };
     let mut live_particles: usize = 0;
-    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_fire_col, maybe_radial, mut maybe_mat) in
-        &mut part_q
-    {
+    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_radial, mut maybe_mat) in &mut part_q {
         p.age += dt;
         if p.age >= p.max_age || live_particles >= max_particles {
             commands.entity(e).despawn();
@@ -10954,74 +10881,9 @@ pub fn step_vfx_and_extras_system(
         {
             mat.0 = vfx_a.oil_fire_fade_mats[retail_fire_column_fade_bucket(t)].clone();
             radial.emit_accum += dt;
-            if radial.emit_accum >= 0.1
-                && let Some(root) = arena_root_opt
-            {
+            if radial.emit_accum >= 0.1 {
                 radial.emit_accum -= 0.1;
-                radial.seed = radial
-                    .seed
-                    .wrapping_mul(1_664_525)
-                    .wrapping_add(1_013_904_223);
-                let jitter_ms = (radial.seed % 1000) as f32;
-                let max_age = 2.0 + (jitter_ms - 500.0) * 0.001;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: Vec3::new(0.0, 2.0, 0.0),
-                        age: 0.0,
-                        max_age,
-                        start_scale: 1.2,
-                        end_scale: 2.4,
-                        gravity: 0.0,
-                    },
-                    RetailFireColumnVfx {
-                        is_smoke: false,
-                        spawned_smoke: false,
-                        seed: radial.seed,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(vfx_a.oil_fire_fade_mats[0].clone()),
-                    Transform::from_translation(tf.translation).with_rotation(cam_rot),
-                    ChildOf(root),
-                ));
-            }
-        } else if let (Some(mut fc), Some(mat), Some(vfx_a)) =
-            (maybe_fire_col, maybe_mat.as_mut(), vfx.as_deref())
-        {
-            let bucket = retail_fire_column_fade_bucket(t);
-            mat.0 = if fc.is_smoke {
-                vfx_a.hulk_smoke_fade_mats[bucket].clone()
-            } else {
-                vfx_a.oil_fire_fade_mats[bucket].clone()
-            };
-            // Retail DLL 0x10185ea0 (R8): when a fire puff crosses half-life, spawn one
-            // pfx_smk2.tga black smoke puff (RGB 32, 5..7 s, 2->6 m, vy=2, ay=-0.1).
-            if !fc.is_smoke
-                && !fc.spawned_smoke
-                && t >= 0.5
-                && let Some(root) = arena_root_opt
-            {
-                fc.spawned_smoke = true;
-                let s = fc.seed.wrapping_mul(22_695_477).wrapping_add(1);
-                let smoke_age = 5.0 + ((s % 1000) as f32) * 0.002;
-                commands.spawn((
-                    ParticleVfx {
-                        velocity: Vec3::new(0.0, 2.0, 0.0),
-                        age: 0.0,
-                        max_age: smoke_age,
-                        start_scale: 2.0,
-                        end_scale: 6.0,
-                        gravity: 0.1,
-                    },
-                    RetailFireColumnVfx {
-                        is_smoke: true,
-                        spawned_smoke: true,
-                        seed: s,
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(vfx_a.hulk_smoke_fade_mats[0].clone()),
-                    Transform::from_translation(tf.translation).with_rotation(cam_rot),
-                    ChildOf(root),
-                ));
+                crate::puffs::fire(&mut commands, tf.translation, Vec3::Y * 2.0);
             }
         } else if is_xplna.is_some()
             && let (Some(mat), Some(vfx_a)) = (maybe_mat.as_mut(), vfx.as_deref())
@@ -11412,7 +11274,7 @@ pub fn step_vfx_and_extras_system(
                     entry.1 -= 0.3;
                     let at = Transform::from_translation(v.position).with_rotation(v.rotation);
                     let seed = v.id.wrapping_mul(7919) ^ tick_phase.wrapping_mul(131);
-                    wrecks::wreck_fire(&mut commands, &sim_res, &vfx_a, &at, cam_rot, seed);
+                    wrecks::wreck_fire(&mut commands, sim, &at, cam_pos, seed);
                 }
             } else {
                 hulk_burn_state.remove(&v.id);

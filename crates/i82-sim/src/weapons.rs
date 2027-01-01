@@ -1084,7 +1084,9 @@ impl WeaponCatalog {
             }
         }
 
-        if ensure_starter_kit && weapons.is_empty() {
+        // Only a bare stock car gets the kit. A car with its own guns keeps what it was given.
+        let ensure_starter_kit = ensure_starter_kit && weapons.is_empty() && specials.is_empty();
+        if ensure_starter_kit {
             for (id, mount) in [
                 ("Light_Machine_Gun", "Front"),
                 ("Rocket_Launcher", "Top"),
@@ -1120,7 +1122,7 @@ impl WeaponCatalog {
             }
         }
 
-        if ensure_starter_kit && specials.is_empty() {
+        if ensure_starter_kit {
             for id in ["gspno2_1", "gspflar1", "gspsccl1"] {
                 if let Some(wdf) = self.get(id) {
                     specials.push(WeaponSlot::from_wdf(wdf, "Internal"));

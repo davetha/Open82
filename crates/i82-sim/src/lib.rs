@@ -50,6 +50,7 @@ use crate::weapons::{
 };
 use crate::world::{SimWorld, placement_rotation};
 
+const BOT_DICE_HZ: f32 = 30.;
 pub const FIXED_DT: f32 = 1.0 / 80.0;
 
 // 0x1013ac10 builds the seed table. Recreate just the selected byte
@@ -489,6 +490,12 @@ pub struct SimSession {
     pub match_team_count: u8,
     pub mode_runtime: ModeRuntime,
     solo_cash: modes::SoloCash,
+    /// The car last driven and its file, which a trip carries into the next mission.
+    last_car: (u32, String),
+    /// Bots roll for a shot once per drawn picture in the original (0x100f0360), not per step.
+    /// Thirty a second stands in for a 1999 machine.
+    bot_dice_clock: f32,
+    bot_dice_due: bool,
     /// Present for the simulation step which dispatches the 30 s ticker.
     pub score_ticker: Option<String>,
     pub player_control: ControlMode,
@@ -1252,6 +1259,9 @@ impl SimSession {
             match_team_count: 0,
             mode_runtime,
             solo_cash,
+            last_car: Default::default(),
+            bot_dice_clock: 1.,
+            bot_dice_due: true,
             score_ticker: None,
             player_control: if parked.is_some() {
                 ControlMode::OnFoot
@@ -1532,7 +1542,11 @@ impl SimSession {
             &mut specs,
             &mut contact,
         );
-        if let Some(pidx) = self.player_vehicle_index() {
+        // Some missions start on foot beside the player's parked car.
+        let parked = (self.mission_runtime.is_some() && self.player_control == ControlMode::OnFoot)
+            .then(|| self.vehicles.iter().position(|v| v.id == 1))
+            .flatten();
+        if let Some(pidx) = self.player_vehicle_index().or(parked) {
             let pos = self.vehicles[pidx].position;
             let rot = self.vehicles[pidx].rotation;
             let name = format!("{} ({})", spec.name, vdf.variant_name);
@@ -1556,7 +1570,9 @@ impl SimSession {
             {
                 row.vehicle_name = name.clone();
             }
-            self.push_helper(format!("Equipped custom {name}"));
+            if self.mission_runtime.is_none() {
+                self.push_helper(format!("Equipped custom {name}"));
+            }
             return true;
         }
         false
@@ -3625,6 +3641,17 @@ impl SimSession {
         }
     }
 
+    /// File of the car the player last sat in, or of their parked one.
+    pub fn last_car_file(&self) -> &str {
+        if self.last_car.0 != 0 {
+            return &self.last_car.1;
+        }
+        self.vehicles
+            .iter()
+            .find(|v| v.id == 1)
+            .map_or("", |v| v.spec.vdf_file.as_str())
+    }
+
     pub fn player_vehicle_index(&self) -> Option<usize> {
         match self.player_control {
             ControlMode::InVehicle(id) => self.vehicles.iter().position(|v| v.id == id),
@@ -3709,6 +3736,7 @@ impl SimSession {
     fn sync_driver_teams(&mut self) {
         if let Some(rt) = &mut self.mission_runtime {
             for (id, team) in std::mem::take(&mut rt.team_updates) {
+                self.solo_cash.drove(id, team);
                 if let Some(row) = self
                     .mode_runtime
                     .scores
@@ -4218,6 +4246,11 @@ impl SimSession {
             Some((ActorOrder::Sit | ActorOrder::Follow(_), _)) => None,
             _ => ai::combat_target(v, foes, &self.mode_runtime),
         };
+        self.bot_dice_clock += dt * BOT_DICE_HZ;
+        self.bot_dice_due = self.bot_dice_clock >= 1.;
+        if self.bot_dice_due {
+            self.bot_dice_clock = (self.bot_dice_clock - 1.).min(1.);
+        }
         for (vi, wlist) in self.vehicle_weapons.iter_mut().enumerate() {
             let shooter = &vehicles_snapshot[vi];
             if shooter.mission_hidden || (freeze && !shooter.is_player) {
@@ -4739,7 +4772,9 @@ impl SimSession {
                         (Some(_), Some(enemy)) => Some(enemy.position),
                         _ => goal.0,
                     };
-                    ai::refresh_bot_nav_path(veh, path_goal, &self.world, dt);
+                    // A scripted point is driven to head on.
+                    let roads = matches!(order, None | Some((ActorOrder::Attack(_), _)));
+                    ai::refresh_bot_nav_path(veh, path_goal, roads, &self.world, dt);
                     let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
                         && veh.spec.locomotion == ChassisLocomotion::Wheeled;
                     if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
@@ -5732,6 +5767,11 @@ impl SimSession {
             &mut self.events,
         );
         self.step_score_hud(before_tick, dt);
+        if let Some(i) = self.player_vehicle_index()
+            && self.vehicles[i].id != self.last_car.0
+        {
+            self.last_car = (self.vehicles[i].id, self.vehicles[i].spec.vdf_file.clone());
+        }
         if expired == Some(local_vid_for_ped) && self.player_control == ControlMode::OnFoot {
             // Expiry already charged a loss. Do not score a second suicide.
             self.foot_death();

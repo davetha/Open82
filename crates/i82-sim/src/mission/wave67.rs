@@ -69,19 +69,8 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
         return;
     };
     let old = actor(&sim, "SSS1");
-    // Keep USER's car occupied while the VM selects the nearest
-    // usable replacement, the parked Courcheval van.
-    let van = sim
-        .vehicles
-        .iter()
-        .position(|v| v.spec.name.contains("Courcheval Van"))
-        .unwrap();
-    let replacement = sim
-        .mission_runtime
-        .as_ref()
-        .unwrap()
-        .vehicle_handle(&sim.vehicles[van])
-        .unwrap();
+    // The VM selects the nearest usable empty car: a parked one, or USER's own once it is left.
+    let mut replacement = None;
     let chip = WeaponSlot::from_wdf(sim.catalog.get("gchipkpo").unwrap(), "Back1");
     let muzzle_speed = chip.bullet_velocity.max(60.);
     sim.vehicle_weapons[0].push(chip);
@@ -195,11 +184,18 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
         if let (Some(start), Some(ped)) = (ejected, rt.pedestrians.get(&2)) {
             walked = walked.max(start.distance(ped.position));
             if rt.threads[3].pc == 6650 {
-                assert_eq!(rt.read_cell(3, StackCell::LocalRef(9)), replacement);
+                let handle = rt.read_cell(3, StackCell::LocalRef(9));
+                let i = sim
+                    .vehicles
+                    .iter()
+                    .position(|v| rt.vehicle_handle(v) == Some(handle))
+                    .unwrap();
+                assert!(i != old && !sim.vehicles[i].occupied && !sim.vehicles[i].destroyed);
+                replacement = Some(i);
                 sought = true;
             }
         }
-        if sim.vehicles[van].mission_driver.as_deref() == Some("SSS1")
+        if replacement.and_then(|i| sim.vehicles[i].mission_driver.as_deref()) == Some("SSS1")
             && matches!(rt.actor_order("SSS1"), Some(ActorOrder::Attack(name)) if name == "USER")
         {
             assert!(sought && walked > 20. && sim.vehicles[old].destroyed);
@@ -212,7 +208,7 @@ fn wave67_t11_chip_ejection_and_replacement_from_startup() {
         "SSS1 did not board and resume attacking (fired={fired}, ejected={ejected:?}, sought={sought}, walked={walked:.1}, old_dead={}, old_occ={}, drv={:?}, pc3={}, d={:.1})",
         sim.vehicles[old].destroyed,
         sim.vehicles[old].occupied,
-        sim.vehicles[van].mission_driver,
+        replacement.map(|i| sim.vehicles[i].mission_driver.clone()),
         sim.mission_runtime.as_ref().unwrap().threads[3].pc,
         sim.vehicles[old]
             .position

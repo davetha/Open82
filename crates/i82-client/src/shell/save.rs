@@ -90,6 +90,8 @@ pub fn merge(own: &mut ShellPersistedSettings, file: ShellPersistedSettings) {
     own.last_trip_mission = file.last_trip_mission;
     own.trip_skill = file.trip_skill;
     own.trip_save_slots = file.trip_save_slots;
+    own.trip_cash = file.trip_cash;
+    own.trip_car = file.trip_car;
 }
 
 #[cfg(test)]
@@ -109,6 +111,7 @@ mod tests {
                 Some(TripSaveSlot {
                     mission: "t02".into(),
                     completed: vec!["t01".into()],
+                    ..Default::default()
                 }),
             ],
             ..Default::default()

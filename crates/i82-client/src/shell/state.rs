@@ -10,6 +10,7 @@ use i82_sim::modes::GameMode;
 
 use crate::KeyBindings;
 use crate::shell::garage::{GarageEditorState, vehicles_with_lost};
+use crate::shell::trip::{TripCar, TripGarage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellScreen {
@@ -62,6 +63,8 @@ pub enum MatchResultSummary {
         level: String,
         succeeded: bool,
         quip: Option<String>,
+        /// What the mission paid, when it counts for the trip.
+        pay: Option<i64>,
         next_level: Option<&'static str>,
     },
     Arena {
@@ -190,6 +193,8 @@ impl ShellState {
     pub fn adopt_progress(&mut self, saved: ShellPersistedSettings) {
         self.completed_missions = saved.completed_missions;
         self.last_trip_mission = saved.last_trip_mission;
+        self.trip_cash = saved.trip_cash;
+        self.trip_car = saved.trip_car;
         self.trip_save_slots = std::array::from_fn(|_| None);
         for (own, slot) in self.trip_save_slots.iter_mut().zip(saved.trip_save_slots) {
             *own = slot;
@@ -215,6 +220,7 @@ fn wave247_slot_buttons_warn_before_losing_progress() {
         Some(TripSaveSlot {
             mission: mission.into(),
             completed: done.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
         })
     };
     shell.trip_save_slots[0] = slot("t03", &["t01"]);
@@ -619,6 +625,8 @@ pub struct ShellCatalogRes {
 pub struct TripSaveSlot {
     pub mission: String,
     pub completed: Vec<String>,
+    pub cash: u32,
+    pub car: Option<TripCar>,
 }
 
 pub const LOADING_SETTLE_FRAMES: u8 = 20;
@@ -688,6 +696,9 @@ pub struct ShellState {
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
     pub trip_save_slots: [Option<TripSaveSlot>; 6],
+    pub trip_cash: u32,
+    pub trip_car: Option<TripCar>,
+    pub trip_garage: Option<TripGarage>,
     /// A save slot button that would throw progress away, waiting for a second press.
     pub trip_confirm: Option<(TripSlotUse, usize)>,
     /// The next press may throw away unsaved garage changes.
@@ -818,6 +829,9 @@ impl ShellState {
             completed_missions: Vec::new(),
             last_trip_mission: None,
             trip_save_slots: std::array::from_fn(|_| None),
+            trip_cash: 0,
+            trip_car: None,
+            trip_garage: None,
             profanity_vo: false,
             subtitles_enabled: true,
             poetry_idx: 0,
@@ -1256,6 +1270,10 @@ pub struct ShellPersistedSettings {
     #[serde(deserialize_with = "deserialize_or_default")]
     pub trip_save_slots: Vec<Option<TripSaveSlot>>,
     #[serde(deserialize_with = "deserialize_or_default")]
+    pub trip_cash: u32,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub trip_car: Option<TripCar>,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub lobby: Option<LobbyChoices>,
     /// The car built in the garage, when it is not one of the stock variants.
     #[serde(deserialize_with = "deserialize_or_default")]
@@ -1292,6 +1310,8 @@ impl Default for ShellPersistedSettings {
             last_trip_mission: None,
             trip_skill: None,
             trip_save_slots: Vec::new(),
+            trip_cash: 0,
+            trip_car: None,
             lobby: None,
             custom_vdf: None,
         }
@@ -1618,6 +1638,7 @@ mod tests {
         let slot = TripSaveSlot {
             mission: "t06".to_string(),
             completed: vec!["t01".into(), "t03".into(), "t04".into(), "t05".into()],
+            ..Default::default()
         };
         let raw = serde_json::to_string(&slot).unwrap();
         let back: TripSaveSlot = serde_json::from_str(&raw).unwrap();

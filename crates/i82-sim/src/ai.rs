@@ -386,14 +386,20 @@ fn refresh_mesh(
 pub(super) fn refresh_bot_nav_path(
     bot: &mut VehicleState,
     goal: Option<Vec3>,
+    roads: bool,
     world: &SimWorld,
     dt: f32,
 ) {
     let (Some(nav), Some(goal)) = (&world.nav_mesh, goal) else {
-        bot.bot_path.clear();
         bot.bot_portals.clear();
         bot.bot_search = None;
-        bot.bot_path_timer = 0.0;
+        match goal {
+            Some(goal) if roads => refresh_road_path(bot, goal, world, dt),
+            _ => {
+                bot.bot_path.clear();
+                bot.bot_path_timer = 0.0;
+            }
+        }
         return;
     };
     if bot.bot_reverse_timer <= 0.
@@ -443,6 +449,47 @@ pub(super) fn refresh_bot_nav_path(
     bot.bot_path.drain(..reached);
 }
 
+// 0x1001be40 on a map without a nav mesh: a far goal is reached by the road search, a near one
+// (within 150 m, 0x10021ee0) head on.
+fn refresh_road_path(bot: &mut VehicleState, goal: Vec3, world: &SimWorld, dt: f32) {
+    let near = if world.regen_pads.iter().any(|p| p.position == goal) {
+        40.
+    } else {
+        150.
+    };
+    if bot.bot_reverse_timer > 0. || bot.position.distance_squared(goal) < near * near {
+        bot.bot_path.clear();
+        return;
+    }
+    // The original lets one bot search at a time. Ours take turns within two seconds.
+    if bot.bot_path_timer == 0. {
+        bot.bot_path_timer = (bot.id % 8) as f32 * 0.25 + 0.01;
+    }
+    bot.bot_path_timer -= dt;
+    let moved = bot
+        .bot_path
+        .last()
+        .is_none_or(|end| end.distance_squared(goal) > 60. * 60.);
+    if moved && bot.bot_path_timer < 0. {
+        bot.bot_path = crate::road_route::find(world, bot.position, goal);
+        if bot.bot_path.is_empty() {
+            bot.bot_path.push(goal);
+        }
+        bot.bot_path_timer = 4.;
+    }
+    drop_reached(bot);
+}
+
+fn drop_reached(bot: &mut VehicleState) {
+    let reached = bot
+        .bot_path
+        .iter()
+        .take_while(|p| (**p - bot.position).with_y(0.).length_squared() < 121.)
+        .count()
+        .min(bot.bot_path.len().saturating_sub(1));
+    bot.bot_path.drain(..reached);
+}
+
 // 0x1001be40. A scripted goto is searched once per path point, on the open
 // ground only. On a nav mesh the point itself stays the target.
 pub(super) fn refresh_goto_path(bot: &mut VehicleState, goal: Option<Vec3>, world: &SimWorld) {
@@ -458,13 +505,7 @@ pub(super) fn refresh_goto_path(bot: &mut VehicleState, goal: Option<Vec3>, worl
             bot.bot_path.push(goal);
         }
     }
-    let reached = bot
-        .bot_path
-        .iter()
-        .take_while(|p| (**p - bot.position).with_y(0.).length_squared() < 121.)
-        .count()
-        .min(bot.bot_path.len() - 1);
-    bot.bot_path.drain(..reached);
+    drop_reached(bot);
 }
 
 // Class 11, 0x101c2a50..0x101c2d74. This is a firing decision, not a
@@ -1948,6 +1989,9 @@ impl SimSession {
                     WeaponClass::DropperOil | WeaponClass::DropperFire
                 );
                 if !stream || bot.bot_weapon_bursts[index] <= 0. {
+                    if !self.bot_dice_due {
+                        continue;
+                    }
                     if !drop_trigger(bot, enemy, slot, &mut self.effects_rng) {
                         continue;
                     }
@@ -1996,6 +2040,9 @@ impl SimSession {
                     | WeaponClass::KarpoonMagma
             ) {
                 if bot.bot_weapon_bursts[index] <= 0. {
+                    if !self.bot_dice_due {
+                        continue;
+                    }
                     // The controller's +0x1c profile defaults to skill 1
                     // at +0xc (0x100256fd), distinct from damage difficulty.
                     // +0xb4 decides first. +0xac then sets the trigger

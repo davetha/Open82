@@ -1380,6 +1380,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 4295,
             weight: 1100,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Turreted_Acid_Thrower".into(),
@@ -1402,6 +1403,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 6895,
             weight: 1650,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Turreted_IR_Missile_Launcher".into(),
@@ -1424,6 +1426,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 4295,
             weight: 2600,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Turreted_Radar_Missile_Launcher".into(),
@@ -1446,6 +1449,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 8495,
             weight: 4800,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "PopUp_Mine_Dropper".into(),
@@ -1468,6 +1472,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 3495,
             weight: 950,
+            mission_available: 0,
         },
         // Cut items whose icons and code shipped without a weapon file. Price and weight are ours,
         // set beside the nearest retail part.
@@ -1492,6 +1497,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 595,
             weight: 600,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Acid_Shielding".into(),
@@ -1514,6 +1520,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 1895,
             weight: 3000,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Acid-X_Special_1".into(),
@@ -1536,6 +1543,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 695,
             weight: 400,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Acid-X_Special_2".into(),
@@ -1558,6 +1566,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 695,
             weight: 400,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Radar-X_Special_1".into(),
@@ -1580,6 +1589,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 1495,
             weight: 400,
+            mission_available: 0,
         },
         WeaponCatalogEntry {
             id: "Radar-X_Special_2".into(),
@@ -1602,6 +1612,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 1495,
             weight: 400,
+            mission_available: 0,
         },
         // Unreachable retail projectile 0x101ac910. No icon shipped, so it
         // borrows the IR missile's; name and stats are ours.
@@ -1626,6 +1637,7 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             armor_points: 0,
             cost: 3995,
             weight: 1800,
+            mission_available: 0,
         },
     ]
 }
@@ -1871,6 +1883,7 @@ mod tests {
             armor_points: 0,
             cost: 1200,
             weight: 300,
+            mission_available: 0,
         };
         let turret = WeaponCatalogEntry {
             id: "Turreted_Radar_Missile_Launcher".into(),
@@ -1893,6 +1906,7 @@ mod tests {
             armor_points: 0,
             cost: 4000,
             weight: 500,
+            mission_available: 0,
         };
         let weapons = vec![gun.clone(), turret.clone()];
 

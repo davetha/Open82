@@ -229,7 +229,9 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             // Wave 140: VDF Armor is added to the CDF pool (0x1006db30).
             // The times and killers hang on every shot of a long fight, so only
             // the casualties are checked.
-            assert_eq!(kills.iter().map(|k| k.1).collect::<Vec<_>>(), [5, 6]);
+            let dead: std::collections::BTreeSet<_> = kills.iter().map(|k| k.1).collect();
+            assert_eq!(dead, [5, 6].into());
+            assert_eq!(kills.len(), 2);
             assert_eq!(rt.globals[145], 4);
         }
         "t21" => {

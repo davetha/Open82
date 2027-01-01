@@ -260,6 +260,10 @@ pub enum ShellAction {
     FilePicked(PickedFor, std::path::PathBuf),
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
+    /// Opens the garage on the trip's car.
+    TripCustomize,
+    /// Leaves it again: `true` buys the changes.
+    TripGarageLeave(bool),
     ChassisSetClassFilter(usize),
     ChassisPage(i32),
     ChassisSelectVehicle(String),
@@ -1249,6 +1253,19 @@ pub fn rebuild_shell_ui_system(
 }
 
 fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
+    if shell.trip_garage.is_some() {
+        let other = if shell.screen == ShellScreen::Repaint {
+            ("GARAGE", ShellAction::Nav(ShellScreen::Garage))
+        } else {
+            ("PAINT SHOP", ShellAction::Nav(ShellScreen::Repaint))
+        };
+        return [
+            ("CANCEL", ShellAction::TripGarageLeave(false)),
+            other,
+            ("REVERT", ShellAction::GarageRevert),
+            ("ACCEPT", ShellAction::TripGarageLeave(true)),
+        ];
+    }
     match shell.screen {
         ShellScreen::Main => [
             (
@@ -1784,6 +1801,16 @@ fn render_trip_screen(
                 chrome,
             );
         }
+    }
+    if shell.trip_launch_car(&shell.trip_place()).is_some() {
+        spawn_small_btn(
+            commands,
+            slots_bar,
+            &format!("CUSTOMIZE CAR  (${})", shell.trip_cash),
+            ShellAction::TripCustomize,
+            C_AMBER,
+            chrome,
+        );
     }
     // Browser progress lives in the browser alone; the desktop game keeps an ordinary file.
     if cfg!(target_arch = "wasm32") {
@@ -3690,8 +3717,11 @@ fn render_garage_screen(
         let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter))
+            .filter(|(_, w)| {
+                w.item_type == u32::from(shell.garage.part_filter) && shell.part_on_sale(w)
+            })
             .collect();
+        let balance = shell.trip_balance(catalog);
         let per_page = 6usize;
         let total_pages = filtered.len().div_ceil(per_page).max(1);
         let page = shell.garage.part_page.min(total_pages - 1);
@@ -3699,6 +3729,8 @@ fn render_garage_screen(
         for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
             let selected = shell.garage.selected_part_idx == *orig_idx;
             let banned = net.ws_connected && part_banned_by_room(wp, &net.room_restrict_flags);
+            // Parts you can't yet afford are greyed out, as in the original.
+            let too_dear = balance.is_some_and(|b| i64::from(wp.cost) > b);
             let row = commands
                 .spawn((
                     ChildOf(list_box),
@@ -3774,6 +3806,8 @@ fn render_garage_screen(
                 },
                 TextColor(if banned {
                     C_RED
+                } else if too_dear {
+                    C_DIM
                 } else if selected {
                     C_RETAIL_GREEN
                 } else {
@@ -3868,14 +3902,16 @@ fn render_garage_screen(
         C_RETAIL_GREEN,
         chrome,
     );
-    spawn_small_btn(
-        commands,
-        util_row,
-        "Stock",
-        ShellAction::GarageRestoreStock,
-        C_AMBER,
-        chrome,
-    );
+    if shell.trip_garage.is_none() {
+        spawn_small_btn(
+            commands,
+            util_row,
+            "Stock",
+            ShellAction::GarageRestoreStock,
+            C_AMBER,
+            chrome,
+        );
+    }
     if shell.garage_snapshot.is_some() {
         spawn_small_btn(
             commands,
@@ -3894,14 +3930,16 @@ fn render_garage_screen(
         C_PHOSPHOR,
         chrome,
     );
-    spawn_small_btn(
-        commands,
-        util_row,
-        "Load .VDF",
-        ShellAction::GarageLoadVdf,
-        C_MINT,
-        chrome,
-    );
+    if shell.trip_garage.is_none() {
+        spawn_small_btn(
+            commands,
+            util_row,
+            "Load .VDF",
+            ShellAction::GarageLoadVdf,
+            C_MINT,
+            chrome,
+        );
+    }
 
     // 4) Car Blueprint Outline (`svcwcr01.rim` or `svcwcr04.rim` for Truck/Bus: x=366, y=68, 183x409)
     let blueprint_name = grid
@@ -4299,8 +4337,12 @@ fn render_garage_screen(
         ))
         .id();
     let parts_cost = totals.cost.saturating_sub(car.cost);
+    let first = match shell.trip_balance(catalog) {
+        Some(cash) => ("CASH:", format!("${}", cash.max(0))),
+        None => ("CHASSIS BASE:", format!("${}", car.cost)),
+    };
     for (lbl, val) in [
-        ("CHASSIS BASE:", format!("${}", car.cost)),
+        first,
         ("PARTS & UPG:", format!("${parts_cost}")),
         ("TOTAL VALUE:", format!("${}", totals.cost)),
     ] {
@@ -6075,7 +6117,11 @@ fn render_mobile_garage(
     commands.spawn((
         ChildOf(parent),
         Text::new(format!(
-            "{} | {} | ${} | {} parts",
+            "{}{} | {} | ${} | {} parts",
+            shell
+                .trip_balance(catalog)
+                .map(|cash| format!("CASH ${} | ", cash.max(0)))
+                .unwrap_or_default(),
             car.name,
             shell.garage.variant_name,
             totals.cost,
@@ -6397,14 +6443,18 @@ fn render_mobile_garage(
     let filtered: Vec<(usize, &i82_sim::catalog::WeaponCatalogEntry)> = all_weapons
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.item_type == u32::from(shell.garage.part_filter.min(2)))
+        .filter(|(_, w)| {
+            w.item_type == u32::from(shell.garage.part_filter.min(2)) && shell.part_on_sale(w)
+        })
         .collect();
+    let balance = shell.trip_balance(catalog);
     let per_page = if vp.portrait { 5usize } else { 4usize };
     let total_pages = filtered.len().div_ceil(per_page).max(1);
     let page = shell.garage.part_page.min(total_pages - 1);
     for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
         let selected = shell.garage.selected_part_idx == *orig_idx;
         let banned = net.ws_connected && part_banned_by_room(wp, &net.room_restrict_flags);
+        let too_dear = balance.is_some_and(|b| i64::from(wp.cost) > b);
         let row = commands
             .spawn((
                 ChildOf(parts_col),
@@ -6448,6 +6498,8 @@ fn render_mobile_garage(
             },
             TextColor(if banned {
                 C_RED
+            } else if too_dear {
+                C_DIM
             } else if selected {
                 C_RETAIL_GREEN
             } else {
@@ -6670,6 +6722,7 @@ fn render_match_result_screen(
             level,
             succeeded,
             quip,
+            pay,
             next_level,
         }) => {
             commands.spawn((
@@ -6698,6 +6751,22 @@ fn render_match_result_screen(
                     TextColor(C_AMBER),
                 ));
             }
+            if let Some(pay) = pay {
+                let sign = if *pay < 0 { "-" } else { "" };
+                commands.spawn((
+                    ChildOf(card),
+                    Text::new(format!(
+                        "SALVAGE  {sign}${}     CASH  ${}",
+                        pay.abs(),
+                        shell.trip_cash
+                    )),
+                    TextFont {
+                        font_size: FontSize::Px(15.0),
+                        ..default()
+                    },
+                    TextColor(C_RETAIL_GREEN),
+                ));
+            }
             let btns = commands
                 .spawn((
                     ChildOf(card),
@@ -6709,6 +6778,16 @@ fn render_match_result_screen(
                     },
                 ))
                 .id();
+            if pay.is_some() && next_level.is_some() {
+                spawn_push_btn(
+                    commands,
+                    btns,
+                    "Customize Car",
+                    &format!("${}", shell.trip_cash),
+                    ShellAction::TripCustomize,
+                    chrome,
+                );
+            }
             if *succeeded && let Some(next) = next_level {
                 spawn_push_btn(
                     commands,

@@ -85,6 +85,9 @@ pub struct WeaponCatalogEntry {
     pub armor_points: u32,
     pub cost: u32,
     pub weight: u32,
+    /// The trip garage sells the part from this mission on, counted from 1.
+    #[serde(default)]
+    pub mission_available: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -752,6 +755,7 @@ pub fn scan_weapons(vfs: &dyn VfsProvider) -> Vec<WeaponCatalogEntry> {
             armor_points: wdf.armor_points.unwrap_or(0),
             cost: wdf.price,
             weight: wdf.weight.max(0.0) as u32,
+            mission_available: wdf.mission_available,
         });
     }
     out.sort_by(|a, b| {

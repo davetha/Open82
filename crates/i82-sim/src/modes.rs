@@ -236,6 +236,8 @@ pub struct ModeRuntime {
 // The local record stays attached to USER even after changing vehicles.
 #[derive(Clone, Default)]
 pub(crate) struct SoloCash {
+    /// Cash brought into a trip mission (0x1027046c); arenas show the DLL's 10,000.
+    carried: Option<f32>,
     chassis: BTreeMap<u32, (i32, f32)>,
     drivers: BTreeMap<String, f32>,
     user_team: i32,
@@ -286,6 +288,13 @@ impl SoloCash {
         self.drivers.remove(&format!("@{id}"));
     }
 
+    /// An empty car still counts for the team of its last driver (0x100be727, 0x100be900).
+    pub(crate) fn drove(&mut self, id: u32, team: i32) {
+        if team != 0 {
+            self.chassis.entry(id).or_insert((team, 100.)).0 = team;
+        }
+    }
+
     fn team(&self, car: &VehicleState) -> i32 {
         if car.team != 0 {
             car.team
@@ -298,8 +307,27 @@ impl SoloCash {
 }
 
 impl crate::SimSession {
+    /// Enters a trip mission with this much cash.
+    pub fn set_trip_cash(&mut self, cash: u32) {
+        self.solo_cash.carried = Some(cash as f32);
+    }
+
+    /// What the player takes out of a trip mission. The original saves whole dollars.
+    pub fn trip_cash(&self) -> u32 {
+        (self.carried_cash() + self.user_cash()).max(0.) as u32
+    }
+
+    fn carried_cash(&self) -> f32 {
+        self.solo_cash.carried.unwrap_or(10_000.)
+    }
+
+    /// Kills pay in the cash match and in every mission (0x10042070).
+    fn kills_pay(&self) -> bool {
+        self.mode_runtime.mode == GameMode::Scored || self.mission_runtime.is_some()
+    }
+
     pub(crate) fn score_solo_cash(&mut self, victim: u32, attacker: u32, teams: &KillTeams) {
-        if self.mode_runtime.mode != GameMode::Scored
+        if !self.kills_pay()
             || self.local_peer_id.is_some()
             || !self.remote_vehicle_ids.is_empty()
             || teams.on_foot
@@ -314,8 +342,13 @@ impl crate::SimSession {
         let Some(killer) = self.vehicles.iter().find(|v| v.id == attacker) else {
             return;
         };
+        let floor = -self.carried_cash();
         let cash = &mut self.solo_cash;
-        let victim_team = teams.victim.unwrap_or_else(|| cash.team(car));
+        // 0x100420d5 falls back to the last driver's team.
+        let victim_team = teams
+            .victim
+            .filter(|&team| team != 0)
+            .unwrap_or_else(|| cash.team(car));
         // 0x10042099..0x100420c8 and 0x1007eeef. Consume both values
         // before testing the beneficiary, even if nobody will be paid.
         let (_, value) = cash.chassis.entry(victim).or_insert((car.team, 100.));
@@ -358,7 +391,7 @@ impl crate::SimSession {
             if cash.balance as i64 as i32 != row.cash {
                 cash.balance = row.cash as f32;
             }
-            cash.balance = (cash.balance + delta).max(-10_000.);
+            cash.balance = (cash.balance + delta).max(floor);
             row.set_retail_cash(cash.balance);
         }
     }
@@ -2200,13 +2233,14 @@ impl crate::SimSession {
                 self.score_ticker = Some(line);
             }
         }
-        if mode.mode != GameMode::Scored {
+        if !self.kills_pay() {
             return;
         }
-        let target = (10_000. + self.user_cash()).max(0.);
+        let carried = self.carried_cash();
+        let target = (carried + self.user_cash()).max(0.);
         let cash = &mut self.solo_cash;
         let dt = dt.min(0.1);
-        let displayed = cash.displayed_cash.unwrap_or(10_000.);
+        let displayed = cash.displayed_cash.unwrap_or(carried);
         let diff = target - displayed;
         if diff == 0. {
             if let Some(time) = &mut cash.settled {
@@ -2226,12 +2260,13 @@ impl crate::SimSession {
 
     /// Sample every render frame. Returns None once the TOTAL has faded.
     pub fn salvage_hud(&self) -> Option<SalvageHud> {
-        if self.mode_runtime.mode != GameMode::Scored {
+        if !self.kills_pay() {
             return None;
         }
         let table = self.simtext.as_ref()?;
-        let displayed = self.solo_cash.displayed_cash.unwrap_or(10_000.);
-        let target = (10_000. + self.user_cash()).max(0.);
+        let carried = self.carried_cash();
+        let displayed = self.solo_cash.displayed_cash.unwrap_or(carried);
+        let target = (carried + self.user_cash()).max(0.);
         let (id, argb) = if target > displayed {
             (137, 0xff60ff90)
         } else if target < displayed {

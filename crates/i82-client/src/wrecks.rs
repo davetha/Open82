@@ -5,7 +5,7 @@ use crate::SimVehicleVisual;
 use bevy::prelude::*;
 use i82_render::VehicleWheel;
 
-use crate::{ActiveSim, FlyCamera, FlyingDebris, ParticleVfx, RetailFireColumnVfx, VfxAssets};
+use crate::{ActiveSim, FlyCamera, FlyingDebris};
 
 const WRECK_SECONDS: f32 = 15.0;
 const FIRE_EVERY: f32 = 0.3;
@@ -56,47 +56,27 @@ pub fn throw_wheel(
             floor_y,
             emit_fire_smoke: true,
             travel_accum: 1.5,
-            puff_seed: seed,
         },
     ));
 }
 
 /// One burst of fire on a wreck; each flame later makes its own black smoke (`0x10185ea0`).
+/// Close by it is six puffs a burst at full detail, 200 m away two (`0x10084480`).
 pub fn wreck_fire(
     commands: &mut Commands,
-    sim: &ActiveSim,
-    vfx: &VfxAssets,
+    sim: &i82_sim::SimSession,
     at: &Transform,
-    view: Quat,
+    eye: Vec3,
     seed: u32,
 ) {
-    let detail = sim.session.world.particle_detail.clamp(0.25, 1.0);
-    let wind = sim.session.particle_wind();
-    for k in 0..((detail * 4.0).round() as u32).clamp(1, 4) {
-        let seed = seed.wrapping_add(k * 977);
-        let side = ((seed & 0xff) as f32 / 255.0 - 0.5) * 1.9;
-        let along = (((seed >> 8) & 0xff) as f32 / 255.0 - 0.5) * 2.8;
-        let max_age = 2.0 + (((seed >> 16) % 1000) as f32 - 500.0) * 0.001;
-        let pos = at.translation + at.right() * side + at.forward() * along + Vec3::Y * 0.85;
-        commands.spawn((
-            ParticleVfx {
-                velocity: Vec3::Y * 2.0 + wind * 0.25,
-                age: 0.0,
-                max_age,
-                start_scale: 1.2,
-                end_scale: 2.4,
-                gravity: 0.0,
-            },
-            RetailFireColumnVfx {
-                is_smoke: false,
-                spawned_smoke: false,
-                seed,
-            },
-            Mesh3d(vfx.billboard_mesh.clone()),
-            MeshMaterial3d(vfx.oil_fire_fade_mats[0].clone()),
-            Transform::from_translation(pos).with_rotation(view),
-            ChildOf(sim.arena_root),
-        ));
+    let detail = sim.world.particle_detail.clamp(0.0, 1.0);
+    let share = (0.5 * detail + 0.5) * (1.5 - eye.distance(at.translation) / 200.0);
+    let wind = sim.particle_wind();
+    for k in 0..(4.0 * share).round().max(0.0) as u32 {
+        let seed = seed.wrapping_add(k * 977).wrapping_mul(1_664_525);
+        let part = |shift: u32| ((seed >> shift) & 0xff) as f32 / 255.0 - 0.5;
+        let pos = at.translation + Vec3::new(part(24) * 2.0, 0.85 + part(16) * 0.5, part(8) * 2.0);
+        crate::puffs::fire(commands, pos, Vec3::Y * 2.0 + wind * 0.25);
     }
 }
 
@@ -104,14 +84,13 @@ pub fn left_wrecks_system(
     mut commands: Commands,
     time: Res<Time>,
     sim: Option<Res<ActiveSim>>,
-    vfx: Option<Res<VfxAssets>>,
     cam: Query<&GlobalTransform, With<FlyCamera>>,
     mut wrecks: Query<(Entity, &Transform, &mut LeftWreck)>,
 ) {
-    let (Some(sim), Some(vfx)) = (sim, vfx) else {
+    let Some(sim) = sim else {
         return;
     };
-    let view = cam.iter().next().map_or(Quat::IDENTITY, |c| c.rotation());
+    let eye = cam.iter().next().map_or(Vec3::ZERO, |c| c.translation());
     for (entity, tf, mut wreck) in &mut wrecks {
         wreck.age += time.delta_secs();
         wreck.next_fire -= time.delta_secs();
@@ -123,7 +102,7 @@ pub fn left_wrecks_system(
                 .seed
                 .wrapping_mul(1_664_525)
                 .wrapping_add(1_013_904_223);
-            wreck_fire(&mut commands, &sim, &vfx, tf, view, wreck.seed);
+            wreck_fire(&mut commands, &sim.session, tf, eye, wreck.seed);
         }
     }
 }
