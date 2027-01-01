@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=286";
+import init, * as wasm from "./pkg/i82_client.js?v=287";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -111,6 +111,7 @@ const webAudio = {
   voObjectUrl: null,
   voSeq: 0,
   musicEl: null,
+  musicPlayer: null,
   musicObjectUrl: null,
   musicIsLocal: false,
   currentTrack: 0,
@@ -207,6 +208,19 @@ window.addEventListener("pointerdown", () => {
 // A finger going down is not a "tap" to the browser; lifting it is.
 for (const type of ["pointerup", "touchend", "click"]) {
   window.addEventListener(type, ensureAudioContext, { passive: true });
+}
+
+// An iPhone only lets the game start music and voices on players that a tap has started once.
+const SILENCE = "data:audio/wav;base64,UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
+function unlockPlayers() {
+  for (const name of ["voAudio", "musicPlayer"]) {
+    if (webAudio[name]) continue;
+    webAudio[name] = new Audio(SILENCE);
+    webAudio[name].play().catch(() => {});
+  }
+}
+for (const type of ["touchend", "click"]) {
+  window.addEventListener(type, unlockPlayers, { passive: true });
 }
 
 // The audio loop stops with the page, so a hidden tab would drone on forever.
@@ -618,21 +632,19 @@ function syncMusicTrack(trackNum, pausedOrMuted, musicVol = 0.35) {
       }
     }
     webAudio.musicIsLocal = isLocal;
-    webAudio.musicEl = new Audio(src);
+    webAudio.musicPlayer ??= new Audio();
+    webAudio.musicEl = webAudio.musicPlayer;
     webAudio.musicEl.loop = true;
-    webAudio.musicEl.addEventListener(
-      "error",
-      () => {
-        if (!isLocal && webAudio.buffers.size === 0) {
-          showAudioNotice(
-            webAudio.localFolderMounted
-              ? `Audio unavailable: music Track${num}.ogg was not found in the selected folder or asset server.`
-              : `Audio unavailable: could not load Track${num}.ogg. Pick your local Interstate '82 folder for sound.`,
-          );
-        }
-      },
-      { once: true },
-    );
+    webAudio.musicEl.onerror = () => {
+      if (!isLocal && webAudio.buffers.size === 0) {
+        showAudioNotice(
+          webAudio.localFolderMounted
+            ? `Audio unavailable: music Track${num}.ogg was not found in the selected folder or asset server.`
+            : `Audio unavailable: could not load Track${num}.ogg. Pick your local Interstate '82 folder for sound.`,
+        );
+      }
+    };
+    webAudio.musicEl.src = src;
   }
   webAudio.musicEl.volume = Math.max(0, Math.min(1, Number(musicVol) || 0.35));
   if (webAudio.ctx?.state === "running" && webAudio.musicEl.paused) {
@@ -1458,7 +1470,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=286", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=287", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
