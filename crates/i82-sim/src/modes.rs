@@ -113,6 +113,8 @@ pub struct RaceState {
     pub total_laps: u32,
     #[serde(default)]
     pub completed_lap_secs: std::collections::BTreeMap<u32, f32>,
+    #[serde(skip)]
+    pub(crate) nav: Option<i82_formats::aim::AimNavMesh>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -634,6 +636,7 @@ impl ModeRuntime {
                 checkpoints: cps,
                 total_laps: 0,
                 completed_lap_secs: Default::default(),
+                nav: crate::ai::race_nav(world),
             })
         } else {
             None
@@ -1674,12 +1677,10 @@ impl ModeRuntime {
         if cp_count == 0 {
             return;
         }
-        let goal = if self.condition_limit != 0 {
-            self.condition_limit.to_string()
-        } else if race.total_laps == 0 {
-            "∞".into()
-        } else {
-            race.total_laps.to_string()
+        let goal = match (self.condition_limit, race.total_laps) {
+            (0, 0) => String::new(),
+            (0, laps) => format!("/{laps}"),
+            (limit, _) => format!("/{limit}"),
         };
         for v in vehicles {
             if !v.is_active() || !v.occupied {
@@ -1712,8 +1713,8 @@ impl ModeRuntime {
                         *elapsed += row.last_lap_secs;
                         row.score = race_score(row.laps, *elapsed);
                         row.lap_start_time = self.match_time;
-                        events.push(SimEvent::HelperMessage(format!(
-                            "{} completed Lap {}/{} ({:.1}s)!",
+                        events.push(SimEvent::FeedMessage(format!(
+                            "{} completed lap {}{} in {:.1}s",
                             v.driver_name, row.laps, goal, row.last_lap_secs
                         )));
                     }
@@ -1726,12 +1727,18 @@ impl ModeRuntime {
             .or_else(|| self.scores.first())
             .map(|r| (r.laps, r.next_checkpoint))
             .unwrap_or((0, 0));
+        let running = || self.scores.iter().filter(|r| !r.disconnected);
+        let place = 1 + running()
+            .filter(|r| (r.laps, r.next_checkpoint) > p_lap)
+            .count();
         self.status_banner = format!(
-            "Race | Lap {}/{} | CP {}/{}",
+            "Race | Lap {}{} | Checkpoint {}/{} | Place {}/{}",
             p_lap.0 + 1,
             goal,
             p_lap.1 + 1,
-            cp_count
+            cp_count,
+            place,
+            running().count().max(place)
         );
     }
 }

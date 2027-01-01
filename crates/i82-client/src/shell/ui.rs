@@ -269,6 +269,7 @@ pub enum ShellAction {
     ChassisSelectVehicle(String),
     RepaintSelect(String),
     LostToggleMaster,
+    LostToggleThoughts,
     LostLaunchVehicle(&'static str),
     LostLaunchOrphanVault,
     LostPlayAudioClip(String),
@@ -1069,6 +1070,7 @@ pub fn rebuild_shell_ui_system(
                             image: rim,
                             color: Color::WHITE,
                             image_mode: NodeImageMode::Stretch,
+                            visual_box: VisualBox::BorderBox,
                             ..default()
                         },
                         BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.96)),
@@ -1269,7 +1271,9 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
     match shell.screen {
         ShellScreen::Main => [
             (
-                if shell.has_launched_game {
+                if shell.game_over() {
+                    "RESULTS"
+                } else if shell.has_launched_game {
                     "RESUME"
                 } else {
                     "QUICK DRIVE"
@@ -1315,7 +1319,9 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
             ("LOST VAULT", ShellAction::Nav(ShellScreen::LostFeatures)),
             (
-                if shell.has_launched_game {
+                if shell.game_over() {
+                    "RESULTS"
+                } else if shell.has_launched_game {
                     "RESUME"
                 } else {
                     "QUICK DRIVE"
@@ -1323,12 +1329,20 @@ fn bottom_key_slots(shell: &ShellState) -> [(&'static str, ShellAction); 4] {
                 ShellAction::ResumeOrQuickDrive,
             ),
         ],
+        ShellScreen::MatchResult if shell.game_over() => [
+            ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
+            ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
+            ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
+            ("PLAY AGAIN", ShellAction::RestartCurrent),
+        ],
         _ => [
             ("MAIN MENU", ShellAction::Nav(ShellScreen::Main)),
             ("GARAGE", ShellAction::Nav(ShellScreen::Garage)),
             ("OPTIONS", ShellAction::Nav(ShellScreen::Options)),
             (
-                if shell.has_launched_game {
+                if shell.game_over() {
+                    "RESULTS"
+                } else if shell.has_launched_game {
                     "RESUME"
                 } else {
                     "DRIVE NOW"
@@ -1426,14 +1440,19 @@ fn render_bottom_hardware_keys(
 
 fn pause_title(shell: &ShellState) -> String {
     let name = level_title(&shell.active_level);
+    let state = if shell.game_over() {
+        "FINISHED"
+    } else {
+        "PAUSED"
+    };
     let story = TRIP_MISSIONS
         .iter()
         .chain(TRAINING_MISSIONS)
         .any(|m| m.0.eq_ignore_ascii_case(&shell.active_level));
     if story {
-        format!("PAUSED  |  {name}")
+        format!("{state}  |  {name}")
     } else {
-        format!("PAUSED  |  {name} ({})", shell.active_mode.label())
+        format!("{state}  |  {name} ({})", shell.active_mode.label())
     }
 }
 
@@ -1483,14 +1502,16 @@ fn render_pause_strip(
             },
         ))
         .id();
-    spawn_small_btn(
-        commands,
-        btns,
-        "Return",
-        ShellAction::ResumeOrQuickDrive,
-        C_MINT,
-        chrome,
-    );
+    if !shell.game_over() {
+        spawn_small_btn(
+            commands,
+            btns,
+            "Return",
+            ShellAction::ResumeOrQuickDrive,
+            C_MINT,
+            chrome,
+        );
+    }
     spawn_small_btn(
         commands,
         btns,
@@ -1562,7 +1583,7 @@ fn render_header(commands: &mut Commands, parent: Entity, shell: &ShellState) {
         "PRESS ANY KEY TO BIND (ESC CANCELS)"
     } else if shell.focused_field.is_some() {
         "TYPING TEXT - ENTER OR ESC"
-    } else if shell.has_launched_game {
+    } else if shell.has_launched_game && !shell.game_over() {
         "ESC: RETURN TO GAME"
     } else {
         "DYNADYNE 8200"
@@ -1640,7 +1661,9 @@ fn render_main_screen(
     } else {
         ShellAction::QuitApp
     };
-    let exit_label = if shell.has_launched_game {
+    let exit_label = if shell.game_over() {
+        "RESULTS"
+    } else if shell.has_launched_game {
         "RETURN"
     } else if cfg!(target_arch = "wasm32") {
         "DRIVE"
@@ -1677,6 +1700,7 @@ fn render_main_screen(
                     image: chrome.push_normal.clone(),
                     color: Color::WHITE,
                     image_mode: NodeImageMode::Stretch,
+                    visual_box: VisualBox::BorderBox,
                     ..default()
                 },
                 Node {
@@ -2019,7 +2043,7 @@ fn render_training_screen(commands: &mut Commands, parent: Entity, _chrome: &She
                 ..default()
             },
             children![(
-                Text::new(format!("PLAY {}", code.to_ascii_uppercase())),
+                Text::new("PLAY"),
                 TextFont {
                     font_size: FontSize::Px(11.5),
                     ..default()
@@ -2098,7 +2122,7 @@ fn render_instant_action_screen(
 
     commands.spawn((
         ChildOf(left),
-        Text::new("MATCH CONFIGURATION  (CLICK ANY FIELD FOR DROPDOWN)"),
+        Text::new("MATCH SETUP"),
         TextFont {
             font_size: FontSize::Px(10.5),
             ..default()
@@ -2438,7 +2462,7 @@ fn render_instant_action_screen(
         .id();
     commands.spawn((
         ChildOf(presets_box),
-        Text::new("RETAIL IGAMES.CFG QUICK PRESETS"),
+        Text::new("QUICK GAMES"),
         TextFont {
             font_size: FontSize::Px(10.5),
             ..default()
@@ -2450,10 +2474,25 @@ fn render_instant_action_screen(
             commands,
             presets_box,
             &p.name,
-            &format!("{}  {}", p.arena.to_ascii_uppercase(), p.mode),
+            &format!("{}  -  {}", level_title(&p.arena), mode_name(&p.mode)),
             ShellAction::LaunchInstantPreset(i),
             chrome,
         );
+    }
+}
+
+/// Players see the mode's name, not its code ("ctt").
+fn mode_name(code: &str) -> String {
+    i82_sim::modes::GameMode::parse(code)
+        .map_or_else(|| code.to_string(), |m| m.label().to_string())
+}
+
+/// "IntSpace1" is the file's word for a bay.
+fn bay_name(space: &str) -> String {
+    let low = space.to_ascii_lowercase();
+    match low.strip_prefix("intspace") {
+        Some(n) => format!("Inside {n}"),
+        None => space.trim_end_matches("Space").to_string(),
     }
 }
 
@@ -2545,8 +2584,8 @@ fn render_multiplayer_screen(
             Text::new(format!(
                 "ROOM: {} | {} ({}){}",
                 net.current_room_name,
-                net.current_arena.to_ascii_uppercase(),
-                net.current_mode,
+                level_title(&net.current_arena),
+                mode_name(&net.current_mode),
                 if net.sync_launch { " [SYNC]" } else { "" }
             )),
             TextFont {
@@ -3039,7 +3078,7 @@ fn render_multiplayer_screen(
                 }
                 commands.spawn((
                     ChildOf(row),
-                    Text::new(r.arena.to_ascii_uppercase()),
+                    Text::new(level_title(&r.arena)),
                     TextFont {
                         font_size: FontSize::Px(11.5),
                         ..default()
@@ -3052,7 +3091,7 @@ fn render_multiplayer_screen(
                 ));
                 commands.spawn((
                     ChildOf(row),
-                    Text::new(r.mode.clone()),
+                    Text::new(mode_name(&r.mode)),
                     TextFont {
                         font_size: FontSize::Px(11.0),
                         ..default()
@@ -4854,6 +4893,14 @@ fn render_lost_features_screen(
         ShellAction::LostToggleMaster,
         chrome,
     );
+    spawn_push_btn(
+        commands,
+        parent,
+        "Bot Thoughts (the developers' bot states, shown next to each name)",
+        on_off(shell.bot_thoughts),
+        ShellAction::LostToggleThoughts,
+        chrome,
+    );
     let split = commands
         .spawn((
             ChildOf(parent),
@@ -5189,13 +5236,13 @@ fn render_options_screen(
             );
             let rbits = render_cfg.realism.bits();
             for (bit, name) in [
-                (1u32 << 0, "v5 PBR Surface Maps"),
-                (1u32 << 1, "v5 Parallax Micro-Relief"),
-                (1u32 << 2, "v5 Metallic Paint Flake"),
-                (1u32 << 3, "v5 Wet-Road Specular"),
-                (1u32 << 4, "v5 Aerial Haze"),
-                (1u32 << 5, "v5 Dynamic Lights"),
-                (1u32 << 6, "v5 Filmic Color Grade"),
+                (1u32 << 0, "Surface Maps"),
+                (1u32 << 1, "Parallax Micro-Relief"),
+                (1u32 << 2, "Metallic Paint Flake"),
+                (1u32 << 3, "Wet-Road Specular"),
+                (1u32 << 4, "Aerial Haze"),
+                (1u32 << 5, "Dynamic Lights"),
+                (1u32 << 6, "Filmic Color Grade"),
                 (1u32 << 7, "Neon Lighting (Night)"),
                 (1u32 << 8, "Wet Streets (Always)"),
                 (1u32 << 9, "Temporal Anti-Aliasing"),
@@ -5651,7 +5698,9 @@ fn render_mobile_shell(
             },
         ))
         .id();
+    let paused = pause_title(shell);
     let title = match shell.screen {
+        ShellScreen::Main if shell.has_launched_game => &paused,
         ShellScreen::Main => "INTERSTATE '82  -  DYNADYNE 8200",
         ShellScreen::Trip => "TRIP CAMPAIGN",
         ShellScreen::Training => "TRAINING TAPES",
@@ -5686,10 +5735,20 @@ fn render_mobile_shell(
             chrome,
         );
     } else if shell.has_launched_game {
+        for (label, action, color) in [
+            ("RESTART", ShellAction::RestartCurrent, C_AMBER),
+            ("EXIT MISSION", ShellAction::ExitToMainMenu, C_RED),
+        ] {
+            spawn_mobile_chip_btn(commands, hdr, label, action, color, chrome);
+        }
         spawn_mobile_chip_btn(
             commands,
             hdr,
-            "RESUME",
+            if shell.game_over() {
+                "RESULTS"
+            } else {
+                "RESUME"
+            },
             ShellAction::ResumeOrQuickDrive,
             C_RETAIL_GREEN,
             chrome,
@@ -5837,6 +5896,8 @@ fn render_mobile_shell(
                         },
                         ImageNode {
                             image: chrome.push_normal.clone(),
+                            // The padding is for the label only.
+                            visual_box: VisualBox::BorderBox,
                             color: Color::WHITE,
                             image_mode: NodeImageMode::Stretch,
                             ..default()
@@ -6054,6 +6115,7 @@ fn spawn_mobile_chip_btn(
                 image: chrome.small_normal.clone(),
                 color: Color::WHITE,
                 image_mode: NodeImageMode::Stretch,
+                visual_box: VisualBox::BorderBox,
                 ..default()
             },
             Node {
@@ -6325,7 +6387,7 @@ fn render_mobile_garage(
         spawn_small_btn(
             commands,
             bay_tabs,
-            &sp.name,
+            &bay_name(&sp.name),
             ShellAction::GarageSelectSpace(i),
             if i == active_idx { C_AMBER } else { C_PHOSPHOR },
             chrome,
@@ -6566,6 +6628,16 @@ fn render_mobile_garage(
     }
 }
 
+/// The pages of the original credits, which its file ends with `<E>`. Long ones are cut again.
+pub fn credits_pages(lines: &[String]) -> Vec<&[String]> {
+    lines
+        .split(|l| l == i82_sim::catalog::CREDITS_PAGE_END)
+        .flat_map(|page| page.chunks(CREDITS_ROWS))
+        .collect()
+}
+
+const CREDITS_ROWS: usize = 17;
+
 fn render_credits_screen(
     commands: &mut Commands,
     parent: Entity,
@@ -6574,8 +6646,8 @@ fn render_credits_screen(
     chrome: &ShellChromeSprites,
 ) {
     let lines = &catalog.garage.credits_lines;
-    let per_page = 18usize;
-    let total_pages = lines.len().div_ceil(per_page).max(1);
+    let pages = credits_pages(lines);
+    let total_pages = pages.len().max(1);
     let page = shell.credits_page.min(total_pages - 1);
 
     let panel = commands
@@ -6624,16 +6696,15 @@ fn render_credits_screen(
                 Node {
                     width: Val::Percent(100.0),
                     flex_grow: 1.0,
-                    display: Display::Grid,
-                    grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
-                    row_gap: Val::Px(3.0),
-                    column_gap: Val::Px(14.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(2.0),
                     overflow: Overflow::clip(),
                     ..default()
                 },
             ))
             .id();
-        for raw in lines.iter().skip(page * per_page).take(per_page) {
+        for raw in pages.get(page).copied().unwrap_or_default() {
             let (txt, col, sz) = if let Some(h) = raw.strip_prefix("# ") {
                 (h, C_AMBER, 12.5)
             } else {
@@ -6647,6 +6718,11 @@ fn render_credits_screen(
                     ..default()
                 },
                 TextColor(col),
+                Node {
+                    // A heading starts its own block.
+                    margin: UiRect::top(Val::Px(if col == C_AMBER { 7.0 } else { 0.0 })),
+                    ..default()
+                },
             ));
         }
 
@@ -6673,10 +6749,7 @@ fn render_credits_screen(
         );
         commands.spawn((
             ChildOf(pager),
-            Text::new(format!(
-                "Retail Credit.txt  -  Page {} of {total_pages}  |  Open82 Clean-Room Rust",
-                page + 1
-            )),
+            Text::new(format!("Page {} of {total_pages}", page + 1)),
             TextFont {
                 font_size: FontSize::Px(10.5),
                 ..default()

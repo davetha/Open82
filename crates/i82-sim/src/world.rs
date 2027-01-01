@@ -1509,8 +1509,7 @@ impl SimWorld {
             // 0x100b2a9d and 0x100b2ada keep a collision object when the model has a wreck.
             let script_only = stf_def.is_script_breakable(&placement.name, &model);
             if script_only
-                || (stf_def.destructible || stf_def.explodes)
-                    && model.find_node("H_DEAD").is_some()
+                || (stf_def.destructible || stf_def.explodes) && model.find_node("H_DEAD").is_some()
             {
                 let (_, _, floors, walls, _, _) = extract_mesh_tris_and_coll_boxes(
                     &model, &qualities, pos, rot, true, false, true,
@@ -3657,7 +3656,8 @@ impl SimWorld {
         let px = (pos.x / 4096.0) * ws - rm.offsets[0] as f32;
         let pz = (pos.z / 4096.0) * ws - rm.offsets[1] as f32;
         let u = (px / 256.0).clamp(0.02, 0.98);
-        let v = (1.0 - (pz / 256.0)).clamp(0.02, 0.98);
+        // 0x1014a569..0x1014a596: z runs down the picture.
+        let v = (pz / 256.0).clamp(0.02, 0.98);
         Some([u, v])
     }
 }

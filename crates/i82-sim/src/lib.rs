@@ -4775,6 +4775,23 @@ impl SimSession {
                     // A scripted point is driven to head on.
                     let roads = matches!(order, None | Some((ActorOrder::Attack(_), _)));
                     ai::refresh_bot_nav_path(veh, path_goal, roads, &self.world, dt);
+                    let racing = self.mission_runtime.is_none()
+                        && self.mode_runtime.mode == GameMode::Race
+                        && veh.spec.locomotion == ChassisLocomotion::Wheeled;
+                    if let Some(checkpoint) = goal.0.filter(|_| racing) {
+                        bot_targets[vi] = None;
+                        bot_inputs[vi] = ai::race(
+                            veh,
+                            checkpoint,
+                            self.mode_runtime.race.as_ref().and_then(|r| r.nav.as_ref()),
+                            &self.world,
+                            self.ai_skill,
+                            self.sim_time,
+                            dt,
+                        );
+                        veh.steer_painted(&mut bot_inputs[vi], dt, &mut self.effects_rng);
+                        continue;
+                    }
                     let tactical = (self.mission_runtime.is_none() || veh.bot_tactic.is_some())
                         && veh.spec.locomotion == ChassisLocomotion::Wheeled;
                     if let (Some(mut tactic), Some(enemy)) = (veh.bot_tactic, bot_targets[vi]) {
@@ -6143,7 +6160,11 @@ impl SimSession {
         } else {
             &self.classic_feed
         };
-        let mode_banner = if show_helpers || self.mode_runtime.match_over {
+        // Race has no other display of the lap and checkpoint.
+        let mode_banner = if show_helpers
+            || self.mode_runtime.match_over
+            || self.mode_runtime.mode == GameMode::Race
+        {
             self.mode_runtime.status_banner.clone()
         } else {
             String::new()
@@ -6415,6 +6436,7 @@ impl SimSession {
                 self.vehicle_weapons[pidx].iter().map(slot_state).collect();
             let special_states: Vec<HudWeaponState> =
                 self.vehicle_specials[pidx].iter().map(slot_state).collect();
+            let alive = if v.destroyed { 0. } else { 1. };
             HudSnapshot {
                 level_name: self.world.level_name.clone(),
                 description: self.world.description.clone(),
@@ -6427,9 +6449,10 @@ impl SimSession {
                 engine_state_age_sec,
                 ignition_delay: v.ignition_delay(),
                 skidding: v.skidding,
-                armor_frac: (v.armor / v.spec.max_armor.max(1.0)).clamp(0.0, 1.0),
-                internal_frac: (v.internal / v.spec.max_internal.max(1.0)).clamp(0.0, 1.0),
-                condition_frac: v.condition_fraction(),
+                // The potato wrecks a car without touching its armour.
+                armor_frac: alive * (v.armor / v.spec.max_armor.max(1.0)).clamp(0.0, 1.0),
+                internal_frac: alive * (v.internal / v.spec.max_internal.max(1.0)).clamp(0.0, 1.0),
+                condition_frac: alive * v.condition_fraction(),
                 max_armor: v.spec.max_armor,
                 max_internal: v.spec.max_internal,
                 destroyed: v.destroyed,

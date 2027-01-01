@@ -508,6 +508,97 @@ pub(super) fn refresh_goto_path(bot: &mut VehicleState, goal: Option<Vec3>, worl
     drop_reached(bot);
 }
 
+// Some nav meshes lead through solid walls (the m03 shops). Cut those links for racing.
+pub(crate) fn race_nav(world: &SimWorld) -> Option<i82_formats::aim::AimNavMesh> {
+    let mut nav = world.nav_mesh.clone()?;
+    let up = Vec3::Y * 0.8;
+    let middles: Vec<_> = nav
+        .tris
+        .iter()
+        .map(|t| Vec3::from_array(t.centroid) + up)
+        .collect();
+    for (tri, &from) in nav.tris.iter_mut().zip(&middles) {
+        for edge in &mut tri.edges {
+            let Some(&to) = usize::try_from(edge.neighbor_tri)
+                .ok()
+                .and_then(|n| middles.get(n))
+            else {
+                continue;
+            };
+            let [a, b] =
+                [edge.v_start, edge.v_end].map(|v| Vec3::from_array(nav.vertices[v as usize]));
+            let gate = (a + b) * 0.5 + up;
+            if world.exit_ray_blocked(from, gate) || world.exit_ray_blocked(gate, to) {
+                edge.neighbor_tri = -1;
+            }
+        }
+    }
+    Some(nav)
+}
+
+// 0x1001bba0, the race order. It steers for a point 11 m ahead on the route, or within 90 m of
+// the goal for one 22 m ahead, where it takes turns beside the route so that cars can pass.
+pub(super) fn race(
+    bot: &mut VehicleState,
+    goal: Vec3,
+    nav: Option<&i82_formats::aim::AimNavMesh>,
+    world: &SimWorld,
+    skill: AiSkill,
+    now: f32,
+    dt: f32,
+) -> VehicleInput {
+    bot.bot_path_timer -= dt;
+    if let (Some(nav), Some(whole)) = (nav, &world.nav_mesh) {
+        if bot.bot_reverse_timer <= 0. && bot.bot_path_timer <= 0. {
+            let (from, to) = (bot.position.to_array(), goal.to_array());
+            let mut path = nav.find_path(from, to, nav.tris.len());
+            if path.is_empty() {
+                path = whole.find_path(from, to, nav.tris.len());
+            }
+            bot.bot_path = path.into_iter().skip(1).map(Vec3::from_array).collect();
+            bot.bot_path_timer = 0.5;
+        }
+        drop_reached(bot);
+    } else if bot.bot_reverse_timer <= 0. {
+        bot.bot_nav_triangle = None;
+        refresh_goto_path(bot, Some(goal), world);
+    }
+    if bot.bot_reverse_timer > 0. {
+        return plan_drive(bot, (Some(goal), false), None, &[], world, skill, Some(dt));
+    }
+    let close = bot.position.distance_squared(goal) < 8100.;
+    let (reach, sharp) = if close { (22., 0.6) } else { (11., 0.5) };
+    let mut aim = path_aim(bot, reach).unwrap_or(goal);
+    // It changes sides every 2 to 5 s (0x1001bc83).
+    if close && ((now / 3.5) as u32 + bot.id).is_multiple_of(2) {
+        let ahead = (aim - bot.position).with_y(0.).normalize_or_zero();
+        aim += Vec3::new(-ahead.z, 0., ahead.x) * 5.;
+    }
+    let fwd = heading(bot.yaw);
+    let to = (aim - bot.position).with_y(0.).normalize_or(fwd);
+    let angle = crate::vehicle::heading_angle(Vec3::new(-fwd.z, 0., fwd.x).dot(to), fwd.dot(to));
+    let steer = write_turn(bot, tactical_turn(angle, dt));
+    // 25 m/s is the original's speed for any order (0x100221aa).
+    let straight = match skill {
+        AiSkill::Easy => 20.,
+        AiSkill::Medium => 25.,
+        AiSkill::Hard => 32.,
+    };
+    let speed = if steer.abs() > sharp {
+        cruise_speed(bot).min(straight)
+    } else {
+        straight
+    };
+    let pedal = speed_pedal(bot.velocity.length(), speed);
+    VehicleInput {
+        throttle: pedal.max(0.),
+        brake: (-pedal).max(0.),
+        steer,
+        steer_is_analog: true,
+        ..Default::default()
+    }
+}
+
 // Class 11, 0x101c2a50..0x101c2d74. This is a firing decision, not a
 // simulation of the shell. The sight uses a literal 9.8 even on maps
 // with scaled gravity, and flattens only the shell's displacement.
@@ -1048,6 +1139,43 @@ pub(crate) struct AttackTactic {
     forced: bool,
     pub(crate) kind: Tactic,
     pub(crate) track: bool,
+}
+
+// What the original writes to its `aistate.txt` for one chosen bot (0x10007f10), by its names.
+fn thought(bot: &VehicleState) -> &'static str {
+    let Some(tactic) = bot.bot_tactic else {
+        return match () {
+            _ if bot.bot_reverse_timer > 0. => "HANDLE_REVERSE",
+            _ if bot.bot_path.len() > 1 => "HANDLE_FOLLOW_PATH_TO_TARGET",
+            _ => "HANDLE_JUSTDOIT",
+        };
+    };
+    if tactic.reverse.is_some() {
+        return "HANDLE_REVERSE";
+    }
+    match tactic.handler {
+        Handler::Avoid { .. } => "HANDLE_AVOID_CLSN",
+        Handler::Search { following: false } => "HANDLE_TOO_FAR_SEARCH",
+        Handler::Search { following: true } => "HANDLE_TOO_FAR_FOLLOW",
+        Handler::Base => match tactic.kind {
+            Tactic::MinMax => "TACTIC_MIN_MAX",
+            Tactic::Ram if tactic.forced => "TACTIC_RAM_ONLY",
+            Tactic::Ram => "TACTIC_RAM",
+            Tactic::Brave => "TACTIC_BRAVE",
+            Tactic::Gunner => "TACTIC_GUNNER",
+            Tactic::Flee => "TACTIC_FLEE",
+            Tactic::Mesh => "TACTIC_MIN_MAX_MESH",
+        },
+    }
+}
+
+impl SimSession {
+    /// The plan of a bot driven on this machine.
+    pub fn bot_thought(&self, vehicle_id: u32) -> Option<&'static str> {
+        let bot = self.vehicles.iter().find(|v| v.id == vehicle_id)?;
+        let ours = self.local_peer_id.is_none() || self.is_host_bot(vehicle_id);
+        (ours && !bot.is_player && bot.occupied && bot.is_active()).then(|| thought(bot))
+    }
 }
 
 // 0x100250c0 sums each row. 0x10025486 draws modulo that sum and

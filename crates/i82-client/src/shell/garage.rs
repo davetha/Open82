@@ -572,10 +572,10 @@ impl GarageEditorState {
                         y,
                     });
                 } else {
-                    misfits.push(item.name.clone());
+                    misfits.push(wp.name.clone());
                 }
             } else {
-                unknown.push(item.name.clone());
+                unknown.push(item.name.replace('_', " "));
             }
         }
         self.dirty_custom_vdf = true;

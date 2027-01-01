@@ -6770,7 +6770,8 @@ pub fn step_simulation_system(
             .map(|d| (d - f64::from(mr.match_time)).ceil().max(1.0) as u32)
             .unwrap_or(0);
         if rem > 0 {
-            snap.mode_banner = format!("{} | Results in {}s [Enter]", snap.mode_banner, rem);
+            // The winner already stands in the message line above.
+            snap.mode_banner = format!("Results in {rem}s [Enter]");
         }
     }
     apply_on_foot_scoreboard_labels(
@@ -10177,6 +10178,7 @@ fn projected_radius_px(camera: &Camera, cam: &GlobalTransform, at: Vec3, radius:
 pub fn sync_world_name_labels_system(
     active_sim: Option<Res<ActiveSim>>,
     mut world_labels: Option<ResMut<WorldNameLabels>>,
+    shell: Option<Res<crate::shell::state::ShellState>>,
     cam_q: Query<
         (&Camera, &GlobalTransform),
         (
@@ -10200,6 +10202,7 @@ pub fn sync_world_name_labels_system(
     }
     let cam_pos = cam_gtf.translation();
     let mut entries: Vec<(f32, WorldNameLabel)> = Vec::new();
+    let thoughts = shell.is_some_and(|s| s.bot_thoughts);
     let local_veh_id = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
     let hide_local = matches!(
         sim_res.cam_mode,
@@ -10227,7 +10230,10 @@ pub fn sync_world_name_labels_system(
             entries.push((
                 dist,
                 WorldNameLabel {
-                    text: label.text.to_string(),
+                    text: match sim.bot_thought(v.id).filter(|_| thoughts) {
+                        Some(plan) => format!("{}  {plan}", label.text),
+                        None => label.text.to_string(),
+                    },
                     screen_norm: [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5],
                     color: world_label_team_color(label.palette_index),
                     font_size: world_label_font_size(dist),

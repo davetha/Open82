@@ -3064,6 +3064,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
             ImageNode {
                 color: Color::srgba(1.0, 1.0, 1.0, 0.94),
                 image_mode: NodeImageMode::Stretch,
+                visual_box: VisualBox::BorderBox,
                 ..default()
             },
             BackgroundColor(Color::srgba(0.03, 0.04, 0.06, 0.90)),
@@ -3627,12 +3628,11 @@ fn format_scoreboard_with_helpers(
 ) -> String {
     // Retail simtext.txt #8, #68-#79, #87-#88, #95 (H10): clean retail mode/arena header without
     // invented title banners or dashed ASCII divider rules.
-    let mut out = format!(
-        "{} - {} [{}]\n\n",
-        snap.game_mode.label(),
-        snap.level_name,
-        mp_status
-    );
+    let place = match snap.description.trim() {
+        "" => snap.level_name.trim_end_matches(".msa"),
+        name => name,
+    };
+    let mut out = format!("{} - {} [{}]\n\n", snap.game_mode.label(), place, mp_status);
     use i82_sim::modes::ScoreRow;
     let mode = snap.game_mode;
     let (header, limit_end) = match mode {
@@ -4174,22 +4174,14 @@ fn update_driving_hud_panels_and_bars(
                     hud_opts.show_helper_banners || !is_non_retail_helper_feed(line)
                 };
                 // Retail NH7 (`0x100fad50`, `0x100fb798`): prefer timestamped entries (< 5.0 s expiry)
-                // when populated by sim, falling back to `snap.feed` for static test fixtures.
-                let top_feed = if !snap.feed_entries.is_empty() {
-                    snap.feed_entries
-                        .iter()
-                        .rev()
-                        .find(|e| e.age_sec < 5.0 && keep_line(&e.text))
-                        .map(|e| e.text.clone())
-                        .unwrap_or_default()
-                } else {
-                    snap.feed
-                        .iter()
-                        .rev()
-                        .find(|line| keep_line(line))
-                        .cloned()
-                        .unwrap_or_default()
-                };
+                // only: a line past its 5 seconds must not come back from the history.
+                let top_feed = snap
+                    .feed_entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.age_sec < 5.0 && keep_line(&e.text))
+                    .map(|e| e.text.clone())
+                    .unwrap_or_default();
                 set_text(&mut text, &sanitize_hud_ascii(&top_feed));
             }
             HudTextRole::ModeSub => {
@@ -4784,6 +4776,11 @@ fn update_driving_hud_images_and_radar(
                     let (cx, cy, _) = map_overlay_blip_pos(u, v);
                     set_left(&mut node, quantise_px(cx - 6.0));
                     set_top(&mut node, quantise_px(cy - 6.0));
+                }
+                // 0x1014ab06 turns the arrow with the car. Yaw 0 looks along +z, down the map.
+                if let Some(mut tf) = maybe_tf {
+                    let turn = std::f32::consts::PI - snap.player_yaw;
+                    set_ui_rotation(&mut tf, Rot2::radians(turn));
                 }
             }
             HudImageRole::Reticle => {
@@ -5478,6 +5475,15 @@ mod tests {
         );
     }
 
+    /// Shows every line in `feed` as just arrived.
+    fn fresh_feed(snap: &mut HudSnapshot) {
+        let entry = |text: &String| i82_sim::HudFeedEntry {
+            text: text.clone(),
+            ..Default::default()
+        };
+        snap.feed_entries = snap.feed.iter().map(entry).collect();
+    }
+
     fn test_hud_snapshot() -> HudSnapshot {
         HudSnapshot {
             level_name: "m01".to_string(),
@@ -6015,6 +6021,7 @@ mod tests {
         snap.feed.push("Mode switched to Kill Fest".to_string());
         snap.feed
             .push("OBJECTIVE: Destroy the Bridge at (1)".to_string());
+        fresh_feed(&mut snap);
         app.insert_resource(HudState {
             snapshot: snap,
             cam_mode: CameraMode::Chase,
@@ -6095,6 +6102,7 @@ mod tests {
         snap.feed.push("Mode switched to Kill Fest".to_string());
         snap.feed
             .push("Switched vehicle to '69 Dover Lightning V/X".to_string());
+        fresh_feed(&mut snap);
         app.insert_resource(HudState {
             snapshot: snap,
             cam_mode: CameraMode::Chase,
@@ -6926,6 +6934,7 @@ mod tests {
         snap.mode_banner = "Kill Fest | Leader: Night Writer (0 kills)".to_string();
         snap.feed
             .push("Entered m05.msa - \"Vegas, Baby\" [Kill Fest]".to_string());
+        fresh_feed(&mut snap);
         snap.lock_state.locked = true;
         app.insert_resource(HudState {
             snapshot: snap,
@@ -6974,11 +6983,10 @@ mod tests {
         assert_eq!(gear_disp, Display::None);
 
         // Retail kill-feed events still appear in Classic 1999 mode!
-        app.world_mut()
-            .resource_mut::<HudState>()
-            .snapshot
-            .feed
+        let snap = &mut app.world_mut().resource_mut::<HudState>().snapshot;
+        snap.feed
             .push("You roasted Night Writer in a burning wreck".to_string());
+        fresh_feed(snap);
         app.update();
         assert_eq!(
             read_hud(&mut app).0,
@@ -7133,6 +7141,7 @@ mod tests {
             targeted: true,
         });
         snap.feed.push("You tagged Groove Champion".to_string());
+        fresh_feed(&mut snap);
 
         app.insert_resource(HudState {
             snapshot: snap,
@@ -7207,6 +7216,7 @@ mod tests {
             hs.snapshot
                 .feed
                 .push("You wrecked Groove Champion".to_string());
+            fresh_feed(&mut hs.snapshot);
         }
         app.update();
         let updated = app.world().resource::<HudDirtyCounts>();

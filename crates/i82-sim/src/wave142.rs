@@ -198,3 +198,25 @@ fn wave142_contact() {
     }
     println!("DAMAGE w142 contact {results:?}");
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave256_race_bots_finish_laps() {
+    // The mall's nav mesh leads through shop walls.
+    for (level, seconds) in [("m03", 165), ("m05", 120)] {
+        let Some(mut sim) = load_test_session_mode(level, GameMode::Race, true) else {
+            return;
+        };
+        for _ in 0..seconds * 80 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        let laps: Vec<_> = sim
+            .mode_runtime
+            .scores
+            .iter()
+            .map(|r| (r.laps, r.next_checkpoint))
+            .collect();
+        let done = laps.iter().filter(|r| r.0 > 0).count();
+        assert!(done >= 2, "{level} {laps:?}");
+    }
+}

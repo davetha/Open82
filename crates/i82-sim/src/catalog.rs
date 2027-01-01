@@ -221,12 +221,12 @@ pub const TRAINING_MISSIONS: &[(&str, &str, &str)] = &[
     (
         "a01",
         "Tape 1: Driver's Ed",
-        "Learn steering, braking, ramps, and gates in a01.msa.",
+        "Learn steering, braking, ramps, and gates.",
     ),
     (
         "a02",
         "Tape 2: Weapons & You",
-        "Master primary weapons, specials, targeting, and salvage in a02.msa.",
+        "Master primary weapons, specials, targeting, and salvage.",
     ),
 ];
 
@@ -806,6 +806,9 @@ pub fn read_arena(vfs: &dyn VfsProvider, name: &str) -> Result<ArenaInfo, String
     })
 }
 
+/// Marks the end of a page in the credits lines.
+pub const CREDITS_PAGE_END: &str = "<E>";
+
 pub fn scan_credits_lines(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec<String> {
     let raw = game_dir
         .and_then(|d| {
@@ -828,6 +831,10 @@ pub fn scan_credits_lines(game_dir: Option<&Path>, vfs: &dyn VfsProvider) -> Vec
         let mut in_tag = false;
         let mut is_header = false;
         let trimmed_raw = line.trim();
+        if trimmed_raw == "<E>" {
+            out.push(CREDITS_PAGE_END.to_string());
+            continue;
+        }
         if trimmed_raw.contains("<p:22>") || trimmed_raw.contains("<p:18>") {
             is_header = true;
         }

@@ -707,6 +707,8 @@ pub struct ShellState {
     pub part_info: bool,
     pub profanity_vo: bool,
     pub subtitles_enabled: bool,
+    /// Lost Feature: shows each bot's plan next to its name.
+    pub bot_thoughts: bool,
     pub poetry_idx: usize,
     pub bail_out_dive: bool,
     pub particle_detail: f32,
@@ -834,6 +836,7 @@ impl ShellState {
             trip_garage: None,
             profanity_vo: false,
             subtitles_enabled: true,
+            bot_thoughts: false,
             poetry_idx: 0,
             bail_out_dive: false,
             particle_detail: 1.0,
@@ -990,13 +993,25 @@ impl ShellState {
         } else if self.screen != ShellScreen::Main {
             self.screen = ShellScreen::Main;
             self.dirty = true;
-        } else if matches!(self.match_result, Some(MatchResultSummary::Mission { .. })) {
+        } else if self.game_over() {
             self.screen = ShellScreen::MatchResult;
             self.dirty = true;
         } else if self.has_launched_game {
             self.open = false;
             self.dirty = true;
         }
+    }
+
+    /// A finished offline game: its results can be looked at, but it can't be resumed.
+    pub fn game_over(&self) -> bool {
+        self.has_launched_game
+            && matches!(
+                self.match_result,
+                Some(
+                    MatchResultSummary::Mission { .. }
+                        | MatchResultSummary::Arena { is_mp: false, .. }
+                )
+            )
     }
 
     /// The server keeps the first 32 characters of a name.
@@ -1249,6 +1264,8 @@ pub struct ShellPersistedSettings {
     pub profanity_vo: bool,
     #[serde(deserialize_with = "deserialize_or_true")]
     pub subtitles_enabled: bool,
+    /// Lost Feature: shows each bot's plan next to its name.
+    pub bot_thoughts: bool,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub bail_out_dive: bool,
     #[serde(deserialize_with = "deserialize_or_one")]
@@ -1300,6 +1317,7 @@ impl Default for ShellPersistedSettings {
             lost_features: false,
             profanity_vo: false,
             subtitles_enabled: true,
+            bot_thoughts: false,
             bail_out_dive: false,
             particle_detail: 1.0,
             vehicle_vdf: None,

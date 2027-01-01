@@ -31,7 +31,7 @@ use crate::shell::state::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::shell::ui::PickedFor;
 use crate::shell::ui::{
-    PendingShellActions, ShellAction, ShellScroll, rebuild_shell_ui_system,
+    PendingShellActions, ShellAction, ShellScroll, credits_pages, rebuild_shell_ui_system,
     shell_pointer_hit_test_system, shell_scroll_system, spawn_shell_root,
 };
 use crate::{
@@ -247,6 +247,7 @@ fn setup_shell_system(
         }
         state.profanity_vo = saved.profanity_vo;
         state.subtitles_enabled = saved.subtitles_enabled;
+        state.bot_thoughts = saved.bot_thoughts;
         state.bail_out_dive = saved.bail_out_dive;
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
         if let Some(lobby) = saved.lobby.clone() {
@@ -399,6 +400,7 @@ fn persist_shell_settings(
         lost_features: shell.lost_features,
         profanity_vo: shell.profanity_vo,
         subtitles_enabled: shell.subtitles_enabled,
+        bot_thoughts: shell.bot_thoughts,
         bail_out_dive: shell.bail_out_dive,
         particle_detail: shell.particle_detail,
         vehicle_vdf: Some(garage.vehicle_vdf.clone()).filter(|v| !v.is_empty()),
@@ -2150,7 +2152,7 @@ fn shell_button_system(
                             Ok((vidx, cname)) => {
                                 shell.ia_vehicle_idx = vidx;
                                 shell.status_message = Some(format!(
-                                    "Loaded {} ({} parts) from {}",
+                                    "Loaded {} with {} part(s) from {}",
                                     cname,
                                     shell.garage.placements.len(),
                                     path.file_name()
@@ -2305,7 +2307,7 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::CreditsPage(d) => {
-                let pages = catalog.garage.credits_lines.len().div_ceil(18).max(1) as i32;
+                let pages = credits_pages(&catalog.garage.credits_lines).len().max(1) as i32;
                 shell.credits_page = (shell.credits_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
             }
@@ -2437,6 +2439,10 @@ fn shell_button_system(
                 shell.garage.paint = Some(paint.clone());
                 shell.garage.dirty_custom_vdf = true;
                 shell.status_message = Some(format!("Applied paint: {paint}"));
+                shell.dirty = true;
+            }
+            ShellAction::LostToggleThoughts => {
+                shell.bot_thoughts = !shell.bot_thoughts;
                 shell.dirty = true;
             }
             ShellAction::LostToggleMaster => {
@@ -3028,7 +3034,7 @@ fn shell_net_and_art_poll_system(
             Ok((vidx, cname)) => {
                 sh.ia_vehicle_idx = vidx;
                 sh.status_message = Some(format!(
-                    "Loaded {cname} ({} parts) from {fname}",
+                    "Loaded {cname} with {} part(s) from {fname}",
                     sh.garage.placements.len()
                 ));
             }
