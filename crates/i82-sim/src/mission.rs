@@ -406,6 +406,23 @@ fn body_model(stf: &str) -> String {
 }
 
 impl MissionRuntime {
+    /// Lost Feature: the meeting in t16 jumps over five finished shots and their lines.
+    /// Going on with the next one brings them back. Returns whether anything was changed.
+    pub fn restore_cut_scenes(&mut self, level: &str) -> bool {
+        const SKIP: (usize, i32, i32) = (4927, 5181, 5007);
+        let level = level.to_ascii_lowercase();
+        if level.trim_end_matches(".msa") != "t16" {
+            return false;
+        }
+        match self.script.instructions.get_mut(SKIP.0) {
+            Some(jump) if jump.opcode == SlcOpcode::Jump as i32 && jump.arg == SKIP.1 => {
+                jump.arg = SKIP.2;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn new(script: SlcScript, objectives: ObxObjectives) -> Self {
         let globals = script.globals.clone();
         let mut threads = Vec::with_capacity(script.threads.len());
@@ -3757,6 +3774,40 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave277_the_cut_lines_of_the_t16_meeting_come_back() {
+        let lines = |restore: bool| {
+            let mut sim = load_test_session_mode("t16", GameMode::KillFest, true)?;
+            sim.cheat_freeze_ai = true;
+            let rt = sim.mission_runtime.as_mut().unwrap();
+            assert_eq!(restore, restore && rt.restore_cut_scenes("t16.msa"));
+            retail_thread(&mut sim, 4215, 4906, 4);
+            let mut heard = Vec::new();
+            for _ in 0..80 * 90 {
+                sim.step(FIXED_DT, &crate::PlayerCommand::default());
+                for event in std::mem::take(&mut sim.events) {
+                    if let crate::SimEvent::MissionVo { clip } = event {
+                        heard.push(clip.trim_end_matches(".wav").to_string());
+                    }
+                }
+            }
+            Some(heard)
+        };
+        let (Some(cut), Some(whole)) = (lines(false), lines(true)) else {
+            return;
+        };
+        println!("T {cut:?}");
+        println!("T {whole:?}");
+        assert!(!cut.iter().any(|l| l == "an116v05"));
+        let back = [
+            "an116a03", "an116v04", "an116v05", "an116a06", "an116v07", "an116v08", "an116v09",
+            "an116v10",
+        ];
+        let at = whole.iter().position(|l| l == back[0]).unwrap();
+        assert_eq!(whole[at..at + back.len()], back);
     }
 
     #[test]

@@ -810,8 +810,16 @@ pub fn event_audio_cue_with_pos_opts_for(
             Some(("wmgr1.wav".to_string(), 0.48, 0.16, Some(*position)))
         }
         SimEvent::PropBroken {
-            sound, position, ..
-        } => Some((sound.to_ascii_lowercase(), 0.78, 0.18, Some(*position))),
+            sound,
+            position,
+            loudness,
+            ..
+        } => Some((
+            sound.to_ascii_lowercase(),
+            0.78 * loudness,
+            0.18,
+            Some(*position),
+        )),
         SimEvent::GateSound { sound, position } => {
             Some((sound.to_ascii_lowercase(), 0.76, 0.30, Some(*position)))
         }

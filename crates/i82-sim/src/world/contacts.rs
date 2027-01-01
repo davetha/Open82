@@ -223,7 +223,13 @@ impl SimWorld {
                 let dw = angular_response(car, arm, normal);
                 let j = (1. + restitution) * closing_speed(speed)
                     / (car.spec.mass_kg.recip() + arm.cross(normal).dot(dw));
-                self.break_prop(index, normal * j, events);
+                let hit = normal * (j * super::RAM_MASS_KG / car.spec.mass_kg);
+                if self.break_prop(index, hit, events).is_some()
+                    && let Some(crate::SimEvent::PropBroken { loudness, .. }) = events.last_mut()
+                {
+                    // 0x1022f428, in hundredths
+                    *loudness = (j.abs() / 25_000.).min(1.);
+                }
                 break;
             }
         }

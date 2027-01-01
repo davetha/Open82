@@ -3829,11 +3829,9 @@ fn handle_ws_packet(
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
             net.next_match = None;
-            if ty == "match_launched" {
-                net.local_ready = false;
-                for p in &mut net.peers {
-                    p.ready = false;
-                }
+            net.local_ready = false;
+            for p in &mut net.peers {
+                p.ready = false;
             }
             let should_launch = ty != "match_changed" || !net.sync_launch;
             if should_launch && let Some(sh) = shell {

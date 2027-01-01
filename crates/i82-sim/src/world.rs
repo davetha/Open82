@@ -211,6 +211,10 @@ impl BreakableProp {
     }
 }
 
+/// The throw of a rammed object is the car's impulse over the car's mass (0x101e8867). The
+/// impulse is passed on for this mass, so the other players need not know the car.
+pub const RAM_MASS_KG: f32 = 1500.;
+
 #[derive(Debug, Clone)]
 pub struct GateInstance {
     pub prop_id: u32,
@@ -3272,6 +3276,7 @@ impl SimWorld {
             prop_id: prop.prop_id,
             position: prop.center,
             sound: prop.sound.clone(),
+            loudness: 1.,
         });
         // 0x100b24d2..0x100b25ff passes zero damage to the explosion
         // constructor. Keep the effect separate from weapon blast damage.

@@ -472,7 +472,11 @@ mod native {
                     animate_pedestrian_rig_system,
                     sync_mission_actors_system,
                     (sync_breakable_props_system, collapse_props_system).chain(),
-                    step_flying_debris_system.after(sync_breakable_props_system),
+                    (
+                        step_flying_debris_system,
+                        i82_client::knocked::step_knocked_props_system,
+                    )
+                        .after(sync_breakable_props_system),
                     step_vfx_and_extras_system.after(sync_sim_visuals_system),
                     sync_sky_to_camera,
                     sync_dynamic_lights_system.after(sync_sim_visuals_system),

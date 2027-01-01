@@ -118,6 +118,7 @@ pub mod base_signs;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 pub mod ground_strips;
+pub mod knocked;
 mod lost_blast;
 mod lost_plants;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9870,6 +9871,7 @@ pub fn collapse_props_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_breakable_props_system(
     mut commands: Commands,
+    mut throws: Local<u32>,
     time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
     vfs: Res<ActiveVfs>,
@@ -10048,6 +10050,20 @@ pub fn sync_breakable_props_system(
                 &mut materials,
                 &mut images,
             );
+            continue;
+        }
+
+        // Only a car gives an impulse of this size; shots and blasts report other values.
+        if prop.impact_velocity.length_squared() > 10_000.0 {
+            commands
+                .entity(entity)
+                .remove::<BreakablePropVisual>()
+                .insert(knocked::KnockedProp::new(
+                    prop.impact_velocity,
+                    bp.initial_transform.rotation,
+                    prop.half_extents.y * 2.0,
+                    &mut throws,
+                ));
             continue;
         }
 
@@ -12214,6 +12230,11 @@ pub fn process_pending_reload(
                 .as_deref()
                 .map_or(preserved_particle_detail, |s| s.particle_detail);
             new_sim.session.mp_auto_respawn = preserved_auto_respawn;
+            if shell_state.as_deref().is_some_and(|s| s.lost_features)
+                && let Some(rt) = new_sim.session.mission_runtime.as_mut()
+            {
+                rt.restore_cut_scenes(&next_level);
+            }
             new_sim.session.profanity_vo = shell_state
                 .as_deref()
                 .map_or(preserved_profanity_vo, |s| s.profanity_vo);
@@ -13250,7 +13271,11 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 (sync_breakable_props_system, collapse_props_system)
                     .chain()
                     .after(step_simulation_system),
-                step_flying_debris_system.after(sync_breakable_props_system),
+                (
+                    step_flying_debris_system,
+                    knocked::step_knocked_props_system,
+                )
+                    .after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
                 sync_remote_pedestrians_system.after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
@@ -16942,7 +16967,11 @@ mod wasm_entry {
                 (sync_breakable_props_system, collapse_props_system)
                     .chain()
                     .after(step_simulation_system),
-                step_flying_debris_system.after(sync_breakable_props_system),
+                (
+                    step_flying_debris_system,
+                    knocked::step_knocked_props_system,
+                )
+                    .after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
                 sync_remote_pedestrians_system.after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),

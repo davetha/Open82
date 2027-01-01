@@ -2823,6 +2823,10 @@ impl MpHub {
                                             }
                                             r.latest_mode_sync = None;
                                             r.launched = false;
+                                            // Ready was said to the old setup.
+                                            for peer in r.peers.values_mut() {
+                                                peer.ready = false;
+                                            }
                                             r.arena = arena.clone();
                                             if let Some(setup) = setup {
                                                 r.max_players =
@@ -3093,6 +3097,10 @@ impl MpHub {
                                         kick.send_replace(true);
                                     }
                                     self.remove_peer_from_room(rk, target_peer_id).await;
+                                    // Nobody keeps a seat for the kicked.
+                                    if let Some(r) = self.rooms.write().await.get_mut(rk) {
+                                        r.departed.retain(|d| d.1 != target_peer_id);
+                                    }
                                 }
                             }
                         }
@@ -6140,9 +6148,30 @@ Vehicle_Data {
                         && s.auto_respawn && restrict_flags == &["no_mortars"])
             })
             .await;
+        assert!(
+            hub.rooms.read().await[&room]
+                .peers
+                .values()
+                .all(|p| !p.ready)
+        );
         let mut late = Client::connect(addr).await;
         late.send(&join_packet(&room, "killfest", "Late")).await;
-        late.expect("open again", welcome).await;
+        let late_id = match late.expect("open again", welcome).await.pop() {
+            Some(ServerPacket::Welcome { peer_id, .. }) => peer_id,
+            other => panic!("{other:?}"),
+        };
+        let kick = ClientPacket::KickPeer {
+            target_peer_id: late_id,
+        };
+        host.send(&kick).await;
+        let gone = |p: &ServerPacket| matches!(p, ServerPacket::PeerLeft { .. });
+        again.expect("kicked", gone).await;
+        host.send(&ClientPacket::SetReady { ready: true }).await;
+        let ready = |p: &ServerPacket| matches!(p, ServerPacket::PeerReadyChanged { .. });
+        again.expect("handled after the kick", ready).await;
+        let rooms = hub.rooms.read().await;
+        assert!(rooms[&room].departed.iter().all(|d| d.1 != late_id));
+        drop(rooms);
         server.abort();
     }
 
