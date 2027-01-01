@@ -61,6 +61,11 @@ pub fn parse(text: &str) -> Result<ShellPersistedSettings, String> {
     {
         return Err("The car in this save file is damaged.".into());
     }
+    if settings.own_cars.len() > super::own_cars::MAX_OWN_CARS
+        || !settings.own_cars.iter().all(|car| car.is_sound())
+    {
+        return Err("A car in this save file is damaged.".into());
+    }
     Ok(settings)
 }
 
@@ -85,6 +90,7 @@ pub fn merge(own: &mut ShellPersistedSettings, file: ShellPersistedSettings) {
     own.variant_idx = file.variant_idx;
     own.paint = file.paint;
     own.custom_vdf = file.custom_vdf;
+    super::own_cars::merge(&mut own.own_cars, file.own_cars);
     own.keybindings_json = file.keybindings_json;
     own.completed_missions = file.completed_missions;
     own.last_trip_mission = file.last_trip_mission;

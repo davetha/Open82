@@ -1832,9 +1832,11 @@ impl VehicleState {
     // 0x1005c700..0x1005c81a installs a separate weapon on each bumper
     // dummy. Each tries the upward ray first, then the outward ray on
     // a miss (0x101a0fa2..0x101a133c), so each can deal damage once.
-    pub(crate) fn cutter_hits(&self, mut hit: impl FnMut(Vec3, Vec3) -> bool) -> u8 {
+    // Gives back the mounts that cut, with the side each is on.
+    pub(crate) fn cutter_hits(&self, mut hit: impl FnMut(Vec3, Vec3) -> bool) -> Vec<(Vec3, f32)> {
+        let mut hits = Vec::new();
         if !self.spec.has_carbide_cutters || !self.is_active() {
-            return 0;
+            return hits;
         }
         let forward = self.forward();
         let mut probe = |mount: Vec3, sign: f32| {
@@ -1846,7 +1848,6 @@ impl VehicleState {
                 )
         };
         let mut mounted = false;
-        let mut hits = 0;
         for (name, sign) in [("bumpl", 1.), ("bumpr", -1.)] {
             if let Some((_, mount)) = self
                 .spec
@@ -1855,23 +1856,22 @@ impl VehicleState {
                 .find(|(n, _)| n.contains(name))
             {
                 mounted = true;
-                hits += u8::from(probe(*mount, sign));
+                if probe(*mount, sign) {
+                    hits.push((*mount, sign));
+                }
             }
         }
         if mounted {
             return hits;
         }
         // Model-free chassis have only a single synthetic contact weapon.
-        u8::from([1., -1.].into_iter().any(|sign| {
-            probe(
-                Vec3::new(
-                    sign * self.spec.half_width * 0.5,
-                    self.spec.bbox_center.y,
-                    self.spec.bbox_max.z,
-                ),
-                sign,
-            )
-        }))
+        let made_up = [1., -1.].map(|sign| {
+            let x = sign * self.spec.half_width * 0.5;
+            let mount = Vec3::new(x, self.spec.bbox_center.y, self.spec.bbox_max.z);
+            (mount, sign)
+        });
+        hits.extend(made_up.into_iter().find(|&(at, sign)| probe(at, sign)));
+        hits
     }
 
     pub(crate) fn chassis_corners(&self) -> [Vec3; 8] {
@@ -4215,7 +4215,7 @@ pub fn resolve_vehicle_pair_with_iter(
         }
         let hits =
             source.cutter_hits(|from, delta| target.hull_intersection(from, delta).is_some());
-        f32::from(hits) * source.contact_damage_bonus * crate::FIXED_DT * target.damage_scale
+        hits.len() as f32 * source.contact_damage_bonus * crate::FIXED_DT * target.damage_scale
     };
     let (cut_a, cut_b) = (cuts(b, a), cuts(a, b));
     let contact = resolve_vehicle_contact(

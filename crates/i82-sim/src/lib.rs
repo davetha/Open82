@@ -667,16 +667,33 @@ struct CutterStrikes {
     vehicles: Vec<(usize, usize)>,
     pedestrian: Vec<usize>,
     props: Vec<(usize, u32, Vec3)>,
+    blades: Vec<CuttingBlade>,
+}
+
+/// A cutter blade that is in something right now.
+#[derive(Clone, Copy, Debug)]
+pub struct CuttingBlade {
+    pub position: Vec3,
+    pub axis: Vec3,
+    pub forward: Vec3,
+    /// 1 on the car's left mount, -1 on the right one.
+    pub side: f32,
+    pub car_velocity: Vec3,
 }
 
 impl SimSession {
+    /// For the sparks. Every machine works them out itself, other players' cars included.
+    pub fn cutting_blades(&self) -> Vec<CuttingBlade> {
+        self.cutter_strikes().blades
+    }
+
     // 0x101a130e..0x101a13ea traces once per blade per update, before
     // requiring any chassis overlap. A hit blocks the fallback ray even
     // when the first obstruction is scenery.
     fn cutter_strikes(&self) -> CutterStrikes {
         let mut strikes = CutterStrikes::default();
         for (i, car) in self.vehicles.iter().enumerate() {
-            car.cutter_hits(|from, delta| {
+            let cutting = car.cutter_hits(|from, delta| {
                 let world = self.world.weapon_contact(from, from + delta, car.id);
                 let mut first = world.map(|(t, _)| t);
                 let mut victim = None;
@@ -707,6 +724,17 @@ impl SimSession {
                 }
                 first.is_some()
             });
+            strikes.blades.extend(cutting.iter().map(|&(mount, side)| {
+                // Where `H_BLADE` sits in gcarbide.sbx, measured from the mount.
+                let blade = mount + Vec3::new(side * 0.57, 0.01, 0.23);
+                CuttingBlade {
+                    position: car.position + car.rotation * blade,
+                    axis: car.up(),
+                    forward: car.forward(),
+                    side,
+                    car_velocity: car.velocity,
+                }
+            }));
         }
         strikes
     }
@@ -720,6 +748,7 @@ impl SimSession {
             vehicles: strikes,
             pedestrian,
             props,
+            ..
         } = self.cutter_strikes();
         for (i, id, position) in props {
             // 0x101a13a1 plays before damage dispatch, even on scenery.

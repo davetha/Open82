@@ -1943,6 +1943,7 @@ impl VfxAssets {
             (flame_tex.clone(), AlphaMode::Add),
             (flame_tex.clone(), AlphaMode::Add),
             (car_flame_tex, AlphaMode::Blend),
+            (flame_tex.clone(), AlphaMode::Add),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
         let mut slot = 0;
@@ -5877,34 +5878,6 @@ pub fn step_simulation_system(
                             }
                         }
                         _ => {}
-                    }
-                }
-                SimEvent::VehicleCollision {
-                    position,
-                    carbide_cutters: true,
-                    ..
-                } => {
-                    // W2: Carbide Kutters metal-shearing spark burst on ramming contact
-                    for k in 0..8 {
-                        let a = (k as f32) * std::f32::consts::TAU / 8.0;
-                        commands.spawn((
-                            ParticleVfx {
-                                velocity: Vec3::new(
-                                    a.cos() * 6.5,
-                                    3.2 + (k % 3) as f32 * 1.4,
-                                    a.sin() * 6.5,
-                                ),
-                                age: 0.0,
-                                max_age: 0.42,
-                                start_scale: 0.35,
-                                end_scale: 0.08,
-                                gravity: 15.0,
-                            },
-                            Mesh3d(vfx_assets.billboard_mesh.clone()),
-                            MeshMaterial3d(vfx_assets.flame_mat.clone()),
-                            Transform::from_translation(*position + Vec3::Y * 0.7),
-                            ChildOf(sim_res.arena_root),
-                        ));
                     }
                 }
                 _ => {}

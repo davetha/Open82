@@ -275,6 +275,7 @@ pub enum TextFieldId {
     JoinPassword,
     ChatInput,
     CheatCode,
+    CarName,
 }
 
 /// The host types these in the original: $4,000-$80,000, 1-999 minutes and up to 300 seconds
@@ -750,6 +751,7 @@ pub struct ShellState {
     pub garage_snapshot: Option<GarageEditorState>,
     /// The player's own build from the settings, until the car list has loaded.
     pub saved_custom_vdf: Option<String>,
+    pub own_cars: Vec<super::own_cars::OwnCar>,
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
     pub trip_save_slots: [Option<TripSaveSlot>; 6],
@@ -762,7 +764,7 @@ pub struct ShellState {
     pub trip_confirm: Option<(TripSlotUse, usize)>,
     /// The next press may throw away unsaved garage changes.
     pub discard_confirm: bool,
-    /// The saved trip that goes when DELETE is pressed again.
+    /// The saved trip, or the own car in the garage, that goes when DELETE is pressed again.
     pub delete_confirm: Option<usize>,
     /// The bay square a mounted part is being dragged from.
     pub dragged_from: Option<crate::shell::drag::BayCell>,
@@ -899,6 +901,7 @@ impl ShellState {
             garage: GarageEditorState::default(),
             garage_snapshot: None,
             saved_custom_vdf: None,
+            own_cars: Vec::new(),
             trip_confirm: None,
             discard_confirm: false,
             delete_confirm: None,
@@ -1112,6 +1115,7 @@ impl ShellState {
     pub fn focused_text_limit(&self) -> usize {
         match self.focused_field {
             Some(TextFieldId::PlayerName) => 32,
+            Some(TextFieldId::CarName) => super::own_cars::MAX_NAME,
             _ => 80,
         }
     }
@@ -1129,6 +1133,7 @@ impl ShellState {
             TextFieldId::JoinPassword => Some(&mut self.join_password),
             TextFieldId::ChatInput => Some(&mut self.chat_input),
             TextFieldId::CheatCode => Some(&mut self.cheat_input),
+            TextFieldId::CarName => Some(&mut self.garage.variant_name),
         }
     }
 }
@@ -1396,6 +1401,8 @@ pub struct ShellPersistedSettings {
     /// The car built in the garage, when it is not one of the stock variants.
     #[serde(deserialize_with = "deserialize_or_default")]
     pub custom_vdf: Option<String>,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub own_cars: Vec<super::own_cars::OwnCar>,
 }
 
 impl Default for ShellPersistedSettings {
@@ -1436,6 +1443,7 @@ impl Default for ShellPersistedSettings {
             trip_checkpoints: Vec::new(),
             lobby: None,
             custom_vdf: None,
+            own_cars: Vec::new(),
         }
     }
 }

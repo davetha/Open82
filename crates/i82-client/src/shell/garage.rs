@@ -1157,9 +1157,13 @@ impl GarageEditorState {
     ) -> String {
         let all_weapons = weapons_with_lost(catalog, include_lost);
         let totals = self.compute_totals(car, catalog, include_lost);
-        let vname = self.variant_name.trim().replace(['\r', '\n'], "");
+        let vname = self.variant_name.trim().replace(['\r', '\n', '{', '}'], "");
+        // The restored bike is told from the car it is built on by these words.
+        let bike = car.variants.iter().any(|v| is_cut_bike(&v.variant_name));
         let vname = if vname.is_empty() {
             "Custom".to_string()
+        } else if bike && !is_cut_bike(&vname) {
+            format!("Cut Bike {vname}")
         } else {
             vname
         };
@@ -1229,6 +1233,10 @@ impl GarageEditorState {
         lines.push("}".to_string());
         lines.join("\r\n")
     }
+}
+
+fn is_cut_bike(variant_name: &str) -> bool {
+    variant_name.to_ascii_lowercase().contains("cut bike")
 }
 
 pub fn part_banned_by_room(wp: &WeaponCatalogEntry, restrict_flags: &[String]) -> bool {

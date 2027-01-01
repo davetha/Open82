@@ -550,6 +550,14 @@ pub enum ClientPacket {
     SetReady {
         ready: bool,
     },
+    /// A car picked in the waiting room, where nobody sends `State`.
+    SetCar {
+        vehicle: String,
+        #[serde(default)]
+        custom_vdf: Option<String>,
+        #[serde(default)]
+        paint: Option<String>,
+    },
     KickPeer {
         target_peer_id: u32,
     },
@@ -674,6 +682,9 @@ pub enum ServerPacket {
     PeerReadyChanged {
         peer_id: u32,
         ready: bool,
+    },
+    PeerCarChanged {
+        peer: PeerPose,
     },
     PeerFired {
         peer_id: u32,
@@ -3081,6 +3092,44 @@ impl MpHub {
                                 }
                             }
                         }
+                        ClientPacket::SetCar {
+                            vehicle,
+                            custom_vdf,
+                            paint,
+                        } => {
+                            let given = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
+                            let (custom_vdf, paint) = (given(custom_vdf), given(paint));
+                            let mut refused = None;
+                            if let Some(rk) = &joined_room
+                                && let Some(r) = self.rooms.write().await.get_mut(rk)
+                            {
+                                if let Err(why) = self.check_car(custom_vdf.as_deref(), r) {
+                                    refused = Some(why);
+                                } else if let Some(peer) = r.peers.get_mut(&peer_id) {
+                                    if !vehicle.trim().is_empty() {
+                                        peer.vehicle = vehicle.trim().to_ascii_lowercase();
+                                    }
+                                    peer.custom_vdf = custom_vdf;
+                                    peer.paint = paint.map(|p| p.trim().to_string());
+                                    let peer = peer.clone();
+                                    if let Ok(j) =
+                                        serde_json::to_string(&ServerPacket::PeerCarChanged { peer })
+                                    {
+                                        let _ = r.tx.send(RoomMessage::to_room(j));
+                                    }
+                                }
+                            }
+                            if let Some(message) = refused {
+                                let err_json = serde_json::to_string(&ServerPacket::Error {
+                                    message,
+                                    fatal: false,
+                                })
+                                .unwrap_or_default();
+                                if socket.send(Message::Text(err_json.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         ClientPacket::SetReady { ready } => {
                             if let Some(rk) = &joined_room {
                                 let mut rooms = self.rooms.write().await;
@@ -5434,6 +5483,31 @@ Vehicle_Data {
             );
         }
         assert_eq!((sent, limiter.dropped), (1_445, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave290_the_room_sees_a_car_picked_while_waiting() {
+        let (addr, server) = serve(MpHub::new()).await;
+        let mut host = Client::connect(addr).await;
+        join(&mut host, "wave290", "killfest", "Host").await;
+        let mut guest = Client::connect(addr).await;
+        let (guest_id, _) = join(&mut guest, "wave290", "killfest", "Guest").await;
+        let build = "Vehicle_Object\nVehicle_Data {\n\tChassis = ponphaed.cdf\n}";
+        for car in [Some(build.to_string()), None] {
+            guest
+                .send(&ClientPacket::SetCar {
+                    vehicle: "ponstock.vdf".into(),
+                    custom_vdf: car.clone(),
+                    paint: None,
+                })
+                .await;
+            host.expect("the guest's new car", |p| {
+                matches!(p, ServerPacket::PeerCarChanged { peer } if peer.peer_id == guest_id
+                    && peer.vehicle == "ponstock.vdf" && peer.custom_vdf == car)
+            })
+            .await;
+        }
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

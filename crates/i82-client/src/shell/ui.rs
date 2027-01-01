@@ -249,6 +249,8 @@ pub enum ShellAction {
     GarageSelectPart(usize),
     GaragePartPage(i32),
     GarageCycleVariant(i32),
+    GarageKeepOwn,
+    GarageDeleteOwn,
     GarageClickCell(u32, u32),
     GarageClickBayCell(usize, u32, u32),
     GarageDropPart {
@@ -4160,6 +4162,16 @@ fn render_garage_screen(
             chrome,
         );
     }
+    if shell.trip_garage.is_none() {
+        spawn_small_btn(
+            commands,
+            util_row,
+            "Keep",
+            ShellAction::GarageKeepOwn,
+            C_MINT,
+            chrome,
+        );
+    }
     spawn_small_btn(
         commands,
         util_row,
@@ -4497,20 +4509,18 @@ fn render_garage_screen(
                 C_PHOSPHOR,
                 chrome,
             );
-            commands.spawn((
-                ChildOf(vrow),
-                Text::new(format!(
-                    "{} ({}/{})",
-                    shell.garage.variant_name,
+            spawn_text_field(
+                commands,
+                vrow,
+                &format!(
+                    "{}/{}",
                     shell.garage.variant_idx + 1,
-                    car.variants.len()
-                )),
-                TextFont {
-                    font_size: FontSize::Px(10.5),
-                    ..default()
-                },
-                TextColor(C_AMBER),
-            ));
+                    shell.variant_count(&car)
+                ),
+                &shell.garage.variant_name,
+                TextFieldId::CarName,
+                shell.focused_field == Some(TextFieldId::CarName),
+            );
             spawn_small_btn(
                 commands,
                 vrow,
@@ -4519,6 +4529,16 @@ fn render_garage_screen(
                 C_PHOSPHOR,
                 chrome,
             );
+            if shell.chosen_own_car(&car).is_some() {
+                spawn_small_btn(
+                    commands,
+                    vrow,
+                    "Del",
+                    ShellAction::GarageDeleteOwn,
+                    C_RED,
+                    chrome,
+                );
+            }
         }
 
         if let Some(wp) = selected_wp {
@@ -6648,6 +6668,19 @@ fn render_mobile_garage(
         C_AMBER,
         chrome,
     );
+    if shell.trip_garage.is_none() {
+        let own = shell.chosen_own_car(&car).is_some();
+        for (label, action, color) in [
+            ("< Car", ShellAction::GarageCycleVariant(-1), C_PHOSPHOR),
+            ("Car >", ShellAction::GarageCycleVariant(1), C_PHOSPHOR),
+            ("Keep Car", ShellAction::GarageKeepOwn, C_MINT),
+            ("Delete", ShellAction::GarageDeleteOwn, C_RED),
+        ] {
+            if own || label != "Delete" {
+                spawn_mobile_chip_btn(commands, tabs, label, action, color, chrome);
+            }
+        }
+    }
     spawn_mobile_chip_btn(
         commands,
         tabs,

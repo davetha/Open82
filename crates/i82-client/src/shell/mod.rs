@@ -2,6 +2,7 @@ pub mod art;
 pub mod drag;
 pub mod garage;
 pub mod net;
+pub mod own_cars;
 pub mod paint;
 pub mod save;
 pub mod state;
@@ -300,6 +301,7 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     }
     state.garage.paint = saved.paint;
     state.saved_custom_vdf = saved.custom_vdf;
+    state.own_cars = saved.own_cars;
     let Some(vdf) = saved.vehicle_vdf.filter(|v| !v.is_empty()) else {
         return false;
     };
@@ -355,12 +357,11 @@ fn restore_or_default_vehicle(
             .load_vehicle(car, &catalog.garage, state.lost_features);
         // Loading the default again would take its starter kit off.
         if has_explicit_variant
-            && saved_var < car.variants.len()
+            && saved_var < state.variant_count(car)
             && saved_var != state.garage.variant_idx
+            && let Err(e) = state.load_garage_variant(car, saved_var, catalog)
         {
-            state
-                .garage
-                .load_variant(car, saved_var, &catalog.garage, state.lost_features);
+            state.status_message = Some(format!("Your own car was not loaded: {e}"));
         }
         if saved_paint.is_some() {
             state.garage.paint = saved_paint;
@@ -373,7 +374,10 @@ fn restore_or_default_vehicle(
                 &catalog.garage,
                 state.lost_features,
             ) {
-                Ok(_) => state.garage = garage,
+                Ok(_) => {
+                    garage.variant_idx = state.garage.variant_idx;
+                    state.garage = garage;
+                }
                 Err(e) => {
                     state.status_message = Some(format!("Your custom car was not loaded: {e}"))
                 }
@@ -444,6 +448,7 @@ fn persist_shell_settings(
         } else {
             shell.saved_custom_vdf.clone()
         },
+        own_cars: shell.own_cars.clone(),
     };
     settings.save(shell.game_dir.as_ref())
 }
@@ -608,6 +613,7 @@ fn shell_input_system(
                             TextFieldId::HostRoomDesc,
                         ],
                         ShellScreen::Options => &[TextFieldId::CheatCode],
+                        ShellScreen::Garage => &[TextFieldId::CarName],
                         _ => &[],
                     };
                     if let Some(cur) = shell.focused_field
@@ -2042,16 +2048,36 @@ fn shell_button_system(
             }
             ShellAction::GarageCycleVariant(d) => {
                 let car = shell.current_vehicle(&catalog);
-                if !car.variants.is_empty() {
-                    let len = car.variants.len() as i32;
+                let len = shell.variant_count(&car) as i32;
+                if len > 0 {
                     let next = (shell.garage.variant_idx as i32 + d).rem_euclid(len) as usize;
-                    shell
-                        .garage
-                        .load_variant(&car, next, &catalog.garage, shell.lost_features);
                     shell.status_message =
-                        Some(format!("Loaded variant: {}", shell.garage.variant_name));
+                        Some(match shell.load_garage_variant(&car, next, &catalog) {
+                            Ok(name) => format!("Loaded variant: {name}"),
+                            Err(e) => format!("This car was not loaded: {e}"),
+                        });
                     shell.dirty = true;
                 }
+            }
+            ShellAction::GarageKeepOwn => {
+                shell.status_message = Some(match shell.keep_own_car(&catalog) {
+                    Ok(name) => format!("Kept as {name}."),
+                    Err(why) => why,
+                });
+                shell.dirty = true;
+            }
+            ShellAction::GarageDeleteOwn => {
+                let chosen = Some(shell.garage.variant_idx);
+                if delete_ok != chosen {
+                    shell.delete_confirm = chosen;
+                    shell.status_message = Some(format!(
+                        "Press again to delete {}.",
+                        shell.garage.variant_name
+                    ));
+                } else if let Some(name) = shell.delete_own_car(&catalog) {
+                    shell.status_message = Some(format!("{name} deleted."));
+                }
+                shell.dirty = true;
             }
             ShellAction::GarageClickCell(x, y) => {
                 let bay_idx = shell.garage.active_space_idx;
@@ -2506,6 +2532,16 @@ fn shell_button_system(
                 }
                 // The match takes the car when it starts; driving now would leave the others waiting.
                 if net.ws_connected && (!shell.has_launched_game || shell.game_over()) {
+                    let (vehicle, custom_vdf) = shell.current_loadout(&catalog);
+                    net.send_ws_json(
+                        serde_json::json!({
+                            "type": "set_car",
+                            "vehicle": vehicle,
+                            "custom_vdf": custom_vdf,
+                            "paint": shell.garage.paint,
+                        })
+                        .to_string(),
+                    );
                     shell.screen = ShellScreen::Multiplayer;
                     shell.status_message =
                         Some("Your car is ready. The match starts from this room.".to_string());
@@ -3838,16 +3874,7 @@ fn handle_ws_packet(
                 {
                     sim.session.resume_player(old as u32, info.peer_id);
                 }
-                if let Some(cv) = p.get("custom_vdf").and_then(|s| s.as_str())
-                    && !cv.trim().is_empty()
-                {
-                    if let Some(sim) = active_sim.as_deref_mut() {
-                        let _ = sim.session.set_remote_custom_vdf(info.peer_id, cv, vfs);
-                    } else {
-                        net.pending_remote_custom_vdfs
-                            .insert(info.peer_id, cv.to_string());
-                    }
-                }
+                take_remote_car(net, active_sim.as_deref_mut(), p, info.peer_id, vfs);
                 net.peers.retain(|x| x.peer_id != info.peer_id);
                 net.announce(active_sim, format!("{} entered the game", info.name));
                 net.peers.push(info);
@@ -3870,6 +3897,17 @@ fn handle_ws_packet(
             }
             if let Some(line) = line {
                 net.announce(active_sim, line);
+            }
+        }
+        "peer_car_changed" => {
+            if let Some(p) = v.get("peer") {
+                let info = parse_lobby_peer(p);
+                if net.local_peer_id != Some(info.peer_id) {
+                    take_remote_car(net, active_sim, p, info.peer_id, vfs);
+                }
+                if let Some(row) = net.peers.iter_mut().find(|x| x.peer_id == info.peer_id) {
+                    *row = info;
+                }
             }
         }
         "peer_ready_changed" => {
@@ -4518,6 +4556,26 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
         {
             session.apply_match_end(end);
         }
+    }
+}
+
+fn take_remote_car(
+    net: &mut ShellNetClient,
+    active_sim: Option<&mut ActiveSim>,
+    peer: &serde_json::Value,
+    peer_id: u32,
+    vfs: &dyn i82_vfs::VfsProvider,
+) {
+    net.pending_remote_custom_vdfs.remove(&peer_id);
+    let text = peer.get("custom_vdf").and_then(|s| s.as_str());
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+        return;
+    };
+    if let Some(sim) = active_sim {
+        let _ = sim.session.set_remote_custom_vdf(peer_id, text, vfs);
+    } else {
+        net.pending_remote_custom_vdfs
+            .insert(peer_id, text.to_string());
     }
 }
 

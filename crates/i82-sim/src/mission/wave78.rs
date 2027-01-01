@@ -4609,10 +4609,18 @@ fn wave106_ram() {
     car.contact_damage_bonus = 10400.;
     car.velocity = Vec3::ZERO;
     ped.position = car.position + Vec3::new(0.56, 0., 3.);
-    assert_eq!(car.cutter_hits(|p, d| ped.cutter_entry(p, d).is_some()), 1);
+    assert_eq!(
+        car.cutter_hits(|p, d| ped.cutter_entry(p, d).is_some())
+            .len(),
+        1
+    );
     assert_eq!(ped.car_impact(&mut car), None);
     ped.position.z -= 6.;
-    assert_eq!(car.cutter_hits(|p, d| ped.cutter_entry(p, d).is_some()), 0);
+    assert_eq!(
+        car.cutter_hits(|p, d| ped.cutter_entry(p, d).is_some())
+            .len(),
+        0
+    );
 
     for (mount, x, expected) in [("h_bumpl", 0.56, 130.), ("h_bumpr", -0.56, 260.)] {
         car.spec

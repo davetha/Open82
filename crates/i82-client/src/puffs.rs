@@ -45,9 +45,14 @@ pub enum PuffKind {
     Spark,
     /// Type 0x1a, `xplna01..08.tga`: small flames that stick to a burning car.
     CarFlame,
+    /// Type 0x27, `pfx_flame.tga`: streaks off a cutter blade.
+    Steel,
 }
 
-pub const KINDS: usize = 15;
+pub const KINDS: usize = 16;
+/// How long a cutter's spark glows, and how much of its way the streak covers, in seconds.
+const STEEL_LIFE: f32 = 0.6;
+const STEEL_STREAK: f32 = 0.07;
 /// 0x1018d49f: eight pictures, twelve a second, side by side in one texture.
 pub const CAR_FLAME_FRAMES: usize = 8;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
@@ -102,6 +107,8 @@ struct Puff {
     /// The car this flame sticks to, and where on it.
     stuck: Option<(u32, Vec3)>,
     width: f32,
+    /// Speed of the car a spark came from, which the streak does not point along.
+    drift: Vec3,
 }
 
 impl Puff {
@@ -119,6 +126,7 @@ impl Puff {
             PuffKind::Fire | PuffKind::Blaze => 1.5 + r,
             PuffKind::Spark => 3.0,
             PuffKind::CarFlame => 0.5 + 0.5 * r,
+            PuffKind::Steel => STEEL_LIFE,
         };
         let (vel, accel) = match kind {
             PuffKind::Paint => {
@@ -127,13 +135,17 @@ impl Puff {
             }
             PuffKind::Chaff => (vel, -vel),
             PuffKind::Blaze => (vel, -vel / life),
-            PuffKind::Spark => (vel, Vec3::Y * -9.81),
+            PuffKind::Spark | PuffKind::Steel => (vel, Vec3::Y * -9.81),
             PuffKind::Soot => (vel, Vec3::Y * -0.1),
             _ => (vel, Vec3::ZERO),
         };
         let spins = !matches!(
             kind,
-            PuffKind::Missile | PuffKind::Flare | PuffKind::Spark | PuffKind::CarFlame
+            PuffKind::Missile
+                | PuffKind::Flare
+                | PuffKind::Spark
+                | PuffKind::CarFlame
+                | PuffKind::Steel
         );
         Self {
             kind,
@@ -147,15 +159,17 @@ impl Puff {
             smoked: false,
             stuck: None,
             width: 0.0,
+            drift: Vec3::ZERO,
         }
     }
 
     fn step(&mut self, dt: f32) -> bool {
         self.age += dt;
-        self.pos += self.vel * dt;
+        self.pos += (self.vel + self.drift) * dt;
         let next = self.vel + self.accel * dt;
         // The brake only stops a puff, it never throws it back.
-        self.vel = if self.kind == PuffKind::Spark || next.dot(self.vel) > 0.0 {
+        let falls = matches!(self.kind, PuffKind::Spark | PuffKind::Steel);
+        self.vel = if falls || next.dot(self.vel) > 0.0 {
             next
         } else {
             Vec3::ZERO
@@ -189,6 +203,7 @@ impl Puff {
             PuffKind::Gas => 0.2 + 4.3 * k,
             PuffKind::Blaze => 10.0,
             PuffKind::Spark => 0.2,
+            PuffKind::Steel => 0.06,
             // 0x101813df
             PuffKind::CarFlame => self.width * (1.0 - k),
         }
@@ -207,6 +222,7 @@ impl Puff {
             PuffKind::Spark => return 1.0,
             PuffKind::CarFlame => (0.0, 0.5),
             PuffKind::Flare => (0.2, 0.3),
+            PuffKind::Steel => (0.0, 0.3),
             PuffKind::Gas => (0.0, 1.0),
         };
         let k = self.age / self.life;
@@ -595,6 +611,23 @@ impl ShotPuffs {
         }
     }
 
+    /// 0x101a1402..0x101a1852: every picture, from the front edge of the blade to the side.
+    fn grind(&mut self, sim: &i82_sim::SimSession, dt: f32) {
+        for blade in sim.cutting_blades() {
+            for _ in 0..=((dt * 60.0) as u32).min(30) {
+                let tilt = unit(&mut self.rng) * 0.3;
+                let out = (blade.forward + blade.axis * tilt).normalize_or_zero();
+                let side = out.cross(blade.axis);
+                let edge = blade.position + blade.axis.cross(side) * 0.3;
+                let speed = blade.side * (6.0 + 4.0 * unit(&mut self.rng));
+                self.add(PuffKind::Steel, edge, side * speed);
+                if let Some(spark) = self.puffs.last_mut() {
+                    spark.drift = blade.car_velocity * 0.9;
+                }
+            }
+        }
+    }
+
     fn step(&mut self, dt: f32) {
         let mut smoke = Vec::new();
         self.puffs.retain_mut(|p| {
@@ -618,6 +651,18 @@ impl ShotPuffs {
         let mut out: [Batch; KINDS + 1] = std::array::from_fn(|_| Batch::default());
         for p in &self.puffs {
             let half = p.size() * 0.5;
+            if p.kind == PuffKind::Steel {
+                // 0x101961ee: the streak lies along its own way and turns its flat side to us.
+                let along = p.vel * STEEL_STREAK;
+                let side = along.cross(p.pos - eye).normalize_or(Vec3::Y) * half;
+                let (tail, head) = (p.pos - along * 0.5, p.pos + along * 0.5);
+                out[p.kind as usize].quad(
+                    [tail - side, tail + side, head + side, head - side],
+                    [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+                    [[1.0, 1.0, 1.0, p.alpha()]; 4],
+                );
+                continue;
+            }
             let (s, c) = p.turn.sin_cos();
             // 0x1019429d, 0x101813df: a car's flames only lose height.
             let flank = if p.kind == PuffKind::CarFlame {
@@ -675,6 +720,7 @@ pub fn shot_puffs_system(
     sim: Option<Res<ActiveSim>>,
     vfx: Option<Res<VfxAssets>>,
     cam: Query<&GlobalTransform, With<FlyCamera>>,
+    shell: Option<Res<crate::shell::state::ShellState>>,
     mut state: ResMut<ShotPuffs>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut shown: Query<&mut Visibility>,
@@ -717,6 +763,10 @@ pub fn shot_puffs_system(
     state.step(time.delta_secs().min(0.1));
     state.feed(&sim.session);
     state.vent(&sim.session, time.delta_secs().min(0.1));
+    let held = sim.session.local_peer_id.is_none() && shell.is_some_and(|s| s.open);
+    if !held {
+        state.grind(&sim.session, time.delta_secs().min(0.1));
+    }
     let bodies = skins
         .iter()
         .filter_map(|(parent, skin)| {
