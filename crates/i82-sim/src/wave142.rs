@@ -503,3 +503,91 @@ fn wave276_another_players_horn_is_heard_while_it_is_held() {
     sim.set_remote_vehicle_visuals(501, 0., flags & !64, 0, 0);
     assert_eq!(horn(&sim), 0.);
 }
+
+/// Two other players, 501 in the blue and 502 in the red team; 501 is where the local car is.
+#[cfg(test)]
+fn guest_match(mode: GameMode) -> Option<SimSession> {
+    let mut sim = load_test_session_mode("m10", mode, false)?;
+    sim.strip_solo_bots();
+    for (id, team, away) in [(501, 1, 20.), (502, 2, 60.)] {
+        let place = sim.vehicles[0].position + Vec3::new(away, 0., 0.);
+        let car = "litstock.vdf".to_string();
+        sim.upsert_remote_vehicle(
+            id,
+            format!("P{id}"),
+            team,
+            car,
+            place,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            false,
+        );
+    }
+    sim.local_peer_id = Some(7);
+    sim.mp_is_host = false;
+    Some(sim)
+}
+
+#[cfg(test)]
+fn wreck(sim: &mut SimSession, id: u32, ticks: u32) {
+    let car = sim.vehicles.iter_mut().find(|v| v.id == id).unwrap();
+    car.destroyed = true;
+    for _ in 0..ticks {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave286_a_dead_player_keeps_the_potato_until_the_killer_is_known() {
+    let Some(mut sim) = guest_match(GameMode::HotPotato) else {
+        return;
+    };
+    let me = sim.vehicles[0].id;
+    let holder = |sim: &SimSession| sim.mode_runtime.potato.as_ref().unwrap().carrier_vehicle_id;
+    sim.mode_runtime.potato.as_mut().unwrap().carrier_vehicle_id = Some(501);
+    wreck(&mut sim, 501, 20);
+    assert_eq!(holder(&sim), Some(501));
+    sim.record_remote_kill(501, Some(7));
+    assert_eq!(holder(&sim), Some(me));
+    // Nobody says who did it: it does not stay with the wreck.
+    sim.mode_runtime.potato.as_mut().unwrap().carrier_vehicle_id = Some(502);
+    wreck(&mut sim, 502, 130);
+    assert_eq!(holder(&sim), None);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave286_a_guest_who_stops_a_thief_gets_the_save() {
+    let Some(mut sim) = guest_match(GameMode::CaptureTheTrout) else {
+        return;
+    };
+    let (me, team) = (sim.vehicles[0].id, sim.vehicles[0].team);
+    let thief = if team == 1 { 502 } else { 501 };
+    let own = |sim: &SimSession| {
+        let trouts = &sim.mode_runtime.trouts;
+        trouts.iter().position(|t| t.team == team).unwrap()
+    };
+    let trout = own(&sim);
+    sim.mode_runtime.trouts[trout].carrier_vehicle_id = Some(thief);
+    sim.mode_runtime.trouts[trout].at_home = false;
+    wreck(&mut sim, thief, 20);
+    sim.record_remote_kill(thief, Some(7));
+    let row = (sim.mode_runtime.scores.iter()).find(|r| r.vehicle_id == me);
+    assert_eq!(row.unwrap().saves, 1);
+    assert_eq!(sim.mode_runtime.trouts[trout].carrier_vehicle_id, None);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave286_a_player_alone_holds_no_potato() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::HotPotato, false) else {
+        return;
+    };
+    sim.strip_solo_bots();
+    for _ in 0..40 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    let potato = sim.mode_runtime.potato.as_ref().unwrap();
+    assert_eq!(potato.carrier_vehicle_id, None);
+}

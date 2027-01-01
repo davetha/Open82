@@ -1731,6 +1731,9 @@ impl SimSession {
                 self.mode_runtime.scores.retain(|r| r.vehicle_id != vid);
                 self.mode_runtime.penalties.remove(&vid);
             }
+            if target == 0 {
+                self.mode_runtime.redeal_potato();
+            }
             return;
         }
         if current_bots.len() < target {
@@ -2218,6 +2221,7 @@ impl SimSession {
         self.mode_runtime
             .penalties
             .retain(|id, _| kept_ids.contains(id));
+        self.mode_runtime.redeal_potato();
         if let Some(tid) = self.target_lock.targeted_vehicle_id
             && !kept_ids.contains(&tid)
         {
@@ -3506,6 +3510,11 @@ impl SimSession {
     /// The flames of every flame thrower that is burning now.
     pub fn flame_ribbons(&self) -> impl Iterator<Item = weapons::FlameRibbon> + '_ {
         self.emitters.flame_ribbons()
+    }
+
+    /// The bright middle of each burning jet.
+    pub fn flame_cores(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.emitters.flame_cores()
     }
 
     /// Where the jets of flame throwers end in something.
@@ -6397,6 +6406,7 @@ impl SimSession {
         let pedestrians = self.objective_pedestrians(false);
         let before_mode = self.events.len();
         self.mode_runtime.remote_fuse = self.local_peer_id.is_some() && !self.mp_is_host;
+        (self.mode_runtime.remote_cars).clone_from(&self.remote_vehicle_ids);
         let before_tick = self.mode_runtime.match_time;
         let expired = self.mode_runtime.step_with_pedestrians(
             dt,

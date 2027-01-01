@@ -193,6 +193,12 @@ impl Emitters {
         })
     }
 
+    pub(crate) fn flame_cores(&self) -> impl Iterator<Item = Vec3> + '_ {
+        (self.jets.iter())
+            .filter(|jet| !jet.particles.is_empty())
+            .map(|jet| jet.curve[0] + jet.bend(jet.reach * 0.6))
+    }
+
     pub(crate) fn flame_hits(&self) -> impl Iterator<Item = Vec3> + '_ {
         self.jets.iter().filter_map(|jet| jet.hit)
     }

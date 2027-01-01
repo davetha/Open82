@@ -9280,7 +9280,6 @@ fn sim_light_sources(
             | WeaponClass::IrMissile
             | WeaponClass::RadarMissile
             | WeaponClass::Mortar => (Vec3::new(1.0, 0.62, 0.28), 700_000.0, 18.0),
-            WeaponClass::Flame => (fire, 500_000.0, 12.0),
             WeaponClass::KarpoonMagma => (fire, 350_000.0, 12.0),
             WeaponClass::SpecialFlare => (Vec3::new(1.0, 0.80, 0.55), 1_400_000.0, 26.0),
             _ => continue,
@@ -9290,6 +9289,15 @@ fn sim_light_sources(
             color,
             intensity,
             range,
+        });
+    }
+    // A flame thrower's jet is no projectile.
+    for (jet, position) in sim.flame_cores().enumerate() {
+        out.push(DynamicLightSource {
+            position,
+            color: fire,
+            intensity: 500_000.0 * fire_flicker(jet as u32, now * 2.0),
+            range: 12.0,
         });
     }
     for h in sim

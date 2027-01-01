@@ -246,6 +246,11 @@ pub struct ModeRuntime {
     /// The car this guest last touched while one of the two held the potato, and when.
     #[serde(skip)]
     pub(crate) potato_touch: Option<(u32, f64)>,
+    /// Cars of other players, and since when a dead carrier waits for word of who killed it.
+    #[serde(skip)]
+    pub(crate) remote_cars: Vec<u32>,
+    #[serde(skip)]
+    dead_carriers: BTreeMap<u32, f64>,
 }
 
 // Object rewards belong to a loaded arena, not to a network score row.
@@ -787,6 +792,8 @@ impl ModeRuntime {
             result: None,
             remote_fuse: false,
             potato_touch: None,
+            remote_cars: Vec::new(),
+            dead_carriers: BTreeMap::new(),
         }
     }
 
@@ -1176,6 +1183,35 @@ impl ModeRuntime {
         self.localized_collision(a_id, b_id, vehicles, None, events);
     }
 
+    /// The server says who killed a player, a moment after the car breaks here. Until then the
+    /// dead keep what they carry, or the killer would get neither the save nor the potato.
+    fn note_dead_carriers(&mut self, roster: Roster<'_>) {
+        let now = self.match_ticks;
+        let carriers = (self.trouts.iter())
+            .map(|t| t.carrier_vehicle_id)
+            .chain(self.potato.as_ref().map(|p| p.carrier_vehicle_id))
+            .flatten()
+            .filter(|id| self.remote_cars.contains(id))
+            .filter(|&id| (roster.find(id)).is_some_and(|a| a.foot.is_none() && a.car.destroyed));
+        self.dead_carriers = carriers
+            .map(|id| (id, self.dead_carriers.get(&id).copied().unwrap_or(now)))
+            .collect();
+    }
+
+    fn awaits_killer(dead: &BTreeMap<u32, f64>, id: u32, now: f64) -> bool {
+        dead.get(&id)
+            .is_some_and(|since| (now - since).abs() < 1.5 * Self::TICKS_PER_SECOND)
+    }
+
+    /// Hands the potato out again when the cars it was dealt among have gone.
+    pub(crate) fn redeal_potato(&mut self) {
+        if let Some(potato) = &mut self.potato {
+            potato.carrier_vehicle_id = None;
+            potato.previous_holder = None;
+            potato.timer = potato.max_timer;
+        }
+    }
+
     /// The car of `potato_touch`, for a quarter of a second.
     pub(crate) fn fresh_potato_touch(&self) -> Option<u32> {
         self.potato_touch
@@ -1546,10 +1582,15 @@ impl ModeRuntime {
         simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) {
+        self.note_dead_carriers(roster);
+        let (dead, now) = (&self.dead_carriers, self.match_ticks);
         let mut carried_by_team: Vec<(u32, usize)> = Vec::new();
         for (ti, trout) in self.trouts.iter_mut().enumerate() {
             if let Some(cid) = trout.carrier_vehicle_id {
                 let former = roster.find(cid);
+                if Self::awaits_killer(dead, cid, now) {
+                    continue;
+                }
                 // Somebody who changed to the trout's own team can neither score nor return it.
                 if let Some(carrier) = former.filter(|v| v.active() && v.team() != trout.team) {
                     trout.position = carrier.mount();
@@ -1699,6 +1740,7 @@ impl ModeRuntime {
         simtext: Option<&SimTextTable>,
         events: &mut Vec<SimEvent>,
     ) -> Option<u32> {
+        self.note_dead_carriers(roster);
         let potato = self.potato.as_mut()?;
         let mut expired = None;
         potato.giveback_timers.retain(|_, time| {
@@ -1750,7 +1792,9 @@ impl ModeRuntime {
                 potato.spin_angle =
                     (potato.spin_angle + potato.spin_rate * dt) % std::f32::consts::TAU;
             }
-        } else {
+        } else if !(potato.carrier_vehicle_id)
+            .is_some_and(|id| Self::awaits_killer(&self.dead_carriers, id, self.match_ticks))
+        {
             potato.retire();
         }
         if scan
