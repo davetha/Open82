@@ -3264,6 +3264,8 @@ pub enum ShardKind {
 pub struct Shard {
     pub root: Entity,
     pub at: Vec3,
+    /// One metre down in the piece's own space.
+    pub down: Vec3,
     /// One mesh per material.
     pub parts: Vec<(Entity, Handle<Mesh>)>,
 }
@@ -3283,10 +3285,20 @@ pub fn spawn_sbx_damage_shards(
 ) -> RenderResult<Vec<Shard>> {
     let is_window = kind == ShardKind::Window;
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
+    let enhanced = textures.enhanced_lighting || textures.realism.pbr_materials;
     for mat in &model.materials {
+        // As on the intact object: here the alpha of the picture is its shine, not holes.
+        let shiny = !is_window
+            && (mat.flags & MAT_FLAG_ENV_MAP) != 0
+            && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
+        let role = if shiny {
+            TextureRole::VehiclePaint
+        } else {
+            TextureRole::Prop
+        };
         let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
             textures
-                .load(tex_name, TextureRole::Prop, vfs, images)
+                .load(tex_name, role, vfs, images)
                 .map(|(h, a)| (Some(h), a))
                 .unwrap_or((None, false))
         } else {
@@ -3294,25 +3306,48 @@ pub fn spawn_sbx_damage_shards(
         };
         let alpha_mode = if is_window && has_alpha {
             AlphaMode::Blend
+        } else if shiny {
+            AlphaMode::Opaque
         } else if has_alpha || (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 {
             AlphaMode::Mask(0.45)
         } else {
             AlphaMode::Opaque
         };
-        let std_mat = StandardMaterial {
+        let mut std_mat = StandardMaterial {
             base_color: if is_window {
                 Color::srgba(0.88, 0.95, 1.0, 0.78)
             } else {
                 Color::WHITE
             },
             base_color_texture: tex_handle,
-            perceptual_roughness: if is_window { 0.14 } else { 0.75 },
-            metallic: if is_window { 0.2 } else { 0.05 },
+            perceptual_roughness: match (is_window, shiny, enhanced) {
+                (true, ..) => 0.14,
+                (_, true, true) => 0.20,
+                (_, true, false) => 0.34,
+                (_, _, true) => prop_roughness(mat),
+                _ => 1.0,
+            },
+            metallic: match (is_window, shiny, enhanced) {
+                (true, ..) => 0.2,
+                (_, true, true) => 0.42,
+                (_, true, false) => 0.22,
+                _ => 0.0,
+            },
+            reflectance: match (is_window || shiny, enhanced) {
+                (true, _) => 0.5,
+                (_, true) => 0.35,
+                _ => 0.0,
+            },
             alpha_mode,
             double_sided: true,
             cull_mode: None,
             ..default()
         };
+        if !is_window {
+            let self_lit = textures.is_self_lit(mat, vfs);
+            std_mat.unlit = self_lit;
+            finish_v5_material(&mut std_mat, textures, false, self_lit, mat);
+        }
         mat_handles.push(materials.add(std_mat));
     }
 
@@ -3393,6 +3428,7 @@ pub fn spawn_sbx_damage_shards(
         shards.push(Shard {
             root: shard_root,
             at: world_tf.translation,
+            down: world_tf.rotation.inverse() * Vec3::NEG_Y / world_tf.scale.max(Vec3::splat(0.01)),
             parts,
         });
     }

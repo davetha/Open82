@@ -2114,6 +2114,42 @@ impl SimSession {
         seeking(target, self.lock_seeker, lock.lock_progress)
     }
 
+    /// The car a guest just touched with the potato in play, for the host to decide on.
+    pub fn potato_touch(&self) -> Option<u32> {
+        self.mode_runtime
+            .fresh_potato_touch()
+            .filter(|_| !self.mp_is_host)
+    }
+
+    /// A guest's machine saw its car touch another one. Cars far apart here are a stale report.
+    pub fn remote_potato_touch(&mut self, vehicle_id: u32, touched: u32) {
+        let touched = self.from_wire_vid(touched);
+        let place = |id| {
+            self.vehicles
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.position)
+        };
+        let near = matches!((place(vehicle_id), place(touched)),
+            (Some(a), Some(b)) if a.distance(b) < 15.);
+        if !self.mp_is_host || !near || self.mode_runtime.match_over {
+            return;
+        }
+        let mut said = Vec::new();
+        self.mode_runtime.localized_collision(
+            vehicle_id,
+            touched,
+            &self.vehicles,
+            self.simtext.as_ref(),
+            &mut said,
+        );
+        for event in said {
+            if let SimEvent::FeedMessage(line) = event {
+                self.push_feed(line);
+            }
+        }
+    }
+
     /// The warning lamp lights before a missile is fired (0x1014184a), so others say whom they
     /// are locking onto.
     pub fn set_remote_seeking(&mut self, vehicle_id: u32, seeking: Option<Seeking>) {
@@ -2567,9 +2603,21 @@ impl SimSession {
             }
         }
         let local_potato_carrier = map_opt(potato_carrier);
+        let mut taker = None;
         if let Some(hp) = self.mode_runtime.potato.as_mut() {
+            taker = local_potato_carrier.filter(|_| hp.carrier_vehicle_id != local_potato_carrier);
             hp.carrier_vehicle_id = local_potato_carrier;
             hp.timer = potato_timer;
+        }
+        if let Some(car) = taker.and_then(|id| self.vehicles.iter().find(|v| v.id == id))
+            && !self.mp_is_host
+            && !match_over
+        {
+            let says = self
+                .simtext
+                .as_ref()
+                .map_or("has the hot potato!", |t| messages::entry(t, 62));
+            self.push_feed(format!("{} {says}", car.driver_name));
         }
         for &(
             wire_vid,
@@ -4288,6 +4336,15 @@ impl SimSession {
             .push((msg.clone(), HudFeedKind::Status, self.sim_time));
         Self::append_line(&mut self.classic_feed, msg.clone());
         Self::append_line(&mut self.feed, msg);
+    }
+
+    /// Keeps a line on the screen that still holds.
+    pub fn hold_feed(&mut self, msg: &str) {
+        for (line, _, since) in &mut self.classic_feed_entries {
+            if line == msg {
+                *since = self.sim_time;
+            }
+        }
     }
 
     /// Takes a line off the screen that no longer holds; the history keeps it.
@@ -8998,6 +9055,35 @@ mod tests {
                 .carrier_vehicle_id,
             Some(1)
         );
+        // A guest hears of a new holder once, and only from the host.
+        let said = |sim: &SimSession| sim.feed.iter().filter(|l| l.contains("potato")).count();
+        let before = said(&client);
+        client.apply_authoritative_mode_sync([0; 5], &[], Some(102), 13.5, false, None, &[]);
+        assert_eq!(said(&client), before);
+        client.mode_runtime.remote_fuse = true;
+        let mut events = Vec::new();
+        let cars = client.vehicles.clone();
+        client
+            .mode_runtime
+            .localized_collision(1, 101, &cars, None, &mut events);
+        let holder =
+            |sim: &SimSession| sim.mode_runtime.potato.as_ref().unwrap().carrier_vehicle_id;
+        assert!(events.is_empty());
+        assert_eq!(holder(&client), Some(1));
+        assert_eq!(client.potato_touch(), Some(101));
+        // The host decides: near cars pass it on, a stale report does nothing.
+        client.mp_is_host = true;
+        client.mode_runtime.remote_fuse = false;
+        let (own, other) = (
+            client.vehicles.iter().position(|v| v.id == 1).unwrap(),
+            client.vehicles.iter().position(|v| v.id == 101).unwrap(),
+        );
+        client.vehicles[other].position = client.vehicles[own].position + Vec3::X * 40.;
+        client.remote_potato_touch(101, 102);
+        assert_eq!(holder(&client), Some(1));
+        client.vehicles[other].position = client.vehicles[own].position + Vec3::X * 4.;
+        client.remote_potato_touch(101, 102);
+        assert_eq!(holder(&client), Some(101));
         // Outbound translation maps local 1 -> 102
         assert_eq!(client.to_wire_vid(1), 102);
         assert_eq!(client.to_wire_vid(101), 101);

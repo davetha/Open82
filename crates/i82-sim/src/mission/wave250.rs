@@ -254,6 +254,13 @@ fn a_bot_climbs_out_of_an_overturned_car_and_counts_as_a_kill_on_foot() {
     assert!(!sim.vehicles[vi].occupied);
     assert_eq!(sim.remote_pedestrians.len(), 1);
     assert_eq!(sim.remote_pedestrians[0].peer_id, bot);
+    // The driver stands beside the car, not in it or in the air.
+    let ped = &sim.bots_on_foot[0].ped;
+    let high = ped.position.y - sim.world.sample_ground(ped.position).height;
+    assert!(
+        ped.grounded && high.abs() < 0.2 && ped.velocity.y.abs() < 1.,
+        "{high}"
+    );
     let mut shots = 0;
     for _ in 0..320 {
         sim.step(FIXED_DT, &PlayerCommand::default());

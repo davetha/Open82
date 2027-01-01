@@ -3615,6 +3615,7 @@ fn shell_net_and_art_poll_system(
                 "seeking": sim.session.player_seeking(),
                 "magnet": sim.session.player_magnet(),
                 "regen": player.is_regenerating().then_some(true),
+                "touched": sim.session.potato_touch(),
                 "bots": bots,
             });
             net.send_ws_json(pkt.to_string());
@@ -4114,6 +4115,9 @@ fn handle_ws_packet(
                     sim.session.set_remote_magnet(pid, json_f32(p, "magnet"));
                     let regen = p.get("regen").and_then(|b| b.as_bool());
                     sim.session.set_remote_regen(pid, regen == Some(true));
+                    if let Some(id) = p.get("touched").and_then(|x| x.as_u64()) {
+                        sim.session.remote_potato_touch(pid, id as u32);
+                    }
                     if !net.is_host()
                         && let Some(bots) =
                             v.get("bots").or(p.get("bots")).and_then(|b| b.as_array())

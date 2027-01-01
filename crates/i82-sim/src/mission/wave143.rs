@@ -163,6 +163,13 @@ fn wave143_motion() {
     assert_eq!(sim.vehicles[1].position, pos);
     assert_eq!(sim.vehicles[1].velocity, Vec3::Z * 8.);
     assert_eq!(sim.vehicle_weapons[1][0].cooldown, 1.);
+    let mut walker = PedestrianState {
+        position: pos,
+        grounded: true,
+        ..Default::default()
+    };
+    assert_eq!(walker.car_impact(&mut sim.vehicles[1]), None);
+    assert_eq!(sim.vehicles[1].velocity, Vec3::Z * 8.);
     sim.apply_cheat_code("MRFREEZE");
     sim.apply_cheat_code("SYRUP");
     sim.step(FIXED_DT, &Default::default());

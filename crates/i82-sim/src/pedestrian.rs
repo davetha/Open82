@@ -664,6 +664,14 @@ impl PedestrianState {
     }
 
     pub(crate) fn exit_car(car: &VehicleState, world: &SimWorld, forced: bool) -> Option<Self> {
+        if let Some((rotation, local)) = Self::beside_overturned(car, world) {
+            let mut ped = Self::door_exit(car.position, rotation, local, world, forced)?;
+            let reach = ped.position.y + STEP_HEIGHT;
+            ped.position.y = world.sample_ground_below(ped.position, reach).height;
+            ped.grounded = true;
+            ped.roll_timer = ROLL_DURATION * 0.5;
+            return Some(ped);
+        }
         Self::door_exit(
             car.position,
             car.rotation,
@@ -671,6 +679,26 @@ impl PedestrianState {
             world,
             forced,
         )
+    }
+
+    /// The door of a car that lies on its roof or side is under the car or up in the air.
+    /// Gives a level rotation and a place on the ground next to the body instead.
+    fn beside_overturned(car: &VehicleState, world: &SimWorld) -> Option<(Quat, Vec3)> {
+        let height = car.position.y - world.sample_ground(car.position).height;
+        if car.up().y > 0.5 || height > 2.5 {
+            return None;
+        }
+        let forward = (car.rotation * Vec3::Z).with_y(0.).normalize_or(Vec3::Z);
+        let level = Quat::from_rotation_y(forward.x.atan2(forward.z));
+        let side = level * Vec3::X;
+        let half = car.spec.bbox_min.abs().max(car.spec.bbox_max.abs());
+        let wide: f32 = [Vec3::X, Vec3::Y, Vec3::Z]
+            .into_iter()
+            .map(|axis| (car.rotation * (axis * half.dot(axis))).dot(side).abs())
+            .sum();
+        let door = (car.rotation * car.spec.ped_door_local).dot(side);
+        let reach = (wide + RADIUS + 0.2).copysign(door);
+        Some((level, Vec3::X * reach))
     }
 
     fn door_exit(
@@ -868,7 +896,7 @@ impl PedestrianState {
         if !self.grounded
             || self.script_controlled
             || car.mission_hidden
-            || car.velocity.length_squared() >= 1.
+            || (car.velocity.length_squared() >= 1. && !car.cheat_stranded)
         {
             return;
         }
@@ -911,6 +939,15 @@ impl PedestrianState {
     pub(crate) fn car_impact(&mut self, car: &mut VehicleState) -> Option<(f32, bool)> {
         if !car.is_active() {
             return None;
+        }
+        // A frozen car keeps its speed for later, but it stands still and throws nobody.
+        if car.cheat_stranded && (car.velocity != Vec3::ZERO || car.angular_velocity != Vec3::ZERO)
+        {
+            let kept = (car.velocity, car.angular_velocity);
+            (car.velocity, car.angular_velocity) = (Vec3::ZERO, Vec3::ZERO);
+            let hit = self.car_impact(car);
+            (car.velocity, car.angular_velocity) = kept;
+            return hit;
         }
         // vehicle_touch handles walking into a parked chassis.
         let moving = car.velocity.length_squared() >= 1.;

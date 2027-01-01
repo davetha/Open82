@@ -155,6 +155,9 @@ pub struct ExtendedPeerState {
     /// The car is being replaced on a pad.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regen: Option<bool>,
+    /// The car this player's own machine saw them touch while one of the two held the potato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched: Option<u32>,
 }
 
 impl ExtendedPeerState {

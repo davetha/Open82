@@ -2671,7 +2671,7 @@ pub struct RaceCheckpointVisual {
 }
 
 #[derive(Component)]
-pub struct PedestrianVisual;
+pub struct PedestrianVisual(&'static str);
 
 #[derive(Component)]
 pub struct ProjectileVisual {
@@ -3199,9 +3199,11 @@ pub fn spawn_pedestrian_visual(
                 images,
             )
         {
-            commands
-                .entity(ent)
-                .insert((PedestrianVisual, PedRig::default(), Visibility::Hidden));
+            commands.entity(ent).insert((
+                PedestrianVisual(ped_sbx),
+                PedRig::default(),
+                Visibility::Hidden,
+            ));
             // Also spawn first-person Taurus arm + .45 handgun (fptaurus.sbx)
             if let Ok(fp_bytes) = vfs.read_bytes("fptaurus.sbx")
                 && let Ok(fp_model) = SbxModel::parse(&fp_bytes)
@@ -3263,7 +3265,7 @@ pub fn spawn_pedestrian_visual(
 
     let root = commands
         .spawn((
-            PedestrianVisual,
+            PedestrianVisual("taurus.sbx"),
             Transform::default(),
             Visibility::Hidden,
             ChildOf(parent),
@@ -3652,8 +3654,12 @@ pub fn setup_initial_scene(
                 launch.0.bots_enabled,
                 true,
             ) {
-                Ok((_root, summary, fog, active_sim, art)) => {
+                Ok((_root, summary, fog, mut active_sim, art)) => {
                     clear_color.0 = fog.color;
+                    if !launch.0.bots_enabled && active_sim.session.mission_runtime.is_none() {
+                        // `--no-bots` also means the drivers the map places.
+                        (active_sim.session).set_solo_bot_count(0, vfs.provider.as_ref());
+                    }
                     let (p, t) = chase_camera_pose(&active_sim.session, active_sim.cam_mode);
                     (p, t, Some(fog), summary, Some(active_sim), Some(art))
                 }
@@ -4671,6 +4677,7 @@ pub fn step_simulation_system(
         if before < 2.0 && sim_res.dead_for >= 2.0 {
             sim_res.session.push_feed(RESPAWN_HINT.to_string());
         }
+        sim_res.session.hold_feed(RESPAWN_HINT);
         // 0x10141c9c: the scores open by themselves, and close with the new car.
         let online = sim_res.session.local_peer_id.is_some();
         if online && before < 3.0 && sim_res.dead_for >= 3.0 {
@@ -7884,6 +7891,7 @@ pub fn sync_sim_visuals_system(
         let collapsing = sim.pedestrian.anim_state == i82_sim::PedAnimState::Collapse;
         let fp_ped = sim.player_control == ControlMode::OnFoot
             && !collapsing
+            && !match_end_view_active(sim)
             && !sim_res.seen_from_outside()
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
         if sim.player_control == ControlMode::OnFoot && !fp_ped {
@@ -8311,8 +8319,9 @@ pub fn sync_cockpit_lamps_system(
         return;
     };
     let sim = &sim_res.session;
-    let in_cockpit =
-        sim_res.cam_mode == CameraMode::Interior && sim.player_control != ControlMode::OnFoot;
+    let in_cockpit = sim_res.cam_mode == CameraMode::Interior
+        && sim.player_control != ControlMode::OnFoot
+        && !match_end_view_active(sim);
     let pv = sim.vehicles.iter().find(|v| v.is_player && !v.destroyed);
     let t = time.elapsed_secs();
     let damage = sim.damage_lamps();
@@ -10135,12 +10144,17 @@ pub fn sync_breakable_props_system(
         commands.entity(entity).despawn();
         let hit = -(bp.initial_transform.rotation.inverse() * prop.impact_velocity)
             .normalize_or(Vec3::ONE);
-        for (i, part) in heap.iter().flat_map(|piece| &piece.parts).enumerate() {
+        let parts = heap
+            .iter()
+            .flat_map(|piece| piece.parts.iter().map(move |part| (piece, part)));
+        for (i, (piece, part)) in parts.enumerate() {
+            let above = piece.at.y - sim_res.session.world.sample_ground(piece.at).height;
             rubble::crumble(
                 &mut commands,
                 &meshes,
                 (part.0, &part.1),
                 hit,
+                piece.down * above.max(0.0),
                 bp.prop_id.wrapping_mul(31) ^ i as u32,
             );
         }
@@ -11095,8 +11109,9 @@ pub fn step_vfx_and_extras_system(
     let pending_wakes = std::mem::take(&mut sim_res.pending_water_wakes);
     let sim = &sim_res.session;
 
-    let show_vpit =
-        sim_res.cam_mode == CameraMode::Interior && sim.player_control != ControlMode::OnFoot;
+    let show_vpit = sim_res.cam_mode == CameraMode::Interior
+        && sim.player_control != ControlMode::OnFoot
+        && !match_end_view_active(sim);
     let player_veh_ent = sim
         .player_vehicle_index()
         .map(|i| sim.vehicles[i].id)
@@ -11615,6 +11630,14 @@ pub fn step_vfx_and_extras_system(
     }
 }
 
+/// The person a player is on foot: by team, else one of the same four (shell `0x10021925`,
+/// `0x10021aff`). The original draws lots there; the player's number looks alike to everybody.
+fn player_figure(team: i32, peer_id: u32) -> &'static str {
+    let figures = ["taurus.sbx", "dickie.sbx", "contra.sbx", "sss.sbx"];
+    let by_team = usize::try_from(team - 1).ok().and_then(|i| figures.get(i));
+    by_team.unwrap_or(&figures[peer_id as usize % figures.len()])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sync_remote_pedestrians_system(
     mut commands: Commands,
@@ -11622,6 +11645,7 @@ pub fn sync_remote_pedestrians_system(
     active_sim: Option<Res<ActiveSim>>,
     vfs: Res<ActiveVfs>,
     mut rped_q: Query<(Entity, &RemotePedestrianVisual, &mut Transform)>,
+    mut own_q: Query<(Entity, &mut PedestrianVisual)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -11657,12 +11681,11 @@ pub fn sync_remote_pedestrians_system(
         .collect();
     if !missing_rpeds.is_empty() {
         let mut textures = arena_textures(render_cfg.as_deref(), sim_res.session.world.weather);
-        let ped_models = ["skye.sbx", "dickie.sbx", "sheriff.sbx", "taurus.sbx"];
         for rp in missing_rpeds {
             let chosen = rp
                 .model
                 .as_deref()
-                .unwrap_or(ped_models[(rp.peer_id as usize) % ped_models.len()]);
+                .unwrap_or_else(|| player_figure(rp.team, rp.peer_id));
             if let Ok(bytes) = vfs.provider.read_bytes(chosen)
                 && let Ok(model) = SbxModel::parse(&bytes)
                 && let Ok(ent) = spawn_sbx_animated_rig(
@@ -11688,6 +11711,51 @@ pub fn sync_remote_pedestrians_system(
                         ..default()
                     },
                 ));
+            }
+        }
+    }
+    // Missions are about Taurus. Elsewhere the player is the person the others see.
+    if sim.mission_runtime.is_none()
+        && let Ok((old, mut shown)) = own_q.single_mut()
+    {
+        let car = sim.vehicles.iter().find(|v| v.is_player);
+        let figure = player_figure(
+            car.map_or(0, |v| v.team),
+            sim.local_peer_id.unwrap_or_default(),
+        );
+        if shown.0 != figure {
+            shown.0 = figure;
+            let mut textures = arena_textures(render_cfg.as_deref(), sim.world.weather);
+            let spawned = vfs
+                .provider
+                .read_bytes(figure)
+                .map_err(|e| e.to_string())
+                .and_then(|b| SbxModel::parse(&b).map_err(|e| e.to_string()))
+                .and_then(|model| {
+                    spawn_sbx_animated_rig(
+                        &mut commands,
+                        Some(sim_res.arena_root),
+                        Transform::default(),
+                        &model,
+                        ModelLod::Lod1,
+                        vfs.provider.as_ref(),
+                        &mut textures,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            match spawned {
+                Ok(ent) => {
+                    commands.entity(ent).insert((
+                        PedestrianVisual(figure),
+                        PedRig::default(),
+                        Visibility::Hidden,
+                    ));
+                    commands.entity(old).despawn();
+                }
+                Err(err) => warn!("No figure {figure} for the player: {err}"),
             }
         }
     }

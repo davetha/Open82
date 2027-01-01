@@ -4402,7 +4402,7 @@ fn update_driving_hud_panels_and_bars(
                 || (dot.0 < 8 && (linked_mask & (1u8 << dot.0)) != 0));
         // Retail NH12: draw `wpselect.tga` lamp ONLY on selected or grouped weapons (no idle dot).
         let tint = if active {
-            Color::srgba(0.12, 0.96, 1.0, active_blink)
+            Color::srgba(0., 1., 1., active_blink)
         } else {
             Color::NONE
         };
@@ -4431,7 +4431,7 @@ fn update_driving_hud_panels_and_bars(
     for (dot, mut img, mut bg) in &mut spec_dot_q {
         let active = dot.0 == snap.selected_special;
         let tint = if active {
-            Color::srgba(1.0, 0.92, 0.16, 0.98)
+            Color::srgb_u8(0xff, 0xff, 0x60)
         } else {
             Color::NONE
         };
@@ -4474,8 +4474,16 @@ fn update_driving_hud_panels_and_bars(
                 set_text(&mut text, &sanitize_hud_ascii(&top_feed));
             }
             HudTextRole::ModeSub => {
+                // The clock has its own line below.
+                let banner = match &timer_badge_text {
+                    Some(time) => snap
+                        .mode_banner
+                        .strip_prefix(&format!("[{time}] "))
+                        .unwrap_or(&snap.mode_banner),
+                    None => &snap.mode_banner,
+                };
                 let mut line = if snap.game_mode == GameMode::Race {
-                    snap.mode_banner.clone()
+                    banner.to_owned()
                 } else if hud_opts.show_helper_banners
                     && let Some(obj) = &snap.mission_objective
                 {
@@ -4497,7 +4505,7 @@ fn update_driving_hud_panels_and_bars(
                     || snap.mode_banner.starts_with("VICTORY")
                     || snap.mode_banner.starts_with("DEFEAT")
                 {
-                    snap.mode_banner.clone()
+                    banner.to_owned()
                 } else {
                     String::new()
                 };

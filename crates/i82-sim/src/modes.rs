@@ -243,6 +243,9 @@ pub struct ModeRuntime {
     /// Another machine runs the Hot Potato fuse, so this copy never detonates.
     #[serde(skip)]
     pub(crate) remote_fuse: bool,
+    /// The car this guest last touched while one of the two held the potato, and when.
+    #[serde(skip)]
+    pub(crate) potato_touch: Option<(u32, f64)>,
 }
 
 // Object rewards belong to a loaded arena, not to a network score row.
@@ -781,6 +784,7 @@ impl ModeRuntime {
             status_banner,
             result: None,
             remote_fuse: false,
+            potato_touch: None,
         }
     }
 
@@ -1170,6 +1174,13 @@ impl ModeRuntime {
         self.localized_collision(a_id, b_id, vehicles, None, events);
     }
 
+    /// The car of `potato_touch`, for a quarter of a second.
+    pub(crate) fn fresh_potato_touch(&self) -> Option<u32> {
+        self.potato_touch
+            .filter(|(_, at)| (self.match_ticks - at).abs() < 0.25 * Self::TICKS_PER_SECOND)
+            .map(|(id, _)| id)
+    }
+
     pub(crate) fn localized_collision(
         &mut self,
         a_id: u32,
@@ -1179,6 +1190,17 @@ impl ModeRuntime {
         events: &mut Vec<SimEvent>,
     ) {
         if self.mode != GameMode::HotPotato {
+            return;
+        }
+        if self.remote_fuse {
+            // Only the host passes the potato; this machine tells it who touched.
+            self.potato_touch = self
+                .potato
+                .as_ref()
+                .and_then(|p| p.carrier_vehicle_id)
+                .filter(|holder| a_id.min(b_id) == 1 && [a_id, b_id].contains(holder))
+                .map(|_| (a_id.max(b_id), self.match_ticks))
+                .or(self.potato_touch);
             return;
         }
         let roster = Roster {
@@ -1730,6 +1752,7 @@ impl ModeRuntime {
             potato.retire();
         }
         if scan
+            && !self.remote_fuse
             && potato.carrier_vehicle_id.is_none()
             && let Some(car) = potato.next_holder(roster, expired)
         {

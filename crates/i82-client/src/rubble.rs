@@ -36,6 +36,8 @@ pub struct Rubble {
     tall: bool,
     age: f32,
     seed: u32,
+    /// The way to the ground for a part that hung above it, in the part's own space.
+    drop: Vec3,
 }
 
 /// -1..1
@@ -43,6 +45,8 @@ fn swing(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     (*seed >> 16) as i16 as f32 / 32768.0
 }
+
+const FALL_SPEED: f32 = 19.6 * 0.8;
 
 impl Rubble {
     /// `hit` is the side the blow came from, in the object's own space.
@@ -106,6 +110,7 @@ impl Rubble {
             tall: size.y > 10.0,
             age: 0.0,
             seed,
+            drop: Vec3::ZERO,
         }
     }
 
@@ -137,6 +142,11 @@ impl Rubble {
         self.age += dt;
     }
 
+    /// 0x101830bd: high parts come down as a whole at a steady speed.
+    fn fallen(&self) -> Vec3 {
+        self.drop.clamp_length_max(FALL_SPEED * self.age)
+    }
+
     /// What is left of the colour (`0x10182fed`).
     fn shade(&self) -> f32 {
         0.7 * (1.0 - self.age / CHARRED).max(0.0)
@@ -156,6 +166,7 @@ pub fn crumble(
     meshes: &Assets<Mesh>,
     part: (Entity, &Handle<Mesh>),
     hit: Vec3,
+    drop: Vec3,
     seed: u32,
 ) {
     let (entity, mesh) = part;
@@ -166,9 +177,13 @@ pub fn crumble(
         warn!("rubble: a part without corner positions stays as it is");
         return;
     };
-    commands
-        .entity(entity)
-        .insert((Rubble::new(positions, hit, seed), NoFrustumCulling));
+    commands.entity(entity).insert((
+        Rubble {
+            drop,
+            ..Rubble::new(positions, hit, seed)
+        },
+        NoFrustumCulling,
+    ));
 }
 
 pub fn step_rubble_system(
@@ -177,6 +192,7 @@ pub fn step_rubble_system(
     mut heaps: Query<(
         Entity,
         &mut Rubble,
+        &mut Transform,
         &Mesh3d,
         &MeshMaterial3d<StandardMaterial>,
     )>,
@@ -184,8 +200,9 @@ pub fn step_rubble_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    for (entity, mut heap, mesh, material) in &mut heaps {
+    for (entity, mut heap, mut place, mesh, material) in &mut heaps {
         heap.step(dt);
+        place.translation = heap.fallen();
         if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, heap.positions());
         }
@@ -238,6 +255,16 @@ mod tests {
         }
         assert!(last.chunks(2).all(|pair| pair[0] == pair[1]));
         assert_eq!(heap.shade(), 0.0);
+    }
+
+    #[test]
+    fn a_part_that_hung_in_the_air_comes_down_to_the_ground_and_stays() {
+        let mut heap = Rubble::new(&fence(2.0, 1.0), Vec3::X, 5);
+        heap.drop = Vec3::NEG_Y * 4.5;
+        heap.step(0.1);
+        assert!((heap.fallen().y + 1.568).abs() < 1e-3);
+        (0..60).for_each(|_| heap.step(0.05));
+        assert_eq!(heap.fallen(), heap.drop);
     }
 
     #[test]
