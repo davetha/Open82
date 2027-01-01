@@ -583,6 +583,8 @@ pub struct ActiveSim {
     /// Seconds spent dead while waiting for the player to ask for a respawn.
     dead_for: f32,
     pub prev_in_water: bool,
+    /// Lap and next checkpoint of the player.
+    pub prev_race_gate: Option<(u32, usize)>,
     pub prev_in_regen_area: bool,
     pub prev_player_ignition: Option<(u32, bool, f32)>,
     pub prev_player_siren_active: bool,
@@ -807,6 +809,34 @@ key_names! {
     F1 F2 F3 F4 F5 F6 F7 Delete End PageDown Escape F8 F9 F10 F11 F12 Insert Home PageUp
     Backspace CapsLock NumLock ScrollLock Pause PrintScreen NumpadMultiply NumpadDivide
     NumpadEqual NumpadComma Backquote IntlBackslash SuperLeft SuperRight ContextMenu
+}
+
+/// What is printed on the key: "W", "Left Shift", "Up Arrow".
+pub fn key_label(code: KeyCode) -> String {
+    let name = format!("{code:?}");
+    let plain = name.trim_start_matches("Key").trim_start_matches("Digit");
+    for side in ["Left", "Right"] {
+        if let Some(key) = plain.strip_suffix(side)
+            && matches!(key, "Shift" | "Control" | "Alt" | "Super" | "Bracket")
+        {
+            return format!("{side} {key}");
+        }
+    }
+    if let Some(way) = plain.strip_prefix("Arrow") {
+        return format!("{way} Arrow");
+    }
+    let mut out = String::new();
+    for c in plain.chars() {
+        let joins = out
+            .chars()
+            .last()
+            .is_none_or(|p| p.is_uppercase() || p.is_ascii_digit());
+        if (c.is_uppercase() || c.is_ascii_digit()) && !joins && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl KeyBindings {
@@ -1843,6 +1873,12 @@ impl VfxAssets {
         let grdfir_mats: [Handle<StandardMaterial>; 16] = std::array::from_fn(|i| {
             let fname = format!("grdfir{:02}.bmp", i + 1);
             let t = load(&mut tex, images, &fname).or_else(|| flam_tex.clone());
+            // Or the bright foot of the flames shows through as a line above their tips.
+            if let Some(mut picture) = t.as_ref().and_then(|t| images.get_mut(t))
+                && let bevy::image::ImageSampler::Descriptor(d) = &mut picture.sampler
+            {
+                d.address_mode_v = bevy::image::ImageAddressMode::ClampToEdge;
+            }
             materials.add(StandardMaterial {
                 base_color: Color::WHITE,
                 base_color_texture: t,
@@ -2370,8 +2406,9 @@ impl PedRig {
             self.phase = 0.0;
         }
         let rate = match motion {
-            1 => speed / 4.62,
-            7 => speed / 1.7,
+            // What the clips cover by themselves.
+            1 => speed / 4.32,
+            7 => speed / 1.03,
             _ => 1.0,
         };
         self.phase += dt * rate;
@@ -3460,6 +3497,7 @@ pub fn spawn_playable_arena(
             pad_special_held: false,
             dead_for: 0.0,
             prev_in_water: false,
+            prev_race_gate: None,
             prev_in_regen_area: false,
             prev_player_ignition: init_player_ignition,
             prev_player_siren_active: init_player_siren_active,
@@ -4174,21 +4212,29 @@ pub fn chase_camera_pose(sim: &SimSession, mode: CameraMode) -> (Vec3, Vec3) {
     }
 }
 
+/// The steady sound of an arena: 80, but rain only 10 (0x100d69af, 0x100c95b3).
+fn ambient_volume(session: &SimSession) -> f32 {
+    if session.world.weather_loop().is_some() {
+        10.0 / 127.0
+    } else {
+        i82_audio::RETAIL_DEFAULT_VOL
+    }
+}
+
 pub(crate) fn compute_player_tire_loop_mix(
     session: &SimSession,
     bank: Option<&I82AudioBank>,
 ) -> TireLoopMix {
     let tire_audio = session.player_tire_audio();
-    let (in_water, speed_3d) = session
+    let in_water = session
         .player_vehicle_index()
-        .map(|pidx| {
-            let v = &session.vehicles[pidx];
-            (v.in_water, v.velocity.length())
-        })
-        .unwrap_or((false, 0.0));
+        .is_some_and(|i| session.vehicles[i].in_water);
     let muted = bank.is_some_and(|b| b.muted);
-    let sfx_volume = bank.map_or(0.65, |b| b.sfx_volume);
-    let mut mix = resolve_tire_loop_mix(tire_audio, in_water, speed_3d, muted, sfx_volume, |idx| {
+    // The page applies the volume slider itself.
+    let sfx_volume = bank
+        .filter(|_| cfg!(not(target_arch = "wasm32")))
+        .map_or(0.65, |b| b.sfx_volume);
+    let mut mix = resolve_tire_loop_mix(tire_audio, in_water, muted, sfx_volume, |idx| {
         session.world.surface_def(idx).map(|s| s.name.as_str())
     });
     if let Some(bank) = bank {
@@ -4743,6 +4789,8 @@ pub fn step_simulation_system(
                 {
                     cmd.pedestrian.move_forward -= 1.0;
                 }
+                // 0x100986e2, 0x1009882c
+                const TURN: f32 = 4.0;
                 let mouse_look = mouse_buttons.pressed(MouseButton::Right);
                 let left = keys.pressed(kb.steer_left);
                 let right = keys.pressed(kb.steer_right);
@@ -4750,13 +4798,13 @@ pub fn step_simulation_system(
                     || keys.pressed(KeyCode::Numpad4)
                     || (left && !mouse_look)
                 {
-                    cmd.pedestrian.turn_yaw += 2.4;
+                    cmd.pedestrian.turn_yaw += TURN;
                 }
                 if keys.pressed(KeyCode::ArrowRight)
                     || keys.pressed(KeyCode::Numpad6)
                     || (right && !mouse_look)
                 {
-                    cmd.pedestrian.turn_yaw -= 2.4;
+                    cmd.pedestrian.turn_yaw -= TURN;
                 }
                 if mouse_look {
                     cmd.pedestrian.strafe = (right as i8 - left as i8) as f32;
@@ -4790,7 +4838,7 @@ pub fn step_simulation_system(
                             (cmd.pedestrian.move_forward - gb).clamp(-1.0, 1.0);
                     }
                     if gs.abs() > 0.05 {
-                        cmd.pedestrian.turn_yaw -= gs.clamp(-1.0, 1.0) * 2.4;
+                        cmd.pedestrian.turn_yaw -= gs.clamp(-1.0, 1.0) * TURN;
                     }
                     cmd.pedestrian.sprint |= ghb;
                     cmd.pedestrian.jump |= pad_special_pressed;
@@ -5869,7 +5917,10 @@ pub fn step_simulation_system(
     let mut extra_one_shots: Vec<(&'static str, f32, f32)> = Vec::new();
     let cur_banner = sim_res.session.mode_runtime.status_banner.clone();
     if cur_banner != sim_res.last_banner_text {
-        if let Some(wav) = mode_announcement_wav(&cur_banner) {
+        // The original has no sound for these lines.
+        if audio_bank.as_deref().is_some_and(|b| b.lost_features_audio)
+            && let Some(wav) = mode_announcement_wav(&cur_banner)
+        {
             extra_one_shots.push((wav, 0.62, 0.85));
         }
         sim_res.last_banner_text = cur_banner;
@@ -5902,7 +5953,9 @@ pub fn step_simulation_system(
         }
         sim_res.prev_internal_damage = cur_dmg;
 
-        if let Some(p) = &sim_res.session.mode_runtime.potato
+        // The original has no beep here (ckalarm1.wav is its damage and checkpoint alarm).
+        if lost_audio
+            && let Some(p) = &sim_res.session.mode_runtime.potato
             && p.carrier_vehicle_id == Some(pv_id)
             && !pv_inactive
             && p.timer > 0.0
@@ -5916,8 +5969,9 @@ pub fn step_simulation_system(
         }
         let pv = &sim_res.session.vehicles[pidx];
         let now_in_water = pv.in_water;
-        // Retail DLL 0x100cb610: water entry effect triggers whenever wheel speed^2 > 4.0 (including vertical drops).
-        if !pv_inactive
+        // The splash itself is the original's (0x100cb610), its sound is not.
+        if lost_audio
+            && !pv_inactive
             && now_in_water
             && !sim_res.prev_in_water
             && pv.velocity.length_squared() > 4.0
@@ -5928,12 +5982,25 @@ pub fn step_simulation_system(
         if lost_audio && !pv_inactive && pv.up().y < 0.0 && pv.speed_mps > 2.5 {
             extra_one_shots.push((rollover_scrape_wav(), 0.58, 0.55));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if !pv_inactive && pv.threats.fire_timer > 0.0 {
-                extra_one_shots.push(("vfirblaz.wav", 0.55, 1.40));
-            }
+        // 0x1004a61b: a race sounds the alarm at every checkpoint you pass.
+        let gate = sim_res
+            .session
+            .mode_runtime
+            .race
+            .as_ref()
+            .and_then(|_| {
+                sim_res
+                    .session
+                    .mode_runtime
+                    .scores
+                    .iter()
+                    .find(|r| r.vehicle_id == pv_id)
+            })
+            .map(|r| (r.laps, r.next_checkpoint));
+        if gate > sim_res.prev_race_gate && sim_res.prev_race_gate.is_some() {
+            extra_one_shots.push(("ckalarm1.wav", i82_audio::RETAIL_DEFAULT_VOL, 0.0));
         }
+        sim_res.prev_race_gate = gate;
         sim_res.prev_in_water = now_in_water;
         let incoming_radar = sim_res.session.projectiles.iter().any(|pr| {
             pr.target_vehicle_id == Some(pv_id)
@@ -5965,7 +6032,8 @@ pub fn step_simulation_system(
     );
     sim_res.prev_in_regen_area = now_in_regen_area;
 
-    let mut env_periodic_wavs: Vec<String> = Vec::new();
+    // File, volume, speed.
+    let mut env_periodic_wavs: Vec<(String, f32, f32)> = Vec::new();
     {
         let sim_mut = &mut *sim_res;
         for (idx, timer) in sim_mut.env_sound_timers.iter_mut().enumerate() {
@@ -5982,7 +6050,11 @@ pub fn step_simulation_system(
                     ((now_secs * 17.31 + idx as f32 * 5.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
                 *timer = es.min_interval + frac * span;
                 if !is_unshipped_retail_asset(&es.file) {
-                    env_periodic_wavs.push(es.file.to_ascii_lowercase());
+                    env_periodic_wavs.push((
+                        es.file.to_ascii_lowercase(),
+                        i82_audio::RETAIL_DEFAULT_VOL,
+                        i82_audio::random_speed(now_secs),
+                    ));
                 }
             }
         }
@@ -5992,7 +6064,7 @@ pub fn step_simulation_system(
             sim_mut.thunder_timer -= frame_dt;
             if sim_mut.thunder_timer <= 0.0 {
                 let frac = ((now_secs * 11.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                sim_mut.thunder_timer = 9.0 + frac * 15.0;
+                sim_mut.thunder_timer = 10.0 + frac * 10.0;
                 sim_mut.thunder_flash_timer = 0.16;
                 sim_mut.thunder_sound_delay = 0.55 + frac * 1.25;
                 // Retail never shows a bolt here; the finished one is a lost feature.
@@ -6020,7 +6092,8 @@ pub fn step_simulation_system(
             if sim_mut.thunder_sound_delay >= 0.0 {
                 sim_mut.thunder_sound_delay -= frame_dt;
                 if sim_mut.thunder_sound_delay < 0.0 {
-                    env_periodic_wavs.push("bthunder.wav".to_string());
+                    // 0x100c9696
+                    env_periodic_wavs.push(("bthunder.wav".to_string(), 75.0 / 127.0, 1.0));
                 }
             }
         }
@@ -6030,14 +6103,15 @@ pub fn step_simulation_system(
         if let (Some(bank), Some(audio_assets)) =
             (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
         {
-            for wav in &env_periodic_wavs {
-                i82_audio::play_one_shot(
+            for (wav, vol, speed) in &env_periodic_wavs {
+                i82_audio::play_one_shot_at(
                     &mut commands,
                     bank,
                     vfs.provider.as_ref(),
                     audio_assets,
                     wav,
-                    0.28,
+                    *vol,
+                    *speed,
                     now_secs,
                     4.0,
                 );
@@ -6104,14 +6178,14 @@ pub fn step_simulation_system(
         let ambient_vol = if muted || ambient_wav.is_empty() {
             0.0
         } else {
-            0.14
+            0.65 * ambient_volume(&sim_res.session)
         };
         if !muted {
-            for wav in &env_periodic_wavs {
+            for (wav, vol, speed) in &env_periodic_wavs {
                 let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
-                let vol = (0.28 * mix).clamp(0.0, 1.0);
+                let vol = (vol * 0.65 * mix).clamp(0.0, 1.0);
                 wasm_entry::queue_audio_event_json(format!(
-                    "{{\"wav\":\"{wav}\",\"vol\":{vol:.3}}}"
+                    "{{\"wav\":\"{wav}\",\"vol\":{vol:.3},\"rate\":{speed:.2}}}"
                 ));
             }
         }
@@ -6172,8 +6246,8 @@ pub fn step_simulation_system(
                 if v.is_active() && v.engine_running {
                     let (gain, pan) = i82_audio::positional_stereo_mix(
                         v.position,
-                        5.0,
-                        110.0,
+                        15.0,
+                        100.0,
                         listener_pos,
                         listener_right,
                     );
@@ -6284,13 +6358,15 @@ pub fn step_simulation_system(
                     );
                     if dist_scale > 0.0 && bank.allow_one_shot(&wav, now_secs, min_int) {
                         let vol_mix = bank.volume_scale(&wav);
+                        let rate = i82_audio::event_speed(ev, &wav, now_secs);
                         wasm_entry::queue_audio_event_json(format!(
-                            "{{\"wav\":\"{wav}\",\"vol\":{:.3},\"pan\":{pan:.3}}}",
+                            "{{\"wav\":\"{wav}\",\"vol\":{:.3},\"pan\":{pan:.3},\"rate\":{rate:.2}}}",
                             (vol * 0.65 * dist_scale * vol_mix).clamp(0.0, 1.0)
                         ));
                     }
                 }
-                if let Some((aev, min_vo)) = i82_audio::announcer_event_for_sim_event(ev)
+                if lost_audio
+                    && let Some((aev, min_vo)) = i82_audio::announcer_event_for_sim_event(ev)
                     && bank.allow_one_shot("__cb_radio_vo__", now_secs, min_vo)
                 {
                     let seed = (now_secs * 100.0) as u32;
@@ -6403,13 +6479,14 @@ pub fn step_simulation_system(
                     .unwrap_or("")
                     .to_string()
             });
+            let ambient_vol = ambient_volume(&sim_res.session);
             let mut native_loops: Vec<WorldLoopVoice> = Vec::new();
             if !ambient_wav.is_empty() {
                 native_loops.push(WorldLoopVoice {
                     key: "ambient".to_string(),
                     wav: ambient_wav,
                     pitch: 1.0,
-                    vol: 0.16,
+                    vol: ambient_vol,
                 });
             }
             if cur_player_siren.active {
@@ -6448,8 +6525,8 @@ pub fn step_simulation_system(
                 if v.is_active() && v.engine_running {
                     let (gain, _) = i82_audio::positional_stereo_mix(
                         v.position,
-                        5.0,
-                        110.0,
+                        15.0,
+                        100.0,
                         listener_pos,
                         listener_right,
                     );
@@ -6463,7 +6540,7 @@ pub fn step_simulation_system(
                             key: format!("eng_{}", v.id),
                             wav: ewav,
                             pitch: i82_audio::retail_engine_pitch(v.rpm),
-                            vol: (i82_audio::RETAIL_ENGINE_BASE_VOL * 0.65 * gain).clamp(0.0, 1.0),
+                            vol: (i82_audio::RETAIL_ENGINE_BASE_VOL * gain).clamp(0.0, 1.0),
                         });
                     }
                 }
@@ -6528,18 +6605,6 @@ pub fn step_simulation_system(
                 &native_loops,
                 &mut world_loop_sinks,
             );
-            for wav in &env_periodic_wavs {
-                play_one_shot(
-                    &mut commands,
-                    bank,
-                    vfs.provider.as_ref(),
-                    assets,
-                    wav,
-                    0.35,
-                    now_secs,
-                    1.0,
-                );
-            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -16911,7 +16976,10 @@ fn queue_wasm_one_shot(
 ) {
     if bank.allow_one_shot(wav, now_secs, min_interval) {
         let vol = (base_vol * bank.volume_scale(wav)).clamp(0.0, 1.0);
-        wasm_entry::queue_audio_event_json(format!("{{\"wav\":\"{wav}\",\"vol\":{vol:.3}}}"));
+        let rate = i82_audio::one_shot_speed(wav, now_secs);
+        wasm_entry::queue_audio_event_json(format!(
+            "{{\"wav\":\"{wav}\",\"vol\":{vol:.3},\"rate\":{rate:.2}}}"
+        ));
     }
 }
 
@@ -17280,7 +17348,7 @@ mod tests {
             ..default()
         };
         local.advance(1, Vec3::Z * 4.62, 0.0, 0.1);
-        remote.advance(1, Vec3::NEG_Z * 1.7, 0.0, 0.1);
+        remote.advance(1, Vec3::NEG_Z * 1.03, 0.0, 0.1);
         assert_eq!((local.clip, remote.clip), (6, 7));
         local.advance(5, Vec3::Z * 4.62, 0.0, 0.1);
         assert!(local.recoil.is_some() && local.phase > remote.phase);
@@ -20050,6 +20118,23 @@ Vehicle_Data {
         let (skids, roads) = capture_handles(&mut world);
         assert!(skids.is_empty());
         assert_eq!(roads, vec![expected_handle(&world, "twatroll.wav")]);
+    }
+
+    #[test]
+    fn keys_are_shown_by_what_is_printed_on_them() {
+        let all = [
+            (KeyCode::KeyW, "W"),
+            (KeyCode::Digit4, "4"),
+            (KeyCode::F11, "F11"),
+            (KeyCode::ShiftLeft, "Left Shift"),
+            (KeyCode::ArrowUp, "Up Arrow"),
+            (KeyCode::PageDown, "Page Down"),
+            (KeyCode::Numpad5, "Numpad 5"),
+            (KeyCode::NumpadAdd, "Numpad Add"),
+        ];
+        for (code, label) in all {
+            assert_eq!(key_label(code), label);
+        }
     }
 
     #[test]

@@ -164,21 +164,23 @@ fn soften(color: Color) -> Color {
     color.mix(&LinearRgba::rgb(most, most, most).into(), white)
 }
 
-/// The sky dome. `below` tints the part under the horizon, over the first two degrees.
-fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize, below: Vec3) -> Mesh {
+/// The sky dome, or with `below` the part under the horizon, whose picture spans two degrees.
+fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize, below: bool) -> Mesh {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
-    let mut colors = Vec::new();
     let mut indices = Vec::new();
 
-    let under = [-FRAC_PI_2, -0.5 * FRAC_PI_2, -0.18 * FRAC_PI_2, -0.035];
-    let over = (0..=rings).map(|r| r as f32 / rings as f32 * FRAC_PI_2);
-    let elevations: Vec<f32> = under.into_iter().chain(over).collect();
+    let elevations: Vec<f32> = if below {
+        vec![-FRAC_PI_2, -0.5 * FRAC_PI_2, -0.18 * FRAC_PI_2, -0.035, 0.0]
+    } else {
+        (0..=rings)
+            .map(|r| r as f32 / rings as f32 * FRAC_PI_2)
+            .collect()
+    };
     for &elev in &elevations {
         let y = radius * elev.sin();
         let ring_r = radius * elev.cos();
-        let tint = if elev < 0.0 { below } else { Vec3::ONE };
 
         for s in 0..=sectors {
             let u_frac = s as f32 / sectors as f32;
@@ -189,9 +191,12 @@ fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize, below: Vec3) -
             positions.push([x, y, z]);
             normals.push([-x / radius, -y / radius, -z / radius]);
             // Exact DLL 0x100a9990: v = 1 - sin(elevation)
-            let v_uv = (1.0 - elev.max(0.0).sin()).clamp(0.0, 1.0);
+            let v_uv = if below {
+                (elev / -0.035).min(1.0)
+            } else {
+                1.0 - elev.sin()
+            };
             uvs.push([u_frac * 4.0, v_uv]);
-            colors.push(tint.extend(1.0).to_array());
         }
     }
 
@@ -213,7 +218,6 @@ fn build_sky_dome_mesh(radius: f32, rings: usize, sectors: usize, below: Vec3) -
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
     .with_inserted_indices(Indices::U32(indices))
 }
 
@@ -288,10 +292,39 @@ pub(crate) fn texture_average(name: &str, vfs: &dyn VfsProvider) -> Option<Vec3>
     average_opaque(&image.rgba8)
 }
 
-fn lowest_row_average(name: &str, vfs: &dyn VfsProvider) -> Option<Vec3> {
+/// Fades the lowest row of the sky picture into one colour, top to bottom.
+fn sky_into(name: &str, vfs: &dyn VfsProvider, end: Color) -> Option<Image> {
+    const ROWS: u32 = 16;
     let image = decode_texture_by_ext(name, &vfs.read_bytes(name).ok()?).ok()?;
-    let row = image.width as usize * 4;
-    average_opaque(image.rgba8.get(image.rgba8.len().checked_sub(row)?..)?)
+    let width = image.width;
+    let last = image
+        .rgba8
+        .get(image.rgba8.len().checked_sub(width as usize * 4)?..)?;
+    let end = end.to_srgba().to_u8_array();
+    let mut data = Vec::with_capacity((width * ROWS * 4) as usize);
+    for row in 0..ROWS {
+        let k = row as f32 / (ROWS - 1) as f32;
+        data.extend(last.iter().enumerate().map(|(i, &c)| {
+            let to = f32::from(if i % 4 == 3 { 255 } else { end[i % 4] });
+            (f32::from(c) + (to - f32::from(c)) * k).round() as u8
+        }));
+    }
+    let mut faded = Image::new(
+        bevy::render::render_resource::Extent3d {
+            width,
+            height: ROWS,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        data,
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    faded.sampler = ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+        address_mode_u: bevy::image::ImageAddressMode::Repeat,
+        ..bevy::image::ImageSamplerDescriptor::linear()
+    });
+    Some(faded)
 }
 
 pub(crate) fn ground_albedo(
@@ -794,36 +827,37 @@ pub(crate) fn spawn_sky_with_fog(
             .map(|(h, _)| h);
         // The original's sky ends at the horizon (0x100a9bb8), with black below. The ground fades
         // into the fog, so its colour hides the gap better.
-        let fog = below_color.to_linear();
-        let below = lowest_row_average(&msa.sky.sky_texture, vfs).map_or(Vec3::ONE, |sky| {
-            Vec3::new(fog.red, fog.green, fog.blue) / sky.max(Vec3::splat(0.004))
-        });
-        let sky_mesh = meshes.add(build_sky_dome_mesh(3400.0, 14, 40, below));
-        let sky_mat = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: sky_tex,
-            unlit: true,
-            fog_enabled: false,
-            cull_mode: None,
-            // Under Bevy Solari (deferred opaque pass), unlit opaque geometry is
-            // overwritten as zero-radiance black; routing the sky dome to the forward
-            // transparent pass preserves the crisp 1999 sky texture in ReSTIR RT mode.
-            alpha_mode: if cfg.hardware_raytracing {
-                AlphaMode::Blend
-            } else {
-                AlphaMode::Opaque
-            },
-            ..default()
-        });
-        let mut background = commands.spawn((
-            Mesh3d(sky_mesh),
-            MeshMaterial3d(sky_mat),
-            Transform::from_translation(center),
-            SkyFollowCamera { y_offset: -80.0 },
-            ChildOf(parent),
-        ));
-        if cfg.enhanced_lighting {
-            background.insert(bevy::light::NotShadowCaster);
+        let below = sky_into(&msa.sky.sky_texture, vfs, below_color).map(|i| images.add(i));
+        for (picture, under) in [(sky_tex, false), (below, true)] {
+            if under && picture.is_none() {
+                continue;
+            }
+            let sky_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: picture,
+                unlit: true,
+                fog_enabled: false,
+                cull_mode: None,
+                // Under Bevy Solari (deferred opaque pass), unlit opaque geometry is
+                // overwritten as zero-radiance black; routing the sky dome to the forward
+                // transparent pass preserves the crisp 1999 sky texture in ReSTIR RT mode.
+                alpha_mode: if cfg.hardware_raytracing {
+                    AlphaMode::Blend
+                } else {
+                    AlphaMode::Opaque
+                },
+                ..default()
+            });
+            let mut background = commands.spawn((
+                Mesh3d(meshes.add(build_sky_dome_mesh(3400.0, 14, 40, under))),
+                MeshMaterial3d(sky_mat),
+                Transform::from_translation(center),
+                SkyFollowCamera { y_offset: -80.0 },
+                ChildOf(parent),
+            ));
+            if cfg.enhanced_lighting {
+                background.insert(bevy::light::NotShadowCaster);
+            }
         }
     }
 

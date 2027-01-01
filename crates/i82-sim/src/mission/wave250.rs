@@ -199,3 +199,121 @@ fn every_bunker_can_be_targeted() {
         assert!(guns.len() >= count);
     }
 }
+
+fn bot_on_its_roof() -> (SimSession, usize) {
+    let mut sim = load(GameMode::KillFest);
+    sim.bots_enabled = true;
+    for _ in 0..40 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    let vi = (1..sim.vehicles.len())
+        .find(|&i| sim.vehicles[i].occupied && sim.vehicles[i].regen.is_none())
+        .expect("a bot");
+    sim.vehicles.truncate(vi + 1);
+    sim.vehicle_weapons.truncate(vi + 1);
+    sim.vehicle_specials.truncate(vi + 1);
+    let at = sim.vehicles[0].position + Vec3::X * 25.;
+    let ground = sim.world.sample_ground(at).height;
+    let car = &mut sim.vehicles[vi];
+    let top = car.spec.bbox_max.y;
+    car.reset_at(
+        at.with_y(ground + top),
+        Quat::from_rotation_z(std::f32::consts::PI),
+    );
+    (sim, vi)
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_bot_walks_back_to_its_car_once_that_stands_on_its_wheels() {
+    let (mut sim, vi) = bot_on_its_roof();
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(!sim.vehicles[vi].occupied);
+    for _ in 0..1000 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        if sim.vehicles[vi].occupied {
+            break;
+        }
+    }
+    assert!(sim.vehicles[vi].occupied && sim.vehicles[vi].up().y > 0.5);
+    assert!(sim.bots_on_foot.is_empty() && sim.remote_pedestrians.is_empty());
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_bot_climbs_out_of_an_overturned_car_and_counts_as_a_kill_on_foot() {
+    let (mut sim, vi) = bot_on_its_roof();
+    let (me, bot) = (sim.vehicles[0].id, sim.vehicles[vi].id);
+    // Nothing to drive: the player sits in the only other car.
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(!sim.vehicles[vi].occupied);
+    assert_eq!(sim.remote_pedestrians.len(), 1);
+    assert_eq!(sim.remote_pedestrians[0].peer_id, bot);
+    let mut shots = 0;
+    for _ in 0..320 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let fired = |e: &&SimEvent| matches!(e, SimEvent::WeaponFired { vehicle_id, .. } if *vehicle_id == bot);
+        shots += sim.events.iter().filter(fired).count();
+    }
+    assert!(shots > 0, "{shots} shots");
+    assert!(!sim.vehicles[vi].occupied && sim.vehicles[vi].regen.is_none());
+
+    let kills = |sim: &SimSession, id| {
+        let row = sim.mode_runtime.scores.iter().find(|r| r.vehicle_id == id);
+        row.map_or(0, |r| r.kills)
+    };
+    let before = kills(&sim, me);
+    sim.bots_on_foot[0].ped.health = 1.;
+    let at = sim.bots_on_foot[0].ped.position + Vec3::Y * 0.95;
+    let shot = sim.next_id;
+    sim.next_id += 1;
+    sim.projectiles.push(crate::weapons::Projectile::handgun(
+        shot,
+        me,
+        at - Vec3::X * 3.,
+        Vec3::X,
+    ));
+    for _ in 0..40 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert!(!sim.bots_on_foot.iter().any(|b| b.alive()));
+    assert_eq!(kills(&sim, me), before + 1);
+    for _ in 0..800 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert!(sim.vehicles[vi].occupied && sim.vehicles[vi].up().y > 0.5);
+    assert!(sim.bots_on_foot.is_empty() && sim.remote_pedestrians.is_empty());
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_bot_on_foot_takes_the_nearest_empty_car() {
+    let (mut sim, vi) = bot_on_its_roof();
+    let bot = sim.vehicles[vi].id;
+    let name = sim.vehicles[vi].driver_name.clone();
+    let mut spare = sim.vehicles[0].clone();
+    spare.id = 99;
+    spare.is_player = false;
+    spare.occupied = false;
+    let at = sim.vehicles[vi].position + Vec3::X * 12.;
+    spare.reset_at(
+        at.with_y(sim.world.sample_ground(at).height + 0.5),
+        Quat::IDENTITY,
+    );
+    sim.vehicles.push(spare);
+    sim.vehicle_weapons.push(sim.vehicle_weapons[0].clone());
+    sim.vehicle_specials.push(sim.vehicle_specials[0].clone());
+    for _ in 0..800 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        if sim.vehicles[vi].occupied && sim.vehicles[vi].up().y > 0.5 {
+            break;
+        }
+    }
+    let car = &sim.vehicles[vi];
+    assert!(car.occupied && car.id == bot && car.driver_name == name);
+    assert!(car.up().y > 0.5, "the bot drives the spare car");
+    assert!(sim.vehicles[vi + 1].id == 99 && !sim.vehicles[vi + 1].occupied);
+    assert!(sim.bots_on_foot.is_empty() && sim.remote_pedestrians.is_empty());
+}

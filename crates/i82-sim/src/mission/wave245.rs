@@ -65,7 +65,7 @@ fn wave245_an_attacker_on_foot_shoots_the_player() {
     sim.player_control = ControlMode::OnFoot;
     sim.pedestrian.position = Vec3::new(150., 0., 170.);
     let health = sim.pedestrian.health;
-    for _ in 0..180 {
+    for _ in 0..200 {
         sim.step(FIXED_DT, &PlayerCommand::default());
     }
     assert!(sim.pedestrian.health < health, "never hit");

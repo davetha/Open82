@@ -625,6 +625,15 @@ pub struct ShellCatalogRes {
 
 impl ShellCatalogRes {
     /// The car's name as the garage shows it; the file name for one it lacks.
+    /// A car built in the garage goes by its chassis.
+    pub fn car_name_or_chassis<'a>(&'a self, vdf: &'a str, chassis: Option<&str>) -> &'a str {
+        let built = chassis.and_then(|c| {
+            let mut cars = self.garage.vehicles.iter();
+            cars.find(|v| v.chassis.eq_ignore_ascii_case(c))
+        });
+        built.map_or_else(|| self.car_name(vdf), |v| v.name.as_str())
+    }
+
     pub fn car_name<'a>(&'a self, vdf: &'a str) -> &'a str {
         self.garage
             .vehicles

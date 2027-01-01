@@ -2205,8 +2205,31 @@ fn trace_weapon(
     })
 }
 
+/// How far along a shot of `length` it enters a person standing at `feet`. The original tests
+/// every triangle of the body (0x100eb2a6, 0x100eba20); an upright capsule stands in for them.
+pub(crate) fn body_entry(from: Vec3, axis: Vec3, length: f32, feet: Vec3) -> Option<f32> {
+    const RADIUS: f32 = 0.3;
+    const HEIGHT: f32 = 1.75;
+    let bones = HEIGHT - 2. * RADIUS;
+    let foot = feet + Vec3::Y * RADIUS - from;
+    // Closest points of the shot and the upright line through the body.
+    let flat = 1. - axis.y * axis.y;
+    let up = if flat > 1e-6 {
+        ((axis.y * foot.dot(axis) - foot.y) / flat).clamp(0., bones)
+    } else {
+        (-foot.y).clamp(0., bones)
+    };
+    let along = (foot + Vec3::Y * up).dot(axis).clamp(0., length);
+    let up = if flat > 1e-6 {
+        (axis.y * along - foot.y).clamp(0., bones)
+    } else {
+        up
+    };
+    crate::pedestrian::ray_sphere_entry(foot + Vec3::Y * up, axis, RADIUS)
+        .filter(|entry| *entry <= length)
+}
+
 // 0x100ec075..0x100ec085 keeps only a strictly earlier intersection.
-// The pedestrian sphere remains a proxy for retail actor geometry.
 pub(crate) fn beam_pedestrian(
     from: Vec3,
     to: Vec3,
@@ -2218,8 +2241,7 @@ pub(crate) fn beam_pedestrian(
     let mut nearest = length;
     let mut hit = None;
     for (peer, feet) in candidates {
-        let offset = feet + Vec3::Y * 0.95 - from;
-        if let Some(entry) = crate::pedestrian::ray_sphere_entry(offset, axis, 1.15)
+        if let Some(entry) = body_entry(from, axis, length, feet)
             && entry < nearest
         {
             nearest = entry;

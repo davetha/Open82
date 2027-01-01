@@ -279,6 +279,8 @@ fn wave70_rotated_gate_walkers() {
         rt.pedestrians.insert(
             id,
             PedestrianState {
+                // The gates in this test are timed for this pace.
+                jog_speed: 6.84,
                 position: start,
                 ..Default::default()
             },

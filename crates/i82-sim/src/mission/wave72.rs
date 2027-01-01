@@ -262,6 +262,8 @@ fn wave72_gate_held_then_reopened() {
             rt.pedestrians.insert(
                 id,
                 PedestrianState {
+                    // The gates in this test are timed for this pace.
+                    jog_speed: 6.84,
                     position: gate + right * 1.5 - uphill * (0.8 * sign),
                     ..Default::default()
                 },

@@ -393,40 +393,29 @@ pub fn ped_footstep_wav(surface_name: Option<&str>) -> &'static str {
     ped_footstep_wav_opt(surface_name, true).unwrap_or("pconwalk.wav")
 }
 
-/// Strict retail `SfcAudio.def` `PedWalk` mapping: `wav.zfs` ships 6 of 8 clips
-/// (`pmetwalk.wav` and `picewalk.wav` are absent). In stock play (`lost_features_audio == false`)
-/// Metal/Ice footsteps stay silent like retail 1999; in Lost Features mode they fall back to
-/// `pconwalk.wav` / `psnowalk.wav`.
+/// Footstep clip for a surface. The 1999 game ships these clips but never plays them,
+/// so they are heard only with Lost Features.
 pub fn ped_footstep_wav_opt(
     surface_name: Option<&str>,
     lost_features_audio: bool,
 ) -> Option<&'static str> {
-    let low = surface_name.unwrap_or("").to_ascii_lowercase();
-    if low.contains("metal") || low.contains("steel") || low.contains("grate") {
-        if lost_features_audio {
-            Some("pconwalk.wav")
-        } else {
-            None
-        }
-    } else if low.contains("ice") {
-        if lost_features_audio {
-            Some("psnowalk.wav")
-        } else {
-            None
-        }
-    } else if low.contains("sand") {
-        Some("psanwalk.wav")
-    } else if low.contains("dirt") || low.contains("grass") || low.contains("gravel") {
-        Some("pdirwalk.wav")
-    } else if low.contains("mud") {
-        Some("pmudwalk.wav")
-    } else if low.contains("water") {
-        Some("pwatwalk.wav")
-    } else if low.contains("snow") {
-        Some("psnowalk.wav")
-    } else {
-        Some("pconwalk.wav")
+    if !lost_features_audio {
+        return None;
     }
+    let low = surface_name.unwrap_or("").to_ascii_lowercase();
+    Some(if low.contains("ice") || low.contains("snow") {
+        "psnowalk.wav"
+    } else if low.contains("sand") {
+        "psanwalk.wav"
+    } else if low.contains("dirt") || low.contains("grass") || low.contains("gravel") {
+        "pdirwalk.wav"
+    } else if low.contains("mud") {
+        "pmudwalk.wav"
+    } else if low.contains("water") {
+        "pwatwalk.wav"
+    } else {
+        "pconwalk.wav"
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -888,13 +877,12 @@ pub struct TireLoopMix {
 pub fn resolve_tire_loop_mix<'a>(
     tire_audio: TireAudio,
     in_water: bool,
-    speed_3d: f32,
     muted: bool,
     sfx_volume: f32,
     mut surface_name_for: impl FnMut(u8) -> Option<&'a str>,
 ) -> TireLoopMix {
-    let speed = speed_3d.max(0.0);
-    let road_pitch = (0.72 + (speed / 38.0).clamp(0.0, 1.0) * 0.55).clamp(0.70, 1.35);
+    // 0x10065280..0x10065493 sets neither volume nor speed.
+    let road_pitch = 1.0;
     if muted {
         return TireLoopMix {
             skid_wav: None,
@@ -912,7 +900,7 @@ pub fn resolve_tire_loop_mix<'a>(
         }
     });
     let skid_vol = if skid_wav.is_some() {
-        (0.35 * sfx_volume).clamp(0.0, 1.0)
+        (RETAIL_DEFAULT_VOL * sfx_volume).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -924,7 +912,7 @@ pub fn resolve_tire_loop_mix<'a>(
         }
     });
     let road_vol = if road_wav.is_some() {
-        ((speed / 32.0).clamp(0.10, 1.0) * 0.24 * sfx_volume).clamp(0.0, 1.0)
+        (RETAIL_DEFAULT_VOL * sfx_volume).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -1415,6 +1403,32 @@ pub fn play_one_shot(
     now_secs: f32,
     min_interval: f32,
 ) {
+    play_one_shot_at(
+        commands,
+        bank,
+        vfs,
+        audio_assets,
+        wav,
+        vol_scale,
+        one_shot_speed(wav, now_secs),
+        now_secs,
+        min_interval,
+    );
+}
+
+/// `speed` 1 is the recording as it is.
+#[allow(clippy::too_many_arguments)]
+pub fn play_one_shot_at(
+    commands: &mut Commands,
+    bank: &mut I82AudioBank,
+    vfs: &dyn VfsProvider,
+    audio_assets: &mut Assets<AudioSource>,
+    wav: &str,
+    vol_scale: f32,
+    speed: f32,
+    now_secs: f32,
+    min_interval: f32,
+) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (
@@ -1424,6 +1438,7 @@ pub fn play_one_shot(
             audio_assets,
             wav,
             vol_scale,
+            speed,
             now_secs,
             min_interval,
         );
@@ -1439,6 +1454,7 @@ pub fn play_one_shot(
             let mut settings = PlaybackSettings::DESPAWN;
             settings.volume =
                 Volume::Linear((bank.sfx_volume * vol_scale * vol_mix).clamp(0.0, 1.0));
+            settings.speed = speed;
             commands.spawn((AudioPlayer::new(handle), settings));
         }
     }
@@ -1567,6 +1583,46 @@ pub fn retail_engine_pitch(rpm: f32) -> f32 {
 
 /// Retail DLL `0x101ef4bf` constant base engine volume (55 / 127).
 pub const RETAIL_ENGINE_BASE_VOL: f32 = 55.0 / 127.0;
+/// Every sound without a volume of its own (0x101f03b0).
+pub const RETAIL_DEFAULT_VOL: f32 = 80.0 / 127.0;
+
+/// Sounds the original plays 85 to 114 percent as fast, by chance (0x101f04cd, 0x101ef979,
+/// 0x101ed342). Engines, guns, horn, tyres and menu sounds keep their speed.
+pub fn one_shot_speed(wav: &str, now_secs: f32) -> f32 {
+    let wav = wav.trim().to_ascii_lowercase();
+    let varies = wav.ends_with("impa.wav")
+        || matches!(
+            wav.as_str(),
+            "rockhit.wav"
+                | "structo.wav"
+                | "wcarbcut.wav"
+                | "wmgr1.wav"
+                | "xplosion.wav"
+                | "cardeath.wav"
+                | "ricochet.wav"
+                | "pintocar.wav"
+                | "poutocar.wav"
+                | "regen.wav"
+                | "wkarhit.wav"
+                | "wgrdbnc.wav"
+        );
+    if varies { random_speed(now_secs) } else { 1.0 }
+}
+
+/// `rand() % 30 + 85` percent; the time is random enough.
+pub fn random_speed(now_secs: f32) -> f32 {
+    let mut n = now_secs.to_bits().wrapping_mul(0x9e37_79b9);
+    n ^= n >> 15;
+    (85 + n.wrapping_mul(0x85eb_ca6b) % 30) as f32 / 100.0
+}
+
+/// The speed of an event's sound. Breaking things name their own sound files.
+pub fn event_speed(event: &SimEvent, wav: &str, now_secs: f32) -> f32 {
+    match event {
+        SimEvent::PropBroken { .. } | SimEvent::Impact { .. } => random_speed(now_secs),
+        _ => one_shot_speed(wav, now_secs),
+    }
+}
 
 /// Shared descriptor for per-car positional looping audio voices (NA1/NA2/NA7).
 #[derive(Debug, Clone, PartialEq)]
@@ -1831,7 +1887,9 @@ pub fn play_sim_events_audio_for(
                 };
                 let vol_mix = bank.volume_scale(&wav);
                 let volume = (bank.sfx_volume * (vol_scale * gain * vol_mix)).clamp(0.0, 1.0);
-                let settings = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume));
+                let settings = PlaybackSettings::DESPAWN
+                    .with_volume(Volume::Linear(volume))
+                    .with_speed(event_speed(ev, &wav, now_secs));
                 // Match the browser's center deadband. This also leaves UI
                 // and other non-positional clips in their original channels.
                 if pan.abs() > 0.02
@@ -1847,7 +1905,9 @@ pub fn play_sim_events_audio_for(
                     commands.spawn((AudioPlayer::new(handle), settings));
                 }
             }
-            if let Some((aev, min_vo)) = announcer_event_for_sim_event(ev)
+            // mbrawl.slc and mpotat.slc hold these lines but never reach them.
+            if lost_audio
+                && let Some((aev, min_vo)) = announcer_event_for_sim_event(ev)
                 && bank.allow_one_shot("__cb_radio_vo__", now_secs, min_vo)
             {
                 let seed = (now_secs * 100.0) as u32;
@@ -2536,10 +2596,14 @@ mod tests {
         assert_eq!(component_damage_wav_opt(0, true), Some("eexodama.wav"));
         assert!(ped_footstep_wav_opt(Some("MetalGrating"), false).is_none());
         assert!(ped_footstep_wav_opt(Some("Ice"), false).is_none());
-        assert_eq!(
-            ped_footstep_wav_opt(Some("Concrete"), false),
-            Some("pconwalk.wav")
+        // `PedWalk` is in sfcaudio.def, but the original never asks for it.
+        assert!(ped_footstep_wav_opt(Some("Concrete"), false).is_none());
+        assert!(
+            (0..500)
+                .map(|i| random_speed(i as f32 * 0.37))
+                .all(|s| (0.85..1.15).contains(&s))
         );
+        assert_eq!(one_shot_speed("whmgun.wav", 3.7), 1.0);
 
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         let vfs = game_dir
@@ -2604,7 +2668,7 @@ mod tests {
         };
 
         // Both silent (e.g., on foot, null WHRF tile, or engine-on non-skidding).
-        let silent = resolve_tire_loop_mix(TireAudio::default(), false, 18.0, false, 0.65, lookup);
+        let silent = resolve_tire_loop_mix(TireAudio::default(), false, false, 0.65, lookup);
         assert_eq!(silent.skid_wav, None);
         assert_eq!(silent.skid_vol, 0.0);
         assert_eq!(silent.road_wav, None);
@@ -2617,13 +2681,12 @@ mod tests {
                 road_noise: None,
             },
             false,
-            12.0,
             false,
             0.65,
             lookup,
         );
         assert_eq!(skid_only.skid_wav, Some("ticeslid.wav"));
-        assert!((skid_only.skid_vol - 0.35 * 0.65).abs() < 1e-5);
+        assert!((skid_only.skid_vol - RETAIL_DEFAULT_VOL * 0.65).abs() < 1e-5);
         assert_eq!(skid_only.road_wav, None);
         assert_eq!(skid_only.road_vol, 0.0);
 
@@ -2634,7 +2697,6 @@ mod tests {
                 road_noise: Some(2),
             },
             false,
-            16.0,
             false,
             0.65,
             lookup,
@@ -2642,8 +2704,8 @@ mod tests {
         assert_eq!(road_only.skid_wav, None);
         assert_eq!(road_only.skid_vol, 0.0);
         assert_eq!(road_only.road_wav, Some("tdirroll.wav"));
-        assert!((road_only.road_vol - 0.5 * 0.24 * 0.65).abs() < 1e-5);
-        assert!(road_only.road_pitch > 0.90 && road_only.road_pitch < 1.05);
+        assert!((road_only.road_vol - RETAIL_DEFAULT_VOL * 0.65).abs() < 1e-5);
+        assert_eq!(road_only.road_pitch, 1.0);
 
         // Simultaneous Skid + RoadNoise (engine off coast >3 m/s while skidding over OL Concrete).
         let both = resolve_tire_loop_mix(
@@ -2652,7 +2714,6 @@ mod tests {
                 road_noise: Some(1),
             },
             false,
-            24.0,
             false,
             0.65,
             lookup,
@@ -2669,7 +2730,6 @@ mod tests {
                 road_noise: Some(1),
             },
             true,
-            10.0,
             false,
             0.65,
             lookup,
@@ -2684,7 +2744,6 @@ mod tests {
                 road_noise: Some(1),
             },
             false,
-            24.0,
             true,
             0.65,
             lookup,

@@ -307,6 +307,8 @@ fn wave75_gate_reversal() {
         rt.pedestrians.insert(
             id,
             PedestrianState {
+                // The gates in this test are timed for this pace.
+                jog_speed: 6.84,
                 position: start - uphill * (0.8 * sign),
                 ..Default::default()
             },

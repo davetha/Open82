@@ -48,7 +48,7 @@ pub enum PuffKind {
 }
 
 pub const KINDS: usize = 15;
-/// 0x1018d4f5: eight pictures, ten a second, side by side in one texture.
+/// 0x1018d49f: eight pictures, twelve a second, side by side in one texture.
 pub const CAR_FLAME_FRAMES: usize = 8;
 /// Mesh slot of the rocket ribbon, after one slot per puff kind.
 const RIBBON: usize = KINDS;
@@ -431,12 +431,19 @@ fn queue(commands: &mut Commands, kind: PuffKind, pos: Vec3, vel: Vec3) {
 impl ShotPuffs {
     pub(crate) fn add(&mut self, kind: PuffKind, pos: Vec3, vel: Vec3) {
         let burning = |k: PuffKind| matches!(k, PuffKind::Fire | PuffKind::Soot);
+        // 0x1018e4b6: a full pool gives up its oldest particle for the new one.
         let full =
             burning(kind) && self.puffs.iter().filter(|p| burning(p.kind)).count() >= MAX_FIRE;
-        if self.puffs.len() < MAX_PUFFS && !full {
-            let puff = Puff::new(kind, pos, vel, &mut self.rng);
-            self.puffs.push(puff);
+        let oldest = if full {
+            self.puffs.iter().position(|p| burning(p.kind))
+        } else {
+            (self.puffs.len() >= MAX_PUFFS).then_some(0)
+        };
+        if let Some(i) = oldest {
+            self.puffs.remove(i);
         }
+        let puff = Puff::new(kind, pos, vel, &mut self.rng);
+        self.puffs.push(puff);
     }
 
     /// One puff every `step` metres, however far the shot went since the last frame.
@@ -627,7 +634,7 @@ impl ShotPuffs {
             };
             let (u0, u1) = if p.kind == PuffKind::CarFlame {
                 let wide = 1.0 / CAR_FLAME_FRAMES as f32;
-                let frame = (p.age * 10.0) as usize % CAR_FLAME_FRAMES;
+                let frame = (p.age * 12.0) as usize % CAR_FLAME_FRAMES;
                 // Half a pixel in, or the next picture shines through.
                 let left = frame as f32 * wide;
                 (left + wide / 64.0, left + wide * 63.0 / 64.0)

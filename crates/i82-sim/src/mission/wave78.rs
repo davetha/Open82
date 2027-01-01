@@ -1039,6 +1039,8 @@ fn run_diversion(boundary: bool, phase: Option<[[[i32; 2]; 2]; 2]>, closures: Op
         rt.pedestrians.insert(
             id,
             PedestrianState {
+                // The gates in this test are timed for this pace.
+                jog_speed: 6.84,
                 position: lane - uphill * (sign * distance),
                 velocity: forward * (sign * speed),
                 ..Default::default()
@@ -7440,12 +7442,18 @@ fn wave119_first_contact() {
     for order in [targets, [targets[2], targets[1], targets[0]]] {
         let (point, id) = crate::weapons::beam_pedestrian(from, to, order.into_iter()).unwrap();
         assert_eq!(id, Some(7));
-        assert!((point.z - from.z - 2.85).abs() < 1e-5);
+        assert!((point.z - from.z - 3.7).abs() < 1e-4);
     }
-    assert!(
-        crate::weapons::beam_pedestrian(from, to, [(None, feet + Vec3::Z * 12.)].into_iter())
-            .is_none()
-    );
+    // Behind the glass, and half a metre to the side.
+    for miss in [Vec3::Z * 12., Vec3::new(0.5, 0., 4.)] {
+        let target = [(None, feet + miss)];
+        assert!(crate::weapons::beam_pedestrian(from, to, target.into_iter()).is_none());
+    }
+    // A shot can come from above.
+    let down = crate::weapons::body_entry(feet + Vec3::Y * 5., Vec3::NEG_Y, 9., feet).unwrap();
+    assert!((down - 3.25).abs() < 1e-4, "{down}");
+    let chest = feet + Vec3::Y * 0.95;
+    assert!(crate::weapons::body_entry(chest, Vec3::NEG_Y, 0., feet).is_some());
     println!(
         "DAMAGE w119 contact {:08x} {}",
         to.z.to_bits(),

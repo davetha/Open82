@@ -1318,6 +1318,17 @@ pub struct VehicleState {
     pub own_build: bool,
 }
 
+/// What a car has suffered, to carry over a lost connection.
+#[derive(Clone)]
+pub struct CarWounds {
+    car: String,
+    armor: f32,
+    internal: f32,
+    internal_damage: InternalDamage,
+    threats: ThreatFlags,
+    wheel_blown: [bool; 4],
+}
+
 pub(crate) const RETAIL_SEED: u32 = 0xacdc_3494; // 0x10274e50
 
 fn damage_seed() -> u32 {
@@ -1333,6 +1344,28 @@ fn unit_damage_scale() -> f32 {
 }
 
 impl VehicleState {
+    /// `None` for a wreck: its driver gets a new car anyway.
+    pub fn wounds(&self) -> Option<CarWounds> {
+        (!self.destroyed).then(|| CarWounds {
+            car: self.spec.vdf_file.clone(),
+            armor: self.armor,
+            internal: self.internal,
+            internal_damage: self.internal_damage,
+            threats: self.threats.clone(),
+            wheel_blown: self.wheel_blown,
+        })
+    }
+
+    pub fn suffer(&mut self, wounds: CarWounds) {
+        if wounds.car == self.spec.vdf_file {
+            self.armor = wounds.armor.min(self.armor);
+            self.internal = wounds.internal.min(self.internal);
+            self.internal_damage = wounds.internal_damage;
+            self.threats = wounds.threats;
+            self.wheel_blown = wounds.wheel_blown;
+        }
+    }
+
     pub(crate) fn hull_center(&self) -> Vec3 {
         self.position + self.rotation * self.spec.bbox_center
     }
@@ -3196,7 +3229,8 @@ fn integrate_vehicle(
     } else if v.occupied {
         input.brake.clamp(0.0, 1.0)
     } else {
-        0.5
+        // 0x1006244f: an empty car stands on a full brake.
+        1.0
     };
 
     // 0x100ff7bf..0x100ff862: both directions use the same 4 m/s

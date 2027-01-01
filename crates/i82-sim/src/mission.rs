@@ -844,7 +844,7 @@ impl MissionRuntime {
 
     // 0x100111c0..0x10011240. CAR +0xb0 (0x1022d560) reads the
     // linear velocity through 0x10080710 -> 0x10101b50, including Y.
-    fn flipped(v: &VehicleState) -> bool {
+    pub(crate) fn flipped(v: &VehicleState) -> bool {
         v.up().y <= 0. && v.velocity.length_squared() <= 1.
     }
 
@@ -858,7 +858,7 @@ impl MissionRuntime {
         v.is_active() && Self::script_drivable(v) && v.has_forward_drive()
     }
 
-    fn usable(v: &VehicleState) -> bool {
+    pub(crate) fn usable(v: &VehicleState) -> bool {
         Self::drivable(v)
             && !v.occupied
             && v.carjack_allowed

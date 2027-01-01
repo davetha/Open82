@@ -1151,18 +1151,22 @@ fn shell_button_system(
             continue;
         }
         // Solo games used to start inside the room: mission scripts then never ran.
+        let alone = matches!(action, ShellAction::ResumeOrQuickDrive)
+            && !shell.has_launched_game
+            && shell.match_result.is_none();
         if net.ws_connected
-            && matches!(
-                action,
-                ShellAction::NewTrip
-                    | ShellAction::LaunchTrip(_)
-                    | ShellAction::TripLoadFromSlot(_)
-                    | ShellAction::LaunchTraining(_)
-                    | ShellAction::LaunchInstantPreset(_)
-                    | ShellAction::LaunchInstantAction
-                    | ShellAction::LostLaunchVehicle(_)
-                    | ShellAction::LostLaunchOrphanVault
-            )
+            && (alone
+                || matches!(
+                    action,
+                    ShellAction::NewTrip
+                        | ShellAction::LaunchTrip(_)
+                        | ShellAction::TripLoadFromSlot(_)
+                        | ShellAction::LaunchTraining(_)
+                        | ShellAction::LaunchInstantPreset(_)
+                        | ShellAction::LaunchInstantAction
+                        | ShellAction::LostLaunchVehicle(_)
+                        | ShellAction::LostLaunchOrphanVault
+                ))
         {
             leave_multiplayer(&mut net, active_sim.as_deref_mut());
         }
@@ -1666,7 +1670,12 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::MpLaunchMatch => {
-                net.send_ws_json(serde_json::json!({ "type": "launch_match" }).to_string());
+                // A new choice starts the match by itself.
+                if let Some((arena, mode)) = net.next_match.take() {
+                    net.send_match(&arena, &mode);
+                } else {
+                    net.send_ws_json(serde_json::json!({ "type": "launch_match" }).to_string());
+                }
             }
             ShellAction::MpCycleChatChannel => {
                 cycle_mp_chat_channel(shell, &net);
@@ -1689,49 +1698,27 @@ fn shell_button_system(
                 }
             }
             ShellAction::MpHostCycleArena(d) => {
-                if net.is_host() {
-                    let arenas = shell.available_arenas(&catalog);
-                    let cur_idx = arenas
-                        .iter()
-                        .position(|(id, _)| id.eq_ignore_ascii_case(&net.current_arena))
-                        .unwrap_or(0);
-                    let next_idx =
-                        (cur_idx as i32 + d).rem_euclid(arenas.len().max(1) as i32) as usize;
-                    if let Some((next_arena, _)) = arenas.get(next_idx) {
-                        net.send_ws_json(
-                            serde_json::json!({
-                                "type": "set_match",
-                                "arena": next_arena,
-                                "mode": net.current_mode,
-                                "ai_bots": net.room_ai_bots,
-                                "ai_difficulty": net.room_ai_difficulty,
-                                "sync_launch": net.sync_launch,
-                            })
-                            .to_string(),
-                        );
-                    }
+                let (arena, mode) = net.chosen_match();
+                let arenas = shell.available_arenas(&catalog);
+                let now = arenas
+                    .iter()
+                    .position(|(id, _)| id.eq_ignore_ascii_case(&arena))
+                    .unwrap_or(0);
+                let next = (now as i32 + d).rem_euclid(arenas.len().max(1) as i32) as usize;
+                if let Some((next, _)) = arenas.get(next) {
+                    net.choose_match(next.clone(), mode);
+                    shell.dirty = true;
                 }
             }
             ShellAction::MpHostCycleMode(d) => {
-                if net.is_host() {
-                    let cur = ONLINE_GAME_MODES
-                        .iter()
-                        .position(|m| m.slug().eq_ignore_ascii_case(&net.current_mode))
-                        .unwrap_or(0);
-                    let next = (cur as i32 + d).rem_euclid(ONLINE_GAME_MODES.len() as i32) as usize;
-                    let next_mode = ONLINE_GAME_MODES[next].slug();
-                    net.send_ws_json(
-                        serde_json::json!({
-                            "type": "set_match",
-                            "arena": net.current_arena,
-                            "mode": next_mode,
-                            "ai_bots": net.room_ai_bots,
-                            "ai_difficulty": net.room_ai_difficulty,
-                            "sync_launch": net.sync_launch,
-                        })
-                        .to_string(),
-                    );
-                }
+                let (arena, mode) = net.chosen_match();
+                let now = ONLINE_GAME_MODES
+                    .iter()
+                    .position(|m| m.slug().eq_ignore_ascii_case(&mode))
+                    .unwrap_or(0);
+                let next = (now as i32 + d).rem_euclid(ONLINE_GAME_MODES.len() as i32) as usize;
+                net.choose_match(arena, ONLINE_GAME_MODES[next].slug().to_string());
+                shell.dirty = true;
             }
             ShellAction::MpStartLocalServer => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2363,6 +2350,14 @@ fn shell_button_system(
                         shell.dirty = true;
                         continue;
                     }
+                }
+                // The match takes the car when it starts; driving now would leave the others waiting.
+                if net.ws_connected && !shell.has_launched_game {
+                    shell.screen = ShellScreen::Multiplayer;
+                    shell.status_message =
+                        Some("Your car is ready. The match starts from this room.".to_string());
+                    shell.dirty = true;
+                    continue;
                 }
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
                 if shell.has_launched_game
@@ -3200,6 +3195,11 @@ fn shell_net_and_art_poll_system(
                 vfs.provider.as_ref(),
             );
         }
+        if let Some(wounds) = net.wounds.take()
+            && let Some(i) = sim.session.player_vehicle_index()
+        {
+            sim.session.vehicles[i].suffer(wounds);
+        }
         for prop_id in net.pending_broken_props.drain(..) {
             sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
         }
@@ -3520,7 +3520,15 @@ fn handle_ws_packet(
                 .unwrap_or_default();
 
             net.local_peer_id = Some(pid);
-            net.rejoin = None;
+            // A line that drops must not be a free repair.
+            net.wounds = net
+                .rejoin
+                .take()
+                .and(active_sim.as_deref())
+                .and_then(|sim| {
+                    let i = sim.session.player_vehicle_index()?;
+                    sim.session.vehicles[i].wounds()
+                });
             net.host_peer_id = Some(hpid);
             net.current_room_id = Some(room);
             net.current_room_name = room_name.clone();
@@ -3786,6 +3794,7 @@ fn handle_ws_packet(
             }
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
+            net.next_match = None;
             if ty == "match_launched" {
                 net.local_ready = false;
                 for p in &mut net.peers {
@@ -4227,6 +4236,17 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
                 row.last_lap_secs = lap as f32;
             }
         }
+        // A late joiner has not seen the others' whole time.
+        if let (Some(vid), Some(time)) = (
+            s.get("vid").and_then(|x| x.as_u64()),
+            s.get("time_in_game").and_then(|x| x.as_f64()),
+        ) {
+            let id = session.from_wire_vid(vid as u32);
+            let rows = &mut session.mode_runtime.scores;
+            if let Some(row) = rows.iter_mut().find(|r| r.vehicle_id == id) {
+                row.time_in_game = time as f32;
+            }
+        }
         let get = |key| s.get(key).and_then(|x| x.as_i64());
         if let (Some(vid), Some(kills), Some(saves)) = (
             s.get("vid").and_then(|x| x.as_u64()),
@@ -4270,6 +4290,11 @@ fn parse_lobby_peer(p: &serde_json::Value) -> LobbyPeerInfo {
             .and_then(|s| s.as_str())
             .unwrap_or("litstock.vdf")
             .to_string(),
+        chassis: p
+            .get("custom_vdf")
+            .and_then(|s| s.as_str())
+            .and_then(|text| i82_formats::ascii::parse_vdf(text).ok())
+            .map(|car| car.chassis),
         ready: p.get("ready").and_then(|b| b.as_bool()).unwrap_or(false),
         ping_ms: p.get("ping_ms").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
     }

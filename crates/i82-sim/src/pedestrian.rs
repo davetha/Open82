@@ -184,7 +184,9 @@ impl Default for PedestrianState {
             thrown_by: None,
             script_controlled: false,
             walk_speed: 1.7,
-            jog_speed: 4.62,
+            // The body's own clip sets the pace (0x10092605): 4.32 m/s, played at 1.25
+            // (0x1009946b). `Jog_speed` and the other two in the .stf files go unread.
+            jog_speed: 5.4,
             run_speed: 6.84,
             jump_height: 2.0,
             fall_origin: None,
@@ -226,6 +228,8 @@ const STEP_HEIGHT: f32 = 0.35;
 /// 0x10096d36: closer to the ground than this is still standing on it.
 const DROP_HEIGHT: f32 = 0.5;
 const MIN_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// Clip 7 at its own pace (0x1009952e).
+const BACK_SPEED: f32 = 1.03;
 // 0x100994c6/0x100994fa → Taurus Handle clips 4/5. 0x10092562
 // uses the penultimate key and key zero, not the clip end pose.
 pub const ROLL_DURATION: f32 = 1.533_333;
@@ -376,7 +380,6 @@ impl PedestrianState {
             PedestrianInput {
                 turn_yaw: turn.clamp(-4., 4.),
                 move_forward: 1.,
-                sprint: true,
                 ..Default::default()
             },
             world,
@@ -1068,7 +1071,6 @@ impl PedestrianState {
                 } else {
                     (delta.length() - 1.5).clamp(0., 1.)
                 },
-                sprint: true,
                 ..Default::default()
             },
             world,
@@ -1124,7 +1126,9 @@ impl PedestrianState {
                 .with_y(self.velocity.y);
         } else {
             let direction = (fwd * input.move_forward + right * input.strafe).clamp_length_max(1.0);
-            let speed = if input.walk || input.move_forward < 0.0 {
+            let speed = if input.move_forward < 0.0 {
+                BACK_SPEED
+            } else if input.walk {
                 self.walk_speed
             } else if input.sprint {
                 self.run_speed
@@ -2160,11 +2164,8 @@ mod tests {
     fn gait_speeds_are_bounded_and_turns_and_rolls_are_camera_relative() {
         let world = flat_world();
         let mut ped = standing();
-        for (walk, sprint, speed) in [
-            (true, false, 1.7),
-            (false, false, 4.62),
-            (false, true, 6.84),
-        ] {
+        for (walk, sprint, speed) in [(true, false, 1.7), (false, false, 5.4), (false, true, 6.84)]
+        {
             let input = PedestrianInput {
                 move_forward: 1.0,
                 strafe: 1.0,

@@ -1152,7 +1152,11 @@ pub fn rebuild_shell_ui_system(
         }
         _ => {
             let bay_top = if shell.has_launched_game { 54.0 } else { 18.0 };
-            let bay_bottom = if shell.loading_error.is_some() || shell.status_message.is_some() {
+            // In a room the notes come and go all the time, so their place stays free.
+            let bay_bottom = if shell.loading_error.is_some()
+                || shell.status_message.is_some()
+                || (shell.screen == ShellScreen::Multiplayer && net.current_room_id.is_some())
+            {
                 142.0
             } else {
                 112.0
@@ -1884,11 +1888,12 @@ fn render_trip_screen(
                 margin: UiRect::bottom(Val::Px(6.0)),
                 border: UiRect::all(Val::Px(1.0)),
                 display: Display::Grid,
-                grid_template_columns: vec![
-                    GridTrack::flex(1.0),
-                    GridTrack::flex(1.0),
-                    GridTrack::flex(1.0),
-                ],
+                // As many columns as fit: three, or one on an upright phone.
+                grid_template_columns: vec![RepeatedGridTrack::minmax(
+                    GridTrackRepetition::AutoFit,
+                    MinTrackSizingFunction::Px(190.0),
+                    MaxTrackSizingFunction::Fraction(1.0),
+                )],
                 row_gap: Val::Px(4.0),
                 column_gap: Val::Px(6.0),
                 ..default()
@@ -2721,14 +2726,20 @@ fn render_multiplayer_screen(
                 },
             ))
             .id();
+        let (arena, mode) = net.chosen_match();
         commands.spawn((
             ChildOf(left),
             Text::new(format!(
-                "ROOM: {} | {} ({}){}",
+                "ROOM: {} | {} ({}){}{}",
                 net.current_room_name,
-                level_title(&net.current_arena),
-                mode_name(&net.current_mode),
-                if net.sync_launch { " [SYNC]" } else { "" }
+                level_title(&arena),
+                mode_name(&mode),
+                if net.sync_launch { " [SYNC]" } else { "" },
+                if net.next_match.is_some() {
+                    " [NEXT]"
+                } else {
+                    ""
+                }
             )),
             TextFont {
                 font_size: FontSize::Px(12.5),
@@ -2879,7 +2890,7 @@ fn render_multiplayer_screen(
                 Text::new(format!(
                     "{role}{} | {} | T{} | {}{}",
                     peer.name,
-                    catalog.car_name(&peer.vehicle),
+                    catalog.car_name_or_chassis(&peer.vehicle, peer.chassis.as_deref()),
                     peer.team,
                     if peer.ready { "READY" } else { "WAIT" },
                     // Others report theirs only once they drive.
@@ -5570,7 +5581,7 @@ fn render_options_screen(
                 let val = if waiting {
                     "PRESS KEY...".to_string()
                 } else {
-                    format!("{:?}", get_keybind(&shell.keybindings, id))
+                    crate::key_label(get_keybind(&shell.keybindings, id))
                 };
                 spawn_push_btn(
                     commands,
@@ -5586,7 +5597,9 @@ fn render_options_screen(
                     ChildOf(body),
                     Node {
                         flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
                         column_gap: Val::Px(6.0),
+                        row_gap: Val::Px(4.0),
                         margin: UiRect::top(Val::Auto),
                         ..default()
                     },

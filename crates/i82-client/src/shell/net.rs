@@ -39,6 +39,8 @@ pub struct LobbyPeerInfo {
     pub name: String,
     pub team: i32,
     pub vehicle: String,
+    /// Chassis file of a car built in the garage, whose own file name says nothing.
+    pub chassis: Option<String>,
     pub ready: bool,
     pub ping_ms: u32,
 }
@@ -81,6 +83,10 @@ pub struct ShellNetClient {
     /// Proves to the server that we are the player it just lost.
     pub resume_token: Option<String>,
     pub rejoin: Option<Rejoin>,
+    /// Arena and mode the host has picked but not launched.
+    pub next_match: Option<(String, String)>,
+    /// Our car as the lost connection left it, for the reloaded match.
+    pub wounds: Option<i82_sim::vehicle::CarWounds>,
     pub ws_connected: bool,
     pub rooms: Vec<RoomSummaryDto>,
     pub rooms_loading: bool,
@@ -143,6 +149,8 @@ impl ShellNetClient {
             joined_with: None,
             resume_token: None,
             rejoin: None,
+            next_match: None,
+            wounds: None,
             ws_connected: false,
             rooms: Vec::new(),
             rooms_loading: false,
@@ -413,6 +421,7 @@ impl ShellNetClient {
         self.joined_with = None;
         self.resume_token = None;
         self.rejoin = None;
+        self.next_match = None;
         self.ws_connected = false;
         self.last_sent_custom_vdf = None;
         self.last_sent_vdf_peer_count = 0;
@@ -428,6 +437,37 @@ impl ShellNetClient {
         self.room_ai_difficulty = 1;
         self.last_rtt_ms = 0;
         self.local_ready = false;
+    }
+
+    pub fn chosen_match(&self) -> (String, String) {
+        self.next_match
+            .clone()
+            .unwrap_or_else(|| (self.current_arena.clone(), self.current_mode.clone()))
+    }
+
+    /// In a room that starts together the others see the choice at once. Any other room would
+    /// drive off, so there it waits for "Launch Match".
+    pub fn choose_match(&mut self, arena: String, mode: String) {
+        if !self.is_host() {
+        } else if self.sync_launch {
+            self.send_match(&arena, &mode);
+        } else {
+            self.next_match = Some((arena, mode));
+        }
+    }
+
+    pub fn send_match(&self, arena: &str, mode: &str) {
+        self.send_ws_json(
+            serde_json::json!({
+                "type": "set_match",
+                "arena": arena,
+                "mode": mode,
+                "ai_bots": self.room_ai_bots,
+                "ai_difficulty": self.room_ai_difficulty,
+                "sync_launch": self.sync_launch,
+            })
+            .to_string(),
+        );
     }
 
     pub fn send_ws_json(&self, text: String) {

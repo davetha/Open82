@@ -358,6 +358,8 @@ fn wave77_staggered_doors() {
         rt.pedestrians.insert(
             id,
             PedestrianState {
+                // The gates in this test are timed for this pace.
+                jog_speed: 6.84,
                 position: lane - uphill * (sign * (2.5 + lag - 0.04 * (j / 4) as f32)),
                 velocity: forward * (sign * 6.84),
                 ..Default::default()

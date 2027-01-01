@@ -225,6 +225,8 @@ fn wave73_contested_gate() {
         rt.pedestrians.insert(
             id,
             PedestrianState {
+                // The gates in this test are timed for this pace.
+                jog_speed: 6.84,
                 position: from - uphill * (0.8 * sign),
                 ..Default::default()
             },

@@ -505,6 +505,8 @@ fn wave69_distant_narrow_gap_and_closing_gate() {
             is_open_state: true,
         });
         let mut ped = PedestrianState {
+            // The gate is timed for this pace.
+            jog_speed: 6.84,
             position: if close { start } else { start - Vec3::Z * 6. },
             ..Default::default()
         };

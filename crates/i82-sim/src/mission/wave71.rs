@@ -544,6 +544,8 @@ fn gate_crossings() -> (usize, [usize; 6], [usize; 6], usize) {
         rt.pedestrians.insert(
             id,
             PedestrianState {
+                // The gates in this test are timed for this pace.
+                jog_speed: 6.84,
                 position: start,
                 ..Default::default()
             },
