@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=269";
+import init, * as wasm from "./pkg/i82_client.js?v=270";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -464,7 +464,8 @@ function playOneShotWav(wav, volume = 0.75, pan = 0, rate = 1) {
   }
   if (webAudio.activeVoices.size >= 24) return;
   const kc = webAudio.activeByKey.get(key) || 0;
-  if (kc >= 3) return;
+  // As in the original: at most two copies of one sound (0x101eefae).
+  if (kc >= 2) return;
   const rawVol = Number(volume);
   const effVol = Math.max(0, Math.min(1, Number.isFinite(rawVol) ? rawVol : 0.75));
   if (effVol <= 0.004) return;
@@ -1441,7 +1442,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=269", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=270", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
