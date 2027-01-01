@@ -172,6 +172,7 @@ pub struct ShellChatBarRoot;
 pub enum PickedFor {
     SaveVdf { filename: String, text: String },
     LoadVdf,
+    Paint,
     GameFolder,
     CustomMap,
 }
@@ -187,6 +188,7 @@ pub enum ShellAction {
     LaunchTrip(&'static str),
     TripSaveToSlot(usize),
     TripLoadFromSlot(usize),
+    TripDeleteSlot(usize),
     ExportSave,
     ImportSave,
     LaunchTraining(&'static str),
@@ -275,6 +277,7 @@ pub enum ShellAction {
     ChassisPage(i32),
     ChassisSelectVehicle(String),
     RepaintSelect(String),
+    RepaintImport,
     LostToggleMaster,
     LostToggleThoughts,
     LostLaunchVehicle(&'static str),
@@ -1271,6 +1274,7 @@ pub fn rebuild_shell_ui_system(
                         vfs.provider.as_ref(),
                         &mut images,
                         false,
+                        &chrome,
                     );
                 }
                 ShellScreen::LostFeatures => {
@@ -2015,6 +2019,14 @@ fn render_trip_screen(
                 "LOAD",
                 ShellAction::TripLoadFromSlot(idx),
                 C_MINT,
+                chrome,
+            );
+            spawn_small_btn(
+                commands,
+                btns,
+                "DEL",
+                ShellAction::TripDeleteSlot(idx),
+                C_AMBER,
                 chrome,
             );
         }
@@ -4925,6 +4937,7 @@ fn render_repaint_screen(
     vfs: &dyn i82_vfs::VfsProvider,
     images: &mut Assets<Image>,
     upright: bool,
+    chrome: &ShellChromeSprites,
 ) {
     let car = shell.current_vehicle(catalog);
     let active_paint = shell
@@ -4943,6 +4956,13 @@ fn render_repaint_screen(
                 .iter()
                 .map(|p| (p.as_str(), "PAINT FOLDER")),
         )
+        .chain(
+            catalog
+                .own_paints
+                .iter()
+                .filter(|p| p.get(..3) == car.vdf.get(..3) && !car.custom_paints.contains(p))
+                .map(|p| (p.as_str(), "PAINT FOLDER")),
+        )
         .filter(|(paint, _)| {
             art.ensure(paint, vfs, images);
             art.pixels(paint)
@@ -4953,39 +4973,49 @@ fn render_repaint_screen(
         .iter()
         .position(|(paint, _)| *paint == active_paint)
         .map_or(active_paint.to_string(), |i| paint_label(i, entries[i]));
-    commands.spawn((
-        ChildOf(parent),
-        BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
-        BorderColor::all(C_CRT_BORDER),
-        Node {
-            width: Val::Percent(100.0),
-            padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-            border: UiRect::all(Val::Px(1.0)),
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        },
-        children![
-            (
-                Text::new(format!("{}  -  {} paints", car.name, entries.len())),
-                TextFont {
-                    font_size: FontSize::Px(12.0),
-                    ..default()
-                },
-                TextColor(C_AMBER),
-            ),
-            (
-                Text::new(format!("Active: {active}")),
-                TextFont {
-                    font_size: FontSize::Px(11.5),
-                    ..default()
-                },
-                TextColor(C_RETAIL_GREEN),
-            ),
-        ],
-    ));
+    let bar = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(Color::srgba(0.04, 0.075, 0.11, 0.92)),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                flex_wrap: FlexWrap::Wrap,
+                ..default()
+            },
+            children![
+                (
+                    Text::new(format!("{}  -  {} paints", car.name, entries.len())),
+                    TextFont {
+                        font_size: FontSize::Px(12.0),
+                        ..default()
+                    },
+                    TextColor(C_AMBER),
+                ),
+                (
+                    Text::new(format!("Active: {active}")),
+                    TextFont {
+                        font_size: FontSize::Px(11.5),
+                        ..default()
+                    },
+                    TextColor(C_RETAIL_GREEN),
+                ),
+            ],
+        ))
+        .id();
+    spawn_small_btn(
+        commands,
+        bar,
+        "IMPORT PAINT JOB",
+        ShellAction::RepaintImport,
+        C_MINT,
+        chrome,
+    );
     let grid = commands
         .spawn((
             ChildOf(parent),
@@ -6252,6 +6282,7 @@ fn render_mobile_shell(
                 vfs,
                 images,
                 vp.portrait,
+                chrome,
             );
         }
         ShellScreen::LostFeatures => {

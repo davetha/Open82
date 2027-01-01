@@ -637,9 +637,22 @@ pub struct ShellCatalogRes {
     pub arenas: Vec<ArenaInfo>,
     pub lost_audio_clips: Vec<String>,
     pub loaded: bool,
+    /// Paints brought in since the lists above were made.
+    pub own_paints: Vec<String>,
 }
 
 impl ShellCatalogRes {
+    /// Whether this is a picture from the paint folder, which other players may not have.
+    pub fn is_own_paint(&self, name: &str) -> bool {
+        let same = |p: &String| p.eq_ignore_ascii_case(name);
+        self.own_paints.iter().any(same)
+            || self
+                .garage
+                .vehicles
+                .iter()
+                .any(|v| v.custom_paints.iter().any(same))
+    }
+
     /// The car's name as the garage shows it; the file name for one it lacks.
     /// A car built in the garage goes by its chassis.
     pub fn car_name_or_chassis<'a>(&'a self, vdf: &'a str, chassis: Option<&str>) -> &'a str {
@@ -749,6 +762,8 @@ pub struct ShellState {
     pub trip_confirm: Option<(TripSlotUse, usize)>,
     /// The next press may throw away unsaved garage changes.
     pub discard_confirm: bool,
+    /// The saved trip that goes when DELETE is pressed again.
+    pub delete_confirm: Option<usize>,
     /// The bay square a mounted part is being dragged from.
     pub dragged_from: Option<crate::shell::drag::BayCell>,
     /// The garage shows the maker's text for the selected part.
@@ -886,6 +901,7 @@ impl ShellState {
             saved_custom_vdf: None,
             trip_confirm: None,
             discard_confirm: false,
+            delete_confirm: None,
             dragged_from: None,
             part_info: false,
             completed_missions: Vec::new(),

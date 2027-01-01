@@ -13675,6 +13675,17 @@ mod wasm_entry {
         *slot.lock().unwrap() = Some((filename.to_string(), content.to_string()));
     }
 
+    static IMPORTED_PAINT: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+
+    #[wasm_bindgen]
+    pub fn import_shell_paint(filename: &str, bytes: &[u8]) {
+        *IMPORTED_PAINT.lock().unwrap() = Some((filename.to_string(), bytes.to_vec()));
+    }
+
+    pub(crate) fn take_imported_paint() -> Option<(String, Vec<u8>)> {
+        IMPORTED_PAINT.lock().unwrap().take()
+    }
+
     pub(crate) fn take_imported_vdf() -> Option<(String, String)> {
         WASM_IMPORTED_VDF
             .get()
@@ -14028,6 +14039,8 @@ mod wasm_entry {
             || key.ends_with(".ogg")
             || super::is_synthetic_runtime_vdf(&key)
             || super::is_unshipped_retail_asset(&key)
+            // Comes from the room, not from the game files.
+            || crate::shell::paint::is_shared_name(&key)
             || !loader.requested.insert(key.clone())
         {
             return;
@@ -17172,6 +17185,11 @@ pub(crate) fn wasm_request_host_action(action: &str) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_take_imported_vdf() -> Option<(String, String)> {
     wasm_entry::take_imported_vdf()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wasm_take_imported_paint() -> Option<(String, Vec<u8>)> {
+    wasm_entry::take_imported_paint()
 }
 
 #[cfg(target_arch = "wasm32")]

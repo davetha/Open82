@@ -2,6 +2,7 @@ pub mod art;
 pub mod drag;
 pub mod garage;
 pub mod net;
+pub mod paint;
 pub mod save;
 pub mod state;
 pub mod trip;
@@ -200,6 +201,10 @@ fn setup_shell_system(
         net.fetch_remote_catalog();
     }
 
+    #[cfg(target_arch = "wasm32")]
+    {
+        catalog.own_paints = paint::restore(&vfs.overlay);
+    }
     art.preload_core(vfs.provider.as_ref(), &mut images);
     let bg_img = art
         .ensure("smannbg.rim", vfs.provider.as_ref(), &mut images)
@@ -906,6 +911,54 @@ fn store_keybindings(shell: &ShellState) -> Option<String> {
     saved.save(shell.game_dir.as_ref()).err()
 }
 
+/// Puts a picked picture on the car in the garage and keeps it for later.
+fn import_paint(
+    shell: &mut ShellState,
+    catalog: &mut ShellCatalogRes,
+    net: &mut ShellNetClient,
+    vfs: &ActiveVfs,
+    art: &mut ShellArtCache,
+    file: &str,
+    bytes: &[u8],
+) {
+    let car = shell.current_vehicle(catalog).vdf;
+    shell.status_message = Some(
+        match paint::import(file, bytes, car.get(..3).unwrap_or("car")) {
+            Ok((name, tga)) => {
+                let kept = paint::keep(&name, &tga, shell.game_dir.as_ref());
+                vfs.overlay.insert(name.clone(), tga);
+                net.paints.forget(&name);
+                art.forget(&name);
+                if !catalog.is_own_paint(&name) {
+                    catalog.own_paints.push(name.clone());
+                }
+                shell.garage.paint = Some(name.clone());
+                shell.garage.dirty_custom_vdf = true;
+                match kept {
+                    Ok(()) => format!("Applied paint: {name}"),
+                    Err(e) => format!("Applied paint: {name}. It is gone at the next start: {e}"),
+                }
+            }
+            Err(why) => why,
+        },
+    );
+    shell.dirty = true;
+}
+
+/// The name under which the other players get this car's paint, sending the picture if needed.
+fn paint_for_others(
+    net: &mut ShellNetClient,
+    catalog: &ShellCatalogRes,
+    vfs: &dyn i82_vfs::VfsProvider,
+    paint: &str,
+) -> Option<String> {
+    let shared = net.paints.shared_name(paint, catalog, vfs)?;
+    if let (Some(url), Some(token)) = (net.room_files_url(), net.resume_token.clone()) {
+        net.paints.send(paint, &shared, &url, &token, vfs);
+    }
+    Some(shared)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn queue_arena_launch(
     shell: &mut ShellState,
@@ -1013,6 +1066,7 @@ fn shell_button_system(
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut active_sim: Option<ResMut<ActiveSim>>,
     vfs: Res<ActiveVfs>,
+    #[cfg(not(target_arch = "wasm32"))] mut art: ResMut<ShellArtCache>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let now_secs = time.elapsed_secs();
@@ -1148,6 +1202,7 @@ fn shell_button_system(
             continue;
         }
         let discard_ok = std::mem::take(&mut shell.discard_confirm);
+        let delete_ok = shell.delete_confirm.take();
         if matches!(
             action,
             ShellAction::GarageCycleVariant(_)
@@ -1324,6 +1379,19 @@ fn shell_button_system(
                     ));
                     shell.dirty = true;
                 }
+            }
+            ShellAction::TripDeleteSlot(idx) => {
+                if delete_ok == Some(idx) {
+                    if let Some(slot) = shell.trip_save_slots.get_mut(idx) {
+                        *slot = None;
+                    }
+                    shell.status_message = Some(format!("Slot {} deleted.", idx + 1));
+                } else {
+                    shell.delete_confirm = Some(idx);
+                    shell.status_message =
+                        Some(format!("Press DEL again to delete Slot {}.", idx + 1));
+                }
+                shell.dirty = true;
             }
             ShellAction::TripLoadFromSlot(idx) => {
                 if let Some(Some(slot)) = shell.trip_save_slots.get(idx).cloned() {
@@ -2540,6 +2608,30 @@ fn shell_button_system(
                 shell.status_message = Some(format!("Applied paint: {paint}"));
                 shell.dirty = true;
             }
+            ShellAction::RepaintImport => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let dialog = rfd::FileDialog::new()
+                        .set_title("Import Paint Job (256 x 256 pixels)")
+                        .add_filter("Picture", &["tga", "TGA", "bmp", "BMP"]);
+                    pending_actions.ask(PickedFor::Paint, move || dialog.pick_file());
+                }
+                #[cfg(target_arch = "wasm32")]
+                crate::wasm_request_host_action("pick_paint");
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::FilePicked(PickedFor::Paint, path) => {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        import_paint(shell, &mut catalog, &mut net, &vfs, &mut art, &file, &bytes);
+                    }
+                    Err(e) => {
+                        shell.status_message = Some(format!("{file} could not be read: {e}"));
+                        shell.dirty = true;
+                    }
+                }
+            }
             ShellAction::LostToggleThoughts => {
                 shell.bot_thoughts = !shell.bot_thoughts;
                 shell.dirty = true;
@@ -3059,6 +3151,14 @@ fn shell_net_and_art_poll_system(
         sh.dirty = true;
     }
 
+    net.paints.take_arrived(&vfs.overlay);
+    #[cfg(target_arch = "wasm32")]
+    if let Some(sh) = shell.as_deref_mut()
+        && let Some((file, bytes)) = crate::wasm_take_imported_paint()
+    {
+        import_paint(sh, &mut catalog, &mut net, &vfs, &mut art, &file, &bytes);
+    }
+
     net.rejoin_when_due(time.elapsed_secs_f64());
     let events = net.drain_events();
     if !events.is_empty() {
@@ -3457,6 +3557,8 @@ fn shell_net_and_art_poll_system(
                 .enumerate()
                 .fold(0u8, |acc, (i, &b)| acc | if b { 1 << i } else { 0 });
             let ped_anim = ped.wire_anim();
+            let own_paint = player.spec.paint_override.as_deref().unwrap_or_default();
+            let shared = paint_for_others(&mut net, &catalog, vfs.provider.as_ref(), own_paint);
             // P1-19 + Wave 202: Only attach the full multi-KB custom_vdf payload when it changed,
             // when room peer membership changed, or every 5 seconds as a lightweight keepalive.
             // Transitioning Some(_) -> None sends Some("") (explicit clear token per mp.rs Wave 86B).
@@ -3467,6 +3569,10 @@ fn shell_net_and_art_poll_system(
                 .as_deref()
                 .filter(|_| player.own_build)
                 .or(player.build_text.as_deref());
+            let renamed = shared
+                .as_deref()
+                .and_then(|name| Some(custom_vdf?.replace(own_paint, name)));
+            let custom_vdf = renamed.as_deref().or(custom_vdf);
             let (custom_vdf_wire, sent_update) = next_outbound_custom_vdf(
                 custom_vdf,
                 net.last_sent_custom_vdf.as_deref(),
@@ -3487,7 +3593,7 @@ fn shell_net_and_art_poll_system(
                 "destroyed": player.destroyed,
                 "vehicle": player.spec.vdf_file,
                 "custom_vdf": custom_vdf_wire,
-                "paint": player.spec.paint_override.as_deref().unwrap_or_default(),
+                "paint": shared.as_deref().unwrap_or(own_paint),
                 "on_foot": on_foot,
                 "ped_pos": [ped.position.x, ped.position.y, ped.position.z],
                 "ped_yaw": ped.yaw,
@@ -3520,6 +3626,18 @@ fn shell_net_and_art_poll_system(
                 net.send_ws_json(crate::build_mode_sync_packet_json(&sim.session));
             }
         }
+    }
+}
+
+fn ask_for_paint(
+    net: &mut ShellNetClient,
+    file: &serde_json::Value,
+    vfs: &dyn i82_vfs::VfsProvider,
+) {
+    if let Some(name) = file.get("name").and_then(|n| n.as_str())
+        && let Some(url) = net.room_files_url()
+    {
+        net.paints.ask_for(name, &url, vfs);
     }
 }
 
@@ -3595,6 +3713,15 @@ fn handle_ws_packet(
                 });
             net.host_peer_id = Some(hpid);
             net.current_room_id = Some(room);
+            net.paints.enter_room();
+            for file in v
+                .get("mods")
+                .and_then(|m| m.as_array())
+                .into_iter()
+                .flatten()
+            {
+                ask_for_paint(net, file, vfs);
+            }
             net.current_room_name = room_name.clone();
             net.current_arena = arena.clone();
             net.current_mode = mode_str.clone();
@@ -3675,6 +3802,11 @@ fn handle_ws_packet(
                     .place_for_match(net.place_in_room(), net.place_in_team());
                 sim.session
                     .set_mp_ai_config(ai_bots, ai_difficulty, net.is_host(), vfs);
+            }
+        }
+        "mod_available" => {
+            if let Some(file) = v.get("mod_file") {
+                ask_for_paint(net, file, vfs);
             }
         }
         "peer_joined" => {

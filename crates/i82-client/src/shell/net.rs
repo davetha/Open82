@@ -133,6 +133,7 @@ pub struct ShellNetClient {
     /// The level of this room is loaded. Before that the running game is an older one.
     pub in_match: bool,
     pub ping_accum: f32,
+    pub paints: super::paint::PaintShare,
     pub last_sent_custom_vdf: Option<String>,
     pub last_sent_vdf_peer_count: usize,
     pub vdf_keepalive_accum: f32,
@@ -165,6 +166,7 @@ impl ShellNetClient {
             local_peer_id: None,
             host_peer_id: None,
             current_room_id: None,
+            paints: Default::default(),
             current_room_name: String::new(),
             current_arena: "m10".to_string(),
             current_mode: "ctt".to_string(),
@@ -261,6 +263,20 @@ impl ShellNetClient {
             format!("http://{base}")
         };
         format!("{base}{path}")
+    }
+
+    /// Where the room keeps the files of its players.
+    pub fn room_files_url(&self) -> Option<String> {
+        let room = self.current_room_id.as_deref()?;
+        let mut part = String::new();
+        for b in room.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                part.push(char::from(b));
+            } else {
+                part.push_str(&format!("%{b:02X}"));
+            }
+        }
+        Some(self.http_url(&format!("/api/rooms/{part}/mods")))
     }
 
     pub fn fetch_rooms(&mut self) {

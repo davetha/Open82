@@ -103,6 +103,12 @@ impl ShellArtCache {
         None
     }
 
+    /// The file behind this name was replaced.
+    pub fn forget(&mut self, name: &str) {
+        self.handles.remove(name);
+        self.pixels.remove(name);
+    }
+
     pub fn preload_core(&mut self, vfs: &dyn VfsProvider, images: &mut Assets<Image>) {
         for name in [
             "smannbg.rim",
