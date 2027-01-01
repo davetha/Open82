@@ -1295,6 +1295,9 @@ pub struct VehicleState {
     /// What shots and blasts pushed this car with in the last step, for its owner online.
     #[serde(skip)]
     pub(crate) net_push: Vec3,
+    /// Another player's car is being replaced on a pad. Only its owner knows `regen`.
+    #[serde(skip)]
+    pub(crate) remote_regen: bool,
     /// Killed by a contact this step. Holds the other car, or nobody for a wall or a fall.
     #[serde(skip)]
     pub(crate) crash_death: Option<Option<u32>>,
@@ -1340,10 +1343,14 @@ impl VehicleState {
         self.mission_invincible || self.cheat_invincible
     }
 
+    pub fn is_regenerating(&self) -> bool {
+        self.regen.is_some()
+    }
+
     /// A hidden mission actor can still be queried by the VM, but cannot
     /// drive, acquire targets or take part in combat.
     pub fn is_active(&self) -> bool {
-        !self.destroyed && !self.mission_hidden && self.regen.is_none()
+        !self.destroyed && !self.mission_hidden && self.regen.is_none() && !self.remote_regen
     }
 
     /// Exact retail `CAR::Render` (`0x10055ff3..0x10056098`) regen BDY glow intensity:
@@ -1650,6 +1657,7 @@ impl VehicleState {
             damage_rng: damage_seed(),
             headshot_hit: None,
             net_push: Vec3::ZERO,
+            remote_regen: false,
             crash_death: None,
             driver_lost: false,
             horn_time: 0.,
@@ -1969,6 +1977,19 @@ impl VehicleState {
             age: 0.,
         });
         self.threats.magma_beacon_timer = 8.;
+    }
+
+    /// Takes over a dart that only the car's owner and the shooter saw land.
+    pub(crate) fn sync_magma(&mut self, left: f32) {
+        // Our own copy is younger than the owner's by the time a report takes to travel.
+        if left <= self.threats.magma_beacon_timer + 0.75 {
+            return;
+        }
+        self.attach_magma(self.position);
+        self.threats.magma_beacon_timer = left;
+        if let Some(field) = self.magma_fields.last_mut() {
+            field.age = 8. - left;
+        }
     }
 
     pub(crate) fn register_magma(&mut self, next: &mut u64) {

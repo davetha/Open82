@@ -5102,6 +5102,7 @@ pub fn step_simulation_system(
                         position,
                         radius,
                         damage,
+                        life,
                     } if Some(*owner_id) == own_vid || sim_res.session.is_host_bot(*owner_id) => {
                         let kstr = match kind {
                             HazardKind::OilSlick => "oil",
@@ -5114,7 +5115,7 @@ pub fn step_simulation_system(
                             ",\"bot_id\":null".to_string()
                         };
                         queue_outbound_mp_json(format!(
-                            "{{\"type\":\"drop_hazard\",\"kind\":\"{kstr}\",\"pos\":[{:.2},{:.2},{:.2}],\"radius\":{:.2},\"damage\":{:.1}{}}}",
+                            "{{\"type\":\"drop_hazard\",\"kind\":\"{kstr}\",\"pos\":[{:.2},{:.2},{:.2}],\"radius\":{:.2},\"damage\":{:.1},\"life\":{life:.2}{}}}",
                             position.x, position.y, position.z, radius, damage, bot_json
                         ));
                     }
@@ -5162,6 +5163,21 @@ pub fn step_simulation_system(
                                 weapon_class.slug()
                             },
                             bot_json
+                        ));
+                    }
+                    SimEvent::WreckBlastHit {
+                        target_id,
+                        attacker_id,
+                        damage,
+                    } => {
+                        let push = sim_res
+                            .session
+                            .take_net_push(*target_id)
+                            .map(|p| format!(",\"push\":[{:.1},{:.1},{:.1}]", p.x, p.y, p.z))
+                            .unwrap_or_default();
+                        queue_outbound_mp_json(format!(
+                            "{{\"type\":\"damage\",\"target_peer_id\":{target_id},\"amount\":{damage:.1},\"on_foot\":false,\"weapon_class\":\"{}\",\"wreck_of\":{attacker_id}{push}}}",
+                            WeaponClass::Rocket.slug()
                         ));
                     }
                     SimEvent::VehicleDestroyed {

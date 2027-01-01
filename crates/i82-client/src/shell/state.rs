@@ -738,6 +738,14 @@ pub struct ShellState {
 }
 
 impl ShellState {
+    /// Capture the Trout only has a Blue and a Red base to bring a trout to.
+    pub fn last_custom_bot_team(&self) -> i32 {
+        match ALL_GAME_MODES[self.ia_mode_idx % ALL_GAME_MODES.len()] {
+            GameMode::CaptureTheTrout => 2,
+            _ => 4,
+        }
+    }
+
     pub fn ia_lost_weather(&self) -> WeatherKind {
         if self.lost_features {
             LOST_WEATHERS[self.ia_weather % LOST_WEATHERS.len()].0

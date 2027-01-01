@@ -1474,8 +1474,9 @@ fn shell_button_system(
                 }
             }
             ShellAction::CycleCustomBotTeam(idx) => {
+                let last = shell.last_custom_bot_team();
                 if let Some(bot) = shell.ia_custom_roster.get_mut(idx) {
-                    bot.team = if bot.team >= 4 {
+                    bot.team = if bot.team >= last {
                         1
                     } else {
                         bot.team.max(1) + 1
@@ -3407,6 +3408,8 @@ fn shell_net_and_art_poll_system(
                 "ang_vel": [player.angular_velocity.x, player.angular_velocity.y, player.angular_velocity.z],
                 "selected_weapon": sim.session.selected_weapon.min(255) as u8,
                 "seeking": sim.session.player_seeking(),
+                "magnet": sim.session.player_magnet(),
+                "regen": player.is_regenerating().then_some(true),
                 "bots": bots,
             });
             net.send_ws_json(pkt.to_string());
@@ -3881,6 +3884,9 @@ fn handle_ws_packet(
                             .map(|x| x as u8),
                     );
                     sim.session.set_remote_seeking(pid, json_seeking(p));
+                    sim.session.set_remote_magnet(pid, json_f32(p, "magnet"));
+                    let regen = p.get("regen").and_then(|b| b.as_bool());
+                    sim.session.set_remote_regen(pid, regen == Some(true));
                     if !net.is_host()
                         && let Some(bots) =
                             v.get("bots").or(p.get("bots")).and_then(|b| b.as_array())
@@ -3926,8 +3932,14 @@ fn handle_ws_packet(
                     let pos = json_vec3(v.get("pos"));
                     let radius = v.get("radius").and_then(|x| x.as_f64()).unwrap_or(3.0) as f32;
                     let damage = v.get("damage").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                    sim.session
-                        .spawn_remote_hazard_with_ttl(pid, kind, pos, radius, damage, None);
+                    sim.session.spawn_remote_hazard_with_ttl(
+                        pid,
+                        kind,
+                        pos,
+                        radius,
+                        damage,
+                        json_f32(v, "life"),
+                    );
                 }
             }
         }
@@ -4009,7 +4021,13 @@ fn handle_ws_packet(
                         sim.session.apply_remote_push(Some(target), push);
                     }
                 }
-                if Some(target) == net.local_peer_id && parked {
+                if let Some(lit_by) = v.get("wreck_of").and_then(|x| x.as_u64()) {
+                    let bot = (target >= 1000 && net.is_host()).then_some(target);
+                    if bot.is_some() || Some(target) == net.local_peer_id {
+                        sim.session
+                            .apply_remote_wreck_blast(bot, lit_by as u32, amount);
+                    }
+                } else if Some(target) == net.local_peer_id && parked {
                     sim.session
                         .apply_remote_parked_damage(from, amount, Some(wcls));
                 } else if Some(target) == net.local_peer_id {
@@ -4077,7 +4095,12 @@ fn apply_host_bots(
         let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, 0);
         session.set_remote_seeking(bid, json_seeking(b));
+        session.set_remote_magnet(bid, json_f32(b, "magnet"));
     }
+}
+
+fn json_f32(v: &serde_json::Value, key: &str) -> Option<f32> {
+    v.get(key)?.as_f64().map(|x| x as f32)
 }
 
 fn json_seeking(state: &serde_json::Value) -> Option<i82_sim::Seeking> {

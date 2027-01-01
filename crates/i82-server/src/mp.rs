@@ -84,6 +84,9 @@ pub struct BotPose {
     pub wheel_blown: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeking: Option<(u32, u8)>,
+    /// Seconds left on the newest MaGMA dart in this car.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<f32>,
 }
 
 impl BotPose {
@@ -137,6 +140,12 @@ pub struct ExtendedPeerState {
     /// Whom this player's missile seeker is locking onto, and the lamp it lights there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeking: Option<(u32, u8)>,
+    /// Seconds left on the newest MaGMA dart in this car.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<f32>,
+    /// The car is being replaced on a pad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regen: Option<bool>,
 }
 
 impl ExtendedPeerState {
@@ -432,6 +441,9 @@ pub enum ClientPacket {
         pos: [f32; 3],
         radius: f32,
         damage: f32,
+        /// Seconds left. A row added to a running trail ends with the trail.
+        #[serde(default)]
+        life: Option<f32>,
     },
     Decoy {
         #[serde(default)]
@@ -453,6 +465,9 @@ pub enum ClientPacket {
         /// The impulse of a cannon or blast, which the car's owner applies.
         #[serde(default)]
         push: Option<[f32; 3]>,
+        /// The sender's own wreck blew up. Who set it alight, or 0 for nobody.
+        #[serde(default)]
+        wreck_of: Option<u32>,
     },
     Killed {
         #[serde(default)]
@@ -621,6 +636,8 @@ pub enum ServerPacket {
         pos: [f32; 3],
         radius: f32,
         damage: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        life: Option<f32>,
     },
     PeerDecoy {
         peer_id: u32,
@@ -638,6 +655,8 @@ pub enum ServerPacket {
         on_foot: Option<bool>,
         #[serde(default)]
         push: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wreck_of: Option<u32>,
     },
     PeerKilled {
         victim_peer_id: u32,
@@ -1403,11 +1422,13 @@ fn sanitize_client_packet(mut packet: ClientPacket) -> Option<ClientPacket> {
             pos,
             radius,
             damage,
+            life,
             ..
         } => {
             if !all_finite(*pos) {
                 return None;
             }
+            *life = life.filter(|s| s.is_finite()).map(|s| s.clamp(0.1, 28.0));
             *radius = radius.clamp(MIN_HAZARD_RADIUS, MAX_HAZARD_RADIUS);
             *damage = damage.clamp(0.0, MAX_HAZARD_DAMAGE);
         }
@@ -2502,7 +2523,7 @@ impl MpHub {
                                 }
                             }
                         }
-                        ClientPacket::DropHazard { bot_id, kind, pos, radius, damage } => {
+                        ClientPacket::DropHazard { bot_id, kind, pos, radius, damage, life } => {
                             if let Some(rk) = &joined_room {
                                 let mut rooms = self.rooms.write().await;
                                 if let Some(r) = rooms.get_mut(rk)
@@ -2512,7 +2533,7 @@ impl MpHub {
                                     let now = std::time::Instant::now();
                                     r.active_hazards.retain(|h| h.expires_at > now);
                                     let is_mine = kind.eq_ignore_ascii_case("mine");
-                                    let ttl_secs = if is_mine { 28.0 } else { 15.0 };
+                                    let ttl_secs = life.unwrap_or(if is_mine { 28.0 } else { 15.0 });
                                     if r.active_hazards.len() >= 120 {
                                         r.active_hazards.remove(0);
                                     }
@@ -2530,6 +2551,7 @@ impl MpHub {
                                         pos,
                                         radius,
                                         damage,
+                                        life,
                                     }) {
                                         let _ = r.tx.send(RoomMessage::to_room(j));
                                     }
@@ -2565,6 +2587,7 @@ impl MpHub {
                             weapon_class,
                             on_foot,
                             push,
+                            wreck_of,
                         } => {
                             if let Some(rk) = &joined_room {
                                 let rooms = self.rooms.read().await;
@@ -2578,6 +2601,7 @@ impl MpHub {
                                         weapon_class,
                                         on_foot,
                                         push,
+                                        wreck_of,
                                     })
                                 {
                                     let _ = r.tx.send(RoomMessage::to_room(j));
@@ -4533,6 +4557,7 @@ Vehicle_Data {
                 flags: 0,
                 wheel_blown: 0,
                 seeking: None,
+                magnet: None,
             });
         }
         guest.send(&packet).await;
@@ -4971,6 +4996,7 @@ Vehicle_Data {
             weapon_class: None,
             on_foot: None,
             push: None,
+            wreck_of: None,
         };
         for amount in [-50.0, -0.01, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
             dropped(damage(amount));
@@ -5014,6 +5040,7 @@ Vehicle_Data {
             pos,
             radius,
             damage,
+            life: None,
         };
         dropped(hazard([0.0, f32::NEG_INFINITY, 0.0], 3.6, 7500.0));
         for (radius, damage, kept) in [
@@ -5259,6 +5286,7 @@ Vehicle_Data {
             weapon_class: None,
             on_foot: None,
             push: None,
+            wreck_of: None,
         };
         let fire = |damage: f32, splash: f32| ClientPacket::Fire {
             bot_id: None,
@@ -5276,6 +5304,7 @@ Vehicle_Data {
             pos: [10.0, 1.0, 20.0],
             radius,
             damage,
+            life: None,
         };
         // `1e40` overflows an f32 to an infinity.
         taurus.send(&damage(-50.0)).await; // would heal the target
@@ -5644,6 +5673,7 @@ Vehicle_Data {
                     flags: 0,
                     wheel_blown: 0,
                     seeking: None,
+                    magnet: None,
                 });
             }
         }

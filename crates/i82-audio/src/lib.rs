@@ -719,6 +719,7 @@ pub fn event_audio_cue_with_pos_opts_for(
         }
         SimEvent::VehicleDestroyed { on_foot: true, .. }
         | SimEvent::DriverKilled { .. }
+        | SimEvent::WreckBlastHit { .. }
         | SimEvent::PotatoDetonated { .. } => None,
         SimEvent::VehicleDestroyed { position, .. } => {
             Some(("cardeath.wav".to_string(), 0.90, 0.35, Some(*position)))

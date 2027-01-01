@@ -432,6 +432,9 @@ pub struct MpBotPose<'a> {
     pub wheel_blown: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seeking: Option<Seeking>,
+    /// Seconds left on the newest MaGMA dart in this car.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magnet: Option<f32>,
 }
 
 /// Whom a missile seeker is locking onto, and its lamp: 0 for radar, 1 for heat.
@@ -1630,11 +1633,17 @@ impl SimSession {
         if self.mission_runtime.is_some() {
             return;
         }
-        let drivers: Vec<_> = bots
+        let mut drivers: Vec<_> = bots
             .iter()
             .take(BOT_PRESETS.len())
             .map(roster::Driver::from)
             .collect();
+        if self.mode_runtime.mode == GameMode::CaptureTheTrout {
+            // Only Blue and Red have a base to bring a trout to.
+            for driver in drivers.iter_mut().filter(|d| d.team > 2) {
+                driver.team -= 2;
+            }
+        }
         self.configure_solo_bots(drivers.len(), Some(&drivers), vfs);
     }
 
@@ -2041,6 +2050,7 @@ impl SimSession {
                         .enumerate()
                         .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
                     seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
+                    magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
                 })
             })
             .collect()
@@ -2062,6 +2072,34 @@ impl SimSession {
             Some(s) => self.remote_seeking.insert(vehicle_id, s),
             None => self.remote_seeking.remove(&vehicle_id),
         };
+    }
+
+    /// Seconds left on the newest MaGMA dart in the player's own car.
+    pub fn player_magnet(&self) -> Option<f32> {
+        let car = &self.vehicles[self.player_vehicle_index()?];
+        Some(car.threats.magma_beacon_timer).filter(|t| *t > 0.)
+    }
+
+    /// A car being replaced on a pad is out of play, and drops a trout or the bomb.
+    pub fn set_remote_regen(&mut self, vehicle_id: u32, regen: bool) {
+        if self.remote_vehicle_ids.contains(&vehicle_id)
+            && let Some(car) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id)
+        {
+            car.remote_regen = regen;
+        }
+    }
+
+    /// A MaGMA dart draws everyone's missiles, so every peer needs to know of it.
+    pub fn set_remote_magnet(&mut self, vehicle_id: u32, left: Option<f32>) {
+        let Some(left) = left.filter(|t| t.is_finite()).map(|t| t.clamp(0., 8.)) else {
+            return;
+        };
+        if self.remote_vehicle_ids.contains(&vehicle_id)
+            && let Some(car) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id)
+        {
+            car.sync_magma(left);
+            car.register_magma(&mut self.next_field_id);
+        }
     }
 
     pub fn strip_solo_bots(&mut self) {
@@ -3247,6 +3285,48 @@ impl SimSession {
         self.keep_net_events(start);
     }
 
+    // Only this machine knows that our car burned out or crashed, so nobody else reports whom the
+    // blast hurt. Hits credited to us or our bots are reported like any other shot.
+    fn report_wreck_blast(&mut self, wreck: usize, start: usize) {
+        if self.remote_vehicle_ids.contains(&self.vehicles[wreck].id) {
+            return;
+        }
+        let own = self.vehicles[0].id;
+        let hits: Vec<_> = self.events[start..]
+            .iter()
+            .filter_map(|e| match e {
+                SimEvent::VehicleHit {
+                    target_id,
+                    attacker_id,
+                    damage,
+                    ..
+                } if self.remote_vehicle_ids.contains(target_id)
+                    && *attacker_id != own
+                    && !self.is_host_bot(*attacker_id) =>
+                {
+                    Some(SimEvent::WreckBlastHit {
+                        target_id: *target_id,
+                        attacker_id: *attacker_id,
+                        damage: *damage,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        self.events.extend(hits);
+    }
+
+    /// Another player's burned-out wreck hurt our car, or a computer driver we host.
+    /// `attacker_id` lit the wreck. It can be ourselves, or 0 for nobody.
+    pub fn apply_remote_wreck_blast(&mut self, bot_id: Option<u32>, attacker_id: u32, amount: f32) {
+        let attacker_id = self.from_wire_vid(attacker_id);
+        let class = Some(WeaponClass::Rocket.slug());
+        match bot_id {
+            Some(id) => self.hit_host_bot(id, attacker_id, amount, class),
+            None => self.apply_remote_parked_damage(attacker_id, amount, class),
+        }
+    }
+
     /// The push that goes with the first damage report of this step to the car's owner.
     pub fn take_net_push(&mut self, target_id: u32) -> Option<Vec3> {
         let car = self.vehicles.iter_mut().find(|v| v.id == target_id)?;
@@ -3393,7 +3473,19 @@ impl SimSession {
         amount: f32,
         weapon_class: Option<&str>,
     ) {
-        if !self.is_host_bot(target_id) || !self.remote_vehicle_ids.contains(&attacker_id) {
+        if self.remote_vehicle_ids.contains(&attacker_id) {
+            self.hit_host_bot(target_id, attacker_id, amount, weapon_class);
+        }
+    }
+
+    fn hit_host_bot(
+        &mut self,
+        target_id: u32,
+        attacker_id: u32,
+        amount: f32,
+        weapon_class: Option<&str>,
+    ) {
+        if !self.is_host_bot(target_id) {
             return;
         }
         let Some(v) = self
@@ -5357,6 +5449,7 @@ impl SimSession {
                 on_foot: false,
             });
             if !self.vehicles[i].spec.is_bunker() {
+                let start = self.events.len();
                 weapons::death_blast(
                     position,
                     attacker,
@@ -5364,6 +5457,7 @@ impl SimSession {
                     &mut self.events,
                     &mut blasts,
                 );
+                self.report_wreck_blast(i, start);
             }
         }
         #[cfg(test)]
@@ -5700,6 +5794,7 @@ impl SimSession {
                 if veh.spec.is_bunker() {
                     continue;
                 }
+                let start = self.events.len();
                 weapons::death_blast(
                     position,
                     attacker_id,
@@ -5707,6 +5802,7 @@ impl SimSession {
                     &mut self.events,
                     &mut blasts,
                 );
+                self.report_wreck_blast(i, start);
             }
         }
         // A status death can create a second, post-VM wave of blasts.
@@ -8499,6 +8595,50 @@ mod tests {
             client.step(FIXED_DT, &PlayerCommand::default());
             assert_eq!(client.vehicles[0].threats.warnings, lamps, "{seeking:?}");
         }
+
+        let mut probe = client.clone();
+        // A MaGMA dart reported by the car's owner is known here too, and runs out.
+        let magnet = |s: &SimSession| {
+            let car = s.vehicles.iter().find(|v| v.id == 101).unwrap();
+            (car.beacons().count(), car.threats.magma_beacon_timer)
+        };
+        probe.set_remote_magnet(101, Some(5.));
+        assert_eq!(magnet(&probe), (1, 5.));
+        probe.set_remote_magnet(101, Some(5.4));
+        assert_eq!(magnet(&probe), (1, 5.), "a late report is the same dart");
+        for _ in 0..410 {
+            probe.step(FIXED_DT, &PlayerCommand::default());
+        }
+        assert_eq!(magnet(&probe).0, 0);
+
+        let active = |s: &SimSession| s.vehicles.iter().any(|v| v.id == 101 && v.is_active());
+        probe.set_remote_regen(101, true);
+        assert!(!active(&probe));
+        probe.set_remote_regen(101, false);
+        assert!(active(&probe));
+
+        // Our car burns out beside another player's. Only we can report that blast.
+        let others = probe.vehicles.iter().find(|v| v.id == 101).unwrap();
+        let (near, armor) = (others.position, others.armor + others.internal);
+        probe.vehicles[0].position = near + Vec3::X * 4.;
+        probe.vehicles[0].destroyed = true;
+        let before = probe.events.len();
+        weapons::death_blast(
+            near + Vec3::X * 4.,
+            Some(101),
+            &mut probe.vehicles,
+            &mut probe.events,
+            &mut Vec::new(),
+        );
+        probe.report_wreck_blast(0, before);
+        let reports = probe
+            .events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::WreckBlastHit { target_id: 101, attacker_id: 101, damage } if *damage > 0.))
+            .count();
+        assert_eq!(reports, 1);
+        let others = probe.vehicles.iter().find(|v| v.id == 101).unwrap();
+        assert!(others.armor + others.internal < armor);
 
         // MP-4: Remote 0-damage Paint/Karpoon damage packet still applies status effects
         client.apply_remote_damage(101, 0.0, Some("dropper_paint"));

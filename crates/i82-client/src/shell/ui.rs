@@ -2421,7 +2421,10 @@ fn render_instant_action_screen(
             spawn_small_btn(
                 commands,
                 row,
-                &format!("T{}", bot.team.clamp(1, 4)),
+                &format!(
+                    "T{}",
+                    (bot.team.max(1) - 1) % shell.last_custom_bot_team() + 1
+                ),
                 ShellAction::CycleCustomBotTeam(idx),
                 C_AMBER,
                 chrome,

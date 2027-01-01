@@ -1494,6 +1494,13 @@ pub enum SimEvent {
         position: Vec3,
         radius: f32,
         damage: f32,
+        life: f32,
+    },
+    /// Our burning or crashed wreck hurt another player's car. `attacker_id` lit the wreck.
+    WreckBlastHit {
+        target_id: u32,
+        attacker_id: u32,
+        damage: f32,
     },
     CountermeasureDeployed {
         vehicle_id: u32,
@@ -1806,6 +1813,7 @@ impl Emitters {
                         position: drop_pos,
                         radius,
                         damage,
+                        life,
                     });
                 }
             }
