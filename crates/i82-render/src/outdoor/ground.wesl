@@ -259,7 +259,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let wet = ground.look.z;
     if ground.look.x > 0.5 {
-        let soaked = wet * (0.55 + 0.45 * (1.0 - l.height));
+        // Water runs off steep rock, which would otherwise mirror the whole sky.
+        let soaked = wet * (0.55 + 0.45 * (1.0 - l.height)) * smoothstep(0.45, 0.85, n.y);
         l.rgb *= 1.0 - 0.28 * soaked;
         l.rough = mix(l.rough, 0.42, soaked * 0.8);
     }

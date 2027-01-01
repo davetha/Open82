@@ -51,7 +51,8 @@ impl FadingGround {
         let end = if cfg.realism.aerial_haze && bright {
             fog_end.max(clip) * cfg.realism.reach()
         } else {
-            clip
+            // Past full fog it is a flat slab in front of the painted sky.
+            clip.min(fog_end)
         };
         Some(Self {
             fade: GroundFade {
@@ -368,7 +369,8 @@ mod tests {
         );
         cfg.enhanced_lighting = true;
         let edge = FadingGround::for_arena(&world, &cfg).unwrap().solid_edge();
-        assert_eq!(edge, Some(Vec4::new(200.0, 16.0, 1.0, 0.0)));
+        // ... but is gone where the fog is complete.
+        assert_eq!(edge, Some(Vec4::new(195.0, 16.0, 1.0, 0.0)));
         cfg.realism.real_sky = true;
         assert_eq!(FadingGround::for_arena(&world, &cfg), None);
     }

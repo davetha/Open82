@@ -2902,10 +2902,51 @@ const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
     ("a_wsign1", 39.0, 64.0, 5.4),
     ("a_micry1", 0.0, 73.0, 5.4),
     ("aabngsgn", 51.0, 52.0, 5.4),
+    // Second hall: the yard over the hill behind the start, signs beside an avenue.
+    ("sdgnexit", -7.0, -203.0, 5.3),
+    ("sdgnramp", -2.0, -203.0, 5.3),
+    ("sdgnmerg", 12.0, -203.0, 5.3),
+    ("sdgnyeld", 17.0, -203.0, 5.3),
+    ("sdgnpede", -7.0, -212.0, 5.3),
+    ("sdgnxrod", -2.0, -212.0, 5.3),
+    ("sdgnsdrd", 12.0, -212.0, 5.3),
+    ("sdgndeto", 17.0, -212.0, 5.3),
+    ("sdgnarwl", -7.0, -221.0, 5.3),
+    ("sdgnarwr", -2.0, -221.0, 5.3),
+    ("sdgn2hed", 12.0, -221.0, 5.3),
+    ("sdgnfwex", 17.0, -221.0, 5.3),
+    ("sd01rail", -7.0, -230.0, 5.3),
+    ("sd01tsnl", -2.0, -230.0, 5.3),
+    ("sd01tsnr", 12.0, -230.0, 5.3),
+    ("sd06lwm1", 17.0, -230.0, 5.3),
+    ("sd11clam", -7.0, -239.0, 5.3),
+    ("sd11thrl", -2.0, -239.0, 5.3),
+    ("sd16redx", 12.0, -239.0, 5.3),
+    ("sd16surf", 17.0, -239.0, 5.3),
+    ("a_49cmbn", -7.0, -248.0, 5.3),
+    ("a_49cmc1", -2.0, -248.0, 5.3),
+    ("a_49cmp1", 12.0, -248.0, 5.3),
+    ("a_crsgn1", 17.0, -248.0, 5.3),
+    ("a_mlmnq4", -7.0, -256.0, 5.3),
+    ("a_newsp1", -2.0, -256.0, 5.3),
+    ("a_cbsky1", 12.0, -256.0, 5.3),
+    ("a_llsky1", 17.0, -256.0, 5.3),
+    ("sd06115n", 18.0, -262.0, 5.3),
+    ("sd06ramp", 13.0, -272.0, 5.3),
+    ("a_ogfnc1", 6.0, -282.0, 5.3),
+    ("a_micry2", 17.0, -282.0, 5.3),
+    ("lvasgn19", 6.0, -290.0, 5.3),
+    ("sd0656ex", 5.0, -304.0, 5.3),
+    ("sd06515w", 30.0, -304.0, 5.3),
+    ("sd23bbd7", 44.0, -306.0, 5.3),
+    ("mlssgn14", -24.0, -318.0, 5.3),
+    ("mlssgn20", -4.0, -318.0, 5.3),
+    ("sd23bbd0", 0.0, -330.0, 5.3),
+    ("a_pinet2", 42.0, -255.0, 5.3),
 ];
 
 /// Registers the synthetic Lost Features Vault static overlay files (`lostbike.vdf`,
-/// cut turreted missile `.wdf`s, and the 20 exhibition `lost_orph0..19.stf` museum props)
+/// cut turreted missile `.wdf`s, and the `lost_orph*.stf` museum props)
 /// so both Native Desktop and Web WASM have full 1:1 Lost Vault support.
 pub fn register_lost_features_static_overlays(overlay: &MemoryOverlayProvider) {
     if !overlay.exists("lostbike.vdf") {
@@ -2930,7 +2971,7 @@ pub fn register_lost_features_static_overlays(overlay: &MemoryOverlayProvider) {
 }
 
 /// Synthesizes `m07a.msa` (pointing at the unshipped 35th retail terrain `m07a.mrm` plus
-/// the 20 unplaced retail `.sbx` museum models set out around spawn) along with
+/// the unplaced retail `.sbx` museum models) along with
 /// `m07a.map` and `m07a.tga` cloned from retail `m07` whenever `m07.msa` is available.
 pub fn synthesize_m07a_overlay_from_m07(
     base: &dyn VfsProvider,
@@ -13070,7 +13111,12 @@ fn rear_view_pose(sim: &ActiveSim) -> Option<Transform> {
     let roof = Vec3::new(
         0.0,
         v.spec.bbox_max.y.max(v.spec.cockpit_eye.y) + 0.18,
-        v.spec.bbox_min.z * 0.85,
+        // The tail boom of Rank's drill would fill the whole picture.
+        if v.spec.cdf_file.eq_ignore_ascii_case("cxmindr2.cdf") {
+            v.spec.bbox_min.z - 7.0
+        } else {
+            v.spec.bbox_min.z * 0.85
+        },
     );
     // Vehicle forward is +Z and Bevy looks down -Z. Reflect X (and invert
     // culling above) so a car overtaking on the left stays on the left.

@@ -1086,6 +1086,10 @@ impl ShellState {
             // Like CANCEL.
             self.leave_trip_garage();
             self.status_message = None;
+        } else if self.screen == ShellScreen::Standings && self.game_over() {
+            // That is where its button is.
+            self.screen = ShellScreen::MatchResult;
+            self.dirty = true;
         } else if self.screen != ShellScreen::Main {
             self.screen = ShellScreen::Main;
             self.dirty = true;
@@ -1720,6 +1724,20 @@ mod tests {
         assert!(st.open);
         st.handle_escape();
         assert!(!st.open);
+
+        // The ranking opened from a finished match leads back to it.
+        st.open = true;
+        st.screen = ShellScreen::Standings;
+        st.match_result = Some(MatchResultSummary::Arena {
+            level: "m10".into(),
+            mode_label: String::new(),
+            banner: String::new(),
+            rows: vec![],
+            is_mp: true,
+        });
+        st.handle_escape();
+        assert_eq!(st.screen, ShellScreen::MatchResult);
+        st.match_result = None;
 
         let mut cfg = I82RenderConfig::default();
         assert_eq!(
