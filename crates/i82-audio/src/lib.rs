@@ -1006,19 +1006,20 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3, F4>(
                 RETAIL_ENGINE_BASE_VOL * bank.sfx_volume
             };
 
+            // A new loop has no sink for a few frames; a value counts only once a sink has it.
             if (speed_pitch - bank.last_engine_pitch).abs() > 0.02 {
-                bank.last_engine_pitch = speed_pitch;
                 for (_, sink) in engine_sinks.iter_mut() {
                     if let Some(sink) = sink {
                         sink.set_speed(speed_pitch);
+                        bank.last_engine_pitch = speed_pitch;
                     }
                 }
             }
             if (target_vol - bank.last_engine_vol).abs() > 0.015 {
-                bank.last_engine_vol = target_vol;
                 for (_, sink) in engine_sinks.iter_mut() {
                     if let Some(mut sink) = sink {
                         sink.set_volume(Volume::Linear(target_vol));
+                        bank.last_engine_vol = target_vol;
                     }
                 }
             }
@@ -1051,10 +1052,10 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3, F4>(
                     bank.last_skid_vol = skid_vol;
                 }
             } else if (skid_vol - bank.last_skid_vol).abs() > 0.015 {
-                bank.last_skid_vol = skid_vol;
                 for (_, sink) in skid_sinks.iter_mut() {
                     if let Some(mut sink) = sink {
                         sink.set_volume(Volume::Linear(skid_vol));
+                        bank.last_skid_vol = skid_vol;
                     }
                 }
             }
@@ -1102,18 +1103,18 @@ pub fn sync_engine_and_skid_audio<F1, F2, F3, F4>(
                 }
             } else {
                 if (road_pitch - bank.last_road_pitch).abs() > 0.02 {
-                    bank.last_road_pitch = road_pitch;
                     for (_, sink) in road_noise_sinks.iter_mut() {
                         if let Some(sink) = sink {
                             sink.set_speed(road_pitch);
+                            bank.last_road_pitch = road_pitch;
                         }
                     }
                 }
                 if (road_vol - bank.last_road_vol).abs() > 0.015 {
-                    bank.last_road_vol = road_vol;
                     for (_, sink) in road_noise_sinks.iter_mut() {
                         if let Some(mut sink) = sink {
                             sink.set_volume(Volume::Linear(road_vol));
+                            bank.last_road_vol = road_vol;
                         }
                     }
                 }
@@ -1231,10 +1232,10 @@ pub fn sync_sticky_audio<F: bevy::ecs::query::QueryFilter>(
                     bank.last_sticky_vol = vol;
                 }
             } else if (vol - bank.last_sticky_vol).abs() > 0.015 {
-                bank.last_sticky_vol = vol;
                 for (_, sink) in sticky_sinks.iter_mut() {
                     if let Some(mut sink) = sink {
                         sink.set_volume(Volume::Linear(vol));
+                        bank.last_sticky_vol = vol;
                     }
                 }
             }
@@ -2829,7 +2830,8 @@ mod tests {
             assert_eq!(bank.active_skid_wav.as_deref(), Some("tconskid.wav"));
             assert!((bank.last_skid_vol - 0.22).abs() < 1e-5);
             assert_eq!(bank.active_road_wav.as_deref(), Some("tconroll.wav"));
-            assert!((bank.last_road_pitch - 1.02).abs() < 1e-5);
+            // No sink has taken the new pitch yet, so it must be offered again next frame.
+            assert!((bank.last_road_pitch - 0.95).abs() < 1e-5);
         }
         assert_eq!(
             world

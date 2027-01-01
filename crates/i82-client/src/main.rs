@@ -297,7 +297,8 @@ mod native {
             {
                 dialog = dialog.set_directory(dir);
             }
-            let Some(picked) = dialog.pick_folder() else {
+            let Some(picked) = i82_client::native_dialog::with_runtime(|| dialog.pick_folder())
+            else {
                 return Err(
                     "No Interstate '82 folder selected. Run again and select the folder containing i82.zfs (or pass --game-dir <path>).".to_string()
                 );
@@ -306,7 +307,8 @@ mod native {
                 save_game_dir(&valid);
                 return Ok(valid);
             }
-            let retry = rfd::MessageDialog::new()
+            let retry = i82_client::native_dialog::with_runtime(|| {
+                rfd::MessageDialog::new()
                 .set_title("Open82 - Interstate '82 Files Not Found")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!(
@@ -314,7 +316,8 @@ mod native {
                     picked.display()
                 ))
                 .set_buttons(rfd::MessageButtons::OkCancel)
-                .show();
+                .show()
+            });
             if retry != rfd::MessageDialogResult::Ok {
                 return Err(format!(
                     "i82.zfs not found in selected folder {}",
@@ -982,12 +985,14 @@ mod native {
             Ok(v) => v,
             Err(err) => {
                 if interactive {
-                    rfd::MessageDialog::new()
-                        .set_title("Open82 - Unable to Start")
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_description(&err)
-                        .set_buttons(rfd::MessageButtons::Ok)
-                        .show();
+                    i82_client::native_dialog::with_runtime(|| {
+                        rfd::MessageDialog::new()
+                            .set_title("Open82 - Unable to Start")
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(&err)
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .show()
+                    });
                 }
                 return Err(err);
             }

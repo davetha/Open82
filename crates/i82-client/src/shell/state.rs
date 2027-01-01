@@ -608,6 +608,8 @@ pub struct TripSaveSlot {
     pub completed: Vec<String>,
 }
 
+pub const LOADING_SETTLE_FRAMES: u8 = 20;
+
 #[derive(Resource, Debug, Clone)]
 pub struct ShellState {
     pub open: bool,
@@ -690,6 +692,8 @@ pub struct ShellState {
     pub last_status_message: Option<String>,
     pub loading_level: Option<String>,
     pub loading_progress: f32,
+    /// Frames the loading screen still covers a level that has just been built.
+    pub loading_settle: u8,
     pub loading_error: Option<String>,
     /// What the loading screen is busy with, below its bar.
     pub loading_note: Option<String>,
@@ -815,6 +819,7 @@ impl ShellState {
             } else {
                 None
             },
+            loading_settle: 0,
             loading_progress: if !start_in_menu && cfg!(target_arch = "wasm32") {
                 0.08
             } else {

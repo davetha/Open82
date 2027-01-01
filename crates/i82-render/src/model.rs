@@ -5145,7 +5145,7 @@ pub fn spawn_vehicle_chunks(
             None
         };
         mat_handles.push(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.45, 0.42, 0.40),
+            base_color: Color::srgb(0.85, 0.83, 0.81),
             base_color_texture: tex,
             perceptual_roughness: 0.78,
             double_sided: true,

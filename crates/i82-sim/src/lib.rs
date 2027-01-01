@@ -5936,13 +5936,11 @@ impl SimSession {
                 .flat_map(MissionRuntime::targetable_bunkers),
         );
         let team = self.player_team();
-        let free_for_all = self.local_peer_id.is_some() && self.match_team_count <= 1;
         // Solo FFA uses team zero for all drivers, including opponents.
-        let solo_ffa =
-            love && self.mission_runtime.is_none() && team == 0 && self.match_team_count <= 1;
+        let free_for_all = self.match_team_count <= 1
+            && (self.local_peer_id.is_some() || self.mission_runtime.is_none() && team == 0);
         // Without teams the original puts every player on team 1, where all are enemies (0x100b6f50).
-        let friendly =
-            |v: &VehicleState| !solo_ffa && !free_for_all && (v.team == 0 || v.team == team);
+        let friendly = |v: &VehicleState| !free_for_all && (v.team == 0 || v.team == team);
         let matches = |v: &VehicleState| friendly_only.is_none_or(|side| friendly(v) == side);
         let current = self.target_lock.targeted_vehicle_id;
         let same_side = targets.clone().any(|v| Some(v.id) == current && matches(v));

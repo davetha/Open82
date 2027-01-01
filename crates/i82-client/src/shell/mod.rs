@@ -1,4 +1,5 @@
 pub mod art;
+pub mod drag;
 pub mod garage;
 pub mod net;
 pub mod save;
@@ -17,7 +18,7 @@ use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, HudState, LensFlareOverlayState};
 
 use crate::shell::art::ShellArtCache;
-use crate::shell::garage::{grid_for_vehicle, weapons_with_lost};
+use crate::shell::garage::{PartDrop, grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, KEYBIND_LABELS,
@@ -26,6 +27,8 @@ use crate::shell::state::{
     WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index, next_campaign_mission, set_keybind,
     trip_place_after,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::shell::ui::PickedFor;
 use crate::shell::ui::{
     PendingShellActions, ShellAction, ShellScroll, rebuild_shell_ui_system,
     shell_pointer_hit_test_system, shell_scroll_system, spawn_shell_root,
@@ -49,6 +52,7 @@ impl Plugin for DynaDyneShellPlugin {
             .insert_resource(ShellArtCache::new(base_url.clone()))
             .insert_resource(ShellNetClient::new(base_url))
             .init_resource::<ShellScroll>()
+            .init_resource::<drag::GarageDrag>()
             .add_systems(Startup, setup_shell_system)
             .add_systems(
                 PostUpdate,
@@ -60,6 +64,7 @@ impl Plugin for DynaDyneShellPlugin {
                     shell_net_and_art_poll_system,
                     shell_input_system,
                     shell_pointer_hit_test_system,
+                    drag::garage_drag_system,
                     shell_button_system,
                     sync_credits_audio_system,
                     rebuild_shell_ui_system,
@@ -1001,6 +1006,25 @@ fn shell_button_system(
             );
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dialog) = &pending_actions.dialog {
+        use std::sync::mpsc::TryRecvError;
+        let answer = dialog.lock().unwrap().try_recv();
+        match answer {
+            Ok(action) => {
+                pending_actions.dialog = None;
+                pending_actions.actions.extend(action);
+            }
+            Err(TryRecvError::Disconnected) => {
+                pending_actions.dialog = None;
+                if let Some(shell) = shell.as_deref_mut() {
+                    shell.status_message = Some("The file window could not be opened.".into());
+                    shell.dirty = true;
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
     let actions: Vec<ShellAction> = pending_actions.actions.drain(..).collect();
     if actions.is_empty() {
         return;
@@ -1018,6 +1042,7 @@ fn shell_button_system(
             ShellAction::GarageClickCell(..)
                 | ShellAction::GarageClickBayCell(..)
                 | ShellAction::GarageAutoPlaceSelected
+                | ShellAction::GarageDropPart { .. }
                 | ShellAction::GarageSelectPart(..)
                 | ShellAction::ToggleDropdown(..)
                 | ShellAction::SelectDropdownOption(..)
@@ -2031,23 +2056,15 @@ fn shell_button_system(
                 let filename = format!("{stem}_custom.vdf");
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    if let Some(path) = rfd::FileDialog::new()
+                    let dialog = rfd::FileDialog::new()
                         .set_title("Save Custom Interstate '82 Vehicle (.vdf)")
                         .set_file_name(&filename)
-                        .add_filter("Vehicle Definition", &["vdf"])
-                        .save_file()
-                    {
-                        match std::fs::write(&path, vdf_text.as_bytes()) {
-                            Ok(()) => {
-                                vfs.overlay.insert(&filename, vdf_text.into_bytes());
-                                shell.status_message =
-                                    Some(format!("Saved custom VDF to {}", path.display()));
-                            }
-                            Err(e) => {
-                                shell.status_message = Some(format!("Save VDF failed: {e}"));
-                            }
-                        }
-                    }
+                        .add_filter("Vehicle Definition", &["vdf"]);
+                    let what = PickedFor::SaveVdf {
+                        filename,
+                        text: vdf_text,
+                    };
+                    pending_actions.ask(what, move || dialog.save_file());
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -2061,45 +2078,150 @@ fn shell_button_system(
                 }
                 shell.dirty = true;
             }
-            ShellAction::GarageLoadVdf => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Load Custom Interstate '82 Vehicle (.vdf)")
-                        .add_filter("Vehicle Definition", &["vdf", "VDF"])
-                        .pick_file()
-                    {
-                        match std::fs::read_to_string(&path) {
-                            Ok(txt) => {
-                                let vehicles = shell.available_vehicles(&catalog);
-                                match shell.garage.load_from_vdf_text(
-                                    &txt,
-                                    &vehicles,
-                                    &catalog.garage,
-                                    shell.lost_features,
-                                ) {
-                                    Ok((vidx, cname)) => {
-                                        shell.ia_vehicle_idx = vidx;
-                                        shell.status_message = Some(format!(
-                                            "Loaded {} ({} parts) from {}",
-                                            cname,
-                                            shell.garage.placements.len(),
-                                            path.file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("custom.vdf")
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        shell.status_message =
-                                            Some(format!("Load .VDF failed: {e}"));
-                                    }
-                                }
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::FilePicked(PickedFor::SaveVdf { filename, text }, path) => {
+                match std::fs::write(&path, text.as_bytes()) {
+                    Ok(()) => {
+                        vfs.overlay.insert(&filename, text.into_bytes());
+                        shell.status_message =
+                            Some(format!("Saved custom VDF to {}", path.display()));
+                    }
+                    Err(e) => shell.status_message = Some(format!("Save VDF failed: {e}")),
+                }
+                shell.dirty = true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::FilePicked(PickedFor::LoadVdf, path) => {
+                match std::fs::read_to_string(&path) {
+                    Ok(txt) => {
+                        let vehicles = shell.available_vehicles(&catalog);
+                        match shell.garage.load_from_vdf_text(
+                            &txt,
+                            &vehicles,
+                            &catalog.garage,
+                            shell.lost_features,
+                        ) {
+                            Ok((vidx, cname)) => {
+                                shell.ia_vehicle_idx = vidx;
+                                shell.status_message = Some(format!(
+                                    "Loaded {} ({} parts) from {}",
+                                    cname,
+                                    shell.garage.placements.len(),
+                                    path.file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("custom.vdf")
+                                ));
                             }
                             Err(e) => {
-                                shell.status_message = Some(format!("Read .VDF failed: {e}"));
+                                shell.status_message = Some(format!("Load .VDF failed: {e}"));
                             }
                         }
                     }
+                    Err(e) => {
+                        shell.status_message = Some(format!("Read .VDF failed: {e}"));
+                    }
+                }
+                shell.dirty = true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::FilePicked(PickedFor::GameFolder, dir) => {
+                let count = mount_i82_dir_into_overlay(&dir, &vfs.overlay, 0);
+                catalog.arenas = scan_arenas(vfs.provider.as_ref());
+                catalog.garage = build_garage_catalog(vfs.provider.as_ref(), Some(&dir));
+                shell.game_dir = Some(dir.clone());
+                shell.status_message = Some(format!(
+                    "Mounted {} ({count} game/archive files)",
+                    dir.display()
+                ));
+                shell.dirty = true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::FilePicked(PickedFor::CustomMap, file) => {
+                if let Ok(bytes) = std::fs::read(&file)
+                    && let Some(name) = file.file_name().and_then(|n| n.to_str())
+                {
+                    vfs.overlay.insert(name, bytes);
+                    if let Some(parent) = file.parent()
+                        && let Ok(rd) = std::fs::read_dir(parent)
+                    {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if p.is_file()
+                                && let Some(en) = p.file_name().and_then(|n| n.to_str())
+                                && is_i82_asset_filename(en)
+                                && let Ok(b) = std::fs::read(&p)
+                            {
+                                vfs.overlay.insert_or_mount_zfs(en, b);
+                            }
+                        }
+                    }
+                    catalog.arenas = scan_arenas(vfs.provider.as_ref());
+                    let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
+                    queue_arena_launch(
+                        shell,
+                        &mut pending,
+                        name,
+                        GameMode::KillFest,
+                        Some(car_vdf),
+                        Some(vdf_text),
+                        Some(shell.ia_bots),
+                        Some(shell.ia_skill),
+                    );
+                }
+            }
+            ShellAction::GarageDropPart {
+                part,
+                from,
+                corner,
+                under,
+                off_car,
+            } => {
+                let car = shell.current_vehicle(&catalog);
+                let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
+                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car)
+                    && let Some(wp) = all_weapons.get(part)
+                {
+                    let drop = shell.garage.drop_part(
+                        &grid.spaces,
+                        wp,
+                        from,
+                        corner,
+                        under,
+                        off_car,
+                        &all_weapons,
+                    );
+                    let (sound, message) = match drop {
+                        PartDrop::Mounted(bay) => {
+                            shell.garage.active_space_idx = bay;
+                            let space = &grid.spaces[bay].name;
+                            ("fit0.wav", format!("Mounted {} in {space}", wp.name))
+                        }
+                        PartDrop::Removed => ("listclick.wav", format!("Removed {}", wp.name)),
+                        PartDrop::NoFit => {
+                            ("notfit.wav", format!("{} does not fit there", wp.name))
+                        }
+                        PartDrop::Nothing => continue,
+                    };
+                    play_shell_sfx(
+                        &mut commands,
+                        audio_bank.as_deref_mut(),
+                        audio_assets.as_deref_mut(),
+                        vfs.provider.as_ref(),
+                        now_secs,
+                        sound,
+                        0.85,
+                    );
+                    shell.status_message = Some(message);
+                    shell.dirty = true;
+                }
+            }
+            ShellAction::GarageLoadVdf => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let dialog = rfd::FileDialog::new()
+                        .set_title("Load Custom Interstate '82 Vehicle (.vdf)")
+                        .add_filter("Vehicle Definition", &["vdf", "VDF"]);
+                    pending_actions.ask(PickedFor::LoadVdf, move || dialog.pick_file());
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -2610,20 +2732,9 @@ fn shell_button_system(
             ShellAction::PickLocalFolder => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("Select Interstate '82 Game Folder or Addon Mod Dir")
-                        .pick_folder()
-                    {
-                        let count = mount_i82_dir_into_overlay(&dir, &vfs.overlay, 0);
-                        catalog.arenas = scan_arenas(vfs.provider.as_ref());
-                        catalog.garage = build_garage_catalog(vfs.provider.as_ref(), Some(&dir));
-                        shell.game_dir = Some(dir.clone());
-                        shell.status_message = Some(format!(
-                            "Mounted {} ({count} game/archive files)",
-                            dir.display()
-                        ));
-                        shell.dirty = true;
-                    }
+                    let dialog = rfd::FileDialog::new()
+                        .set_title("Select Interstate '82 Game Folder or Addon Mod Dir");
+                    pending_actions.ask(PickedFor::GameFolder, move || dialog.pick_folder());
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -2635,41 +2746,10 @@ fn shell_button_system(
             ShellAction::PickCustomMap => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    if let Some(file) = rfd::FileDialog::new()
+                    let dialog = rfd::FileDialog::new()
                         .set_title("Select Custom Interstate '82 .msa Map")
-                        .add_filter("Interstate '82 Arena", &["msa", "MSA"])
-                        .pick_file()
-                        && let Ok(bytes) = std::fs::read(&file)
-                        && let Some(name) = file.file_name().and_then(|n| n.to_str())
-                    {
-                        vfs.overlay.insert(name, bytes);
-                        if let Some(parent) = file.parent()
-                            && let Ok(rd) = std::fs::read_dir(parent)
-                        {
-                            for ent in rd.flatten() {
-                                let p = ent.path();
-                                if p.is_file()
-                                    && let Some(en) = p.file_name().and_then(|n| n.to_str())
-                                    && is_i82_asset_filename(en)
-                                    && let Ok(b) = std::fs::read(&p)
-                                {
-                                    vfs.overlay.insert_or_mount_zfs(en, b);
-                                }
-                            }
-                        }
-                        catalog.arenas = scan_arenas(vfs.provider.as_ref());
-                        let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
-                        queue_arena_launch(
-                            shell,
-                            &mut pending,
-                            name,
-                            GameMode::KillFest,
-                            Some(car_vdf),
-                            Some(vdf_text),
-                            Some(shell.ia_bots),
-                            Some(shell.ia_skill),
-                        );
-                    }
+                        .add_filter("Interstate '82 Arena", &["msa", "MSA"]);
+                    pending_actions.ask(PickedFor::CustomMap, move || dialog.pick_file());
                 }
                 #[cfg(target_arch = "wasm32")]
                 {

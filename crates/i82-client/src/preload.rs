@@ -10,6 +10,9 @@ pub use desktop::*;
 pub struct Preload {
     /// The level must not spawn yet.
     hold: bool,
+    /// Frames a level without detailed models has waited, so the loading screen is drawn first.
+    #[cfg(not(target_arch = "wasm32"))]
+    waited: u8,
     #[cfg(not(target_arch = "wasm32"))]
     run: Option<desktop::Run>,
 }
@@ -171,6 +174,13 @@ mod desktop {
         vfs: Res<ActiveVfs>,
         mut shell: Option<ResMut<ShellState>>,
     ) {
+        if let Some(sh) = shell.as_deref_mut().filter(|s| s.loading_settle > 0) {
+            sh.loading_settle -= 1;
+            if sh.loading_settle == 0 && pending.next_level.is_none() {
+                sh.loading_level = None;
+                sh.dirty = true;
+            }
+        }
         let next = pending.next_level.as_ref().zip(wanted(&cfg));
         let stale = |r: &Run| next.as_ref().is_none_or(|(level, _)| **level != r.level);
         if preload.run.as_ref().is_some_and(stale)
@@ -181,12 +191,26 @@ mod desktop {
             remaster::preload_done(&old.progress);
         }
         let Some((level, wanted)) = next else {
-            preload.hold = false;
-            if let Some(sh) = shell.as_deref_mut().filter(|s| s.loading_note.is_some()) {
-                sh.loading_note = None;
+            let launching = pending.next_level.is_some();
+            if let Some(sh) = shell.as_deref_mut() {
+                if sh.loading_note.is_some() {
+                    sh.loading_note = None;
+                }
+                if launching && preload.waited < 4 {
+                    preload.waited += 1;
+                    preload.hold = true;
+                    sh.open = true;
+                    return;
+                }
+                if launching {
+                    sh.open = false;
+                }
             }
+            preload.waited = 0;
+            preload.hold = false;
             return;
         };
+        preload.waited = 0;
         let run = preload.run.get_or_insert_with(|| {
             let lineup = Lineup {
                 mode: pending.next_mode,
@@ -249,6 +273,7 @@ mod desktop {
         }
         Preload {
             hold: false,
+            waited: 0,
             run: Some(run),
         }
     }

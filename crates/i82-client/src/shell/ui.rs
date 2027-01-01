@@ -8,6 +8,7 @@ use i82_sim::modes::GameMode;
 use i82_ui::{HudDisplayOptions, LensFlareOverlayState, UiScaleOverride};
 
 use crate::shell::art::ShellArtCache;
+use crate::shell::drag::BayCell;
 use crate::shell::garage::{
     cell_occupant_map, cell_usable, find_weapon, grid_for_vehicle, grid_plate_rim_for_state,
     part_allowed_in_space, part_banned_by_room, room_rule_violations, weapons_with_lost,
@@ -25,6 +26,26 @@ pub struct PendingShellActions {
     pub actions: Vec<ShellAction>,
     pub last_hovered_key: Option<String>,
     pub hover_entered: bool,
+    /// The file window that is open beside the game, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub dialog: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<ShellAction>>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingShellActions {
+    /// Opens a file window beside the game; the pick comes back as `FilePicked`.
+    pub fn ask(
+        &mut self,
+        what: PickedFor,
+        dialog: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+    ) {
+        if self.dialog.is_none() {
+            let answer = crate::native_dialog::open(move || {
+                dialog().map(|path| ShellAction::FilePicked(what, path))
+            });
+            self.dialog = Some(std::sync::Mutex::new(answer));
+        }
+    }
 }
 
 #[derive(Component, Clone)]
@@ -140,6 +161,16 @@ pub struct LoadingScreenContent;
 #[derive(Component)]
 pub struct ShellChatBarRoot;
 
+/// What a desktop file window was opened for.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub enum PickedFor {
+    SaveVdf { filename: String, text: String },
+    LoadVdf,
+    GameFolder,
+    CustomMap,
+}
+
 #[derive(Component, Clone, Debug)]
 pub enum ShellAction {
     Nav(ShellScreen),
@@ -211,6 +242,13 @@ pub enum ShellAction {
     GarageCycleVariant(i32),
     GarageClickCell(u32, u32),
     GarageClickBayCell(usize, u32, u32),
+    GarageDropPart {
+        part: usize,
+        from: Option<BayCell>,
+        corner: Option<BayCell>,
+        under: Option<BayCell>,
+        off_car: bool,
+    },
     GarageAutoPlaceSelected,
     GarageClearSpace,
     GarageRestoreStock,
@@ -218,6 +256,8 @@ pub enum ShellAction {
     GarageRevert,
     GarageSaveVdf,
     GarageLoadVdf,
+    #[cfg(not(target_arch = "wasm32"))]
+    FilePicked(PickedFor, std::path::PathBuf),
     GarageCycleUpgrade(u8, i32),
     GarageEquipAndDrive,
     ChassisSetClassFilter(usize),
@@ -316,7 +356,7 @@ pub struct ShellScroll {
 }
 
 /// Further than this is a drag, not a tap.
-const TAP_SLOP: f32 = 10.;
+pub(crate) const TAP_SLOP: f32 = 10.;
 
 pub fn shell_scroll_system(
     shell: Option<Res<ShellState>>,
@@ -462,7 +502,13 @@ pub fn shell_pointer_hit_test_system(
                 });
             }
         }
-        if clicked && inside && (fired_action.is_none() || (fired_is_backdrop && !is_backdrop)) {
+        // The garage waits for the release there, in case the part is dragged.
+        let waits = scroll_body.is_empty() && matches!(action, ShellAction::GarageClickBayCell(..));
+        if clicked
+            && inside
+            && !waits
+            && (fired_action.is_none() || (fired_is_backdrop && !is_backdrop))
+        {
             fired_action = Some(action.clone());
             fired_is_backdrop = is_backdrop;
         }
@@ -3357,6 +3403,42 @@ fn render_host_mp_screen(
     );
 }
 
+/// One short line for the small panel; a stat the part does not have is left out.
+fn selected_part_facts(part: &i82_sim::catalog::WeaponCatalogEntry) -> String {
+    let mut facts = vec![format!("${}", part.cost)];
+    if part.damage > 0 {
+        facts.push(format!("DMG {}", part.damage));
+    }
+    if part.ammo > 0 {
+        facts.push(format!("Ammo {}", part.ammo));
+    }
+    if part.armor_points >= 100 {
+        facts.push(format!("+{} Armor", part.armor_points / 100));
+    }
+    facts.join(" | ")
+}
+
+/// A panel picture as its own node: on a padded node it would shrink into the padding.
+fn spawn_panel_art(commands: &mut Commands, parent: Entity, image: Handle<Image>, rect: [f32; 4]) {
+    commands.spawn((
+        ChildOf(parent),
+        ImageNode {
+            image,
+            color: Color::WHITE,
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: lx(rect[0]),
+            top: lx(rect[1]),
+            width: lx(rect[2]),
+            height: lx(rect[3]),
+            ..default()
+        },
+    ));
+}
+
 /// Retail 1999 Vehicle Customization (`svcwbg01.rim` + `svcwcr01/04.rim` + all bays + `svcwbg02/03.rim`).
 #[allow(clippy::too_many_arguments)]
 fn render_garage_screen(
@@ -3491,15 +3573,10 @@ fn render_garage_screen(
 
     // 3) Parts list box (`svcwlb01.rim`: x=148, y=68, 210x409)
     let list_bg = art.ensure("svcwlb01.rim", vfs, images).unwrap_or_default();
+    spawn_panel_art(commands, parent, list_bg, [148.0, 68.0, 212.0, 409.0]);
     let list_box = commands
         .spawn((
             ChildOf(parent),
-            ImageNode {
-                image: list_bg,
-                color: Color::WHITE,
-                image_mode: NodeImageMode::Stretch,
-                ..default()
-            },
             Node {
                 position_type: PositionType::Absolute,
                 left: lx(148.0),
@@ -4005,15 +4082,10 @@ fn render_garage_screen(
     }
 
     let info_bg = art.ensure("svcwbg02.rim", vfs, images).unwrap_or_default();
+    spawn_panel_art(commands, parent, info_bg, [558.0, 215.0, 218.0, 206.0]);
     let info_box = commands
         .spawn((
             ChildOf(parent),
-            ImageNode {
-                image: info_bg,
-                color: Color::WHITE,
-                image_mode: NodeImageMode::Stretch,
-                ..default()
-            },
             Node {
                 position_type: PositionType::Absolute,
                 left: lx(558.0),
@@ -4021,10 +4093,10 @@ fn render_garage_screen(
                 width: lx(218.0),
                 height: lx(206.0),
                 padding: UiRect {
-                    left: Val::Px(14.0),
-                    right: lx(22.0),
-                    top: Val::Px(20.0),
-                    bottom: Val::Px(10.0),
+                    left: Val::Px(12.0),
+                    right: Val::Px(44.0),
+                    top: Val::Px(14.0),
+                    bottom: Val::Px(4.0),
                 },
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(4.0),
@@ -4079,7 +4151,7 @@ fn render_garage_screen(
         commands.spawn((
             ChildOf(info_box),
             Text::new(format!(
-                "Mounted: {} parts  |  Click bay cell to mount/remove",
+                "{} parts fitted. Drag parts onto the car, or off it.",
                 shell.garage.placements.len()
             )),
             TextFont {
@@ -4090,7 +4162,7 @@ fn render_garage_screen(
         ));
         let desc_trim = car.description.trim();
         if !desc_trim.is_empty() {
-            let short_desc = shorten(desc_trim, 78);
+            let short_desc = shorten(desc_trim, 62);
             commands.spawn((
                 ChildOf(info_box),
                 Text::new(short_desc),
@@ -4177,7 +4249,7 @@ fn render_garage_screen(
                 },
                 children![
                     (
-                        Text::new(format!("Selected: {} (${})", wp.name, wp.cost)),
+                        Text::new(wp.name.clone()),
                         TextFont {
                             font_size: FontSize::Px(10.5),
                             ..default()
@@ -4185,13 +4257,7 @@ fn render_garage_screen(
                         TextColor(C_AMBER),
                     ),
                     (
-                        Text::new(format!(
-                            "DMG {} | AMMO {} | +{} Armor | {}",
-                            wp.damage,
-                            wp.ammo,
-                            wp.armor_points / 100,
-                            wp.mount_point
-                        )),
+                        Text::new(selected_part_facts(wp)),
                         TextFont {
                             font_size: FontSize::Px(9.8),
                             ..default()
@@ -4212,15 +4278,10 @@ fn render_garage_screen(
     }
 
     let cash_bg = art.ensure("svcwbg03.rim", vfs, images).unwrap_or_default();
+    spawn_panel_art(commands, parent, cash_bg, [558.0, 421.0, 218.0, 83.0]);
     let cash_box = commands
         .spawn((
             ChildOf(parent),
-            ImageNode {
-                image: cash_bg,
-                color: Color::WHITE,
-                image_mode: NodeImageMode::Stretch,
-                ..default()
-            },
             Node {
                 position_type: PositionType::Absolute,
                 left: lx(558.0),
@@ -4228,10 +4289,10 @@ fn render_garage_screen(
                 width: lx(218.0),
                 height: lx(83.0),
                 padding: UiRect {
-                    left: Val::Px(14.0),
-                    right: lx(22.0),
-                    top: Val::Px(16.0),
-                    bottom: Val::Px(8.0),
+                    left: Val::Px(12.0),
+                    right: Val::Px(44.0),
+                    top: Val::Px(8.0),
+                    bottom: Val::Px(36.0),
                 },
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::SpaceBetween,
@@ -4509,12 +4570,26 @@ fn render_chassis_screen(
 
 /// Cuts at a word, and says so.
 fn shorten(text: &str, max: usize) -> String {
+    let text = &plain_punctuation(text);
     if text.chars().count() <= max {
         return text.to_string();
     }
     let cut: String = text.chars().take(max).collect();
     let end = cut.rfind(' ').unwrap_or(cut.len());
-    format!("{}…", cut[..end].trim_end())
+    format!("{}...", cut[..end].trim_end())
+}
+
+/// The menu font has no curly quotes, long dashes or ellipsis, and draws a box for them.
+fn plain_punctuation(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => "'".to_string(),
+            '\u{201C}' | '\u{201D}' => "\"".to_string(),
+            '\u{2013}' | '\u{2014}' => "-".to_string(),
+            '\u{2026}' => "...".to_string(),
+            _ => c.to_string(),
+        })
+        .collect()
 }
 
 /// The original's Component Box: maker, weight, price and the written description.
@@ -4533,7 +4608,7 @@ fn spawn_part_info(
         (part.name.clone(), size + 2., C_AMBER),
         (maker.to_string(), size, C_PHOSPHOR),
         (facts, size, C_RETAIL_GREEN),
-        (part.description.trim().to_string(), size, C_PHOSPHOR),
+        (plain_punctuation(part.description.trim()), size, C_PHOSPHOR),
     ] {
         if text.is_empty() {
             continue;

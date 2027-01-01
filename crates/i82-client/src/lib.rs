@@ -117,6 +117,8 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 pub mod ground_strips;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_dialog;
 pub mod preload;
 pub mod scene;
 pub mod screen_drops;
@@ -1736,7 +1738,6 @@ pub struct VfxAssets {
     pub bug_mat: Handle<StandardMaterial>,
     pub screen_drop_tex: Option<Handle<Image>>,
     pub burn_decal_mat: Handle<StandardMaterial>,
-    pub bullet_spark_mat: Handle<StandardMaterial>,
     pub acid_spray_mat: Handle<StandardMaterial>,
     pub acid_boil_mat: Handle<StandardMaterial>,
     /// Retail `lightning.tga` (DLL `0x1018866b` / `0x101af470`): HaVIK Karpoon sky-to-car bolt.
@@ -1860,7 +1861,6 @@ impl VfxAssets {
         let rain_ripple_tex = load(&mut tex, images, "wfx_rain.tga").or_else(|| wake_tex.clone());
         let snow_tex = load(&mut tex, images, "pfx_snow.tga").or_else(|| dust_tex.clone());
         let burn_decal_tex = load(&mut tex, images, "wfx_burn.tga").or_else(|| oil_tex.clone());
-        let bullet_spark_tex = load(&mut tex, images, "wfx_bul1.tga").or_else(|| flam_tex.clone());
         let acid_spray_tex = load(&mut tex, images, "pfx_acid.tga").or_else(|| chip_tex.clone());
         let acid_boil_tex =
             load(&mut tex, images, "pfx_boil.tga").or_else(|| acid_spray_tex.clone());
@@ -1868,10 +1868,10 @@ impl VfxAssets {
         let oil_fire_fade_mats = std::array::from_fn(|bucket| {
             let alpha = ((bucket + 1) as f32 / 8.0).clamp(0.08, 1.0);
             materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.85, 0.62, alpha),
+                // The picture has a black heart; added light would leave a hollow ring.
+                base_color: Color::WHITE.with_alpha(alpha),
                 base_color_texture: oilfire_tex.clone(),
-                emissive: LinearRgba::new(3.6 * alpha, 1.2 * alpha, 0.2 * alpha, 1.0),
-                alpha_mode: AlphaMode::Add,
+                alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -1957,10 +1957,9 @@ impl VfxAssets {
                 ..default()
             }),
             oil_fire_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.85, 0.62, 0.95),
+                base_color: Color::WHITE,
                 base_color_texture: oilfire_tex,
-                emissive: LinearRgba::new(3.6, 1.2, 0.2, 1.0),
-                alpha_mode: AlphaMode::Add,
+                alpha_mode: AlphaMode::Blend,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -2312,16 +2311,6 @@ impl VfxAssets {
                 base_color: Color::srgba(0.92, 0.88, 0.84, 0.85),
                 base_color_texture: burn_decal_tex,
                 alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
-            bullet_spark_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.96, 0.72, 0.95),
-                base_color_texture: bullet_spark_tex,
-                emissive: LinearRgba::new(7.5, 4.8, 1.4, 1.0),
-                alpha_mode: AlphaMode::Add,
                 unlit: true,
                 double_sided: true,
                 cull_mode: None,
@@ -5439,35 +5428,6 @@ pub fn step_simulation_system(
                                 vfx_assets.smoke_mat.clone()
                             }),
                             Transform::from_translation(*position + Vec3::Y * 1.1),
-                            ChildOf(sim_res.arena_root),
-                        ));
-                    }
-                }
-                SimEvent::VehicleHit {
-                    position,
-                    weapon_class: WeaponClass::Slug | WeaponClass::Cannon,
-                    ..
-                } => {
-                    // Original 1999 wfx_bul1.tga metallic impact spark burst
-                    for k in 0..3 {
-                        let a = (k as f32) * std::f32::consts::TAU / 3.0
-                            + (sim_res.session.sim_time * 13.0);
-                        commands.spawn((
-                            ParticleVfx {
-                                velocity: Vec3::new(
-                                    a.cos() * 4.5,
-                                    3.2 + (k as f32) * 1.1,
-                                    a.sin() * 4.5,
-                                ),
-                                age: 0.0,
-                                max_age: 0.24,
-                                start_scale: 0.48,
-                                end_scale: 0.12,
-                                gravity: 14.0,
-                            },
-                            Mesh3d(vfx_assets.billboard_mesh.clone()),
-                            MeshMaterial3d(vfx_assets.bullet_spark_mat.clone()),
-                            Transform::from_translation(*position + Vec3::Y * 0.25),
                             ChildOf(sim_res.arena_root),
                         ));
                     }
@@ -9363,33 +9323,10 @@ pub fn spawn_sbx_vfx_system(
     let cache = vfx_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
 
     for (pos, radius) in explosions {
+        // No ball models: the code for `exbd_*.six` (0x10084a30) is never called, and the
+        // original does not name `xblastsph` or `xfirsph1` at all.
         if lit {
             commands.spawn((TransientLight::explosion(pos, radius), ChildOf(root)));
-        }
-        for (model_name, max_age, scale_mul) in [
-            ("exbd_fbl.sbx", 0.42_f32, 0.55_f32),
-            ("exbd_cld.sbx", 0.72_f32, 0.75_f32),
-            ("xblastsph.sbx", 0.36_f32, 0.48_f32),
-            ("xfirsph1.sbx", 0.50_f32, 0.42_f32),
-        ] {
-            if let Some(ent) = cache.spawn(
-                &mut commands,
-                Some(root),
-                Transform::from_translation(pos).with_scale(Vec3::splat(0.45)),
-                model_name,
-                ModelLod::All,
-                lit,
-                vfs.provider.as_ref(),
-                &mut meshes,
-                &mut materials,
-                &mut images,
-            ) {
-                commands.entity(ent).insert(ExplosionFlash {
-                    age: 0.0,
-                    max_age,
-                    max_radius: (radius * scale_mul).clamp(1.2, 4.5),
-                });
-            }
         }
     }
 
@@ -12420,7 +12357,12 @@ pub fn process_pending_reload(
             }
             if let Some(sh) = shell_state.as_deref_mut() {
                 sh.completed_load_generation = sh.load_generation;
-                sh.loading_level = None;
+                // The desktop keeps the loading screen over the first, half-drawn frames.
+                if cfg!(target_arch = "wasm32") {
+                    sh.loading_level = None;
+                } else {
+                    sh.loading_settle = crate::shell::state::LOADING_SETTLE_FRAMES;
+                }
                 sh.loading_progress = 1.0;
                 sh.loading_error = None;
                 sh.prev_match_over = new_sim.session.mode_runtime.match_over;
@@ -14083,10 +14025,6 @@ mod wasm_entry {
             "a_cptflb.sbx",
             "a_cptflr.sbx",
             "a_potato.sbx",
-            "exbd_fbl.sbx",
-            "exbd_cld.sbx",
-            "xblastsph.sbx",
-            "xfirsph1.sbx",
             "xplna01.tga",
             "xplna02.tga",
             "xplna03.tga",
@@ -14165,7 +14103,6 @@ mod wasm_entry {
             "pfx_rain.tga",
             "pfx_snow.tga",
             "wfx_burn.tga",
-            "wfx_bul1.tga",
             "pfx_acid.tga",
             "litebeam.tga",
             "hg44sa1.bmp",

@@ -5,6 +5,14 @@ use i82_sim::catalog::{
     GarageCatalog, VehicleCatalogEntry, VehicleVariantEntry, WeaponCatalogEntry,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartDrop {
+    Mounted(usize),
+    Removed,
+    NoFit,
+    Nothing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacedPart {
     pub space_name: String,
@@ -722,6 +730,48 @@ impl GarageEditorState {
             .any(|(dx, dy)| self.try_place_in_grid(spaces, space, part, x - dx, y - dy, weapons))
     }
 
+    /// Drops a dragged part, `from` its old place if it was already mounted. A part that does
+    /// not fit goes back; one dropped beside the car comes off. Returns what happened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drop_part(
+        &mut self,
+        spaces: &[GridSpace],
+        part: &WeaponCatalogEntry,
+        from: Option<(usize, u32, u32)>,
+        corner: Option<(usize, u32, u32)>,
+        under: Option<(usize, u32, u32)>,
+        off_car: bool,
+        weapons: &[WeaponCatalogEntry],
+    ) -> PartDrop {
+        let lifted = from
+            .and_then(|(bay, x, y)| self.index_at(&spaces.get(bay)?.name, x, y, weapons))
+            .map(|i| self.placements.remove(i));
+        if let Some((bay, x, y)) = corner
+            && let Some(space) = spaces.get(bay)
+            && self.try_place_in_grid(spaces, space, part, x, y, weapons)
+        {
+            return PartDrop::Mounted(bay);
+        }
+        if let Some((bay, x, y)) = under
+            && let Some(space) = spaces.get(bay)
+            && self.try_place_under_click(spaces, space, part, x, y, weapons)
+        {
+            return PartDrop::Mounted(bay);
+        }
+        match lifted {
+            Some(_) if off_car => {
+                self.dirty_custom_vdf = true;
+                PartDrop::Removed
+            }
+            Some(placed) => {
+                self.placements.push(placed);
+                PartDrop::NoFit
+            }
+            None if off_car => PartDrop::Nothing,
+            None => PartDrop::NoFit,
+        }
+    }
+
     pub fn try_auto_place_in_grid(
         &mut self,
         spaces: &[GridSpace],
@@ -916,14 +966,25 @@ impl GarageEditorState {
         false
     }
 
-    pub fn remove_at(
-        &mut self,
+    pub fn part_at(
+        &self,
         space_name: &str,
         x: u32,
         y: u32,
         weapons: &[WeaponCatalogEntry],
-    ) -> bool {
-        let idx = self.placements.iter().position(|pl| {
+    ) -> Option<&PlacedPart> {
+        self.index_at(space_name, x, y, weapons)
+            .map(|i| &self.placements[i])
+    }
+
+    fn index_at(
+        &self,
+        space_name: &str,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> Option<usize> {
+        self.placements.iter().position(|pl| {
             if !pl.space_name.eq_ignore_ascii_case(space_name) {
                 return false;
             }
@@ -935,8 +996,17 @@ impl GarageEditorState {
                 && y >= pl.y
                 && y < pl.y + wp.height
                 && part_cell_filled(wp, x - pl.x, y - pl.y)
-        });
-        if let Some(i) = idx {
+        })
+    }
+
+    pub fn remove_at(
+        &mut self,
+        space_name: &str,
+        x: u32,
+        y: u32,
+        weapons: &[WeaponCatalogEntry],
+    ) -> bool {
+        if let Some(i) = self.index_at(space_name, x, y, weapons) {
             self.placements.remove(i);
             self.dirty_custom_vdf = true;
             true
