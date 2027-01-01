@@ -1593,6 +1593,10 @@ pub enum SimEvent {
         #[serde(default)]
         from_handgun: bool,
     },
+    /// A round struck the bare ground.
+    BulletDust {
+        position: Vec3,
+    },
     /// A round struck the player on foot.
     PedestrianShot {
         position: Vec3,
@@ -3045,6 +3049,10 @@ pub(crate) fn step_with_decoys(
         if impact.is_some() || (!round && proj.remaining_life <= 0.) {
             if let Some((hit_pos, hit_target_idx)) = impact {
                 if let Some(normal) = slug_normal {
+                    // 0x1019f580: only where it hit nothing but terrain.
+                    if prop.is_none() && hit_target_idx.is_none() {
+                        events.push(SimEvent::BulletDust { position: hit_pos });
+                    }
                     // 0x101be350 is independent of the projectile's own sound.
                     // A surface already requesting ricochet.wav needs only one cue.
                     let material = prop.and_then(|(id, _)| world.bullet_impact(id, hit_pos));

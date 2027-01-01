@@ -47,9 +47,22 @@ pub enum PuffKind {
     CarFlame,
     /// Type 0x27, `pfx_flame.tga`: streaks off a cutter blade.
     Steel,
+    /// Type 0x02, `pfx_dust.tga`: where a bullet hits the ground.
+    Dust,
+    /// Type 0x0b, `pfx_smk2.tga` in grey 128: at the muzzle of a gun or launcher.
+    Muzzle,
+    /// Type 0x0a, the same in white, for karpoons.
+    DartSmoke,
+    /// Type 0x0c, `pfx_flame.tga`: short flames at the wheels of a jumping car.
+    Jet,
+    /// Type 0x18, `pfx_flare.tga`: a burning piece that leaves smoke. The 1999 program describes
+    /// it but never makes one, so only Lost Features does.
+    Ember,
 }
 
-pub const KINDS: usize = 16;
+pub const KINDS: usize = 21;
+/// 0x10083f98
+const JET_SECONDS: f32 = 0.5;
 /// How long a cutter's spark glows, and how much of its way the streak covers, in seconds.
 const STEEL_LIFE: f32 = 0.6;
 const STEEL_STREAK: f32 = 0.07;
@@ -86,6 +99,8 @@ fn trail_of(class: WeaponClass) -> Option<(PuffKind, f32)> {
             (PuffKind::Missile, 0.5)
         }
         WeaponClass::Mortar => (PuffKind::Shell, 1.0),
+        // 0x1019edd8
+        WeaponClass::Cannon => (PuffKind::Shell, 1.5),
         WeaponClass::KarpoonChip => (PuffKind::Chip, 0.5),
         WeaponClass::KarpoonHavik => (PuffKind::Havik, 0.5),
         WeaponClass::KarpoonMagma => (PuffKind::Magma, 0.5),
@@ -127,6 +142,10 @@ impl Puff {
             PuffKind::Spark => 3.0,
             PuffKind::CarFlame => 0.5 + 0.5 * r,
             PuffKind::Steel => STEEL_LIFE,
+            PuffKind::Dust => 1.0 + 4.0 * r,
+            PuffKind::Muzzle | PuffKind::DartSmoke => 1.0,
+            PuffKind::Jet => 0.3 + 0.3 * r,
+            PuffKind::Ember => 1.0 + 2.0 * r,
         };
         let (vel, accel) = match kind {
             PuffKind::Paint => {
@@ -136,7 +155,9 @@ impl Puff {
             PuffKind::Chaff => (vel, -vel),
             PuffKind::Blaze => (vel, -vel / life),
             PuffKind::Spark | PuffKind::Steel => (vel, Vec3::Y * -9.81),
+            PuffKind::Ember => (vel, Vec3::Y * -19.6),
             PuffKind::Soot => (vel, Vec3::Y * -0.1),
+            PuffKind::Dust => (Vec3::Y * (0.65 / life), Vec3::ZERO),
             _ => (vel, Vec3::ZERO),
         };
         let spins = !matches!(
@@ -146,6 +167,7 @@ impl Puff {
                 | PuffKind::Spark
                 | PuffKind::CarFlame
                 | PuffKind::Steel
+                | PuffKind::Ember
         );
         Self {
             kind,
@@ -168,7 +190,10 @@ impl Puff {
         self.pos += (self.vel + self.drift) * dt;
         let next = self.vel + self.accel * dt;
         // The brake only stops a puff, it never throws it back.
-        let falls = matches!(self.kind, PuffKind::Spark | PuffKind::Steel);
+        let falls = matches!(
+            self.kind,
+            PuffKind::Spark | PuffKind::Steel | PuffKind::Ember
+        );
         self.vel = if falls || next.dot(self.vel) > 0.0 {
             next
         } else {
@@ -177,7 +202,15 @@ impl Puff {
         if self.kind == PuffKind::Chaff {
             self.pos.y -= 0.25 * ((self.age * self.age) - (self.age - dt).powi(2));
         }
-        let slowing = matches!(self.kind, PuffKind::Steam | PuffKind::Soot | PuffKind::Fire);
+        let slowing = matches!(
+            self.kind,
+            PuffKind::Steam
+                | PuffKind::Soot
+                | PuffKind::Fire
+                | PuffKind::Dust
+                | PuffKind::Muzzle
+                | PuffKind::DartSmoke
+        );
         let left = if slowing {
             (1.0 - self.age / self.life).max(0.0)
         } else {
@@ -204,6 +237,10 @@ impl Puff {
             PuffKind::Blaze => 10.0,
             PuffKind::Spark => 0.2,
             PuffKind::Steel => 0.06,
+            PuffKind::Dust => 0.2 + 2.6 * (k - 0.5 * k * k),
+            PuffKind::Muzzle | PuffKind::DartSmoke => 0.4 + 0.6 * k,
+            PuffKind::Jet => 0.4 + 1.2 * k,
+            PuffKind::Ember => 2.0,
             // 0x101813df
             PuffKind::CarFlame => self.width * (1.0 - k),
         }
@@ -218,12 +255,13 @@ impl Puff {
             PuffKind::Paint => (0.0, 1.0),
             PuffKind::Chaff => (0.0, 0.25),
             PuffKind::Steam => (0.5, 0.5),
-            PuffKind::Soot | PuffKind::Fire | PuffKind::Blaze => (0.2, 0.8),
+            PuffKind::Soot | PuffKind::Fire | PuffKind::Blaze | PuffKind::Jet => (0.2, 0.8),
             PuffKind::Spark => return 1.0,
             PuffKind::CarFlame => (0.0, 0.5),
-            PuffKind::Flare => (0.2, 0.3),
+            PuffKind::Flare | PuffKind::Ember => (0.2, 0.3),
             PuffKind::Steel => (0.0, 0.3),
-            PuffKind::Gas => (0.0, 1.0),
+            PuffKind::Gas | PuffKind::Dust => (0.0, 1.0),
+            PuffKind::Muzzle | PuffKind::DartSmoke => (0.0, 0.5),
         };
         let k = self.age / self.life;
         if k < fade_in {
@@ -363,6 +401,8 @@ pub struct ShotPuffs {
     scorch: f32,
     /// Cars with a fresh chip karpoon in them, and for how long.
     gas: Vec<(u32, f32)>,
+    /// Cars whose jump jets burn, for how long, and where each wheel last dropped a flame.
+    jets: Vec<(u32, f32, [Vec3; 4])>,
     rng: u32,
     arena: Option<Entity>,
     slots: Vec<(Handle<Mesh>, Entity)>,
@@ -378,6 +418,7 @@ impl Default for ShotPuffs {
             burning: HashMap::new(),
             scorch: 0.0,
             gas: Vec::new(),
+            jets: Vec::new(),
             rng: 0x1982_0d07,
             arena: None,
             slots: Vec::new(),
@@ -425,6 +466,79 @@ pub fn fire(commands: &mut Commands, pos: Vec3, vel: Vec3) {
 
 pub fn soot(commands: &mut Commands, pos: Vec3, vel: Vec3) {
     queue(commands, PuffKind::Soot, pos, vel);
+}
+
+/// Smoke at the muzzle (0x101c0e2f). Flames and lasers make none.
+pub fn muzzle(commands: &mut Commands, class: WeaponClass, pos: Vec3) {
+    let kind = match class {
+        WeaponClass::Slug
+        | WeaponClass::Cannon
+        | WeaponClass::Rocket
+        | WeaponClass::IrMissile
+        | WeaponClass::RadarMissile
+        | WeaponClass::Mortar => PuffKind::Muzzle,
+        WeaponClass::KarpoonChip | WeaponClass::KarpoonHavik | WeaponClass::KarpoonMagma => {
+            PuffKind::DartSmoke
+        }
+        _ => return,
+    };
+    queue(commands, kind, pos, Vec3::ZERO);
+}
+
+pub fn bullet_dust(commands: &mut Commands, pos: Vec3) {
+    queue(commands, PuffKind::Dust, pos + Vec3::Y * 0.2, Vec3::ZERO);
+}
+
+/// 0x101d0a12..0x101d0d2a: a crash strikes one spark per 200 points of damage and one more.
+/// They fly along the touching faces and keep `drift`, what is left of the cars' speed.
+pub fn crash_sparks(commands: &mut Commands, pos: Vec3, normal: Vec3, drift: Vec3, damage: f32) {
+    let count = (damage * 0.005).round().min(40.0) as usize;
+    let side = normal.cross(Vec3::Y);
+    commands.queue(move |world: &mut World| {
+        let Some(mut puffs) = world.get_resource_mut::<ShotPuffs>() else {
+            return;
+        };
+        for _ in 0..=count {
+            let along = unit(&mut puffs.rng) * 10.0 - 5.0;
+            let up = unit(&mut puffs.rng) * 6.0;
+            let back = unit(&mut puffs.rng) * 0.1;
+            puffs.add(
+                PuffKind::Steel,
+                pos,
+                side * along + Vec3::Y * up - drift * back,
+            );
+            if let Some(spark) = puffs.puffs.last_mut() {
+                spark.drift = drift;
+            }
+        }
+    });
+}
+
+/// Lost Feature: burning pieces out of a large explosion. Number and speed are ours.
+pub fn embers(commands: &mut Commands, pos: Vec3) {
+    let count = if cfg!(target_arch = "wasm32") { 4 } else { 7 };
+    commands.queue(move |world: &mut World| {
+        let Some(mut puffs) = world.get_resource_mut::<ShotPuffs>() else {
+            return;
+        };
+        for _ in 0..count {
+            let way = unit(&mut puffs.rng) * TAU;
+            let out = 4.0 + unit(&mut puffs.rng) * 6.0;
+            let up = 12.0 + unit(&mut puffs.rng) * 8.0;
+            let vel = Vec3::new(way.cos() * out, up, way.sin() * out);
+            puffs.add(PuffKind::Ember, pos, vel);
+        }
+    });
+}
+
+/// The SuCCLeR of this car fired.
+pub fn jump_jets(commands: &mut Commands, car: u32) {
+    commands.queue(move |world: &mut World| {
+        if let Some(mut puffs) = world.get_resource_mut::<ShotPuffs>() {
+            puffs.jets.retain(|(id, ..)| *id != car);
+            puffs.jets.push((car, 0.0, [Vec3::INFINITY; 4]));
+        }
+    });
 }
 
 /// A chip karpoon hit this car.
@@ -562,6 +676,33 @@ impl ShotPuffs {
         self.gas = gas;
     }
 
+    /// 0x10083fd7: a flame every 0.2 m of each wheel's way.
+    fn jet(&mut self, sim: &i82_sim::SimSession, dt: f32) {
+        let mut jets = std::mem::take(&mut self.jets);
+        jets.retain_mut(|(id, age, last)| {
+            let Some(car) = sim.vehicles.iter().find(|v| v.id == *id) else {
+                return false;
+            };
+            for (from, offset) in last.iter_mut().zip(car.spec.wheel_offsets) {
+                let to = car.position + car.rotation * offset;
+                if !from.is_finite() {
+                    *from = to;
+                }
+                let steps = ((from.distance(to) / 0.2) as u32).min(30);
+                for k in 1..=steps {
+                    let at = from.lerp(to, k as f32 / steps as f32);
+                    self.add(PuffKind::Jet, at, Vec3::ZERO);
+                }
+                if steps > 0 {
+                    *from = to;
+                }
+            }
+            *age += dt;
+            *age < JET_SECONDS
+        });
+        self.jets = jets;
+    }
+
     /// 0x100bd3d3: 40 flames a second on whatever part of the body points up (0x10180ec0).
     fn burn_cars(
         &mut self,
@@ -630,8 +771,17 @@ impl ShotPuffs {
 
     fn step(&mut self, dt: f32) {
         let mut smoke = Vec::new();
+        let mut trail = Vec::new();
         self.puffs.retain_mut(|p| {
             let alive = p.step(dt);
+            if p.kind == PuffKind::Ember {
+                // 0x101982e0: white smoke every metre of its way, which `width` counts.
+                p.width += p.vel.length() * dt;
+                if p.width >= 1.0 {
+                    p.width = p.width.fract();
+                    trail.push(p.pos);
+                }
+            }
             let fire = matches!(p.kind, PuffKind::Fire | PuffKind::CarFlame);
             if fire && !p.smoked && p.age >= p.life * 0.5 {
                 p.smoked = true;
@@ -643,6 +793,9 @@ impl ShotPuffs {
             if !car || unit(&mut self.rng) < SMOKE_SHARE {
                 self.add(PuffKind::Soot, pos, Vec3::Y * 2.0);
             }
+        }
+        for pos in trail {
+            self.add(PuffKind::Steam, pos, Vec3::ZERO);
         }
         self.ribbons.retain(|_, r| r.step(dt));
     }
@@ -675,6 +828,7 @@ impl ShotPuffs {
             let shade = match p.kind {
                 PuffKind::Shell => 0.74,
                 PuffKind::Soot => 0.0144,
+                PuffKind::Muzzle => 0.216,
                 _ => 1.0,
             };
             let (u0, u1) = if p.kind == PuffKind::CarFlame {
@@ -763,6 +917,7 @@ pub fn shot_puffs_system(
     state.step(time.delta_secs().min(0.1));
     state.feed(&sim.session);
     state.vent(&sim.session, time.delta_secs().min(0.1));
+    state.jet(&sim.session, time.delta_secs().min(0.1));
     let held = sim.session.local_peer_id.is_none() && shell.is_some_and(|s| s.open);
     if !held {
         state.grind(&sim.session, time.delta_secs().min(0.1));
@@ -882,6 +1037,19 @@ mod tests {
         assert_eq!((sheet.width(), sheet.height()), (4, 2));
         let row = [[1u8; 8], [2; 8]].concat();
         assert_eq!(sheet.data, Some([row.clone(), row].concat()));
+    }
+
+    #[test]
+    fn a_burning_piece_falls_and_leaves_smoke() {
+        let mut puffs = ShotPuffs::default();
+        puffs.add(PuffKind::Ember, Vec3::ZERO, Vec3::new(5.0, 15.0, 0.0));
+        for _ in 0..50 {
+            puffs.step(0.02);
+        }
+        let smoke = puffs.puffs.iter().filter(|p| p.kind == PuffKind::Steam);
+        assert!(smoke.count() > 5);
+        let ember = puffs.puffs.iter().find(|p| p.kind == PuffKind::Ember);
+        assert!(ember.is_none_or(|e| e.vel.y < 0.0));
     }
 
     #[test]

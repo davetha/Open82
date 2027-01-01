@@ -133,6 +133,7 @@ pub mod shell;
 mod shock_ring;
 pub mod storm_bolt;
 pub mod strikes;
+mod weather;
 pub mod wrecks;
 
 use std::collections::HashMap;
@@ -1944,6 +1945,11 @@ impl VfxAssets {
             (flame_tex.clone(), AlphaMode::Add),
             (car_flame_tex, AlphaMode::Blend),
             (flame_tex.clone(), AlphaMode::Add),
+            (dust_tex.clone(), AlphaMode::Blend),
+            (smoke_tex.clone(), AlphaMode::Blend),
+            (smoke_tex.clone(), AlphaMode::Blend),
+            (flame_tex.clone(), AlphaMode::Blend),
+            (flare_tex.clone(), AlphaMode::Add),
             (trail_ribbon_tex, AlphaMode::Blend),
         ];
         let mut slot = 0;
@@ -2451,11 +2457,6 @@ pub struct ParticleVfx {
     pub end_scale: f32,
     pub gravity: f32,
 }
-
-/// Marker for falling rain streak billboards whose 32x32 retail `pfx_rain.tga` sprite is stored
-/// horizontally and must stay rotated 90 degrees relative to the camera each frame.
-#[derive(Component)]
-pub struct RainStreak;
 
 /// The bonnet view keeps clear of the ground. On a car's roof the bonnet is lower than that
 /// height, and a lifted eye would sit inside the floor pan.
@@ -5643,6 +5644,39 @@ pub fn step_simulation_system(
                         ));
                     }
                 }
+                SimEvent::BulletDust { position } => {
+                    puffs::bullet_dust(&mut commands, *position);
+                }
+                SimEvent::VehicleCollision {
+                    a_id,
+                    b_id,
+                    impact_speed,
+                    position,
+                    damage,
+                    ..
+                } if *impact_speed > 5.0 => {
+                    let cars = &sim_res.session.vehicles;
+                    let car = |id: &u32| cars.iter().find(|v| v.id == *id);
+                    if let (Some(a), Some(b)) = (car(a_id), car(b_id)) {
+                        let normal = (b.position - a.position).with_y(0.0).normalize_or(Vec3::X);
+                        let drift = (a.velocity + b.velocity) * 0.45;
+                        let at = *position + Vec3::Y * 0.5;
+                        puffs::crash_sparks(&mut commands, at, normal, drift, *damage);
+                    }
+                }
+                // A hard landing reports the middle of the car and strikes none.
+                SimEvent::Impact {
+                    position, damage, ..
+                } if *damage > 0.0 => {
+                    let near = |v: &&i82_sim::vehicle::VehicleState| {
+                        (0.01..64.0).contains(&v.position.distance_squared(*position))
+                    };
+                    if let Some(car) = sim_res.session.vehicles.iter().find(near) {
+                        let normal = (*position - car.position).with_y(0.0).normalize_or(Vec3::X);
+                        let drift = car.velocity - normal * car.velocity.dot(normal) * 1.1;
+                        puffs::crash_sparks(&mut commands, *position, normal, drift, *damage);
+                    }
+                }
                 SimEvent::LarsImpact { position } => {
                     sim_res.pending_sbx_explosions.push((*position, 18.0));
                 }
@@ -5752,6 +5786,12 @@ pub fn step_simulation_system(
                                 .map(|v| v.rotation)
                         })
                         .unwrap_or(Quat::IDENTITY);
+                    if *class == WeaponClass::SpecialSuccler {
+                        puffs::jump_jets(&mut commands, *vehicle_id);
+                    }
+                    if on_foot.is_none() {
+                        puffs::muzzle(&mut commands, *class, *position);
+                    }
                     match class {
                         WeaponClass::Slug | WeaponClass::Cannon => {
                             if *class == WeaponClass::Slug {
@@ -9500,6 +9540,9 @@ pub fn spawn_sbx_vfx_system(
                 &mut images,
             );
         }
+        if lost && radius >= 4. {
+            puffs::embers(&mut commands, pos);
+        }
         if lit {
             commands.spawn((TransientLight::explosion(pos, radius), ChildOf(root)));
         }
@@ -11035,7 +11078,6 @@ pub fn step_vfx_and_extras_system(
             &mut ParticleVfx,
             &mut Transform,
             Option<&AnimatedXplna>,
-            Option<&RainStreak>,
             Option<&SpinningParticle>,
             Option<&mut RadialExplosionParentVfx>,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
@@ -11115,7 +11157,7 @@ pub fn step_vfx_and_extras_system(
         480
     };
     let mut live_particles: usize = 0;
-    for (e, mut p, mut tf, is_xplna, is_rain, spin, maybe_radial, mut maybe_mat) in &mut part_q {
+    for (e, mut p, mut tf, is_xplna, spin, maybe_radial, mut maybe_mat) in &mut part_q {
         p.age += dt;
         if p.age >= p.max_age || live_particles >= max_particles {
             commands.entity(e).despawn();
@@ -11128,9 +11170,7 @@ pub fn step_vfx_and_extras_system(
         }
         p.velocity.y -= p.gravity * dt;
         tf.translation += p.velocity * dt;
-        tf.rotation = if is_rain.is_some() {
-            cam_rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
-        } else if let Some(sp) = spin {
+        tf.rotation = if let Some(sp) = spin {
             cam_rot * Quat::from_rotation_z(sp.phase + p.age * sp.rate)
         } else {
             cam_rot
@@ -11337,6 +11377,8 @@ pub fn step_vfx_and_extras_system(
         && !bursts.is_empty()
     {
         let burst = bursts.start as u32;
+        // A slow picture covers several bursts, and any of them may be the second or third.
+        let every = |n: u64| bursts.clone().any(|b| b.is_multiple_of(n));
         let since = bursts.clone().count() as f32 / VFX_BURSTS as f32;
         // Missile, mortar, rocket and karpoon trails are in `puffs`.
         for p in &sim.projectiles {
@@ -11358,73 +11400,29 @@ pub fn step_vfx_and_extras_system(
             }
         }
 
-        // Retail Weather_Thunderstorm (m07/m15 pfx_rain.tga) & Weather_Snowing (m13 pfx_snow.tga)
-        if matches!(
-            sim.world.weather,
-            i82_formats::ascii::WeatherKind::Thunderstorm
-                | i82_formats::ascii::WeatherKind::Raining
-                | i82_formats::ascii::WeatherKind::Snowing
-        ) {
-            let is_snow = sim.world.weather == i82_formats::ascii::WeatherKind::Snowing;
+        // 0x1019cb20 (`arg2 == 0`): rings where rain hits water. The drops are in `weather`.
+        if weather::is_rain(sim.world.weather) && sim.world.water_level > 0.01 {
             let focus = sim.player_position();
-            let count = if is_snow { 5 } else { 8 };
-            for (batch, k) in bursts.flat_map(|batch| (0..count).map(move |k| (batch, k))) {
+            for (batch, k) in bursts.clone().flat_map(|b| (0..2).map(move |k| (b, k))) {
                 let seed = (batch as f64 / VFX_BURSTS * 19.3) as f32 + k as f32 * 7.13;
-                let rx = (seed * 3.7).sin() * 28.0;
-                let rz = (seed * 5.3).cos() * 28.0;
-                let ry = 14.0 + (seed * 2.1).sin().abs() * 12.0;
-                let mut ec = commands.spawn((
-                    ParticleVfx {
-                        velocity: if is_snow {
-                            Vec3::new((seed * 1.9).sin() * 1.6, -4.5, (seed * 2.7).cos() * 1.6)
-                        } else {
-                            Vec3::new(1.5, -28.0, 0.8)
+                let out = Vec2::new((seed * 3.7).sin(), (seed * 5.3).cos()) * 21.0;
+                let water_y = sim.world.water_level;
+                let at = Vec3::new(focus.x + out.x, water_y + 0.06, focus.z + out.y);
+                if sim.world.sample_ground(at).height <= water_y + 0.15 {
+                    commands.spawn((
+                        ParticleVfx {
+                            velocity: Vec3::ZERO,
+                            gravity: 0.0,
+                            age: 0.0,
+                            max_age: 0.4,
+                            start_scale: 0.25,
+                            end_scale: 1.15,
                         },
-                        gravity: 0.0,
-                        age: 0.0,
-                        max_age: if is_snow { 2.4 } else { 0.85 },
-                        start_scale: if is_snow { 0.42 } else { 0.72 },
-                        end_scale: if is_snow { 0.36 } else { 0.72 },
-                    },
-                    Mesh3d(vfx_a.billboard_mesh.clone()),
-                    MeshMaterial3d(if is_snow {
-                        vfx_a.snow_mat.clone()
-                    } else {
-                        vfx_a.rain_mat.clone()
-                    }),
-                    Transform::from_translation(focus + Vec3::new(rx, ry, rz)).with_rotation(
-                        if is_snow {
-                            cam_rot
-                        } else {
-                            cam_rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
-                        },
-                    ),
-                    ChildOf(sim_res.arena_root),
-                ));
-                if !is_snow {
-                    ec.insert(RainStreak);
-                    // Retail `0x1019cb20` (`arg2 == 0`): 0.4 s expanding `wfx_rain.tga` ripple on water surfaces.
-                    if k < 2 && sim.world.water_level > 0.01 {
-                        let water_y = sim.world.water_level;
-                        let wp =
-                            Vec3::new(focus.x + rx * 0.75, water_y + 0.06, focus.z + rz * 0.75);
-                        if sim.world.sample_ground(wp).height <= water_y + 0.15 {
-                            commands.spawn((
-                                ParticleVfx {
-                                    velocity: Vec3::ZERO,
-                                    gravity: 0.0,
-                                    age: 0.0,
-                                    max_age: 0.4,
-                                    start_scale: 0.25,
-                                    end_scale: 1.15,
-                                },
-                                Mesh3d(vfx_a.decal_mesh.clone()),
-                                MeshMaterial3d(vfx_a.rain_ripple_mat.clone()),
-                                Transform::from_translation(wp),
-                                ChildOf(sim_res.arena_root),
-                            ));
-                        }
-                    }
+                        Mesh3d(vfx_a.decal_mesh.clone()),
+                        MeshMaterial3d(vfx_a.rain_ripple_mat.clone()),
+                        Transform::from_translation(at),
+                        ChildOf(sim_res.arena_root),
+                    ));
                 }
             }
         }
@@ -11502,7 +11500,7 @@ pub fn step_vfx_and_extras_system(
             if v.mission_hidden {
                 continue;
             }
-            if burst.is_multiple_of(2)
+            if every(2)
                 && let Some(track) = sim_res.skid_tracks.get(&v.id)
                 && let Some(sample) = track.samples.last()
             {
@@ -11547,7 +11545,7 @@ pub fn step_vfx_and_extras_system(
             if !v.destroyed
                 && v.threats.fire_timer <= 0.0
                 && let Some(gray_u8) = v.damage_smoke_gray(sim.world.particle_detail)
-                && burst.is_multiple_of(3)
+                && every(3)
             {
                 // Retail DLL 0x10057219 / 0x10061980..0x10061a66 (R8): living damaged cars with
                 // 0 < condition < 0.5 emit pfx_smk2.tga at ~0.2 s intervals from front headlight
@@ -11571,7 +11569,7 @@ pub fn step_vfx_and_extras_system(
             } else if sim.world.particle_detail > 0.01
                 && v.in_water
                 && v.velocity.length_squared() > 4.0
-                && burst.is_multiple_of(3)
+                && every(3)
             {
                 // Retail DLL 0x100cb610 / 0x1018da5b..0x1018db70: spawn water spray/wakes and
                 // droplets (tfx_watr.tga, tfx_spry.tga, wfx_wake.tga, pfx_drop.tga) at the water
@@ -11598,7 +11596,7 @@ pub fn step_vfx_and_extras_system(
                     Transform::from_translation(wake_pos).with_rotation(cam_rot),
                     ChildOf(sim_res.arena_root),
                 ));
-                if v.velocity.length_squared() > 16.0 && burst.is_multiple_of(3) {
+                if v.velocity.length_squared() > 16.0 && every(3) {
                     let side = v.right()
                         * if (burst / 3).is_multiple_of(2) {
                             1.1
@@ -11621,7 +11619,7 @@ pub fn step_vfx_and_extras_system(
                         ChildOf(sim_res.arena_root),
                     ));
                 }
-            } else if v.grounded && v.speed_mps > 12.0 && burst.is_multiple_of(3) {
+            } else if v.grounded && v.speed_mps > 12.0 && every(3) {
                 // Wave 43A + 89B (DLL 0x1018da5b..0x1018db00): retail surface-specific wheel roost
                 // (tfx_dirt, tfx_ldrt, tfx_gras + pfx_leaf, tfx_snow, pfx_acid, pfx_dust).
                 let ground = sim.world.sample_ground(v.position);
@@ -13484,6 +13482,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         .insert_resource(PendingSceneReload::default())
         .init_resource::<No2FlameState>()
         .init_resource::<puffs::ShotPuffs>()
+        .init_resource::<weather::Weather>()
         .init_resource::<strikes::Strikes>()
         .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, setup_initial_scene)
@@ -13565,6 +13564,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                     .after(camera_controller_system),
                 (
                     strikes::strikes_system.before(puffs::shot_puffs_system),
+                    weather::weather_system,
                     strikes::shock_skin_system.after(sync_sim_visuals_system),
                     strikes::magma_rings_system,
                 )
@@ -17195,6 +17195,7 @@ mod wasm_entry {
         })
         .init_resource::<No2FlameState>()
         .init_resource::<puffs::ShotPuffs>()
+        .init_resource::<weather::Weather>()
         .init_resource::<strikes::Strikes>()
         .init_resource::<i82_render::model::SbxVfxPrototypeCache>()
         .add_systems(Startup, (setup_wasm_camera, wasm_start_level_fetch))
@@ -17277,6 +17278,7 @@ mod wasm_entry {
                     .after(camera_controller_system),
                 (
                     strikes::strikes_system.before(puffs::shot_puffs_system),
+                    weather::weather_system,
                     strikes::shock_skin_system.after(sync_sim_visuals_system),
                     strikes::magma_rings_system,
                 )

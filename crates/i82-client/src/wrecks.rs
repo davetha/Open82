@@ -70,7 +70,8 @@ pub fn wreck_fire(
     seed: u32,
 ) {
     let detail = sim.world.particle_detail.clamp(0.0, 1.0);
-    let share = (0.5 * detail + 0.5) * (1.5 - eye.distance(at.translation) / 200.0);
+    let most = 0.5 * detail + 0.5;
+    let share = (1.0 - (eye.distance(at.translation) - 100.0 * most) / 200.0) * most;
     let wind = sim.particle_wind();
     for k in 0..(4.0 * share).round().max(0.0) as u32 {
         let seed = seed.wrapping_add(k * 977).wrapping_mul(1_664_525);
