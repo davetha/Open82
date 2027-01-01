@@ -1572,7 +1572,8 @@ impl SimWorld {
                 }
 
                 if stf_def.destructible || stf_def.explodes || script_only {
-                    let max_hp = if script_only {
+                    // 0x100b0512: only `Destructible` takes damage.
+                    let max_hp = if script_only || !stf_def.destructible {
                         SCRIPT_ONLY_HP
                     } else {
                         stf_def.hit_points.unwrap_or(100.0).max(1.0)
@@ -1632,7 +1633,11 @@ impl SimWorld {
                 let world_center = pos + rot * local_center;
                 let bounding_radius_xz =
                     (half_extents.x.powi(2) + half_extents.z.powi(2)).sqrt() + 1.0;
-                let max_hp = stf_def.hit_points.unwrap_or(100.0).max(1.0);
+                let max_hp = if stf_def.destructible {
+                    stf_def.hit_points.unwrap_or(100.0).max(1.0)
+                } else {
+                    SCRIPT_ONLY_HP
+                };
                 breakables.push(BreakableProp {
                     prop_id: placement_idx as u32,
                     team: placement.team,
@@ -3276,7 +3281,9 @@ impl SimWorld {
             prop_id: prop.prop_id,
             position: prop.center,
             sound: prop.sound.clone(),
-            loudness: 1.,
+            // The default of 0x101f0919, in 127ths
+            loudness: 80. / 127.,
+            rammed: false,
         });
         // 0x100b24d2..0x100b25ff passes zero damage to the explosion
         // constructor. Keep the effect separate from weapon blast damage.

@@ -98,15 +98,44 @@ impl MaterialExtension for GroundFadeExtension {
     }
 }
 
+/// Tags scenery that is cut off at the clip plane. Batches are long and would otherwise
+/// stand behind the fog as flat fog-coloured shapes in front of the sky.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct ClippedProp;
+
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct PropClipExtension {
+    #[uniform(100)]
+    fade: GroundFade,
+}
+
+pub type ClippedPropMaterial = ExtendedMaterial<StandardMaterial, PropClipExtension>;
+
+impl MaterialExtension for PropClipExtension {
+    fn fragment_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("prop_clip.wesl")).with_source("embedded"),
+        )
+    }
+}
+
 pub struct GroundFadePlugin;
 
 impl Plugin for GroundFadePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "ground_fade.wesl");
+        embedded_asset!(app, "prop_clip.wesl");
         app.add_plugins(MaterialPlugin::<FadingGroundMaterial>::default())
+            .add_plugins(MaterialPlugin::<ClippedPropMaterial>::default())
             .add_systems(
                 PostUpdate,
-                (refit_ground_fade, follow_fog_option, swap_ground_materials).chain(),
+                (
+                    refit_ground_fade,
+                    follow_fog_option,
+                    swap_ground_materials,
+                    swap_prop_materials,
+                )
+                    .chain(),
             );
     }
 }
@@ -117,6 +146,7 @@ fn refit_ground_fade(
     reach: Option<Res<ArenaFogReach>>,
     mut ground: Query<&mut FadingGround>,
     mut fading: ResMut<Assets<FadingGroundMaterial>>,
+    mut clipped: ResMut<Assets<ClippedPropMaterial>>,
 ) {
     let Some(fresh) = reach
         .filter(|r| r.far != ArenaFogReach::far(&r.world, &cfg))
@@ -129,6 +159,43 @@ fn refit_ground_fade(
     }
     for (_, material) in fading.iter_mut() {
         material.extension.fade = fresh.fade;
+    }
+    for (_, material) in clipped.iter_mut() {
+        material.extension.fade = fresh.fade;
+    }
+}
+
+/// Props keep their plain material wherever the ground does not end at the clip plane.
+fn swap_prop_materials(
+    mut commands: Commands,
+    cfg: Res<I82RenderConfig>,
+    reach: Option<Res<ArenaFogReach>>,
+    props: Query<(Entity, &MeshMaterial3d<StandardMaterial>), With<ClippedProp>>,
+    standard: Res<Assets<StandardMaterial>>,
+    mut clipped: ResMut<Assets<ClippedPropMaterial>>,
+) {
+    if props.is_empty() {
+        return;
+    }
+    let Some(fade) = reach.and_then(|r| FadingGround::for_arena(&r.world, &cfg)) else {
+        return;
+    };
+    let mut made: HashMap<AssetId<StandardMaterial>, Handle<ClippedPropMaterial>> =
+        HashMap::default();
+    for (entity, material) in &props {
+        let Some(base) = standard.get(&material.0) else {
+            continue;
+        };
+        let handle = made.entry(material.0.id()).or_insert_with(|| {
+            clipped.add(ExtendedMaterial {
+                base: base.clone(),
+                extension: PropClipExtension { fade: fade.fade },
+            })
+        });
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(MeshMaterial3d(handle.clone()));
     }
 }
 
@@ -180,6 +247,7 @@ mod tests {
         let fade = FadingGround::for_arena(&world, &cfg).unwrap();
         let mut app = App::new();
         app.init_resource::<Assets<FadingGroundMaterial>>()
+            .init_resource::<Assets<ClippedPropMaterial>>()
             .insert_resource(ArenaFogReach::new(&world, &cfg))
             .insert_resource(I82RenderConfig {
                 authentic_1999_fog: true,

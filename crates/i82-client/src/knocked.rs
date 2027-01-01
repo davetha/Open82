@@ -4,11 +4,30 @@
 use bevy::prelude::*;
 use i82_sim::vehicle::GRAVITY;
 
-use crate::ActiveSim;
+use crate::{ActiveSim, FlyingDebris};
 
 const LIFE: f32 = 3.0;
 /// Rammed objects report their impulse as if a car of this mass had hit them.
 pub const CAR_MASS: f32 = i82_sim::world::RAM_MASS_KG;
+
+/// A piece of an exploding object, thrown outward from the middle (`0x100b258b`).
+pub fn thrown_piece(out: Vec3, floor_y: f32, seed: &mut u32) -> FlyingDebris {
+    use std::f32::consts::TAU;
+    let scatter = Vec3::new(
+        swing(seed) * 4.0,
+        swing(seed).abs() * 15.0,
+        swing(seed) * 4.0,
+    );
+    FlyingDebris {
+        velocity: out * 5.0 + scatter,
+        angular_velocity: Vec3::new(swing(seed), swing(seed), swing(seed)) * TAU,
+        age: 0.0,
+        max_age: 10.0,
+        floor_y,
+        emit_fire_smoke: true,
+        travel_accum: 1.5,
+    }
+}
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct KnockedProp {

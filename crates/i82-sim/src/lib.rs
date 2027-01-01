@@ -7860,6 +7860,8 @@ fn load_session_vehicle(
 }
 
 #[cfg(test)]
+mod race_course_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vehicle::{resolve_vehicle_pair, resolve_vehicle_pair_with_iter};

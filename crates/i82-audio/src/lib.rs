@@ -706,9 +706,9 @@ pub fn event_audio_cue_with_pos_opts(
     event_audio_cue_with_pos_opts_for(ev, lost_features_audio, None)
 }
 
-/// 50 to 100 percent, full at 3000 damage (0x101d0748, 0x10063592).
+/// 50 to 100 of 127, loudest at 3000 damage (0x101d0748, 0x10063592).
 fn impact_volume(damage: f32) -> f32 {
-    0.85 * (0.5 + 0.5 * damage / 3000.).clamp(0.5, 1.)
+    (50. + 50. * damage / 3000.).clamp(50., 100.) / 127.
 }
 
 /// Maps a simulation event to a one-shot audio cue.
@@ -748,28 +748,46 @@ pub fn event_audio_cue_with_pos_opts_for(
             } else {
                 0.20
             };
-            Some((mapped.to_ascii_lowercase(), 0.72, min_int, Some(*position)))
+            Some((
+                mapped.to_ascii_lowercase(),
+                RETAIL_DEFAULT_VOL,
+                min_int,
+                Some(*position),
+            ))
         }
         // The oil and fire droppers make their noise themselves.
-        SimEvent::HazardDropped { kind, position, .. } => (*kind
-            == i82_sim::weapons::HazardKind::ProximityMine)
-            .then(|| ("wminedrp.wav".to_string(), 0.72, 0.25, Some(*position))),
+        SimEvent::HazardDropped { kind, position, .. } => {
+            (*kind == i82_sim::weapons::HazardKind::ProximityMine).then(|| {
+                (
+                    "wminedrp.wav".to_string(),
+                    RETAIL_DEFAULT_VOL,
+                    0.25,
+                    Some(*position),
+                )
+            })
+        }
         SimEvent::Explosion {
             look: i82_sim::weapons::BlastLook::Unseen,
             ..
         }
         | SimEvent::CarWanted { .. }
         | SimEvent::LarsImpact { .. } => None,
-        SimEvent::Explosion { position, .. } => {
-            Some(("xplosion.wav".to_string(), 0.85, 0.28, Some(*position)))
-        }
+        SimEvent::Explosion { position, .. } => Some((
+            "xplosion.wav".to_string(),
+            RETAIL_DEFAULT_VOL,
+            0.28,
+            Some(*position),
+        )),
         SimEvent::VehicleDestroyed { on_foot: true, .. }
         | SimEvent::DriverKilled { .. }
         | SimEvent::WreckBlastHit { .. }
         | SimEvent::PotatoDetonated { .. } => None,
-        SimEvent::VehicleDestroyed { position, .. } => {
-            Some(("cardeath.wav".to_string(), 0.90, 0.35, Some(*position)))
-        }
+        SimEvent::VehicleDestroyed { position, .. } => Some((
+            "cardeath.wav".to_string(),
+            RETAIL_DEFAULT_VOL,
+            0.35,
+            Some(*position),
+        )),
         SimEvent::VehicleCollision {
             damage,
             position,
@@ -801,29 +819,28 @@ pub fn event_audio_cue_with_pos_opts_for(
             0.15,
             Some(*position),
         )),
-        SimEvent::DamageAlarm => Some(("ckalarm1.wav".to_string(), 0.50, 0.05, None)),
+        SimEvent::DamageAlarm => Some(("ckalarm1.wav".to_string(), RETAIL_DEFAULT_VOL, 0.05, None)),
         // 0x10094830..0x100949da
         SimEvent::TargetKey { found } => {
             let wav = if *found { "wpselect.wav" } else { "notfit.wav" };
             Some((wav.to_string(), 0.55, 0.10, None))
         }
+        // Always 100 of 127 (0x101be385).
         SimEvent::VehicleHit { position, .. } => {
-            Some(("wmgr1.wav".to_string(), 0.48, 0.16, Some(*position)))
+            Some(("wmgr1.wav".to_string(), 100. / 127., 0.16, Some(*position)))
         }
         SimEvent::PropBroken {
             sound,
             position,
             loudness,
             ..
-        } => Some((
+        } => Some((sound.to_ascii_lowercase(), *loudness, 0.18, Some(*position))),
+        SimEvent::GateSound { sound, position } => Some((
             sound.to_ascii_lowercase(),
-            0.78 * loudness,
-            0.18,
+            RETAIL_DEFAULT_VOL,
+            0.30,
             Some(*position),
         )),
-        SimEvent::GateSound { sound, position } => {
-            Some((sound.to_ascii_lowercase(), 0.76, 0.30, Some(*position)))
-        }
         SimEvent::TransmissionGrind { position, .. } => {
             // Unshipped DLL cue `trnsdmg.wav`: silent in stock 1999 mode, restored in Lost Features mod.
             lost_features_audio.then(|| {
@@ -852,39 +869,48 @@ pub fn event_audio_cue_with_pos_opts_for(
             // silent in stock 1999 mode, restored with shipped counterpart in Lost Features mod.
             lost_features_audio.then(|| (component_damage_wav(2).to_string(), 0.65, 0.30, None))
         }
-        SimEvent::WeaponEmptyClick { .. } => {
-            Some((empty_weapon_click_wav().to_string(), 0.58, 0.25, None))
-        }
+        SimEvent::WeaponEmptyClick { .. } => Some((
+            empty_weapon_click_wav().to_string(),
+            RETAIL_DEFAULT_VOL,
+            0.25,
+            None,
+        )),
         SimEvent::ShieldDeflect { position, .. } => Some((
             shield_deflect_wav().to_string(),
-            0.65,
+            RETAIL_DEFAULT_VOL,
             0.28,
             Some(*position),
         )),
         // The dart's own noise loops while it is attached, see `VehicleState::dart_sounds`.
-        SimEvent::KarpoonHit { position, .. } => {
-            Some(("wkarhit.wav".to_string(), 0.78, 0.25, Some(*position)))
-        }
+        SimEvent::KarpoonHit { position, .. } => Some((
+            "wkarhit.wav".to_string(),
+            RETAIL_DEFAULT_VOL,
+            0.25,
+            Some(*position),
+        )),
         SimEvent::PaintSplat { .. } => None,
-        SimEvent::LarsBeam { position } => {
-            Some(("wlarfirc.wav".to_string(), 0.95, 0.40, Some(*position)))
-        }
+        SimEvent::LarsBeam { position } => Some((
+            "wlarfirc.wav".to_string(),
+            RETAIL_DEFAULT_VOL,
+            0.40,
+            Some(*position),
+        )),
         SimEvent::BulletRicochet { position, .. } => Some((
             bullet_ricochet_wav().to_string(),
-            0.42,
+            RETAIL_DEFAULT_VOL,
             0.22,
             Some(*position),
         )),
         // entaudio.def lists ricochet.wav for a shot pedestrian.
         SimEvent::PedestrianShot { position, .. } => Some((
             bullet_ricochet_wav().to_string(),
-            0.6,
+            RETAIL_DEFAULT_VOL,
             0.22,
             Some(*position),
         )),
         SimEvent::PedestrianRammed { position, .. } => Some((
             ped_hit_by_vehicle_wav().to_string(),
-            0.85,
+            RETAIL_DEFAULT_VOL,
             0.25,
             Some(*position),
         )),
@@ -896,14 +922,24 @@ pub fn event_audio_cue_with_pos_opts_for(
             // Unshipped DLL cues `regencar.wav`/`regenped.wav`: silent in stock 1999 mode, restored in Lost Features mod.
             lost_features_audio.then(|| ("regen.wav".to_string(), 0.62, 0.90, Some(*position)))
         }
-        SimEvent::MineBounce { position } => {
-            Some(("wgrdbnc.wav".to_string(), 0.65, 0.25, Some(*position)))
+        SimEvent::MineBounce { position } => Some((
+            "wgrdbnc.wav".to_string(),
+            RETAIL_DEFAULT_VOL,
+            0.25,
+            Some(*position),
+        )),
+        SimEvent::DriverEjected { .. } => {
+            Some(("pintocar.wav".to_string(), RETAIL_DEFAULT_VOL, 0.35, None))
         }
-        SimEvent::DriverEjected { .. } => Some(("pintocar.wav".to_string(), 0.80, 0.35, None)),
         SimEvent::CountermeasureDeployed { position, .. } => {
             // Retail `gspchaf1/2.wdf` and `gspflar1/2.wdf` both specify `Firing_Sound: mortar.wav`
             // (DLL has no hardcoded override for the 5 specials; `wsmodrop.wav` belongs to cut `gdsmoke.wdf`).
-            Some(("mortar.wav".to_string(), 0.72, 0.20, Some(*position)))
+            Some((
+                "mortar.wav".to_string(),
+                RETAIL_DEFAULT_VOL,
+                0.20,
+                Some(*position),
+            ))
         }
         // One voice at a time: see `MissionVoice`.
         SimEvent::MissionVo { .. }
@@ -1616,7 +1652,11 @@ impl SampleDistances {
             SimEvent::RegenCar { .. } => Self::BLAST,
             SimEvent::VehiclePushed { .. } => Self::INTERACTION,
             // 0x101f0290 creates a fresh handle for transient world sounds.
-            SimEvent::PropBroken { .. } | SimEvent::GateSound { .. } => Self::STANDARD,
+            SimEvent::PropBroken { rammed: true, .. } | SimEvent::GateSound { .. } => {
+                Self::STANDARD
+            }
+            // 0x100b04c6, 0x100b1a91
+            SimEvent::PropBroken { rammed: false, .. } => Self::BLAST,
             _ => Self::for_wav(wav),
         }
     }
@@ -2297,7 +2337,13 @@ mod tests {
             .map(|settings| settings.volume.to_linear())
             .collect();
         volumes.sort_by(f32::total_cmp);
-        assert_eq!(volumes, [bank.sfx_volume * 0.425, bank.sfx_volume * 0.58]);
+        assert_eq!(
+            volumes,
+            [
+                bank.sfx_volume * (RETAIL_DEFAULT_VOL * 0.5),
+                bank.sfx_volume * RETAIL_DEFAULT_VOL
+            ]
+        );
     }
 
     #[test]
@@ -2476,6 +2522,7 @@ mod tests {
         })
         .expect("vehicle hit should produce audio cue");
         assert_eq!(cue.0, "wmgr1.wav");
+        assert_eq!(cue.1, 100. / 127.);
     }
 
     #[test]

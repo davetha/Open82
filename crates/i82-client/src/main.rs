@@ -475,6 +475,7 @@ mod native {
                     (
                         step_flying_debris_system,
                         i82_client::knocked::step_knocked_props_system,
+                        i82_client::rubble::step_rubble_system,
                     )
                         .after(sync_breakable_props_system),
                     step_vfx_and_extras_system.after(sync_sim_visuals_system),

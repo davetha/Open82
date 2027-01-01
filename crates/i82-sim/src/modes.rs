@@ -511,6 +511,97 @@ fn race_score(laps: u32, seconds: f32) -> i32 {
     (base as i32).wrapping_sub((f64::from(seconds) * 100.) as i64 as i32)
 }
 
+/// The shipped arenas have no race course. Takes start points that are far apart and can be
+/// reached from each other, and puts the gates half-way between them, so nobody starts on one.
+fn improvised_course(world: &SimWorld, nav: Option<&i82_formats::aim::AimNavMesh>) -> Vec<Vec3> {
+    const GATES: usize = 6;
+    const MIN_LEG: f32 = 150.;
+    let starts: Vec<Vec3> = world.spawn_points.iter().map(|s| s.position).collect();
+    let way = |a: Vec3, b: Vec3| -> Vec<Vec3> {
+        match nav {
+            Some(nav) => nav
+                .find_path(a.to_array(), b.to_array(), nav.tris.len())
+                .into_iter()
+                .map(Vec3::from_array)
+                .collect(),
+            None => crate::road_route::find(world, a, b),
+        }
+    };
+    let spread = |from: Vec3| {
+        let mut picked = vec![from];
+        let mut left = starts.clone();
+        while picked.len() < GATES {
+            let gap = |p: &Vec3| {
+                picked
+                    .iter()
+                    .map(|q| q.distance(*p))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            left.retain(|p| gap(p) >= MIN_LEG);
+            let Some(next) =
+                (0..left.len()).max_by(|&a, &b| gap(&left[a]).total_cmp(&gap(&left[b])))
+            else {
+                break;
+            };
+            let next = left.swap_remove(next);
+            if !way(from, next).is_empty() && !way(next, from).is_empty() {
+                picked.push(next);
+            }
+        }
+        picked
+    };
+    // A first start point may be cut off from all others.
+    let mut corners: Vec<Vec3> = Vec::new();
+    for &from in &starts {
+        let picked = spread(from);
+        if picked.len() > corners.len() {
+            corners = picked;
+        }
+        if corners.len() >= 4 {
+            break;
+        }
+    }
+    let middle = corners.iter().copied().sum::<Vec3>() / corners.len().max(1) as f32;
+    let turn = |p: &Vec3| (p.z - middle.z).atan2(p.x - middle.x);
+    corners.sort_by(|a, b| turn(a).total_cmp(&turn(b)));
+    let mut gates: Vec<Vec3> = Vec::new();
+    for (i, &a) in corners.iter().enumerate() {
+        let path = way(a, corners[(i + 1) % corners.len()]);
+        let Some(mut gate) = half_way(&path) else {
+            continue;
+        };
+        // The way is straightened and may cross a hill; the mesh itself is where cars drive.
+        if let Some(nav) = nav
+            && let Some(tri) = nav.find_nearest_tri(gate.to_array())
+        {
+            gate = Vec3::from_array(nav.tris[tri].centroid);
+        }
+        if gates.iter().all(|g| g.distance(gate) >= MIN_LEG * 0.5) {
+            gates.push(gate);
+        }
+    }
+    // Start the lap at the gate that lies best for everybody.
+    let first = (0..gates.len()).min_by(|&a, &b| {
+        let far = |g: usize| starts.iter().map(|s| s.distance(gates[g])).sum::<f32>();
+        far(a).total_cmp(&far(b))
+    });
+    gates.rotate_left(first.unwrap_or(0));
+    gates
+}
+
+fn half_way(path: &[Vec3]) -> Option<Vec3> {
+    let total: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total * 0.5;
+    for w in path.windows(2) {
+        let leg = w[0].distance(w[1]);
+        if leg >= left {
+            return Some(w[0].lerp(w[1], left / leg.max(0.01)));
+        }
+        left -= leg;
+    }
+    path.last().copied()
+}
+
 impl ModeRuntime {
     const TICKS_PER_SECOND: f64 = 80.;
 
@@ -605,31 +696,13 @@ impl ModeRuntime {
         };
 
         let race = if mode == GameMode::Race {
+            let nav = crate::ai::race_nav(world);
             let mut cps = if world.race_checkpoints.len() >= 2 {
                 let mut route = world.race_checkpoints.clone();
                 route.extend(world.race_finish);
                 route
             } else {
-                let raw_cps: Vec<Vec3> = world
-                    .spawn_points
-                    .iter()
-                    .step_by((world.spawn_points.len() / 6).max(1))
-                    .take(6)
-                    .map(|s| s.position)
-                    .collect();
-                if raw_cps.len() >= 3 {
-                    // Order improvised checkpoints into a smooth perimeter circuit by angle around centroid
-                    let centroid = raw_cps.iter().copied().sum::<Vec3>() / raw_cps.len() as f32;
-                    let mut ordered = raw_cps;
-                    ordered.sort_by(|a, b| {
-                        let ang_a = (a.z - centroid.z).atan2(a.x - centroid.x);
-                        let ang_b = (b.z - centroid.z).atan2(b.x - centroid.x);
-                        ang_a.total_cmp(&ang_b)
-                    });
-                    ordered
-                } else {
-                    raw_cps
-                }
+                improvised_course(world, nav.as_ref())
             };
             if cps.len() < 3 {
                 let c = vehicles
@@ -647,7 +720,7 @@ impl ModeRuntime {
                 checkpoints: cps,
                 total_laps: 0,
                 completed_lap_secs: Default::default(),
-                nav: crate::ai::race_nav(world),
+                nav,
             })
         } else {
             None

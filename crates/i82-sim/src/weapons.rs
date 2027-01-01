@@ -1463,8 +1463,10 @@ pub enum SimEvent {
         prop_id: u32,
         position: Vec3,
         sound: String,
-        /// 1 is the full sound; a car's gentle push is quieter.
+        /// Playing volume; a car's gentle push is quieter.
         loudness: f32,
+        /// Knocked over by a car, which is not heard as far.
+        rammed: bool,
     },
     GateSound {
         sound: String,

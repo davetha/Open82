@@ -126,6 +126,7 @@ pub mod native_dialog;
 pub mod pad_map;
 pub mod preload;
 pub mod puffs;
+pub mod rubble;
 pub mod scene;
 pub mod screen_drops;
 pub mod shell;
@@ -192,12 +193,12 @@ use i82_formats::image_fmt::{decode_bmp, decode_tga};
 use i82_formats::mrm::MrmTerrain;
 use i82_formats::sbx::SbxModel;
 use i82_render::model::{
-    HANDGUN_READY, ModelLod, composite_cockpit_radar_panel, composite_cockpit_weapons_panel,
-    composite_cockpit_windshield, resolve_sbx_bytes, sample_sbx_clip, sample_sbx_clip_clamped,
-    sample_uv_offsets, sample_vehicle_handgun, sbx_clip_duration, spawn_sbx_animated_rig,
-    spawn_sbx_damage_shards, spawn_sbx_model, spawn_vehicle, spawn_vehicle_chunks,
-    spawn_vehicle_pov_handgun, spawn_vehicle_with_cockpit_opt, spawn_vehicle_with_lod,
-    update_cockpit_gauge_mesh,
+    HANDGUN_READY, ModelLod, ShardKind, composite_cockpit_radar_panel,
+    composite_cockpit_weapons_panel, composite_cockpit_windshield, resolve_sbx_bytes,
+    sample_sbx_clip, sample_sbx_clip_clamped, sample_uv_offsets, sample_vehicle_handgun,
+    sbx_clip_duration, spawn_sbx_animated_rig, spawn_sbx_damage_shards, spawn_sbx_model,
+    spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun, spawn_vehicle_with_cockpit_opt,
+    spawn_vehicle_with_lod, update_cockpit_gauge_mesh,
 };
 use i82_render::realism::{
     AerialHaze, DYNAMIC_LIGHT_SLOTS, DynamicLightSource, cinematic_components, fire_flicker,
@@ -9986,7 +9987,7 @@ pub fn sync_breakable_props_system(
                 sim_res.arena_root,
                 bp.initial_transform,
                 &model,
-                true,
+                ShardKind::Window,
                 vfs.provider.as_ref(),
                 &mut textures,
                 &mut meshes,
@@ -9996,7 +9997,8 @@ pub fn sync_breakable_props_system(
             && !shards.is_empty()
         {
             commands.entity(entity).despawn();
-            for (idx, (shard_ent, shard_pos)) in shards.into_iter().enumerate() {
+            for (idx, shard) in shards.into_iter().enumerate() {
+                let (shard_ent, shard_pos) = (shard.root, shard.at);
                 let h = ((bp.prop_id.wrapping_mul(31) ^ (idx as u32).wrapping_mul(17)) & 0xff)
                     as f32
                     / 255.0;
@@ -10025,11 +10027,48 @@ pub fn sync_breakable_props_system(
             continue;
         }
 
-        if !bp.is_window
-            && let Ok(bytes) = resolve_sbx_bytes(&bp.geom_file, vfs.provider.as_ref())
-            && let Ok(model) = SbxModel::parse(&bytes)
-            && model.find_node("H_DEAD").is_some()
-        {
+        // Only a car gives an impulse of this size; shots and blasts report other values.
+        let rammed = prop.impact_velocity.length_squared() > 10_000.0;
+        let model = resolve_sbx_bytes(&bp.geom_file, vfs.provider.as_ref())
+            .and_then(|bytes| Ok(SbxModel::parse(&bytes)?));
+        let model = match model {
+            Ok(model) => model,
+            Err(e) => {
+                warn!("destroyed object {}: {e}", bp.geom_file);
+                commands.entity(entity).remove::<BreakablePropVisual>();
+                continue;
+            }
+        };
+        let mut pieces = |commands: &mut Commands, kind| {
+            spawn_sbx_damage_shards(
+                commands,
+                sim_res.arena_root,
+                bp.initial_transform,
+                &model,
+                kind,
+                vfs.provider.as_ref(),
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )
+            .unwrap_or_else(|e| {
+                warn!("pieces of {}: {e}", bp.geom_file);
+                Vec::new()
+            })
+        };
+        if !rammed {
+            let inverse = bp.initial_transform.to_matrix().inverse();
+            for piece in pieces(&mut commands, ShardKind::Chunk) {
+                let out = inverse.transform_point3(piece.at).normalize_or_zero();
+                commands.entity(piece.root).insert(knocked::thrown_piece(
+                    out,
+                    floor_y,
+                    &mut throws,
+                ));
+            }
+        }
+        if model.find_node("H_DEAD").is_some() {
             // Retail 0x100b2aa7: replace destroyed towers/trailers/structures with permanent H_DEAD
             // ruins, after playing the H_ANIM fall (0x100b28df) when there is one.
             commands.entity(entity).despawn();
@@ -10073,8 +10112,7 @@ pub fn sync_breakable_props_system(
             continue;
         }
 
-        // Only a car gives an impulse of this size; shots and blasts report other values.
-        if prop.impact_velocity.length_squared() > 10_000.0 {
+        if rammed {
             commands
                 .entity(entity)
                 .remove::<BreakablePropVisual>()
@@ -10087,26 +10125,23 @@ pub fn sync_breakable_props_system(
             continue;
         }
 
-        let seed = (bp.prop_id.wrapping_mul(1103515245) & 0xff) as f32 / 255.0;
-        let launch_vel =
-            base_vel * 0.85 + Vec3::new((seed - 0.5) * 6.0, 8.5 + seed * 4.5, (0.5 - seed) * 6.0);
-        let spin = Vec3::new(
-            (seed - 0.5) * 12.0 + 4.5,
-            (0.5 - seed) * 10.0,
-            (seed - 0.5) * 12.0,
-        );
-        commands
-            .entity(entity)
-            .remove::<BreakablePropVisual>()
-            .insert(FlyingDebris {
-                velocity: launch_vel,
-                angular_velocity: spin,
-                age: 0.0,
-                max_age: 3.4,
-                floor_y,
-                emit_fire_smoke: false,
-                travel_accum: 0.0,
-            });
+        let heap = pieces(&mut commands, ShardKind::Whole);
+        if heap.is_empty() {
+            commands.entity(entity).remove::<BreakablePropVisual>();
+            continue;
+        }
+        commands.entity(entity).despawn();
+        let hit = -(bp.initial_transform.rotation.inverse() * prop.impact_velocity)
+            .normalize_or(Vec3::ONE);
+        for (i, part) in heap.iter().flat_map(|piece| &piece.parts).enumerate() {
+            rubble::crumble(
+                &mut commands,
+                &meshes,
+                (part.0, &part.1),
+                hit,
+                bp.prop_id.wrapping_mul(31) ^ i as u32,
+            );
+        }
     }
 }
 
@@ -13300,6 +13335,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 (
                     step_flying_debris_system,
                     knocked::step_knocked_props_system,
+                    rubble::step_rubble_system,
                 )
                     .after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),
@@ -16996,6 +17032,7 @@ mod wasm_entry {
                 (
                     step_flying_debris_system,
                     knocked::step_knocked_props_system,
+                    rubble::step_rubble_system,
                 )
                     .after(sync_breakable_props_system),
                 step_vfx_and_extras_system.after(camera_controller_system),

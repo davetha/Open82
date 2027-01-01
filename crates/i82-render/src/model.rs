@@ -1622,6 +1622,9 @@ impl StaticSbxPrototypeCache {
                         hidden_beyond(prop_vis_max, half),
                         ChildOf(batch_root),
                     ));
+                    if bucket.uv_anim.is_none() {
+                        ent.insert(crate::ground_fade::ClippedProp);
+                    }
                     if let Some(offsets) = bucket.uv_anim
                         && self.uv_anim_spawned.insert(mat_id)
                     {
@@ -1711,6 +1714,9 @@ impl StaticSbxPrototypeCache {
                 hidden_beyond(prop_vis_max, half),
                 ChildOf(batch_root),
             ));
+            if bucket.uv_anim.is_none() {
+                ent.insert(crate::ground_fade::ClippedProp);
+            }
             if let Some(offsets) = bucket.uv_anim
                 && self.uv_anim_spawned.insert(mat_id)
             {
@@ -2497,12 +2503,15 @@ pub fn spawn_static_sbx_cached(
                 let size = transform.scale.abs().max_element();
                 let half = half_diagonal(part.positions.iter().copied()) * size;
                 submesh.insert(hidden_beyond(distance, half));
+                if part.uv_anim.is_none() {
+                    submesh.insert(crate::ground_fade::ClippedProp);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(detailed) = &detailed {
                 let size = transform.scale.abs().max_element();
                 let half = half_diagonal(part.positions.iter().copied()) * size;
-                submesh.remove::<crate::FogCulled>();
+                submesh.remove::<(crate::FogCulled, crate::ground_fade::ClippedProp)>();
                 submesh.insert(detailed.beyond(vis_distance.map(|d| d + half)));
             }
             if let Some(offsets) = &part.uv_anim
@@ -3241,19 +3250,38 @@ pub fn spawn_sbx_model_opts(
     Ok(root)
 }
 
+/// Which nodes of a destroyed object [`spawn_sbx_damage_shards`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardKind {
+    Window,
+    /// The pieces modelled for the explosion (`0x100b2546`).
+    Chunk,
+    /// The intact object, with meshes that can be reshaped afterwards.
+    Whole,
+}
+
+#[derive(Debug)]
+pub struct Shard {
+    pub root: Entity,
+    pub at: Vec3,
+    /// One mesh per material.
+    pub parts: Vec<(Entity, Handle<Mesh>)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sbx_damage_shards(
     commands: &mut Commands,
     parent: Entity,
     prop_transform: Transform,
     model: &SbxModel,
-    is_window: bool,
+    kind: ShardKind,
     vfs: &dyn VfsProvider,
     textures: &mut TextureCache,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-) -> RenderResult<Vec<(Entity, Vec3)>> {
+) -> RenderResult<Vec<Shard>> {
+    let is_window = kind == ShardKind::Window;
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
     for mat in &model.materials {
         let (tex_handle, has_alpha) = if let Some(tex_name) = &mat.texture_name {
@@ -3311,13 +3339,24 @@ pub fn spawn_sbx_damage_shards(
         let Some(mesh) = &node.mesh else {
             continue;
         };
-        let ancestors = ancestor_names(model, node_idx);
-        let in_damage = ancestors
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case("H_DAMAGE") || n.eq_ignore_ascii_case("H_ANIM"));
-        if !in_damage {
+        let under = |names: &[&str]| {
+            ancestor_names(model, node_idx)
+                .iter()
+                .any(|a| names.iter().any(|n| a.eq_ignore_ascii_case(n)))
+        };
+        let wanted = match kind {
+            ShardKind::Window => under(&["H_DAMAGE", "H_ANIM"]),
+            ShardKind::Chunk => under(&["H_CHUNK"]),
+            ShardKind::Whole => should_render_node(model, node_idx, ModelLod::Lod1),
+        };
+        if !wanted {
             continue;
         }
+        let usage = if kind == ShardKind::Whole {
+            RenderAssetUsages::default()
+        } else {
+            RenderAssetUsages::RENDER_WORLD
+        };
 
         let world_tf = safe_transform_from_mat4(prop_mat * model.world_transform(node_idx));
         let mut by_mat: BTreeMap<u16, Vec<(usize, &SbxFace)>> = BTreeMap::new();
@@ -3331,22 +3370,31 @@ pub fn spawn_sbx_damage_shards(
         let shard_root = commands
             .spawn((world_tf, Visibility::default(), ChildOf(parent)))
             .id();
+        let mut parts = Vec::new();
         for (mat_idx, faces) in by_mat {
-            let Some(bevy_mesh) = build_submesh(mesh, &faces) else {
+            let Some(bevy_mesh) = build_submesh_with_usage(mesh, &faces, usage) else {
                 continue;
             };
             let mat_handle = mat_handles
                 .get(mat_idx as usize)
                 .cloned()
                 .unwrap_or_else(|| fallback_mat.clone());
-            commands.spawn((
-                Mesh3d(meshes.add(bevy_mesh)),
-                MeshMaterial3d(mat_handle),
-                Transform::IDENTITY,
-                ChildOf(shard_root),
-            ));
+            let mesh = meshes.add(bevy_mesh);
+            let part = commands
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(mat_handle),
+                    Transform::IDENTITY,
+                    ChildOf(shard_root),
+                ))
+                .id();
+            parts.push((part, mesh));
         }
-        shards.push((shard_root, world_tf.translation));
+        shards.push(Shard {
+            root: shard_root,
+            at: world_tf.translation,
+            parts,
+        });
     }
 
     Ok(shards)
