@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=263";
+import init, * as wasm from "./pkg/i82_client.js?v=264";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -8,10 +8,11 @@ const mobileOverlay = document.getElementById("mobile-controls");
 const dirInput = document.getElementById("file-picker-dir");
 const msaInput = document.getElementById("file-picker-msa");
 
-const isTouchDevice =
+// A laptop with a touchscreen gets the buttons only once somebody touches it.
+const canTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
+let isTouchDevice =
   window.matchMedia?.("(pointer: coarse)").matches ||
-  "ontouchstart" in window ||
-  navigator.maxTouchPoints > 0;
+  (canTouch && !window.matchMedia?.("(any-pointer: fine)").matches);
 
 const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 const IMA_STEP_TABLE = [
@@ -987,7 +988,13 @@ function syncTouchLabels() {
 }
 
 function bindMobileControls() {
-  if (!isTouchDevice) return;
+  if (!isTouchDevice) {
+    window.addEventListener("touchstart", () => {
+      isTouchDevice = true;
+      bindMobileControls();
+    }, { once: true, passive: true });
+    return;
+  }
   document.body.classList.add("is-touch");
   const track = document.getElementById("mc-steer-track");
   const knob = document.getElementById("mc-steer-knob");
@@ -1433,7 +1440,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=263", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=264", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
