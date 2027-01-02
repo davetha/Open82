@@ -8297,8 +8297,8 @@ fn wave122_laser_and_flame() {
     let mut sim = wave107_session();
     let mut enemy = wave103_roster().remove(1);
     let car = &sim.vehicles[0];
-    let origin = car.position + car.spec.mount_local("Front1", false);
     sim.vehicle_weapons[0] = vec![weapon108("Cutting_Laser", 5, 0.5, 4800., "Front1")];
+    let origin = sim.vehicle_weapons[0][0].muzzle(car, Vec3::Z, &sim.world);
     let mut shoot = |s: &mut crate::SimSession, pos| {
         enemy.position = pos;
         s.vehicle_weapons[0][0].step_cooldown(FIXED_DT);
@@ -11939,7 +11939,8 @@ fn wave139_window() {
         sim.step(FIXED_DT, &cmd);
         let ammo = sim.vehicle_weapons[0][0].ammo;
         assert_eq!(ammo, if direct || side == 0 { 49 } else { 50 });
-        let count = |sim: &crate::SimSession| sim.projectiles.iter().filter(|p| p.from_handgun).count();
+        let count =
+            |sim: &crate::SimSession| sim.projectiles.iter().filter(|p| p.from_handgun).count();
         // 0x1007afa0: the arm comes out first, for two thirds of a second.
         for _ in 1..53 {
             assert_eq!(count(&sim), 0);

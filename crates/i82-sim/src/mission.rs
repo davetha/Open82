@@ -150,6 +150,8 @@ pub struct Artillery {
     slew: Vec2,
     burst_end: f32,
     next_burst: f32,
+    /// What is left of each laser's own burst.
+    laser_left: Vec<f32>,
     rng: u32,
 }
 
@@ -243,6 +245,8 @@ impl Artillery {
 
 #[derive(Debug, Clone)]
 pub enum MissionAction {
+    /// The line of the last objective goes (0x1000aa00 writes an empty one).
+    NoticeCleared,
     ObjectiveRevealed {
         index: usize,
         text: String,
@@ -362,6 +366,8 @@ pub struct MissionRuntime {
     globals: Vec<i32>,
     threads: Vec<VmThread>,
     active_objectives: BTreeSet<usize>,
+    /// What was still to do when the mission was lost. It stays on the map (0x1000beca).
+    lost_objectives: BTreeSet<usize>,
     completed_objectives: BTreeSet<usize>,
     pub presentation: MissionPresentation,
     aggression: HashMap<i32, i32>,
@@ -503,6 +509,7 @@ impl MissionRuntime {
             threads,
             objective_lines: Vec::new(),
             active_objectives: BTreeSet::new(),
+            lost_objectives: BTreeSet::new(),
             completed_objectives: BTreeSet::new(),
             presentation: MissionPresentation::default(),
             aggression: HashMap::new(),
@@ -730,6 +737,7 @@ impl MissionRuntime {
                         offset: Vec3::ZERO,
                         slew: Vec2::ZERO,
                         burst_end: 0.0,
+                        laser_left: Vec::new(),
                         next_burst: 0.0,
                         rng: placement as u32 + 1,
                     },
@@ -1396,7 +1404,22 @@ impl MissionRuntime {
             let predicted = point + velocity * flight;
             // 0x1004f5cd: a burst pulls every trigger at any distance, like held buttons. The 200 m
             // and laser range tests belong to the weapons' own decisions before it.
-            if !gun.track(predicted, now, dt) {
+            let bursting = gun.track(predicted, now, dt);
+            // 0x1004f55f: besides, a laser opens up by itself once it points at the target.
+            let nerve = crate::ai::LaserNerve::new(gun.rate, gun.skill);
+            let body = &gun.shooter;
+            gun.laser_left.resize(gun.weapons.len(), 0.);
+            for (slot, left) in gun.weapons.iter().zip(&mut gun.laser_left) {
+                *left = (*left - dt).max(0.);
+                if slot.class == crate::WeaponClass::Laser && *left <= 0. {
+                    let bore = slot.bore(body);
+                    let mount = (body.spec).muzzle_local_for_mount(&slot.mount, slot.turreted);
+                    let muzzle = body.position + body.rotation * mount;
+                    *left = crate::ai::laser_burst(&nerve, muzzle, bore, pos, slot, &mut gun.rng)
+                        .unwrap_or(0.);
+                }
+            }
+            if !bursting && gun.laser_left.iter().all(|left| *left <= 0.) {
                 continue;
             }
             let error = Quat::from_rotation_arc(
@@ -1408,8 +1431,8 @@ impl MissionRuntime {
                 velocity,
                 error,
             };
-            for slot in gun.weapons.iter_mut().take(6) {
-                if slot.cooldown <= 0. && slot.ammo > 0 {
+            for (slot, left) in gun.weapons.iter_mut().zip(&gun.laser_left).take(6) {
+                if (bursting || *left > 0.) && slot.cooldown <= 0. && slot.ammo > 0 {
                     fire(&gun.shooter, slot, &aim);
                 }
             }
@@ -1442,11 +1465,11 @@ impl MissionRuntime {
 
     /// The list beside the map: every line shown so far, and whether it is done.
     pub fn objective_rows(&self) -> Vec<(String, bool)> {
-        self.active_objectives
-            .union(&self.completed_objectives)
+        let open = &self.active_objectives | &self.lost_objectives;
+        open.union(&self.completed_objectives)
             .filter_map(|&idx| {
                 let text = self.objective_lines.get(idx.checked_sub(1)?)?;
-                Some((text.clone(), !self.active_objectives.contains(&idx)))
+                Some((text.clone(), !open.contains(&idx)))
             })
             .collect()
     }
@@ -2636,6 +2659,9 @@ impl MissionRuntime {
                 self.presentation.notification = usize::try_from(index)
                     .ok()
                     .filter(|&i| (1..=self.notifications.len()).contains(&i));
+                if self.presentation.notification.is_none() {
+                    actions.push(MissionAction::NoticeCleared);
+                }
             }
             "musicPlay" => {
                 // The track number also indexes the WAV validity flag at
@@ -3258,7 +3284,7 @@ impl MissionRuntime {
                     _ => self.objectives.failure_quip.clone(),
                 };
                 let delay = if name == "fail" { 0 } else { arg_val(0) };
-                self.active_objectives.clear();
+                self.lost_objectives.append(&mut self.active_objectives);
                 self.objective_owners.clear();
                 self.beacons.clear();
                 self.announce(view.sim_time, delay, false, quip, reason, actions);

@@ -140,7 +140,10 @@ impl PedAnimState {
 
     /// Nothing else moves the body until the clip is over.
     fn on_the_spot(self) -> bool {
-        matches!(self, Self::Punch | Self::SwitchOver | Self::SwitchBack)
+        matches!(
+            self,
+            Self::Landing | Self::Punch | Self::SwitchOver | Self::SwitchBack
+        )
     }
 }
 
@@ -179,6 +182,9 @@ pub struct PedestrianState {
     pub(crate) fall_origin: Option<f32>,
     /// In the air because of our own jump key, which the original does not have.
     pub(crate) jumped: bool,
+    /// The landing now shown ended a jump.
+    #[serde(default)]
+    pub(crate) sprang: bool,
     #[serde(default)]
     pub anim_state: PedAnimState,
     /// Seconds into the override. Loop fall, hold the final collapse pose.
@@ -261,6 +267,7 @@ impl Default for PedestrianState {
             jump_height: 2.0,
             fall_origin: None,
             jumped: false,
+            sprang: false,
             anim_state: PedAnimState::Locomotion,
             anim_time: 0.,
             gait: PedAnimState::Locomotion,
@@ -478,6 +485,7 @@ impl PedestrianState {
     pub(crate) fn survive_landing(&mut self, health: f32) {
         self.health = health;
         self.thrown_by = None;
+        self.sprang = false;
         self.set_anim(PedAnimState::Landing);
     }
 
@@ -1355,7 +1363,8 @@ impl PedestrianState {
         if self.anim_state == PedAnimState::Collapse {
             return;
         }
-        if self.anim_state.on_the_spot() {
+        // A jump is Open82's own, and nobody has to wait after one.
+        if self.anim_state.on_the_spot() && !self.sprang {
             let punches = self.anim_state == PedAnimState::Punch;
             input = PedestrianInput {
                 turn_yaw: if punches { input.turn_yaw } else { 0. },
@@ -2159,6 +2168,11 @@ impl PedestrianState {
                     self.set_anim(PedAnimState::Collapse);
                 } else {
                     self.thrown_by = None;
+                    self.sprang = self.jumped;
+                    // 0x1009934b: the feet stand still until the clip is over.
+                    if !self.jumped {
+                        self.velocity = Vec3::ZERO;
+                    }
                     self.set_anim(PedAnimState::Landing);
                 }
                 self.roll_timer = 0.;
@@ -2683,7 +2697,7 @@ mod tests {
         let mut ped = standing();
         ped.position.y = 3.0;
         ped.grounded = false;
-        for _ in 0..80 {
+        for _ in 0..160 {
             ped.step(Default::default(), &world, FIXED_DT);
         }
         assert!(!ped.swimming && ped.grounded);
@@ -2698,6 +2712,35 @@ mod tests {
             FIXED_DT,
         );
         assert!(ped.position.y > surface && !ped.swimming && !ped.grounded);
+    }
+
+    #[test]
+    fn wave340_nobody_walks_or_rolls_until_the_landing_is_over() {
+        let world = flat_world();
+        let forward = PedestrianInput {
+            move_forward: 1.,
+            roll_left: true,
+            ..Default::default()
+        };
+        let moved_after = |jumped: bool| {
+            let mut ped = standing();
+            let ground = ped.position;
+            ped.position.y += 1.5;
+            (ped.grounded, ped.jumped) = (false, jumped);
+            ped.velocity = Vec3::Z * 3.;
+            ped.fall_origin = Some(ped.position.y);
+            while !ped.grounded {
+                ped.step(Default::default(), &world, FIXED_DT);
+            }
+            let landed = ped.position;
+            for _ in 0..50 {
+                ped.step(forward, &world, FIXED_DT);
+            }
+            assert!(ped.position.y - ground.y < 0.1 && ped.health > 0.);
+            ped.position.distance(landed)
+        };
+        assert_eq!(moved_after(false), 0.);
+        assert!(moved_after(true) > 0.5);
     }
 
     #[test]

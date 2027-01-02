@@ -155,10 +155,18 @@ pub fn garage_drag_system(
         let corner = press.at - size * press.grip;
         if released {
             let bays = bounds_of_bays(&buttons);
+            // i82shell 0x10003f00: the nearest row and column first, then the ones on the other
+            // side of the corner, rows before columns.
+            const SIDES: [f32; 3] = [0.5, 0.01, 0.99];
+            let corners: Vec<_> = SIDES
+                .iter()
+                .flat_map(|x| SIDES.map(|y| corner + Vec2::new(*x, y) * square))
+                .filter_map(cell_at)
+                .collect();
             pending.actions.push(ShellAction::GarageDropPart {
                 part: press.part.unwrap_or_default(),
                 from: press.cell,
-                corner: cell_at(corner + Vec2::splat(square * 0.5)),
+                corners,
                 under: cell_at(press.at),
                 off_car: !bays.contains(press.at),
             });

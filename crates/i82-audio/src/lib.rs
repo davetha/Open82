@@ -107,6 +107,9 @@ impl I82AudioBank {
         if let Ok(bytes) = vfs.read_bytes("master.vol") {
             let text = String::from_utf8_lossy(&bytes);
             self.sound_volumes.extend(parse_vol_sound_volumes(&text));
+            // 0x101bb54f asks for "Wpaidrop.wav" and the names are compared with their capitals,
+            // so the sprayer never got its half volume.
+            self.sound_volumes.remove("wpaidrop.wav");
         }
         let stem = level
             .trim()
@@ -2857,6 +2860,7 @@ mod tests {
         let vfs = i82_vfs::LocalDirProvider::open(&game_dir).expect("open game data VFS");
         let mut bank = I82AudioBank::new();
         bank.load_vol_overrides(&vfs, "t01.msa");
+        assert_eq!(bank.volume_scale("wpaidrop.wav"), 1.0);
         assert!((bank.volume_scale("wmacfire.wav") - 0.50).abs() < 1e-4);
         assert!((bank.volume_scale("clockon3.wav") - 0.40).abs() < 1e-4);
         assert!((bank.volume_scale("fkalarm1.wav") - 0.70).abs() < 1e-4);

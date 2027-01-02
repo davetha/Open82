@@ -636,6 +636,10 @@ pub struct SimSession {
     classic_feed: Vec<String>,
     /// Timestamped retail feed entries `(text, kind, sim_time_posted)` for 5.0 s expiry (`NH7`).
     classic_feed_entries: Vec<(String, HudFeedKind, f32)>,
+    /// The last objective shown, and when.
+    mission_line: Option<(String, f32)>,
+    /// How the mission ended, while that stays on the screen.
+    verdict: Option<String>,
     helper_feed_entries: Vec<(String, f32)>,
     player_engine_last_state: Option<(bool, f32)>,
     damage_lamps: lamps::DamageLamps,
@@ -1487,6 +1491,8 @@ impl SimSession {
             events: Vec::new(),
             classic_feed: Vec::new(),
             classic_feed_entries: Vec::new(),
+            mission_line: None,
+            verdict: None,
             helper_feed_entries: Vec::new(),
             player_engine_last_state: None,
             damage_lamps: Default::default(),
@@ -1806,6 +1812,20 @@ impl SimSession {
             return self.pedestrian.light_on;
         }
         false
+    }
+
+    /// Call right after the switch was turned. A running engine lights the lamps without a click.
+    pub fn click_dead_light_switch(&mut self) {
+        let Some(car) = self.player_vehicle_index().map(|i| &self.vehicles[i]) else {
+            return;
+        };
+        if !car.destroyed && !car.engine_powered() {
+            let position = car.position;
+            self.pending_cheats.events.push(SimEvent::GateSound {
+                sound: "bswitchn.wav".to_string(),
+                position,
+            });
+        }
     }
 
     pub fn set_ai_skill(&mut self, skill: AiSkill) {
@@ -5241,7 +5261,10 @@ impl SimSession {
                     if foe != bot.bot_foe || bot.bot_foe_hold <= 0. {
                         bot.bot_foe = foe;
                         bot.bot_foe_hold = 5.;
+                        bot.bot_foe_near = false;
                     }
+                    bot.bot_foe_near |=
+                        bot_targets[vi].is_some_and(|t| t.position.distance(bot.position) <= 150.);
                     bot.bot_foe_hold -= dt;
                 }
                 bot_targets[vi]
@@ -5632,17 +5655,11 @@ impl SimSession {
                 let holds_potato = (self.mode_runtime.potato.as_ref())
                     .is_some_and(|p| p.carrier_vehicle_id == Some(veh.id));
                 // mbrawl.slc PC 3413, 3472: beyond 150 m a driver only drives there. Once the
-                // fight is on, the distance is looked at again every 5 s (PC 3523).
-                let fights_on = |foe: u32| {
-                    let clock = self.sim_time + veh.id as f32 * 0.7;
-                    veh.bot_tactic.is_some_and(|t| t.target == foe) && clock.rem_euclid(5.) >= dt
-                };
+                // fight is on, the distance is looked at again when it next picks an enemy (PC 3523).
                 let far = arena_goal.is_some_and(|g| g.1)
-                    && !holds_potato
                     && self.mode_runtime.mode != GameMode::CaptureTheTrout
-                    && bot_targets[vi].is_some_and(|foe| {
-                        foe.position.distance(veh.position) > 150. && !fights_on(foe.id)
-                    });
+                    && bot_targets[vi].is_some()
+                    && !veh.bot_foe_near;
                 let attack = match (order, &self.mission_runtime) {
                     _ if far => None,
                     (Some((ActorOrder::Attack(_), route)), Some(rt)) => {
@@ -8232,6 +8249,10 @@ impl SimSession {
                 }
             }
         }
+        if let Some(line) = self.verdict.take() {
+            self.hold_feed(&line);
+            self.verdict = Some(line);
+        }
         self.sync_driver_teams();
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
         if previous_control != self.player_control
@@ -8248,7 +8269,13 @@ impl SimSession {
                         completed: false,
                     });
                     // 0x1014d2a0 shows the line for 5 s, even when it is withdrawn at once.
+                    self.mission_line = Some((text.clone(), self.sim_time));
                     self.events.push(SimEvent::FeedMessage(text));
+                }
+                MissionAction::NoticeCleared => {
+                    if let Some((line, _)) = self.mission_line.take() {
+                        self.retract_feed(&line);
+                    }
                 }
                 MissionAction::ObjectiveCompleted { index, text } => {
                     self.events.push(SimEvent::MissionObjective {
@@ -8399,6 +8426,12 @@ impl SimSession {
                     }
                 }
                 MissionAction::MissionAnnounced(text) => {
+                    // 0x1014c570 starts no clock of its own, so unless an objective's line was
+                    // still up the verdict stays to the end.
+                    let line = self.mission_line.take();
+                    if line.is_none_or(|(_, since)| self.sim_time - since >= 5.0) {
+                        self.verdict = Some(text.clone());
+                    }
                     self.events.push(SimEvent::FeedMessage(text))
                 }
                 MissionAction::MissionSuccess => {

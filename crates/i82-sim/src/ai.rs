@@ -2261,6 +2261,7 @@ fn gun_trigger(
     bot: &VehicleState,
     enemy: &VehicleState,
     slot: &WeaponSlot,
+    world: &SimWorld,
     rng: &mut u32,
     skill: f32,
 ) -> Option<Vec3> {
@@ -2268,7 +2269,8 @@ fn gun_trigger(
     if gun_draw(rng) + gun_draw(rng) + gun_draw(rng) > 400 {
         return None;
     }
-    let origin = bot.position + bot.rotation * bot.spec.mount_local(&slot.mount, slot.turreted);
+    // 0x101c2ea6 measures from the firing node, not from where the gun is bolted on.
+    let origin = slot.muzzle(bot, slot.bore(bot), world);
     let velocity = bot.velocity + slot.bore(bot) * slot.bullet_velocity;
     let error = (gun_draw(rng) as f32 - 500.) * ((1. - skill) * 1.1) * 0.0005;
     let top_turret = crate::mount_group(&slot.mount).eq_ignore_ascii_case("Top_Turret");
@@ -2281,27 +2283,47 @@ fn gun_trigger(
     .then_some(origin)
 }
 
-// 0x101a54f0..5724. Rate 0.2 indexes entry zero of the charge
-// and duration tables. Default controller skill 1 indexes width four.
-fn laser_burst(
-    bot: &VehicleState,
-    enemy: &VehicleState,
+/// How readily a laser opens up on its own (0x10279a10, 0x10279a28, 0x102799f8).
+pub(crate) struct LaserNerve {
+    seconds: f32,
+    charge: f32,
+    miss: f32,
+}
+
+impl LaserNerve {
+    /// Both settings run from 0.2 to 1. A driver has rate 0.2 and skill 1.
+    pub(crate) fn new(rate: f32, skill: f32) -> Self {
+        let row = |setting: f32| (setting * 5. - 1.).round().clamp(0., 4.) as usize;
+        Self {
+            seconds: [0.5, 0.8, 1.1, 1.4, 1.7][row(rate)],
+            charge: [1.5, 1.3, 1.1, 1., 0.9][row(rate)],
+            miss: [4.25, 4., 3.5, 3., 2.75][row(skill)],
+        }
+    }
+}
+
+// 0x101a54f0..5724.
+pub(crate) fn laser_burst(
+    nerve: &LaserNerve,
+    muzzle: Vec3,
+    bore: Vec3,
+    target: Vec3,
     slot: &WeaponSlot,
     rng: &mut u32,
 ) -> Option<f32> {
     let draw = f32::from(crate::vehicle::retail_draw(rng) & 0x7fff);
-    if draw * 1.5 * slot.max_ammo as f32 / 33000. > slot.ammo as f32 + slot.recharge_accum {
+    if draw * nerve.charge * slot.max_ammo as f32 / 33000. > slot.ammo as f32 + slot.recharge_accum
+    {
         return None;
     }
-    let mount = bot.position + bot.rotation * bot.spec.mount_local(&slot.mount, slot.turreted);
-    let delta = enemy.position + Vec3::Y * 0.6 - mount;
+    let delta = target + Vec3::Y * 0.6 - muzzle;
     let d2 = delta.length_squared();
-    let along = delta.dot(slot.bore(bot));
-    if d2 > 22500. || along < 0. || d2 - along * along > 2.75 * 2.75 {
+    let along = delta.dot(bore);
+    if d2 > 22500. || along < 0. || d2 - along * along > nerve.miss * nerve.miss {
         return None;
     }
     let jitter = f32::from(crate::vehicle::retail_draw(rng) as i16) * 0.3 / 33000.;
-    Some(0.5 + jitter)
+    Some(nerve.seconds + jitter)
 }
 
 // 0x101abe55..101ac149. Either root in [0,1] arms the next
@@ -2405,8 +2427,15 @@ impl SimSession {
                 }
             } else if slot.class == WeaponClass::Laser {
                 if bot.bot_weapon_bursts[index] <= 0. {
-                    let Some(duration) = laser_burst(bot, enemy, slot, &mut self.effects_rng)
-                    else {
+                    let bore = slot.bore(bot);
+                    let Some(duration) = laser_burst(
+                        &LaserNerve::new(0.2, 1.),
+                        slot.muzzle(bot, bore, &self.world),
+                        bore,
+                        enemy.position,
+                        slot,
+                        &mut self.effects_rng,
+                    ) else {
                         continue;
                     };
                     self.vehicles[vi].bot_weapon_bursts[index] += duration;
@@ -2429,7 +2458,8 @@ impl SimSession {
                     // at +0xc (0x100256fd), distinct from damage difficulty.
                     // +0xb4 decides first. +0xac then sets the trigger
                     // (0x100268b3..cc), independent of the drive bank.
-                    let Some(mount) = gun_trigger(bot, enemy, slot, &mut self.ai_gun_rng, 1.)
+                    let Some(mount) =
+                        gun_trigger(bot, enemy, slot, &self.world, &mut self.ai_gun_rng, 1.)
                     else {
                         continue;
                     };
@@ -2832,11 +2862,33 @@ fn wave130_reverse_bank_and_turret() {
         let mount = bot.spec.mount_local(&slot.mount, true);
         enemy.position = mount + Vec3::new(50., 0., 50.);
         let mut rng = 904946;
-        assert!(gun_trigger(&bot, &enemy, &slot, &mut rng, 1.).is_some());
+        assert!(gun_trigger(&bot, &enemy, &slot, &world, &mut rng, 1.).is_some());
         let mut fixed = slot.clone();
         fixed.mount = "Top".into();
-        assert!(gun_trigger(&bot, &enemy, &fixed, &mut 904946, 1.).is_none());
+        assert!(gun_trigger(&bot, &enemy, &fixed, &world, &mut 904946, 1.).is_none());
         println!("MISSION w130 turret {class:?} {rng}");
+    }
+    // t14's bunkers (setting 2 of 5) open up sooner, wider and longer than a driver.
+    let mut laser = slot.clone();
+    (laser.ammo, laser.max_ammo, laser.recharge_accum) = (140, 200, 0.);
+    let aim = Vec3::new(3.5, -0.6, 60.);
+    let burst = |nerve: LaserNerve, rng: u32| {
+        laser_burst(&nerve, Vec3::ZERO, Vec3::Z, aim, &laser, &mut { rng })
+    };
+    let lucky = (0..).find(|r| burst(LaserNerve::new(0.4, 0.4), *r).is_some());
+    let lucky = lucky.unwrap();
+    assert!(burst(LaserNerve::new(0.4, 0.4), lucky).unwrap() > 0.49);
+    assert!(burst(LaserNerve::new(0.4, 1.), lucky).is_none());
+    // 0x101c2ea6: near the 12 m step in the allowed miss, the barrel's length decides.
+    bot.spec.locomotion = ChassisLocomotion::Wheeled;
+    let mut fixed = slot.clone();
+    (fixed.mount, fixed.turreted) = ("Top".into(), false);
+    let hull = bot.spec.muzzle_local_for_mount(&fixed.mount, false);
+    enemy.position = bot.position + bot.rotation * (hull + Vec3::new(4., 0., 11.8));
+    for (barrel, fires) in [(Vec3::ZERO, true), (Vec3::Z, false)] {
+        fixed.barrel = Some(barrel.to_array());
+        let shot = gun_trigger(&bot, &enemy, &fixed, &world, &mut 904946, 1.);
+        assert_eq!(shot.is_some(), fires, "{barrel}");
     }
     let u = Vec3::Z * 150.;
     assert!(shot_passes(Vec3::X * 99.99, u, 0., true));

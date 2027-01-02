@@ -266,7 +266,8 @@ pub enum ShellAction {
     GarageDropPart {
         part: usize,
         from: Option<BayCell>,
-        corner: Option<BayCell>,
+        /// Where its top left corner may go, the best place first.
+        corners: Vec<BayCell>,
         under: Option<BayCell>,
         off_car: bool,
     },
@@ -5267,7 +5268,7 @@ fn render_repaint_screen(
                 .map(|p| (p.as_str(), "PAINT FOLDER")),
         )
         .filter(|(paint, _)| {
-            art.ensure(paint, vfs, images);
+            art.ensure_paint(paint, vfs, images);
             art.pixels(paint)
                 .is_none_or(|pixels| *seen.entry(pixels).or_insert(*paint) == *paint)
         })
@@ -5294,7 +5295,12 @@ fn render_repaint_screen(
             },
             children![
                 (
-                    Text::new(format!("{}  -  {} paints", car.name, entries.len())),
+                    Text::new(format!(
+                        "{}  -  {} paint{}",
+                        car.name,
+                        entries.len(),
+                        if entries.len() == 1 { "" } else { "s" }
+                    )),
                     TextFont {
                         font_size: FontSize::Px(12.0),
                         ..default()
@@ -5394,7 +5400,7 @@ fn render_repaint_screen(
                 },
             ))
             .id();
-        if let Some(tex) = art.ensure(paint, vfs, images) {
+        if let Some(tex) = art.ensure_paint(paint, vfs, images) {
             commands.spawn((
                 ChildOf(card),
                 ImageNode {

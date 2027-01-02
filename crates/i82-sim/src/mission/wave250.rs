@@ -1,5 +1,6 @@
 //! Kill credit for running somebody over, kept score rows, teams in Scored, the bomb's target.
 
+use super::ActorOrder;
 use crate::{
     FIXED_DT, PlayerCommand, SimEvent, SimSession,
     modes::GameMode,
@@ -755,4 +756,90 @@ fn wave339_a_trout_stays_home_while_its_only_owner_lies_dead_on_foot() {
     assert!(of(own).at_home);
     assert!(of(theirs).carrier_vehicle_id.is_none());
     assert!((of(theirs).position - body).with_y(0.).length() < 1.);
+}
+
+/// mpotat.slc PC 3463: the bomb's victim drives on until an enemy came within 150 m.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave340_a_potato_target_runs_only_from_near_enemies() {
+    for (gap, runs) in [(220., false), (100., true)] {
+        let mut sim = load(GameMode::HotPotato);
+        sim.bots_enabled = true;
+        let at = sim.vehicles[1].position;
+        let holder = sim.vehicles[0].id;
+        for (i, car) in sim.vehicles.iter_mut().enumerate() {
+            car.mission_hidden = i > 1;
+            car.occupied = i < 2;
+        }
+        sim.vehicles[0].position = at + Vec3::X * gap;
+        let potato = sim.mode_runtime.potato.as_mut().unwrap();
+        potato.carrier_vehicle_id = Some(holder);
+        potato.giveback_timers.clear();
+        potato.target = None;
+        for _ in 0..3 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        let (goal, fire) = crate::modes::compute_bot_goal(
+            &sim.vehicles[1],
+            &sim.vehicles,
+            &sim.mode_runtime,
+            &sim.world,
+        );
+        assert_eq!((goal.is_some(), !fire), (true, runs), "{gap} m");
+    }
+}
+
+/// 0x1006a45a: with a dead engine the light switch is all there is to hear.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave340_the_light_switch_clicks_with_the_engine_off() {
+    let mut sim = load(GameMode::KillFest);
+    for (running, clicks) in [(true, 0), (false, 1)] {
+        sim.vehicles[0].engine_running = running;
+        sim.click_dead_light_switch();
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let heard = sim
+            .events
+            .iter()
+            .filter(|e| matches!(e, SimEvent::GateSound { sound, .. } if sound == "bswitchn.wav"));
+        assert_eq!(heard.count(), clicks);
+    }
+}
+
+/// 0x1004f55f: between the bursts of a bunker its laser still opens up once it points at somebody.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave340_a_bunker_laser_fires_by_itself() {
+    let mut sim = crate::tests::load_test_session_mode("t14", GameMode::KillFest, true).unwrap();
+    let rt = sim.mission_runtime.as_mut().unwrap();
+    let named = |rt: &super::MissionRuntime, name: &str| {
+        let mut names = rt.script.objects.iter();
+        names.position(|s| s.eq_ignore_ascii_case(name)).unwrap()
+    };
+    let (id, user) = (named(rt, "t21") as i32, named(rt, "user"));
+    rt.threads.clear();
+    (rt.actor_orders).insert("t21".into(), ActorOrder::Guard(Vec3::ZERO));
+    let gun = rt.artillery.get_mut(&id).unwrap();
+    (gun.enabled, gun.guard_target) = (true, Some(user));
+    (gun.rate, gun.speed, gun.skill) = (0.4, 0.4, 0.4);
+    gun.next_burst = f32::MAX;
+    let ahead = gun.position + gun.shooter.forward() * 70.;
+    let y = sim.world.sample_ground(ahead + Vec3::Y * 20.).height + 1.;
+    let (mut laser, mut other) = (0, 0);
+    for _ in 0..800 {
+        sim.vehicles[0].position = ahead.with_y(y);
+        sim.vehicles[0].velocity = Vec3::ZERO;
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        for e in &sim.events {
+            match e {
+                SimEvent::WeaponFired {
+                    class: WeaponClass::Laser,
+                    ..
+                } => laser += 1,
+                SimEvent::WeaponFired { .. } => other += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(laser > 40 && other == 0, "{laser} {other}");
 }

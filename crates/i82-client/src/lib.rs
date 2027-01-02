@@ -5175,6 +5175,10 @@ pub fn step_simulation_system(
     }
     if keys.just_pressed(kb.headlights) || act("headlights") {
         sim_res.session.toggle_player_headlights();
+        // 0x1006a45a: with the engine off only the switch is heard, and only from inside.
+        if matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood) {
+            sim_res.session.click_dead_light_switch();
+        }
     }
     if keys.just_pressed(kb.poetry) || act("poetry") {
         sim_res.session.recite();
@@ -10952,6 +10956,7 @@ pub fn animate_pedestrian_rig_system(
     let ped = &sim.pedestrian;
     let shot = (1.0 - ped.handgun_cooldown / HANDGUN_INTERVAL).clamp(0.0, 1.0);
     let side = side_look(sim_res.look_yaw_offset) as i8;
+    let own_eyes = matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
     for mut rig in &mut rig_q {
         if let Some(id) = rig.peer_id {
             if let Some(rp) = sim.remote_pedestrians.iter().find(|rp| rp.peer_id == id) {
@@ -11039,8 +11044,10 @@ pub fn animate_pedestrian_rig_system(
             6 if anim.handgun_joint => Some((26, elapsed)),
             _ => None,
         });
-        // 0x10097da1: clip 20 takes the arm and the head from one side to the other.
+        // 0x10097da1: clip 20 takes the arm and the head from one side to the other. Seen through
+        // the player's own eyes only the separate arm turns (0x10097e60).
         if shot_clip.is_none()
+            && !own_eyes
             && rig.peer_id.is_none()
             && sim_res.ped_arm != 0.0
             && (anim.handgun_joint || anim.neck_joint)

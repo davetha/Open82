@@ -2703,7 +2703,7 @@ fn shell_button_system(
             ShellAction::GarageDropPart {
                 part,
                 from,
-                corner,
+                corners,
                 under,
                 off_car,
             } => {
@@ -2716,7 +2716,7 @@ fn shell_button_system(
                         &grid.spaces,
                         wp,
                         from,
-                        corner,
+                        &corners,
                         under,
                         off_car,
                         &all_weapons,

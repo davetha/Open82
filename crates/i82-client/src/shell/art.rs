@@ -11,6 +11,8 @@ type DecodedSpriteQueue = Arc<Mutex<VecDeque<(String, u32, u32, Vec<u8>)>>>;
 
 #[derive(Resource)]
 pub struct ShellArtCache {
+    /// Car paints: their alpha is gloss, not see-through.
+    solid: HashSet<String>,
     pub handles: HashMap<String, Handle<Image>>,
     /// A number for the pixels of each loaded picture, to tell copies apart.
     pixels: HashMap<String, u64>,
@@ -25,6 +27,7 @@ pub struct ShellArtCache {
 impl ShellArtCache {
     pub fn new(base_url: String) -> Self {
         Self {
+            solid: HashSet::new(),
             handles: HashMap::new(),
             pixels: HashMap::new(),
             in_flight_http: HashSet::new(),
@@ -62,6 +65,28 @@ impl ShellArtCache {
         blank.clone()
     }
 
+    pub fn ensure_paint(
+        &mut self,
+        name: &str,
+        vfs: &dyn VfsProvider,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let key = name.trim().to_ascii_lowercase();
+        if self.solid.insert(key.clone()) {
+            self.forget(&key);
+        }
+        self.ensure(name, vfs, images)
+    }
+
+    /// Of a paint only the colours count.
+    fn without_gloss(&self, key: &str, rgba: &mut [u8]) {
+        if self.solid.contains(key) {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+    }
+
     pub fn ensure(
         &mut self,
         name: &str,
@@ -87,6 +112,7 @@ impl ShellArtCache {
                 }
             }
             self.pixels.insert(key.clone(), pixel_number(&dec.rgba8));
+            self.without_gloss(&key, &mut dec.rgba8);
             let h = insert_rgba_image(images, dec.width, dec.height, dec.rgba8);
             self.handles.insert(key, h.clone());
             return Some(h);
@@ -216,10 +242,11 @@ impl ShellArtCache {
         if items.is_empty() {
             return false;
         }
-        for (key, w, h, rgba) in items {
+        for (key, w, h, mut rgba) in items {
             self.in_flight_http.remove(&key);
             self.retry_counts.remove(&key);
             self.pixels.insert(key.clone(), pixel_number(&rgba));
+            self.without_gloss(&key, &mut rgba);
             let handle = insert_rgba_image(images, w, h, rgba);
             self.handles.insert(key, handle);
         }

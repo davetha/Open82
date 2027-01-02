@@ -1250,6 +1250,8 @@ pub struct VehicleState {
     pub(crate) bot_foe: Option<u32>,
     #[serde(skip)]
     pub(crate) bot_foe_hold: f32,
+    /// Came within 150 m of that enemy since it was picked.
+    pub(crate) bot_foe_near: bool,
     /// Above zero: time left to reach a repair pad. Below: time to fight before trying again.
     #[serde(skip)]
     pub(crate) bot_repair: f32,
@@ -1779,6 +1781,7 @@ impl VehicleState {
             bot_tactic: None,
             bot_foe: None,
             bot_foe_hold: 0.,
+            bot_foe_near: false,
             bot_repair: 0.,
             bot_pad: None,
             bot_dead_drive: 0.,

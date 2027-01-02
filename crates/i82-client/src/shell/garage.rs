@@ -92,9 +92,9 @@ pub fn lost_vault_garage_vehicles() -> Vec<VehicleCatalogEntry> {
             engine_power: 420.0,
             engine_power_tiers: vec![420.0, 520.0, 610.0, 700.0],
             coef_drag: 6.0,
-            snap_file: "shvsnap.rim".into(),
+            snap_file: String::new(),
             silhouette_file: "cftbik01.rim".into(),
-            paints: vec!["cshiva.tga".into(), "cshiv2.tga".into()],
+            paints: vec![],
             custom_paints: vec![],
             weapons: vec!["Light_Machine_Gun".into(), "Rocket_Launcher".into()],
             variants: vec![VehicleVariantEntry {
@@ -357,7 +357,8 @@ pub fn part_allowed_in_space(part: &WeaponCatalogEntry, space: &GridSpace) -> bo
         if part.file_stem == "garmor" {
             return true;
         }
-        return s.starts_with("intspace");
+        // t21's egg1.vdf and t25's t25opp1.vdf carry one under the bonnet.
+        return s.starts_with("intspace") || s == "frontspace";
     }
     if part.item_type == 1 {
         return s.starts_with("intspace")
@@ -810,7 +811,7 @@ impl GarageEditorState {
         spaces: &[GridSpace],
         part: &WeaponCatalogEntry,
         from: Option<(usize, u32, u32)>,
-        corner: Option<(usize, u32, u32)>,
+        corners: &[(usize, u32, u32)],
         under: Option<(usize, u32, u32)>,
         off_car: bool,
         weapons: &[WeaponCatalogEntry],
@@ -818,11 +819,12 @@ impl GarageEditorState {
         let lifted = from
             .and_then(|(bay, x, y)| self.index_at(&spaces.get(bay)?.name, x, y, weapons))
             .map(|i| self.placements.remove(i));
-        if let Some((bay, x, y)) = corner
-            && let Some(space) = spaces.get(bay)
-            && self.try_place_in_grid(spaces, space, part, x, y, weapons)
-        {
-            return PartDrop::Mounted(bay);
+        for &(bay, x, y) in corners {
+            if let Some(space) = spaces.get(bay)
+                && self.try_place_in_grid(spaces, space, part, x, y, weapons)
+            {
+                return PartDrop::Mounted(bay);
+            }
         }
         if let Some((bay, x, y)) = under
             && let Some(space) = spaces.get(bay)
@@ -968,6 +970,13 @@ impl GarageEditorState {
                     continue;
                 }
                 if !cell_usable(space, x + dx, y + dy) {
+                    return false;
+                }
+                // i82shell 0x100032c2: this corner of a turret roof takes nothing but turrets, told
+                // by their names (0x10032aa3), and the L.A.R.S. Up-link is called one too.
+                let corner = x + dx + 1 == space.width && y + dy == 0;
+                let turret = part.turreted || part.id.to_ascii_lowercase().contains("turreted");
+                if corner && space.turreted && !turret {
                     return false;
                 }
             }
@@ -1177,7 +1186,9 @@ impl GarageEditorState {
             format!("\tVariant_Name = {vname}"),
             format!("\tCost = {}.00", totals.cost),
             format!("\tChassis = {}", car.chassis),
-            format!("\tWeight = {}", totals.weight),
+            // The shop's own scale counts the parts, but the saved car weighs what its chassis
+            // does (i82shell 0x1000c76f), and that is what it drives with.
+            format!("\tWeight = {}", car.weight_lb.max(0.0) as u32),
             "\tTopSpeed = 0".to_string(),
             "\tZeroToSixty = 0.00".to_string(),
             "\tTurn = 0".to_string(),
@@ -1200,7 +1211,13 @@ impl GarageEditorState {
         let mut w_blocks = Vec::new();
         let mut sp_blocks = Vec::new();
         let mut sh_blocks = Vec::new();
-        for pl in &self.placements {
+        // i82shell 0x1001e313: an edited car lists its parts bay by bay, so the gun in front comes
+        // on key 1 whatever was fitted first.
+        let mut placed: Vec<&PlacedPart> = self.placements.iter().collect();
+        if self.dirty_custom_vdf {
+            placed.sort_by_key(|pl| bay_order(&pl.space_name));
+        }
+        for pl in placed {
             let Some(wp) = find_weapon(&all_weapons, &pl.part_id) else {
                 continue;
             };
@@ -1227,6 +1244,20 @@ impl GarageEditorState {
         lines.push("}".to_string());
         lines.join("\r\n")
     }
+}
+
+fn bay_order(space: &str) -> usize {
+    const ORDER: [&str; 7] = [
+        "FrontSpace",
+        "RoofSpace",
+        "IntSpace1",
+        "IntSpace2",
+        "IntSpace3",
+        "RearSpace1",
+        "RearSpace2",
+    ];
+    let mut order = ORDER.iter();
+    (order.position(|s| s.eq_ignore_ascii_case(space))).unwrap_or(ORDER.len())
 }
 
 fn is_cut_bike(variant_name: &str) -> bool {
@@ -1703,14 +1734,14 @@ pub fn lost_vault_garage_weapons() -> Vec<WeaponCatalogEntry> {
             description: "Unused missile found in i82sim.dll. Ricochets off the ground at half speed each time and explodes on contact or when its fuse runs out. Stats and icon are Open82's.".into(),
             kind: "Weapon_Name".into(),
             mount_point: "Weapon".into(),
-            width: 3,
-            height: 4,
-            mask: 0x3ffe_0000,
+            width: 2,
+            height: 3,
+            mask: 0xfc00_0000,
             item_type: 0,
             turreted: false,
             sprite_file: "grlirmis.rim".into(),
-            image_width: 67,
-            image_height: 89,
+            image_width: 45,
+            image_height: 67,
             damage: 5000,
             ammo: 12,
             armor_points: 0,
@@ -1976,6 +2007,54 @@ mod tests {
             }
         }
         assert!(nowhere.is_empty(), "mount nowhere: {nowhere:?}");
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave340_the_garage_keeps_the_shops_rules() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let vfs = i82_vfs::LocalDirProvider::open(&dir).unwrap();
+        let catalog = i82_sim::catalog::build_garage_catalog(&vfs, Some(&dir));
+        let weapons = &catalog.weapons;
+        let part = |stem: &str| weapons.iter().find(|w| w.file_stem == stem).unwrap();
+        let mut cars = catalog.vehicles.iter();
+        let car = cars.find(|v| v.vdf == "litstock.vdf").unwrap();
+        let spaces = grid_for_vehicle(&catalog, car).unwrap().spaces;
+        let (front, roof) = (&spaces[0], spaces.iter().find(|s| s.turreted).unwrap());
+        let mut garage = GarageEditorState::default();
+        garage.load_vehicle(car, &catalog, false);
+        garage.placements.clear();
+
+        // Only a turret gets the roof's corner.
+        let (corner, armor) = (roof.width - 1, part("garmor"));
+        assert!(!garage.can_place_in_grid(&spaces, roof, armor, corner, 0, weapons));
+        assert!(garage.can_place_in_grid(&spaces, roof, armor, corner, 1, weapons));
+        // A dropped part takes the next free place beside its corner.
+        assert!(garage.try_place_in_grid(&spaces, front, armor, 0, 0, weapons));
+        let near = [(0, 0, 0), (0, 0, 1)];
+        let drop = garage.drop_part(&spaces, armor, None, &near, None, false, weapons);
+        assert!(matches!(drop, PartDrop::Mounted(0)));
+        let last = garage.placements.pop().unwrap();
+        assert_eq!((last.x, last.y), (0, 1));
+        garage.placements.clear();
+
+        // The gun in front comes first, and the car weighs what its chassis does.
+        assert!(garage.try_place_in_grid(&spaces, roof, part("grlfirit"), 0, 1, weapons));
+        assert!(garage.try_place_in_grid(&spaces, front, part("gmlight1"), 0, 0, weapons));
+        let text = garage.build_vdf_text(car, &catalog.vehicles, &catalog, false);
+        let saved = i82_formats::ascii::parse_vdf(&text).unwrap();
+        assert_eq!(saved.weapons[0].mount, "Front");
+        assert_eq!(saved.weight, Some(car.weight_lb));
+        assert!(garage.compute_totals(car, &catalog, false).weight as f32 > car.weight_lb);
+
+        // Shielding fits under the bonnet.
+        let shields = weapons
+            .iter()
+            .filter(|w| w.item_type == 2 && w.file_stem != "garmor" && w.mount_point != "Bumper");
+        assert!(shields.clone().count() > 0);
+        for shield in shields {
+            assert!(part_allowed_in_space(shield, front), "{}", shield.name);
+        }
     }
 
     #[test]

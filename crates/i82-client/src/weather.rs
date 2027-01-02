@@ -72,6 +72,15 @@ fn wrap(pos: Vec3, low: Vec3, high: Vec3) -> Vec3 {
     low + (pos - low).rem_euclid(size)
 }
 
+/// Nothing falls from the sky down in the mines and sewers, nor under a wide roof.
+pub fn out_of_the_rain(
+    world: &i82_sim::world::SimWorld,
+    underground: Option<&UndergroundLightingConfig>,
+    eye: Vec3,
+) -> bool {
+    underground.is_some_and(|u| u.altitude_blend(eye.y) > 0.5) || crate::roof_over(world, eye) > 0.9
+}
+
 pub fn weather_system(
     mut commands: Commands,
     time: Res<Time>,
@@ -94,8 +103,7 @@ pub fn weather_system(
         };
     }
     let world = &sim.session.world;
-    // Down in the mines and sewers nothing falls from the sky.
-    let buried = underground.is_some_and(|u| u.altitude_blend(eye.translation().y) > 0.5);
+    let buried = out_of_the_rain(world, underground.as_deref(), eye.translation());
     let count = match buried {
         true => 0,
         false => drop_count(world.weather, world.particle_detail),

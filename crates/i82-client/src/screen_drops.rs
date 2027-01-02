@@ -44,8 +44,12 @@ pub fn screen_drops_system(
         return;
     }
     let fresh = std::mem::take(&mut sim.session.screen_drops);
-    if let (Some(u), Ok(eye)) = (underground, eye.single())
-        && u.altitude_blend(eye.translation().y) > 0.5
+    if let Ok(eye) = eye.single()
+        && crate::weather::out_of_the_rain(
+            &sim.session.world,
+            underground.as_deref(),
+            eye.translation(),
+        )
     {
         return;
     }

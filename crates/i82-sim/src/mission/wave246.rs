@@ -100,6 +100,7 @@ fn wave246_only_the_holders_target_runs() {
         v.team = 0;
     }
     sim.vehicles[0].position = Vec3::new(3000., 20., 3000.);
+    sim.vehicles[all[1]].bot_foe_near = true;
     let holder = sim.vehicles[all[0]].id;
     let potato = sim.mode_runtime.potato.as_mut().unwrap();
     potato.carrier_vehicle_id = Some(holder);

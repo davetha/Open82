@@ -2212,7 +2212,10 @@ pub(super) fn bot_goal(
                     {
                         // Only the holder's target runs, to the nearest pad (mpotat.slc PC 3497).
                         // Without one (m08) it attacks like the others (PC 3631).
-                        if let Some(pad) = nearest_pad(bot.position, world) {
+                        // Nor does it run before an enemy came near (PC 3463).
+                        if let Some(pad) =
+                            nearest_pad(bot.position, world).filter(|_| bot.bot_foe_near)
+                        {
                             goal = Some(crate::ai::evade_goal(bot, pad, carrier));
                         } else {
                             goal = nearest_enemy.map(|v| v.position);
