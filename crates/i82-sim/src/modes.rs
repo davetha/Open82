@@ -515,6 +515,8 @@ pub(crate) struct KillTeams {
     pub firing: Option<i32>,
     pub victim: Option<i32>,
     pub mission: bool,
+    /// Killer and victim play on different machines.
+    pub across: bool,
 }
 
 // Mode 5 (0x1004163d..67, 0x10043e61..7f). Accumulate completed
@@ -995,7 +997,8 @@ impl ModeRuntime {
             .is_some_and(|at| at == victim_team && (team_play || teams.mission && at != 0));
         // An unseated PEDO retires its attachment and passes null to
         // the ledger (0x1009aa49..ab00). VHCL scores first (0x100680b1).
-        let on_foot = roster.find(victim_id).is_some_and(|a| a.foot.is_some());
+        // A killer on another machine was told of the trout first (0x1009d9fb).
+        let on_foot = !teams.across && roster.find(victim_id).is_some_and(|a| a.foot.is_some());
         if on_foot {
             self.carrier_lost(
                 victim_id,
@@ -1044,12 +1047,15 @@ impl ModeRuntime {
         // 0x1004232d..0x1004249e. A missing victim record (e.g. a
         // parked prop) cannot supply a kill. A distinct unknown attacker
         // is not the null attacker used for environmental deaths.
-        let credited = attacker_id.unwrap_or(victim_id);
+        // In Capture the Trout both cost the victim (0x100427f4).
+        let unknown = self.mode == GameMode::CaptureTheTrout
+            && attacker_id.is_some_and(|id| !self.scores.iter().any(|r| r.vehicle_id == id));
+        let credited = attacker_id.filter(|_| !unknown).unwrap_or(victim_id);
         if tracked
             && !teams.driverless
             && let Some(row) = self.scores.iter_mut().find(|r| r.vehicle_id == credited)
         {
-            let penalty = suicide || is_friendly_kill;
+            let penalty = suicide || is_friendly_kill || unknown;
             match self.mode {
                 GameMode::KillFest => {
                     let delta = if penalty { -1 } else { 1 };
@@ -1313,7 +1319,7 @@ impl ModeRuntime {
     // 0x10044436..0x10044542 and 0x1004457a..0x10044642.
     // Compare running team sums, except for Race which compares each
     // team’s running maximum (0x10044481..bd, 0x10044647..83).
-    fn match_result(&self, limit: i32) -> Option<MatchEnd> {
+    pub(crate) fn match_result(&self, limit: i32) -> Option<MatchEnd> {
         let timed = self.time_expired();
         if !timed && limit == 0 {
             return None;
@@ -1321,18 +1327,14 @@ impl ModeRuntime {
         let teams = self.mode == GameMode::CaptureTheTrout || self.team_count >= 2;
         let race = self.mode == GameMode::Race;
         // A race compares the best single driver, so nobody's points add up there.
-        // Players who left still count for their team, but cannot win on their own.
+        // 0x1004438c: players who left still score for their team, and can be named as its
+        // best. Without teams they cannot win.
         let mut totals = [0i32; 5];
-        for row in self.scores.iter().filter(|r| r.disconnected && !race) {
-            if let Some(total) = totals.get_mut(row.team as usize) {
-                *total = total.wrapping_add(row.points(self.mode));
-            }
-        }
         let mut leaders: [Option<&ScoreRow>; 5] = [None; 5];
         let mut best = -i32::MAX;
         let mut winner: Option<&ScoreRow> = None;
         let mut tied = false;
-        for row in self.scores.iter().filter(|r| !r.disconnected) {
+        for row in self.scores.iter().filter(|r| teams || !r.disconnected) {
             let value = row.points(self.mode);
             let (points, leader) = if teams {
                 let team = row.team as usize;

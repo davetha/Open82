@@ -164,6 +164,9 @@ pub struct PedestrianState {
     /// The car that threw this walker, credited if the landing kills (0x10095e0e).
     #[serde(skip)]
     pub(crate) thrown_by: Option<u32>,
+    /// The car whose throw the mission script has yet to hear of.
+    #[serde(skip)]
+    pub(crate) rammed_by: Option<u32>,
     // Controller save/restore at 0x10027461 / 0x100276d0.
     #[serde(default)]
     pub(crate) script_controlled: bool,
@@ -248,6 +251,7 @@ impl Default for PedestrianState {
             cheat_invincible: false,
             protected: false,
             thrown_by: None,
+            rammed_by: None,
             script_controlled: false,
             walk_speed: 1.7,
             // The body's own clip sets the pace (0x10092605): 4.32 m/s, played at 1.25
@@ -1010,6 +1014,7 @@ impl PedestrianState {
             self.jumped = false;
             self.set_anim(PedAnimState::Falling);
             self.thrown_by = Some(car.id);
+            self.rammed_by = Some(car.id);
             let deadly = if closing > 10. { 2000. } else { 0. };
             let top = self.fall_origin.unwrap_or(self.position.y);
             self.fall_origin = Some(top.max(self.position.y + deadly));

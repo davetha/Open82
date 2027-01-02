@@ -392,77 +392,41 @@ pub fn composite_cockpit_weapons_panel(
     }
 }
 
-/// Pure CPU compositor for `cvpitdef.sbx` `Windshield` (64x64 `vp_wndsh.tga` base +
-/// 16x16 `splat1.tga` paint splatter, DLL `0x1018cc05` / `0x100be054`).
-/// Full splatter opacity from 10.0s..5.0s (512..256 units), linear fade 5.0s..0.0s.
+/// The windscreen of `cvpitdef.sbx`: `vp_wndsh.tga` (64x64) with a `splat1.tga` (16x16) at every
+/// mark, given as column, row and lost alpha (0x1017d6b0). Paint replaces the colour below it and
+/// adds its alpha.
 pub fn composite_cockpit_windshield(
     dst: &mut [u8],
     base_64: &[u8],
     splat_16: &[u8],
-    paint_blind_timer: f32,
+    marks: impl IntoIterator<Item = [u8; 3]>,
 ) {
     const W: usize = 64;
-    const H: usize = 64;
-    if dst.len() < W * H * 4 {
+    const SIZE: usize = 16;
+    let (glass, _) = dst.as_chunks_mut::<4>();
+    if glass.len() < W * W {
         return;
     }
-    if base_64.len() >= W * H * 4 {
-        dst[..W * H * 4].copy_from_slice(&base_64[..W * H * 4]);
+    let (base, _) = base_64.as_chunks::<4>();
+    if base.len() >= W * W {
+        glass[..W * W].copy_from_slice(&base[..W * W]);
     } else {
-        for px in dst[..W * H * 4].as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[18, 26, 30, 36]);
-        }
+        glass[..W * W].fill([18, 26, 30, 36]);
     }
-
-    let opacity = if !paint_blind_timer.is_finite() || paint_blind_timer <= 0.0 {
-        0.0
-    } else if paint_blind_timer >= 5.0 {
-        1.0
-    } else {
-        (paint_blind_timer / 5.0).clamp(0.0, 1.0)
-    };
-    if opacity <= 0.0 || splat_16.len() < 16 * 16 * 4 {
+    let (splat, _) = splat_16.as_chunks::<4>();
+    if splat.len() < SIZE * SIZE {
         return;
     }
-
-    // 5 classic splatter stamps across the 64x64 windshield glass
-    const STAMPS: [(usize, usize, usize); 5] = [
-        (12, 14, 26),
-        (32, 10, 24),
-        (4, 26, 20),
-        (38, 28, 22),
-        (22, 28, 20),
-    ];
-    for &(ox, oy, size) in &STAMPS {
-        for dy in 0..size {
-            let ty = oy + dy;
-            if ty >= H {
-                break;
+    for [left, top, lost] in marks {
+        for (n, &[r, g, b, a]) in splat[..SIZE * SIZE].iter().enumerate() {
+            let (x, y) = (usize::from(left) + n % SIZE, usize::from(top) + n / SIZE);
+            let a = a.saturating_sub(lost);
+            if a == 0 || x >= W || y >= W {
+                continue;
             }
-            let sy = (dy * 16) / size;
-            for dx in 0..size {
-                let tx = ox + dx;
-                if tx >= W {
-                    break;
-                }
-                let sx = (dx * 16) / size;
-                let si = (sy * 16 + sx) * 4;
-                let sa = (splat_16[si + 3] as f32 / 255.0) * opacity;
-                if sa <= 0.004 {
-                    continue;
-                }
-                let di = (ty * W + tx) * 4;
-                let da = dst[di + 3] as f32 / 255.0;
-                let out_a = sa + da * (1.0 - sa);
-                if out_a > 1e-4 {
-                    for c in 0..3 {
-                        let sc = splat_16[si + c] as f32;
-                        let dc = dst[di + c] as f32;
-                        dst[di + c] =
-                            ((sc * sa + dc * da * (1.0 - sa)) / out_a).clamp(0.0, 255.0) as u8;
-                    }
-                    dst[di + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
-                }
+            let under = &mut glass[y * W + x];
+            if under[3] < 255 {
+                *under = [r, g, b, under[3].saturating_add(a)];
             }
         }
     }
@@ -3261,7 +3225,7 @@ pub fn spawn_sbx_model_opts(
                     .filter(|d| d.width == 64 && d.height == 64)
                     .map(|d| d.rgba8)
                     .unwrap_or_default();
-                composite_cockpit_windshield(&mut rgba, &base, &[], 0.0);
+                composite_cockpit_windshield(&mut rgba, &base, &[], []);
                 let img = Image::new(
                     Extent3d {
                         width: 64,
@@ -6217,35 +6181,28 @@ mod tests {
     }
 
     #[test]
-    fn composite_cockpit_windshield_clean_full_and_fade_curve() {
+    fn windscreen_paint_lies_where_it_hit_adds_up_and_fades() {
         let base = [20u8, 30, 40, 20].repeat(64 * 64);
-        let splat = [240u8, 220, 30, 255].repeat(16 * 16);
-
-        let mut clean = vec![0u8; 64 * 64 * 4];
-        composite_cockpit_windshield(&mut clean, &base, &splat, 0.0);
-        assert_eq!(clean, base, "timer=0 must preserve clean vp_wndsh.tga base");
-
-        let mut full_10 = vec![0u8; 64 * 64 * 4];
-        let mut full_5 = vec![0u8; 64 * 64 * 4];
-        composite_cockpit_windshield(&mut full_10, &base, &splat, 10.0);
-        composite_cockpit_windshield(&mut full_5, &base, &splat, 5.0);
+        let splat = [240u8, 220, 30, 150].repeat(16 * 16);
+        let glass = |marks: &[[u8; 3]]| {
+            let mut out = vec![0u8; 64 * 64 * 4];
+            composite_cockpit_windshield(&mut out, &base, &splat, marks.iter().copied());
+            move |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 64 + x) * 4..][..4]).unwrap()
+        };
+        let clean = [20, 30, 40, 20];
+        let one = glass(&[[3, 47, 0]]);
         assert_eq!(
-            full_10, full_5,
-            "DLL 0x100be054 holds full splatter opacity from 10.0s..5.0s"
+            (one(3, 47), one(18, 62)),
+            ([240, 220, 30, 170], [240, 220, 30, 170])
         );
-        // Center of stamp 0 (12..38, 14..40) at (24, 24) should be fully painted yellow
-        let idx = (24 * 64 + 24) * 4;
-        assert_eq!(&full_10[idx..idx + 4], &[240, 220, 30, 255]);
-
-        let mut half = vec![0u8; 64 * 64 * 4];
-        composite_cockpit_windshield(&mut half, &base, &splat, 2.5);
-        assert!(
-            half[idx + 3] > base[idx + 3] && half[idx + 3] < full_10[idx + 3],
-            "timer=2.5s must linearly fade splatter alpha ({} vs base {} and full {})",
-            half[idx + 3],
-            base[idx + 3],
-            full_10[idx + 3]
+        assert_eq!((one(2, 47), one(19, 62), one(30, 5)), (clean, clean, clean));
+        let two = glass(&[[3, 47, 0], [10, 40, 0]]);
+        assert_eq!(
+            (two(12, 50)[3], two(4, 60)[3], two(20, 41)[3]),
+            (255, 170, 170)
         );
+        assert_eq!(glass(&[[3, 47, 100]])(5, 50), [240, 220, 30, 70]);
+        assert_eq!(glass(&[[3, 47, 200]])(5, 50), clean);
     }
 
     #[test]

@@ -780,10 +780,7 @@ fn shell_input_system(
         if capture_live_cheats
             && let Some(ch) = live_cheat_ascii_letter(&ev.logical_key, ev.key_code)
         {
-            if now_sec - shell.live_cheat_last_key_sec > 3.5 {
-                shell.live_cheat_buf.clear();
-            }
-            shell.live_cheat_last_key_sec = now_sec;
+            // 0x100f41b0 knows no time limit between two keys.
             shell.live_cheat_buf.push(ch);
             if shell.live_cheat_buf.len() > 16 {
                 let keep_from = shell.live_cheat_buf.len() - 16;
@@ -827,7 +824,7 @@ fn live_cheat_ascii_letter(logical_key: &Key, key_code: KeyCode) -> Option<char>
     if let Key::Character(ch) = logical_key {
         let mut chars = ch.chars();
         if let (Some(c), None) = (chars.next(), chars.next())
-            && c.is_ascii_alphabetic()
+            && c.is_ascii_alphanumeric()
         {
             return Some(c.to_ascii_uppercase());
         }

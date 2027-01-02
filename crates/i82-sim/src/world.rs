@@ -1,6 +1,6 @@
 mod contacts;
 mod surfaces;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 pub use surfaces::SurfaceQuality;
 
@@ -715,6 +715,8 @@ pub struct SimWorld {
     box_props: Vec<u32>,
     probe_excluded: Vec<bool>,
     bsp_breakaways: Vec<bool>,
+    /// Placements a car hits as plain boxes, which push back harder than a mesh.
+    pub(crate) solid_boxes: BTreeSet<u32>,
     texture_materials: Vec<Material>,
     road_tiles: RoadTiles,
     pub(crate) road_cells: HashSet<(i32, i32)>,
@@ -1292,6 +1294,7 @@ impl SimWorld {
         let mut camera_occluder_boxes = Vec::new();
         let mut probe_excluded = vec![false; msa.objects.len()];
         let mut bsp_breakaways = vec![false; msa.objects.len()];
+        let mut solid_boxes = BTreeSet::new();
         let mut tower_effects = BTreeMap::new();
         let mut breakable_boxes = BTreeMap::new();
         let mut bunker_colliders = BTreeMap::new();
@@ -1538,6 +1541,10 @@ impl SimWorld {
                 || is_gate
                 || file_low.contains("hngr")
                 || file_low.contains("tnl");
+            // Poles have a handler of their own.
+            if !use_mesh_collision && !model.nodes.iter().any(|n| n.name.starts_with("H_POL")) {
+                solid_boxes.insert(placement_idx as u32);
+            }
 
             let (boxes, camera_boxes, floor_tris, wall_tris, leaf_floor_tris, leaf_wall_tris) =
                 extract_mesh_tris_and_coll_boxes(
@@ -1828,6 +1835,7 @@ impl SimWorld {
             prop_audio,
             probe_excluded,
             bsp_breakaways,
+            solid_boxes,
             box_props,
             entity_audio,
             texture_materials,

@@ -808,9 +808,11 @@ pub fn event_audio_cue_with_pos_opts_for(
             carbide_cutters,
             ..
         } => {
-            let wav = if *carbide_cutters {
-                "wcarbcut.wav"
-            } else if *structo_bumper {
+            // Blades have a loop of their own for as long as they touch.
+            if *carbide_cutters && *damage <= 0. {
+                return None;
+            }
+            let wav = if *structo_bumper {
                 "structo.wav"
             } else {
                 "rockhit.wav"
@@ -1664,6 +1666,8 @@ impl SampleDistances {
             | SimEvent::SuspensionClunk { .. } => Self::LOCAL,
             SimEvent::RegenCar { .. } => Self::BLAST,
             SimEvent::VehiclePushed { .. } => Self::INTERACTION,
+            // 0x101a2f44
+            SimEvent::GateSound { sound, .. } if sound == "cough.wav" => Self::LOCAL,
             // 0x101f0290 creates a fresh handle for transient world sounds.
             SimEvent::PropBroken { rammed: true, .. } | SimEvent::GateSound { .. } => {
                 Self::STANDARD
@@ -1728,7 +1732,7 @@ pub fn one_shot_speed(wav: &str, now_secs: f32) -> f32 {
             wav.as_str(),
             "rockhit.wav"
                 | "structo.wav"
-                | "wcarbcut.wav"
+                | "cough.wav"
                 | "wmgr1.wav"
                 | "xplosion.wav"
                 | "cardeath.wav"
@@ -3413,8 +3417,8 @@ mod tests {
             structo_bumper: true,
             carbide_cutters: true,
         };
-        let (wav, _, _, _) = event_audio_cue_with_pos_opts(&cutter_and_bumper, false).unwrap();
-        assert_eq!(wav, "wcarbcut.wav");
+        // The blades are heard as a loop.
+        assert!(event_audio_cue_with_pos_opts(&cutter_and_bumper, false).is_none());
 
         let bumper_only = SimEvent::VehicleCollision {
             a_id: 1,

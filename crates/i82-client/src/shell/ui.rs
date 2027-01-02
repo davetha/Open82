@@ -4184,7 +4184,8 @@ fn render_garage_screen(
             let selected = shell.garage.selected_part_idx == *orig_idx;
             let banned = net.ws_connected && part_banned_by_room(wp, &net.room_restrict_flags);
             // Parts you can't yet afford are greyed out, as in the original.
-            let too_dear = balance.is_some_and(|b| i64::from(wp.cost) > b);
+            let too_dear = balance.is_some_and(|b| i64::from(wp.cost) > b)
+                || shell.garage.capped(wp, &all_weapons);
             let row = commands
                 .spawn((
                     ChildOf(list_box),
@@ -7377,7 +7378,8 @@ fn render_mobile_garage(
     for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {
         let selected = shell.garage.selected_part_idx == *orig_idx;
         let banned = net.ws_connected && part_banned_by_room(wp, &net.room_restrict_flags);
-        let too_dear = balance.is_some_and(|b| i64::from(wp.cost) > b);
+        let too_dear = balance.is_some_and(|b| i64::from(wp.cost) > b)
+            || shell.garage.capped(wp, &all_weapons);
         let row = commands
             .spawn((
                 ChildOf(parts_col),

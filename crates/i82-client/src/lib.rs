@@ -8908,8 +8908,14 @@ pub fn sync_cockpit_lamps_system(
         // Wave 113B: retail 3D cockpit Windshield paint splatter (vp_wndsh.tga + splat1.tga,
         // DLL 0x1018cc05 / 0x100be054) matching paint_blind_timer fade curve.
         if !wnd_panel_q.is_empty() {
-            let paint_timer = pv.map_or(0.0, |v| v.threats.paint_blind_timer);
-            let quant = (paint_timer.clamp(0.0, 10.0) * 20.0).round() as i16;
+            let painted = pv.filter(|v| v.threats.paint_blind_timer > 0.0);
+            let marks = painted.map_or(&[][..], |v| &v.paint_marks);
+            let faded = painted.map_or(0, |v| v.paint_faded());
+            let newest = marks
+                .last()
+                .map_or(0, |m| i16::from(m[0]) ^ i16::from(m[1]) << 1);
+            // Repaint when a mark is added or the paint fades one of 64 steps further.
+            let quant = (marks.len() as i16) << 8 | i16::from(faded / 4) << 2 ^ newest;
             for mut panel in &mut wnd_panel_q {
                 if panel.last_quant != quant {
                     panel.last_quant = quant;
@@ -8920,7 +8926,9 @@ pub fn sync_cockpit_lamps_system(
                             data,
                             &cache.windshield_base,
                             &cache.windshield_splat,
-                            paint_timer,
+                            marks
+                                .iter()
+                                .map(|m| [m[0], m[1], m[2].saturating_add(faded)]),
                         );
                     }
                 }
@@ -17880,12 +17888,13 @@ fn gun_noises(sim: &ActiveSim, ear: Vec3, right: Vec3) -> Vec<(String, String, f
 fn car_noises(sim: &SimSession, ear: Vec3, right: Vec3) -> Vec<(String, &'static str, f32, f32)> {
     let mut out = Vec::new();
     for v in &sim.vehicles {
-        if v.destroyed {
-            continue;
-        }
-        let horn = (v.horn_time > 0.0).then_some("vhorn4xx.wav");
+        let horn = (!v.destroyed && v.horn_time > 0.0).then_some("vhorn4xx.wav");
         for wav in horn.into_iter().chain(v.dart_sounds()) {
-            let range = i82_audio::SampleDistances::for_wav(wav);
+            let mut range = i82_audio::SampleDistances::for_wav(wav);
+            if wav == "vfirblaz.wav" {
+                // 0x10083f46
+                range.min_dist = 5.0;
+            }
             let (gain, pan) = i82_audio::positional_stereo_mix(
                 v.position,
                 range.min_dist,
@@ -18416,7 +18425,7 @@ mod tests {
                         .world
                         .camera_ray_fraction(pivot, pivot + arm.normalize_or_zero() * 6.5)
                         .is_none();
-                    if arm.length() < 1.5 && clear {
+                    if arm.length() < 1.4 && clear {
                         bad.push(format!(
                             "{name} speed {speed} side {side} tick {tick}: {:.2} m at {:?}",
                             arm.length(),

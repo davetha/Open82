@@ -251,8 +251,8 @@ impl ShellState {
 
     /// The trip garage lists a part once its mission is reached (shell 0x1001224d).
     pub fn part_on_sale(&self, part: &WeaponCatalogEntry) -> bool {
+        // Endless money does not bring the later parts any sooner (0x1001224d has no such test).
         self.trip_garage.is_none()
-            || self.credit_line
             || part.mission_available as usize <= place(&self.trip_place()).unwrap_or(0) + 1
     }
 

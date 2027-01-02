@@ -12,6 +12,9 @@ pub struct FlightState {
     pub(super) beacon: Option<u64>,
     #[serde(default)]
     pub(crate) decoy: Option<u64>,
+    /// Bounced off a shield: the sweep must not reach back into that car.
+    #[serde(default)]
+    pub(super) bounced: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -126,6 +129,18 @@ impl FlightState {
         }
         let reflected_y = dir.y - 2. * dot * normal.y;
         f64::from(reflected_y).abs() <= 0.98
+    }
+
+    /// 0x101bdb50 with the darts' limit of 0.65: the way back off a shield, unless the hit was
+    /// too square, too steep or unlucky.
+    pub(super) fn off_shield(velocity: Vec3, normal: Vec3, draw: u32) -> Option<Vec3> {
+        let dir = velocity.try_normalize()?;
+        let dot = dir.dot(normal);
+        if draw.is_multiple_of(4) || !(-0.65..=0.).contains(&dot) {
+            return None;
+        }
+        let back = dir - normal * (2. * dot);
+        (back.y.abs() <= 0.98).then(|| back * velocity.length())
     }
 
     /// 0x1019fec0: where the spark of a heavy round flies that glanced off.

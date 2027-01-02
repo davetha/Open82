@@ -415,6 +415,8 @@ impl RegenRequest {
 
 // Reserved by the MP server. Slots keep their wire ID across host changes.
 const FIRST_BOT_ID: u32 = 1000;
+/// Seconds the cutters' loop outlasts a contact, so that it does not stutter.
+const CUT_NOISE: f32 = 0.1;
 const BOT_PRESETS: [&str; 7] = [
     "camstock.vdf",
     "panstock.vdf",
@@ -611,6 +613,10 @@ pub struct SimSession {
     net_events: Vec<SimEvent>,
     /// Peers whose wreck was already shown, by the time it blew up.
     remote_wrecks: std::collections::HashMap<u32, f32>,
+    /// Gentle touches of this tick, for the mission script only.
+    soft_rams: Vec<(u32, u32)>,
+    /// The empty cars of an arena as the map places them, with their weapons.
+    map_cars: Option<Vec<(VehicleState, Vec<WeaponSlot>, Vec<WeaponSlot>)>>,
     respawn_requested: bool,
     /// Rounds fired this tick. A beam is gone again before the client can look it up.
     pub launched: Vec<Projectile>,
@@ -784,10 +790,7 @@ impl SimSession {
             ..
         } = self.cutter_strikes();
         for (i, target_id, position) in people {
-            self.events.push(SimEvent::GateSound {
-                sound: "wcarbcut.wav".into(),
-                position,
-            });
+            self.vehicles[i].cut_noise = CUT_NOISE;
             self.events.push(SimEvent::VehicleHit {
                 target_id,
                 attacker_id: self.vehicles[i].id,
@@ -798,12 +801,9 @@ impl SimSession {
                 person: true,
             });
         }
-        for (i, id, position) in props {
-            // 0x101a13a1 plays before damage dispatch, even on scenery.
-            self.events.push(SimEvent::GateSound {
-                sound: "wcarbcut.wav".into(),
-                position,
-            });
+        for (i, id, _) in props {
+            // 0x101a13a1 holds the sound for as long as a blade touches, even scenery.
+            self.vehicles[i].cut_noise = CUT_NOISE;
             self.world.damage_direct_prop(
                 id,
                 self.vehicles[i].contact_damage_bonus * dt,
@@ -812,6 +812,7 @@ impl SimSession {
             );
         }
         for &(i, j) in &strikes {
+            self.vehicles[i].cut_noise = CUT_NOISE;
             let damage = self.vehicles[i].contact_damage_bonus * dt;
             let seed = self.vehicles[j].id ^ (self.vehicles[i].id << 1);
             if self.vehicles[j].apply_actor_damage(damage, seed) {
@@ -913,6 +914,10 @@ impl SimSession {
                     let pair = (a.id, b.id);
                     if !pair_collisions.contains(&pair) {
                         pair_collisions.push(pair);
+                    }
+                    // 0x101d1303: scripts hear of a nudge too gentle to make a sound.
+                    if contact.rammed && !contact.audible && self.mission_runtime.is_some() {
+                        self.soft_rams.push(pair);
                     }
                     if contact.audible && emitted.insert(pair) {
                         self.events.push(SimEvent::VehicleCollision {
@@ -1453,6 +1458,8 @@ impl SimSession {
             net_events: Vec::new(),
             launched: Vec::new(),
             remote_wrecks: Default::default(),
+            soft_rams: Vec::new(),
+            map_cars: None,
             respawn_requested: false,
             cheat_freeze_ai: false,
             next_id: 1,
@@ -4061,8 +4068,20 @@ impl SimSession {
         &mut self,
         victim: u32,
         attacker: Option<u32>,
-        teams: modes::KillTeams,
+        mut teams: modes::KillTeams,
     ) {
+        // All bots play on the host's machine. A guest cannot tell host and bots
+        // apart here, the host's own count corrects that.
+        let local = self.local_peer_id.map_or(0, |id| self.from_wire_vid(id));
+        let machine = |id: u32| {
+            if self.is_host_bot(id) {
+                local
+            } else {
+                id.min(FIRST_BOT_ID)
+            }
+        };
+        teams.across = self.local_peer_id.is_some()
+            && attacker.is_some_and(|id| machine(id) != machine(victim));
         let pedestrians = self.objective_pedestrians(true);
         // PEDO, CAR and BUNK call the named formatter only in Melee
         // mode 1 (0x1009ab0b, 0x10068014, 0x10052804). Objective
@@ -4695,15 +4714,46 @@ impl SimSession {
         let finished = self.match_finished();
         let hands_off = PlayerCommand::default();
         let cmd = if finished { &hands_off } else { cmd };
+        // 0x10060058: with a dead engine or an HaVIK dart on the car no weapon key answers.
+        // A wreck keeps its fire key: that is what asks for the next car.
+        let unpowered;
+        let cmd = if (self.player_vehicle_index())
+            .is_some_and(|i| !self.vehicles[i].destroyed && !self.vehicles[i].engine_powered())
+        {
+            unpowered = PlayerCommand {
+                vehicle: VehicleInput {
+                    fire: false,
+                    use_special: false,
+                    ..cmd.vehicle
+                },
+                cycle_weapon: false,
+                cycle_special: false,
+                toggle_group_weapons: false,
+                fire_hardpoint: None,
+                fire_hardpoints: 0,
+                use_special_slot: None,
+                fire_in_car_handgun: false,
+                ..cmd.clone()
+            };
+            &unpowered
+        } else {
+            cmd
+        };
         for car in &mut self.vehicles {
             car.match_finished = finished && car.is_player;
+            car.cut_noise = (car.cut_noise - dt).max(0.);
+            car.wreck_age = if car.destroyed {
+                car.wreck_age + dt
+            } else {
+                0.
+            };
         }
         let freeze = self.cheat_freeze_ai && self.local_peer_id.is_none();
         let syrup = self.cheat_syrup && self.local_peer_id.is_none();
         // Keep the existing public f32 mission clock. Accumulate its
         // rounding error so the special clock sees tick × dt in f64.
         let now = f64::from(self.sim_time) + self.special_time_residual + f64::from(dt);
-        self.sim_time += dt;
+        self.sim_time = now as f32;
         self.special_time_residual = now - f64::from(self.sim_time);
         self.emitters.begin_tick(dt);
         // 0x101a4a0d scans the actor list, independently of target lock.
@@ -5423,8 +5473,12 @@ impl SimSession {
                     _ => None,
                 };
                 let idle = order.is_none() && solo_ai && self.mission_runtime.is_some();
+                // 0x10024aff: an attack order on somebody dead brakes too.
+                let spent =
+                    matches!(order, Some((ActorOrder::Attack(_), _))) && bot_targets[vi].is_none();
                 // 0x10023700 holds the brake for sitting, hiding and guarding alike.
                 if idle
+                    || spent
                     || matches!(
                         order,
                         Some((ActorOrder::Sit | ActorOrder::Hide | ActorOrder::Guard(_), _))
@@ -5737,6 +5791,19 @@ impl SimSession {
                 Some((v.id, self.world.spawn_points.get(i)?.position))
             })
             .collect();
+        // 0x10030378 also keeps clear of a driver who is on foot.
+        if self.mission_runtime.is_none() {
+            if self.player_control == ControlMode::OnFoot
+                && self.pedestrian.health > 0.
+                && let Some(car) = self.vehicles.first()
+            {
+                living_positions.push((car.id, self.pedestrian.position));
+            }
+            let bots = self.bots_on_foot.iter().filter(|b| b.alive());
+            living_positions.extend(bots.map(|b| (b.id, b.ped.position)));
+            let peers = self.remote_pedestrians.iter().filter(|p| !p.is_dead());
+            living_positions.extend(peers.map(|p| (p.peer_id, p.position)));
+        }
         let ctt_mode = self.mode_runtime.mode == GameMode::CaptureTheTrout;
         let regen_team = |team| {
             if ctt_mode {
@@ -5745,6 +5812,19 @@ impl SimSession {
                 Some(0)
             }
         };
+        if self.map_cars.is_none() {
+            let empty = self.vehicles.iter().enumerate().filter(|(_, v)| {
+                self.mission_runtime.is_none() && !v.occupied && !v.is_player && !v.destroyed
+            });
+            self.map_cars = Some(
+                empty
+                    .map(|(i, v)| {
+                        let (guns, specials) = (&self.vehicle_weapons, &self.vehicle_specials);
+                        (v.clone(), guns[i].clone(), specials[i].clone())
+                    })
+                    .collect(),
+            );
+        }
         let mut player_replaced = false;
         let walking: Vec<u32> = self
             .bots_on_foot
@@ -5799,6 +5879,13 @@ impl SimSession {
                     veh.mission_hidden = true;
                     veh.clear_threats();
                     self.emitters.retire_mounts(veh.id);
+                    // 0x10033122 frees the map's entry with the wreck, and a new car takes it.
+                    let mut cars = self.map_cars.iter().flatten();
+                    if let Some((car, guns, specials)) = cars.find(|c| c.0.id == veh.id) {
+                        veh.clone_from(car);
+                        self.vehicle_weapons[vi].clone_from(guns);
+                        self.vehicle_specials[vi].clone_from(specials);
+                    }
                     continue;
                 }
             }
@@ -6580,6 +6667,7 @@ impl SimSession {
                     modes::KillTeams {
                         on_foot: foot_death == Some(i),
                         driverless: driverless && foot_death == Some(i),
+                        across: false,
                         mission: self.mission_runtime.is_some(),
                         firing: self
                             .mission_runtime
@@ -7633,6 +7721,22 @@ impl SimSession {
                 _ => {}
             }
         }
+        let driven = |id| self.vehicles.iter().any(|v| v.id == id && v.occupied);
+        for &(a, b) in &self.soft_rams {
+            for (target, source) in [(a, b), (b, a)] {
+                if driven(source) {
+                    record_attack(target, source, true, usize::MAX);
+                }
+            }
+        }
+        // 0x10095e6f: being thrown by a car counts, hurt or not.
+        let thrown = self
+            .mission_runtime
+            .iter()
+            .flat_map(|rt| rt.thrown_people());
+        for (person, car) in thrown.collect::<Vec<_>>() {
+            record_attack(person, car, true, usize::MAX);
+        }
 
         recent_attacks
     }
@@ -7663,7 +7767,17 @@ impl SimSession {
     fn step_mission_runtime(&mut self, dt: f32, any_keypress: bool) -> Vec<weapons::BlastSource> {
         let mut blasts = Vec::new();
         let previous_control = self.player_control;
-        let recent_attacks = self.recent_mission_attacks();
+        let mut recent_attacks = self.recent_mission_attacks();
+        self.soft_rams.clear();
+        if let Some(rt) = &mut self.mission_runtime {
+            rt.forget_throws();
+        }
+        if let Some(car) = self.pedestrian.rammed_by.take()
+            && let Some(car) = self.vehicles.iter().find(|v| v.id == car)
+        {
+            let source = car.mission_attack_source().to_owned();
+            recent_attacks.push(("USER".to_owned(), source, true));
+        }
 
         // A CHIP hit can eject a scripted driver, too. Transfer the actor
         // before the VM tests isInVehicle or isDead against the old chassis.

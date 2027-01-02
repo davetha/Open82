@@ -233,10 +233,10 @@ fn run(level: &str, expected: &[&[usize]], announcement: usize, commit: usize, w
             assert_eq!(rt.globals[145], 4);
         }
         "t21" => {
-            assert_eq!(impacts, [601]);
+            assert_eq!(impacts, [602]);
             assert_eq!(
                 kills,
-                [(601, 1, Some(sim.vehicles[actor(&sim, "LARS")].id))]
+                [(602, 1, Some(sim.vehicles[actor(&sim, "LARS")].id))]
             );
         }
         "t25" => assert_eq!(kills, [(334, 1, None)]),
@@ -262,7 +262,7 @@ fn wave129_training_racers() {
         "a02",
         &[&[1], &[2], &[3], &[4], &[5], &[]],
         5726,
-        5967,
+        5966,
         true,
     )
 }
@@ -284,23 +284,23 @@ fn wave129_t05_escape() {
             &[8],
             &[],
         ],
-        2911,
-        2991,
+        2912,
+        2992,
         true,
     )
 }
 #[test]
 #[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t08_timeout() {
-    run("t08", &[&[1], &[]], 21011, 21251, false)
+    run("t08", &[&[1], &[]], 21008, 21248, false)
 }
 #[test]
 #[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t21_lars() {
-    run("t21", &[&[1], &[1, 2], &[]], 601, 1082, false)
+    run("t21", &[&[1], &[1, 2], &[]], 602, 1082, false)
 }
 #[test]
 #[cfg_attr(no_game_data, ignore = "needs the game files")]
 fn wave129_t25_fall() {
-    run("t25", &[&[1], &[]], 462, 703, false)
+    run("t25", &[&[1], &[]], 462, 702, false)
 }

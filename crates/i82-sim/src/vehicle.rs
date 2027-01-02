@@ -1294,7 +1294,16 @@ pub struct VehicleState {
     #[serde(default)]
     starter_rng: u32,
     #[serde(default)]
-    pub(crate) chip_ages: Vec<f32>,
+    /// Seconds since each CHIP dart hit.
+    pub chip_ages: Vec<f32>,
+    /// The paint on the player's windscreen: column, row and how much of it has faded.
+    #[serde(skip)]
+    pub paint_marks: Vec<[u8; 3]>,
+    /// Seconds the cutters are still heard.
+    #[serde(skip)]
+    pub cut_noise: f32,
+    #[serde(skip)]
+    pub wreck_age: f32,
     #[serde(default)]
     magma_fields: Vec<MagmaField>,
     // Earlier HaVIK darts still contribute to +0x37c until each expires.
@@ -1474,6 +1483,8 @@ impl VehicleState {
     pub fn brake_lamps_lit(&self) -> bool {
         !self.destroyed
             && self.occupied
+            // 0x1005f61c
+            && self.havik_count() == 0
             && (self.brake_steps > 1 || (self.is_player && !self.engine_powered()))
     }
 
@@ -1758,6 +1769,9 @@ impl VehicleState {
             internal_damage: InternalDamage::default(),
             threats: ThreatFlags::default(),
             chip_ages: Vec::new(),
+            paint_marks: Vec::new(),
+            cut_noise: 0.,
+            wreck_age: 0.,
             magma_fields: Vec::new(),
             prior_havik: Vec::new(),
             next_field: 0,
@@ -1862,8 +1876,29 @@ impl VehicleState {
         // windshield gets splat1.tga and a fresh 512 units (0x1018cc72).
         self.threats.paint_control_timer = 8.;
         if self.is_player {
+            // 0x1018cbff: one more splash somewhere on the glass. What had faded stays faded.
+            let faded = self.paint_faded();
+            if self.threats.paint_blind_timer <= 0. || self.paint_marks.len() >= 64 {
+                self.paint_marks.clear();
+            }
+            for mark in &mut self.paint_marks {
+                mark[2] = mark[2].saturating_add(faded);
+            }
+            // The place is for the eye only, so it must not use up the game's random numbers.
+            let mut seed = self.position.x.to_bits()
+                ^ self.position.z.to_bits().rotate_left(11)
+                ^ (self.paint_marks.len() as u32).wrapping_mul(0x9e37_79b9);
+            let mut draw = || (crate::ai::crt_draw(&mut seed) % 48) as u8;
+            self.paint_marks.push([draw(), draw(), 0]);
             self.threats.paint_blind_timer = 10.;
         }
+    }
+
+    /// How much the paint on the glass has lost since the last splash (0x100be002): nothing for
+    /// five seconds, then one of 256 steps at a time.
+    pub fn paint_faded(&self) -> u8 {
+        let left = (self.threats.paint_blind_timer * 51.2).round() as i32;
+        (256 - left).clamp(0, 255) as u8
     }
 
     pub(crate) fn tick_paint(&mut self, dt: f32) {
@@ -2061,12 +2096,17 @@ impl VehicleState {
         }
     }
 
-    /// What the darts stuck to this car sound like (0x101b0bc0).
+    /// What the darts stuck to this car sound like (0x101b0bc0), its cutters and its burning wreck.
     pub fn dart_sounds(&self) -> impl Iterator<Item = &'static str> {
+        let alive = !self.destroyed;
         [
-            (!self.chip_ages.is_empty()).then_some("chiphiss.wav"),
-            (self.havik_count() > 0).then_some("wkarhav2.wav"),
-            (self.threats.magma_beacon_timer > 0.).then_some("magping.wav"),
+            // 0x10083de0 gives the fire of a wreck 20 seconds.
+            (self.destroyed && !self.mission_hidden && self.wreck_age < 20.)
+                .then_some("vfirblaz.wav"),
+            (self.cut_noise > 0.).then_some("wcarbcut.wav"),
+            (alive && !self.chip_ages.is_empty()).then_some("chiphiss.wav"),
+            (alive && self.havik_count() > 0).then_some("wkarhav2.wav"),
+            (alive && self.threats.magma_beacon_timer > 0.).then_some("magping.wav"),
         ]
         .into_iter()
         .flatten()
@@ -3218,6 +3258,20 @@ fn integrate_vehicle(
         v.ignition_delay = (v.ignition_delay - dt).max(0.);
     }
 
+    // 0x1005fa00: a car with an HaVIK dart in it hears neither pedals nor handbrake, and next
+    // to nothing of the wheel.
+    let dazed = v.is_player && v.havik_count() > 0;
+    let input = if dazed {
+        VehicleInput {
+            throttle: 0.,
+            brake: 0.1,
+            handbrake: false,
+            ..input
+        }
+    } else {
+        input
+    };
+
     v.threats.oil_slick_timer = (v.threats.oil_slick_timer - dt).max(0.0);
     v.tick_paint(dt);
     if !starting {
@@ -3285,6 +3339,9 @@ fn integrate_vehicle(
     }
 
     let mut steer_curved = v.steer_axis.signum() * v.steer_axis * v.steer_axis;
+    if dazed {
+        steer_curved *= 0.0016 * v.steer_axis * v.steer_axis;
+    }
     // 0x1005fb6f..0x1005fbdb checks only health, disable and ignition.
     // A banked chassis still has steering assist even if it cannot drive.
     if !powered {
@@ -4196,10 +4253,19 @@ fn integrate_vehicle(
             v.velocity -= hit.normal * vn;
         } else {
             v.position = candidate;
+            // Box: 0x101dd0ac and 0x101dd2ba. Model: 0x101e8705. Both act on a car that is
+            // already drifting away slowly.
+            let (bias, bounce) = if prop.is_some_and(|id| world.solid_boxes.contains(&id)) {
+                (0.4, 1.5)
+            } else {
+                (0.15, 1.2)
+            };
+            let into = into - bias;
             if into < 0.0 {
                 let impact = -into;
                 let dw = angular_response(v, arm, hit.normal);
-                let j_mag = 1.20 * closing_speed(into) / (inv_mass + arm.cross(hit.normal).dot(dw));
+                let j_mag =
+                    bounce * closing_speed(into) / (inv_mass + arm.cross(hit.normal).dot(dw));
                 v.velocity += hit.normal * (j_mag * inv_mass);
                 v.angular_velocity += dw * j_mag;
                 // The missing second rigid body keeps the 100,000 kg
@@ -4464,6 +4530,8 @@ fn project_supported(pos: Vec3, n: Vec3, depth: f32, row: Option<Vec3>) -> Vec3 
 #[derive(Default)]
 pub(crate) struct VehicleContact {
     pub impact: f32,
+    /// The cars closed in on each other, however gently.
+    pub rammed: bool,
     pub audible: bool,
     pub structo_bumper: bool,
     /// Unsplit, before the bumpers.
@@ -4713,6 +4781,7 @@ pub(crate) fn resolve_vehicle_contact(
         let dw_a = angular_response(a, r_vec_a, n);
         let dw_b = angular_response(b, r_vec_b, n);
         contact.impact = -sep_vel;
+        contact.rammed = pass == 0;
         // 0x100a1ded..0x100a21d0 uses full arms in the paired denominator.
         // Only the static denominator and the applied kicks use 1.48 m.
         let fixed = inv_a == 0. || inv_b == 0.;

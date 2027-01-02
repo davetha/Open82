@@ -94,7 +94,9 @@ const RIBBON: usize = KINDS;
 const FLARE_ID: u64 = 1 << 63;
 const MAX_PUFFS: usize = 6000;
 /// A chip karpoon gasses for this long (0x10233414).
-const GAS_SECONDS: f32 = 2.5;
+const GAS_SECONDS: f32 = 8.0;
+/// Inside it clears as soon as the driver has been driven out or stayed (0x101a3870).
+const HAZE_SECONDS: f32 = 2.5;
 /// A burning car smokes 40 times a second; each puff grows to six metres.
 const SMOKE_SHARE: f32 = if cfg!(target_arch = "wasm32") {
     0.3
@@ -763,7 +765,8 @@ impl ShotPuffs {
     fn vent(&mut self, sim: &i82_sim::SimSession, dt: f32) {
         let mut gas = std::mem::take(&mut self.gas);
         gas.retain_mut(|(id, age)| {
-            let Some(car) = sim.vehicles.iter().find(|v| v.id == *id) else {
+            let on = |v: &&i82_sim::vehicle::VehicleState| v.id == *id && v.is_active();
+            let Some(car) = sim.vehicles.iter().find(on) else {
                 return false;
             };
             let (right, up, fwd) = (
@@ -1268,8 +1271,13 @@ pub fn gas_haze_system(
     let strength = sim.and_then(|sim| {
         let id = sim.session.vehicles[sim.session.player_vehicle_index()?].id;
         let inside = matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Hood);
-        let age = puffs.gas.iter().rev().find(|(car, _)| *car == id)?.1;
-        inside.then_some(age / GAS_SECONDS)
+        // Every dart draws a veil of its own.
+        let veils = puffs
+            .gas
+            .iter()
+            .filter(|(car, age)| *car == id && *age < HAZE_SECONDS);
+        let clear: f32 = veils.map(|(_, age)| 1.0 - age / HAZE_SECONDS).product();
+        (inside && clear < 1.0).then_some(1.0 - clear)
     });
     let Some(strength) = strength else {
         for (entity, _) in &haze {

@@ -885,3 +885,197 @@ fn wave321_own_empty_car_can_be_shot_on_foot() {
     }
     assert!(sim.vehicles[0].armor + sim.vehicles[0].internal < whole);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave322_a_wrecked_map_car_comes_back_to_its_place() {
+    let mut seen = 0;
+    for level in [
+        "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10",
+    ] {
+        let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, false) else {
+            return;
+        };
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let empty = |v: &VehicleState| !v.occupied && !v.is_player && !v.destroyed;
+        let Some(n) = sim.vehicles.iter().position(empty) else {
+            continue;
+        };
+        seen += 1;
+        let place = sim.vehicles[n].position;
+        sim.vehicles[n].position.x += 20.;
+        sim.vehicles[n].destroyed = true;
+        for _ in 0..80 * 45 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        let car = &sim.vehicles[n];
+        assert!(!car.destroyed && !car.mission_hidden, "{level}");
+        let off = (car.position - place).with_y(0.).length();
+        assert!(off < 1., "{level}: {off} m away");
+        break;
+    }
+    assert_eq!(seen, 1);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave322_shooting_a_walking_thief_far_away_still_saves_the_trout() {
+    let Some(mut sim) = guest_match(GameMode::CaptureTheTrout) else {
+        return;
+    };
+    let (me, team) = (sim.vehicles[0].id, sim.vehicles[0].team);
+    let thief = if team == 1 { 502 } else { 501 };
+    let car = sim.vehicles.iter().find(|v| v.id == thief).unwrap();
+    let walker = crate::RemotePedestrian {
+        peer_id: thief,
+        team: car.team,
+        position: car.position,
+        ..Default::default()
+    };
+    sim.remote_pedestrians.push(walker);
+    let trouts = &mut sim.mode_runtime.trouts;
+    let trout = trouts.iter_mut().find(|t| t.team == team).unwrap();
+    trout.carrier_vehicle_id = Some(thief);
+    trout.at_home = false;
+    sim.record_remote_kill(thief, Some(7));
+    let row = (sim.mode_runtime.scores.iter()).find(|r| r.vehicle_id == me);
+    assert_eq!(row.unwrap().saves, 1);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave322_scripts_hear_of_a_gentle_nudge() {
+    let Some(mut sim) = load_test_session_mode("t11", GameMode::KillFest, true) else {
+        return;
+    };
+    let (me, other) = (sim.vehicles[0].id, sim.vehicles[1].id);
+    let place = sim.vehicles[0].position + sim.vehicles[0].rotation * Vec3::Z * 4.;
+    let turn = sim.vehicles[0].rotation;
+    sim.vehicles[1].position = place;
+    sim.vehicles[1].rotation = turn;
+    sim.vehicles[0].velocity = turn * Vec3::Z * 0.3;
+    sim.vehicles[1].velocity = Vec3::ZERO;
+    sim.soft_rams.clear();
+    sim.events.clear();
+    sim.resolve_vehicle_collisions(FIXED_DT);
+    let pair = |p: &(u32, u32)| *p == (me, other) || *p == (other, me);
+    assert!(sim.soft_rams.iter().any(pair));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave322_points_of_a_player_who_left_still_win_for_the_team() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, true) else {
+        return;
+    };
+    let modes = &mut sim.mode_runtime;
+    modes.team_count = 2;
+    modes.condition_limit = 5;
+    for (n, row) in modes.scores.iter_mut().enumerate() {
+        row.team = if n < 2 { 1 } else { 2 };
+        row.score = 0;
+    }
+    (modes.scores[0].score, modes.scores[1].score) = (2, 3);
+    modes.disconnect_row(modes.scores[1].vehicle_id);
+    let end = modes.match_result(5).expect("team 1 has five");
+    assert_eq!(end.team, 1);
+    // Every driver for themselves: the one who left has five alone and wins nothing.
+    modes.team_count = 0;
+    modes.scores[0].score = 0;
+    modes.scores[1].score = 5;
+    assert!(modes.match_result(5).is_none());
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave323_an_havik_dart_leaves_the_driver_helpless() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let keys = PlayerCommand {
+        vehicle: crate::vehicle::VehicleInput {
+            fire: true,
+            steer: 1.,
+            handbrake: true,
+            ..Default::default()
+        },
+        fire_hardpoints: 0x3f,
+        ..Default::default()
+    };
+    sim.vehicles[0].engine_running = true;
+    let mut shots = |sim: &mut SimSession| {
+        let mut count = 0;
+        for _ in 0..80 {
+            sim.step(FIXED_DT, &keys);
+            let fired = |e: &&SimEvent| matches!(e, SimEvent::WeaponFired { .. });
+            count += sim.events.iter().filter(fired).count();
+        }
+        count
+    };
+    assert!(shots(&mut sim) > 0);
+    let normal = sim.vehicles[0].steer_angle;
+    sim.vehicles[0].attach_havik();
+    assert_eq!(shots(&mut sim), 0);
+    let car = &sim.vehicles[0];
+    assert!(
+        car.steer_angle.abs() < normal.abs() * 0.001,
+        "{normal} {}",
+        car.steer_angle
+    );
+    assert!(!car.brake_lamps_lit());
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave323_a_shield_sends_a_glancing_dart_on() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    sim.vehicles[0].spec.shields.surge_shield = true;
+    let (car, turn) = (sim.vehicles[0].position, sim.vehicles[0].rotation);
+    let wall = sim.vehicles[0].spec.bbox_max.x;
+    // 30 degrees to the side of the car, and straight at it.
+    let (mut bounced, mut square) = (0, 0);
+    for n in 0..40 {
+        for (into, tally) in [(0.5f32, &mut bounced), (1., &mut square)] {
+            let way = turn * Vec3::new(-into, 0., (1. - into * into).sqrt());
+            let mut dart = Projectile::handgun(9000 + n, 77, Vec3::ZERO, way);
+            dart.class = WeaponClass::KarpoonHavik;
+            dart.from_handgun = false;
+            dart.velocity = way * 60.;
+            dart.position = car + Vec3::Y * 0.7 + turn * Vec3::X * (wall + 0.2) - way * 0.2;
+            sim.projectiles = vec![dart];
+            sim.step(FIXED_DT, &PlayerCommand::default());
+            sim.step(FIXED_DT, &PlayerCommand::default());
+            if let [dart] = &sim.projectiles[..] {
+                *tally += 1;
+                let away = turn.inverse() * dart.velocity;
+                assert!((away - Vec3::new(30., 0., 51.96)).length() < 0.5, "{away}");
+            }
+        }
+    }
+    assert!((20..40).contains(&bounced), "{bounced}");
+    assert_eq!(square, 0);
+    assert_eq!(sim.vehicles[0].havik_count(), 0);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave323_paint_adds_one_mark_per_hit_and_fades() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let car = &mut sim.vehicles[0];
+    car.paint_hit();
+    let first = car.paint_marks[0];
+    assert!(first[0] < 48 && first[1] < 48 && first[2] == 0);
+    car.threats.paint_blind_timer = 2.5;
+    assert_eq!(car.paint_faded(), 128);
+    car.paint_hit();
+    assert_eq!(car.paint_marks.len(), 2);
+    assert_eq!((car.paint_marks[0][2], car.paint_marks[1][2]), (128, 0));
+    assert_eq!(car.paint_faded(), 0);
+    car.threats.paint_blind_timer = 0.;
+    car.paint_hit();
+    assert_eq!(car.paint_marks.len(), 1);
+}

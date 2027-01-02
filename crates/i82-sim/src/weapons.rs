@@ -2890,12 +2890,17 @@ pub(crate) fn step_with_decoys(
         let mut prop = None;
         let mut slug_normal = None;
         let mut bounce = None;
+        let mut shielded = None;
         let shell_hit = if burst {
             Some((proj.position, None))
         } else if round {
             proj.update_acid_velocity(vehicles);
             end = proj.round_end(world, dt);
-            if !proj.class.requires_lock() && !bouncing && proj.class != WeaponClass::AcidThrower {
+            if !proj.class.requires_lock()
+                && !bouncing
+                && !proj.flight.bounced
+                && proj.class != WeaponClass::AcidThrower
+            {
                 // 0x101bd864 uses the float just two ULPs below 1.
                 let delta = end - start;
                 if delta.length_squared() > 0. {
@@ -2920,9 +2925,30 @@ pub(crate) fn step_with_decoys(
                 if bouncing && h.vehicle.is_none() && h.prop.is_none() {
                     bounce = Some((h.point, h.contact_normal(world, vehicles)));
                 }
+                if let Some(i) = h.vehicle
+                    && matches!(
+                        proj.class,
+                        WeaponClass::KarpoonChip | WeaponClass::KarpoonHavik
+                    )
+                    && let Some(slot) = proj.class.blocked_by(&vehicles[i])
+                {
+                    let normal = h.contact_normal(world, vehicles);
+                    let mut seed = proj.id as u32 ^ proj.remaining_life.to_bits();
+                    let draw = crate::ai::crt_draw(&mut seed);
+                    shielded = FlightState::off_shield(proj.velocity, normal, draw)
+                        .map(|velocity| (h.point + normal * 0.02, velocity, i, slot));
+                }
                 (h.point, h.vehicle)
             });
-            let hit = if let Some((point, normal)) = bounce {
+            let hit = if let Some((point, velocity, i, slot)) = shielded {
+                if !proj.cosmetic {
+                    deflect(&mut vehicles[i], slot, events);
+                }
+                proj.velocity = velocity;
+                proj.flight.bounced = true;
+                end = point;
+                None
+            } else if let Some((point, normal)) = bounce {
                 if proj.bounce(normal) {
                     events.push(SimEvent::MineBounce { position: point });
                 }

@@ -913,6 +913,25 @@ impl GarageEditorState {
         removed
     }
 
+    /// The car already has all the shields or specials it may carry; armour is never capped.
+    pub fn capped(&self, part: &WeaponCatalogEntry, weapons: &[WeaponCatalogEntry]) -> bool {
+        let limited = |w: &WeaponCatalogEntry| {
+            w.item_type == part.item_type && (w.item_type != 2 || w.file_stem != "garmor")
+        };
+        let most = match (part.item_type, self.trip_limits) {
+            (2, true) => 2,
+            (2, false) => 1,
+            (1, false) => 2,
+            _ => return false,
+        };
+        let placed = self.placements.iter();
+        limited(part)
+            && (placed.filter_map(|p| find_weapon(weapons, &p.part_id)))
+                .filter(|w| limited(w))
+                .count()
+                >= most
+    }
+
     pub fn can_place(
         &self,
         space: &GridSpace,
@@ -924,33 +943,8 @@ impl GarageEditorState {
         if !part_allowed_in_space(part, space) {
             return false;
         }
-        // Retail part caps (P1-14): non-armor shields and specials
-        let (max_shields, max_specials) = if self.trip_limits {
-            (2, usize::MAX)
-        } else {
-            (1, 2)
-        };
-        if part.item_type == 2 && part.file_stem != "garmor" {
-            let shields = self
-                .placements
-                .iter()
-                .filter_map(|p| find_weapon(weapons, &p.part_id))
-                .filter(|w| w.item_type == 2 && w.file_stem != "garmor")
-                .count();
-            if shields >= max_shields {
-                return false;
-            }
-        }
-        if part.item_type == 1 {
-            let specials = self
-                .placements
-                .iter()
-                .filter_map(|p| find_weapon(weapons, &p.part_id))
-                .filter(|w| w.item_type == 1)
-                .count();
-            if specials >= max_specials {
-                return false;
-            }
+        if self.capped(part, weapons) {
+            return false;
         }
         if x + part.width > space.width || y + part.height > space.height {
             return false;

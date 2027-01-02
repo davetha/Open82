@@ -818,6 +818,17 @@ impl MissionRuntime {
         }
     }
 
+    /// People a car threw since the last script step, and that car.
+    pub(crate) fn thrown_people(&self) -> impl Iterator<Item = (u32, u32)> {
+        (self.pedestrians.iter()).filter_map(|(&id, p)| Some((person_id(id), p.rammed_by?)))
+    }
+
+    pub(crate) fn forget_throws(&mut self) {
+        for ped in self.pedestrians.values_mut() {
+            ped.rammed_by = None;
+        }
+    }
+
     pub(crate) fn user_attacker(&self) -> Option<&str> {
         self.actor_name(self.user_hits.last()?.1.actor)
     }
@@ -3273,7 +3284,9 @@ impl MissionRuntime {
                 self.threads[tidx].cond = within;
             }
             "isDead" => {
-                self.threads[tidx].cond = self
+                // 0x1000cb0d: nobody, such as an enemy search that found no one, counts as dead.
+                self.threads[tidx].cond = arg_val(0) == -1
+                    || self
                     .resolve_actor_pos(arg_val(0), view)
                     .is_some_and(|(_, dead)| dead)
                     // 0x1000cb6d: a car whose driver was killed counts too.
@@ -3926,7 +3939,7 @@ mod tests {
                     // Pole colliders (0x100b0857) and tire slip (0x100cc7a0) shift the last two again.
                     assert_eq!(
                         phases.iter().map(|p| p.0).collect::<Vec<_>>(),
-                        [744, 1153, 1809]
+                        [752, 1153, 1809]
                     );
                     assert_eq!(kills, [(853, 7)]);
                     assert_eq!(announced, Some(1809));
