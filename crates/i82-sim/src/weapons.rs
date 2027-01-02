@@ -1601,6 +1601,11 @@ pub enum SimEvent {
         #[serde(default)]
         from_handgun: bool,
     },
+    /// A heavy round glanced off and struck a spark.
+    HeavySpark {
+        position: Vec3,
+        velocity: Vec3,
+    },
     /// A round struck the bare ground.
     BulletDust {
         position: Vec3,
@@ -3060,13 +3065,18 @@ pub(crate) fn step_with_decoys(
                     events.extend(material);
                     // Isolate the audio draw from gameplay RNG and shot ordering.
                     let mut seed = proj.id as u32;
-                    if !already_playing
-                        && proj.flight.ricochet(
-                            proj.velocity,
-                            normal,
-                            crate::ai::crt_draw(&mut seed),
-                        )
+                    let glanced =
+                        proj.flight
+                            .ricochet(proj.velocity, normal, crate::ai::crt_draw(&mut seed));
+                    if glanced
+                        && let Some(velocity) = proj.flight.spark(proj.velocity, normal, &mut seed)
                     {
+                        events.push(SimEvent::HeavySpark {
+                            position: hit_pos,
+                            velocity,
+                        });
+                    }
+                    if glanced && !already_playing {
                         events.push(SimEvent::BulletRicochet {
                             position: hit_pos,
                             from_handgun: proj.from_handgun,

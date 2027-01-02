@@ -5533,6 +5533,9 @@ pub fn step_simulation_system(
                         ));
                     }
                 }
+                SimEvent::HeavySpark { position, velocity } => {
+                    puffs::spark(&mut commands, *position, *velocity);
+                }
                 SimEvent::BulletDust { position } => {
                     puffs::bullet_dust(&mut commands, *position);
                 }

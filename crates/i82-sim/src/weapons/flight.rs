@@ -128,6 +128,23 @@ impl FlightState {
         f64::from(reflected_y).abs() <= 0.98
     }
 
+    /// 0x1019fec0: where the spark of a heavy round flies that glanced off.
+    pub(super) fn spark(self, velocity: Vec3, normal: Vec3, seed: &mut u32) -> Option<Vec3> {
+        if !matches!(self.motion, Motion::HeavySlug) {
+            return None;
+        }
+        let dir = velocity.normalize_or_zero();
+        let mut way = (dir - normal * (2. * dir.dot(normal)) + Vec3::Y * 0.3) * 9.;
+        if way.y > 0. {
+            way.y *= 1.5;
+        }
+        let mut swing = || (crate::ai::crt_draw(seed) % 1000) as f32 / 500. - 1.;
+        way.x += swing() * 0.7 * way.x.abs();
+        way.y += swing() * 0.9 * way.x.abs();
+        way.z += swing() * 0.7 * way.x.abs();
+        Some(way)
+    }
+
     pub(crate) fn acid(jet: Vec3) -> Self {
         Self {
             motion: Motion::Acid { jet },
@@ -290,6 +307,25 @@ impl Projectile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave301_a_glancing_heavy_round_throws_its_spark_on_and_up() {
+        let flying = Vec3::new(80., -40., 0.);
+        let heavy = FlightState {
+            motion: Motion::HeavySlug,
+            ..Default::default()
+        };
+        for mut seed in 0..50 {
+            let way = heavy.spark(flying, Vec3::Y, &mut seed).unwrap();
+            assert!(way.x > 0. && way.x < 9. * 1.7, "{way}");
+            assert!(way.y > -6. && way.y < 25., "{way}");
+        }
+        assert!(
+            FlightState::default()
+                .spark(flying, Vec3::Y, &mut 1)
+                .is_none()
+        );
+    }
 
     #[test]
     fn wave109_strict_fuses() {

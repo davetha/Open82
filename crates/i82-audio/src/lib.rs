@@ -774,6 +774,7 @@ pub fn event_audio_cue_with_pos_opts_for(
         }
         | SimEvent::CarWanted { .. }
         | SimEvent::BulletDust { .. }
+        | SimEvent::HeavySpark { .. }
         | SimEvent::LarsImpact { .. } => None,
         SimEvent::Explosion { position, .. } => Some((
             "xplosion.wav".to_string(),

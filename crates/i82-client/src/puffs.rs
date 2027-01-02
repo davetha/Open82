@@ -477,6 +477,8 @@ pub struct ShotPuffs {
     hurt: HashMap<u32, f32>,
     /// Time left over from the smoke where lasers hit.
     seared: f32,
+    /// The player on foot is getting up from a fall.
+    landing: bool,
     rng: u32,
     arena: Option<Entity>,
     slots: Vec<(Handle<Mesh>, Entity)>,
@@ -496,6 +498,7 @@ impl Default for ShotPuffs {
             wheels: HashMap::new(),
             hurt: HashMap::new(),
             seared: 0.0,
+            landing: false,
             rng: 0x1982_0d07,
             arena: None,
             slots: Vec::new(),
@@ -560,6 +563,10 @@ pub fn muzzle(commands: &mut Commands, class: WeaponClass, pos: Vec3) {
         _ => return,
     };
     queue(commands, kind, pos, Vec3::ZERO);
+}
+
+pub fn spark(commands: &mut Commands, pos: Vec3, vel: Vec3) {
+    queue(commands, PuffKind::Spark, pos, vel);
 }
 
 pub fn bullet_dust(commands: &mut Commands, pos: Vec3) {
@@ -861,6 +868,17 @@ impl ShotPuffs {
         self.wheels = wheels;
     }
 
+    /// 0x10098fbd: dust at the feet when a hard fall ends.
+    fn land(&mut self, sim: &i82_sim::SimSession) {
+        let walker = &sim.pedestrian;
+        let landing = sim.player_control == i82_sim::pedestrian::ControlMode::OnFoot
+            && walker.anim_state == i82_sim::pedestrian::PedAnimState::Landing;
+        if landing && !self.landing {
+            self.throw_up(PuffKind::Dust, walker.position, 1.0, false, Vec3::ZERO);
+        }
+        self.landing = landing;
+    }
+
     fn throw_up(&mut self, kind: PuffKind, at: Vec3, speed: f32, rear: bool, wind: Vec3) {
         if kind.is_roost() {
             // 0x101923f0..0x10192c5b
@@ -1146,6 +1164,7 @@ pub fn shot_puffs_system(
     state.vent(&sim.session, time.delta_secs().min(0.1));
     state.jet(&sim.session, time.delta_secs().min(0.1));
     state.roll(&sim.session, cam.translation());
+    state.land(&sim.session);
     let held = sim.session.local_peer_id.is_none() && shell.is_some_and(|s| s.open);
     if !held {
         state.grind(&sim.session, time.delta_secs().min(0.1));
