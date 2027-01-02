@@ -2730,7 +2730,7 @@ pub struct HotPotatoVisual;
 
 #[derive(Component)]
 pub struct RaceCheckpointVisual {
-    /// 0 = central rotating ra22ra22.sbx beacon, 1 = left a_ptcone.sbx pylon, 2 = right a_ptcone.sbx pylon
+    /// 1 = left a_ptcone.sbx pylon, 2 = right a_ptcone.sbx pylon
     pub slot: u8,
 }
 
@@ -2996,7 +2996,7 @@ const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
     ("lost_101", -2.0, -194.0, 5.3),
     ("lost_280", 12.0, -194.0, 5.3),
     ("lost_inn", 36.0, -198.0, 5.3),
-    ("lost_bkk", 36.0, -214.0, 5.3),
+    ("lost_bkk", 36.0, -182.0, 5.3),
     ("lost_hos", 5.0, -194.0, 5.3),
 ];
 
@@ -3111,6 +3111,12 @@ pub fn synthesize_m07a_overlay_from_m07(
             patched.push_str("\tSky_Texture:\tht07sk00.bmp\r\n");
         } else if low.starts_with("horizon_texture:") {
             patched.push_str("\tHorizon_Texture:\tht07sl00.tga\r\n");
+        } else if let Some((name, tone)) = [("red", 57), ("green", 45), ("blue", 29)]
+            .into_iter()
+            .find(|(name, _)| low.starts_with(&format!("fog_{name}:")))
+        {
+            // The ground fades into the foot of those hills, not into the night of mission 7.
+            patched.push_str(&format!("\tFog_{name}:\t{tone}\r\n"));
         } else {
             patched.push_str(line);
             patched.push_str("\r\n");
@@ -3325,27 +3331,7 @@ fn spawn_mode_prop_visuals(
             .insert((HotPotatoVisual, Visibility::Hidden));
     }
 
-    // Retail Race mode checkpoint markers: central ra22ra22.sbx beacon + twin a_ptcone.sbx gate cones
-    if let Ok(bytes) = resolve_sbx_bytes("ra22ra22.sbx", vfs)
-        && let Ok(model) = SbxModel::parse(&bytes)
-        && let Ok(ent) = spawn_sbx_model(
-            commands,
-            Some(root),
-            Transform::from_xyz(0.0, -500.0, 0.0).with_scale(Vec3::splat(2.4)),
-            &model,
-            ModelLod::Lod1,
-            None,
-            vfs,
-            textures,
-            meshes,
-            materials,
-            images,
-        )
-    {
-        commands
-            .entity(ent)
-            .insert((RaceCheckpointVisual { slot: 0 }, Visibility::Hidden));
-    }
+    // Two cones make the gate of the next race checkpoint.
     if let Ok(bytes) = resolve_sbx_bytes("a_ptcone.sbx", vfs)
         && let Ok(model) = SbxModel::parse(&bytes)
     {
@@ -6193,11 +6179,10 @@ pub fn step_simulation_system(
                     }
                     match class {
                         WeaponClass::Slug | WeaponClass::Cannon => {
-                            if *class == WeaponClass::Slug {
-                                sim_res
-                                    .pending_muzzle_flashes
-                                    .push((*position, shooter_rot, 0));
-                            }
+                            let kind = if *class == WeaponClass::Slug { 0 } else { 2 };
+                            sim_res
+                                .pending_muzzle_flashes
+                                .push((*position, shooter_rot, kind));
                             // Only the guns on a car throw brass.
                             if on_foot.is_some() {
                                 continue;
@@ -6244,15 +6229,11 @@ pub fn step_simulation_system(
                         }
                         WeaponClass::BouncingMissile
                         | WeaponClass::IrMissile
-                        | WeaponClass::RadarMissile => {
+                        | WeaponClass::RadarMissile
+                        | WeaponClass::Mortar => {
                             sim_res
                                 .pending_muzzle_flashes
                                 .push((*position, shooter_rot, 3));
-                        }
-                        WeaponClass::Mortar => {
-                            sim_res
-                                .pending_muzzle_flashes
-                                .push((*position, shooter_rot, 2));
                         }
                         WeaponClass::Laser => {
                             let flare_now = sim_res.session.sim_time;
@@ -8000,7 +7981,7 @@ fn flight_pose(p: &i82_sim::weapons::Projectile) -> Transform {
 }
 
 /// 0x100d6258: the world loader deletes the bases unless the trout are in play.
-fn show_trout_bases_system(
+pub fn show_trout_bases_system(
     sim: Option<Res<ActiveSim>>,
     mut bases: Query<(&i82_render::TroutBaseVisual, &mut Visibility)>,
 ) {
@@ -9305,7 +9286,6 @@ pub fn sync_regen_glow_system(
 }
 
 pub fn sync_race_checkpoints_system(
-    time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
     mut cp_q: Query<(&RaceCheckpointVisual, &mut Transform, &mut Visibility)>,
 ) {
@@ -9313,23 +9293,9 @@ pub fn sync_race_checkpoints_system(
         return;
     };
     let sim = &sim_res.session;
-    let t = time.elapsed_secs();
     let Some(race) = &sim.mode_runtime.race else {
-        if let Some(beacon) = sim.active_mission_beacon() {
-            for (marker, mut tf, mut vis) in &mut cp_q {
-                if marker.slot == 0 {
-                    *vis = Visibility::Inherited;
-                    let y = sim.world.sample_ground(beacon).height + 5.0 + (t * 2.5).sin() * 0.45;
-                    tf.translation = Vec3::new(beacon.x, y, beacon.z);
-                    tf.rotation = Quat::from_rotation_y(t * 1.8);
-                } else {
-                    *vis = Visibility::Hidden;
-                }
-            }
-        } else {
-            for (_, _, mut vis) in &mut cp_q {
-                *vis = Visibility::Hidden;
-            }
+        for (_, _, mut vis) in &mut cp_q {
+            vis.set_if_neq(Visibility::Hidden);
         }
         return;
     };
@@ -9357,12 +9323,6 @@ pub fn sync_race_checkpoints_system(
     for (marker, mut tf, mut vis) in &mut cp_q {
         *vis = Visibility::Inherited;
         match marker.slot {
-            0 => {
-                // Floating rotating ra22ra22.sbx beacon overhead at checkpoint center
-                let y = sim.world.sample_ground(cp).height + 5.0 + (t * 2.5).sin() * 0.45;
-                tf.translation = Vec3::new(cp.x, y, cp.z);
-                tf.rotation = Quat::from_rotation_y(t * 1.8);
-            }
             1 => {
                 let p = cp - right * 7.5;
                 let y = sim.world.sample_ground(p).height;
@@ -13909,7 +13869,10 @@ type PendingRtMeshQuery<'w, 's> = Query<
         &'static Mesh3d,
         &'static MeshMaterial3d<StandardMaterial>,
     ),
-    (Without<RaytracingMesh3d>, Without<NotShadowCaster>),
+    (
+        Without<RaytracingMesh3d>,
+        Without<bevy::light::NotShadowCaster>,
+    ),
 >;
 
 /// Attaches `RaytracingMesh3d` to all newly spawned opaque, lit, shadow-casting `Mesh3d`
@@ -15042,8 +15005,6 @@ mod wasm_entry {
             "lffred.tga",
             "lffwhite.tga",
             "shadowmp.tga",
-            "ra22ra22.sbx",
-            "ra22ra22.tga",
             "ra22_a22.bmp",
             "a_ptcone.sbx",
             "a_pltfcn.bmp",
@@ -22006,6 +21967,8 @@ Vehicle_Data {
         let Ok(vfs) = i82_vfs::LocalDirProvider::open(&dir) else {
             return;
         };
+        let terrain =
+            i82_formats::mrm::MrmTerrain::parse(&vfs.read_bytes("m07a.mrm").unwrap()).unwrap();
         for (new, retail, swaps) in LOST_SIGN_FACES {
             let model = vfs.read_bytes(&format!("{retail}.sbx")).unwrap();
             let model = i82_formats::sbx::SbxModel::parse(&swap_sbx_pictures(&model, swaps))
@@ -22021,6 +21984,23 @@ Vehicle_Data {
                 assert!(has(to) && !has(from), "{new} {to}");
                 assert!(vfs.read_bytes(to).is_ok(), "{to}");
             }
+            let &(_, lane, ahead, y) =
+                (LOST_MUSEUM_LAYOUT.iter().find(|e| e.0 == *new)).expect("it has a place");
+            let ground = terrain
+                .sample_height(1126.72 + lane, 959.77 + ahead)
+                .expect("on the map");
+            let foot = (model.nodes.iter())
+                .filter_map(|n| Some((n.local_transform, n.mesh.as_ref()?)))
+                .flat_map(|(t, m)| {
+                    (m.vertices.iter())
+                        .map(move |v| v[0] * t[0][1] + v[1] * t[1][1] + v[2] * t[2][1] + t[3][1])
+                })
+                .map(|v| y + v)
+                .fold(f32::MAX, f32::min);
+            assert!(
+                (foot - ground).abs() < 0.6,
+                "{new}: foot {foot}, ground {ground}"
+            );
         }
     }
 

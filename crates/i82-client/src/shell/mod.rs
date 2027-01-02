@@ -776,7 +776,6 @@ fn shell_input_system(
     let capture_live_cheats = (!shell.open || shell.has_launched_game)
         && !shell.ingame_chat_open
         && shell.loading_level.is_none();
-    let now_sec = time.elapsed_secs();
     for ev in kb_events.read() {
         if ev.state != ButtonState::Pressed || ev.repeat {
             continue;

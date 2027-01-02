@@ -468,7 +468,10 @@ mod native {
                     i82_client::ground_strips::sync_ground_strips_system,
                     sync_decoy_visuals_system.after(sync_sim_visuals_system),
                     sync_cockpit_lamps_system.after(sync_sim_visuals_system),
-                    sync_race_checkpoints_system,
+                    (
+                        sync_race_checkpoints_system,
+                        i82_client::show_trout_bases_system.after(sync_sim_visuals_system),
+                    ),
                     animate_pedestrian_rig_system,
                     sync_mission_actors_system,
                     (sync_breakable_props_system, collapse_props_system).chain(),

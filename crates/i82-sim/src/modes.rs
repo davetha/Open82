@@ -1895,7 +1895,14 @@ impl ModeRuntime {
             return;
         };
         let p_lap = (me.laps, me.next_checkpoint);
-        let running = || self.scores.iter().filter(|r| !r.disconnected);
+        // A parked map car is no racer.
+        let parked = |r: &ScoreRow| {
+            (r.score, r.laps, r.next_checkpoint) == (0, 0, 0)
+                && vehicles
+                    .iter()
+                    .any(|v| v.id == r.vehicle_id && !v.occupied && !v.is_player)
+        };
+        let running = || (self.scores.iter()).filter(|r| !r.disconnected && !parked(r));
         let place = 1 + running().filter(|r| r.race_progress(me).is_gt()).count();
         self.status_banner = format!(
             "Race | Lap {}{} | Checkpoint {}/{} | Place {}/{}",
