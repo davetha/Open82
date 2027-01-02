@@ -667,3 +667,16 @@ fn wave336_a_crash_sounds_from_where_the_cars_touch() {
     assert!((heard - touch).abs() < 0.4, "{heard} against {touch}");
     assert!(((a + b) * 0.5 - touch).abs() > 0.5);
 }
+
+/// One gate lay on the side of the pit, which swallowed every driver who came by.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave337_race_gates_stay_out_of_the_pit() {
+    let sim = crate::tests::load_test_session_mode("m06", GameMode::Race, false).unwrap();
+    let gates = &sim.mode_runtime.race.as_ref().unwrap().checkpoints;
+    assert!(gates.len() >= 5);
+    for gate in gates {
+        let ground = sim.world.sample_ground(*gate);
+        assert!(gate.y > 40. && ground.normal.y > 0.97, "{gate}");
+    }
+}

@@ -20,7 +20,7 @@ const CLIMB: f32 = 0.5;
 const DROP: f32 = 0.8;
 /// Slope that a car climbs from standstill for each unit of grip, and how much longer steeper
 /// ground counts. Snow has a grip of 1, sand about 1.8.
-const EASY: f32 = 0.2;
+const EASY: f32 = 0.17;
 const STRUGGLE: f32 = 40.;
 /// A bank tilted more than this (the ground normal's height) counts as steep whichever way the
 /// car crosses it.

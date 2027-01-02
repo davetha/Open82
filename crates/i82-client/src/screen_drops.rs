@@ -3,7 +3,9 @@
 
 use bevy::prelude::*;
 
-use crate::{ActiveSim, VfxAssets};
+use i82_render::sky::UndergroundLightingConfig;
+
+use crate::{ActiveSim, FlyCamera, VfxAssets};
 
 /// Ours: retail has no limit, but a fast car would fill the UI tree.
 const MAX_DROPS: usize = 120;
@@ -23,6 +25,8 @@ pub fn screen_drops_system(
     time: Res<Time>,
     sim: Option<ResMut<ActiveSim>>,
     vfx: Option<Res<VfxAssets>>,
+    underground: Option<Res<UndergroundLightingConfig>>,
+    eye: Query<&GlobalTransform, With<FlyCamera>>,
     mut drops: Query<(Entity, &mut ScreenDrop, &mut ImageNode)>,
 ) {
     let mut live = 0;
@@ -40,6 +44,11 @@ pub fn screen_drops_system(
         return;
     }
     let fresh = std::mem::take(&mut sim.session.screen_drops);
+    if let (Some(u), Ok(eye)) = (underground, eye.single())
+        && u.altitude_blend(eye.translation().y) > 0.5
+    {
+        return;
+    }
     let Some(texture) = vfx.and_then(|v| v.screen_drop_tex.clone()) else {
         return;
     };

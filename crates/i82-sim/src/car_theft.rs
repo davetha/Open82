@@ -6,8 +6,8 @@ use crate::bots_on_foot::BotOnFoot;
 use crate::pedestrian::{ControlMode, PedestrianState};
 use crate::{SimEvent, SimSession};
 
-/// How long a walker waits for an answer.
-const ANSWER_SECONDS: f32 = 3.0;
+/// How long a walker waits for an answer (0x10098be8).
+const ANSWER_SECONDS: f32 = 4.0;
 /// How long old news of the walker may still come in after the swap.
 const STALE_SECONDS: f32 = 2.0;
 

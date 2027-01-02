@@ -216,7 +216,7 @@ use i82_render::{
     BunkerTurret, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide,
     I82RenderConfig, LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
     PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
-    SbxUvAnim, SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens,
+    SbxEyeSocket, SbxUvAnim, SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens,
     TrafficLightVisual, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector,
     VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig,
     VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
@@ -597,6 +597,12 @@ pub struct ActiveSim {
     pub from_above: f32,
     /// Lost Feature: looking ahead through the binoculars.
     pub binoculars: bool,
+    /// The eyes of the walking figure, from its feet and facing ahead.
+    pub ped_eye: Option<Vec3>,
+    /// How far the gun arm of the walking player is turned: 1 to the left, -1 to the right.
+    pub ped_arm: f32,
+    /// How far the chase view has swung round the walking player.
+    pub ped_look: f32,
     /// Lost Feature: the car the view follows instead of the player's own.
     pub watching: Option<u32>,
     /// Lost Feature: how far back the chase view stands, 1 being the original's distance.
@@ -3752,6 +3758,9 @@ pub fn spawn_playable_arena(
             target_view_swapped: false,
             from_above: 0.0,
             binoculars: false,
+            ped_eye: None,
+            ped_arm: 0.0,
+            ped_look: 0.0,
             watching: None,
             chase_distance: 1.0,
             free_eye: None,
@@ -4321,6 +4330,15 @@ fn ped_chase_camera(world: &i82_sim::world::SimWorld, ppos: Vec3, fwd: Vec3) -> 
     (pos, pos + fwd * 10.0 - Vec3::Y * 1.763)
 }
 
+/// 1 for a look to the left, -1 to the right, 0 ahead or behind.
+fn side_look(offset: f32) -> f32 {
+    if (offset.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.1 {
+        offset.signum()
+    } else {
+        0.0
+    }
+}
+
 /// Whether a camera stands so close to a person that it would look out from inside the body.
 fn too_close_to_see(eye: Vec3, feet: Vec3) -> bool {
     let spine = feet + Vec3::Y * (eye.y - feet.y).clamp(0.3, 1.8);
@@ -4543,10 +4561,23 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         if sim_res.binoculars || matches!(mode, CameraMode::Interior | CameraMode::Hood) {
             let dead = sim.pedestrian.health <= 0.0;
             // The glasses are held out past the gun.
-            let ahead = if sim_res.binoculars { 1.0 } else { 0.12 };
-            let eye = ppos + Vec3::Y * if dead { 0.35 } else { 1.62 } + fwd * ahead;
-            (eye, eye + fwd * 14.0)
+            let eye = if sim_res.binoculars {
+                ppos + Vec3::Y * if dead { 0.35 } else { 1.62 } + fwd
+            } else if dead {
+                ppos + Vec3::Y * 0.35 + fwd * 0.12
+            } else {
+                // 0x10097fd0: the eye moves with the head, but the horizon stays level.
+                let eye = sim_res.ped_eye.unwrap_or(Vec3::new(0.0, 1.62, 0.12));
+                let eye = ppos + Quat::from_rotation_y(pyaw) * eye;
+                clamp_camera_against_world(&sim.world, ppos + Vec3::Y * 1.2, eye)
+            };
+            let turn = match sim_res.binoculars {
+                true => sim_res.look_yaw_offset,
+                false => sim_res.ped_arm * std::f32::consts::FRAC_PI_2,
+            };
+            (eye, eye + Quat::from_rotation_y(turn) * fwd * 14.0)
         } else {
+            let fwd = Quat::from_rotation_y(sim_res.ped_look) * fwd;
             ped_chase_camera(&sim.world, ppos, fwd)
         }
     }
@@ -5081,6 +5112,17 @@ pub fn step_simulation_system(
     // 0x10103910: every step takes its share of what is left, over 0.2 seconds.
     let left = sim_res.look_yaw_offset - sim_res.cockpit_look;
     sim_res.cockpit_look += left * (time.delta_secs() / 0.2).min(1.0);
+    let dt = time.delta_secs().min(0.1);
+    sim_res.ped_look +=
+        (sim_res.look_yaw_offset - sim_res.ped_look) * (1.0 - (-dt / 0.25_f32).exp());
+    // 0x1009792d: the arm takes half a second to the side, but a shot has it there at once.
+    let side = side_look(sim_res.look_yaw_offset);
+    let shooting = sim_res.session.pedestrian.handgun_cooldown > 0.0;
+    sim_res.ped_arm = if shooting && side != 0.0 {
+        side
+    } else {
+        sim_res.ped_arm + (side - sim_res.ped_arm).clamp(-2.0 * dt, 2.0 * dt)
+    };
     // A trip mission has no scores to show.
     if sim_res.session.mission_runtime.is_none()
         && (keys.just_pressed(KeyCode::F5)
@@ -5311,7 +5353,9 @@ pub fn step_simulation_system(
                 cmd.vehicle.horn = keys.pressed(kb.horn) || horn_action;
             }
         } else {
+            // 0x10094f4e: the key of the first hardpoint fires the pistol too.
             let ped_fire_held = keys.pressed(kb.fire)
+                || keys.pressed(kb.hardpoints[0])
                 || mouse_buttons.pressed(MouseButton::Left)
                 || keys.pressed(KeyCode::Enter)
                 || sim_res.gamepad_input.is_some_and(|g| g.4);
@@ -5320,14 +5364,16 @@ pub fn step_simulation_system(
                 cmd.pedestrian.fire_handgun = ped_fire_held;
             } else {
                 cmd.in_car_handgun_yaw = sim_res.look_yaw_offset;
+                // With the original's keys the arrows look about.
+                let arrow = |key| !retail_numpad_driving && keys.pressed(key);
                 if keys.pressed(kb.accelerate)
-                    || keys.pressed(KeyCode::ArrowUp)
+                    || arrow(KeyCode::ArrowUp)
                     || keys.pressed(KeyCode::Numpad8)
                 {
                     cmd.pedestrian.move_forward += 1.0;
                 }
                 if keys.pressed(kb.brake)
-                    || keys.pressed(KeyCode::ArrowDown)
+                    || arrow(KeyCode::ArrowDown)
                     || keys.pressed(KeyCode::Numpad2)
                 {
                     cmd.pedestrian.move_forward -= 1.0;
@@ -5339,13 +5385,13 @@ pub fn step_simulation_system(
                     mouse_buttons.pressed(MouseButton::Right) && !kb.uses(KeyCode::F21);
                 let left = keys.pressed(kb.steer_left);
                 let right = keys.pressed(kb.steer_right);
-                if keys.pressed(KeyCode::ArrowLeft)
+                if arrow(KeyCode::ArrowLeft)
                     || keys.pressed(KeyCode::Numpad4)
                     || (left && !mouse_look)
                 {
                     cmd.pedestrian.turn_yaw += TURN;
                 }
-                if keys.pressed(KeyCode::ArrowRight)
+                if arrow(KeyCode::ArrowRight)
                     || keys.pressed(KeyCode::Numpad6)
                     || (right && !mouse_look)
                 {
@@ -9364,6 +9410,33 @@ pub fn sync_regen_glow_system(
     }
 }
 
+/// The gate the player has to drive to, and the one after it.
+fn next_race_gate(sim: &SimSession) -> Option<(Vec3, Vec3)> {
+    let gates = &sim.mode_runtime.race.as_ref()?.checkpoints;
+    let player = sim.vehicles.iter().find(|v| v.is_player);
+    let row = player.and_then(|v| {
+        let scores = &sim.mode_runtime.scores;
+        scores.iter().find(|r| r.vehicle_id == v.id)
+    });
+    let next = row.map_or(0, |r| r.next_checkpoint);
+    let gate = |i: usize| gates.get(i % gates.len().max(1)).copied();
+    gate(next).zip(gate(next + 1))
+}
+
+/// Where a point lies on the screen, -1 to 1 each way, and whether it can be seen there.
+/// 0x10153ee0: one behind the camera goes to one side of the screen.
+fn place_in_view(camera: &Camera, cam: &GlobalTransform, at: Vec3) -> (f32, f32, bool) {
+    let view = cam.affine().inverse().transform_point3(at);
+    let lens = camera.clip_from_view();
+    let deep = view.z.abs().max(0.01);
+    let mut x = view.x * lens.x_axis.x / deep;
+    let y = view.y * lens.y_axis.y / deep;
+    if view.z > 0.0 {
+        x = if x < 0.0 { -1.0 } else { 1.0 };
+    }
+    (x, y, view.z < 0.0 && x.abs() <= 1.0 && y.abs() <= 1.0)
+}
+
 pub fn sync_race_checkpoints_system(
     active_sim: Option<Res<ActiveSim>>,
     mut cp_q: Query<(&RaceCheckpointVisual, &mut Transform, &mut Visibility)>,
@@ -9372,30 +9445,12 @@ pub fn sync_race_checkpoints_system(
         return;
     };
     let sim = &sim_res.session;
-    let Some(race) = &sim.mode_runtime.race else {
+    let Some((cp, next_after)) = next_race_gate(sim) else {
         for (_, _, mut vis) in &mut cp_q {
             vis.set_if_neq(Visibility::Hidden);
         }
         return;
     };
-    if race.checkpoints.is_empty() {
-        return;
-    }
-    let next_idx = sim
-        .vehicles
-        .iter()
-        .find(|v| v.is_player)
-        .and_then(|pv| {
-            sim.mode_runtime
-                .scores
-                .iter()
-                .find(|r| r.vehicle_id == pv.id)
-                .map(|r| r.next_checkpoint)
-        })
-        .unwrap_or(0)
-        % race.checkpoints.len();
-    let cp = race.checkpoints[next_idx];
-    let next_after = race.checkpoints[(next_idx + 1) % race.checkpoints.len()];
     let tangent = Vec3::new(next_after.x - cp.x, 0.0, next_after.z - cp.z).normalize_or(Vec3::Z);
     let right = Vec3::new(tangent.z, 0.0, -tangent.x).normalize_or(Vec3::X);
 
@@ -10904,6 +10959,7 @@ pub fn animate_pedestrian_rig_system(
     let dt = time.delta_secs().min(0.1);
     let ped = &sim.pedestrian;
     let shot = (1.0 - ped.handgun_cooldown / HANDGUN_INTERVAL).clamp(0.0, 1.0);
+    let side = side_look(sim_res.look_yaw_offset) as i8;
     for mut rig in &mut rig_q {
         if let Some(id) = rig.peer_id {
             if let Some(rp) = sim.remote_pedestrians.iter().find(|rp| rp.peer_id == id) {
@@ -10958,8 +11014,14 @@ pub fn animate_pedestrian_rig_system(
         let base = anim.base_transform;
         if on_foot && arms.contains(anim.rig_root) {
             // fptaurus 0 sweeps the aim, 1/2 fire sideways and 3 fires forward.
-            if let Some(clip) = anim.clips.get(3) {
-                *tf = sample_sbx_clip_clamped(clip, shot, base);
+            let (clip, at) = match (ped.handgun_cooldown > 0.0, side) {
+                (true, 0) => (3, shot),
+                (true, 1) => (1, shot),
+                (true, _) => (2, shot),
+                _ => (0, (1.0 + sim_res.ped_arm) * 0.5),
+            };
+            if let Some(clip) = anim.clips.get(clip) {
+                *tf = sample_sbx_clip_clamped(clip, at, base);
             }
             continue;
         }
@@ -10974,10 +11036,27 @@ pub fn animate_pedestrian_rig_system(
         // Standing, a shot is clip 23 for the whole body; the idle loop swings its arms about.
         // Running, clip 26 moves only the gun arm and the legs keep going.
         let shot_clip = rig.recoil.and_then(|elapsed| match rig.clip {
+            15 | 6 if rig.peer_id.is_none() && side != 0 => match (rig.clip, side) {
+                (15, 1) => Some((22, elapsed)),
+                (15, _) => Some((24, elapsed)),
+                (_, 1) if anim.handgun_joint => Some((25, elapsed)),
+                _ if anim.handgun_joint => Some((27, elapsed)),
+                _ => None,
+            },
             15 => Some((ped_anim_code_to_clip(5), elapsed)),
             6 if anim.handgun_joint => Some((26, elapsed)),
             _ => None,
         });
+        // 0x10097da1: clip 20 takes the arm and the head from one side to the other.
+        if shot_clip.is_none()
+            && rig.peer_id.is_none()
+            && sim_res.ped_arm != 0.0
+            && (anim.handgun_joint || anim.neck_joint)
+            && let Some(sweep) = anim.clips.get(20)
+        {
+            *tf = sample_sbx_clip_clamped(sweep, (1.0 + sim_res.ped_arm) * 0.5, base);
+            continue;
+        }
         if let Some((shot_clip, elapsed)) = shot_clip
             && let Some(clip) = anim.clips.get(shot_clip)
         {
@@ -11010,6 +11089,34 @@ pub fn animate_pedestrian_rig_system(
             tf.rotation = (tf.rotation * rest.inverse() * fired.rotation).normalize();
         }
     }
+}
+
+/// Notes where the head of the player's own figure is for the view from its eyes.
+pub fn follow_ped_eye_system(
+    active_sim: Option<ResMut<ActiveSim>>,
+    sockets: Query<(Entity, &SbxEyeSocket)>,
+    rigs: Query<&PedRig>,
+    nodes: Query<(&Transform, &ChildOf)>,
+) {
+    let Some(mut sim) = active_sim else { return };
+    if sim.session.player_control != ControlMode::OnFoot {
+        return;
+    }
+    let own = sockets
+        .iter()
+        .find(|(_, s)| rigs.get(s.rig_root).is_ok_and(|r| r.peer_id.is_none()));
+    let Some((mut node, socket)) = own else {
+        return;
+    };
+    let mut eye = Vec3::ZERO;
+    while node != socket.rig_root {
+        let Ok((tf, parent)) = nodes.get(node) else {
+            return;
+        };
+        eye = tf.transform_point(eye);
+        node = parent.parent();
+    }
+    sim.ped_eye = Some(eye);
 }
 
 pub fn step_flying_debris_system(
@@ -11963,16 +12070,8 @@ pub fn step_vfx_and_extras_system(
             hud.target_armor_frac = (tgt.armor / tgt.spec.max_armor.max(1.0)).clamp(0.0, 1.0);
             // Retail 0x10153b6e projects the body's bounding sphere.
             let world_pt = tgt.position + tgt.rotation * tgt.spec.bbox_center;
-            // 0x10153ee0: a target behind the camera goes to one side of the screen.
-            let view = cam_gtf.affine().inverse().transform_point3(world_pt);
-            let lens = camera.clip_from_view();
-            let deep = view.z.abs().max(0.01);
-            let mut x = view.x * lens.x_axis.x / deep;
-            let y = view.y * lens.y_axis.y / deep;
-            if view.z > 0.0 {
-                x = if x < 0.0 { -1.0 } else { 1.0 };
-            }
-            if view.z < 0.0 && x.abs() <= 1.0 && y.abs() <= 1.0 {
+            let (x, y, seen) = place_in_view(camera, cam_gtf, world_pt);
+            if seen {
                 hud.target_screen_norm = Some([(x + 1.0) * 0.5, (1.0 - y) * 0.5]);
                 hud.target_offscreen_dir = None;
                 // Retail NH5 (`0x10153c40..0x10153ed8`): projected box radius clamped 23..150 px,
@@ -11995,6 +12094,11 @@ pub fn step_vfx_and_extras_system(
             if let Some(tov) = target_overlay.as_deref_mut() {
                 tov.projected_radius_px = 0.0;
             }
+        }
+        // Ours: in a race the arrow shows the way to the next gate.
+        if !watched && let Some((gate, _)) = next_race_gate(sim) {
+            let (x, y, seen) = place_in_view(camera, cam_gtf, gate);
+            hud.target_offscreen_dir = (!seen).then(|| [x.clamp(-1.0, 1.0), (-y).clamp(-1.0, 1.0)]);
         }
     }
 
@@ -12681,26 +12785,13 @@ pub fn sync_sky_to_camera(
         let show_fp = sim_res.session.player_control == ControlMode::OnFoot
             && !sim_res.seen_from_outside()
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
-        let pspd = Vec3::new(
-            sim_res.session.pedestrian.velocity.x,
-            0.0,
-            sim_res.session.pedestrian.velocity.z,
-        )
-        .length();
-        let bob = if pspd > 0.5 {
-            (sim_res.session.sim_time * 9.5).sin() * 0.025
-        } else {
-            0.0
-        };
+        let (feet, yaw) = sim_res.interpolated_pedestrian_pose();
         for (mut ftf, mut fvis) in &mut fp_q {
             if show_fp {
                 *fvis = Visibility::Inherited;
-                let fwd = cam_tf.forward().as_vec3();
-                let right = cam_tf.right().as_vec3();
-                let up = cam_tf.up().as_vec3();
-                // The animated muzzle is at y=1.59, z=0.74 in body space.
-                ftf.translation = p - fwd * 0.12 + right * 0.02 - up * (1.66 - bob);
-                ftf.rotation = cam_tf.rotation * Quat::from_rotation_y(std::f32::consts::PI);
+                // The arm belongs to the body, whose head moves and looks aside.
+                ftf.translation = feet;
+                ftf.rotation = Quat::from_rotation_y(yaw);
             } else {
                 *fvis = Visibility::Hidden;
             }
@@ -14100,7 +14191,9 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 (sync_vehicle_lights_system, sync_street_lamps_system)
                     .after(sync_sim_visuals_system),
                 (
-                    animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
+                    (animate_pedestrian_rig_system, follow_ped_eye_system)
+                        .chain()
+                        .after(sync_remote_pedestrians_system),
                     animate_mortar_rigs_system.after(sync_sim_visuals_system),
                     mount_vehicle_handguns.after(sync_sim_visuals_system),
                     animate_vehicle_handguns
@@ -17820,7 +17913,9 @@ mod wasm_entry {
                 (sync_vehicle_lights_system, sync_street_lamps_system)
                     .after(sync_sim_visuals_system),
                 (
-                    animate_pedestrian_rig_system.after(sync_remote_pedestrians_system),
+                    (animate_pedestrian_rig_system, follow_ped_eye_system)
+                        .chain()
+                        .after(sync_remote_pedestrians_system),
                     animate_mortar_rigs_system.after(sync_sim_visuals_system),
                     mount_vehicle_handguns.after(sync_sim_visuals_system),
                     animate_vehicle_handguns

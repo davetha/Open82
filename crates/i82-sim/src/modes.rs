@@ -592,6 +592,17 @@ fn improvised_course(world: &SimWorld, nav: Option<&i82_formats::aim::AimNavMesh
             continue;
         };
         // The way is straightened and may cross a hill; the mesh itself is where cars drive.
+        // Nor do gates belong in a pit or on its side, where cars cannot get going again.
+        if nav.is_none() && !fit_for_gate(world, gate, a) {
+            let on_way = path.windows(2).flat_map(|w| {
+                let steps = (w[0].distance(w[1]) / 8.).ceil() as u32;
+                (0..steps).map(move |i| w[0].lerp(w[1], i as f32 / steps as f32))
+            });
+            let fit = on_way.map(|p| p.with_y(world.sample_ground(p).height));
+            let fit = fit.filter(|&p| fit_for_gate(world, p, a));
+            let best = fit.min_by(|p, q| p.distance(gate).total_cmp(&q.distance(gate)));
+            gate = best.unwrap_or(gate);
+        }
         if let Some(nav) = nav
             && let Some(tri) = nav.find_nearest_tri(gate.to_array())
         {
@@ -608,6 +619,11 @@ fn improvised_course(world: &SimWorld, nav: Option<&i82_formats::aim::AimNavMesh
     });
     gates.rotate_left(first.unwrap_or(0));
     gates
+}
+
+/// Level ground that is not far below `start`.
+fn fit_for_gate(world: &SimWorld, at: Vec3, start: Vec3) -> bool {
+    world.sample_ground(at).normal.y > 0.97 && at.y > start.y - 15.
 }
 
 fn half_way(path: &[Vec3]) -> Option<Vec3> {

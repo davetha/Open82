@@ -517,10 +517,17 @@ pub struct SbxAnimClip {
     pub scales: Vec<(f32, Vec3)>,
 }
 
+/// Where a figure looks from: the `H_POV` node on its head.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SbxEyeSocket {
+    pub rig_root: Entity,
+}
+
 #[derive(Component, Debug, Clone)]
 pub struct SbxAnimatedNode {
     pub rig_root: Entity,
     pub handgun_joint: bool,
+    pub neck_joint: bool,
     pub clips: Vec<SbxAnimClip>,
     pub base_transform: Transform,
 }

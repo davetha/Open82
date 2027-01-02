@@ -20,12 +20,13 @@ use crate::texture::{TextureCache, TextureRole};
 use crate::{
     AmbientPropAnimNode, BdyUvTriangle, BunkerTurret, CockpitGaugeKind, CockpitLampKind,
     CockpitReadoutKind, GateAnimNode, HandgunSide, LampKind, MountedWeapon, RenderError,
-    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxUvAnim, SwitchAnimNode, VehicleCockpitArrow,
-    VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel, VehicleCockpitReadout,
-    VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield, VehicleExteriorBody,
-    VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface,
-    VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb, VehicleRotorBlade, VehicleShockSkin,
-    VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel, VehicleWheelRimMesh,
+    RenderResult, SbxAnimClip, SbxAnimatedNode, SbxEyeSocket, SbxUvAnim, SwitchAnimNode,
+    VehicleCockpitArrow, VehicleCockpitGauge, VehicleCockpitLamp, VehicleCockpitRadarPanel,
+    VehicleCockpitReadout, VehicleCockpitVpit, VehicleCockpitWeaponPanel, VehicleCockpitWindshield,
+    VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar, VehiclePaintMesh,
+    VehiclePaintSurface, VehiclePovHandgunRig, VehicleRegenGlow, VehicleRobotLimb,
+    VehicleRotorBlade, VehicleShockSkin, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    VehicleWheelRimMesh,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4137,10 +4138,14 @@ fn spawn_sbx_animated_rig_inner(
                 base_rotation: local_tf.rotation,
             });
         }
+        if node.name.eq_ignore_ascii_case("H_POV") {
+            ec.insert(SbxEyeSocket { rig_root: root });
+        }
         if !clips.is_empty() {
             ec.insert(SbxAnimatedNode {
                 rig_root: root,
                 handgun_joint: matches!(node.name.as_str(), "jnt18" | "jnt182" | "jnt28"),
+                neck_joint: node.name == "jnt26",
                 clips,
                 base_transform: local_tf,
             });

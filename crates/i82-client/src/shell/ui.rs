@@ -4775,16 +4775,6 @@ fn render_garage_screen(
                 C_PHOSPHOR,
                 chrome,
             );
-            if shell.chosen_own_car(&car).is_some() {
-                spawn_small_btn(
-                    commands,
-                    vrow,
-                    "Del",
-                    ShellAction::GarageDeleteOwn,
-                    C_RED,
-                    chrome,
-                );
-            }
         }
 
         if let Some(wp) = selected_wp {
@@ -4844,6 +4834,10 @@ fn render_garage_screen(
         .filter(|b| b.2)
         {
             spawn_small_btn(commands, about, label, action, C_MINT, chrome);
+        }
+        if shell.trip_garage.is_none() && shell.chosen_own_car(&car).is_some() {
+            let delete = ShellAction::GarageDeleteOwn;
+            spawn_small_btn(commands, about, "Delete", delete, C_RED, chrome);
         }
     }
 

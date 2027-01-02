@@ -7,6 +7,7 @@ use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use i82_formats::ascii::WeatherKind;
+use i82_render::sky::UndergroundLightingConfig;
 
 use crate::puffs::{Batch, fill, unit};
 use crate::{ActiveSim, FlyCamera, VfxAssets};
@@ -76,6 +77,7 @@ pub fn weather_system(
     time: Res<Time>,
     sim: Option<Res<ActiveSim>>,
     vfx: Option<Res<VfxAssets>>,
+    underground: Option<Res<UndergroundLightingConfig>>,
     cam: Query<(&GlobalTransform, &Projection), With<FlyCamera>>,
     mut state: ResMut<Weather>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -92,7 +94,12 @@ pub fn weather_system(
         };
     }
     let world = &sim.session.world;
-    let count = drop_count(world.weather, world.particle_detail);
+    // Down in the mines and sewers nothing falls from the sky.
+    let buried = underground.is_some_and(|u| u.altitude_blend(eye.translation().y) > 0.5);
+    let count = match buried {
+        true => 0,
+        false => drop_count(world.weather, world.particle_detail),
+    };
     if count == 0 {
         if let Some((_, entity)) = state.shown.take() {
             commands.entity(entity).try_despawn();
