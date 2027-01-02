@@ -500,6 +500,8 @@ pub struct MpBotPose<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wheels: Option<u8>,
     pub rpm: f32,
+    pub armor: f32,
+    pub health: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walker: Option<BotWalker>,
 }
@@ -1853,13 +1855,14 @@ impl SimSession {
     pub fn shuffle_starts(&mut self, seed: u32) {
         // 0x100f03c2: the clock also sets what the computer drivers will roll.
         self.ai_gun_rng = seed;
+        // And where the dead come back (0x100f03b7), online too.
+        self.spawn_rng = seed;
         if self.mission_runtime.is_some()
             || self.local_peer_id.is_some()
             || self.mode_runtime.mode == GameMode::Race
         {
             return;
         }
-        self.spawn_rng = seed;
         let sides = self.mode_runtime.mode == GameMode::CaptureTheTrout;
         let parked = self.vehicles.iter().filter(|v| !v.occupied);
         let mut taken: Vec<_> = parked.map(|v| (v.id, v.position)).collect();
@@ -2328,6 +2331,8 @@ impl SimSession {
             darts: v.darts_left(),
             wheels: v.wire_wheels(),
             rpm: v.rpm.round().clamp(0., 9999.),
+            armor: v.armor.ceil(),
+            health: v.internal.ceil(),
             walker: self
                 .bots_on_foot
                 .iter()
@@ -4779,6 +4784,10 @@ impl SimSession {
         let (mine, other) = (self.vehicles[own].id, self.vehicles[vi].id);
         let user = self.vehicles.first().map(|v| v.id);
         let vacant = !self.vehicles[vi].occupied && Some(other) != user;
+        for i in [own, vi] {
+            let car = &mut self.vehicles[i];
+            car.body = Some(car.body_id());
+        }
         self.vehicles.swap(own, vi);
         self.vehicle_weapons.swap(own, vi);
         self.vehicle_specials.swap(own, vi);

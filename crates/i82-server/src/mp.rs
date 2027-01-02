@@ -98,6 +98,10 @@ pub struct BotPose {
     pub wheels: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<f32>,
     /// Set while the driver is out of the car.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walker: Option<i82_sim::BotWalker>,
@@ -122,6 +126,10 @@ impl BotPose {
             && (0.9..=1.1).contains(&self.rot.iter().map(|v| v * v).sum::<f32>())
             && self.steer.is_finite()
             && self.rpm.is_none_or(|v| (0.0..=9999.0).contains(&v))
+            && [self.armor, self.health]
+                .into_iter()
+                .flatten()
+                .all(|v| (0.0..=1e7).contains(&v))
             && self
                 .walker
                 .as_ref()
@@ -4937,6 +4945,8 @@ Vehicle_Data {
                 darts: None,
                 wheels: None,
                 rpm: None,
+                armor: Some(1200.0),
+                health: None,
                 walker: None,
             });
             let mut car = bots[0].clone();
@@ -6186,6 +6196,8 @@ Vehicle_Data {
                     darts: None,
                     wheels: None,
                     rpm: None,
+                    armor: Some(1200.0),
+                    health: None,
                     walker: None,
                 });
             }

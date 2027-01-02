@@ -2425,6 +2425,8 @@ pub struct SimVehicleVisual {
     pub weapon_sig: String,
     pub rendered_destroyed: bool,
     pub has_cockpit: bool,
+    /// `VehicleState::body_id` of what is shown, set by the system that keeps the models.
+    pub body: Option<u32>,
 }
 
 fn paint_override_ready_in_vfs(paint_override: Option<&str>, vfs: &dyn VfsProvider) -> bool {
@@ -3341,6 +3343,7 @@ pub fn spawn_sim_vehicle_mesh(
         weapon_sig,
         rendered_destroyed: destroyed,
         has_cockpit: include_cockpit && !destroyed,
+        body: None,
     });
     Some(entity)
 }
@@ -3991,6 +3994,7 @@ pub fn setup_initial_scene(
             visible: true,
             show_scoreboard: active_sim.show_scoreboard,
             show_wireframe_map: active_sim.show_wireframe_map,
+            touch_buttons: false,
             mp_status: active_sim.mp_status.clone(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -5594,7 +5598,7 @@ pub fn step_simulation_system(
             let sim_mut = &mut *sim_res;
             for v in &sim_mut.session.vehicles {
                 for &hit in &v.paint_dents {
-                    let (paint, hits) = sim_mut.paint_hits.entry(v.id).or_default();
+                    let (paint, hits) = sim_mut.paint_hits.entry(v.body_id()).or_default();
                     if *paint != v.paint_generation {
                         *paint = v.paint_generation;
                         hits.clear();
@@ -7582,6 +7586,7 @@ pub fn step_simulation_system(
         hud.visible = !hud.scene;
         hud.show_scoreboard = sim_res.show_scoreboard;
         hud.show_wireframe_map = sim_res.show_wireframe_map;
+        hud.touch_buttons = touch_buttons_shown();
         hud.lost_features = audio_bank.as_deref().is_some_and(|b| b.lost_features_audio);
         hud.mp_status = sim_res.mp_status.clone();
         hud.mission_beacon_dist_m = beacon_dist;
@@ -7599,6 +7604,7 @@ pub fn step_simulation_system(
             visible: !sim_res.scene.playing(),
             show_scoreboard: sim_res.show_scoreboard,
             show_wireframe_map: sim_res.show_wireframe_map,
+            touch_buttons: touch_buttons_shown(),
             mp_status: sim_res.mp_status.clone(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -8329,10 +8335,12 @@ pub fn sync_sim_visuals_system(
 
     let mut own_wreck = None;
     let own_car = sim.player_vehicle_index().map(|i| sim.vehicles[i].id);
+    let inside =
+        sim_res.cam_mode == CameraMode::Interior && sim.player_control != ControlMode::OnFoot;
     let mut respawn_mesh: Vec<(Entity, usize, bool)> = Vec::new();
     let mut veh_entity_map: HashMap<Entity, (f32, f32, [f32; 4], [bool; 4])> = HashMap::new();
     let mut seen_vids: HashMap<u32, Entity> = HashMap::new();
-    for (entity, mut tf, mut visibility, vis) in &mut veh_q {
+    for (entity, mut tf, mut visibility, mut vis) in &mut veh_q {
         if let Some((vi, v)) = sim
             .vehicles
             .iter()
@@ -8345,7 +8353,9 @@ pub fn sync_sim_visuals_system(
                 seen_vids.insert(v.id, entity);
                 continue;
             }
-            visibility.set_if_neq(if v.mission_hidden || v.regen_glow_alone() {
+            // The dashboard hangs on the car, so it stays for the one who sits inside.
+            let gone = v.regen_glow_alone() && !(inside && v.is_player);
+            visibility.set_if_neq(if v.mission_hidden || gone {
                 Visibility::Hidden
             } else {
                 Visibility::Inherited
@@ -8369,6 +8379,11 @@ pub fn sync_sim_visuals_system(
                 (v.wheel_spin, v.steer_angle, v.wheel_travel, v.wheel_blown),
             );
             seen_vids.insert(v.id, entity);
+            // Two drivers swapped cars that may look the same: the dents belong to the car.
+            let swapped = vis.body.is_some_and(|body| body != v.body_id());
+            if vis.body.is_none() {
+                vis.body = Some(v.body_id());
+            }
             let wsig = weapon_signature(&visible_weapons(sim, vi));
             let paint_now_ready = !vis.paint_loaded
                 && paint_override_ready_in_vfs(
@@ -8385,6 +8400,7 @@ pub fn sync_sim_visuals_system(
                 || paint_now_ready
                 || vis.weapon_sig != wsig
                 || needs_player_cockpit
+                || swapped
             {
                 let just_exploded = !vis.rendered_destroyed
                     && v.destroyed
@@ -9056,6 +9072,7 @@ pub fn sync_cockpit_lamps_system(
     mut wpn_panel_q: Query<&mut i82_render::VehicleCockpitWeaponPanel>,
     rdr_panel_q: Query<&i82_render::VehicleCockpitRadarPanel>,
     mut wnd_panel_q: Query<&mut i82_render::VehicleCockpitWindshield>,
+    render_cfg: Res<I82RenderConfig>,
 ) {
     let Some(sim_res) = active_sim else {
         return;
@@ -9094,8 +9111,11 @@ pub fn sync_cockpit_lamps_system(
         // dark yellow. The pictures are grey, the colour comes from here (0x101417e1).
         vis.set_if_neq(Visibility::Inherited);
         use i82_render::CockpitLampKind as Lamp;
-        // Orange behind the matching shield.
-        let locking = |shielded| Color::srgb(1.0, if shielded { 0.251 } else { 1.0 }, 0.0);
+        // Orange behind the matching shield. The film tone of the newer looks would turn
+        // the original's shade into the red of a missile on its way.
+        let toned = render_cfg.enhanced_lighting || render_cfg.hardware_raytracing;
+        let orange = if toned { 0.52 } else { 0.251 };
+        let locking = |shielded| Color::srgb(1.0, if shielded { orange } else { 1.0 }, 0.0);
         let color = match lamp.kind {
             Lamp::Heat if lit && v.threats.warnings[1] < 2 => locking(v.spec.shields.heat_shield),
             Lamp::Radar if lit && v.threats.warnings[0] < 2 => locking(v.spec.shields.radar_shield),
@@ -9490,11 +9510,16 @@ pub fn sync_regen_glow_system(
             .and_then(|vid| sim.vehicles.iter().find(|v| v.id == *vid));
         let frac = car.map_or(0., |v| v.regen_glow_fraction());
         // Nobody sees the outside of the car they sit in.
-        let shields = (car.filter(|v| !(inside && v.is_player) && !v.regen_glow_alone()))
-            .map_or(Vec3::ZERO, shield_tint);
+        let own = inside && car.is_some_and(|v| v.is_player);
+        let shields =
+            (car.filter(|v| !own && !v.regen_glow_alone())).map_or(Vec3::ZERO, shield_tint);
         if frac > 0.001 || shields != Vec3::ZERO {
             // The glow goes on when the car inside it is gone.
-            vis.set_if_neq(Visibility::Visible);
+            vis.set_if_neq(if own {
+                Visibility::Hidden
+            } else {
+                Visibility::Visible
+            });
             if let Some(mut mat) = materials.get_mut(&glow.material) {
                 // 0x10056098: alpha and red and green follow the pulse, blue stays full.
                 let (red, green) = (207.0 / 255.0 * frac, 239.0 / 255.0 * frac);
@@ -9522,6 +9547,14 @@ pub fn sync_regen_glow_system(
             }
         }
     }
+}
+
+/// The page shows its row of touch buttons along the top edge.
+fn touch_buttons_shown() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return wasm_entry::WASM_TOUCH_BUTTONS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    false
 }
 
 /// The gate the player has to drive to, and the one after it.
@@ -11888,7 +11921,7 @@ pub fn sync_vehicle_paint_damage_system(
             // A model built anew, by a load or for another gun, gets its old marks back.
             if !v.destroyed
                 && !paint_damage.canvases.contains_key(&ent)
-                && let Some((paint, hits)) = sim_res.paint_hits.get(&v.id)
+                && let Some((paint, hits)) = sim_res.paint_hits.get(&v.body_id())
                 && *paint == v.paint_generation
             {
                 pending.retain(|(id, _)| *id != v.id);
@@ -13415,6 +13448,7 @@ pub fn process_pending_reload(
                 visible: true,
                 show_scoreboard: new_sim.show_scoreboard,
                 show_wireframe_map: new_sim.show_wireframe_map,
+                touch_buttons: false,
                 mp_status: new_sim.mp_status.clone(),
                 target_screen_norm: None,
                 target_offscreen_dir: None,
@@ -14718,6 +14752,8 @@ mod wasm_entry {
     static PAD_MAP: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static WASM_ESCAPE_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    pub(super) static WASM_TOUCH_BUTTONS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static WASM_TOUCH_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static WASM_CHAT_REQUEST: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -14877,6 +14913,12 @@ mod wasm_entry {
         WASM_TOUCH_STATE.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Messages start below the touch buttons once the page shows them.
+    #[wasm_bindgen]
+    pub fn set_touch_buttons(shown: bool) {
+        WASM_TOUCH_BUTTONS.store(shown, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[wasm_bindgen]
     pub fn open_ingame_chat() {
         WASM_CHAT_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -14918,7 +14960,10 @@ mod wasm_entry {
                 sh.ingame_chat_open
             };
             WASM_TOUCH_STATE.store(
-                u32::from(typing) | u32::from(on_foot) << 1 | u32::from(online) << 2,
+                u32::from(typing)
+                    | u32::from(on_foot) << 1
+                    | u32::from(online) << 2
+                    | u32::from(sh.ingame_chat_open && !sh.open) << 3,
                 std::sync::atomic::Ordering::Relaxed,
             );
             if WASM_OPEN_MENU_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {

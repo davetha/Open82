@@ -111,7 +111,7 @@ pub fn bend_car_bodies_system(
         let hits: Vec<PaintDentHit> = (sim.session.vehicles.iter())
             .find(|v| v.id == visual.vehicle_id && !v.destroyed)
             .and_then(|v| {
-                let (paint, hits) = sim.paint_hits.get(&v.id)?;
+                let (paint, hits) = sim.paint_hits.get(&v.body_id())?;
                 (*paint == v.paint_generation).then_some(hits)
             })
             .into_iter()

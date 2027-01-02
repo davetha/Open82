@@ -947,3 +947,13 @@ fn wave344_only_the_holder_sees_the_fuse_and_the_verdict_spares_a_walker() {
     sim.mode_runtime.match_over = true;
     assert!(sim.user_invincible());
 }
+
+/// 0x100f03b7: an online match does not roll the same places every time.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave345_an_online_match_rolls_its_own_respawn_places() {
+    let mut sim = load(GameMode::KillFest);
+    sim.set_local_peer_id(Some(7));
+    sim.shuffle_starts(1234);
+    assert_eq!(sim.spawn_rng, 1234);
+}

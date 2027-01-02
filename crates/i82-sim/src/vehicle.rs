@@ -1132,6 +1132,9 @@ pub struct VehicleState {
     #[serde(skip)]
     pub paint_generation: u32,
     pub id: u32,
+    /// The car's first number, once two drivers swapped cars. The dents stay with the car.
+    #[serde(skip)]
+    pub body: Option<u32>,
     pub team: i32,
     pub driver_name: String,
     #[serde(skip)]
@@ -1606,6 +1609,10 @@ impl VehicleState {
 
     /// What others need for this car's tyre smoke, marks and dust: bits 0-3 name the sliding wheels, bit 4 says
     /// that it is in the air.
+    pub fn body_id(&self) -> u32 {
+        self.body.unwrap_or(self.id)
+    }
+
     pub fn wire_wheels(&self) -> Option<u8> {
         let skids = (0..4).fold(0, |bits, i| bits | (u8::from(self.wheel_skidding[i]) << i));
         Some(skids | (u8::from(!self.grounded) << 4)).filter(|bits| *bits != 0)
@@ -1725,6 +1732,7 @@ impl VehicleState {
             team,
             paint_dents: Vec::new(),
             paint_generation: 0,
+            body: None,
             driver_name: driver_name.into(),
             mission_driver: None,
             driver_dead: false,

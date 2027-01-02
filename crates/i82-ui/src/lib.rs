@@ -1177,6 +1177,8 @@ pub struct HudState {
     pub visible: bool,
     pub show_scoreboard: bool,
     pub show_wireframe_map: bool,
+    /// The browser's touch buttons lie along the top edge.
+    pub touch_buttons: bool,
     pub mp_status: String,
     pub target_screen_norm: Option<[f32; 2]>,
     pub target_offscreen_dir: Option<[f32; 2]>,
@@ -1317,7 +1319,7 @@ enum MirrorHud {
     Scoreboard,
 }
 
-type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool, bool);
+type MirrorHudLayoutKey = (Option<[i32; 4]>, bool, bool, bool, bool);
 
 fn sync_mirror_hud(
     cameras: Query<&Camera, With<RearViewMirrorCamera>>,
@@ -1342,6 +1344,7 @@ fn sync_mirror_hud(
             max: r.max / scale,
         });
     let upright = windows.single().is_ok_and(|w| w.height() > w.width());
+    let touch = state.as_deref().is_some_and(|s| s.touch_buttons);
     let key: MirrorHudLayoutKey = (
         rect.map(|r| {
             [
@@ -1354,6 +1357,7 @@ fn sync_mirror_hud(
         show_map,
         in_interior_cockpit,
         upright,
+        touch,
     );
     if *last_key == Some(key) {
         return;
@@ -1388,7 +1392,8 @@ fn sync_mirror_hud(
                     // Below the weapons, which fill the width of a phone.
                     Val::Px(below.max(215.0))
                 } else {
-                    Val::Px(below.max(10.0))
+                    // The buttons are measured in screen pixels, whatever the HUD's scale.
+                    Val::Px(below.max(if touch { 48.0 / scale } else { 10.0 }))
                 };
                 node.left = Val::Percent(26.0);
                 node.right = Val::Percent(26.0);
@@ -6268,6 +6273,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -6412,6 +6418,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: Some([0.5, 0.5]),
             target_offscreen_dir: None,
@@ -6591,6 +6598,7 @@ mod tests {
             visible: true,
             show_scoreboard: true,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: "OFFLINE".to_string(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -6670,6 +6678,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -6752,6 +6761,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -6921,6 +6931,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: None,
             target_offscreen_dir: Some([-1.0, 0.57]),
@@ -7069,6 +7080,7 @@ mod tests {
             visible: true,
             show_scoreboard: true,
             show_wireframe_map: true,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -7221,6 +7233,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: String::new(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -7364,6 +7377,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: "OFFLINE".to_string(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -7438,6 +7452,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: "OFFLINE".to_string(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -7609,6 +7624,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: "OFFLINE".to_string(),
             target_screen_norm: None,
             target_offscreen_dir: None,
@@ -7858,6 +7874,7 @@ mod tests {
             visible: true,
             show_scoreboard: false,
             show_wireframe_map: false,
+            touch_buttons: false,
             mp_status: "OFFLINE".to_string(),
             target_screen_norm: Some([0.5, 0.4]),
             target_offscreen_dir: None,

@@ -672,6 +672,7 @@ mod native {
                     visible: !matches!(mode, CliMode::Fly) || launch_cfg.camera_override.is_none(),
                     show_scoreboard: active_sim.show_scoreboard,
                     show_wireframe_map: active_sim.show_wireframe_map,
+                    touch_buttons: false,
                     mp_status: active_sim.mp_status.clone(),
                     target_screen_norm: None,
                     target_offscreen_dir: None,

@@ -4874,6 +4874,17 @@ fn apply_host_bots(
         session.set_remote_darts(bid, json_darts(b));
         session.set_remote_wheels(bid, json_wheels(b));
         session.set_remote_rpm(bid, json_f32(b, "rpm"));
+        session.apply_remote_peer_extended_state(
+            bid,
+            json_f32(b, "health"),
+            json_f32(b, "armor"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
     }
 }
 
@@ -5362,6 +5373,18 @@ mod tests {
             let id = b["peer_id"].as_u64().unwrap() as u32;
             assert!(guest.vehicles.iter().any(|v| v.id == id), "bot {id}");
         }
+
+        // The host's word on a bot's health replaces what this machine worked out.
+        let hurt = bots[0]["peer_id"].as_u64().unwrap() as u32;
+        let hit = |s: &mut i82_sim::SimSession| {
+            let car = s.vehicles.iter_mut().find(|v| v.id == hurt).unwrap();
+            car.armor = 123.;
+        };
+        hit(&mut host);
+        let sent = serde_json::to_value(host.mp_bot_poses()).unwrap();
+        apply_host_bots(&mut guest, sent.as_array().unwrap(), &vfs);
+        let seen = guest.vehicles.iter().find(|v| v.id == hurt).unwrap();
+        assert_eq!(seen.armor, 123.);
 
         // A bot on foot leaves an empty car and walks as a person, until it drives again.
         let mut walking = bots.clone();

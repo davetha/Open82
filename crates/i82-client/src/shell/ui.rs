@@ -6324,13 +6324,18 @@ fn render_options_screen(
             let per_page = 14usize;
             let total_pages = KEYBIND_LABELS.len().div_ceil(per_page);
             let page = shell.keybind_page.min(total_pages - 1);
+            // Two names with their keys do not fit side by side on an upright phone.
+            let upright = shell
+                .last_viewport_layout
+                .is_some_and(|(_, upright)| upright);
+            let columns = if upright { 1 } else { 2 };
             let grid = commands
                 .spawn((
                     ChildOf(body),
                     Node {
                         width: Val::Percent(100.0),
                         display: Display::Grid,
-                        grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
+                        grid_template_columns: vec![GridTrack::flex(1.0); columns],
                         row_gap: Val::Px(4.0),
                         column_gap: Val::Px(8.0),
                         ..default()
@@ -8390,6 +8395,7 @@ fn spawn_push_btn_with_icon(
                 column_gap: Val::Px(8.0),
                 // Here and not on the button, which may then not shrink below its text.
                 min_height: Val::Px(20.0),
+                min_width: Val::Px(0.0),
                 overflow: Overflow::clip(),
                 ..default()
             },

@@ -942,9 +942,12 @@ fn wave326_a_map_car_is_never_on_the_map_twice() {
         .position(|v| v.map_car.is_some())
         .unwrap();
     let mark = sim.vehicles[n].map_car.unwrap();
+    let bodies = [0, n].map(|i| sim.vehicles[i].body_id());
     sim.take_chassis(n);
     sim.player_control = crate::ControlMode::InVehicle(sim.vehicles[0].id);
     assert_eq!(sim.vehicles[0].map_car, Some(mark));
+    // The dents stay with the car, not with the driver.
+    assert_eq!([n, 0].map(|i| sim.vehicles[i].body_id()), bodies);
     // The car left behind is wrecked and cleared away: no second cart while this one drives.
     sim.vehicles[n].destroyed = true;
     run(&mut sim, 40);
