@@ -1801,7 +1801,7 @@ impl SimSession {
         );
         let (mut wpns, mut specs, mut contact) =
             self.catalog.build_session_loadout(&vdf, false, arena);
-        number_repeated_mounts(&spec, &mut wpns);
+        number_first_mounts(&spec, &mut wpns);
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -2901,7 +2901,7 @@ impl SimSession {
             sbx_model.as_ref(),
         );
         let (mut wpns, mut specs, mut contact) = self.catalog.build_loadout(&vdf, false);
-        number_repeated_mounts(&spec, &mut wpns);
+        number_first_mounts(&spec, &mut wpns);
         apply_map_restrictions(
             &self.world.restrictions,
             &mut spec,
@@ -2945,6 +2945,7 @@ impl SimSession {
         self.mode_runtime.result = Some(end);
     }
 
+    /// Returns whose race row is ahead of the host's and stays as it is, with its times.
     pub fn apply_authoritative_mode_sync(
         &mut self,
         team_scores: [i32; 5],
@@ -2954,7 +2955,8 @@ impl SimSession {
         match_over: bool,
         match_time: Option<f32>,
         scores: &[(u32, i32, u32, u32, u32, u32, u32, usize, i32, u32, u32, u32)],
-    ) {
+    ) -> Vec<u32> {
+        let mut kept = Vec::new();
         let my_peer_id = self.local_peer_id;
         let map_wire = |wire_vid: u32| -> u32 {
             if let Some(my_id) = my_peer_id {
@@ -3054,14 +3056,16 @@ impl SimSession {
                 // count it, and maybe the finish, twice.
                 let race = self.mode_runtime.race.as_ref();
                 let passed = race.and_then(|race| race.passed_at.get(&vid));
-                let gate_age = passed.map_or(f32::MAX, |at| self.mode_runtime.match_time - at);
+                // The host's clock may run behind ours, so this has one of its own.
+                let gate_age = race.zip(passed).map_or(f32::MAX, |(r, at)| r.clock - at);
                 let ours = race.map(|race| {
                     let gates = race.checkpoints.len().max(1);
                     let at = |laps: u32, next: usize| laps as usize * gates + next;
                     at(r.laps, r.next_checkpoint) == at(laps, next_cp) + 1
                 });
-                let (score, laps, next_cp) = if ours == Some(true) && (0.0..1.5).contains(&gate_age)
+                let (score, laps, next_cp) = if ours == Some(true) && gate_age < 1.5 && !match_over
                 {
+                    kept.push(vid);
                     (r.score, r.laps, r.next_checkpoint)
                 } else {
                     (score, laps, next_cp)
@@ -3080,6 +3084,7 @@ impl SimSession {
             }
         }
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
+        kept
     }
 
     /// A player came back after losing the connection: their row goes on under the new id.
@@ -8856,20 +8861,11 @@ fn mount_group(mount: &str) -> &str {
     mount.split_once('#').map_or(mount, |(group, _)| group)
 }
 
-// Many cars list Front or Top twice, and crobot lists Top_Turret four times. Every gun fires
-// from the place it is drawn at, without breaking grouped fire.
-fn number_repeated_mounts(spec: &VehiclePhysicsSpec, slots: &mut [WeaponSlot]) {
-    let mut front = 0;
-    let mut top = 0;
-    for slot in slots {
-        let index = match slot.mount.to_ascii_lowercase().as_str() {
-            "front" => &mut front,
-            "top" | "top_turret" => &mut top,
-            _ => continue,
-        };
-        *index += 1;
-        if *index > 1 || spec.is_hidden() {
-            slot.mount.push_str(&format!("#{index}"));
+// The mounts of the cut vehicles are not in order, so there the first has to be named as well.
+fn number_first_mounts(spec: &VehiclePhysicsSpec, slots: &mut [WeaponSlot]) {
+    for slot in slots.iter_mut().filter(|_| spec.is_hidden()) {
+        if ["front", "top", "top_turret"].contains(&slot.mount.to_ascii_lowercase().as_str()) {
+            slot.mount.push_str("#1");
         }
     }
 }
@@ -9011,7 +9007,7 @@ fn load_session_vehicle(
             );
             let (mut wpns, specs, contact_bonus) =
                 catalog.build_session_loadout(&vdf, ensure_starter_kit, arena);
-            number_repeated_mounts(&spec, &mut wpns);
+            number_first_mounts(&spec, &mut wpns);
             return (spec, wpns, specs, contact_bonus);
         }
     }

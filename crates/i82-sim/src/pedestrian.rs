@@ -571,25 +571,17 @@ impl PedestrianState {
         }
     }
 
-    /// PED_ATTACK 0x100232e0: run at a target within 36 degrees of straight ahead, and circle one
-    /// that is further round with the gun arm out to its side. Never stand still.
-    pub(crate) fn run_to_attack(
-        &mut self,
-        target: Vec3,
-        world: &SimWorld,
-        dt: f32,
-        search_available: &mut bool,
-    ) {
+    /// PED_ATTACK 0x100232e0: step back from a target within 36 degrees of straight ahead
+    /// (0x100272f0 pulls the stick), and circle one that is further round with the gun arm out to
+    /// its side. Never stand still.
+    pub(crate) fn run_to_attack(&mut self, target: Vec3, world: &SimWorld, dt: f32) {
         let (heading, arm) = self.attack_heading(target);
-        if !self.detour.is_empty() || arm == 0. {
-            self.walk_with_budget(target, world, dt, search_available);
-            return;
-        }
+        self.detour.clear();
         let turn = wrap_angle(heading - self.yaw) / dt.max(1e-4);
         self.step(
             PedestrianInput {
                 turn_yaw: turn.clamp(-4., 4.),
-                move_forward: 1.,
+                move_forward: if arm == 0. { -1. } else { 1. },
                 ..Default::default()
             },
             world,
@@ -615,7 +607,9 @@ impl PedestrianState {
     /// Returns the shot's direction.
     pub(crate) fn attack_on_foot(&mut self, target: Vec3) -> Option<Vec3> {
         let to = target - self.position;
-        if to.with_y(0.).length_squared() < 1e-3 || self.handgun_cooldown > 0. {
+        // 0x10095622: whoever just died of a fall does not fire any more.
+        let dead = self.health <= 0.;
+        if dead || to.with_y(0.).length_squared() < 1e-3 || self.handgun_cooldown > 0. {
             return None;
         }
         let (heading, arm) = self.attack_heading(target);
@@ -2268,6 +2262,27 @@ mod tests {
                 assert!(dir.angle_between(Vec3::new(arm.sin(), 0., arm.cos())) < 1e-3);
             }
         }
+    }
+
+    /// 0x100272f0: a gunman keeps facing his target and steps back from it.
+    #[test]
+    fn wave354_gunmen_back_away_from_a_target_ahead() {
+        let world = flat_world();
+        let at = Vec3::new(2048., 0., 2048.);
+        let mut ped = PedestrianState {
+            position: at,
+            yaw: 0.,
+            ..standing()
+        };
+        let target = at + Vec3::Z * 10.;
+        for _ in 0..80 {
+            ped.run_to_attack(target, &world, FIXED_DT);
+        }
+        let away = target.distance(ped.position);
+        assert!((10.5..11.5).contains(&away), "{away}");
+        assert!(ped.yaw.abs() < 0.01 && ped.attack_on_foot(target).is_some());
+        (ped.handgun_cooldown, ped.health) = (0., 0.);
+        assert!(ped.attack_on_foot(target).is_none());
     }
 
     #[test]

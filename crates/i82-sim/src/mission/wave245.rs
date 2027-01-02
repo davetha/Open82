@@ -70,7 +70,8 @@ fn wave245_an_attacker_on_foot_shoots_the_player() {
     }
     assert!(sim.pedestrian.health < health, "never hit");
     let gap = walker(&sim, id).position.distance(sim.pedestrian.position);
-    assert!(gap < 8., "stayed {gap} m away");
+    // 0x100272f0: facing each other, the gunman steps back.
+    assert!((20. ..25.).contains(&gap), "{gap} m away");
 }
 
 #[cfg_attr(no_game_data, ignore = "needs the game files")]

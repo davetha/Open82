@@ -77,7 +77,8 @@ impl Wreck {
 }
 
 pub fn floor(sim: &i82_sim::SimSession, at: Vec3) -> f32 {
-    sim.world.sample_ground(at + Vec3::Y).height
+    // This looks up to 1.5 m above the point itself (0x100e1684).
+    sim.world.sample_ground(at).height
 }
 
 /// A wreck nobody saw blow up just lies on the ground.

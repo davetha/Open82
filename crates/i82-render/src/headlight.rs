@@ -49,6 +49,21 @@ fn with_flat_fog(source: &str) -> Option<String> {
     (source.matches(FOG_DISTANCE).count() == 1).then(|| source.replace(FOG_DISTANCE, flat))
 }
 
+const FOG_RAMP: &str = "fog_color.a *= 1.0 - clamp((end - distance) / (end - start), 0.0, 1.0);";
+
+/// The original's fog mixes the colours on the screen (0x1016a976), not the light behind them.
+fn with_screen_fog(source: &str) -> Option<String> {
+    let mixed = format!(
+        "{FOG_RAMP}
+    if (fog_params.directional_light_exponent < 0.0) {{
+        let seen = pow(max(input_color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        let fog = pow(max(fog_color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        return vec4<f32>(pow(mix(seen, fog, fog_color.a), vec3(2.2)), input_color.a);
+    }}"
+    );
+    (source.matches(FOG_RAMP).count() == 1).then(|| source.replace(FOG_RAMP, &mixed))
+}
+
 const SPOT_RETURN: &str = "return point_light * spot_attenuation * texture_sample;";
 
 /// Bevy 0.20.1 leaves the clear coat without a normal when ambient occlusion brings the normal
@@ -84,6 +99,8 @@ fn patch_bevy_shaders(
                 Some(with_beam(source).and_then(|s| with_retail_sun(&s)))
             } else if s.path.ends_with("pbr_functions.wesl") {
                 Some(with_flat_fog(source))
+            } else if s.path.ends_with("render/fog.wesl") {
+                Some(with_screen_fog(source))
             } else if s.path.ends_with("pbr_fragment.wesl") {
                 Some(with_coat_normal(source))
             } else {
@@ -136,6 +153,9 @@ mod tests {
         let sun = with_retail_sun(&format!("a {SUN_DIRECTION} b")).unwrap();
         assert!(sun.contains("facing * facing") && sun.contains("< -991.0"));
         assert!(with_flat_fog(&format!("{FOG_DISTANCE}{FOG_DISTANCE}")).is_none());
+        let fog = with_screen_fog(&format!("a {FOG_RAMP} b")).unwrap();
+        assert!(fog.contains(FOG_RAMP) && fog.contains("mix(seen, fog, fog_color.a)"));
+        assert!(with_screen_fog("something else").is_none());
         assert!(
             with_flat_fog(FOG_DISTANCE)
                 .unwrap()

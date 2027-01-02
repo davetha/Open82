@@ -115,7 +115,10 @@ pub struct RaceState {
     pub completed_lap_secs: std::collections::BTreeMap<u32, f32>,
     #[serde(skip)]
     pub(crate) nav: Option<i82_formats::aim::AimNavMesh>,
-    /// When each car passed its last gate.
+    /// Seconds on this machine alone, whatever the host's clock says.
+    #[serde(skip)]
+    pub(crate) clock: f32,
+    /// When each car passed its last gate, by that clock.
     #[serde(skip)]
     pub(crate) passed_at: std::collections::BTreeMap<u32, f32>,
 }
@@ -789,6 +792,7 @@ impl ModeRuntime {
                 checkpoints: cps,
                 total_laps: 0,
                 completed_lap_secs: Default::default(),
+                clock: 0.,
                 passed_at: Default::default(),
                 nav,
             })
@@ -1935,6 +1939,7 @@ impl ModeRuntime {
         let Some(race) = &mut self.race else {
             return;
         };
+        race.clock += crate::FIXED_DT;
         let cp_count = race.checkpoints.len();
         if cp_count == 0 {
             return;
@@ -1967,7 +1972,7 @@ impl ModeRuntime {
                 };
                 if reached {
                     row.next_checkpoint += 1;
-                    race.passed_at.insert(v.id, self.match_time);
+                    race.passed_at.insert(v.id, race.clock);
                     if row.next_checkpoint >= cp_count {
                         row.next_checkpoint = 0;
                         row.laps += 1;

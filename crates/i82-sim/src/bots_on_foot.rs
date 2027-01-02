@@ -178,8 +178,7 @@ impl SimSession {
                 continue;
             };
             let bot = &mut bots[i];
-            bot.ped
-                .run_to_attack(target, &self.world, dt, &mut search_available);
+            bot.ped.run_to_attack(target, &self.world, dt);
             if let Some(dir) = bot.ped.attack_on_foot(target) {
                 let origin = bot.ped.muzzle(dir);
                 let dir = self.handgun_aim(origin, dir, Vec3::Y, bot.id);

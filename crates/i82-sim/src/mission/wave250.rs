@@ -1108,8 +1108,12 @@ fn wave351_a_guest_passes_the_last_gate_once() {
     };
     hear(&mut sim, 0.3);
     assert_eq!(row(&sim), (1, 0));
+    // Its clock may be behind ours, too.
+    hear(&mut sim, -0.4);
+    assert_eq!(row(&sim), (1, 0));
     // Whoever it never counted for goes back after all.
-    hear(&mut sim, 3.);
+    sim.mode_runtime.race.as_mut().unwrap().clock += 3.;
+    hear(&mut sim, 0.);
     assert_eq!(row(&sim), (0, gates - 1));
 }
 
@@ -1264,4 +1268,23 @@ fn wave352_a_bot_killed_by_its_landing_counts_for_the_driver() {
         sim.step(FIXED_DT, &PlayerCommand::default());
     }
     assert_eq!(kills(&sim), 1);
+}
+
+/// 0x1005c027: the file's first roof gun is on the first mount, in whatever group it ends up.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave354_sorting_the_guns_does_not_move_them() {
+    let sim = crate::tests::load_test_session_mode("t24", GameMode::KillFest, true).unwrap();
+    let game = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+    let vfs = i82_vfs::LocalDirProvider::open(game).unwrap();
+    let (car, guns, ..) =
+        crate::load_vehicle_spec_and_loadout("t24fuzz.vdf", &vfs, &sim.catalog, false);
+    let side = |class| {
+        let gun = (guns.iter())
+            .find(|g| g.class == class && g.mount.to_ascii_lowercase().starts_with("top"))
+            .unwrap();
+        car.mount_local(&gun.mount, false).x
+    };
+    assert!(side(WeaponClass::Rocket) > 0.4);
+    assert!(side(WeaponClass::Slug) < -0.4);
 }

@@ -1352,7 +1352,11 @@ impl MissionRuntime {
             for (&id, gun) in &mut self.artillery {
                 let name = &self.script.objects[id as usize];
                 let d2 = position.distance_squared(gun.position);
-                let damage = blast.damage * crate::weapons::blast_factor(blast.class, d2, radius);
+                // 0x10079de8: scripts on both sides soften the blow.
+                let scripted = blast.scripted && gun.shooter.script_controlled;
+                let damage = blast.damage
+                    * crate::weapons::blast_factor(blast.class, d2, radius)
+                    * if scripted { 0.4 } else { 1. };
                 if damage <= 0.0
                     || gun.is_dead()
                     || gun.shooter.cheat_invincible
@@ -2211,7 +2215,7 @@ impl MissionRuntime {
                         && !self.foot_ram.contains(name);
                     if let Some(&target) = quarry.get(&id).filter(|_| armed) {
                         let available = search_available;
-                        ped.run_to_attack(target, view.world, dt, &mut search_available);
+                        ped.run_to_attack(target, view.world, dt);
                         if available && !search_available {
                             self.next_walker = id + 1;
                         }

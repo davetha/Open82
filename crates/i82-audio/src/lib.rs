@@ -400,6 +400,9 @@ pub fn is_looping_weapon_wav(wav: &str) -> bool {
     matches!(
         low.as_str(),
         "wlmgun.wav"
+            // 0x101beb58, 0x101becef: what the machine guns really play, held while they fire.
+            | "wmacfire.wav"
+            | "whacfire.wav"
             | "wflamthr.wav"
             | "wcutlase.wav"
             | "wvulcan.wav"
@@ -757,6 +760,10 @@ pub fn event_audio_cue_with_pos_opts_for(
                 _ => sound.as_str(),
             };
             if is_looping_weapon_wav(mapped) && local_player_vid == Some(*vehicle_id) {
+                return None;
+            }
+            // 0x101bb845: only one's own paint sprayer makes a noise.
+            if mapped == "wpaidrop.wav" && local_player_vid.is_some_and(|me| me != *vehicle_id) {
                 return None;
             }
             let min_int = if mapped == "wpaispla.wav" {

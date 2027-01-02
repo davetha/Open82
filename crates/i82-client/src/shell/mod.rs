@@ -5084,7 +5084,7 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
             ));
         }
     }
-    session.apply_authoritative_mode_sync(
+    let kept = session.apply_authoritative_mode_sync(
         team_scores,
         &trouts,
         potato_carrier,
@@ -5102,7 +5102,8 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
         if let (Some(vid), Some(lap)) = (
             s.get("vid").and_then(|x| x.as_u64()),
             s.get("last_lap_secs").and_then(|x| x.as_f64()),
-        ) {
+        ) && !kept.contains(&session.from_wire_vid(vid as u32))
+        {
             let id = session.from_wire_vid(vid as u32);
             let rows = &mut session.mode_runtime.scores;
             if let Some(row) = rows.iter_mut().find(|r| r.vehicle_id == id) {

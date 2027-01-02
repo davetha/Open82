@@ -1228,6 +1228,7 @@ impl WeaponCatalog {
         let mut specials = Vec::new();
         let mut contact_bonus = 0.0_f32;
         let mut side_counts = [0; 2];
+        let mut mounts = [0; 2];
 
         for item in &vdf.weapons {
             // 0x1005c05d: a car has no mount of this name, so the gun in t01manta.vdf stays off.
@@ -1265,6 +1266,20 @@ impl WeaponCatalog {
                     // 0x101cbd00 inserts after the LAST matching group,
                     // including rear members even though they cannot link.
                     _ if weapons.len() < 6 => {
+                        // 0x1005c027: a car's second Front or Top is numbered as its file has them,
+                        // before the guns are sorted into groups. Every gun fires from the place it
+                        // is drawn at.
+                        let place = match slot.mount.to_ascii_lowercase().as_str() {
+                            "front" => Some(0),
+                            "top" | "top_turret" => Some(1),
+                            _ => None,
+                        };
+                        if let Some(place) = place {
+                            mounts[place] += 1;
+                            if mounts[place] > 1 {
+                                slot.mount.push_str(&format!("#{}", mounts[place]));
+                            }
+                        }
                         let after = slot.class.link_group().and_then(|group| {
                             weapons
                                 .iter()
@@ -1297,7 +1312,7 @@ impl WeaponCatalog {
             for (id, mount) in [
                 ("Light_Machine_Gun", "Front"),
                 ("Rocket_Launcher", "Top"),
-                ("IR_Missile_Launcher", "Top"),
+                ("IR_Missile_Launcher", "Top#2"),
                 ("Oil_Dropper", "Dropper1"),
             ] {
                 if let Some(wdf) = self.get(id) {
