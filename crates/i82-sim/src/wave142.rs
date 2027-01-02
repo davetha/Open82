@@ -611,3 +611,17 @@ fn wave287_objectives_nobody_was_given() {
     assert_eq!(levels, ["T01: ", "T01: ", "T06: ", "T16: "]);
     assert!(texts.iter().all(|t| t.len() > 20));
 }
+
+/// The player stands on the bridge with the potato, and two drivers who ran from it used to go over the edge.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn nobody_flees_into_the_gorge() {
+    let mut sim = load_test_session_mode("m10", GameMode::HotPotato, true).unwrap();
+    for _ in 0..80 * 30 {
+        for event in sim.step(FIXED_DT, &PlayerCommand::default()) {
+            if let SimEvent::FeedMessage(line) = event {
+                assert!(!line.contains("stupidity"), "{line}");
+            }
+        }
+    }
+}

@@ -931,7 +931,7 @@ impl ShotPuffs {
 
     /// 0x10061980 (a car below half its condition) and 0x101b3067 (where a laser hits): a puff
     /// of black smoke every fifth of a second.
-    fn smoulder(&mut self, sim: &i82_sim::SimSession, dt: f32) {
+    fn smoulder(&mut self, sim: &i82_sim::SimSession, noses: &HashMap<u32, Vec3>, dt: f32) {
         let mut hurt = std::mem::take(&mut self.hurt);
         hurt.retain(|id, _| sim.vehicles.iter().any(|v| v.id == *id));
         for car in &sim.vehicles {
@@ -946,8 +946,13 @@ impl ShotPuffs {
             *due += dt;
             if *due >= 0.2 {
                 *due %= 0.2;
-                let hood =
-                    car.position + car.forward() * (car.spec.half_length * 0.85) + Vec3::Y * 0.82;
+                // 0x10061d6e: midway between the headlights.
+                let nose = noses.get(&car.id).copied().unwrap_or(Vec3::new(
+                    0.0,
+                    0.82,
+                    car.spec.half_length * 0.85,
+                ));
+                let hood = car.position + car.rotation * nose;
                 self.add(PuffKind::Soot, hood, Vec3::Y * 2.0);
                 if let Some(puff) = self.puffs.last_mut() {
                     puff.drift = sim.particle_wind();
@@ -1155,6 +1160,7 @@ pub fn shot_puffs_system(
     mut shown: Query<&mut Visibility>,
     cars: Query<(&SimVehicleVisual, &Transform)>,
     skins: Query<(&ChildOf, &VehicleShockSkin)>,
+    lamps: Query<(&ChildOf, &i82_render::VehicleLamp)>,
 ) {
     let (Some(sim), Some(vfx)) = (sim, vfx) else {
         return;
@@ -1198,7 +1204,21 @@ pub fn shot_puffs_system(
     let held = sim.session.local_peer_id.is_none() && shell.is_some_and(|s| s.open);
     if !held {
         state.grind(&sim.session, time.delta_secs().min(0.1));
-        state.smoulder(&sim.session, time.delta_secs().min(0.1));
+        let mut noses: HashMap<u32, (Vec3, f32)> = HashMap::new();
+        for (parent, lamp) in &lamps {
+            if lamp.kind == i82_render::LampKind::Headlight
+                && let Ok((car, _)) = cars.get(parent.parent())
+            {
+                let (sum, count) = noses.entry(car.vehicle_id).or_default();
+                *sum += lamp.anchor;
+                *count += 1.0;
+            }
+        }
+        let noses = noses
+            .iter()
+            .map(|(id, (sum, n))| (*id, *sum / *n))
+            .collect();
+        state.smoulder(&sim.session, &noses, time.delta_secs().min(0.1));
     }
     let bodies = skins
         .iter()

@@ -443,6 +443,9 @@ pub struct MpBotPose<'a> {
     /// Seconds left on the newest MaGMA dart in this car.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magnet: Option<f32>,
+    /// See `VehicleState::wire_wheels`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheels: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walker: Option<BotWalker>,
 }
@@ -2160,6 +2163,7 @@ impl SimSession {
                         .fold(0, |mask, (i, &blown)| mask | (u8::from(blown) << i)),
                     seeking: seeking(v.bot_lock_target, v.bot_seeker, v.bot_lock_progress),
                     magnet: Some(v.threats.magma_beacon_timer).filter(|t| *t > 0.),
+                    wheels: v.wire_wheels(),
                     walker: self
                         .bots_on_foot
                         .iter()
@@ -2254,6 +2258,15 @@ impl SimSession {
         {
             car.sync_magma(left);
             car.register_magma(&mut self.next_field_id);
+        }
+    }
+
+    pub fn set_remote_wheels(&mut self, vehicle_id: u32, bits: u8) {
+        if self.remote_vehicle_ids.contains(&vehicle_id)
+            && let Some(car) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id)
+            && car.spec.locomotion == ChassisLocomotion::Wheeled
+        {
+            car.apply_remote_wheels(bits);
         }
     }
 
@@ -5379,7 +5392,8 @@ impl SimSession {
                         self.world.nav_mesh.is_none()
                             && self.mission_runtime.is_none()
                             && veh.spec.locomotion == ChassisLocomotion::Wheeled
-                            && (self.mode_runtime.mode == GameMode::Race
+                            && (self.world.regen_pads.iter().any(|p| p.position == *goal)
+                                || self.mode_runtime.mode == GameMode::Race
                                 || self.mode_runtime.mode == GameMode::CaptureTheTrout
                                     && self.world.trout_zones.iter().any(|z| z.position == *goal))
                     });
@@ -5450,6 +5464,9 @@ impl SimSession {
                     }
                     if let Some(limit) = speed_limit {
                         ai::pace_route(veh, &mut bot_inputs[vi], limit);
+                    }
+                    if self.mission_runtime.is_none() && veh.bot_tactic.is_none() {
+                        ai::brake_at_edge(veh, &self.world, &mut bot_inputs[vi]);
                     }
                 }
                 // 0x1005f71c selects the local input bank before the
@@ -9234,6 +9251,15 @@ mod tests {
             probe.step(FIXED_DT, &PlayerCommand::default());
         }
         assert_eq!(magnet(&probe).0, 0);
+
+        // So does a slide or a jump, which the owner's machine works out.
+        for bits in [0b01100, 0b10000, 0] {
+            probe.set_remote_wheels(101, bits);
+            probe.step(FIXED_DT, &PlayerCommand::default());
+            let car = probe.vehicles.iter().find(|v| v.id == 101).unwrap();
+            assert_eq!(car.wire_wheels().unwrap_or(0), bits);
+            assert_eq!(car.prev_wheel_comp[2] > 0., bits < 16);
+        }
 
         let active = |s: &SimSession| s.vehicles.iter().any(|v| v.id == 101 && v.is_active());
         probe.set_remote_regen(101, true);

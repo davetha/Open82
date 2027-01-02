@@ -1383,8 +1383,10 @@ pub struct ShellPersistedSettings {
     #[serde(deserialize_with = "deserialize_or_true")]
     pub subtitles_enabled: bool,
     /// Lost Feature: shows each bot's plan next to its name.
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub bot_thoughts: bool,
     /// Lost Feature: the developers' endless trip money.
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub credit_line: bool,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub pad_map: Vec<u8>,

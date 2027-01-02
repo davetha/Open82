@@ -810,6 +810,30 @@ fn wrap_retail_font(text: &str, max_w: f32, metrics: &BitmapFontMetrics) -> Vec<
     out
 }
 
+const SCORE_TICKER_ROWS: usize = 6;
+const SCORE_TICKER_SCALE: f32 = 0.82;
+
+/// Breaks the "Current scores" line between two drivers. What does not fit in the rows is left out with "...".
+fn score_ticker_rows(text: &str, max_w: f32, metrics: &BitmapFontMetrics) -> Vec<String> {
+    const GAP: &str = "  /  ";
+    let mut rows: Vec<String> = Vec::new();
+    for part in text.split(GAP) {
+        if let Some(row) = rows.last_mut() {
+            let joined = format!("{row}{GAP}{part}");
+            if measure_retail_font_run(&joined, metrics) <= max_w {
+                *row = joined;
+                continue;
+            }
+        }
+        rows.push(part.to_string());
+    }
+    if rows.len() > SCORE_TICKER_ROWS {
+        rows.truncate(SCORE_TICKER_ROWS);
+        rows[SCORE_TICKER_ROWS - 1].push_str(" ...");
+    }
+    rows
+}
+
 /// One line of the list beside the map: several lines of text, 1.5 glyph heights apart.
 fn rasterize_objective(
     text: &str,
@@ -1609,7 +1633,7 @@ enum HudBitmapBanner {
     ModeSub,
     TimerBadge,
     PromptBanner,
-    ScoreTicker,
+    ScoreTicker(usize),
     SalvageLabel,
     Salvage,
     ScoreboardLine(usize),
@@ -2168,17 +2192,20 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                         ),
                     ],
                 ),
-                (
-                    HudBitmapBanner::ScoreTicker,
-                    ImageNode::default(),
-                    Node {
-                        display: Display::None,
-                        ..default()
-                    },
-                ),
             ],
         ))
         .id();
+    for row in 0..SCORE_TICKER_ROWS {
+        commands.spawn((
+            ChildOf(top_center),
+            HudBitmapBanner::ScoreTicker(row),
+            ImageNode::default(),
+            Node {
+                display: Display::None,
+                ..default()
+            },
+        ));
+    }
 
     // Retail DLL 0x101402c0 (H5): two-line bottom-centered Scored-mode SALVAGE display
     // (amount centered at y = 0.9*(H - h), label directly above it).
@@ -3618,6 +3645,14 @@ fn sync_retail_bitmap_hud_system(
             node.right = side;
         }
     }
+    // The strip between the radar and the weapon list, 26 to 74 % of the screen.
+    let strip = windows
+        .single()
+        .map_or(600.0, |win| win.width() / ui * 0.48);
+    let ticker = match (&overlays.score_ticker, &art.bitmap_font_metrics) {
+        (Some(text), Some(metrics)) => score_ticker_rows(text, strip / SCORE_TICKER_SCALE, metrics),
+        _ => Vec::new(),
+    };
     for (kind, mut img_node, mut node) in &mut banner_img_q {
         let (raw, tint, scale) = match kind {
             HudBitmapBanner::FeedTop => (
@@ -3652,10 +3687,10 @@ fn sync_retail_bitmap_hud_system(
                     .unwrap_or(Color::srgb(1.0, 0.94, 0.48)),
                 0.92_f32,
             ),
-            HudBitmapBanner::ScoreTicker => (
-                overlays.score_ticker.as_deref().unwrap_or(""),
+            HudBitmapBanner::ScoreTicker(row) => (
+                ticker.get(*row).map_or("", String::as_str),
                 Color::srgba(0.95, 0.96, 0.65, 0.94),
-                0.82_f32,
+                SCORE_TICKER_SCALE,
             ),
             HudBitmapBanner::SalvageLabel => (
                 overlays.salvage_label.as_deref().unwrap_or(""),

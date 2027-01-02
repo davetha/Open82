@@ -505,6 +505,28 @@ pub(super) fn follow_way(
     true
 }
 
+/// A driver who breaks off a fight still has its speed when it turns to drive elsewhere. On the bridge of m10 that
+/// took two of them into the gorge in every match.
+pub(super) fn brake_at_edge(bot: &VehicleState, world: &SimWorld, input: &mut VehicleInput) {
+    const STEP: f32 = 4.;
+    let speed = bot.velocity.with_y(0.).length();
+    if !bot.grounded || speed < 4. {
+        return;
+    }
+    let hop = bot.velocity.with_y(0.) / speed * STEP;
+    let mut at = bot.position;
+    for _ in 0..((speed * speed / 14. + 6.) / STEP) as usize {
+        let next = at + hop;
+        let floor = world.sample_ground_below(next, at.y + 1.5).height;
+        if at.y - floor > STEP * 1.2 {
+            input.throttle = 0.;
+            input.brake = 1.;
+            return;
+        }
+        at = next.with_y(floor);
+    }
+}
+
 fn drop_reached(bot: &mut VehicleState) {
     let reached = bot
         .bot_path

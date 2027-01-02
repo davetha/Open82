@@ -1531,6 +1531,24 @@ impl VehicleState {
         };
     }
 
+    /// What others need for this car's tyre smoke, marks and dust: bits 0-3 name the sliding wheels, bit 4 says
+    /// that it is in the air.
+    pub fn wire_wheels(&self) -> Option<u8> {
+        let skids = (0..4).fold(0, |bits, i| bits | (u8::from(self.wheel_skidding[i]) << i));
+        Some(skids | (u8::from(!self.grounded) << 4)).filter(|bits| *bits != 0)
+    }
+
+    pub(crate) fn apply_remote_wheels(&mut self, bits: u8) {
+        self.wheel_skidding = std::array::from_fn(|i| bits & (1 << i) != 0);
+        self.skidding = self.velocity.length() >= 1. && (bits & 15).count_ones() >= 2;
+        self.grounded = bits & 16 == 0;
+        self.prev_wheel_comp = if self.grounded {
+            self.spec.rest_droops()
+        } else {
+            [0.; 4]
+        };
+    }
+
     fn unload_wheel(&mut self, i: usize, droop: f32) {
         self.wheel_travel[i] = -droop;
         self.prev_wheel_comp[i] = 0.;
