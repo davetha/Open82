@@ -3848,7 +3848,12 @@ fn shell_net_and_art_poll_system(
             pay,
             next_level: next,
         });
-        sh.screen = ShellScreen::MatchResult;
+        // A training tape leads back to the choice of tapes (shell 0x1000eea0).
+        sh.screen = if matches!(sh.active_level.to_ascii_lowercase().as_str(), "a01" | "a02") {
+            ShellScreen::Training
+        } else {
+            ShellScreen::MatchResult
+        };
         sh.open = true;
         sh.dirty = true;
     }

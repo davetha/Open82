@@ -3386,7 +3386,6 @@ pub fn spawn_sbx_model_opts(
 /// Which nodes of a destroyed object [`spawn_sbx_damage_shards`] takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShardKind {
-    Window,
     /// The pieces modelled for the explosion (`0x100b2546`).
     Chunk,
     /// The intact object, with meshes that can be reshaped afterwards.
@@ -3416,14 +3415,11 @@ pub fn spawn_sbx_damage_shards(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> RenderResult<Vec<Shard>> {
-    let is_window = kind == ShardKind::Window;
     let mut mat_handles: Vec<Handle<StandardMaterial>> = Vec::with_capacity(model.materials.len());
     let enhanced = textures.enhanced_lighting || textures.realism.pbr_materials;
     for mat in &model.materials {
         // As on the intact object: here the alpha of the picture is its shine, not holes.
-        let shiny = !is_window
-            && (mat.flags & MAT_FLAG_ENV_MAP) != 0
-            && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
+        let shiny = (mat.flags & MAT_FLAG_ENV_MAP) != 0 && (mat.flags & MAT_FLAG_ALPHA_TEST) == 0;
         let role = if shiny {
             TextureRole::VehiclePaint
         } else {
@@ -3437,9 +3433,7 @@ pub fn spawn_sbx_damage_shards(
         } else {
             (None, false)
         };
-        let alpha_mode = if is_window && has_alpha {
-            AlphaMode::Blend
-        } else if shiny || (!is_window && shares_shine(model, mat)) {
+        let alpha_mode = if shiny || shares_shine(model, mat) {
             AlphaMode::Opaque
         } else if has_alpha || (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 {
             AlphaMode::Mask(0.45)
@@ -3447,26 +3441,20 @@ pub fn spawn_sbx_damage_shards(
             AlphaMode::Opaque
         };
         let mut std_mat = StandardMaterial {
-            base_color: if is_window {
-                Color::srgba(0.88, 0.95, 1.0, 0.78)
-            } else {
-                Color::WHITE
-            },
+            base_color: Color::WHITE,
             base_color_texture: tex_handle,
-            perceptual_roughness: match (is_window, shiny, enhanced) {
-                (true, ..) => 0.14,
-                (_, true, true) => 0.20,
-                (_, true, false) => 0.34,
-                (_, _, true) => prop_roughness(mat),
+            perceptual_roughness: match (shiny, enhanced) {
+                (true, true) => 0.20,
+                (true, false) => 0.34,
+                (_, true) => prop_roughness(mat),
                 _ => 1.0,
             },
-            metallic: match (is_window, shiny, enhanced) {
-                (true, ..) => 0.2,
-                (_, true, true) => 0.42,
-                (_, true, false) => 0.22,
+            metallic: match (shiny, enhanced) {
+                (true, true) => 0.42,
+                (true, false) => 0.22,
                 _ => 0.0,
             },
-            reflectance: match (is_window || shiny, enhanced) {
+            reflectance: match (shiny, enhanced) {
                 (true, _) => 0.5,
                 (_, true) => 0.35,
                 _ => 0.0,
@@ -3476,25 +3464,14 @@ pub fn spawn_sbx_damage_shards(
             cull_mode: None,
             ..default()
         };
-        if !is_window {
-            let self_lit = textures.is_self_lit(mat, vfs);
-            std_mat.unlit = self_lit;
-            finish_v5_material(&mut std_mat, textures, false, self_lit, mat);
-        }
+        let self_lit = textures.is_self_lit(mat, vfs);
+        std_mat.unlit = self_lit;
+        finish_v5_material(&mut std_mat, textures, false, self_lit, mat);
         mat_handles.push(materials.add(std_mat));
     }
 
     let fallback_mat = materials.add(StandardMaterial {
-        base_color: if is_window {
-            Color::srgba(0.82, 0.92, 1.0, 0.72)
-        } else {
-            Color::srgb(0.7, 0.7, 0.7)
-        },
-        alpha_mode: if is_window {
-            AlphaMode::Blend
-        } else {
-            AlphaMode::Opaque
-        },
+        base_color: Color::srgb(0.7, 0.7, 0.7),
         double_sided: true,
         cull_mode: None,
         ..default()
@@ -3513,7 +3490,6 @@ pub fn spawn_sbx_damage_shards(
                 .any(|a| names.iter().any(|n| a.eq_ignore_ascii_case(n)))
         };
         let wanted = match kind {
-            ShardKind::Window => under(&["H_DAMAGE", "H_ANIM"]),
             ShardKind::Chunk => under(&["H_CHUNK"]),
             ShardKind::Whole => should_render_node(model, node_idx, ModelLod::Lod1),
         };

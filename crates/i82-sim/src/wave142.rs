@@ -1110,3 +1110,19 @@ fn wave324_the_scope_reaches_300_m_and_spreads_what_is_near() {
     assert!(look(301., true).is_none());
     assert!(look(50., false).is_none());
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave325_a_mall_window_breaks_with_its_own_sound() {
+    let Some(sim) = load_test_session_mode("m03", GameMode::KillFest, false) else {
+        panic!("m03 must load");
+    };
+    let windows: Vec<_> = sim
+        .world
+        .breakables
+        .iter()
+        .filter(|p| p.is_window)
+        .collect();
+    assert!(windows.len() >= 32);
+    assert!(windows.iter().all(|p| p.sound != "bcactusx.wav"));
+}

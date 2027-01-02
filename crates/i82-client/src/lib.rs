@@ -199,8 +199,8 @@ use i82_render::model::{
     composite_cockpit_weapons_panel, composite_cockpit_windshield, resolve_sbx_bytes,
     sample_sbx_clip, sample_sbx_clip_clamped, sample_uv_offsets, sample_vehicle_handgun,
     sbx_clip_duration, spawn_sbx_animated_rig, spawn_sbx_damage_shards, spawn_sbx_model,
-    spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun, spawn_vehicle_with_cockpit_opt,
-    spawn_vehicle_with_lod, update_cockpit_gauge_mesh,
+    spawn_sbx_model_opts, spawn_vehicle, spawn_vehicle_chunks, spawn_vehicle_pov_handgun,
+    spawn_vehicle_with_cockpit_opt, spawn_vehicle_with_lod, update_cockpit_gauge_mesh,
 };
 use i82_render::realism::{
     AerialHaze, DYNAMIC_LIGHT_SLOTS, DynamicLightSource, cinematic_components, fire_flicker,
@@ -3582,8 +3582,9 @@ pub fn spawn_playable_arena(
             if s.max_interval <= 0.0 {
                 0.0
             } else {
+                // The first wait is drawn like all the others (0x101f0f20).
                 let span = (s.max_interval - s.min_interval).max(1.0);
-                (s.min_interval.max(4.0) + ((idx as f32 * 13.7) % span)) * 0.45
+                s.min_interval + ((idx as f32 + 1.0) * 13.7) % span
             }
         })
         .collect();
@@ -10336,6 +10337,7 @@ pub struct CollapsingProp {
     duration: f32,
     wreck: SbxModel,
     transform: Transform,
+    is_window: bool,
 }
 
 /// Length of the longest clip under `H_ANIM`, or zero when nothing there moves.
@@ -10363,6 +10365,21 @@ fn collapse_duration(model: &SbxModel) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// Which way along its own depth the glass of a breaking window flies: positive, negative or zero.
+fn shatter_side(model: &SbxModel) -> f32 {
+    model
+        .nodes
+        .iter()
+        .flat_map(|n| &n.animations)
+        .filter_map(|a| match a {
+            i82_formats::sbx::SbxNodeAnim::Transform { positions, .. } => {
+                Some(positions.last()?.value[2] - positions.first()?.value[2])
+            }
+            _ => None,
+        })
+        .sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn collapse_props_system(
     mut commands: Commands,
@@ -10384,13 +10401,14 @@ pub fn collapse_props_system(
         prop.age += dt;
         if prop.age >= prop.duration {
             commands.entity(root).despawn();
-            if let Err(e) = spawn_sbx_model(
+            if let Err(e) = spawn_sbx_model_opts(
                 &mut commands,
                 Some(sim_res.arena_root),
                 prop.transform,
                 &prop.wreck,
                 ModelLod::Dead,
                 None,
+                prop.is_window,
                 vfs.provider.as_ref(),
                 &mut arena_textures(render_cfg.as_deref(), sim_res.session.world.weather),
                 &mut meshes,
@@ -10521,55 +10539,6 @@ pub fn sync_breakable_props_system(
         }
 
         let floor_y = sim_res.session.world.sample_ground(prop.center).height;
-        let base_vel = debris_launch_velocity(prop.impact_velocity);
-
-        if bp.is_window
-            && let Ok(bytes) = resolve_sbx_bytes(&bp.geom_file, vfs.provider.as_ref())
-            && let Ok(model) = SbxModel::parse(&bytes)
-            && let Ok(shards) = spawn_sbx_damage_shards(
-                &mut commands,
-                sim_res.arena_root,
-                bp.initial_transform,
-                &model,
-                ShardKind::Window,
-                vfs.provider.as_ref(),
-                &mut textures,
-                &mut meshes,
-                &mut materials,
-                &mut images,
-            )
-            && !shards.is_empty()
-        {
-            commands.entity(entity).despawn();
-            for (idx, shard) in shards.into_iter().enumerate() {
-                let (shard_ent, shard_pos) = (shard.root, shard.at);
-                let h = ((bp.prop_id.wrapping_mul(31) ^ (idx as u32).wrapping_mul(17)) & 0xff)
-                    as f32
-                    / 255.0;
-                let h2 = ((bp.prop_id.wrapping_mul(73) ^ (idx as u32).wrapping_mul(53)) & 0xff)
-                    as f32
-                    / 255.0;
-                let radial = (shard_pos - prop.center).normalize_or(Vec3::Y);
-                let vel = base_vel * (0.55 + h * 0.65)
-                    + radial * (4.5 + h2 * 6.5)
-                    + Vec3::Y * (4.0 + h * 6.0);
-                let ang = Vec3::new(
-                    (h - 0.5) * 16.0,
-                    (h2 - 0.5) * 18.0,
-                    ((h + h2) * 0.5 - 0.5) * 16.0,
-                );
-                commands.entity(shard_ent).insert(FlyingDebris {
-                    velocity: vel,
-                    angular_velocity: ang,
-                    age: 0.0,
-                    max_age: 2.6 + h * 0.8,
-                    floor_y,
-                    emit_fire_smoke: false,
-                    travel_accum: 0.0,
-                });
-            }
-            continue;
-        }
 
         // Only a car gives an impulse of this size; shots and blasts report other values.
         let rammed = prop.impact_velocity.length_squared() > 10_000.0;
@@ -10583,6 +10552,13 @@ pub fn sync_breakable_props_system(
                 continue;
             }
         };
+        let mut placed = bp.initial_transform;
+        if bp.is_window
+            && shatter_side(&model) * (placed.rotation.inverse() * prop.impact_velocity).z > 0.0
+        {
+            // The glass falls away from the car (0x100b28df mirrors the same axis).
+            placed.scale.z = -placed.scale.z;
+        }
         let mut pieces = |commands: &mut Commands, kind| {
             spawn_sbx_damage_shards(
                 commands,
@@ -10601,7 +10577,7 @@ pub fn sync_breakable_props_system(
                 Vec::new()
             })
         };
-        if !rammed {
+        if !rammed && !bp.is_window {
             let inverse = bp.initial_transform.to_matrix().inverse();
             for piece in pieces(&mut commands, ShardKind::Chunk) {
                 let out = inverse.transform_point3(piece.at).normalize_or_zero();
@@ -10612,19 +10588,20 @@ pub fn sync_breakable_props_system(
                 ));
             }
         }
-        if model.find_node("H_DEAD").is_some() {
+        if model.find_node("H_DEAD").is_some() || bp.is_window {
             // Retail 0x100b2aa7: replace destroyed towers/trailers/structures with permanent H_DEAD
             // ruins, after playing the H_ANIM fall (0x100b28df) when there is one.
             commands.entity(entity).despawn();
             let duration = collapse_duration(&model);
             if duration > 0.0
-                && let Ok(root) = spawn_sbx_model(
+                && let Ok(root) = spawn_sbx_model_opts(
                     &mut commands,
                     Some(sim_res.arena_root),
-                    bp.initial_transform,
+                    placed,
                     &model,
                     ModelLod::Collapse,
                     None,
+                    bp.is_window,
                     vfs.provider.as_ref(),
                     &mut textures,
                     &mut meshes,
@@ -10636,17 +10613,19 @@ pub fn sync_breakable_props_system(
                     age: 0.0,
                     duration,
                     wreck: model,
-                    transform: bp.initial_transform,
+                    transform: placed,
+                    is_window: bp.is_window,
                 });
                 continue;
             }
-            let _ = spawn_sbx_model(
+            let _ = spawn_sbx_model_opts(
                 &mut commands,
                 Some(sim_res.arena_root),
-                bp.initial_transform,
+                placed,
                 &model,
                 ModelLod::Dead,
                 None,
+                bp.is_window,
                 vfs.provider.as_ref(),
                 &mut textures,
                 &mut meshes,
@@ -10847,9 +10826,6 @@ pub fn step_flying_debris_system(
             let rebound_y = -debris.velocity.y * 0.5;
             if rebound_y >= 5.0 {
                 debris.velocity.y = rebound_y;
-                debris.velocity.x *= 0.72;
-                debris.velocity.z *= 0.72;
-                debris.angular_velocity *= 0.65;
             } else {
                 debris.velocity = Vec3::ZERO;
                 debris.angular_velocity = Vec3::ZERO;
@@ -17809,26 +17785,6 @@ fn queue_wasm_one_shot(
     }
 }
 
-pub(crate) fn debris_launch_velocity(impact_velocity: Vec3) -> Vec3 {
-    let len_sq = impact_velocity.length_squared();
-    if len_sq > 10_000.0 {
-        let len = len_sq.sqrt();
-        let speed = (len * (0.8 / 1500.0)).clamp(8.0, 36.0);
-        (impact_velocity / len) * speed + Vec3::Y * 4.0
-    } else if len_sq > 4.0 {
-        let len = len_sq.sqrt();
-        if len > 36.0 {
-            (impact_velocity / len) * 36.0
-        } else {
-            impact_velocity
-        }
-    } else if len_sq > 1e-4 {
-        impact_velocity.normalize() * 14.0 + Vec3::Y * 4.0
-    } else {
-        Vec3::new(0.0, 6.0, 0.0)
-    }
-}
-
 fn resolve_snapped_look_yaw(look_left: bool, look_right: bool, look_back: bool) -> f32 {
     let side_axis = (look_left as i8 - look_right as i8) as f32;
     if side_axis > 0.5 {
@@ -18270,34 +18226,6 @@ mod tests {
     }
 
     #[test]
-    fn wave132_debris_launch_velocity_preserves_face_normals_and_zero_splash() {
-        let face_normal = debris_launch_velocity(Vec3::new(-1.0, 0.0, 0.0));
-        assert!((face_normal.x - (-14.0)).abs() < 1e-4);
-        assert!((face_normal.y - 4.0).abs() < 1e-4);
-        assert!(face_normal.z.abs() < 1e-4);
-
-        let zero_splash = debris_launch_velocity(Vec3::ZERO);
-        assert_eq!(zero_splash, Vec3::new(0.0, 6.0, 0.0));
-
-        let fast_vec = Vec3::new(3.0, 5.0, -18.0);
-        assert_eq!(debris_launch_velocity(fast_vec), fast_vec);
-
-        let low_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -270.0));
-        assert!((low_jn.z - (-8.0)).abs() < 1e-4);
-        assert!((low_jn.y - 4.0).abs() < 1e-4);
-
-        let bsp_25ms_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -45_270.0));
-        assert!((bsp_25ms_jn.z - (-45_270.0 * 0.8 / 1500.0)).abs() < 1e-3);
-        assert!((bsp_25ms_jn.y - 4.0).abs() < 1e-4);
-
-        let box_25ms_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -57_150.0));
-        assert!((box_25ms_jn.z - (-57_150.0 * 0.8 / 1500.0)).abs() < 1e-3);
-
-        let huge_jn = debris_launch_velocity(Vec3::new(0.0, 0.0, -250_000.0));
-        assert!((huge_jn.z - (-36.0)).abs() < 1e-4);
-    }
-
-    #[test]
     fn wave59_keybindings_json_roundtrip_and_file_persistence() {
         let kb = KeyBindings {
             accelerate: KeyCode::ArrowUp,
@@ -18353,6 +18281,23 @@ mod tests {
             let mut read = KeyBindings::default();
             read.apply_json(&kb.to_json());
             assert_eq!(get_keybind(&read, id), KeyCode::Backquote, "{id}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn mall_windows_bring_their_own_shatter_animation() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&dir).unwrap();
+        for n in 1..=4 {
+            let model = resolve_sbx_bytes(&format!("a_mlgwl{n}.six"), &vfs).unwrap();
+            let model = SbxModel::parse(&model).unwrap();
+            assert!((0.9..1.6).contains(&collapse_duration(&model)), "{n}");
+            // Authored to fall against the impulse, which points at the car.
+            assert!(shatter_side(&model) < 0.0, "{n}: {}", shatter_side(&model));
         }
     }
 

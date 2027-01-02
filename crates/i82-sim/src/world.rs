@@ -1472,11 +1472,15 @@ impl SimWorld {
                     explodes: stf_def.explodes,
                     hp: max_hp,
                     max_hp,
-                    // Defaults set at 0x100b04e2 and 0x100b04ad.
-                    sound: stf_def
-                        .breakaway_sound
-                        .clone()
-                        .unwrap_or_else(|| "bcactusx.wav".to_string()),
+                    // Defaults set at 0x100b04e2 and 0x100b04ad. A window sounds its death (0x100b2426).
+                    sound: if stf_def.window {
+                        stf_def.death_sound.as_ref()
+                    } else {
+                        None
+                    }
+                    .or(stf_def.breakaway_sound.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| "bcactusx.wav".to_string()),
                     broken: false,
                     impact_velocity: Vec3::ZERO,
                 });

@@ -224,7 +224,9 @@ impl SimWorld {
                 let j = (1. + restitution) * closing_speed(speed)
                     / (car.spec.mass_kg.recip() + arm.cross(normal).dot(dw));
                 let hit = normal * (j * super::RAM_MASS_KG / car.spec.mass_kg);
+                let window = prop.is_window;
                 if self.break_prop(index, hit, events).is_some()
+                    && !window
                     && let Some(crate::SimEvent::PropBroken {
                         loudness, rammed, ..
                     }) = events.last_mut()
