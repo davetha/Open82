@@ -2815,8 +2815,8 @@ pub struct VehicleStepEvents {
     pub wall_impact_speed: f32,
     /// What a loud enough contact struck, where, and its damage.
     pub(crate) contact: Option<(Option<u32>, Vec3, f32)>,
-    /// Damage of a hard landing.
-    pub(crate) landing: Option<f32>,
+    /// Damage of a hard landing, and the place and ground of its deepest contact.
+    pub(crate) landing: Option<(f32, Vec3, u8)>,
     pub(crate) structure_hit: Option<(u32, f32, Vec3)>,
     pub surface_damage: f32,
     pub burned_out: bool,
@@ -3773,6 +3773,7 @@ fn integrate_vehicle(
     let impact_velocity = v.velocity;
     let mut deepest = 0.0;
     let mut contact_normal = Vec3::Y;
+    let mut landed_on = (v.position, v.surface_index);
     let was_bottomed = v
         .prev_wheel_comp
         .iter()
@@ -3875,6 +3876,7 @@ fn integrate_vehicle(
                 if excess > deepest {
                     deepest = excess;
                     contact_normal = contact.normal;
+                    landed_on = (tire_base, surface.unwrap_or(v.surface_index));
                 }
                 if excess > 0.0 {
                     f_spring *= 2.0;
@@ -3903,8 +3905,8 @@ fn integrate_vehicle(
                 }
                 // 0x100cc8b2..0x100cc964 retains the height for slip,
                 // even during scripted USER control. Keep the projected
-                // velocity arm for NPC routes until the contact solver
-                // can reproduce the T09 convoy and T11 CHIP intercept.
+                // velocity arm for NPC routes: with the full one the T09
+                // convoy falls through its bridge (tried again in Wave 347).
                 let velocity_arm = if v.is_player { contact_arm } else { torque_arm };
 
                 // Exact DLL 0x100616ce / 0x100cc4ff (O1): oil slick swaps ONLY rear wheels (WHLB/WHRB)
@@ -4019,6 +4021,7 @@ fn integrate_vehicle(
                 corner_point = Some(cworld);
                 deepest = deepest.max(pen);
                 contact_normal = cg.normal;
+                landed_on = (cworld, cg.surface_index);
             }
             // 0x10064974..0x10064b5a updates the history even when the
             // unloading spring would pull the car back into the ground.
@@ -4084,7 +4087,7 @@ fn integrate_vehicle(
             }
             // 0x10063558..0x10063611
             if closing > 8. {
-                ev.landing = Some(dmg);
+                ev.landing = Some((dmg, landed_on.0, landed_on.1));
             }
             if dmg > 0.0 {
                 // 0x100632fd excludes wheel-only bottom-outs.
@@ -4291,7 +4294,13 @@ fn integrate_vehicle(
         && v0.length_squared() < 0.2 * 0.2
         && v.velocity.length_squared() < 0.2 * 0.2
         && w0.length_squared() < 0.1;
-    if rests {
+    // The same place puts a wreck to rest that lies on the ground, until something pushes it.
+    let wreck_rests =
+        v.destroyed && corner_hit && v0.length_squared() < 0.2 * 0.2 && w0.length_squared() < 0.1;
+    if wreck_rests {
+        v.velocity = Vec3::ZERO;
+        v.angular_velocity = Vec3::ZERO;
+    } else if rests {
         v.velocity.x = 0.0;
         v.velocity.z = 0.0;
         v.angular_velocity.y = 0.0;

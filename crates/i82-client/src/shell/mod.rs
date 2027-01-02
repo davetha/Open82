@@ -312,9 +312,7 @@ fn setup_shell_system(
         state.bot_thoughts = saved.bot_thoughts;
         state.night_shine = saved.night_shine;
         state.credit_line |= saved.credit_line;
-        state.pad_map = PadMap::from_saved(&saved.pad_map);
         state.bail_out_dive = saved.bail_out_dive;
-        state.mouse_steering = saved.mouse_steering;
         state.chase_distance = saved.chase_distance.clamp(0.6, 4.0);
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
         if let Some(lobby) = saved.lobby.clone() {
@@ -354,6 +352,8 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     if let Some(keys) = saved.keybindings_json.as_deref() {
         state.keybindings.apply_json(keys);
     }
+    state.pad_map = PadMap::from_saved(&saved.pad_map);
+    state.mouse_steering = saved.mouse_steering;
     state.lost_features = saved.lost_features;
     state.completed_missions = saved.completed_missions;
     state.last_trip_mission = saved.last_trip_mission;

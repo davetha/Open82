@@ -957,3 +957,71 @@ fn wave345_an_online_match_rolls_its_own_respawn_places() {
     sim.shuffle_starts(1234);
     assert_eq!(sim.spawn_rng, 1234);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave347_a_bot_with_points_keeps_its_team_when_somebody_joins() {
+    let mut sim = load(GameMode::CaptureTheTrout);
+    sim.set_local_peer_id(Some(7));
+    sim.set_mp_ai_config(2, 1, true, &i82_vfs::MemoryOverlayProvider::new());
+    let teams = |sim: &SimSession| -> Vec<(u32, i32)> {
+        let bots = sim.vehicles.iter().filter(|v| sim.is_host_bot(v.id));
+        bots.map(|v| (v.id, v.team)).collect()
+    };
+    let before = teams(&sim);
+    assert_eq!(before.len(), 2);
+    for row in &mut sim.mode_runtime.scores {
+        row.catches = u32::from(row.vehicle_id >= 1000);
+    }
+    join(&mut sim, 9, "Skeeter");
+    assert_eq!(teams(&sim), before);
+    // Without points one of them makes up for three against one, and only one.
+    for row in &mut sim.mode_runtime.scores {
+        row.catches = 0;
+    }
+    join(&mut sim, 10, "Bravo");
+    join(&mut sim, 11, "Charlie");
+    let size = |team| sim.vehicles.iter().filter(|v| v.team == team).count();
+    assert!(size(1).abs_diff(size(2)) <= 1, "{:?}", teams(&sim));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave347_a_guest_waits_for_the_result_and_old_rows_go() {
+    let mut sim = load(GameMode::KillFest);
+    sim.set_local_peer_id(Some(12));
+    sim.apply_departed_player(9, "Skeeter", "Lightning", 2);
+    let host_row = (12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let sync = |sim: &mut SimSession, over| {
+        sim.apply_authoritative_mode_sync([0; 5], &[], None, 0., over, Some(50.), &[host_row]);
+    };
+    sync(&mut sim, false);
+    assert!(sim.mode_runtime.scores.iter().all(|r| !r.disconnected));
+    sim.mode_runtime.time_limit_sec = 50.;
+    for _ in 0..80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert!(!sim.mode_runtime.match_over);
+    sync(&mut sim, true);
+    assert!(sim.mode_runtime.match_over);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave347_a_wreck_comes_to_rest() {
+    let mut sim = load(GameMode::KillFest);
+    let at = sim.vehicles[0].position + sim.vehicles[0].forward() * 15.;
+    let ground = sim.world.sample_ground(at).height;
+    let car = &mut sim.vehicles[1];
+    car.reset_at(at.with_y(ground + 0.3), Quat::IDENTITY);
+    (car.destroyed, car.respawn_timer) = (true, 1e6);
+    for _ in 0..20 * 80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    let start = sim.vehicles[1].position;
+    for _ in 0..10 * 80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert!(sim.vehicles[1].destroyed);
+    assert!(sim.vehicles[1].position.distance(start) < 0.01);
+}

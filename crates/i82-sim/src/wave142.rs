@@ -1278,3 +1278,30 @@ fn wave328_the_hotel_front_lets_a_car_out_but_not_in() {
         assert!(end.z > if yaw == 0. { 2385. } else { 2374. }, "{z}: {end}");
     }
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave347_a_dead_engine_is_off_the_scope_and_darkens_it() {
+    let Some(mut sim) = play("m10", GameMode::KillFest, 1) else {
+        return;
+    };
+    for v in &mut sim.vehicles[2..] {
+        (v.mission_hidden, v.occupied) = (true, false);
+    }
+    let at = sim.vehicles[0].position + sim.vehicles[0].forward() * 40.;
+    let id = sim.vehicles[1].id;
+    for v in &mut sim.vehicles[..2] {
+        (v.engine_running, v.occupied) = (true, true);
+    }
+    sim.vehicles[1].position = at;
+    let on_scope = |sim: &SimSession| {
+        let dot = (sim.hud_snapshot().radar_blips.iter()).any(|b| b.vehicle_id == id);
+        assert_eq!(dot, sim.scope_contacts().unwrap().contains(&id));
+        dot
+    };
+    assert!(on_scope(&sim) && sim.hud_snapshot().engine_running);
+    sim.vehicles[1].internal_damage.engine = 1.;
+    assert!(!on_scope(&sim));
+    sim.vehicles[0].internal_damage.engine = 1.;
+    assert!(!sim.hud_snapshot().engine_running);
+}

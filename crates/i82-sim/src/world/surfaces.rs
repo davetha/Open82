@@ -141,13 +141,9 @@ impl SimWorld {
     }
 
     /// `Impact` in SfcAudio.def: water sounds like snow, everything else like concrete.
-    pub(crate) fn landing_sound(&self, surface: u8, in_water: bool) -> String {
-        let water = |name: &str| name.to_ascii_lowercase().contains("water");
-        let wet = in_water
-            || self
-                .surfaces
-                .get(usize::from(surface))
-                .is_some_and(|s| water(&s.name));
+    pub(crate) fn landing_sound(&self, surface: u8) -> String {
+        let wet = (self.surfaces.get(usize::from(surface)))
+            .is_some_and(|s| s.name.to_ascii_lowercase().contains("water"));
         if wet { "tsnoimpa.wav" } else { "tconimpa.wav" }.into()
     }
 

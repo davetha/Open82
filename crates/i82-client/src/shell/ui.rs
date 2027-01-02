@@ -3806,14 +3806,17 @@ fn render_host_mp_screen(
         DropdownId::HostCondition,
         shell.open_dropdown == Some(DropdownId::HostCondition),
     );
-    spawn_dropdown_row(
-        commands,
-        cols,
-        "POTATO TIMER",
-        &format!("{} sec", shell.host_potato_timer_sec),
-        DropdownId::HostPotato,
-        shell.open_dropdown == Some(DropdownId::HostPotato),
-    );
+    let mode = ONLINE_GAME_MODES[shell.host_mode_idx % ONLINE_GAME_MODES.len()];
+    if mode == GameMode::HotPotato {
+        spawn_dropdown_row(
+            commands,
+            cols,
+            "POTATO TIMER",
+            &format!("{} sec", shell.host_potato_timer_sec),
+            DropdownId::HostPotato,
+            shell.open_dropdown == Some(DropdownId::HostPotato),
+        );
+    }
     let flags_row = commands
         .spawn((
             ChildOf(form),
@@ -4441,7 +4444,9 @@ fn render_garage_screen(
         .as_ref()
         .map(|g| {
             let low = g.chassis_image.to_ascii_lowercase();
-            if low.contains("svcwcr04")
+            if car.silhouette_file.eq_ignore_ascii_case("cftbik01.rim") {
+                "cftbik01.rim"
+            } else if low.contains("svcwcr04")
                 || car
                     .silhouette_file
                     .to_ascii_lowercase()
@@ -5338,14 +5343,17 @@ fn render_repaint_screen(
             },
         ))
         .id();
-    spawn_small_btn(
-        commands,
-        keys,
-        "SAVE .TGA",
-        ShellAction::RepaintExport,
-        C_PHOSPHOR,
-        chrome,
-    );
+    // A car without paints has nothing to start from.
+    if !entries.is_empty() {
+        spawn_small_btn(
+            commands,
+            keys,
+            "SAVE .TGA",
+            ShellAction::RepaintExport,
+            C_PHOSPHOR,
+            chrome,
+        );
+    }
     spawn_small_btn(
         commands,
         keys,
@@ -5505,7 +5513,7 @@ const PAINT_HELP: [&str; 5] = [
 ];
 
 /// Menu pictures on the disc that no screen of the game shows.
-pub const LOST_ART: [(&str, &str); 20] = [
+pub const LOST_ART: [(&str, &str); 22] = [
     ("svcpcr01.rim", "A garage snapshot of a dark car"),
     ("wonplten.rim", "Plate for WON.net, the online service"),
     ("wonpltde.rim", "The same plate in German"),
@@ -5526,6 +5534,8 @@ pub const LOST_ART: [(&str, &str); 20] = [
     ("logo3.rim", "And a plain 3"),
     ("cftint03.rim", "Garage: three places inside a car"),
     ("cftint04.rim", "Garage: four places inside a car"),
+    ("smpsvlst.rim", "Multiplayer: table for the server list"),
+    ("ssl5bx13.rim", "Multiplayer: list of lobbies"),
 ];
 
 fn render_lost_art(
@@ -7521,7 +7531,13 @@ fn render_mobile_garage(
         })
         .collect();
     let balance = shell.trip_balance(catalog);
-    let per_page = if vp.portrait { 5usize } else { 4usize };
+    let per_page = if vp.portrait {
+        5usize
+    } else if vp.height < 450.0 {
+        3
+    } else {
+        4
+    };
     let total_pages = filtered.len().div_ceil(per_page).max(1);
     let page = shell.garage.part_page.min(total_pages - 1);
     for (orig_idx, wp) in filtered.iter().skip(page * per_page).take(per_page) {

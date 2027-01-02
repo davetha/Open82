@@ -43,6 +43,19 @@ fn place(table: &mut Vec<Standing>, row: &ArenaResultRow) -> usize {
     })
 }
 
+/// Of a driver in both tables the one with more matches stays.
+pub fn merge(own: &mut Vec<Standing>, file: Vec<Standing>) {
+    for new in file {
+        match (own.iter_mut()).find(|s| s.name == new.name && s.make == new.make) {
+            Some(old) if old.matches >= new.matches => {}
+            Some(old) => *old = new,
+            None => own.push(new),
+        }
+    }
+    own.sort_by(|a, b| b.skill.total_cmp(&a.skill));
+    own.truncate(MAX_DRIVERS);
+}
+
 /// Takes in a finished match. Nobody gains anything by driving alone.
 pub fn record(table: &mut Vec<Standing>, rows: &[ArenaResultRow], me: &str) {
     if rows.len() < 2 {

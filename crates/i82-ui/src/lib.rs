@@ -11,7 +11,7 @@ use i82_sim::weapons::WeaponClass;
 use i82_sim::{CameraMode, HudSnapshot, RadarBlipKind};
 use i82_vfs::VfsProvider;
 
-const MAX_RADAR_BLIPS: usize = 20;
+const MAX_RADAR_BLIPS: usize = 64;
 const MAP_OVERLAY_PX: f32 = 256.0;
 const MAP_FRAME_PX: f32 = 24.0;
 /// Side of the map panel at 640x480 (0x1014b1f7).
@@ -1404,6 +1404,12 @@ fn sync_mirror_hud(
                 node.top = Val::Px((below + 54.0).max(top));
             }
             MirrorHud::Shields => {
+                // Upright the radar reaches into the original's place.
+                (node.left, node.top) = if upright {
+                    (Val::Px(12.0), Val::Px(126.0))
+                } else {
+                    (Val::Percent(18.0), Val::Percent(4.0))
+                };
                 node.max_width = rect.map_or(Val::Auto, |_| Val::Percent(14.0));
                 node.flex_wrap = if rect.is_some() {
                     FlexWrap::Wrap
@@ -4645,7 +4651,12 @@ fn update_driving_hud_panels_and_bars(
     if let Ok(mut onode) = overhead_q.single_mut() {
         if let Some([sx, sy]) = state.target_screen_norm {
             set_display(&mut onode, Display::Flex);
-            set_left(&mut onode, quantise_pct((sx * 100.0).clamp(4.0, 96.0)));
+            // The bar is a good part of a phone's width.
+            let edge = if state.touch_buttons { 14.0 } else { 4.0 };
+            set_left(
+                &mut onode,
+                quantise_pct((sx * 100.0).clamp(edge, 100.0 - edge)),
+            );
             set_top(
                 &mut onode,
                 quantise_pct(((sy * 100.0) - 5.0).clamp(4.0, 86.0)),
@@ -5274,7 +5285,9 @@ fn update_driving_hud_images_and_radar(
     let tach_digits = [(rpm_hundreds / 10) % 10, rpm_hundreds % 10];
 
     let hud_warnings_active = !snap.destroyed && !snap.respawn_pending;
-    let show_crank_status = snap.ignition_delay > 0.0
+    let helper_banners = hud_opts.as_deref().is_some_and(|h| h.show_helper_banners);
+    let show_crank_status = helper_banners
+        && snap.ignition_delay > 0.0
         && hud_warnings_active
         && snap.control_mode != ControlMode::OnFoot;
     let damage_lamps = if hud_warnings_active {
@@ -5475,7 +5488,9 @@ fn update_driving_hud_images_and_radar(
             HudImageRole::RpmCaptionSprite => {
                 if let Some(h) = &art.rpm_caption
                     && !show_crank_status
-                    && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
+                    && (snap.engine_running
+                        || !helper_banners
+                        || snap.control_mode == ControlMode::OnFoot)
                 {
                     set_image_handle(&mut img_node, h);
                     set_display(&mut node, Display::Flex);
@@ -5486,7 +5501,9 @@ fn update_driving_hud_images_and_radar(
             HudImageRole::X100CaptionSprite => {
                 if let Some(h) = &art.x100_caption
                     && !show_crank_status
-                    && (snap.engine_running || snap.control_mode == ControlMode::OnFoot)
+                    && (snap.engine_running
+                        || !helper_banners
+                        || snap.control_mode == ControlMode::OnFoot)
                 {
                     set_image_handle(&mut img_node, h);
                     set_display(&mut node, Display::Flex);
@@ -5782,9 +5799,13 @@ fn update_driving_hud_images_and_radar(
     const SCOPE_RIM_PCT: f32 = 42.275;
     let fade = radar_fade(snap);
     let blink = ((t_now * 4.0) as u32).is_multiple_of(2);
+    let powered = snap.control_mode != ControlMode::OnFoot && fade > 0.02;
+    // Far contacts must not use up the dots of near ones.
+    let scope: Vec<_> = (snap.radar_blips.iter())
+        .filter(|b| b.on_scope && powered)
+        .collect();
     for (blip_node, mut node, mut bg, mut border) in &mut blip_q {
-        let blip = (snap.radar_blips.get(blip_node.0))
-            .filter(|b| b.on_scope && snap.control_mode != ControlMode::OnFoot && fade > 0.02);
+        let blip = scope.get(blip_node.0);
         let Some(blip) = blip else {
             set_display(&mut node, Display::None);
             continue;
@@ -5815,10 +5836,11 @@ fn update_driving_hud_images_and_radar(
         border.set_if_neq(BorderColor::all(frame.unwrap_or(Color::NONE)));
     }
 
+    let mapped: Vec<_> = (snap.radar_blips.iter())
+        .filter_map(|b| Some((b, b.map_uv?)))
+        .collect();
     for (blip_node, mut node, mut bg) in &mut map_blip_q {
-        if let Some(blip) = snap.radar_blips.get(blip_node.0)
-            && let Some([u, v]) = blip.map_uv
-        {
+        if let Some(&(blip, [u, v])) = mapped.get(blip_node.0) {
             let (cx, cy, sz) = map_overlay_blip_pos(u, v);
             set_display(&mut node, Display::Flex);
             set_width(&mut node, map_percent(sz));

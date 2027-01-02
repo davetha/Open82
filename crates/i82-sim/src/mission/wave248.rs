@@ -243,6 +243,7 @@ fn wave248_a_team_keeps_the_points_of_somebody_who_left() {
     };
     peer(&mut sim, 10);
     sim.remove_remote_vehicle(9);
+    sim.mp_is_host = true;
     sim.mode_runtime.time_limit_sec = 1.;
     for _ in 0..200 {
         sim.step(FIXED_DT, &PlayerCommand::default());

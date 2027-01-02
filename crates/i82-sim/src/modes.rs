@@ -1274,6 +1274,10 @@ impl ModeRuntime {
             potato.previous_holder = None;
             potato.timer = potato.max_timer;
         }
+        // The first deal counted as a carry.
+        for row in &mut self.scores {
+            row.carries = 0;
+        }
     }
 
     /// The car of `potato_touch`, for a quarter of a second.
@@ -1624,7 +1628,11 @@ impl ModeRuntime {
                 self.status_banner = format!("Scored Salvage | Leader: {leader}");
             }
         }
-        if let Some(end) = self.match_result(limit) {
+        // A guest is told the result: its points may be a moment old (0x10043ca5).
+        let judged = (!self.remote_fuse)
+            .then(|| self.match_result(limit))
+            .flatten();
+        if let Some(end) = judged {
             self.match_over = true;
             self.status_banner = self.result_line(&end, viewer, simtext);
             self.result = Some(end);

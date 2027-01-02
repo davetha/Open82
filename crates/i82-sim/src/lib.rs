@@ -2274,20 +2274,23 @@ impl SimSession {
         self.balance_mp_bots();
     }
 
-    // Fill the smallest team after humans and earlier slots, independent of peer join order.
-    fn mp_bot_team(&self, id: u32) -> i32 {
-        let teams = match self.mode_runtime.mode {
+    fn bot_teams(&self) -> i32 {
+        match self.mode_runtime.mode {
             GameMode::CaptureTheTrout => 2,
             mode if mode.has_team_choice() => i32::from(self.mode_runtime.team_count),
             _ => 0,
-        };
-        (1..=teams)
-            .min_by_key(|&team| {
-                self.vehicles
-                    .iter()
-                    .filter(|v| v.team == team && (!self.is_host_bot(v.id) || v.id < id))
-                    .count()
-            })
+        }
+    }
+
+    fn team_size(&self, team: i32, without: u32) -> usize {
+        let cars = self.vehicles.iter();
+        cars.filter(|v| v.team == team && v.id != without).count()
+    }
+
+    /// The smallest team as it is without this bot.
+    fn mp_bot_team(&self, id: u32) -> i32 {
+        (1..=self.bot_teams())
+            .min_by_key(|&team| self.team_size(team, id))
             .unwrap_or(0)
     }
 
@@ -2297,11 +2300,21 @@ impl SimSession {
         }
         for slot in 0..self.mp_ai_bots {
             let id = FIRST_BOT_ID + u32::from(slot);
-            let trouts = &self.mode_runtime.trouts;
-            if trouts.iter().any(|t| t.carrier_vehicle_id == Some(id)) {
+            let Some(now) = self.vehicles.iter().find(|v| v.id == id).map(|v| v.team) else {
                 continue;
-            }
+            };
             let team = self.mp_bot_team(id);
+            // Nobody changes sides without need, or with points the team would lose.
+            if (1..=self.bot_teams()).contains(&now) {
+                let mode = &self.mode_runtime;
+                let carries = (mode.trouts.iter()).any(|t| t.carrier_vehicle_id == Some(id));
+                let scored =
+                    (mode.scores.iter()).any(|r| r.vehicle_id == id && r.points(mode.mode) != 0);
+                let even = self.team_size(now, id) <= self.team_size(team, id);
+                if carries || scored || even {
+                    continue;
+                }
+            }
             if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
                 v.team = team;
             }
@@ -2917,6 +2930,12 @@ impl SimSession {
             wire_vid
         };
         let map_opt = |cid: Option<u32>| cid.map(map_wire).filter(|&id| id > 0);
+        // An old packet can bring back the row of somebody who has returned since.
+        let listed: Vec<u32> = scores.iter().map(|s| map_wire(s.0)).collect();
+        if !listed.is_empty() {
+            (self.mode_runtime.scores)
+                .retain(|r| !r.disconnected || listed.contains(&r.vehicle_id));
+        }
         self.mode_runtime.team_scores = team_scores;
         self.mode_runtime.match_over = match_over;
         if !match_over {
@@ -5114,7 +5133,7 @@ impl SimSession {
         for car in &mut self.vehicles {
             car.match_finished = finished && car.is_player;
             car.cut_noise = (car.cut_noise - dt).max(0.);
-            if car.engine_running {
+            if car.engine_powered() {
                 car.scope_clock = (car.scope_clock + dt) % 5.;
             }
             car.wreck_age = if car.destroyed {
@@ -6639,10 +6658,10 @@ impl SimSession {
                     damage,
                 });
             }
-            if let Some(damage) = ev.landing {
+            if let Some((damage, position, surface)) = ev.landing {
                 self.events.push(SimEvent::Impact {
-                    sound: self.world.landing_sound(veh.surface_index, veh.in_water),
-                    position: veh.position,
+                    sound: self.world.landing_sound(surface),
+                    position,
                     damage,
                 });
             }
@@ -6712,7 +6731,7 @@ impl SimSession {
 
         // Retail NH4: track player engine on/off transition timestamp for HUD power fade.
         if let Some(pidx) = self.player_vehicle_index() {
-            let cur_eng = self.vehicles[pidx].engine_running;
+            let cur_eng = self.vehicles[pidx].engine_powered();
             let car = &self.vehicles[pidx];
             if car.is_active() {
                 let running = cur_eng && car.ignition_delay() == 0.;
@@ -6987,7 +7006,7 @@ impl SimSession {
             }
             weapons::seeker_warnings(&mut self.vehicles[i], warnings, &mut self.events);
             let car = &self.vehicles[i];
-            let powered = car.is_active() && car.engine_running && car.ignition_delay() == 0.;
+            let powered = car.is_active() && car.engine_powered() && car.ignition_delay() == 0.;
             let shields = &car.spec.shields;
             let shielded = [shields.radar_shield, shields.heat_shield];
             let on = self.seeker_lamps.step(warnings, powered, dt);
@@ -7448,7 +7467,7 @@ impl SimSession {
                 v.id != me.id
                     && v.occupied
                     && v.is_active()
-                    && v.engine_running
+                    && v.engine_powered()
                     && v.threats.radar_cloak_timer <= 0.
                     && near(v.position)
             })
@@ -7878,7 +7897,7 @@ impl SimSession {
                 Some(v.id) != p_vid
                     && v.is_active()
                     && v.threats.radar_cloak_timer <= 0.0
-                    && (v.engine_running || !v.occupied)
+                    && (v.engine_powered() || !v.occupied)
             })
             .filter_map(|v| {
                 let [rel_x, rel_z] = at_rim(v.position);
@@ -8098,7 +8117,7 @@ impl SimSession {
             let v = &self.vehicles[pidx];
             let engine_state_age_sec = self
                 .player_engine_last_state
-                .filter(|&(st, _)| st == v.engine_running)
+                .filter(|&(st, _)| st == v.engine_powered())
                 .map(|(_, t)| (self.sim_time - t).max(0.0))
                 .unwrap_or(10.0);
             let weapon_states: Vec<HudWeaponState> =
@@ -8114,7 +8133,7 @@ impl SimSession {
                 speed_mph: v.shown_mph(),
                 rpm: v.rpm,
                 gear: v.gear,
-                engine_running: v.engine_running,
+                engine_running: v.engine_powered(),
                 engine_state_age_sec,
                 scope_clock: v.scope_clock,
                 ignition_delay: v.ignition_delay(),

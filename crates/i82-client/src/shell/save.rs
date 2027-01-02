@@ -93,6 +93,9 @@ pub fn merge(own: &mut ShellPersistedSettings, file: ShellPersistedSettings) {
     super::own_cars::merge(&mut own.own_cars, file.own_cars);
     super::saved_games::merge(&mut own.saved_games, file.saved_games);
     own.keybindings_json = file.keybindings_json;
+    own.pad_map = file.pad_map;
+    own.mouse_steering = file.mouse_steering;
+    super::standings::merge(&mut own.standings, file.standings);
     own.completed_missions = file.completed_missions;
     own.last_trip_mission = file.last_trip_mission;
     own.trip_skill = file.trip_skill;

@@ -614,6 +614,8 @@ pub struct ActiveSim {
     pub cinematic_view: u8,
     /// F3 pressed again: from the target back at the own car.
     pub target_view_swapped: bool,
+    /// Which way round the target view was last drawn.
+    pub target_view_drawn: Option<bool>,
     pub from_above: f32,
     /// Lost Feature: looking ahead through the binoculars.
     pub binoculars: bool,
@@ -622,7 +624,7 @@ pub struct ActiveSim {
     /// How far the gun arm of the walking player is turned: 1 to the left, -1 to the right.
     pub ped_arm: f32,
     /// How far the chase view has swung round the walking player.
-    pub ped_look: f32,
+    pub ped_look: Option<f32>,
     /// Lost Feature: the car the view follows instead of the player's own.
     pub watching: Option<u32>,
     /// Lost Feature: how far back the chase view stands, 1 being the original's distance.
@@ -3796,11 +3798,12 @@ pub fn spawn_playable_arena(
             cockpit_look: 0.0,
             cinematic_view: 0,
             target_view_swapped: false,
+            target_view_drawn: None,
             from_above: 0.0,
             binoculars: false,
             ped_eye: None,
             ped_arm: 0.0,
-            ped_look: 0.0,
+            ped_look: None,
             watching: None,
             chase_distance: 1.0,
             arm_dead_secs: 0.0,
@@ -4667,7 +4670,8 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
             let eye = clamp_camera_against_world(&sim.world, near, eye);
             (eye, eye + look)
         } else {
-            let fwd = Quat::from_rotation_y(sim_res.ped_look) * fwd;
+            let yaw = (sim_res.ped_look).unwrap_or(pyaw + sim_res.look_yaw_offset);
+            let fwd = Quat::from_rotation_y(yaw) * Vec3::Z;
             ped_chase_camera(&sim.world, ppos, fwd)
         }
     }
@@ -5203,8 +5207,6 @@ pub fn step_simulation_system(
     let left = sim_res.look_yaw_offset - sim_res.cockpit_look;
     sim_res.cockpit_look += left * (time.delta_secs() / 0.2).min(1.0);
     let dt = time.delta_secs().min(0.1);
-    sim_res.ped_look +=
-        (sim_res.look_yaw_offset - sim_res.ped_look) * (1.0 - (-dt / 0.25_f32).exp());
     // 0x1009792d: the arm takes half a second to the side, but a shot has it there at once.
     let side = side_look(sim_res.look_yaw_offset);
     let shooting = sim_res.session.pedestrian.handgun_cooldown > 0.0;
@@ -10241,8 +10243,9 @@ fn sim_light_sources(
             });
         }
         if v.brake_lamps_lit() {
+            // It casts no shadow: from above, the roof of the wheel arch stays dark.
             out.push(DynamicLightSource {
-                position: v.position - v.forward() * 3.5 + Vec3::Y * 0.7,
+                position: v.position - v.forward() * 3.5 + Vec3::Y * 1.3,
                 color: Vec3::new(1.0, 0.05, 0.02),
                 intensity: 30_000.0,
                 range: 7.0,
@@ -12786,6 +12789,16 @@ pub fn camera_controller_system(
             let target_pitch = 0.174_532_92_f32;
             let alpha_pitch = 1.0 - (-dt / 0.30).exp();
             sim_res.chase_pitch += (target_pitch - sim_res.chase_pitch) * alpha_pitch;
+            sim_res.ped_look = None;
+        } else if sim_res.cam_mode == CameraMode::Chase {
+            // 0x100c8ea9: behind a walker too the view swings after the turning body.
+            let want = sim_res.interpolated_pedestrian_pose().1 + sim_res.look_yaw_offset;
+            let old = sim_res.ped_look.unwrap_or(want);
+            let left = (want - old + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            sim_res.ped_look = Some(old + left * (1.0 - (-dt / 0.25).exp()));
+        } else {
+            sim_res.ped_look = None;
         }
 
         if match_end_view_active(&sim_res.session) {
@@ -12829,10 +12842,33 @@ pub fn camera_controller_system(
         // 0x100c2de6). Exponentially lagging world-space camera translation behind a moving car
         // creates a speed- and dt-dependent rubber-band gap that jerks the vehicle up/down and
         // fore/aft whenever browser frame times vary.
-        let desired_tf = Transform::from_translation(desired_pos).looking_at(look_target, Vec3::Y);
-        if sim_res.cam_mode == CameraMode::Target {
+        // 0x100c30e0: the cockpit camera banks and rolls with the car.
+        let in_cockpit = sim_res.cam_mode == CameraMode::Interior
+            && !sim_res.binoculars
+            && !sim_res.seen_from_outside()
+            && !match_end_view_active(&sim_res.session);
+        let up = (sim_res.followed_vehicle())
+            .filter(|_| in_cockpit && sim_res.watching.is_none())
+            .map_or(Vec3::Y, |v| {
+                sim_res
+                    .interpolated_vehicle_pose(v.id, v.position, v.rotation)
+                    .1
+                    * Vec3::Y
+            });
+        let desired_tf = Transform::from_translation(desired_pos).looking_at(look_target, up);
+        let target = sim_res.cam_mode == CameraMode::Target;
+        let drawn = target.then_some(sim_res.target_view_swapped);
+        // 0x100c8ced: swapping the two cars looks the other way at once.
+        let turned =
+            drawn.is_some() && (sim_res.target_view_drawn).is_some_and(|old| Some(old) != drawn);
+        sim_res.target_view_drawn = drawn;
+        if target {
             tf.translation = desired_pos;
-            let rot_smooth = 1.0 - (-18.0 * dt).exp();
+            let rot_smooth = if turned {
+                1.0
+            } else {
+                1.0 - (-18.0 * dt).exp()
+            };
             tf.rotation = tf.rotation.slerp(desired_tf.rotation, rot_smooth);
         } else {
             *tf = desired_tf;
@@ -14062,6 +14098,7 @@ fn light_water_reflections(
 
 fn sync_rear_view_mirror(
     enabled: Res<RearViewMirrorEnabled>,
+    shell: Option<Res<crate::shell::state::ShellState>>,
     sim: Option<Res<ActiveSim>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     main_fog: Query<&DistanceFog, (With<FlyCamera>, Without<RearViewMirrorCamera>)>,
@@ -14074,7 +14111,9 @@ fn sync_rear_view_mirror(
     if let Ok(main) = main_fog.single() {
         fog.clone_from(main);
     }
+    // It is drawn over everything, so also over the pause menu.
     if enabled.0
+        && !shell.is_some_and(|s| s.open)
         && let Some(sim) = sim.as_deref()
         && let Some(pose) = rear_view_pose(sim)
         && let Ok(window) = windows.single()

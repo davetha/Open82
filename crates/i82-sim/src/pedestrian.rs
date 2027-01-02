@@ -580,12 +580,12 @@ impl PedestrianState {
         dt: f32,
         search_available: &mut bool,
     ) {
-        let (_, heading) = self.attack_heading(target);
-        if !self.detour.is_empty() || heading.1 == 0. {
+        let (heading, arm) = self.attack_heading(target);
+        if !self.detour.is_empty() || arm == 0. {
             self.walk_with_budget(target, world, dt, search_available);
             return;
         }
-        let turn = wrap_angle(heading.0 - self.yaw) / dt.max(1e-4);
+        let turn = wrap_angle(heading - self.yaw) / dt.max(1e-4);
         self.step(
             PedestrianInput {
                 turn_yaw: turn.clamp(-4., 4.),
@@ -597,16 +597,17 @@ impl PedestrianState {
         );
     }
 
-    /// The yaw to the target, then the yaw to run at and which way the gun arm points from it.
-    fn attack_heading(&self, target: Vec3) -> (f32, (f32, f32)) {
+    /// The yaw to run at and which way the gun arm points from it. 0x100232e0: both sides are
+    /// asked for 0.2 radians too far to the right, so walkers miss on one side.
+    fn attack_heading(&self, target: Vec3) -> (f32, f32) {
         let to = target - self.position;
         let bearing = to.x.atan2(to.z);
         let off = wrap_angle(bearing - self.yaw);
         if off.abs() < std::f32::consts::PI / 5. {
-            (bearing, (bearing, 0.))
+            (bearing, 0.)
         } else {
             let arm = std::f32::consts::FRAC_PI_2.copysign(off);
-            (bearing, (bearing - arm, arm))
+            (bearing - arm - 0.2, arm)
         }
     }
 
@@ -617,13 +618,13 @@ impl PedestrianState {
         if to.with_y(0.).length_squared() < 1e-3 || self.handgun_cooldown > 0. {
             return None;
         }
-        let (bearing, (_, arm)) = self.attack_heading(target);
-        if wrap_angle(bearing - self.yaw - arm).abs() >= 0.314_159_27 {
+        let (heading, arm) = self.attack_heading(target);
+        if wrap_angle(heading - self.yaw).abs() >= 0.314_159_27 {
             return None;
         }
         self.handgun_cooldown = HANDGUN_INTERVAL;
-        // From the muzzle to the middle of a body or chassis.
-        Some((to + Vec3::Y * (0.8 - MUZZLE.y)).normalize())
+        // 0x1009af18: along the arm, not at the target. Only the aim help bends it from there.
+        Some(Quat::from_rotation_y(self.yaw + arm) * Vec3::Z)
     }
 
     /// 0x1009b10b: a shot leaves the tip of the gun, which points along `dir`.
@@ -1007,7 +1008,8 @@ impl PedestrianState {
         let inv_sum = inv_car + inv_ped;
         let impulse = 1.6 * crate::vehicle::closing_speed(separation)
             / (inv_sum + crate::vehicle::contact_resistance(car, point, n));
-        let closing = car.velocity.dot(n).max(0.);
+        // 0x10095ce8 reads the car again once the contact has slowed it down.
+        let closing = (car.velocity.dot(n) - impulse * inv_car).max(0.);
         self.velocity += n * (impulse * inv_ped);
         // Nobody can stand on a car. Hop off it at the speed any touch gives, over the side
         // or the way one is going already.
@@ -2245,6 +2247,27 @@ mod tests {
             terrain,
             &MemoryOverlayProvider::new(),
         )
+    }
+
+    #[test]
+    fn wave347_walkers_shoot_along_the_arm_and_lean_to_one_side() {
+        for (off, turn, fires) in [
+            (75_f32, -26.459_f32, false),
+            (-75., 3.541, true),
+            (15., 15., true),
+        ] {
+            let mut ped = PedestrianState::default();
+            ped.yaw = 0.;
+            let (sin, cos) = off.to_radians().sin_cos();
+            let target = ped.position + Vec3::new(sin, 0., cos) * 40.;
+            let (heading, arm) = ped.attack_heading(target);
+            assert!((heading.to_degrees() - turn).abs() < 0.01, "{off}");
+            let shot = ped.attack_on_foot(target);
+            assert_eq!(shot.is_some(), fires, "{off}");
+            if let Some(dir) = shot {
+                assert!(dir.angle_between(Vec3::new(arm.sin(), 0., arm.cos())) < 1e-3);
+            }
+        }
     }
 
     #[test]
