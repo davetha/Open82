@@ -549,6 +549,8 @@ pub struct ActiveSim {
     pub fresh: bool,
     /// Enter was pressed on the finished match: show the results now.
     pub results_now: bool,
+    /// Set while the mouse steers.
+    pub mouse_steer: Option<f32>,
     /// Held still by the pause key.
     pub frozen: bool,
     pub cam_mode: CameraMode,
@@ -562,6 +564,8 @@ pub struct ActiveSim {
     pub watching: Option<u32>,
     /// Lost Feature: how far back the chase view stands, 1 being the original's distance.
     pub chase_distance: f32,
+    /// The player has just let go of a distance key.
+    pub chase_distance_chosen: bool,
     /// How long the own car has been lying on its roof.
     pub on_roof_for: f32,
     /// The scores were opened for the finished match.
@@ -1706,7 +1710,11 @@ impl ActiveSim {
         if let Some(name) = self
             .watching
             .and(self.followed_vehicle())
-            .map(|v| v.driver_name.clone())
+            // A mission's drivers only have the script's names, such as "Groovecar".
+            .map(|v| match self.session.mission_runtime {
+                Some(_) => v.spec.name.clone(),
+                None => v.driver_name.clone(),
+            })
         {
             self.session.push_feed(name);
         }
@@ -3555,6 +3563,7 @@ pub fn spawn_playable_arena(
             session: sim,
             fresh: true,
             results_now: false,
+            mouse_steer: None,
             frozen: false,
             cam_mode,
             accumulator: 0.0,
@@ -3593,6 +3602,7 @@ pub fn spawn_playable_arena(
             binoculars: false,
             watching: None,
             chase_distance: 1.0,
+            chase_distance_chosen: false,
             on_roof_for: 0.0,
             scores_at_end: false,
             match_end_yaw: 0.0,
@@ -4027,6 +4037,17 @@ pub fn clamp_camera_against_world(
     }
 }
 
+/// Far behind the car, a rise in the ground can stand in the way: stops the camera in front of it.
+fn in_front_of_hills(world: &i82_sim::world::SimWorld, pivot: Vec3, eye: Vec3) -> Vec3 {
+    let steps = pivot.distance(eye).ceil().max(1.0) as i32;
+    let at = |i: i32| pivot.lerp(eye, i as f32 / steps as f32);
+    let hidden = |p: Vec3| (world.terrain.sample_height(p.x, p.z)).is_some_and(|h| h > p.y);
+    // The first metres belong to the car, which may stand against a slope.
+    (3..=steps)
+        .find(|&i| hidden(at(i)))
+        .map_or(eye, |i| at(i - 1))
+}
+
 /// Chase view of `0x100c2dd0`, checked against the live game: from the middle of the car, back
 /// along a 10 degree downward line and up a little, looking parallel to that line.
 fn retail_chase_view(
@@ -4137,7 +4158,12 @@ pub fn chase_camera_pose_from_sim(sim_res: &ActiveSim) -> (Vec3, Vec3) {
         let yaw = sim_res.chase_yaw + sim_res.look_yaw_offset;
         let (eye, look) = retail_chase_view(&v.spec, pos, rot, yaw, sim_res.chase_pitch);
         let middle = pos + rot * v.spec.bbox_center;
-        (middle + (eye - middle) * sim_res.chase_distance, look)
+        let mut eye = middle + (eye - middle) * sim_res.chase_distance;
+        if sim_res.chase_distance > 1.0 || sim_res.watching.is_some() {
+            let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+            eye = in_front_of_hills(&sim.world, pivot, eye);
+        }
+        (eye, look)
     };
     if let Some(v) = sim_res.watching.and(sim_res.followed_vehicle()) {
         let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
@@ -4638,8 +4664,10 @@ pub fn step_simulation_system(
     }
     sim_res.binoculars &= lost && !sim_res.session.awaiting_respawn();
     // The original, too, only lets a single player look at others (0x100c4186).
-    let may_watch =
-        lost && sim_res.session.local_peer_id.is_none() && !sim_res.session.awaiting_respawn();
+    let may_watch = lost
+        && sim_res.session.local_peer_id.is_none()
+        && !sim_res.session.awaiting_respawn()
+        && !sim_res.scene.playing();
     let step =
         isize::from(keys.just_pressed(kb.view_next)) - isize::from(keys.just_pressed(kb.view_last));
     if may_watch && step != 0 {
@@ -4660,6 +4688,8 @@ pub fn step_simulation_system(
     } else {
         1.0
     };
+    sim_res.chase_distance_chosen |=
+        lost && (keys.just_released(kb.view_farther) || keys.just_released(kb.view_nearer));
     // Retail U3 (`bindings.def`): when retail Numpad driving is active, free Arrow keys for
     // Look Left / Look Right / Look Back instead of hard-wiring them to steer/brake.
     let retail_numpad_driving = kb.accelerate == KeyCode::Numpad8
@@ -4849,7 +4879,12 @@ pub fn step_simulation_system(
                     steer += 1.0;
                 }
                 let (resolved_steer, steer_is_analog) =
-                    resolve_vehicle_steer_input(steer, sim_res.gamepad_input);
+                    match resolve_vehicle_steer_input(steer, sim_res.gamepad_input) {
+                        (0.0, false) if sim_res.mouse_steer.is_some() => {
+                            (sim_res.mouse_steer.unwrap_or_default(), true)
+                        }
+                        other => other,
+                    };
                 cmd.vehicle.steer = resolved_steer;
                 cmd.vehicle.steer_is_analog = steer_is_analog;
                 cmd.vehicle.handbrake = keys.pressed(kb.handbrake)
@@ -13468,6 +13503,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             Update,
             (
                 gamepad::read_gamepads.before(step_simulation_system),
+                mouse_keys::mouse_steering_system.before(step_simulation_system),
                 preload::preload_models_system.before(process_pending_reload),
             ),
         );
@@ -17829,6 +17865,48 @@ mod tests {
             read.apply_json(&kb.to_json());
             assert_eq!(get_keybind(&read, id), KeyCode::Backquote, "{id}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn a_far_chase_camera_stays_in_front_of_a_hill() {
+        use i82_formats::mrm::MrmTerrain;
+        use i82_sim::modes::GameMode;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        if !dir.is_dir() {
+            return;
+        }
+        let vfs = i82_vfs::LocalDirProvider::open(&dir).unwrap();
+        let msa = parse_msa(&decode_i82_text(&vfs.read_bytes("m10.msa").unwrap())).unwrap();
+        let mrm = MrmTerrain::parse(&vfs.read_bytes(&msa.terrain_file).unwrap()).unwrap();
+        let sim = SimSession::from_arena_with_mode(
+            "m10.msa",
+            &msa,
+            mrm,
+            &vfs,
+            None,
+            GameMode::KillFest,
+            true,
+        );
+        let world = &sim.world;
+        let height = |p: Vec3| world.terrain.sample_height(p.x, p.z);
+        let clear = |a: Vec3, b: Vec3| {
+            (12..=40).all(|i| {
+                let p = a.lerp(b, i as f32 / 40.);
+                height(p).is_none_or(|h| h <= p.y + 0.3)
+            })
+        };
+        let mut shortened = 0;
+        for car in &sim.vehicles {
+            let pivot = car.position + Vec3::Y * 1.2;
+            for turn in 0..16 {
+                let away = Quat::from_rotation_y(turn as f32 * 0.39) * Vec3::new(0., 4., 26.);
+                let eye = in_front_of_hills(world, pivot, pivot + away);
+                assert!(clear(pivot, eye));
+                shortened += i32::from(eye != pivot + away);
+            }
+        }
+        assert!(shortened > 0, "no hill was tried");
     }
 
     #[test]

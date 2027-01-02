@@ -309,6 +309,7 @@ pub enum ShellAction {
     OptionsToggleProfanityVo,
     OptionsToggleSubtitles,
     OptionsToggleBailOutDive,
+    OptionsToggleMouseSteering,
     OptionsCycleParticleDetail,
     OptionsToggleDebugOverlay,
     OptionsTestPoetry,
@@ -5953,6 +5954,20 @@ fn render_options_screen(
                 },
                 ShellAction::OptionsResetKeybinds,
                 C_RED,
+                chrome,
+            );
+            // A browser gives the mouse back on Escape, so there the switch would only half work.
+            #[cfg(not(target_arch = "wasm32"))]
+            spawn_small_btn(
+                commands,
+                pager,
+                if shell.mouse_steering {
+                    "Mouse Steering: ON"
+                } else {
+                    "Mouse Steering: OFF"
+                },
+                ShellAction::OptionsToggleMouseSteering,
+                C_PHOSPHOR,
                 chrome,
             );
         }

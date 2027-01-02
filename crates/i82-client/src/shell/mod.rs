@@ -302,6 +302,8 @@ fn setup_shell_system(
         state.credit_line |= saved.credit_line;
         state.pad_map = PadMap::from_saved(&saved.pad_map);
         state.bail_out_dive = saved.bail_out_dive;
+        state.mouse_steering = saved.mouse_steering;
+        state.chase_distance = saved.chase_distance.clamp(0.6, 4.0);
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
         if let Some(lobby) = saved.lobby.clone() {
             lobby.restore(&mut state);
@@ -482,6 +484,8 @@ fn persist_shell_settings(
         credit_line: shell.credit_line,
         pad_map: shell.pad_map.buttons().to_vec(),
         bail_out_dive: shell.bail_out_dive,
+        mouse_steering: shell.mouse_steering,
+        chase_distance: shell.chase_distance,
         particle_detail: shell.particle_detail,
         vehicle_vdf: Some(garage.vehicle_vdf.clone()).filter(|v| !v.is_empty()),
         variant_idx: Some(garage.variant_idx),
@@ -1137,6 +1141,24 @@ fn shell_button_system(
     #[cfg(not(target_arch = "wasm32"))] mut art: ResMut<ShellArtCache>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if let (Some(sim), Some(shell)) = (active_sim.as_deref_mut(), shell.as_deref_mut())
+        && std::mem::take(&mut sim.chase_distance_chosen)
+    {
+        shell.chase_distance = sim.chase_distance;
+        if let Err(err) = persist_shell_settings(
+            shell,
+            &catalog,
+            &net,
+            &render_cfg,
+            hud_opts.as_deref(),
+            mirror.as_deref(),
+            lens_flare.as_deref(),
+            audio_bank.as_deref(),
+        ) {
+            sim.session
+                .push_feed(format!("The view distance was not saved: {err}"));
+        }
+    }
     let now_secs = time.elapsed_secs();
     // The pause menu has its own sounds (0x10148362, 0x101488e5).
     let paused = shell.as_deref().is_some_and(|s| s.in_pause_menu());
@@ -3059,6 +3081,18 @@ fn shell_button_system(
                 ));
                 shell.dirty = true;
             }
+            ShellAction::OptionsToggleMouseSteering => {
+                shell.mouse_steering = !shell.mouse_steering;
+                shell.status_message = Some(
+                    if shell.mouse_steering {
+                        "Mouse Steering: ON. Move the mouse to steer, hold it still to go straight."
+                    } else {
+                        "Mouse Steering: OFF"
+                    }
+                    .into(),
+                );
+                shell.dirty = true;
+            }
             ShellAction::OptionsCycleParticleDetail => {
                 shell.particle_detail = if shell.particle_detail > 0.75 {
                     0.50
@@ -3527,6 +3561,7 @@ fn shell_net_and_art_poll_system(
         && pending.next_level.is_none()
     {
         sim.fresh = false;
+        sim.chase_distance = sh.chase_distance;
         #[cfg(target_arch = "wasm32")]
         if let n @ 1.. = crate::wasm_failed_downloads() {
             sim.session.push_feed(format!(
@@ -4816,8 +4851,13 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
         .map(|s| {
             let (net_kills, net_saves) = mr.net_kills_and_saves(s);
             let score = || ("SCORE", s.score.to_string());
+            // Scored has no NET column, so here as in its own line in play (0x100451e0).
+            let kills = match mr.mode {
+                GameMode::Scored => net_kills,
+                _ => s.kills as i32,
+            };
             let fights = [
-                ("KILLS", s.kills.to_string()),
+                ("KILLS", kills.to_string()),
                 ("DEATHS", s.deaths.to_string()),
             ];
             let (mut stats, sort_primary, sort_secondary) = match mr.mode {

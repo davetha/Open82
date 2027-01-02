@@ -803,6 +803,9 @@ pub struct ShellState {
     pub credit_line: bool,
     pub poetry_idx: usize,
     pub bail_out_dive: bool,
+    pub mouse_steering: bool,
+    /// Lost Feature: how far back the chase view stays.
+    pub chase_distance: f32,
     pub particle_detail: f32,
     pub keybindings: KeyBindings,
     pub status_message: Option<String>,
@@ -951,6 +954,8 @@ impl ShellState {
             credit_line: false,
             poetry_idx: 0,
             bail_out_dive: false,
+            mouse_steering: false,
+            chase_distance: 1.0,
             particle_detail: 1.0,
             keybindings,
             status_message: None,
@@ -1415,6 +1420,10 @@ pub struct ShellPersistedSettings {
     pub pad_map: Vec<u8>,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub bail_out_dive: bool,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub mouse_steering: bool,
+    #[serde(deserialize_with = "deserialize_or_one")]
+    pub chase_distance: f32,
     #[serde(deserialize_with = "deserialize_or_one")]
     pub particle_detail: f32,
     #[serde(deserialize_with = "deserialize_or_default")]
@@ -1476,6 +1485,8 @@ impl Default for ShellPersistedSettings {
             credit_line: false,
             pad_map: Vec::new(),
             bail_out_dive: false,
+            mouse_steering: false,
+            chase_distance: 1.0,
             particle_detail: 1.0,
             vehicle_vdf: None,
             variant_idx: None,
