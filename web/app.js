@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=355";
+import init, * as wasm from "./pkg/i82_client.js?v=356";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -896,9 +896,9 @@ function pollPhysicalGamepad(menuOpen) {
     gpWasDriving = false;
     wasm.set_gamepad_input?.(0, 0, 0, false, false, false, false);
   }
-  // Start button (9) toggles menu anytime
+  // Start (9) is Escape, as on the desktop: it skips a film, and opens and closes the menu.
   if (justPressed(9)) {
-    wasm.open_shell_menu?.();
+    wasm.press_shell_escape?.();
   }
   if (menuOpen) {
     for (let button = 0; button < 16; button++) if (button !== 9 && justPressed(button)) wasm.menu_pad?.(button);
@@ -1514,7 +1514,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=355", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=356", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");
