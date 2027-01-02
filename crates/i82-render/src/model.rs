@@ -113,7 +113,9 @@ fn spawn_cockpit_readouts(
                 .map(|(h, _)| h);
             unlit(Color::srgb(0.95, 0.85, 0.14), bar)
         }),
-        at(0.546, 1.613, 1.2015),
+        // 3 mm in front of the green bar it lies on (1.2017). Any closer and the two flicker,
+        // as positions far from the map's origin are rounded to about 0.1 mm.
+        at(0.546, 1.613, 1.1985),
         Visibility::Hidden,
         ChildOf(vpit),
     ));
