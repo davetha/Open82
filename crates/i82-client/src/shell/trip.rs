@@ -207,6 +207,8 @@ impl ShellState {
             }
             let (vdf, text) = self.current_loadout(catalog);
             self.trip_car = Some(TripCar { vdf, text });
+            // Shell 0x100346df: a changed car is saved again, after a win or a loss.
+            self.keep_trip_checkpoint();
         }
         self.leave_trip_garage();
         self.status_message =

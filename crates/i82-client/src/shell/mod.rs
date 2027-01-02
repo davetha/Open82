@@ -29,9 +29,9 @@ use crate::shell::garage::{PartDrop, grid_for_vehicle, weapons_with_lost};
 use crate::shell::net::{LobbyPeerInfo, NetEvent, ShellNetClient, default_server_base_url};
 use crate::shell::state::{
     ALL_GAME_MODES, ArenaResultRow, DropdownId, GraphicsPreset, HOST_BUDGETS, HOST_POTATO_TIMES,
-    HOST_TIMES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec, MatchResultSummary,
-    ONLINE_GAME_MODES, ShellCatalogRes, ShellPersistedSettings, ShellScreen, ShellState,
-    TextFieldId, TripSlotUse, WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index,
+    HOST_TIMES, IA_SCORES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LaunchSpec,
+    MatchResultSummary, ONLINE_GAME_MODES, ShellCatalogRes, ShellPersistedSettings, ShellScreen,
+    ShellState, TextFieldId, TripSlotUse, WEIGHT_CLASS_LIMITS, is_lost_rule, lost_weather_index,
     next_campaign_mission, set_keybind, trip_place_after,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -1751,12 +1751,12 @@ fn shell_button_system(
                 shell.dirty = true;
             }
             ShellAction::CycleIaTime(d) => {
-                shell.ia_time_limit_min = (shell.ia_time_limit_min as i32 + d).clamp(0, 60) as u32;
+                shell.ia_time_limit_min = (shell.ia_time_limit_min as i32 + d).clamp(0, 999) as u32;
                 shell.dirty = true;
             }
             ShellAction::CycleIaCondition(d) => {
                 shell.ia_condition_limit =
-                    (shell.ia_condition_limit as i32 + d).clamp(0, 50) as u32;
+                    (shell.ia_condition_limit as i32 + d).clamp(0, 999) as u32;
                 shell.dirty = true;
             }
             ShellAction::ToggleIaLowGravity => {
@@ -1889,12 +1889,10 @@ fn shell_button_system(
                         shell.ia_skill = (idx as u8).min(2);
                     }
                     DropdownId::IaTime => {
-                        const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
-                        shell.ia_time_limit_min = TIMES[idx.min(TIMES.len() - 1)];
+                        shell.ia_time_limit_min = HOST_TIMES[idx.min(HOST_TIMES.len() - 1)];
                     }
                     DropdownId::IaCondition => {
-                        const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
-                        shell.ia_condition_limit = SCORES[idx.min(SCORES.len() - 1)];
+                        shell.ia_condition_limit = IA_SCORES[idx.min(IA_SCORES.len() - 1)];
                     }
                     DropdownId::HostArena => {
                         let len = shell.available_arenas(&catalog).len().max(1);

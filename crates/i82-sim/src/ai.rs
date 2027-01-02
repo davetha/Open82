@@ -593,6 +593,7 @@ pub(super) fn race(
     world: &SimWorld,
     skill: AiSkill,
     now: f32,
+    rng: &mut u32,
     dt: f32,
 ) -> VehicleInput {
     if !on_way {
@@ -621,8 +622,7 @@ pub(super) fn race(
     let close = bot.position.distance_squared(goal) < 8100.;
     let (reach, sharp) = if close { (22., 0.6) } else { (11., 0.5) };
     let mut aim = path_aim(bot, reach).unwrap_or(goal);
-    // It changes sides every 2 to 5 s (0x1001bc83).
-    if close && ((now / 3.5) as u32 + bot.id).is_multiple_of(2) {
+    if keeps_aside(bot, now, rng) && close {
         let ahead = (aim - bot.position).with_y(0.).normalize_or_zero();
         aim += Vec3::new(-ahead.z, 0., ahead.x) * 5.;
     }
@@ -788,11 +788,26 @@ pub(super) fn pace_route(bot: &VehicleState, input: &mut VehicleInput, limit: f3
     }
 }
 
-/// 0x1001c480 swings between the path and a line 5 m beside it while the pursuer is within 90 m,
-/// changing every 2 to 5 s.
-pub(super) fn zigzag(bot: &VehicleState, point: Vec3, threat: &VehicleState, time: f32) -> Vec3 {
+/// 0x1001bc83 and 0x1001c566: a driver changes sides every 2 to 5 s, near an enemy or not.
+fn keeps_aside(bot: &mut VehicleState, now: f32, rng: &mut u32) -> bool {
+    let (until, aside) = &mut bot.bot_lane;
+    if *until < now {
+        *until = now + 2. + (crt_draw(rng) % 4) as f32;
+        *aside = !*aside;
+    }
+    *aside
+}
+
+/// 0x1001c480 swings between the path and a line 5 m beside it while the pursuer is within 90 m.
+pub(super) fn zigzag(
+    bot: &mut VehicleState,
+    point: Vec3,
+    threat: &VehicleState,
+    time: f32,
+    rng: &mut u32,
+) -> Vec3 {
     let leg = (point - bot.position).with_y(0.);
-    let beside = (time / 3.5) as u32 % 2 != bot.id % 2;
+    let beside = keeps_aside(bot, time, rng);
     if !beside || leg.length() < 22. || bot.position.distance_squared(threat.position) >= 90. * 90.
     {
         return point;
@@ -1303,7 +1318,13 @@ impl SimSession {
 // 0x100250c0 sums each row. 0x10025486 draws modulo that sum and
 // 0x100252f0 advances past equal weights. The two trailing zero entries
 // of TERRAIN_ATTACK are omitted.
-fn choose_tactic(profile: usize, mesh: bool, previous: Option<Tactic>, rng: &mut u32) -> Tactic {
+fn choose_tactic(
+    profile: usize,
+    mesh: bool,
+    walker: bool,
+    previous: Option<Tactic>,
+    rng: &mut u32,
+) -> Tactic {
     use Tactic::*;
     const TERRAIN: [[u32; 5]; 5] = [
         [9, 4, 9, 1, 1],
@@ -1312,7 +1333,7 @@ fn choose_tactic(profile: usize, mesh: bool, previous: Option<Tactic>, rng: &mut
         [6, 0, 2, 4, 2],
         [5, 0, 1, 5, 2],
     ];
-    let (kinds, weights) = match previous {
+    let (kinds, mut weights) = match previous {
         None | Some(Mesh) if mesh => (
             [Mesh, Ram, Brave, Gunner, Flee],
             [59 - 10 * profile as u32, 0, 0, 1, 0],
@@ -1350,19 +1371,29 @@ fn choose_tactic(profile: usize, mesh: bool, previous: Option<Tactic>, rng: &mut
     loop {
         let mut roll = crt_draw(rng) % (weights.iter().sum::<u32>() + mesh_weight);
         let mut chosen = Mesh;
-        for (kind, weight) in kinds.into_iter().zip(&weights) {
+        let mut entry = None;
+        for (i, (kind, weight)) in kinds.into_iter().zip(&weights).enumerate() {
             if roll < *weight {
                 chosen = kind;
+                entry = Some(i);
                 break;
             }
             roll -= *weight;
         }
         // 0x100254da discards a rejected entry and draws again.
-        // The mesh-only test is 0x1001ff80.
-        if chosen != Mesh || mesh {
+        // The mesh-only test is 0x1001ff80, the one for a car as the enemy 0x100229f0.
+        let allowed = match chosen {
+            Mesh => mesh,
+            Ram | Brave | MinMax => !walker,
+            Gunner | Flee => true,
+        };
+        if allowed {
             return chosen;
         }
-        mesh_weight = 0;
+        match entry {
+            Some(i) => weights[i] = 0,
+            None => mesh_weight = 0,
+        }
     }
 }
 
@@ -1403,7 +1434,7 @@ pub(crate) fn attack_order(
             .is_some_and(|t| !t.forced && t.target == enemy.id && t.profile == profile as usize)
     {
         let mesh = bot.bot_nav_triangle.is_some();
-        choose_tactic(profile as usize, mesh, None, rng);
+        choose_tactic(profile as usize, mesh, enemy.on_foot, None, rng);
     }
     attack_tactic(bot, enemy, profile, now, rng)
 }
@@ -1426,7 +1457,7 @@ pub(crate) fn attack_tactic(
         return current;
     }
     let mesh = bot.bot_nav_triangle.is_some();
-    let kind = choose_tactic(profile, mesh, current.map(|t| t.kind), rng);
+    let kind = choose_tactic(profile, mesh, enemy.on_foot, current.map(|t| t.kind), rng);
     // 0x10022626..0x100226bc clears +0x15c unless profile > rand()%4.
     // The other vehicle tactics install the target unconditionally.
     let track = kind != Tactic::Flee || profile as u32 > crt_draw(rng) % 4;
@@ -2221,7 +2252,18 @@ impl SimSession {
         for index in 0..self.vehicle_weapons[vi].len() {
             let bot = &self.vehicles[vi];
             let slot = &self.vehicle_weapons[vi][index];
-            if !usable(slot) {
+            // 0x10026845 looks at neither ammo nor cooldown: a gun goes on testing its aim, and a
+            // burst can start before the last round's wait is over.
+            let gun = matches!(
+                slot.class,
+                WeaponClass::Slug
+                    | WeaponClass::Cannon
+                    | WeaponClass::Rocket
+                    | WeaponClass::KarpoonChip
+                    | WeaponClass::KarpoonHavik
+                    | WeaponClass::KarpoonMagma
+            );
+            if !gun && !usable(slot) {
                 continue;
             }
             let dropper = matches!(
@@ -2280,15 +2322,7 @@ impl SimSession {
                     // Both successful paths set the latch, then return false.
                     continue;
                 }
-            } else if matches!(
-                slot.class,
-                WeaponClass::Slug
-                    | WeaponClass::Cannon
-                    | WeaponClass::Rocket
-                    | WeaponClass::KarpoonChip
-                    | WeaponClass::KarpoonHavik
-                    | WeaponClass::KarpoonMagma
-            ) {
+            } else if gun {
                 if bot.bot_weapon_bursts[index] <= 0. {
                     if !self.bot_dice_due {
                         continue;
@@ -2321,6 +2355,9 @@ impl SimSession {
                         // 0x101c34c7..0x101c34f5 latches only classes 1/2.
                         self.vehicles[vi].bot_weapon_bursts[index] = 1.3;
                     }
+                }
+                if !usable(&self.vehicle_weapons[vi][index]) {
+                    continue;
                 }
             } else if !slot.class.requires_lock()
                 && (!input.fire
@@ -2381,6 +2418,62 @@ mod tests {
         assert!(shot_passes(Vec3::Z * 40., Vec3::Z * 10., -0.01, false));
         assert!(!shot_passes(Vec3::Z, Vec3::Z * 0.09, 0., false));
         assert!(!shot_passes(Vec3::Z * 10., -Vec3::Z * 10., 0., false));
+    }
+
+    fn somebody(id: u32) -> VehicleState {
+        VehicleState::spawn(
+            id,
+            id as i32,
+            "Somebody",
+            true,
+            false,
+            VehiclePhysicsSpec::fallback_muscle(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        )
+    }
+
+    #[test]
+    fn wave325_nobody_rams_a_walker() {
+        let bot = somebody(1);
+        let mut walker = somebody(2);
+        let kinds = |enemy: &VehicleState| -> Vec<Tactic> {
+            (0..200)
+                .map(|seed| {
+                    attack_tactic(&bot, enemy, 0, 0., &mut (seed * 7919))
+                        .unwrap()
+                        .kind
+                })
+                .collect()
+        };
+        assert!(kinds(&walker).contains(&Tactic::Ram));
+        walker.on_foot = true;
+        let seen = kinds(&walker);
+        assert!(seen.contains(&Tactic::Gunner) && seen.contains(&Tactic::Flee));
+        assert!(
+            seen.iter()
+                .all(|k| matches!(k, Tactic::Gunner | Tactic::Flee))
+        );
+    }
+
+    #[test]
+    fn wave325_every_driver_has_a_side_and_a_clock_of_its_own() {
+        let mut bots = [somebody(1), somebody(3)];
+        let mut rng = 5;
+        let mut changes = [vec![], vec![]];
+        for tick in 1..80 * 40 {
+            let now = tick as f32 / 80.;
+            for (bot, changes) in bots.iter_mut().zip(&mut changes) {
+                let before = bot.bot_lane.1;
+                if keeps_aside(bot, now, &mut rng) != before {
+                    changes.push(now);
+                }
+            }
+        }
+        assert_ne!(changes[0], changes[1]);
+        for pair in changes.iter().flat_map(|c| c.windows(2)) {
+            assert!((2.0..5.1).contains(&(pair[1] - pair[0])), "{pair:?}");
+        }
     }
 
     #[test]

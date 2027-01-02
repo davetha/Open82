@@ -17,9 +17,9 @@ use crate::shell::garage::{
 use crate::shell::net::ShellNetClient;
 use crate::shell::state::{
     ALL_GAME_MODES, DropdownId, GraphicsPreset, HOST_BUDGETS, HOST_POTATO_TIMES, HOST_TIMES,
-    KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LOW_GRAVITY_FLAG, ONLINE_GAME_MODES,
-    RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState, TextFieldId,
-    WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
+    IA_SCORES, KEYBIND_LABELS, LOST_AUDIO_PER_PAGE, LOST_WEATHERS, LOW_GRAVITY_FLAG,
+    ONLINE_GAME_MODES, RETAIL_RESTRICT_FLAGS, ShellCatalogRes, ShellScreen, ShellState,
+    TextFieldId, WEIGHT_CLASS_LIMITS, get_keybind, level_title, lost_weather_index,
 };
 use crate::shell::{room_team_name, team_color_name};
 use crate::{ActiveVfs, RearViewMirrorEnabled};
@@ -8497,14 +8497,13 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::IaTime => {
-            const TIMES: [u32; 8] = [0, 5, 10, 15, 20, 30, 45, 60];
-            let sel = TIMES
+            let sel = HOST_TIMES
                 .iter()
                 .position(|&t| t == shell.ia_time_limit_min)
                 .unwrap_or(0);
             (
                 "SELECT TIME LIMIT".to_string(),
-                TIMES
+                HOST_TIMES
                     .iter()
                     .map(|&t| {
                         if t == 0 {
@@ -8519,14 +8518,13 @@ fn render_dropdown_overlay(
             )
         }
         DropdownId::IaCondition => {
-            const SCORES: [u32; 8] = [0, 5, 10, 15, 20, 25, 30, 50];
-            let sel = SCORES
+            let sel = IA_SCORES
                 .iter()
                 .position(|&s| s == shell.ia_condition_limit)
                 .unwrap_or(0);
             (
                 "SELECT SCORE LIMIT".to_string(),
-                SCORES
+                IA_SCORES
                     .iter()
                     .map(|&s| {
                         if s == 0 {

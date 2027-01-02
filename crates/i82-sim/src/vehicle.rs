@@ -1201,6 +1201,12 @@ pub struct VehicleState {
     pub air_peak_y: f32,
     pub bot_stuck_timer: f32,
     pub bot_reverse_timer: f32,
+    /// When a racing or evading driver next changes sides, and the side it keeps to now.
+    #[serde(default)]
+    pub bot_lane: (f32, bool),
+    /// A stand-in for somebody walking, which the targeting code treats as a car.
+    #[serde(skip)]
+    pub on_foot: bool,
     pub bot_overturned_timer: f32,
     #[serde(skip)]
     pub bot_path: Vec<Vec3>,
@@ -1728,6 +1734,8 @@ impl VehicleState {
             air_peak_y: position.y,
             bot_stuck_timer: 0.0,
             bot_reverse_timer: 0.0,
+            bot_lane: (0.0, false),
+            on_foot: false,
             bot_overturned_timer: 0.0,
             bot_path: Vec::new(),
             bot_portals: Vec::new(),

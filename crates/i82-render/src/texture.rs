@@ -214,41 +214,45 @@ impl TextureCache {
         if has_alpha && self.texture_upscale_2x {
             pad_transparent_edges(width as usize, &mut rgba8);
         }
-        let (width, height, mut rgba8) = if self.texture_upscale_2x && width.max(height) <= 256 {
-            let world = matches!(
-                role,
-                TextureRole::Terrain | TextureRole::Road | TextureRole::Prop
-            );
-            // Terrain is loaded first. Limit browser upscaling to 8 Mi extra
-            // texels per cache (~85 MiB with diffuse, normals and all mips).
-            // Late props and paint can fall back to 2x or retail resolution.
-            let remaining = if cfg!(target_arch = "wasm32") {
-                (8 * 1024 * 1024usize).saturating_sub(self.extra_texels)
+        let (width, height, mut rgba8) =
+            if self.texture_upscale_2x && width.max(height) <= 256 && !is_glow_or_smoke(&key) {
+                let world = matches!(
+                    role,
+                    TextureRole::Terrain | TextureRole::Road | TextureRole::Prop
+                );
+                // Terrain is loaded first. Limit browser upscaling to 8 Mi extra
+                // texels per cache (~85 MiB with diffuse, normals and all mips).
+                // Late props and paint can fall back to 2x or retail resolution.
+                let remaining = if cfg!(target_arch = "wasm32") {
+                    (8 * 1024 * 1024usize).saturating_sub(self.extra_texels)
+                } else {
+                    usize::MAX
+                };
+                let scale = upscale_factor(width, height, world, remaining);
+                self.extra_texels += width as usize * height as usize * (scale * scale - 1);
+                if scale == 1 {
+                    (width, height, rgba8)
+                } else if world {
+                    // Keeping edges hard turns speckled rock and snow into a field of squares. Only
+                    // paving has painted edges to keep.
+                    let soft = match role {
+                        TextureRole::Terrain => !matches!(
+                            SurfaceClass::from_ground(&key, false),
+                            SurfaceClass::Asphalt
+                                | SurfaceClass::Concrete
+                                | SurfaceClass::Polished
+                                | SurfaceClass::Metal
+                        ),
+                        TextureRole::Prop => is_bare_ground(&key),
+                        _ => false,
+                    };
+                    upscale_world(width, height, &rgba8, edges, role, scale == 4, soft)
+                } else {
+                    upscale_rgba_2x_edge_preserving(width, height, &rgba8)
+                }
             } else {
-                usize::MAX
-            };
-            let scale = upscale_factor(width, height, world, remaining);
-            self.extra_texels += width as usize * height as usize * (scale * scale - 1);
-            if scale == 1 {
                 (width, height, rgba8)
-            } else if world {
-                // Keeping edges hard turns speckled rock and snow into a field of squares. Only
-                // paving has painted edges to keep.
-                let soft = role == TextureRole::Terrain
-                    && !matches!(
-                        SurfaceClass::from_ground(&key, false),
-                        SurfaceClass::Asphalt
-                            | SurfaceClass::Concrete
-                            | SurfaceClass::Polished
-                            | SurfaceClass::Metal
-                    );
-                upscale_world(width, height, &rgba8, edges, role, scale == 4, soft)
-            } else {
-                upscale_rgba_2x_edge_preserving(width, height, &rgba8)
-            }
-        } else {
-            (width, height, rgba8)
-        };
+            };
         let sampler = edges.sampler(self.anisotropic_filtering);
         let format = TextureFormat::Rgba8UnormSrgb;
         let image = if mipmapped {
@@ -1005,6 +1009,21 @@ fn world_pass(
         }
     }
     out
+}
+
+/// Lamp glows, smoke and fire are soft spots: finding edges in them makes staircases.
+fn is_glow_or_smoke(name: &str) -> bool {
+    ["lfh", "lff", "pfx", "xplna", "grdfir", "shockwav"]
+        .iter()
+        .any(|s| name.starts_with(s))
+}
+
+/// Rock and earth on a model: mine walls (`li_ft00`), tunnels (`a_rktnl1`), ground tiles
+/// (`tftcdy00`).
+fn is_bare_ground(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let tile = stem.len() == 8 && stem.starts_with('t') && stem.ends_with("00");
+    tile || stem.contains("ft0") || stem.starts_with("a_rk") || stem.starts_with("a_snb")
 }
 
 fn upscale_factor(width: u32, height: u32, world: bool, remaining: usize) -> usize {

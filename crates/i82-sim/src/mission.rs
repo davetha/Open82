@@ -1411,6 +1411,12 @@ impl MissionRuntime {
         }
     }
 
+    /// Whether this object is someone on foot whom the mission moves.
+    pub fn is_person(&self, name: &str) -> bool {
+        self.object_id(name)
+            .is_some_and(|id| self.pedestrians.contains_key(&id))
+    }
+
     #[cfg(test)]
     fn is_hiding(&self, name: &str) -> bool {
         matches!(self.drive_order(name), Some((ActorOrder::Hide, _)))
@@ -3939,11 +3945,11 @@ mod tests {
                     // Pole colliders (0x100b0857) and tire slip (0x100cc7a0) shift the last two again.
                     assert_eq!(
                         phases.iter().map(|p| p.0).collect::<Vec<_>>(),
-                        [752, 1153, 1809]
+                        [752, 1153, 1817]
                     );
                     assert_eq!(kills, [(853, 7)]);
-                    assert_eq!(announced, Some(1809));
-                    assert_eq!(results, [(2049, true)]);
+                    assert_eq!(announced, Some(1817));
+                    assert_eq!(results, [(2057, true)]);
                 }
                 _ => {}
             }

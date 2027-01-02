@@ -55,6 +55,7 @@ pub fn throw_wheel(
             max_age: 5.0,
             floor_y,
             emit_fire_smoke: true,
+            smoke_only: false,
             travel_accum: 1.5,
         },
     ));
@@ -95,6 +96,7 @@ pub fn throw_weapons(
                         max_age: 10.0,
                         floor_y,
                         emit_fire_smoke: false,
+                        smoke_only: false,
                         travel_accum: 0.0,
                     },
                 ));

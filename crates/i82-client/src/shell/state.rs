@@ -307,6 +307,8 @@ pub enum TextFieldId {
 pub const HOST_BUDGETS: [u32; 10] = [
     0, 4_000, 7_500, 10_000, 15_000, 20_000, 30_000, 40_000, 60_000, 80_000,
 ];
+/// The original's editor goes up to 999 in single steps (shell 0x1009cb30).
+pub const IA_SCORES: [u32; 12] = [0, 5, 10, 15, 20, 25, 30, 50, 75, 100, 250, 999];
 pub const HOST_TIMES: [u32; 11] = [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 240];
 pub const HOST_POTATO_TIMES: [u32; 8] = [15, 30, 45, 60, 90, 120, 180, 300];
 

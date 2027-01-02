@@ -25,6 +25,7 @@ pub fn thrown_piece(out: Vec3, floor_y: f32, seed: &mut u32) -> FlyingDebris {
         max_age: 10.0,
         floor_y,
         emit_fire_smoke: true,
+        smoke_only: true,
         travel_accum: 1.5,
     }
 }

@@ -212,16 +212,17 @@ use i82_render::texture::TextureCache;
 use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
     BunkerTurret, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide,
-    I82RenderConfig, LampKind, LoadedArenaSummary, PlanarWaterMaterial, PlanarWaterPlugin,
-    PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode, SbxUvAnim,
-    SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
-    VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar,
-    VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRobotFoot,
-    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
-    WaterBlocks, WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
-    compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
-    main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
-    stamp_paint_damage_rgba, water_surface_render_layers,
+    I82RenderConfig, LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
+    PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
+    SbxUvAnim, SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens,
+    TrafficLightVisual, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector,
+    VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig,
+    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
+    VehicleWeaponTurret, VehicleWheel, WaterBlocks, WaterReflectionCamera, WaterReflectionTarget,
+    build_opaque_paint_image_from_rgba, compute_reflected_camera_transform,
+    create_water_reflection_target, decode_raw_rgba_for_paint, main_camera_render_layers,
+    raycast_bdy_paint_uv, spawn_water_reflection_camera, stamp_paint_damage_rgba,
+    water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, ROLL_DURATION};
@@ -2782,6 +2783,8 @@ pub struct FlyingDebris {
     pub max_age: f32,
     pub floor_y: f32,
     pub emit_fire_smoke: bool,
+    /// Pieces of an object trail smoke, those of a car burn.
+    pub smoke_only: bool,
     pub travel_accum: f32,
 }
 
@@ -4095,10 +4098,22 @@ pub fn clamp_camera_against_world(
         let cd = clamped - pivot;
         let cdist = cd.length().max(0.01);
         let safe_t = (hit_t - 0.65 / cdist).clamp(0.15, 1.0);
-        pivot + cd * safe_t
+        keep_off_walls(world, pivot, pivot + cd * safe_t)
     } else {
-        clamped
+        keep_off_walls(world, pivot, clamped)
     }
+}
+
+/// Tunnel walls lean over the road: a picture corner beside them would look out of the mine.
+fn keep_off_walls(world: &i82_sim::world::SimWorld, pivot: Vec3, eye: Vec3) -> Vec3 {
+    const ROOM: f32 = 0.6;
+    let side = (eye - pivot).cross(Vec3::Y).normalize_or_zero();
+    [side, -side].iter().fold(eye, |kept, &dir| {
+        match world.camera_ray_fraction(eye, eye + dir * ROOM) {
+            Some(t) => kept - dir * ROOM * (1.0 - t),
+            None => kept,
+        }
+    })
 }
 
 /// How much of the sky above is shut out by a tunnel or a hall, 0 to 1.
@@ -4210,6 +4225,12 @@ fn ped_chase_camera(world: &i82_sim::world::SimWorld, ppos: Vec3, fwd: Vec3) -> 
         ppos - fwd * 2.109 + Vec3::Y * 2.156,
     );
     (pos, pos + fwd * 10.0 - Vec3::Y * 1.763)
+}
+
+/// Whether a camera stands so close to a person that it would look out from inside the body.
+fn too_close_to_see(eye: Vec3, feet: Vec3) -> bool {
+    let spine = feet + Vec3::Y * (eye.y - feet.y).clamp(0.3, 1.8);
+    eye.distance(spine) < 0.7
 }
 
 /// Target view of `0x100c3750`: behind one car, facing the other. The odd aim, from below the
@@ -7982,7 +8003,17 @@ pub fn sync_sim_visuals_system(
             Without<HotPotatoVisual>,
         ),
     >,
-    (render_cfg, mut vfx_cache, mut meshes, mut materials, mut images, mut died_at, mut invisible): (
+    (
+        cam_q,
+        render_cfg,
+        mut vfx_cache,
+        mut meshes,
+        mut materials,
+        mut images,
+        mut died_at,
+        mut invisible,
+    ): (
+        Query<&GlobalTransform, With<FlyCamera>>,
         Option<Res<I82RenderConfig>>,
         Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
         ResMut<Assets<Mesh>>,
@@ -8141,6 +8172,7 @@ pub fn sync_sim_visuals_system(
                         max_age: 10.0,
                         floor_y,
                         emit_fire_smoke: true,
+                        smoke_only: false,
                         travel_accum: 1.5,
                     });
                 }
@@ -8272,7 +8304,13 @@ pub fn sync_sim_visuals_system(
             && !match_end_view_active(sim)
             && !sim_res.seen_from_outside()
             && matches!(sim_res.cam_mode, CameraMode::Interior | CameraMode::Hood);
-        if sim.player_control == ControlMode::OnFoot && !fp_ped {
+        // With the back to a wall the camera comes to rest inside the body.
+        let inside = cam_q
+            .iter()
+            .any(|eye| too_close_to_see(eye.translation(), sim.pedestrian.position));
+        if sim.player_control == ControlMode::OnFoot && !fp_ped && inside {
+            pvis.set_if_neq(Visibility::Hidden);
+        } else if sim.player_control == ControlMode::OnFoot && !fp_ped {
             pvis.set_if_neq(Visibility::Inherited);
             let (ppos, pyaw) = sim_res.interpolated_pedestrian_pose();
             ptf.translation = ppos;
@@ -10221,6 +10259,7 @@ pub fn sync_bunker_visuals_system(
                             max_age: 10.0,
                             floor_y,
                             emit_fire_smoke: true,
+                            smoke_only: false,
                             travel_accum: 1.5,
                         });
                     }
@@ -10251,6 +10290,8 @@ pub fn resolve_mission_actor_animation_clip(
 pub fn sync_mission_actors_system(
     time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
+    mut commands: Commands,
+    placed: Query<(Entity, &MissionActorVisual)>,
     vehicles_q: Query<(Entity, &SimVehicleVisual)>,
     mut anim_q: Query<
         (&SbxAnimatedNode, &mut Transform),
@@ -10268,6 +10309,12 @@ pub fn sync_mission_actors_system(
     let Some(rt) = sim_res.session.mission_runtime.as_ref() else {
         return;
     };
+    // The level file's figure stands still for ever: a person the script moves has its own rig.
+    for (figure, actor) in &placed {
+        if rt.is_person(&actor.name) {
+            commands.entity(figure).despawn();
+        }
+    }
     if rt.presentation.animations.is_empty() {
         return;
     }
@@ -10829,21 +10876,29 @@ pub fn step_flying_debris_system(
             } else {
                 debris.velocity = Vec3::ZERO;
                 debris.angular_velocity = Vec3::ZERO;
-                if debris.emit_fire_smoke {
-                    crate::puffs::soot(&mut commands, tf.translation, Vec3::Y * 2.0);
-                }
                 debris.emit_fire_smoke = false;
             }
         }
         if debris.emit_fire_smoke {
             // Retail DLL 0x1006c934 / 0x10185ea0 (R8): emit one pfx_oilfire.tga puff per 1.5 m
             // of accumulated chunk travel (2.0 +- 0.5 s life, 1.2 -> 2.4 m, vy = 2, ay = 0).
-            debris.travel_accum += (tf.translation - prev_pos).length();
+            // 0x10186254: nothing for less than a centimetre, and each puff sits on the path.
+            let moved = (tf.translation - prev_pos).length();
+            if moved >= 0.01 {
+                debris.travel_accum += moved;
+            }
             let mut emitted = 0u32;
-            while debris.travel_accum >= 1.5 && emitted < 3 {
+            while moved >= 0.01 && debris.travel_accum >= 1.5 && emitted < 3 {
                 debris.travel_accum -= 1.5;
                 emitted += 1;
-                crate::puffs::fire(&mut commands, tf.translation, Vec3::Y * 2.0);
+                let back = (debris.travel_accum / moved).min(1.0);
+                let at = tf.translation.lerp(prev_pos, back);
+                let puff = if debris.smoke_only {
+                    crate::puffs::soot
+                } else {
+                    crate::puffs::fire
+                };
+                puff(&mut commands, at, Vec3::Y * 2.0);
             }
         }
     }
@@ -18463,7 +18518,7 @@ mod tests {
             "chase camera must pull strictly in front of the obstructing wall at z=96.6, got {clamped:?}"
         );
 
-        // A wall the car scrapes along leaves the camera where it was.
+        // A wall the car scrapes along pushes the camera no further than its own width.
         world.box_colliders[0] = SolidBoxCollider {
             center: Vec3::new(101.0, 3.0, 100.0),
             half_extents: Vec3::new(0.7, 3.0, 40.0),
@@ -18472,7 +18527,10 @@ mod tests {
             bounding_radius_xz: 40.1,
         };
         let beside = clamp_camera_against_world(&world, pivot, desired);
-        assert!(beside.distance(desired) < 0.01, "pulled in to {beside:?}");
+        assert!(
+            beside.distance(desired) < 0.35 && beside.z == desired.z,
+            "pulled in to {beside:?}"
+        );
 
         // If local game data is available, verify a02's spawn camera clears the awning behind spawn.
         let game_dir =
