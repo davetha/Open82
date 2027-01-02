@@ -725,6 +725,26 @@ fn split_tabular_tail(s: &str) -> Vec<&str> {
     out
 }
 
+fn tabular_stops(columns: usize) -> &'static [f32] {
+    match columns {
+        5 => &[492.0, 578.0, 652.0, 724.0, 804.0],
+        4 => &[512.0, 608.0, 706.0, 804.0],
+        3 => &[544.0, 678.0, 804.0],
+        _ => &[520.0, 616.0, 712.0, 804.0],
+    }
+}
+
+/// Where the lone "(5)" of a score sheet ends: as many blanks follow it as the sheet has columns,
+/// and only Capture the Trout, the one where it ends at 57, has it under the second.
+fn limit_line_stop(line: &str) -> Option<f32> {
+    let shown = line.trim_end();
+    if !shown.trim_start().starts_with('(') || !shown.ends_with(')') {
+        return None;
+    }
+    let column = usize::from(shown.len() == 57);
+    tabular_stops(line.len() - shown.len()).get(column).copied()
+}
+
 /// Rasterizes a scoreboard table row using retail proportional `font.met` glyphs snapped to
 /// fixed pixel column stops so headers and numeric stats align vertically across every mode.
 pub fn rasterize_retail_font_tabular_line(
@@ -739,12 +759,13 @@ pub fn rasterize_retail_font_tabular_line(
     if clean.len() < 44 {
         return rasterize_retail_font_line(&clean, metrics, atlas_rgba);
     }
+    let limit = limit_line_stop(text);
     let indented = clean.starts_with("  ");
     let col0 = clean[..18].trim();
     let col1 = clean[18..43].trim();
     // A driver can be without a car name; the numbers still belong in their columns.
     let tail_cols = split_tabular_tail(&clean[43..]);
-    if (col0.is_empty() && col1.is_empty()) || tail_cols.is_empty() {
+    if (limit.is_none() && col0.is_empty() && col1.is_empty()) || tail_cols.is_empty() {
         return rasterize_retail_font_line(&clean, metrics, atlas_rgba);
     }
 
@@ -756,12 +777,9 @@ pub fn rasterize_retail_font_tabular_line(
     blit_retail_font_run(col0, x0, out_w, out_h, &mut buf, metrics, atlas_rgba);
     blit_retail_font_run(col1, 186.0, out_w, out_h, &mut buf, metrics, atlas_rgba);
 
-    let stops: &[f32] = match tail_cols.len() {
-        5 => &[492.0, 578.0, 652.0, 724.0, 804.0],
-        4 => &[512.0, 608.0, 706.0, 804.0],
-        3 => &[544.0, 678.0, 804.0],
-        _ => &[520.0, 616.0, 712.0, 804.0],
-    };
+    let stops = limit
+        .as_ref()
+        .map_or_else(|| tabular_stops(tail_cols.len()), std::slice::from_ref);
     let mut min_x = 420.0_f32;
     for (idx, tok) in tail_cols.iter().enumerate() {
         let w = measure_retail_font_run(tok, metrics);
@@ -4013,7 +4031,9 @@ fn format_scoreboard_with_helpers(
     out.push_str(header);
     out.push('\n');
     if !limit.is_empty() {
-        out.push_str(&format!("{limit:>limit_end$}"));
+        // See `limit_line_stop`.
+        let columns = split_tabular_tail(&header[43..]).len();
+        out.push_str(&format!("{limit:>limit_end$}{:columns$}", ""));
     }
     out.push('\n');
 
@@ -4142,7 +4162,7 @@ fn format_scoreboard_with_helpers(
 }
 
 // 0x1014f9c0: hours appear after the first one.
-fn time_in_game(secs: f32) -> String {
+pub fn time_in_game(secs: f32) -> String {
     let secs = secs.max(0.) as u32;
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
     if h > 0 {
@@ -6880,7 +6900,8 @@ mod tests {
         let sheet = format_scoreboard(&snap, "MP");
         let lines: Vec<&str> = sheet.lines().collect();
         assert_eq!(lines[3].trim(), "(5)", "{sheet}");
-        assert_eq!(lines[2].find("Kills").unwrap() + 5, lines[3].len());
+        let shown = lines[3].trim_end().len();
+        assert_eq!(lines[2].find("Kills").unwrap() + 5, shown);
         assert!(sheet.contains("Disconnected"), "{sheet}");
         snap.score_limit = 0;
         snap.scores[0].disconnected = false;
@@ -7414,6 +7435,16 @@ mod tests {
             split_tabular_tail("   12        3      1      4    18"),
             vec!["12", "3", "1", "4", "18"]
         );
+    }
+
+    #[test]
+    fn the_limit_stands_under_its_column() {
+        let line = |end: usize, columns: usize| format!("{:>end$}{:columns$}", "(5)", "");
+        // Trout: catches. Kill Fest: kills. Race: laps.
+        assert_eq!(limit_line_stop(&line(57, 5)), Some(578.0));
+        assert_eq!(limit_line_stop(&line(48, 4)), Some(512.0));
+        assert_eq!(limit_line_stop(&line(48, 3)), Some(544.0));
+        assert_eq!(limit_line_stop("Player            Vehicle"), None);
     }
 
     #[test]

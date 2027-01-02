@@ -587,6 +587,8 @@ pub struct SimSession {
     damage_lamps: lamps::DamageLamps,
     pub sim_time: f32,
     special_time_residual: f64,
+    /// The running scene caught the player's car in a jump: it lands with this much gas.
+    scene_jump: Option<f32>,
     pub local_peer_id: Option<u32>,
     pub mp_ai_bots: u8,
     pub mp_ai_difficulty: u8,
@@ -1437,6 +1439,7 @@ impl SimSession {
             mission_runtime,
             cheat_god_mode: false,
             cheat_syrup: false,
+            scene_jump: None,
             profanity_vo: false,
             bail_out_dive: false,
             pending_cheats: Default::default(),
@@ -4582,10 +4585,17 @@ impl SimSession {
             .mission_runtime
             .as_ref()
             .is_some_and(MissionRuntime::scene_playing);
+        // 0x1005f722 holds no brake either. In t12 the camera comes on over the gorge, and the
+        // mission only goes on once the car has driven up to the police.
+        self.scene_jump = self.scene_jump.filter(|_| scene).or_else(|| {
+            let car = &self.vehicles[self.player_vehicle_index().filter(|_| scene)?];
+            (!car.grounded && car.speed_mps > 10.0).then_some(cmd.vehicle.throttle)
+        });
         let cmd = if scene {
             watching = PlayerCommand {
                 vehicle: VehicleInput {
-                    handbrake: true,
+                    handbrake: self.scene_jump.is_none(),
+                    throttle: self.scene_jump.unwrap_or(0.0),
                     ..Default::default()
                 },
                 skip_scene: cmd.skip_scene,

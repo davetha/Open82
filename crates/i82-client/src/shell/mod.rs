@@ -4951,7 +4951,11 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
                 ),
                 GameMode::KillFest => (
                     // The score is this same number.
-                    vec![("NET", format!("{net_kills:+}"))],
+                    vec![
+                        ("NET", format!("{net_kills:+}")),
+                        // 0x10044c5b: since the player joined.
+                        ("TIME", i82_ui::time_in_game(s.time_in_game)),
+                    ],
                     s.score,
                     s.kills as i32,
                 ),

@@ -302,6 +302,24 @@ fn water_surface_mesh(strips: &[[f32; 4]]) -> Mesh {
     .with_inserted_indices(bevy::mesh::Indices::U32(indices))
 }
 
+/// Every flat model the levels use: road crossings (`ra22xa22.stf`, `ra22_d22.stf`), railway
+/// crossings (`rtr_aa22.stf`) and the concrete pads of Area 49.
+fn lies_on_the_ground(file: &str) -> bool {
+    let b = file.as_bytes();
+    let road = |p: &[u8]| {
+        p[0] == b'r' && p[1].is_ascii_lowercase() && p[2..4].iter().all(u8::is_ascii_digit)
+    };
+    let crossing = b.len() == 12
+        && road(b)
+        && (b[4].is_ascii_lowercase() || b[4] == b'_')
+        && b[5].is_ascii_lowercase()
+        && b[6..8].iter().all(u8::is_ascii_digit);
+    crossing
+        || file.starts_with("rtr_")
+        || file.starts_with("a_49hlp1")
+        || file.starts_with("a_49tmc1")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_arena(
     commands: &mut Commands,
@@ -509,7 +527,12 @@ pub fn spawn_arena(
 
     for (placement_idx, placement) in msa.objects.iter().enumerate() {
         let file_low = placement.file.trim().to_ascii_lowercase();
-        let tf = placement_to_transform(placement);
+        let mut tf = placement_to_transform(placement);
+        // These lie exactly at ground height and would flicker in and out of it. A little above the
+        // roads, which are lifted too.
+        if lies_on_the_ground(&file_low) {
+            tf.translation.y += 0.05;
+        }
 
         if file_low.contains("spawn") {
             summary.spawn_points += 1;
