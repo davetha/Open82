@@ -173,6 +173,7 @@ pub enum PickedFor {
     SaveVdf { filename: String, text: String },
     LoadVdf,
     Paint,
+    SavePaint(Vec<u8>),
     GameFolder,
     CustomMap,
 }
@@ -280,8 +281,10 @@ pub enum ShellAction {
     ChassisSelectVehicle(String),
     RepaintSelect(String),
     RepaintImport,
+    RepaintExport,
     LostToggleMaster,
     LostToggleThoughts,
+    LostToggleCredit,
     LostLaunchVehicle(&'static str),
     LostLaunchOrphanVault,
     LostPlayAudioClip(String),
@@ -4639,7 +4642,11 @@ fn render_garage_screen(
     let rows = match shell.trip_balance(catalog) {
         // The cash box of the original (shell 0x1001377a).
         Some(left) => {
-            let had = i64::from(shell.trip_cash);
+            let had = if shell.credit_line {
+                left
+            } else {
+                i64::from(shell.trip_cash)
+            };
             [
                 ("PREVIOUS BALANCE:", dollars(had)),
                 ("COST OF CHANGES:", dollars(had - left)),
@@ -5044,6 +5051,7 @@ fn render_repaint_screen(
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
                 flex_wrap: FlexWrap::Wrap,
                 ..default()
             },
@@ -5067,10 +5075,27 @@ fn render_repaint_screen(
             ],
         ))
         .id();
+    let keys = commands
+        .spawn((
+            ChildOf(bar),
+            Node {
+                column_gap: Val::Px(8.0),
+                ..default()
+            },
+        ))
+        .id();
     spawn_small_btn(
         commands,
-        bar,
-        "IMPORT PAINT JOB",
+        keys,
+        "SAVE .TGA",
+        ShellAction::RepaintExport,
+        C_PHOSPHOR,
+        chrome,
+    );
+    spawn_small_btn(
+        commands,
+        keys,
+        "IMPORT PAINT",
         ShellAction::RepaintImport,
         C_MINT,
         chrome,
@@ -5188,7 +5213,42 @@ fn render_repaint_screen(
             TextColor(if is_active { C_RETAIL_GREEN } else { C_AMBER }),
         ));
     }
+    // The original's four steps, in the words of this paint shop.
+    let help = commands
+        .spawn((
+            ChildOf(parent),
+            BackgroundColor(Color::srgba(0.045, 0.085, 0.13, 0.94)),
+            BorderColor::all(C_CRT_BORDER),
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(5.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+        ))
+        .id();
+    for (i, line) in PAINT_HELP.into_iter().enumerate() {
+        commands.spawn((
+            ChildOf(help),
+            Text::new(line),
+            TextFont {
+                font_size: FontSize::Px(if i == 0 { 12.0 } else { 11.0 }),
+                ..default()
+            },
+            TextColor(if i == 0 { C_AMBER } else { C_PHOSPHOR }),
+        ));
+    }
 }
+
+const PAINT_HELP: [&str; 5] = [
+    "HOW TO MAKE YOUR OWN PAINT JOB",
+    "1. Pick the paint to start from and press SAVE .TGA.",
+    "2. Change the picture in any paint program: a team logo, other colors, whatever you like. Keep it 256 by 256 pixels. White parts of its alpha channel shine, dark parts do not.",
+    "3. Save it as a .tga or .bmp file.",
+    "4. Press IMPORT PAINT and choose your file. In multiplayer the other players see it too.",
+];
 
 fn render_lost_features_screen(
     commands: &mut Commands,
@@ -5211,6 +5271,14 @@ fn render_lost_features_screen(
         "Bot Thoughts (the developers' bot states, shown next to each name)",
         on_off(shell.bot_thoughts),
         ShellAction::LostToggleThoughts,
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        parent,
+        "Credit Line (the developers' secret: endless trip money, every part for sale)",
+        on_off(shell.credit_line),
+        ShellAction::LostToggleCredit,
         chrome,
     );
     if !catalog.garage.lost_texts.is_empty() {

@@ -36,6 +36,9 @@ fn place(level: &str) -> Option<usize> {
         .position(|m| m.0.eq_ignore_ascii_case(code))
 }
 
+/// The balance the original shows while `zz_creditline.cfg` is there (shell 0x1000b4fb).
+pub const CREDIT_LINE: i64 = 0x5015_02f9;
+
 impl ShellState {
     /// The car for this mission. The first one names its own (`usercar.vdf`).
     pub fn trip_launch_car(&self, level: &str) -> Option<&TripCar> {
@@ -198,7 +201,9 @@ impl ShellState {
     pub fn close_trip_garage(&mut self, catalog: &ShellCatalogRes, buy: bool) {
         let cash = self.trip_balance(catalog);
         if buy && let Some(cash) = cash {
-            self.trip_cash = cash.max(0) as u32;
+            if !self.credit_line {
+                self.trip_cash = cash.max(0) as u32;
+            }
             let (vdf, text) = self.current_loadout(catalog);
             self.trip_car = Some(TripCar { vdf, text });
         }
@@ -234,6 +239,9 @@ impl ShellState {
     /// Cash left once this car is paid for: removed parts are refunded in full (shell 0x1001ef10).
     pub fn trip_balance(&self, catalog: &ShellCatalogRes) -> Option<i64> {
         let trip = self.trip_garage.as_ref()?;
+        if self.credit_line {
+            return Some(CREDIT_LINE);
+        }
         Some(
             i64::from(self.trip_cash) + i64::from(trip.worth)
                 - i64::from(self.garage_cost(catalog)),
@@ -243,6 +251,7 @@ impl ShellState {
     /// The trip garage lists a part once its mission is reached (shell 0x1001224d).
     pub fn part_on_sale(&self, part: &WeaponCatalogEntry) -> bool {
         self.trip_garage.is_none()
+            || self.credit_line
             || part.mission_available as usize <= place(&self.trip_place()).unwrap_or(0) + 1
     }
 
@@ -325,6 +334,19 @@ mod tests {
                 x: 0,
                 y: 0,
             });
+    }
+
+    #[test]
+    fn wave303_a_credit_line_pays_for_everything_and_keeps_the_cash() {
+        let (mut shell, catalog) = shell_with(700, "t04");
+        shell.credit_line = true;
+        shell.open_trip_garage(&catalog);
+        let before = shell.garage.clone();
+        mount(&mut shell, &catalog, 0);
+        mount(&mut shell, &catalog, 0);
+        assert_eq!(shell.trip_refusal(&before, &catalog), None);
+        shell.close_trip_garage(&catalog, true);
+        assert_eq!(shell.trip_cash, 700);
     }
 
     #[test]

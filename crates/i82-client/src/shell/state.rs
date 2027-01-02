@@ -780,6 +780,8 @@ pub struct ShellState {
     pub subtitles_enabled: bool,
     /// Lost Feature: shows each bot's plan next to its name.
     pub bot_thoughts: bool,
+    /// Lost Feature: the developers' endless trip money.
+    pub credit_line: bool,
     pub poetry_idx: usize,
     pub bail_out_dive: bool,
     pub particle_detail: f32,
@@ -926,6 +928,7 @@ impl ShellState {
             profanity_vo: false,
             subtitles_enabled: true,
             bot_thoughts: false,
+            credit_line: false,
             poetry_idx: 0,
             bail_out_dive: false,
             particle_detail: 1.0,
@@ -1381,6 +1384,8 @@ pub struct ShellPersistedSettings {
     pub subtitles_enabled: bool,
     /// Lost Feature: shows each bot's plan next to its name.
     pub bot_thoughts: bool,
+    /// Lost Feature: the developers' endless trip money.
+    pub credit_line: bool,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub pad_map: Vec<u8>,
     #[serde(deserialize_with = "deserialize_or_default")]
@@ -1442,6 +1447,7 @@ impl Default for ShellPersistedSettings {
             profanity_vo: false,
             subtitles_enabled: true,
             bot_thoughts: false,
+            credit_line: false,
             pad_map: Vec::new(),
             bail_out_dive: false,
             particle_detail: 1.0,

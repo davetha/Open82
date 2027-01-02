@@ -266,6 +266,10 @@ fn setup_shell_system(
         )
     });
 
+    // The original looked for this file to hand out endless trip money (shell 0x1001bdc0).
+    if let Some(dir) = &state.game_dir {
+        state.credit_line = dir.join("zz_creditline.cfg").exists();
+    }
     let mut has_explicit_variant = false;
     if let Some(saved) = ShellPersistedSettings::load(state.game_dir.as_ref()) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -294,6 +298,7 @@ fn setup_shell_system(
         state.profanity_vo = saved.profanity_vo;
         state.subtitles_enabled = saved.subtitles_enabled;
         state.bot_thoughts = saved.bot_thoughts;
+        state.credit_line |= saved.credit_line;
         state.pad_map = PadMap::from_saved(&saved.pad_map);
         state.bail_out_dive = saved.bail_out_dive;
         state.particle_detail = saved.particle_detail.clamp(0.25, 1.0);
@@ -472,6 +477,7 @@ fn persist_shell_settings(
         profanity_vo: shell.profanity_vo,
         subtitles_enabled: shell.subtitles_enabled,
         bot_thoughts: shell.bot_thoughts,
+        credit_line: shell.credit_line,
         pad_map: shell.pad_map.buttons().to_vec(),
         bail_out_dive: shell.bail_out_dive,
         particle_detail: shell.particle_detail,
@@ -2715,6 +2721,45 @@ fn shell_button_system(
                 shell.status_message = Some(format!("Applied paint: {paint}"));
                 shell.dirty = true;
             }
+            ShellAction::RepaintExport => {
+                let car = shell.current_vehicle(&catalog);
+                let paint = shell.garage.paint.clone().or(car.paints.first().cloned());
+                let found = paint.and_then(|p| Some((vfs.provider.read_bytes(&p).ok()?, p)));
+                if let Some((bytes, paint)) = found {
+                    let stem = paint.rsplit_once('.').map_or(paint.as_str(), |(s, _)| s);
+                    let filename = format!("{stem}_mine.tga");
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let dialog = rfd::FileDialog::new()
+                            .set_title("Save Paint Job (.tga)")
+                            .set_file_name(&filename)
+                            .add_filter("Picture", &["tga"]);
+                        pending_actions
+                            .ask(PickedFor::SavePaint(bytes), move || dialog.save_file());
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let payload = serde_json::json!({
+                            "action": "download_paint",
+                            "filename": filename,
+                            "content": bytes.iter().map(|&b| char::from(b)).collect::<String>(),
+                        });
+                        crate::wasm_request_host_action(&payload.to_string());
+                        shell.status_message = Some(format!("Exported {filename}"));
+                    }
+                } else {
+                    shell.status_message = Some("This paint could not be read.".to_string());
+                }
+                shell.dirty = true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ShellAction::FilePicked(PickedFor::SavePaint(bytes), path) => {
+                shell.status_message = Some(match std::fs::write(&path, bytes) {
+                    Ok(()) => format!("Saved the paint to {}", path.display()),
+                    Err(e) => format!("Saving the paint failed: {e}"),
+                });
+                shell.dirty = true;
+            }
             ShellAction::RepaintImport => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -2738,6 +2783,10 @@ fn shell_button_system(
                         shell.dirty = true;
                     }
                 }
+            }
+            ShellAction::LostToggleCredit => {
+                shell.credit_line = !shell.credit_line;
+                shell.dirty = true;
             }
             ShellAction::LostToggleThoughts => {
                 shell.bot_thoughts = !shell.bot_thoughts;
