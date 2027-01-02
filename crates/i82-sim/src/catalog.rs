@@ -124,7 +124,7 @@ pub struct GarageCatalog {
     pub credits_lines: Vec<String>,
     #[serde(default)]
     pub lost_audio_clips: Vec<String>,
-    /// Objectives in the mission files that no script ever shows.
+    /// Objectives and menu texts in the files that the game never shows.
     #[serde(default)]
     pub lost_texts: Vec<String>,
     #[serde(default)]
@@ -921,7 +921,7 @@ pub fn build_garage_catalog(vfs: &dyn VfsProvider, game_dir: Option<&Path>) -> G
         poetry_clips: scan_poetry_clips(game_dir, vfs),
         credits_lines: scan_credits_lines(game_dir, vfs),
         lost_audio_clips: scan_unreferenced_audio_clips(vfs),
-        lost_texts: unused_objectives(vfs),
+        lost_texts: lost_texts(vfs),
     }
 }
 
@@ -954,6 +954,50 @@ pub fn unused_objectives(vfs: &dyn VfsProvider) -> Vec<String> {
         Some(format!("{}: {}", level.to_uppercase(), lines.join(" / ")))
     };
     UNUSED_OBJECTIVES.into_iter().filter_map(text).collect()
+}
+
+/// Everything written for the game and never shown.
+pub fn lost_texts(vfs: &dyn VfsProvider) -> Vec<String> {
+    let mut out = unused_objectives(vfs);
+    out.extend(unused_menu_texts(vfs));
+    out
+}
+
+/// Texts of `strings.ldl` that no menu shows: a title page of 1981, two Brawl maps, and what a
+/// programmer typed where the parts of a car were to be explained.
+fn unused_menu_texts(vfs: &dyn VfsProvider) -> Vec<String> {
+    let Ok(bytes) = vfs.read_bytes("strings.ldl") else {
+        return Vec::new();
+    };
+    let all = i82_formats::ascii::decode_i82_text(&bytes);
+    let quoted = |s: &str| s.split('"').nth(1).map(|t| t.trim().to_string());
+    let after = |block: &str, key: &str| {
+        let at = all.find(block)?;
+        quoted(&all[at + all[at..].find(key)?..])
+    };
+    let title: Vec<_> = ["title1", "title2", "title3"]
+        .iter()
+        .filter_map(|key| after("splash {", key))
+        .collect();
+    let maps: Vec<_> = ["brawllocale7", "brawllocale8"]
+        .iter()
+        .filter_map(|key| after("brawllocale7", key))
+        .collect();
+    let mut rant: Vec<_> = all
+        .lines()
+        .filter(|l| l.contains("discriptiontext") && !l.contains("discription text"))
+        .filter_map(quoted)
+        .collect();
+    rant.dedup();
+    [
+        ("Title page", title, " / "),
+        ("Brawl maps", maps, ", "),
+        ("Help in the garage", rant, " "),
+    ]
+    .into_iter()
+    .filter(|(_, lines, _)| !lines.is_empty())
+    .map(|(what, lines, gap)| format!("{what}: {}", lines.join(gap)))
+    .collect()
 }
 
 /// The Lost Vault's audio list, with the sounds nobody ever heard first.

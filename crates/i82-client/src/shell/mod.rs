@@ -5,6 +5,7 @@ pub mod net;
 pub mod own_cars;
 pub mod paint;
 pub mod save;
+pub mod saved_games;
 pub mod standings;
 pub mod state;
 pub mod trip;
@@ -355,6 +356,7 @@ fn restore_player(state: &mut ShellState, saved: ShellPersistedSettings) -> bool
     state.garage.paint = saved.paint;
     state.saved_custom_vdf = saved.custom_vdf;
     state.own_cars = saved.own_cars;
+    state.saved_games = saved.saved_games;
     state.standings = saved.standings;
     let Some(vdf) = saved.vehicle_vdf.filter(|v| !v.is_empty()) else {
         return false;
@@ -507,6 +509,7 @@ fn persist_shell_settings(
             shell.saved_custom_vdf.clone()
         },
         own_cars: shell.own_cars.clone(),
+        saved_games: shell.saved_games.clone(),
         standings: shell.standings.clone(),
     };
     settings.save(shell.game_dir.as_ref())
@@ -671,6 +674,7 @@ fn shell_input_system(
                         ],
                         ShellScreen::Options => &[TextFieldId::CheatCode],
                         ShellScreen::Garage => &[TextFieldId::CarName],
+                        ShellScreen::InstantAction => &[TextFieldId::GameName],
                         _ => &[],
                     };
                     if let Some(cur) = shell.focused_field
@@ -2201,6 +2205,31 @@ fn shell_button_system(
                     Ok(name) => format!("Kept as {name}."),
                     Err(why) => why,
                 });
+                shell.dirty = true;
+            }
+            ShellAction::IaSaveGame => {
+                let said = shell.save_game_setup(&catalog);
+                shell.status_message = Some(said);
+                shell.focused_field = None;
+                shell.dirty = true;
+            }
+            ShellAction::IaLoadGame(i) => {
+                if let Some(said) = shell.load_game_setup(i, &catalog) {
+                    shell.status_message = Some(said);
+                }
+                shell.dirty = true;
+            }
+            ShellAction::IaDeleteGame(i) => {
+                let key = Some(1000 + i);
+                if let Some(name) = shell.saved_games.get(i).map(|g| g.name.clone()) {
+                    shell.status_message = Some(if delete_ok == key {
+                        shell.saved_games.remove(i);
+                        format!("{name} deleted.")
+                    } else {
+                        shell.delete_confirm = key;
+                        format!("Press again to delete {name}.")
+                    });
+                }
                 shell.dirty = true;
             }
             ShellAction::GarageDeleteOwn => {

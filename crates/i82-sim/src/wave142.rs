@@ -606,10 +606,21 @@ fn wave287_objectives_nobody_was_given() {
     if !dir.is_dir() {
         return;
     }
-    let texts = crate::catalog::unused_objectives(&i82_vfs::LocalDirProvider::open(&dir).unwrap());
+    let disc = i82_vfs::LocalDirProvider::open(&dir).unwrap();
+    let texts = crate::catalog::unused_objectives(&disc);
     let levels: Vec<&str> = texts.iter().map(|t| &t[..5]).collect();
     assert_eq!(levels, ["T01: ", "T01: ", "T06: ", "T16: "]);
     assert!(texts.iter().all(|t| t.len() > 20));
+    let all = crate::catalog::lost_texts(&disc);
+    for (line, start, end) in [
+        (4, "Title page: V-NET", "INC."),
+        (5, "Brawl maps: Cloverleaf, ", "Snowy Run"),
+        (6, "Help in the garage: I hate rainbows!", "rainbows!"),
+    ] {
+        let text = &all[line];
+        assert!(text.starts_with(start) && text.ends_with(end), "{text}");
+    }
+    assert_eq!(all.len(), 7);
 }
 
 /// The player stands on the bridge with the potato, and two drivers who ran from it used to go over the edge.

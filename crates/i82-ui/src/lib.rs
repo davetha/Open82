@@ -77,6 +77,8 @@ pub struct HudArtwork {
     /// Retail DLL 0x1014801d / 0x10149b4d: HUD scoreboard & [M] wireframe map translucent frame (`textbg.tga` / `textbg2.tga`).
     pub text_bg: Option<Handle<Image>>,
     pub text_bg2: Option<Handle<Image>>,
+    /// `x_mirror.tga`, a mirror frame on the disc that the original never draws.
+    pub mirror_frame: Option<Handle<Image>>,
     /// Retail DLL 0x10275788: 7 yellow shield icons from left columns of `shldicon.bmp` (32x32 inset 1px).
     pub shield_icons: HashMap<u8, Handle<Image>>,
     /// Retail DLL 0x1008ca6a (R6): `lffwhite.tga` soft halo texture for the 7 screen-space lens-flare ghosts.
@@ -462,6 +464,7 @@ impl HudArtwork {
             obj_check_off: load_ui_image("chckmoff.tga", vfs, images, false),
             text_bg: load_ui_image("textbg.tga", vfs, images, false),
             text_bg2: load_ui_image("textbg2.tga", vfs, images, false),
+            mirror_frame: load_ui_image("x_mirror.tga", vfs, images, false),
             shield_icons,
             lens_flare_ghost: load_lens_flare_ghost_image(vfs, images),
         }
@@ -1609,6 +1612,7 @@ enum HudImageRole {
     SpecialIconLit(usize),
     ObjectiveCheck,
     MapFrameBg,
+    MirrorFrame,
     ScoreboardBg,
 }
 
@@ -2118,18 +2122,17 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
     commands.spawn((
         ChildOf(root),
         MirrorHud::Bezel,
+        HudImageRole::MirrorFrame,
         BackgroundColor(Color::srgb(0.045, 0.05, 0.055)),
-        BorderColor {
-            top: Color::srgb(0.69, 0.69, 0.62),
-            left: Color::srgb(0.44, 0.45, 0.42),
-            bottom: Color::srgb(0.12, 0.13, 0.14),
-            right: Color::srgb(0.24, 0.25, 0.24),
-        },
+        // The frame is 4 of its 64 pixels wide.
+        ImageNode::default().with_mode(NodeImageMode::Sliced(TextureSlicer {
+            border: BorderRect::all(4.0),
+            max_corner_scale: 1.5,
+            ..default()
+        })),
         Node {
             position_type: PositionType::Absolute,
             display: Display::None,
-            border: UiRect::all(Val::Px(2.0)),
-            border_radius: BorderRadius::px(6.0, 6.0, 8.0, 8.0),
             ..default()
         },
     ));
@@ -5515,6 +5518,11 @@ fn update_driving_hud_images_and_radar(
                     set_display(&mut node, Display::Flex);
                 } else {
                     set_display(&mut node, Display::None);
+                }
+            }
+            HudImageRole::MirrorFrame => {
+                if let Some(h) = &art.mirror_frame {
+                    set_image_handle(&mut img_node, h);
                 }
             }
             HudImageRole::MapFrameBg => {

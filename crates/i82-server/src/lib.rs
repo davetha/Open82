@@ -264,7 +264,7 @@ async fn get_garage_catalog(State(state): State<AppState>) -> Response {
         poetry_clips: state.poetry_clips.as_ref().clone(),
         credits_lines: scan_credits_lines(Some(&state.game_dir), state.vfs.as_ref()),
         lost_audio_clips: scan_unreferenced_audio_clips(state.vfs.as_ref()),
-        lost_texts: i82_sim::catalog::unused_objectives(state.vfs.as_ref()),
+        lost_texts: i82_sim::catalog::lost_texts(state.vfs.as_ref()),
         mission_only_vehicles: state.mission_only_vehicles.as_ref().clone(),
     };
     json_response(&catalog, None)

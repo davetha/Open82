@@ -277,6 +277,7 @@ pub enum TextFieldId {
     ChatInput,
     CheatCode,
     CarName,
+    GameName,
 }
 
 /// The host types these in the original: $4,000-$80,000, 1-999 minutes and up to 300 seconds
@@ -772,6 +773,9 @@ pub struct ShellState {
     /// The player's own build from the settings, until the car list has loaded.
     pub saved_custom_vdf: Option<String>,
     pub own_cars: Vec<super::own_cars::OwnCar>,
+    pub saved_games: Vec<super::saved_games::SavedGame>,
+    /// The name typed for the next one.
+    pub saved_game_name: String,
     pub standings: Vec<super::standings::Standing>,
     pub completed_missions: Vec<String>,
     pub last_trip_mission: Option<String>,
@@ -934,6 +938,8 @@ impl ShellState {
             garage: GarageEditorState::default(),
             garage_snapshot: None,
             saved_custom_vdf: None,
+            saved_games: Vec::new(),
+            saved_game_name: String::new(),
             own_cars: Vec::new(),
             standings: Vec::new(),
             trip_confirm: None,
@@ -1160,6 +1166,7 @@ impl ShellState {
         match self.focused_field {
             Some(TextFieldId::PlayerName) => 32,
             Some(TextFieldId::CarName) => super::own_cars::MAX_NAME,
+            Some(TextFieldId::GameName) => super::saved_games::MAX_NAME,
             _ => 80,
         }
     }
@@ -1178,6 +1185,7 @@ impl ShellState {
             TextFieldId::ChatInput => Some(&mut self.chat_input),
             TextFieldId::CheatCode => Some(&mut self.cheat_input),
             TextFieldId::CarName => Some(&mut self.garage.variant_name),
+            TextFieldId::GameName => Some(&mut self.saved_game_name),
         }
     }
 }
@@ -1459,6 +1467,8 @@ pub struct ShellPersistedSettings {
     #[serde(deserialize_with = "deserialize_or_default")]
     pub own_cars: Vec<super::own_cars::OwnCar>,
     #[serde(deserialize_with = "deserialize_or_default")]
+    pub saved_games: Vec<super::saved_games::SavedGame>,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub standings: Vec<super::standings::Standing>,
 }
 
@@ -1505,6 +1515,7 @@ impl Default for ShellPersistedSettings {
             lobby: None,
             custom_vdf: None,
             own_cars: Vec::new(),
+            saved_games: Vec::new(),
             standings: Vec::new(),
         }
     }

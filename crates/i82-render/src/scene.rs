@@ -302,8 +302,8 @@ fn water_surface_mesh(strips: &[[f32; 4]]) -> Mesh {
     .with_inserted_indices(bevy::mesh::Indices::U32(indices))
 }
 
-/// Every flat model the levels use: road crossings (`ra22xa22.stf`, `ra22_d22.stf`), railway
-/// crossings (`rtr_aa22.stf`) and the concrete pads of Area 49.
+/// Every flat model the levels use: road crossings (`ra22xa22.stf`, `ra22_d22.stf`), ragged road
+/// ends (`rtr_aa22.stf`) and the concrete pads of Area 49.
 fn lies_on_the_ground(file: &str) -> bool {
     let b = file.as_bytes();
     let road = |p: &[u8]| {

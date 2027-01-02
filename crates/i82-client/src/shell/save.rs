@@ -91,6 +91,7 @@ pub fn merge(own: &mut ShellPersistedSettings, file: ShellPersistedSettings) {
     own.paint = file.paint;
     own.custom_vdf = file.custom_vdf;
     super::own_cars::merge(&mut own.own_cars, file.own_cars);
+    super::saved_games::merge(&mut own.saved_games, file.saved_games);
     own.keybindings_json = file.keybindings_json;
     own.completed_missions = file.completed_missions;
     own.last_trip_mission = file.last_trip_mission;

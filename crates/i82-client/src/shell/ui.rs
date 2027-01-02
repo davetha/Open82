@@ -266,6 +266,9 @@ pub enum ShellAction {
     GarageRestoreStock,
     GarageTogglePartInfo,
     GarageToggleCarInfo,
+    IaSaveGame,
+    IaLoadGame(usize),
+    IaDeleteGame(usize),
     GarageRevert,
     GarageSaveVdf,
     GarageLoadVdf,
@@ -2825,6 +2828,57 @@ fn render_instant_action_screen(
             chrome,
         );
     }
+    let save_row = spawn_ia_row(commands, presets_box);
+    spawn_text_field(
+        commands,
+        save_row,
+        "NAME",
+        &shell.saved_game_name,
+        TextFieldId::GameName,
+        shell.focused_field == Some(TextFieldId::GameName),
+    );
+    spawn_small_btn(
+        commands,
+        save_row,
+        "Save this setup",
+        ShellAction::IaSaveGame,
+        C_MINT,
+        chrome,
+    );
+    for (i, game) in shell.saved_games.iter().enumerate() {
+        let row = spawn_ia_row(commands, presets_box);
+        spawn_push_btn(
+            commands,
+            row,
+            &game.name,
+            &format!("{}  -  {}", level_title(&game.level), game.mode),
+            ShellAction::IaLoadGame(i),
+            chrome,
+        );
+        spawn_small_btn(
+            commands,
+            row,
+            "Del",
+            ShellAction::IaDeleteGame(i),
+            C_RED,
+            chrome,
+        );
+    }
+}
+
+fn spawn_ia_row(commands: &mut Commands, parent: Entity) -> Entity {
+    commands
+        .spawn((
+            ChildOf(parent),
+            Node {
+                width: Val::Percent(100.0),
+                flex_shrink: 0.0,
+                column_gap: Val::Px(5.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id()
 }
 
 /// Players see the mode's name, not its code ("ctt").
@@ -5427,8 +5481,19 @@ fn render_lost_features_screen(
         commands.spawn((
             ChildOf(parent),
             Text::new(format!(
-                "OBJECTIVES NOBODY WAS EVER GIVEN\n{}",
-                catalog.garage.lost_texts.join("\n")
+                "WORDS NOBODY WAS EVER SHOWN\n{}",
+                catalog
+                    .garage
+                    .lost_texts
+                    .iter()
+                    // Plain words only with the uncensored voices.
+                    .map(|t| if shell.profanity_vo {
+                        t.clone()
+                    } else {
+                        t.replace(" ass", " a**")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             )),
             TextFont {
                 font_size: FontSize::Px(10.5),
