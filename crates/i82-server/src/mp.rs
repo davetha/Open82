@@ -3102,7 +3102,12 @@ impl MpHub {
                                                 None => 0,
                                             };
                                             let next_tc = effective_team_count(&mode, next_team_count);
-                                            if r.arena != arena {
+                                            // Without a common start everybody loads the scene now.
+                                            let now = !sync_launch.unwrap_or(r.sync_launch);
+                                            if now {
+                                                r.fresh_scenery = Some(Instant::now() + OLD_NEWS);
+                                            }
+                                            if now || r.arena != arena {
                                                 r.broken_props.clear();
                                                 r.hurt_props.clear();
                                                 r.active_hazards.clear();

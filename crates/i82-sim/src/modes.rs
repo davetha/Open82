@@ -364,7 +364,9 @@ impl crate::SimSession {
         {
             return;
         }
-        let Some(car) = self.vehicles.iter().find(|v| v.id == victim) else {
+        let guns = self.mission_runtime.iter();
+        let guns = guns.flat_map(crate::mission::MissionRuntime::targetable_bunkers);
+        let Some(car) = self.vehicles.iter().chain(guns).find(|v| v.id == victim) else {
             return;
         };
         // 0x10042208..0x10042226 requires both actors before the
@@ -1379,6 +1381,20 @@ impl ModeRuntime {
                 trout.carrier_vehicle_id = Some(to);
                 trout.position = mount;
             }
+        }
+    }
+
+    /// What a driver's team has reached together, in games with teams.
+    pub fn team_total(&self, team: i32) -> Option<i32> {
+        if self.mode != GameMode::CaptureTheTrout && self.team_count < 2 {
+            return None;
+        }
+        let rows = self.scores.iter().filter(|r| r.team == team);
+        let points = rows.map(|r| r.points(self.mode));
+        if self.mode == GameMode::Race {
+            points.max()
+        } else {
+            points.reduce(i32::wrapping_add)
         }
     }
 

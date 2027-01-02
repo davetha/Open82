@@ -2664,7 +2664,12 @@ fn render_instant_action_screen(
         chrome,
     );
     if shell.ia_use_custom_roster {
-        for (idx, bot) in shell.ia_custom_roster.iter().enumerate() {
+        for (idx, bot) in shell
+            .ia_custom_roster
+            .iter()
+            .take(shell.ia_bots)
+            .enumerate()
+        {
             let row = commands
                 .spawn((
                     ChildOf(left),
@@ -8175,7 +8180,12 @@ fn render_match_result_screen(
             for row in rows.iter().take(8) {
                 // Equal scores share a place.
                 let rank = rows.iter().position(|r| r.ties_with(row)).unwrap_or(0);
-                let color = if rank == 0 { C_AMBER } else { C_PHOSPHOR };
+                // The winner's whole team, or else whoever shares the first place.
+                let beaten = |r: &super::state::ArenaResultRow| {
+                    r.against(row) == Some(std::cmp::Ordering::Greater)
+                };
+                let won = !rows.iter().any(beaten);
+                let color = if won { C_AMBER } else { C_PHOSPHOR };
                 cell((rank + 1).to_string(), color);
                 if narrow {
                     cell(format!("{}\n{}", row.player_name, row.vehicle_name), color);

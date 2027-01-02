@@ -67,11 +67,11 @@ pub fn record(table: &mut Vec<Standing>, rows: &[ArenaResultRow], me: &str) {
     for (a, row) in rows.iter().enumerate() {
         let mut gain = 0.0;
         for (b, other) in rows.iter().enumerate().filter(|(b, _)| *b != a) {
-            let score = |r: &ArenaResultRow| (r.sort_primary, r.sort_secondary);
-            let won = match score(row).cmp(&score(other)) {
-                std::cmp::Ordering::Greater => 1.0,
-                std::cmp::Ordering::Equal => 0.5,
-                std::cmp::Ordering::Less => 0.0,
+            let won = match row.against(other) {
+                Some(std::cmp::Ordering::Greater) => 1.0,
+                Some(std::cmp::Ordering::Equal) => 0.5,
+                Some(std::cmp::Ordering::Less) => 0.0,
+                None => continue,
             };
             let expected = 1.0 / (1.0 + 10f32.powf((before[b] - before[a]) / 400.0));
             gain += stake * (won - expected);
@@ -99,7 +99,22 @@ mod tests {
             stats: Vec::new(),
             sort_primary: score,
             sort_secondary: 0,
+            team: None,
         }
+    }
+
+    #[test]
+    fn wave352_a_team_wins_together() {
+        let of = |name, score, team, points| ArenaResultRow {
+            team: Some((team, points)),
+            ..row(name, score)
+        };
+        let rows = [of("Red", 4, 1, 4), of("A", 3, 2, 6), of("B", 3, 2, 6)];
+        let mut table = Vec::new();
+        record(&mut table, &rows, "Red");
+        let skill = |name: &str| table.iter().find(|s| s.name == name).unwrap().skill;
+        assert!(skill("Red") < START_SKILL && skill("A") > START_SKILL);
+        assert_eq!(skill("A"), skill("B"));
     }
 
     #[test]

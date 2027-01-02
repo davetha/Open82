@@ -2615,20 +2615,14 @@ impl SkidSample {
         wheel: usize,
         ground_at: impl Fn(Vec3) -> i82_sim::world::GroundContact,
     ) -> Option<Self> {
-        if !v.wheel_slides(wheel)
-            || !v.grounded
-            || v.destroyed
-            || v.in_water
-            || v.prev_wheel_comp[wheel] <= 0.0
-        {
+        let single = rides_on_one_track(v);
+        // One mark for both wheels of a motorcycle's axle.
+        if !v.grounded || v.destroyed || v.in_water || (single && wheel % 2 == 1) {
             return None;
         }
+        let wheel = (wheel..=wheel + usize::from(single)).find(|&i| marks_ground(v, i))?;
         let mut mount = v.spec.wheel_offsets[wheel];
-        if rides_on_one_track(v) {
-            // One mark for both wheels of an axle.
-            if wheel % 2 == 1 {
-                return None;
-            }
+        if single {
             mount.x = 0.0;
         }
         let probe = v.position + v.rotation * mount.with_y(v.wheel_travel[wheel]);
@@ -2643,6 +2637,10 @@ impl SkidSample {
             distance: 0.0,
         })
     }
+}
+
+pub(crate) fn marks_ground(v: &VehicleState, wheel: usize) -> bool {
+    v.wheel_slides(wheel) && v.prev_wheel_comp[wheel] > 0.0
 }
 
 /// The cut motorcycle borrows the four wheels of a car, and is narrower than any of them.
@@ -4549,7 +4547,7 @@ fn above_roofs(world: &i82_sim::world::SimWorld, eye: Vec3, target: Vec3) -> Vec
 fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Vec3) {
     let sim = &sim_res.session;
     // Away from the car's middle by the player's own factor, but never into a wall.
-    let chase = |v: &i82_sim::vehicle::VehicleState, pos: Vec3, rot: Quat| {
+    let mut chase = |v: &i82_sim::vehicle::VehicleState, pos: Vec3, rot: Quat| {
         let (eye, look) =
             retail_chase_view(&v.spec, pos, rot, sim_res.chase_yaw, sim_res.chase_pitch);
         let middle = pos + rot * v.spec.bbox_center;
@@ -4558,14 +4556,20 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             eye = in_front_of_hills(&sim.world, pivot, eye);
         }
-        (eye, look)
+        let raw = eye;
+        let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
+        let eye = clamp_camera_against_world(&sim.world, pivot, raw);
+        *clear = clear_of_car(&v.spec, pos, rot, eye);
+        let share = from_above_left(sim_res.from_above, *clear, 0.0).min(1.0);
+        if share > 0.0 {
+            let above = view_from_above(&sim.world, &v.spec, pos, rot, raw);
+            return (eye.lerp(above.0, share), (eye + look).lerp(above.1, share));
+        }
+        (eye, eye + look)
     };
     if let Some(v) = sim_res.watching.and(sim_res.followed_vehicle()) {
         let (pos, rot) = sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
-        let (eye, look) = chase(v, pos, rot);
-        let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
-        let eye = clamp_camera_against_world(&sim.world, pivot, eye);
-        return (eye, eye + look);
+        return chase(v, pos, rot);
     }
     let mode = if sim_res.seen_from_outside() {
         CameraMode::Chase
@@ -4601,10 +4605,13 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
             return (above_roofs(&sim.world, eye, target), target);
         }
         let (raw_pos, target) = match mode {
-            CameraMode::Hood => (
-                pos + rot * hood_mount(&v.spec),
-                pos + rot * (hood_mount(&v.spec) + Vec3::Z * 30.0),
-            ),
+            CameraMode::Hood => {
+                let ahead = Quat::from_rotation_y(sim_res.cockpit_look) * Vec3::Z * 30.0;
+                (
+                    pos + rot * hood_mount(&v.spec),
+                    pos + rot * (hood_mount(&v.spec) + ahead),
+                )
+            }
             CameraMode::Interior => {
                 let look_dir = v.spec.cockpit_look - v.spec.cockpit_eye;
                 (
@@ -4637,8 +4644,7 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
                 (pivot - fwd * 6.0 + Vec3::Y * 2.2, pivot + fwd * 8.0)
             }
             CameraMode::Chase | CameraMode::FreeCam | CameraMode::Cinematic => {
-                let (eye, look) = chase(v, pos, rot);
-                (eye, eye + look)
+                return chase(v, pos, rot);
             }
         };
         if mode == CameraMode::Interior {
@@ -4649,18 +4655,7 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         } else {
             let pivot = pos + Vec3::Y * (v.spec.half_height * 0.78 + 0.30);
             let eye = clamp_camera_against_world(&sim.world, pivot, raw_pos);
-            if matches!(mode, CameraMode::Chase | CameraMode::FreeCam) {
-                *clear = clear_of_car(&v.spec, pos, rot, eye);
-                let look = eye + (target - raw_pos);
-                let share = from_above_left(sim_res.from_above, *clear, 0.0).min(1.0);
-                if share > 0.0 {
-                    let above = view_from_above(&sim.world, &v.spec, pos, rot, raw_pos);
-                    return (eye.lerp(above.0, share), look.lerp(above.1, share));
-                }
-                (eye, look)
-            } else {
-                (eye, target)
-            }
+            (eye, target)
         }
     } else {
         let (ppos, pyaw) = sim_res.interpolated_pedestrian_pose();
@@ -6086,10 +6081,6 @@ pub fn step_simulation_system(
         step_events.extend(evs);
         sim_res.accumulator -= FIXED_DT;
         first_substep = false;
-    }
-    // 0x10149495: the dashboard is silent in the camera that watches from outside.
-    if sim_res.cam_mode == CameraMode::Cinematic {
-        step_events.retain(|e| !matches!(e, SimEvent::DamageAlarm | SimEvent::SeekerAlarm { .. }));
     }
 
     let driver = sim_res
@@ -12850,12 +12841,14 @@ pub fn camera_controller_system(
             // A car that was put somewhere else starts with the view behind it, or a wall at its
             // old side pushes the camera inside.
             let moved = last_car.is_some_and(|(id, at, wrecked)| {
-                id == v.id
-                    && ((wrecked && !v.destroyed) || at.distance(v.position) > 5.0 + 100.0 * dt)
+                id != v.id
+                    || (wrecked && !v.destroyed)
+                    || at.distance(v.position) > 5.0 + 100.0 * dt
             });
             *last_car = Some((v.id, v.position, v.destroyed));
             if moved {
                 sim_res.chase_reach = None;
+                sim_res.from_above = 0.0;
             }
             let alpha_yaw = if moved { 1.0 } else { 1.0 - (-dt / 0.25).exp() };
             sim_res.chase_yaw += dyaw * alpha_yaw;
@@ -18559,7 +18552,8 @@ fn resolve_vehicle_steer_input(
 /// 0x10153590: one tone while locking, another once locked.
 /// How far the view looks aside.
 fn head_turn(sim: &ActiveSim) -> f32 {
-    if sim.cam_mode == CameraMode::Interior && sim.session.player_control != ControlMode::OnFoot {
+    let fixed = matches!(sim.cam_mode, CameraMode::Interior | CameraMode::Hood);
+    if fixed && sim.session.player_control != ControlMode::OnFoot {
         sim.cockpit_look
     } else {
         sim.look_yaw_offset
@@ -18568,9 +18562,6 @@ fn head_turn(sim: &ActiveSim) -> f32 {
 
 /// Alarms that sound for as long as they last (0x1014947f), as (voice, sound).
 fn alarm_tones(sim: &ActiveSim) -> Vec<(&'static str, &'static str)> {
-    if sim.cam_mode == CameraMode::Cinematic {
-        return Vec::new();
-    }
     let names = [("missile", "clockon3.wav"), ("burning", "ckalarm1.wav")];
     let on = sim.session.alarm_tones();
     names

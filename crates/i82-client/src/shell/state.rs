@@ -58,11 +58,24 @@ pub struct ArenaResultRow {
     pub stats: Vec<(&'static str, String)>,
     pub sort_primary: i32,
     pub sort_secondary: i32,
+    /// The team's number and points, in games with teams.
+    pub team: Option<(i32, i32)>,
 }
 
 impl ArenaResultRow {
     pub fn ties_with(&self, other: &Self) -> bool {
         (self.sort_primary, self.sort_secondary) == (other.sort_primary, other.sort_secondary)
+    }
+
+    /// How a team game went between these two; None for two of the same team.
+    pub fn against(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self.team, other.team) {
+            (Some(a), Some(b)) => (a.0 != b.0).then(|| a.1.cmp(&b.1)),
+            _ => Some(
+                (self.sort_primary, self.sort_secondary)
+                    .cmp(&(other.sort_primary, other.sort_secondary)),
+            ),
+        }
     }
 }
 
@@ -916,26 +929,7 @@ impl ShellState {
             ia_land_mines: false,
             ia_weather: 0,
             ia_condition_limit: 0,
-            ia_custom_roster: vec![
-                CustomBotConfig {
-                    name: "Skeeter".into(),
-                    vdf_file: "vanstock.vdf".into(),
-                    team: 0,
-                    aggression: 2,
-                },
-                CustomBotConfig {
-                    name: "Groove".into(),
-                    vdf_file: "fiasport.vdf".into(),
-                    team: 0,
-                    aggression: 3,
-                },
-                CustomBotConfig {
-                    name: "Creeper".into(),
-                    vdf_file: "shvstock.vdf".into(),
-                    team: 0,
-                    aggression: 4,
-                },
-            ],
+            ia_custom_roster: full_roster(Vec::new()),
             ia_use_custom_roster: false,
             changing_setup: false,
             host_room_name: "Open82 Arena".to_string(),
@@ -1318,6 +1312,28 @@ where
     deserialize_or_with(deserializer, default_music_volume)
 }
 
+/// As many drivers as a match can have. The list had only three once.
+pub fn full_roster(mut roster: Vec<CustomBotConfig>) -> Vec<CustomBotConfig> {
+    let all = [
+        ("Skeeter", "vanstock.vdf", 2),
+        ("Groove", "fiasport.vdf", 3),
+        ("Creeper", "shvstock.vdf", 4),
+        ("Boogie", "camstock.vdf", 2),
+        ("Shades", "panstock.vdf", 3),
+        ("Hustler", "delstock.vdf", 1),
+        ("Stardust", "cusstock.vdf", 2),
+    ];
+    for (name, vdf, aggression) in all.into_iter().skip(roster.len()) {
+        roster.push(CustomBotConfig {
+            name: name.into(),
+            vdf_file: vdf.into(),
+            team: 0,
+            aggression,
+        });
+    }
+    roster
+}
+
 /// The last Instant Action and Host choices. Room passwords are left out on purpose.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1406,7 +1422,7 @@ impl LobbyChoices {
         shell.ia_low_gravity = self.ia_low_gravity;
         shell.ia_land_mines = self.ia_land_mines;
         shell.ia_weather = self.ia_weather;
-        shell.ia_custom_roster = self.ia_custom_roster;
+        shell.ia_custom_roster = full_roster(self.ia_custom_roster);
         shell.ia_use_custom_roster = self.ia_use_custom_roster;
         shell.host_room_name = self.host_room_name;
         shell.host_room_desc = self.host_room_desc;

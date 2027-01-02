@@ -1189,6 +1189,25 @@ fn own_car_refused(
     (!errs.is_empty()).then(|| format!("ROOM RULE: {}", errs.join(" | ")))
 }
 
+/// Puts the first car into the garage that the room lets in, this model before the others.
+fn take_allowed_car(
+    shell: &mut ShellState,
+    catalog: &ShellCatalogRes,
+    net: &ShellNetClient,
+) -> Option<String> {
+    let before = shell.garage.clone();
+    let mut cars = vec![shell.current_vehicle(catalog)];
+    cars.extend(shell.available_vehicles(catalog));
+    for car in cars {
+        (shell.garage).load_vehicle(&car, &catalog.garage, shell.lost_features);
+        if own_car_refused(shell, catalog, net).is_none() {
+            return Some(car.name);
+        }
+    }
+    shell.garage = before;
+    None
+}
+
 /// Keys of Lost Features that only work alone: save here, go back to it, and slow motion.
 fn lost_keys_system(
     keys: Res<ButtonInput<KeyCode>>,
@@ -1748,9 +1767,14 @@ fn shell_button_system(
                     .unwrap_or_else(|| "m10".to_string());
                 let mode = ALL_GAME_MODES[shell.ia_mode_idx % ALL_GAME_MODES.len()];
                 let (car_vdf, vdf_text) = shell.current_loadout(&catalog);
-                let roster = shell
-                    .ia_use_custom_roster
-                    .then(|| shell.ia_custom_roster.clone());
+                let roster = shell.ia_use_custom_roster.then(|| {
+                    shell
+                        .ia_custom_roster
+                        .iter()
+                        .take(shell.ia_bots)
+                        .cloned()
+                        .collect()
+                });
                 queue_launch_spec(
                     shell,
                     &mut pending,
@@ -4488,12 +4512,21 @@ fn handle_ws_packet(
                     "Attention! Host changed game setup".into(),
                 );
             }
+            let should_launch = ty != "match_changed" || !net.sync_launch;
             // New limits count for the cars that are in the room already, too.
-            if let Some(why) = (shell.as_deref()).and_then(|sh| own_car_refused(sh, catalog, net)) {
-                net.announce(active_sim, format!("{why}. Pick another car."));
+            let mut shell = shell;
+            if let Some(sh) = shell.as_deref_mut()
+                && let Some(why) = own_car_refused(sh, catalog, net)
+            {
+                let other = should_launch.then(|| take_allowed_car(sh, catalog, net));
+                let line = match other.flatten() {
+                    Some(name) => format!("{why}. You drive the {name} instead."),
+                    None => format!("{why}. Pick another car."),
+                };
+                net.announce(active_sim, line);
             }
             // Those belong to the game that was running when we joined.
-            if ty != "match_changed" || arena != net.current_arena {
+            if should_launch || arena != net.current_arena {
                 net.pending_broken_props.clear();
                 net.pending_hurt_props.clear();
                 net.pending_hazards.clear();
@@ -4505,7 +4538,6 @@ fn handle_ws_packet(
             for p in &mut net.peers {
                 p.ready = false;
             }
-            let should_launch = ty != "match_changed" || !net.sync_launch;
             if should_launch && let Some(sh) = shell {
                 let mode = GameMode::from_str_lossy(&mode_str);
                 let (car_vdf, vdf_text) = sh.current_loadout(catalog);
@@ -4897,7 +4929,7 @@ fn apply_host_bots(
             foot.map_or(Vec3::ZERO, |w| w.pos.into()),
             foot.map_or(0.0, |w| w.yaw),
             foot.map_or(Vec3::ZERO, |w| w.vel.into()),
-            true,
+            foot.is_none_or(|w| !w.airborne),
         );
         let _ = session.try_apply_remote_vdf_by_name(bid, &bveh, vfs);
         crate::sync_remote_score_vehicle_name(session, bid);
@@ -4905,6 +4937,7 @@ fn apply_host_bots(
         let bflags = b.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let bwb = b.get("wheel_blown").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         session.set_remote_vehicle_visuals(bid, bsteer, bflags, bwb, foot.map_or(0, |w| w.anim));
+        session.set_remote_walker(bid, walker);
         session.set_remote_turrets(bid, json_turrets(b));
         session.set_remote_seeking(bid, json_seeking(b));
         session.set_remote_magnet(bid, json_f32(b, "magnet"));
@@ -5315,6 +5348,7 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
                 stats,
                 sort_primary,
                 sort_secondary,
+                team: mr.team_total(s.team).map(|points| (s.team, points)),
             }
         })
         .collect();

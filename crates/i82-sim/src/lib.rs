@@ -517,6 +517,17 @@ pub struct BotWalker {
     pub yaw: f32,
     pub vel: [f32; 3],
     pub anim: u8,
+    /// The rest is for the machine that takes the bot over. Older ones do not send it.
+    #[serde(default = "walker_health")]
+    pub health: f32,
+    #[serde(default)]
+    pub roll: f32,
+    #[serde(default)]
+    pub airborne: bool,
+}
+
+fn walker_health() -> f32 {
+    PedestrianState::default().health
 }
 
 /// Whom a missile seeker is locking onto, and its lamp: 0 for radar, 1 for heat.
@@ -587,6 +598,8 @@ pub struct SimSession {
     /// Players who have just been given a car, and until when old news of them may arrive.
     boarding_peers: std::collections::HashMap<u32, (f32, bool)>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
+    /// What the host last told about its walking bots.
+    remote_walkers: std::collections::HashMap<u32, BotWalker>,
     /// With the seconds since its owner last said so.
     remote_seeking: std::collections::HashMap<u32, (Seeking, f32)>,
     /// Flame throwers other players hold down: car, mount, time left without news.
@@ -1271,6 +1284,10 @@ impl SimSession {
                 continue;
             }
             let low = obj.file.trim().to_ascii_lowercase();
+            if mission_runtime.is_some() && low.contains("bnk") {
+                // A gun pays like a car (0x10052853).
+                solo_cash.place(world::bunker_id(placement), obj);
+            }
             // B1: never spawn static armored bunker emplacements (t14bnk01.vdf / aaebnkr1.cdf) as driving bots
             if !low.ends_with(".vdf")
                 || (low == "user.vdf" && mission_runtime.is_none())
@@ -1472,6 +1489,7 @@ impl SimSession {
             remote_turrets: Default::default(),
             boarding_peers: Default::default(),
             remote_ped_targets: Default::default(),
+            remote_walkers: Default::default(),
             remote_seeking: Default::default(),
             remote_flames: Vec::new(),
             window_arm: (0.0, 0.0),
@@ -2386,6 +2404,9 @@ impl SimSession {
                     yaw: b.ped.yaw,
                     vel: b.ped.velocity.to_array(),
                     anim: b.ped.wire_anim(),
+                    health: b.ped.health,
+                    roll: b.ped.roll_timer,
+                    airborne: !b.ped.grounded,
                 }),
         }
     }
@@ -2510,6 +2531,13 @@ impl SimSession {
             car.sync_magma(left);
             car.register_magma(&mut self.next_field_id);
         }
+    }
+
+    pub fn set_remote_walker(&mut self, bot: u32, walker: Option<BotWalker>) {
+        match walker {
+            Some(walker) => self.remote_walkers.insert(bot, walker),
+            None => self.remote_walkers.remove(&bot),
+        };
     }
 
     pub fn set_remote_wheels(&mut self, vehicle_id: u32, bits: u8) {
@@ -7497,7 +7525,8 @@ impl SimSession {
 
     fn scope_walkers(&self) -> impl Iterator<Item = &RemotePedestrian> {
         let shown = self.local_peer_id.is_some() && self.mode_runtime.mode == GameMode::HotPotato;
-        self.remote_pedestrians.iter().filter(move |_| shown)
+        // 0x100b6353 passes over the dead.
+        (self.remote_pedestrians.iter()).filter(move |p| shown && !p.is_dead())
     }
 
     /// Everyone the player's scope follows now. A newcomer makes it chirp (0x100b70ca).

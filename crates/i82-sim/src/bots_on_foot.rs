@@ -78,7 +78,13 @@ impl SimSession {
             driver_team: Some(car.team),
             ..Default::default()
         };
-        if seen.is_dead() {
+        if let Some(walker) = self.remote_walkers.remove(&car.id) {
+            ped.health = walker.health.clamp(0., ped.health);
+            ped.roll_timer = walker.roll.clamp(0., crate::pedestrian::ROLL_DURATION);
+            ped.roll_dir = if seen.anim == 3 { -1. } else { 1. };
+            ped.grounded = !walker.airborne;
+        }
+        if seen.is_dead() || ped.health <= 0. {
             ped.health = 0.;
             ped.collapse();
         }
@@ -136,6 +142,7 @@ impl SimSession {
             bot.rest.1 += dt;
             if bot.rest.1 > GIVES_UP {
                 bot.ped.health = 0.;
+                bot.ped.thrown_by = None;
                 bot.ped.collapse();
                 continue;
             }
@@ -190,6 +197,14 @@ impl SimSession {
                     position: origin,
                     projectile_id: Some(shot),
                 });
+            }
+        }
+        // 0x10095e0e: the car that threw somebody has killed them when the landing does.
+        for bot in bots.iter_mut().filter(|b| !b.alive()) {
+            if let Some(car) = bot.ped.thrown_by.take()
+                && (self.vehicles.iter()).any(|v| v.id == car && v.occupied)
+            {
+                self.record_kill(bot.id, Some(car));
             }
         }
         // Drivers thrown out just now.
@@ -290,6 +305,7 @@ impl SimSession {
             damage: amount,
         });
         if let Some(killer) = killer {
+            bot.ped.thrown_by = None;
             bot.ped.collapse();
             self.record_kill(id, killer);
         }
@@ -330,6 +346,7 @@ impl SimSession {
             }
         }
         if let Some(killer) = bot.ped.take_hits(&mut hits, false) {
+            bot.ped.thrown_by = None;
             bot.ped.collapse();
             self.record_kill(bot.id, killer);
         }

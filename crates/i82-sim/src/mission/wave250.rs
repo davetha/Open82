@@ -1169,3 +1169,99 @@ fn wave351_an_exploding_car_hurts_the_bunker_next_to_it() {
     let gun = &rt.artillery[&id].shooter;
     assert!(gun.armor + gun.internal < full);
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave352_a_mission_gun_pays_once() {
+    let mut sim = crate::tests::load_test_session_mode("t24", GameMode::KillFest, true).unwrap();
+    let rt = sim.mission_runtime.as_ref().unwrap();
+    let gun = (rt.targetable_bunkers().map(|g| g.id))
+        .find(|&id| rt.bunker_name(id) == Some("blockA3"))
+        .expect("the gun");
+    let cash = |sim: &SimSession| {
+        let rows = &sim.mode_runtime.scores;
+        rows.iter().find(|r| r.vehicle_id == 1).unwrap().cash
+    };
+    let before = cash(&sim);
+    for _ in 0..2 {
+        sim.record_kill(gun, Some(1));
+        assert_eq!(cash(&sim) - before, 250);
+    }
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave352_a_wounded_bot_rolls_on_under_the_next_host() {
+    const BOT: u32 = crate::FIRST_BOT_ID;
+    let game = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.game-data/i82");
+    let vfs = i82_vfs::LocalDirProvider::open(game).unwrap();
+    let mut guest = load(GameMode::KillFest);
+    guest.set_local_peer_id(Some(102));
+    guest.set_mp_ai_config(1, 1, false, &vfs);
+    let at = guest.vehicles[0].position + Vec3::X * 25.;
+    let on_ground = |p: Vec3, up| p.with_y(guest.world.sample_ground(p).height + up);
+    let (car, feet) = (on_ground(at, 1.), on_ground(at + Vec3::Z * 2., 0.));
+    guest.upsert_remote_peer_state(
+        BOT,
+        "Bot".into(),
+        1,
+        "litstock.vdf".into(),
+        None,
+        car,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        false,
+        true,
+        feet,
+        0.5,
+        Vec3::ZERO,
+        true,
+    );
+    let walker = crate::BotWalker {
+        pos: feet.to_array(),
+        yaw: 0.5,
+        vel: [0.; 3],
+        anim: 4,
+        health: 10.,
+        roll: 0.5,
+        airborne: false,
+    };
+    guest.set_remote_walker(BOT, Some(walker));
+    guest.set_mp_ai_config(1, 1, true, &vfs);
+    for _ in 0..20 {
+        guest.step(FIXED_DT, &PlayerCommand::default());
+        assert!(!guest.vehicles.iter().any(|v| v.id == BOT && v.occupied));
+    }
+    assert_eq!(guest.bots_on_foot[0].ped.health, 10.);
+    guest.hit_bot_on_foot(BOT, 1, 15., WeaponClass::Slug);
+    assert!(!guest.bots_on_foot[0].alive());
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave352_a_bot_killed_by_its_landing_counts_for_the_driver() {
+    let (mut sim, vi) = bot_on_its_roof();
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    let bot = sim.vehicles[vi].id;
+    let kills = |sim: &SimSession| {
+        let rows = &sim.mode_runtime.scores;
+        rows.iter().find(|r| r.vehicle_id == 1).unwrap().kills
+    };
+    let ped = &mut sim.bots_on_foot[0].ped;
+    ped.position.y += 3.;
+    ped.grounded = false;
+    ped.fall_origin = Some(ped.position.y + 2000.);
+    ped.thrown_by = Some(sim.vehicles[0].id);
+    for _ in 0..240 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        if sim.bots_on_foot.iter().any(|b| b.id == bot && !b.alive()) {
+            break;
+        }
+    }
+    assert_eq!(kills(&sim), 1);
+    for _ in 0..40 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert_eq!(kills(&sim), 1);
+}

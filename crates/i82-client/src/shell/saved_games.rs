@@ -96,7 +96,7 @@ impl ShellState {
         self.ia_low_gravity = game.low_gravity;
         self.ia_land_mines = game.land_mines;
         self.ia_weather = game.weather;
-        self.ia_custom_roster = game.roster;
+        self.ia_custom_roster = super::state::full_roster(game.roster);
         self.ia_use_custom_roster = game.use_roster;
         Some(format!("{} loaded.", game.name))
     }

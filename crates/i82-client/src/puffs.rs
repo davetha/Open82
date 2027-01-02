@@ -933,17 +933,22 @@ impl ShotPuffs {
                 && car.spec.locomotion == i82_sim::vehicle::ChassisLocomotion::Wheeled
                 && car.position.distance(eye) < reach + 50.0;
             for i in 0..4 {
-                let skids = car.wheel_slides(i);
+                let single = crate::rides_on_one_track(car);
+                // Either wheel of the motorcycle's borrowed axle will do.
+                let pair = i..(i + 1 + usize::from(single)).min(4);
+                let wheel = (pair.clone().find(|&w| crate::marks_ground(car, w)))
+                    .or_else(|| pair.clone().find(|&w| car.prev_wheel_comp[w] > 0.0))
+                    .unwrap_or(i);
+                let skids = car.wheel_slides(wheel);
                 // 0x10067e8f: only the speed along the car counts.
                 let speed = car.velocity.dot(car.forward()).abs();
                 let speed = if skids { speed.max(13.0) } else { speed };
-                let single = crate::rides_on_one_track(car);
-                if !rolls || (single && i % 2 == 1) || speed <= 6.0 || car.prev_wheel_comp[i] <= 0.0
-                {
+                let free = car.prev_wheel_comp[wheel] <= 0.0;
+                if !rolls || (single && i % 2 == 1) || speed <= 6.0 || free {
                     last[i] = None;
                     continue;
                 }
-                let mut hub = car.spec.wheel_offsets[i].with_y(car.wheel_travel[i]);
+                let mut hub = car.spec.wheel_offsets[wheel].with_y(car.wheel_travel[wheel]);
                 if single {
                     hub.x = 0.0;
                 }
