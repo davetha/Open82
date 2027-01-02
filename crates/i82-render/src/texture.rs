@@ -57,6 +57,8 @@ pub struct TextureCache {
     pub(crate) pavement: Option<Pavement>,
     pub(crate) neon: NeonArtCache,
     pub(crate) surface_maps: HashMap<(String, TextureRole), SurfaceMaps>,
+    /// Pictures of water or glass: no texel of them is solid or empty.
+    see_through: std::collections::HashSet<String>,
     /// Additional level-zero texels allocated by upscaling in this cache.
     pub extra_texels: usize,
 }
@@ -96,6 +98,19 @@ impl TextureCache {
         let relit = self.neon_lights || (self.realism.detailed_buildings && vegas(mat));
         mat.flags & (MAT_FLAG_UNLIT | MAT_FLAG_ADDITIVE) != 0
             && !(relit && self.neon.is_unlit_wall(mat, vfs))
+    }
+
+    /// How a prop with alpha is drawn: cut out at the edges, or blended if all of it is see-through.
+    pub(crate) fn prop_alpha(&self, mat: &SbxMaterial) -> AlphaMode {
+        let name = mat.texture_name.as_deref().unwrap_or_default();
+        if self
+            .see_through
+            .contains(&name.trim().replace('\\', "/").to_ascii_lowercase())
+        {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Mask(0.45)
+        }
     }
 
     fn pavement(&self, name: &str, role: TextureRole) -> Option<Pavement> {
@@ -206,6 +221,10 @@ impl TextureCache {
 
         if width == 0 || height == 0 {
             return None;
+        }
+        let mut texels = rgba8.as_chunks::<4>().0.iter();
+        if role == TextureRole::Prop && has_alpha && texels.all(|p| (25..232).contains(&p[3])) {
+            self.see_through.insert(key.clone());
         }
         // Retail NR3: shipped `i82.cfg` enables `MIPMapping` + `TriLinearFiltering 1` on world
         // surfaces so distant building windows and terrain tiles never shimmer.

@@ -5600,7 +5600,7 @@ const PAINT_HELP: [&str; 5] = [
 ];
 
 /// Menu pictures on the disc that no screen of the game shows.
-pub const LOST_ART: [(&str, &str); 27] = [
+pub const LOST_ART: [(&str, &str); 35] = [
     ("svcpcr01.rim", "A garage snapshot of a dark car"),
     ("wonplten.rim", "Plate for WON.net, the online service"),
     ("wonpltde.rim", "The same plate in German"),
@@ -5628,6 +5628,17 @@ pub const LOST_ART: [(&str, &str); 27] = [
     ("lvzaslot.bmp", "Parking lot in Las Vegas"),
     ("tas_asjh.bmp", "Road with a single line"),
     ("lazasrw5.bmp", "Runway between cracked dirt"),
+    (
+        "s_sctfb0.tga",
+        "Sign for the blue base in Capture the Trout",
+    ),
+    ("s_sctfr0.tga", "Sign for the red base"),
+    ("s_sctfb1.bmp", "The blue base is a quarter mile ahead"),
+    ("s_st0620.bmp", "Combat zone, stay in your car"),
+    ("s_st0612.bmp", "Exit to a tunnel at Zion"),
+    ("s_st0608.bmp", "Way to the Bad Lands"),
+    ("s_st0106.bmp", "Las Vegas Railway"),
+    ("s_sewsn7.bmp", "Way to Tamville, in the sewers"),
 ];
 
 fn render_lost_art(
@@ -9338,14 +9349,17 @@ fn spawn_text_field(
         TextColor(C_AMBER),
     ));
     let is_secret = matches!(field, TextFieldId::HostPassword | TextFieldId::JoinPassword);
-    let shown = if focused {
-        format!("{value}_")
-    } else if value.is_empty() {
-        "(click to type)".to_string()
-    } else if is_secret {
+    let text = if is_secret {
         "*".repeat(value.chars().count().min(16))
     } else {
         value.to_string()
+    };
+    let shown = if focused {
+        format!("{text}_")
+    } else if value.is_empty() {
+        "(click to type)".to_string()
+    } else {
+        text
     };
     commands.spawn((
         ChildOf(btn),

@@ -333,6 +333,8 @@ pub struct CountermeasureDecoy {
     pub velocity: Vec3,
     pub is_flare: bool,
     pub ttl: f32,
+    /// What `ttl` was at the launch.
+    pub life: f32,
     acceleration: Vec3,
     chaff_age: f32,
 }
@@ -356,9 +358,16 @@ impl CountermeasureDecoy {
             is_flare,
             id: 0,
             ttl,
+            life: ttl,
             acceleration,
             chaff_age: 0.,
         }
+    }
+
+    /// How bright a flare is (0x10192001): it lights up, burns and dies down.
+    pub fn glow(&self) -> f32 {
+        let gone = 1. - self.ttl / self.life;
+        (gone / 0.2).min((1. - gone) / 0.3).clamp(0., 1.)
     }
 
     fn step(&mut self, dt: f32, world: &SimWorld, wind: Vec3) -> bool {
@@ -15463,6 +15472,19 @@ Springs = 0
                     }
                 )));
             }
+        }
+    }
+
+    #[test]
+    fn wave358_a_flare_lights_up_burns_and_dies_down() {
+        let mut flare = CountermeasureDecoy::launch(Vec3::ZERO, Vec3::Y, true, &mut 7);
+        let life = flare.life;
+        let glow = [1.0, 0.9, 0.5, 0.15, 0.0].map(|left| {
+            flare.ttl = life * left;
+            flare.glow()
+        });
+        for (glow, want) in glow.into_iter().zip([0.0, 0.5, 1.0, 0.5, 0.0]) {
+            assert!((glow - want).abs() < 1e-4, "{glow} {want}");
         }
     }
 

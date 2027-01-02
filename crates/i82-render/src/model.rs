@@ -1873,7 +1873,7 @@ impl SbxVfxPrototypeCache {
                             )
                         };
                         let alpha_mode = if (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha {
-                            AlphaMode::Mask(0.45)
+                            self.textures.prop_alpha(mat)
                         } else {
                             AlphaMode::Opaque
                         };
@@ -2375,7 +2375,7 @@ pub fn spawn_static_sbx_cached(
             let alpha_mode = if is_glass_mat && has_alpha {
                 AlphaMode::Blend
             } else if !alpha_is_shine && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
-                AlphaMode::Mask(0.45)
+                textures.prop_alpha(mat)
             } else {
                 AlphaMode::Opaque
             };
@@ -2825,7 +2825,7 @@ pub fn spawn_sbx_model_opts(
         let alpha_mode = if is_glass_mat && has_alpha {
             AlphaMode::Blend
         } else if !alpha_is_shine && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
-            AlphaMode::Mask(0.45)
+            textures.prop_alpha(mat)
         } else {
             AlphaMode::Opaque
         };
@@ -3470,7 +3470,7 @@ pub fn spawn_sbx_damage_shards(
         let alpha_mode = if shiny || shares_shine(model, mat) {
             AlphaMode::Opaque
         } else if has_alpha || (mat.flags & MAT_FLAG_ALPHA_TEST) != 0 {
-            AlphaMode::Mask(0.45)
+            textures.prop_alpha(mat)
         } else {
             AlphaMode::Opaque
         };
@@ -4048,7 +4048,7 @@ fn spawn_sbx_animated_rig_inner(
             };
             let alpha_mode =
                 if !is_env_gloss && ((mat.flags & MAT_FLAG_ALPHA_TEST) != 0 || has_alpha) {
-                    AlphaMode::Mask(0.45)
+                    textures.prop_alpha(mat)
                 } else {
                     AlphaMode::Opaque
                 };

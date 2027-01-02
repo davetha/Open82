@@ -61,6 +61,13 @@ pub fn record(table: &mut Vec<Standing>, rows: &[ArenaResultRow], me: &str) {
     if rows.len() < 2 {
         return;
     }
+    // Matches against bots were kept under "You" before.
+    if !me.is_empty()
+        && !table.iter().any(|s| s.name == me)
+        && let Some(old) = table.iter_mut().find(|s| s.name == "You")
+    {
+        old.name = me.to_string();
+    }
     let drivers: Vec<usize> = rows.iter().map(|r| place(table, r)).collect();
     let before: Vec<f32> = drivers.iter().map(|&i| table[i].skill).collect();
     let stake = STAKE / (rows.len() - 1) as f32;

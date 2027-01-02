@@ -230,7 +230,7 @@ use i82_render::realism::{
     linear_fog_range, select_dynamic_lights,
 };
 use i82_render::scene::spawn_arena;
-use i82_render::sky::{UndergroundLightingConfig, build_distance_fog};
+use i82_render::sky::{UndergroundLightingConfig, blend_light, build_distance_fog};
 use i82_render::texture::TextureCache;
 use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
@@ -7136,15 +7136,32 @@ pub fn step_simulation_system(
                 let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(&wav));
                 voices_buf.push((key, wav, 1.0, (gain * 0.65 * mix).clamp(0.0, 1.0), pan));
             }
+            // The levels above are for the usual setting of the effects slider.
+            let master = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume) / 0.65;
+            for voice in &mut voices_buf {
+                voice.3 = (voice.3 * master).clamp(0.0, 1.0);
+            }
             voices_buf.sort_by(|a, b| b.3.total_cmp(&a.3));
             voices_buf.truncate(12);
             if let Some(wav) = lock_tone(&sim_res.session) {
                 let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
-                voices_buf.push(("lock".to_string(), wav.to_string(), 1.0, 0.5 * mix, 0.0));
+                voices_buf.push((
+                    "lock".to_string(),
+                    wav.to_string(),
+                    1.0,
+                    0.5 * mix * master,
+                    0.0,
+                ));
             }
             for (key, wav) in alarm_tones(&sim_res) {
                 let mix = audio_bank.as_deref().map_or(1.0, |b| b.volume_scale(wav));
-                voices_buf.push((key.to_string(), wav.to_string(), 1.0, 0.5 * mix, 0.0));
+                voices_buf.push((
+                    key.to_string(),
+                    wav.to_string(),
+                    1.0,
+                    0.5 * mix * master,
+                    0.0,
+                ));
             }
         }
         let mut voices_json = String::from("[");
@@ -10230,6 +10247,23 @@ impl TransientLight {
 #[derive(Component)]
 pub struct PooledDynamicLight;
 
+/// Lumens of a flare in the newer presets. It soon hangs 30 m up.
+const FLARE_INTENSITY: f32 = 8_000_000.0;
+
+/// 0x10193bf2: a flare lights 50 m round it. The colours are screen values.
+fn flare_lights(sim: &SimSession, intensity: f32) -> impl Iterator<Item = DynamicLightSource> {
+    sim.decoys.iter().filter(|d| d.is_flare).map(move |d| {
+        let c = Vec3::new(200.0, 166.0, 128.0) / 255.0 * d.glow();
+        let c = Color::srgb(c.x, c.y, c.z).to_linear();
+        DynamicLightSource {
+            position: d.position,
+            color: c.to_vec3(),
+            intensity,
+            range: 50.0,
+        }
+    })
+}
+
 /// Steady light sources the simulation already tracks.
 fn sim_light_sources(
     sim: &SimSession,
@@ -10246,7 +10280,6 @@ fn sim_light_sources(
             | WeaponClass::RadarMissile
             | WeaponClass::Mortar => (Vec3::new(1.0, 0.62, 0.28), 700_000.0, 18.0),
             WeaponClass::KarpoonMagma => (fire, 350_000.0, 12.0),
-            WeaponClass::SpecialFlare => (Vec3::new(1.0, 0.80, 0.55), 1_400_000.0, 26.0),
             _ => continue,
         };
         out.push(DynamicLightSource {
@@ -10256,6 +10289,7 @@ fn sim_light_sources(
             range,
         });
     }
+    out.extend(flare_lights(sim, FLARE_INTENSITY));
     // A flame thrower's jet is no projectile.
     for (jet, position) in sim.flame_cores().enumerate() {
         out.push(DynamicLightSource {
@@ -10352,17 +10386,33 @@ pub fn sync_dynamic_lights_system(
         }
         light.age += time.delta_secs();
     }
-    // Solari only samples emissive meshes and the sun, so pooled lights would do nothing there.
+    // Without these lights only flares shine, as in the original. Solari only samples emissive
+    // meshes and the sun, so pooled lights would do nothing there.
+    let retail = !render_cfg.enhanced_lighting && !render_cfg.hardware_raytracing;
+    let mut wanted = DYNAMIC_LIGHT_SLOTS;
     if !render_cfg.realism.dynamic_lights || render_cfg.hardware_raytracing {
-        for (entity, ..) in &pool_q {
+        sources.clear();
+        if let Some(sim) = active_sim.as_deref()
+            && !render_cfg.hardware_raytracing
+        {
+            let lamp = i82_render::headlight::RETAIL_LAMP_INTENSITY;
+            let intensity = if retail { lamp } else { FLARE_INTENSITY };
+            sources.extend(flare_lights(&sim.session, intensity));
+        }
+        wanted = sources.len().min(4);
+        for (entity, ..) in pool_q.iter().skip(wanted) {
             commands.entity(entity).despawn();
         }
-        return;
+        if wanted == 0 {
+            return;
+        }
     }
     let Some(cam) = cam_q.iter().next().map(GlobalTransform::translation) else {
         return;
     };
-    if let Some(sim_res) = active_sim.as_deref() {
+    if let Some(sim_res) = active_sim.as_deref()
+        && wanted == DYNAMIC_LIGHT_SLOTS
+    {
         let sim = &sim_res.session;
         hulk_age.retain(|id, _| sim.vehicles.iter().any(|v| v.id == *id && v.destroyed));
         for v in sim.vehicles.iter().filter(|v| v.destroyed) {
@@ -10370,7 +10420,7 @@ pub fn sync_dynamic_lights_system(
         }
         sim_light_sources(sim, &hulk_age, time.elapsed_secs(), &mut sources);
     }
-    select_dynamic_lights(&mut sources, cam, DYNAMIC_LIGHT_SLOTS);
+    select_dynamic_lights(&mut sources, cam, wanted);
 
     let mut slots = 0;
     let mut next = sources.into_iter();
@@ -10386,11 +10436,16 @@ pub fn sync_dynamic_lights_system(
             *vis = Visibility::Hidden;
         }
     }
-    for _ in slots..DYNAMIC_LIGHT_SLOTS {
+    for _ in slots..wanted {
         commands.spawn((
             PooledDynamicLight,
             PointLight {
                 intensity: 0.0,
+                radius: if retail {
+                    i82_render::headlight::RETAIL_LAMP_MARK
+                } else {
+                    0.0
+                },
                 shadow_maps_enabled: false,
                 ..default()
             },
@@ -12276,7 +12331,7 @@ pub fn step_vfx_and_extras_system(
     for (parent, mut spot, mut svis) in &mut light_q {
         // Retail DLL 0x1006a63e / 0x1006a767 / 0x10110018 (R4): projected beam at SBX HLGTL is
         // active ONLY on the local player vehicle when v.headlights_lit() is true; when switched
-        // off, RGB cools asymmetrically at retail filament rates (R -= 8*dt, G -= 10*dt, B -= 12*dt).
+        // off, each 50 ms take 8, 10 and 12 times dt of what is left of red, green and blue.
         // Wave 220/224: hide inactive SpotLights and only mark Changed when values move.
         let on = veh_vis_q.get(parent.parent()).ok().is_some_and(|(_, sv)| {
             Some(sv.vehicle_id) == local_veh_id
@@ -12295,18 +12350,19 @@ pub fn step_vfx_and_extras_system(
             }
             svis.set_if_neq(Visibility::Inherited);
         } else if spot.intensity > 0.0 {
-            let srgba = spot.color.to_srgba();
-            let r = (srgba.red - 8.0 * dt).max(0.0);
-            let g = (srgba.green - 10.0 * dt).max(0.0);
-            let b = (srgba.blue - 12.0 * dt).max(0.0);
-            let peak = r.max(g).max(b);
-            if peak <= 0.001 {
+            let mut rgb = spot.color.to_srgba().to_vec3();
+            let mut rest = dt;
+            while rest > 0.0 {
+                let step = rest.min(0.05);
+                rgb *= 1.0 - step * Vec3::new(8.0, 10.0, 12.0);
+                rest -= step;
+            }
+            if rgb.max_element() < 2.0 / 255.0 {
                 spot.color = Color::WHITE;
                 spot.intensity = 0.0;
                 svis.set_if_neq(Visibility::Hidden);
             } else {
-                spot.color = Color::srgb(r, g, b);
-                spot.intensity = i82_render::headlight::BEAM_INTENSITY * peak;
+                spot.color = Color::srgb(rgb.x, rgb.y, rgb.z);
                 svis.set_if_neq(Visibility::Inherited);
             }
         } else {
@@ -13178,13 +13234,18 @@ pub fn sync_sky_to_camera(
             };
             if let Some(amb) = ambient.as_deref_mut() {
                 amb.color = lerp_color(cfg.surface_ambient_color, cfg.underground_ambient_color, t);
-                let base_amb =
-                    surface_ambient + (cfg.underground_ambient_brightness - surface_ambient) * t;
+                let base_amb = blend_light(
+                    surface_ambient,
+                    cfg.underground_ambient_brightness,
+                    t,
+                    cfg.filmed,
+                );
                 amb.brightness = base_amb + lightning_boost * 850.0 * (1.0 - t);
             }
             if let Ok(mut sun) = sun_q.single_mut() {
                 sun.color = lerp_color(cfg.surface_sun_color, cfg.underground_sun_color, t);
-                let base_sun = surface_sun + (cfg.underground_sun_illuminance - surface_sun) * t;
+                let base_sun =
+                    blend_light(surface_sun, cfg.underground_sun_illuminance, t, cfg.filmed);
                 sun.illuminance = base_sun + lightning_boost * 18_000.0 * (1.0 - t);
             }
             if let Some(mut fog) = fog_opt {

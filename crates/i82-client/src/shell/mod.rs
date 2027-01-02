@@ -3821,6 +3821,8 @@ fn shell_net_and_art_poll_system(
         if sim.session.mission_runtime.is_some() {
             sim.session
                 .set_trip_cash(sh.trip_launch_cash(&sh.active_level));
+        } else if !sh.player_name.trim().is_empty() {
+            sim.session.set_local_driver_name(&sh.player_name);
         }
         if let Some(pid) = net.local_peer_id {
             net.in_match = true;

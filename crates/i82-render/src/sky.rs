@@ -19,7 +19,8 @@ use i82_formats::mrm::MrmTerrain;
 use i82_vfs::VfsProvider;
 
 use crate::headlight::{
-    FLAT_FOG_MARK, RETAIL_FULL_AMBIENT, RETAIL_FULL_SUN, RETAIL_SUN_MARK, retail_level,
+    FLAT_FOG_MARK, RETAIL_FULL_AMBIENT, RETAIL_FULL_SUN, RETAIL_SUN_MARK, SCREEN_GAMMA,
+    retail_level,
 };
 use crate::texture::{TextureCache, TextureRole};
 use crate::{I82RenderConfig, RenderResult, SkyFollowCamera};
@@ -167,6 +168,17 @@ impl UndergroundLightingConfig {
         }
         let span = (self.ceiling_y - self.floor_y).max(1.0);
         ((self.ceiling_y - camera_y) / span).clamp(0.0, 1.0)
+    }
+}
+
+/// Between two strengths of light. Classic's are added up on the screen, so there the way between
+/// them runs in screen values too (0x1019c19e).
+pub fn blend_light(from: f32, to: f32, t: f32, filmed: bool) -> f32 {
+    if filmed {
+        from + (to - from) * t
+    } else {
+        (from.powf(1.0 / SCREEN_GAMMA) * (1.0 - t) + to.powf(1.0 / SCREEN_GAMMA) * t)
+            .powf(SCREEN_GAMMA)
     }
 }
 
@@ -1098,6 +1110,13 @@ mod tests {
     use i82_formats::ascii::{decode_i82_text, parse_msa};
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
+
+    #[test]
+    fn classic_light_is_blended_in_screen_values() {
+        let half = blend_light(retail_level(0.6), 0.0, 0.5, false);
+        assert!((half - retail_level(0.3)).abs() < 1e-5);
+        assert_eq!(blend_light(4.0, 2.0, 0.5, true), 3.0);
+    }
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]

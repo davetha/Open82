@@ -4,11 +4,12 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::ecs::system::SystemParam;
 use bevy::image::TextureFormatPixelInfo;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use i82_render::VehicleShockSkin;
+use i82_render::{I82RenderConfig, VehicleShockSkin, headlight};
 use i82_sim::weapons::WeaponClass;
 use i82_sim::world::WheelThrows;
 use std::collections::{HashMap, VecDeque};
@@ -326,6 +327,26 @@ impl Puff {
 }
 
 impl PuffKind {
+    /// Smoke, dust and the like take the light of the place; flames do not (flag 0x18000).
+    fn takes_light(self) -> bool {
+        use PuffKind::*;
+        !matches!(
+            self,
+            Missile
+                | Chip
+                | Havik
+                | Magma
+                | Fire
+                | Flare
+                | Blaze
+                | Spark
+                | CarFlame
+                | Steel
+                | Jet
+                | Ember
+        )
+    }
+
     /// Thrown up by a wheel and left standing where it was made.
     fn is_roost(self) -> bool {
         use PuffKind::{DarkDirt, Grass, LightDirt, Snow, Spray, Water};
@@ -833,7 +854,7 @@ impl ShotPuffs {
             self.add(PuffKind::Flare, d.position, Vec3::ZERO);
             if let Some(glow) = self.puffs.last_mut() {
                 // The glow is made anew every frame, so only its place in the fade matters.
-                glow.age = glow.life * (1.0 - (d.ttl / 5.0).clamp(0.05, 0.8));
+                glow.age = glow.life * (1.0 - d.ttl / d.life);
             }
         }
         // 0x101a2370: the canister bursts once, when it starts to fall.
@@ -1187,6 +1208,7 @@ impl ShotPuffs {
         up: Vec3,
         detail: f32,
         rects: &PuffRects,
+        light: &dyn Fn(Vec3) -> Vec3,
     ) -> [Batch; SLOTS] {
         let ahead = up.cross(right);
         let mut out: [Batch; SLOTS] = std::array::from_fn(|_| Batch::default());
@@ -1234,6 +1256,15 @@ impl ShotPuffs {
                 let [b, g, r] = LEAVES[((shade * 4.0) as usize).min(3)];
                 let leaf = Color::srgb_u8(r, g, b).to_linear();
                 color = [leaf.red, leaf.green, leaf.blue, p.alpha()];
+            }
+            if p.kind.takes_light() {
+                let lit = light(p.pos);
+                color = [
+                    color[0] * lit.x,
+                    color[1] * lit.y,
+                    color[2] * lit.z,
+                    color[3],
+                ];
             }
             let (u0, u1) = if p.kind == PuffKind::CarFlame {
                 let wide = 1.0 / CAR_FLAME_FRAMES as f32;
@@ -1291,6 +1322,118 @@ impl ShotPuffs {
     }
 }
 
+/// The lights round the camera, for smoke and dust in Classic (0x101190c0).
+#[derive(SystemParam)]
+pub struct PuffLights<'w, 's> {
+    config: Option<Res<'w, I82RenderConfig>>,
+    ambient: Option<Res<'w, GlobalAmbientLight>>,
+    sun: Query<'w, 's, &'static DirectionalLight>,
+    lamps: Query<
+        'w,
+        's,
+        (
+            &'static PointLight,
+            &'static GlobalTransform,
+            &'static InheritedVisibility,
+        ),
+    >,
+    beams: Query<
+        'w,
+        's,
+        (
+            &'static SpotLight,
+            &'static GlobalTransform,
+            &'static InheritedVisibility,
+        ),
+    >,
+}
+
+/// What [`PuffLights`] found, in screen values.
+#[derive(Default)]
+struct SeenLights {
+    /// `None` outside Classic, where smoke keeps its own colour.
+    base: Option<Vec3>,
+    /// Place, colour and range.
+    lamps: Vec<(Vec3, Vec3, f32)>,
+    /// Place and direction of lit headlights, and their colour.
+    beams: Vec<(Vec3, Vec3, Vec3)>,
+}
+
+fn on_screen(linear: Vec3) -> Vec3 {
+    linear
+        .clamp(Vec3::ZERO, Vec3::ONE)
+        .powf(1.0 / headlight::SCREEN_GAMMA)
+}
+
+impl PuffLights<'_, '_> {
+    fn seen(&self) -> SeenLights {
+        let retail = |sun: &&DirectionalLight| sun.shadow_depth_bias == headlight::RETAIL_SUN_MARK;
+        let classic = (self.config.as_deref())
+            .is_some_and(|c| !c.enhanced_lighting && !c.hardware_raytracing);
+        let (Some(ambient), Some(sun), true) = (
+            self.ambient.as_deref(),
+            self.sun.iter().find(retail),
+            classic,
+        ) else {
+            return SeenLights::default();
+        };
+        let color = |c: Color| c.to_linear().to_vec3();
+        let share = |v: f32, full: f32| v / full;
+        // The direction does not matter to a puff, and nothing is squared.
+        let base =
+            on_screen(
+                color(ambient.color) * share(ambient.brightness, headlight::RETAIL_FULL_AMBIENT),
+            ) + on_screen(color(sun.color) * share(sun.illuminance, headlight::RETAIL_FULL_SUN));
+        let lamps = (self.lamps.iter())
+            .filter(|(lamp, _, shown)| lamp.radius < 0.0 && shown.get())
+            .map(|(lamp, at, _)| {
+                let level = share(lamp.intensity, headlight::RETAIL_LAMP_INTENSITY);
+                (
+                    at.translation(),
+                    on_screen(color(lamp.color) * level),
+                    lamp.range,
+                )
+            })
+            .collect();
+        let beams = (self.beams.iter())
+            .filter(|(beam, _, shown)| beam.intensity > 0.0 && shown.get())
+            .map(|(beam, at, _)| {
+                (
+                    at.translation(),
+                    *at.forward(),
+                    on_screen(color(beam.color)),
+                )
+            })
+            .collect();
+        SeenLights {
+            base: Some(base),
+            lamps,
+            beams,
+        }
+    }
+}
+
+impl SeenLights {
+    /// By how much a puff here dims, for linear colours.
+    fn at(&self, place: Vec3) -> Vec3 {
+        let Some(mut sum) = self.base else {
+            return Vec3::ONE;
+        };
+        let reach = |from: Vec3, range: f32| {
+            (1.0 - from.distance_squared(place) / (range * range)).max(0.0) * 0.5
+        };
+        for &(from, color, range) in &self.lamps {
+            sum += color * reach(from, range);
+        }
+        let (inner, outer) = (25f32.to_radians().cos(), 37.5f32.to_radians().cos());
+        for &(from, along, color) in &self.beams {
+            let inside = ((place - from).normalize_or_zero().dot(along) - outer) / (inner - outer);
+            sum += color * reach(from, headlight::BEAM_RANGE) * inside.clamp(0.0, 1.0);
+        }
+        sum.min(Vec3::ONE).powf(headlight::SCREEN_GAMMA)
+    }
+}
+
 pub fn shot_puffs_system(
     mut commands: Commands,
     time: Res<Time>,
@@ -1304,6 +1447,7 @@ pub fn shot_puffs_system(
     cars: Query<(&SimVehicleVisual, &Transform)>,
     skins: Query<(&ChildOf, &VehicleShockSkin)>,
     lamps: Query<(&ChildOf, &i82_render::VehicleLamp)>,
+    lights: PuffLights,
 ) {
     let (Some(sim), Some(vfx)) = (sim, vfx) else {
         return;
@@ -1371,12 +1515,14 @@ pub fn shot_puffs_system(
         })
         .collect();
     state.burn_cars(&sim.session, &bodies, time.delta_secs().min(0.1));
+    let lights = lights.seen();
     let batches = state.batches(
         cam.translation(),
         cam.right().into(),
         cam.up().into(),
         sim.session.world.particle_detail.clamp(0.0, 1.0),
         &vfx.puff_rects,
+        &|at| lights.at(at),
     );
     for (batch, (mesh, entity)) in batches.into_iter().zip(&state.slots) {
         let Ok(mut visible) = shown.get_mut(*entity) else {
@@ -1477,6 +1623,24 @@ mod tests {
     }
 
     #[test]
+    fn smoke_takes_the_light_of_the_place() {
+        let lights = SeenLights {
+            base: Some(Vec3::ZERO),
+            lamps: vec![(Vec3::ZERO, Vec3::X, 20.0)],
+            beams: vec![(Vec3::X * 100.0, Vec3::Z, Vec3::ONE)],
+        };
+        let near = |at: Vec3, want: Vec3| {
+            let seen = on_screen(lights.at(at));
+            assert!(seen.distance(want) < 1e-3, "{seen}");
+        };
+        near(Vec3::ZERO, Vec3::X * 0.5);
+        near(Vec3::Z * -21.0, Vec3::ZERO);
+        near(Vec3::new(100.0, 0.0, 30.0), Vec3::splat(0.375));
+        assert_eq!(SeenLights::default().at(Vec3::ZERO), Vec3::ONE);
+        assert!(PuffKind::Soot.takes_light() && !PuffKind::Fire.takes_light());
+    }
+
+    #[test]
     fn smoke_covers_the_flame_behind_it_and_age_order_stays() {
         let picture =
             |w: u32| i82_render::texture::short_mips(w, 32, vec![200; (w * 32 * 4) as usize], 1);
@@ -1505,7 +1669,9 @@ mod tests {
             puffs.add(kind, Vec3::Z * z, Vec3::ZERO);
             puffs.puffs.last_mut().unwrap().class = 0;
         }
-        let out = puffs.batches(Vec3::ZERO, Vec3::NEG_X, Vec3::Y, 1.0, &rects);
+        let out = puffs.batches(Vec3::ZERO, Vec3::NEG_X, Vec3::Y, 1.0, &rects, &|_| {
+            Vec3::ONE
+        });
         let depths: Vec<f32> = out[SHARED].pos.iter().step_by(4).map(|p| p[2]).collect();
         assert_eq!(depths, [30.0, 15.0, 9.0]);
         assert!(out[..SHARED].iter().all(Batch::is_empty));

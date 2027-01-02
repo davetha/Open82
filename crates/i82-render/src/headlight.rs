@@ -34,7 +34,7 @@ pub fn retail_level(screen: f32) -> f32 {
     screen.clamp(0.0, 1.0).powf(SCREEN_GAMMA)
 }
 
-const SCREEN_GAMMA: f32 = 2.2;
+pub const SCREEN_GAMMA: f32 = 2.2;
 
 /// 0x1011097c: the square of the cosine, with no shine.
 fn with_retail_sun(source: &str) -> Option<String> {
@@ -106,6 +106,40 @@ fn with_screen_fog(source: &str) -> Option<String> {
     (source.matches(FOG_RAMP).count() == 1).then(|| source.replace(FOG_RAMP, &mixed))
 }
 
+/// `PointLight::radius` of a lamp that lights like the original, and how bright it is at most.
+pub const RETAIL_LAMP_MARK: f32 = -1.0;
+pub const RETAIL_LAMP_INTENSITY: f32 = 4.0 * std::f32::consts::PI * 1000.0;
+
+const LAMP_START: &str = "let light_to_frag = (*light).position_radius.xyz - P;
+    let L = normalize(light_to_frag);";
+
+/// 0x10111e85: a lamp adds half its colour times `1 - d²/r²`, whichever way the surface faces.
+fn with_retail_lamps(source: &str) -> Option<String> {
+    let lamp = format!(
+        "if (*light).position_radius.w < 0.0 {{
+        let away = (*light).position_radius.xyz - P;
+        let reach = saturate(1.0 - dot(away, away) * (*light).color_inverse_square_range.w);
+        let level = pow((*light).color_inverse_square_range.rgb / 1000.0, vec3(1.0 / {SCREEN_GAMMA}));
+        return diffuse_color * retail_more(N, level * 0.5 * reach) / view_bindings::view.exposure;
+    }}
+    {LAMP_START}"
+    );
+    // All lights of a place are added up before the picture is applied, so each needs the others.
+    let sum = format!(
+        "
+var<private> retail_sum: vec3<f32> = vec3<f32>(0.0);
+
+fn retail_more(N: vec3<f32>, more: vec3<f32>) -> vec3<f32> {{
+    let base = select(vec3(0.2), retail_light(N), retail_lit());
+    let before = saturate(base + retail_sum);
+    retail_sum += more;
+    return pow(saturate(base + retail_sum), vec3({SCREEN_GAMMA})) - pow(before, vec3({SCREEN_GAMMA}));
+}}
+"
+    );
+    (source.matches(LAMP_START).count() == 1).then(|| source.replace(LAMP_START, &lamp) + &sum)
+}
+
 const SPOT_RETURN: &str = "return point_light * spot_attenuation * texture_sample;";
 
 /// Bevy 0.20.1 leaves the clear coat without a normal when ambient occlusion brings the normal
@@ -138,7 +172,11 @@ fn patch_bevy_shaders(
         let patched = shaders.get(*id).and_then(|s| {
             let source = s.source.as_str();
             if s.path.ends_with("pbr_lighting.wesl") {
-                Some(with_beam(source).and_then(|s| with_retail_sun(&s)))
+                Some(
+                    with_beam(source)
+                        .and_then(|s| with_retail_sun(&s))
+                        .and_then(|s| with_retail_lamps(&s)),
+                )
             } else if s.path.ends_with("pbr_ambient.wesl") {
                 Some(with_retail_ambient(source))
             } else if s.path.ends_with("pbr_functions.wesl") {
@@ -165,7 +203,7 @@ fn patch_bevy_shaders(
     }
 }
 
-/// 0x10113b60: `0.5 * (1 - d²/R²)`, added to the vertex light before the picture is applied.
+/// 0x10113b60: `0.5 * (1 - d²/R²)`, fading evenly over the edge of the cone (0x10115224), added to the vertex light before the picture is applied.
 /// That sum was made in screen values. Lights of the new presets count as a dim 0.2.
 fn with_beam(source: &str) -> Option<String> {
     let full = BEAM_INTENSITY / (4.0 * std::f32::consts::PI);
@@ -173,9 +211,9 @@ fn with_beam(source: &str) -> Option<String> {
     let beam = format!(
         "if abs((*light).color_inverse_square_range.w - {mark:e}) < 1e-9 {{
         let reach = saturate(1.0 - dot(light_to_frag, light_to_frag) * {mark:e});
-        let base = select(vec3(0.2), retail_light((*input).layers[LAYER_BASE].N), retail_lit());
-        return (*input).diffuse_color * (*light).color_inverse_square_range.rgb / {full:.1}
-            * (pow(saturate(base + 0.5 * reach), vec3({SCREEN_GAMMA})) - pow(base, vec3({SCREEN_GAMMA}))) * spot_attenuation / view_bindings::view.exposure;
+        let level = pow((*light).color_inverse_square_range.rgb / {full:.1}, vec3(1.0 / {SCREEN_GAMMA}));
+        return (*input).diffuse_color * retail_more((*input).layers[LAYER_BASE].N, level * 0.5 * reach * attenuation)
+            / view_bindings::view.exposure;
     }}
     {SPOT_RETURN}"
     );
@@ -216,7 +254,7 @@ mod tests {
         app.add_plugins((MinimalPlugins, AssetPlugin::default()));
         app.init_asset::<Shader>();
         let shader = Shader::from_wesl(
-            format!("fn f() {{ {SUN_DIRECTION} {SPOT_RETURN} }}"),
+            format!("fn f() {{ {SUN_DIRECTION} {LAMP_START} {SPOT_RETURN} }}"),
             "x/pbr_lighting.wesl",
         );
         let handle = app.world_mut().resource_mut::<Assets<Shader>>().add(shader);

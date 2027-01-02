@@ -10,6 +10,7 @@ use i82_formats::mrm::MrmTerrain;
 use i82_formats::sbx::{MAT_FLAG_ADDITIVE, MAT_FLAG_UNLIT, SbxModel};
 use i82_vfs::VfsProvider;
 
+use crate::headlight::{RETAIL_LAMP_INTENSITY, RETAIL_LAMP_MARK};
 use crate::model::{
     ModelLod, StaticSbxPrototypeCache, resolve_sbx_bytes, safe_transform_from_mat4,
     sbx_has_moving_animation, spawn_sbx_ambient_prop_clip, spawn_sbx_gate_prop,
@@ -446,8 +447,10 @@ pub fn spawn_arena(
     // (m04: 102, m09: 102, t23: 103, t08: 9). Deduplicate tight clusters within 8 m and cap
     // unshadowed lights (16 on WebGL2 CPU-clustered wasm32, 128 on Native) so dark tunnels glow
     // without crushing WebGL2 fragment/cluster performance (Wave 220).
+    let filmed = cfg.enhanced_lighting || cfg.hardware_raytracing;
     let max_arena_point_lights: usize = if cfg!(target_arch = "wasm32") {
-        16
+        // Classic's lamps reach less far, so few of them meet in one place.
+        if filmed { 16 } else { 48 }
     } else {
         128
     };
@@ -465,7 +468,7 @@ pub fn spawn_arena(
         let range = if cfg.enhanced_lighting {
             light.radius.max(light.distance).clamp(25.0, 90.0)
         } else {
-            light.radius.max(light.distance).clamp(8.0, 90.0)
+            light.radius.max(light.distance)
         };
         if placed_lights
             .iter()
@@ -474,16 +477,17 @@ pub fn spawn_arena(
             continue;
         }
         placed_lights.push(pos);
-        let intensity = if cfg.enhanced_lighting || cfg.hardware_raytracing {
-            140_000.0
+        let (intensity, radius) = if filmed {
+            (140_000.0, 0.0)
         } else {
-            (range * range * 45.0).clamp(4_000.0, 45_000.0)
+            (RETAIL_LAMP_INTENSITY, RETAIL_LAMP_MARK)
         };
         commands.spawn((
             PointLight {
                 color: Color::srgb_u8(light.color_rgb[0], light.color_rgb[1], light.color_rgb[2]),
                 intensity,
                 range,
+                radius,
                 shadow_maps_enabled: false,
                 ..default()
             },
