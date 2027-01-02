@@ -539,6 +539,7 @@ pub struct SimSession {
     pub match_potato_timer_sec: u32,
     pub match_condition_limit: u32,
     pub low_gravity: bool,
+    pub land_mines: bool,
     /// Lost Features weather, or `None` for the map's own.
     pub lost_weather: i82_formats::ascii::WeatherKind,
     /// New raindrops on the screen, as fractions of its size. The client takes them.
@@ -1388,6 +1389,7 @@ impl SimSession {
             match_potato_timer_sec: 60,
             match_condition_limit: 0,
             low_gravity: false,
+            land_mines: false,
             lost_weather: Default::default(),
             screen_drops: Vec::new(),
             match_team_count: 0,
@@ -3328,6 +3330,65 @@ impl SimSession {
     pub fn set_low_gravity(&mut self, on: bool) {
         self.low_gravity = on && self.mission_runtime.is_none();
         self.world.set_low_gravity(self.low_gravity);
+    }
+
+    /// The map mine of 1999 (`Land_Mine_Object`, 0x1008a840): strength 5000, so a blast of 12.5 m.
+    /// No map places one, and its own trigger forgot to ignore the sign of the distance, so it went
+    /// off for cars far away. Ours waits for a car to drive over it. Offline arenas only.
+    pub fn set_land_mines(&mut self, on: bool) {
+        self.land_mines = on && self.mission_runtime.is_none() && self.local_peer_id.is_none();
+        self.hazards
+            .retain(|h| h.owner_vehicle_id != weapons::LAND_MINE_OWNER);
+        if !self.land_mines {
+            return;
+        }
+        let spawns: Vec<Vec3> = (self.world.spawn_points.iter().map(|s| s.position))
+            .chain(self.vehicles.iter().map(|v| v.position))
+            .collect();
+        let mut laid: Vec<Vec3> = Vec::new();
+        let mut seed = 0x1999_u32;
+        let mut part = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for try_no in 0..2000 {
+            if laid.len() == 24 || spawns.is_empty() {
+                break;
+            }
+            let from = spawns[try_no % spawns.len()];
+            let (angle, far) = (part() * std::f32::consts::TAU, 25.0 + part() * 135.0);
+            let at = from + Vec3::new(angle.cos(), 0.0, angle.sin()) * far;
+            let ground = self.world.sample_ground_below(at, from.y + 6.0);
+            let at = at.with_y(ground.height);
+            let inside = (64.0..=4032.0).contains(&at.x) && (64.0..=4032.0).contains(&at.z);
+            let body = at + Vec3::Y * 0.1;
+            if !inside
+                || ground.normal.y < 0.97
+                || (at.y - from.y).abs() > 6.0
+                || (self.world.resolve_horizontal_collision(body, 2.5, 0.9)).is_some()
+                || spawns.iter().any(|s| s.distance(at) < 18.0)
+                || laid.iter().any(|m| m.distance(at) < 20.0)
+            {
+                continue;
+            }
+            laid.push(at);
+            let id = self.next_id;
+            self.next_id += 1;
+            self.hazards.push(Hazard {
+                fire_strip: None,
+                mine_sensor_is_driver: false,
+                source_driver: None,
+                id,
+                owner_vehicle_id: weapons::LAND_MINE_OWNER,
+                kind: HazardKind::ProximityMine,
+                position: at,
+                radius: 2.0,
+                damage: 5000.0,
+                remaining_life: f32::MAX,
+                arm_delay: 0.,
+                cosmetic: false,
+            });
+        }
     }
 
     /// Two of these weathers ship in the DLL but no map uses them. Missions keep their own.

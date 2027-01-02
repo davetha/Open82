@@ -699,7 +699,11 @@ fn a_slide_down_a_cliff_starts_slowly() {
     let mut longest = 0;
     for i in 0..400 {
         let mut ped = sim.pedestrian.clone();
-        ped.position = Vec3::new(1634.0 + (i % 20) as f32, 0.0, 1500.0 + (i / 20) as f32 * 3.0);
+        ped.position = Vec3::new(
+            1634.0 + (i % 20) as f32,
+            0.0,
+            1500.0 + (i / 20) as f32 * 3.0,
+        );
         ped.position.y = sim.world.sample_ground(ped.position.with_y(500.0)).height;
         ped.velocity = Vec3::ZERO;
         ped.grounded = true;
@@ -718,4 +722,32 @@ fn a_slide_down_a_cliff_starts_slowly() {
         }
     }
     assert!(longest > 40, "nobody slid: {longest}");
+}
+
+/// The map mine nobody ever placed: it lies still until a car drives over it.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn land_mines_wait_for_a_car() {
+    for level in ["m10", "m05", "m12", "m14"] {
+        let Some(mut sim) = load_test_session_mode(level, GameMode::KillFest, false) else {
+            return;
+        };
+        sim.set_land_mines(true);
+        assert!(sim.hazards.len() >= 12, "{level}: {}", sim.hazards.len());
+        let count = sim.hazards.len();
+        for _ in 0..80 * 12 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        assert_eq!(sim.hazards.len(), count, "{level}: one went off by itself");
+        let whole = sim.vehicles[0].armor;
+        sim.vehicles[0].position = sim.hazards[0].position + Vec3::Y * 0.5;
+        for _ in 0..20 {
+            sim.step(FIXED_DT, &PlayerCommand::default());
+        }
+        assert!(sim.hazards.len() < count, "{level}");
+        let lost = whole - sim.vehicles[0].armor;
+        assert!((3500.0..=5001.0).contains(&lost), "{level} {lost}");
+        sim.set_land_mines(false);
+        assert!(sim.hazards.is_empty());
+    }
 }

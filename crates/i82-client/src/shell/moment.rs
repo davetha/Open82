@@ -49,6 +49,7 @@ impl Moment {
             time_limit_min: None,
             condition_limit: None,
             low_gravity: self.session.low_gravity,
+            land_mines: self.session.land_mines,
             weather: self.session.lost_weather,
             custom_ai_roster: None,
         }

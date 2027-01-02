@@ -921,6 +921,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
         pending.next_time_limit_min = Some(0);
         pending.next_condition_limit = Some(0);
         pending.next_low_gravity = Some(false);
+        pending.next_land_mines = Some(false);
         pending.next_weather = Some(Default::default());
         pending.clear_custom_ai_roster = true;
         pending.next_custom_ai_roster = None;
@@ -940,6 +941,7 @@ fn queue_launch_spec(shell: &mut ShellState, pending: &mut PendingSceneReload, s
             pending.next_time_limit_min = Some(tl);
         }
         pending.next_low_gravity = Some(spec.low_gravity);
+        pending.next_land_mines = Some(spec.land_mines);
         pending.next_weather = Some(spec.weather);
         if let Some(cl) = spec.condition_limit {
             pending.next_condition_limit = Some(cl);
@@ -1072,6 +1074,7 @@ fn queue_arena_launch(
             time_limit_min: None,
             condition_limit: None,
             low_gravity: false,
+            land_mines: false,
             weather: Default::default(),
             custom_ai_roster: None,
         },
@@ -1672,6 +1675,7 @@ fn shell_button_system(
                             time_limit_min: Some(p.time_limit_min),
                             condition_limit: Some(p.condition_limit),
                             low_gravity: shell.ia_low_gravity && shell.lost_features,
+                            land_mines: shell.ia_land_mines && shell.lost_features,
                             weather: shell.ia_lost_weather(),
                             custom_ai_roster: None,
                         },
@@ -1703,6 +1707,7 @@ fn shell_button_system(
                         time_limit_min: Some(shell.ia_time_limit_min),
                         condition_limit: Some(shell.ia_condition_limit),
                         low_gravity: shell.ia_low_gravity && shell.lost_features,
+                        land_mines: shell.ia_land_mines && shell.lost_features,
                         weather: shell.ia_lost_weather(),
                         custom_ai_roster: roster,
                     },
@@ -1750,6 +1755,10 @@ fn shell_button_system(
             }
             ShellAction::ToggleIaLowGravity => {
                 shell.ia_low_gravity = !shell.ia_low_gravity;
+                shell.dirty = true;
+            }
+            ShellAction::ToggleIaLandMines => {
+                shell.ia_land_mines = !shell.ia_land_mines;
                 shell.dirty = true;
             }
             ShellAction::CycleIaWeather => {

@@ -19,6 +19,7 @@ pub struct SavedGame {
     pub time_limit_min: u32,
     pub condition_limit: u32,
     pub low_gravity: bool,
+    pub land_mines: bool,
     pub weather: usize,
     pub roster: Vec<CustomBotConfig>,
     pub use_roster: bool,
@@ -60,6 +61,7 @@ impl ShellState {
             time_limit_min: self.ia_time_limit_min,
             condition_limit: self.ia_condition_limit,
             low_gravity: self.ia_low_gravity,
+            land_mines: self.ia_land_mines,
             weather: self.ia_weather,
             roster: self.ia_custom_roster.clone(),
             use_roster: self.ia_use_custom_roster,
@@ -92,6 +94,7 @@ impl ShellState {
         self.ia_time_limit_min = game.time_limit_min;
         self.ia_condition_limit = game.condition_limit;
         self.ia_low_gravity = game.low_gravity;
+        self.ia_land_mines = game.land_mines;
         self.ia_weather = game.weather;
         self.ia_custom_roster = game.roster;
         self.ia_use_custom_roster = game.use_roster;

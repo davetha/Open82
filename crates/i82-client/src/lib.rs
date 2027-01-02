@@ -454,6 +454,7 @@ pub struct PendingSceneReload {
     pub next_time_limit_min: Option<u32>,
     pub next_condition_limit: Option<u32>,
     pub next_low_gravity: Option<bool>,
+    pub next_land_mines: Option<bool>,
     pub next_weather: Option<i82_formats::ascii::WeatherKind>,
     pub next_custom_ai_roster: Option<Vec<i82_sim::CustomBotConfig>>,
     pub clear_custom_ai_roster: bool,
@@ -8281,7 +8282,13 @@ pub fn sync_sim_visuals_system(
                 && let Some(ent) = cache.spawn(
                     &mut commands,
                     Some(sim_res.arena_root),
-                    Transform::from_translation(h.position + Vec3::Y * 0.14),
+                    // A map mine is bigger: it has to be seen from a moving car.
+                    Transform::from_translation(h.position + Vec3::Y * 0.14).with_scale(
+                        Vec3::splat(match h.owner_vehicle_id {
+                            i82_sim::weapons::LAND_MINE_OWNER => 2.5,
+                            _ => 1.0,
+                        }),
+                    ),
                     "mdmine.sbx",
                     ModelLod::Lod1,
                     lit,
@@ -12500,6 +12507,10 @@ pub fn process_pending_reload(
         .next_low_gravity
         .take()
         .unwrap_or_else(|| active_sim.as_ref().is_some_and(|s| s.session.low_gravity));
+    let land_mines = pending
+        .next_land_mines
+        .take()
+        .unwrap_or_else(|| active_sim.as_ref().is_some_and(|s| s.session.land_mines));
     let lost_weather = pending.next_weather.take().unwrap_or_else(|| {
         active_sim
             .as_ref()
@@ -12607,6 +12618,7 @@ pub fn process_pending_reload(
                 new_sim.session.bail_out_dive = sh.bail_out_dive;
             }
             new_sim.session.set_low_gravity(low_gravity);
+            new_sim.session.set_land_mines(land_mines);
             new_sim.session.set_lost_weather(lost_weather);
             new_sim.session.set_local_peer_id(preserved_peer_id);
             new_sim

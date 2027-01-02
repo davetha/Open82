@@ -1400,6 +1400,8 @@ pub enum HazardKind {
 }
 
 pub(crate) const POP_UP_RADIUS: f32 = 4.2;
+/// Nobody's: whoever drives over a map mine did it to themselves.
+pub const LAND_MINE_OWNER: u32 = u32::MAX;
 pub(crate) const POP_UP_LIFE: f32 = 14.;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3174,9 +3176,10 @@ fn detonate(
         visual_explosions.push(explosion);
         return;
     }
+    let laid = howner != LAND_MINE_OWNER;
     blasts.push(BlastSource {
         event: events.len(),
-        owner: Some(howner),
+        owner: laid.then_some(howner),
         damage: hdmg,
         scripted: owner_scripted,
         class,
@@ -3198,6 +3201,7 @@ fn detonate(
                 1.
             };
             let dmg = hdmg * falloff * mult;
+            let howner = if laid { howner } else { v_splash.id };
             let killed = v_splash.apply_actor_damage(dmg, v_splash.id ^ 7);
             apply_explosion_knockback(v_splash, blast_pos, hdmg * falloff);
             events.push(SimEvent::VehicleHit {

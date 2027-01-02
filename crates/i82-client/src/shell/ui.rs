@@ -206,6 +206,7 @@ pub enum ShellAction {
     CycleIaCondition(i32),
     ToggleIaCustomRoster,
     ToggleIaLowGravity,
+    ToggleIaLandMines,
     CycleIaWeather,
     HostCycleWeather,
     CycleCustomBotLevel(usize, i32),
@@ -2597,6 +2598,14 @@ fn render_instant_action_screen(
             "Low Gravity [LOST]",
             if shell.ia_low_gravity { "ON" } else { "OFF" },
             ShellAction::ToggleIaLowGravity,
+            chrome,
+        );
+        spawn_push_btn(
+            commands,
+            left,
+            "Land Mines [LOST]",
+            on_off(shell.ia_land_mines),
+            ShellAction::ToggleIaLandMines,
             chrome,
         );
         spawn_push_btn(
@@ -5466,7 +5475,7 @@ fn render_lost_features_screen(
     spawn_push_btn(
         commands,
         parent,
-        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / Save Here (F6, F8) / Slow Motion / View Other Cars / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
+        "Lost Features Mod (Cut Bikes / UFO / Heli / Robot / m07a / Low Gravity / Land Mines / Cut Weapons / Cut Audio / Base Signs / Old Loading Screen / Binoculars / Save Here (F6, F8) / Slow Motion / View Other Cars / Chase Distance / 3D Explosions / Desert Plants / Punch on Foot / Uncut Meeting at the Base)",
         if shell.lost_features { "ON" } else { "OFF" },
         ShellAction::LostToggleMaster,
         chrome,

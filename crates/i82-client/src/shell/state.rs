@@ -45,6 +45,7 @@ pub struct LaunchSpec {
     pub time_limit_min: Option<u32>,
     pub condition_limit: Option<u32>,
     pub low_gravity: bool,
+    pub land_mines: bool,
     pub weather: WeatherKind,
     pub custom_ai_roster: Option<Vec<CustomBotConfig>>,
 }
@@ -722,6 +723,7 @@ pub struct ShellState {
     pub ia_time_limit_min: u32,
     pub ia_condition_limit: u32,
     pub ia_low_gravity: bool,
+    pub ia_land_mines: bool,
     /// Index into [`LOST_WEATHERS`].
     pub ia_weather: usize,
     pub ia_custom_roster: Vec<CustomBotConfig>,
@@ -877,6 +879,7 @@ impl ShellState {
             ia_skill: 1,
             ia_time_limit_min: 0,
             ia_low_gravity: false,
+            ia_land_mines: false,
             ia_weather: 0,
             ia_condition_limit: 0,
             ia_custom_roster: vec![
@@ -1288,6 +1291,7 @@ pub struct LobbyChoices {
     ia_time_limit_min: u32,
     ia_condition_limit: u32,
     ia_low_gravity: bool,
+    ia_land_mines: bool,
     ia_weather: usize,
     ia_custom_roster: Vec<CustomBotConfig>,
     ia_use_custom_roster: bool,
@@ -1331,6 +1335,7 @@ impl LobbyChoices {
             ia_time_limit_min: shell.ia_time_limit_min,
             ia_condition_limit: shell.ia_condition_limit,
             ia_low_gravity: shell.ia_low_gravity,
+            ia_land_mines: shell.ia_land_mines,
             ia_weather: shell.ia_weather,
             ia_custom_roster: shell.ia_custom_roster.clone(),
             ia_use_custom_roster: shell.ia_use_custom_roster,
@@ -1361,6 +1366,7 @@ impl LobbyChoices {
         shell.ia_time_limit_min = self.ia_time_limit_min;
         shell.ia_condition_limit = self.ia_condition_limit;
         shell.ia_low_gravity = self.ia_low_gravity;
+        shell.ia_land_mines = self.ia_land_mines;
         shell.ia_weather = self.ia_weather;
         shell.ia_custom_roster = self.ia_custom_roster;
         shell.ia_use_custom_roster = self.ia_use_custom_roster;
