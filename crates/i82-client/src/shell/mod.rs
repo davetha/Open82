@@ -2801,7 +2801,10 @@ fn shell_button_system(
                 *target = (*target as i32 + d).clamp(0, max_tier.max(0)) as u32;
                 let car = shell.current_vehicle(&catalog);
                 let all_weapons = weapons_with_lost(&catalog.garage, shell.lost_features);
-                if let Some(grid) = grid_for_vehicle(&catalog.garage, &car) {
+                // Shell 0x10034b4b: what the upgrade pushes out is only sold once it is paid for.
+                let refused = (trip_build.as_ref())
+                    .is_some_and(|before| shell.trip_refusal(before, &catalog).is_some());
+                if !refused && let Some(grid) = grid_for_vehicle(&catalog.garage, &car) {
                     let removed = shell
                         .garage
                         .evict_locked_internal_parts(&grid.spaces, &all_weapons);

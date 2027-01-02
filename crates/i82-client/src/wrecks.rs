@@ -119,10 +119,11 @@ pub fn throw_wheel(
 ) {
     let seed = id.wrapping_mul(31) ^ (wheel.wheel_index as u32 + 1).wrapping_mul(7919);
     let part = |shift: u32| ((seed.wrapping_mul(1_664_525) >> shift) & 0xff) as f32 / 255.0;
-    // 0x10068a34: sideways, up and a little along the car as it lies, also upside down.
+    // 0x10068a34: sideways, up and a little along the car as it lies, also upside down. The
+    // original divides a 15-bit number by 65535, so the first two reach half of 10 and 15.
     let out = Vec3::new(
-        wheel.base_pos.x.signum() * part(16) * 10.0,
-        part(8) * 15.0,
+        wheel.base_pos.x.signum() * part(16) * 5.0,
+        part(8) * 7.5,
         part(0) * 2.0 - 1.0,
     );
     let spin = Vec3::new(part(4), part(12), part(20)) * 2.0 - 1.0;
@@ -162,7 +163,7 @@ pub fn throw_weapons(
             let on_car = world.get::<Transform>(part).copied().unwrap_or_default();
             let at = car * on_car;
             let out = (at.translation - car.translation).normalize_or(Vec3::Y);
-            let scatter = Vec3::new(rand(16) * 10.0 - 5.0, rand(8) * 20.0, rand(0) * 10.0 - 5.0);
+            let scatter = Vec3::new(rand(16) * 10.0 - 5.0, rand(8) * 10.0, rand(0) * 10.0 - 5.0);
             world
                 .entity_mut(part)
                 .remove::<(MountedGun, VehicleExteriorBody)>()
@@ -198,12 +199,11 @@ pub fn wreck_fire(
     let detail = sim.world.particle_detail.clamp(0.0, 1.0);
     let most = 0.5 * detail + 0.5;
     let share = (1.0 - (eye.distance(at.translation) - 100.0 * most) / 200.0) * most;
-    let wind = sim.particle_wind();
     for k in 0..(4.0 * share).round().max(0.0) as u32 {
         let seed = seed.wrapping_add(k * 977).wrapping_mul(1_664_525);
         let part = |shift: u32| ((seed >> shift) & 0xff) as f32 / 255.0 - 0.5;
         let pos = at.translation + Vec3::new(part(24) * 2.0, 0.85 + part(16) * 0.5, part(8) * 2.0);
-        crate::puffs::fire(commands, pos, Vec3::Y * 2.0 + wind * 0.25);
+        crate::puffs::fire(commands, pos, Vec3::Y * 2.0);
     }
 }
 

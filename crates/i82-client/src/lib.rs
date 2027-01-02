@@ -1917,7 +1917,6 @@ pub struct VfxAssets {
     pub xplna_mats: [Handle<StandardMaterial>; 8],
     pub paint_spray_mat: Handle<StandardMaterial>,
     pub chip_gas_tex: Option<Handle<Image>>,
-    pub firx_mat: Handle<StandardMaterial>,
     pub rain_mat: Handle<StandardMaterial>,
     /// Retail `wfx_rain.tga` (DLL `0x1019cb20`, `arg2 == 0`): 0.4 s expanding water raindrop ripple.
     pub rain_ripple_mat: Handle<StandardMaterial>,
@@ -2005,7 +2004,7 @@ impl VfxAssets {
             let fname = format!("xplna{:02}.tga", i + 1);
             let t = load(&mut tex, images, &fname).or_else(|| flam_tex.clone());
             materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.94, 0.80, 0.95),
+                base_color: Color::WHITE,
                 base_color_texture: t,
                 emissive: LinearRgba::new(4.8, 2.2, 0.5, 1.0),
                 alpha_mode: AlphaMode::Add,
@@ -2068,7 +2067,7 @@ impl VfxAssets {
             });
         let frames: Vec<Image> = (1..=puffs::CAR_FLAME_FRAMES)
             .filter_map(|i| {
-                let picture = load(&mut tex, images, &format!("xplna{i:02}.tga"))?;
+                let picture = load(&mut tex, images, &format!("grdfir{i:02}.bmp"))?;
                 images.get(&picture).cloned()
             })
             .collect();
@@ -2078,7 +2077,7 @@ impl VfxAssets {
             .map(|sheet| images.add(sheet))
             .or_else(|| fire_tex.clone());
         let puff_mats = [
-            (flame_tex.clone(), AlphaMode::Blend),
+            (flame_tex.clone(), AlphaMode::Add),
             (smoke_tex.clone(), AlphaMode::Blend),
             (chip_tex.clone(), AlphaMode::Add),
             (havik_trail_tex, AlphaMode::Add),
@@ -2092,12 +2091,12 @@ impl VfxAssets {
             (dust_tex.clone(), AlphaMode::Blend),
             (flame_tex.clone(), AlphaMode::Add),
             (flame_tex.clone(), AlphaMode::Add),
-            (car_flame_tex, AlphaMode::Blend),
+            (car_flame_tex, AlphaMode::Add),
             (flame_tex.clone(), AlphaMode::Add),
             (dust_tex.clone(), AlphaMode::Blend),
             (smoke_tex.clone(), AlphaMode::Blend),
             (smoke_tex.clone(), AlphaMode::Blend),
-            (flame_tex.clone(), AlphaMode::Blend),
+            (flame_tex.clone(), AlphaMode::Add),
             (flare_tex.clone(), AlphaMode::Add),
             (dust_tex.clone(), AlphaMode::Blend),
             (tsmk_tex.clone(), AlphaMode::Blend),
@@ -2108,6 +2107,7 @@ impl VfxAssets {
             (water_spry_tex.clone(), AlphaMode::Blend),
             (grass_roost_tex.clone(), AlphaMode::Blend),
             (leaf_burst_tex.clone(), AlphaMode::Blend),
+            (firx_tex, AlphaMode::Blend),
             (trail_ribbon_tex, AlphaMode::Blend),
             (None, AlphaMode::Blend),
         ];
@@ -2227,7 +2227,8 @@ impl VfxAssets {
             grdfir_mats,
             oil_fire_fade_mats,
             skid_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.12, 0.12, 0.12, 0.65),
+                // 0x100a8fc6
+                base_color: Color::srgba_u8(128, 128, 128, 128),
                 base_color_texture: skid_tex,
                 alpha_mode: AlphaMode::Blend,
                 perceptual_roughness: 0.95,
@@ -2352,15 +2353,6 @@ impl VfxAssets {
                 ..default()
             }),
             chip_gas_tex,
-            firx_mat: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.94, 0.98, 1.0, 0.78),
-                base_color_texture: firx_tex,
-                alpha_mode: AlphaMode::Blend,
-                unlit: true,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
             rain_mat: materials.add(StandardMaterial {
                 base_color: Color::srgba(0.76, 0.84, 0.95, 0.62),
                 base_color_texture: rain_tex,
@@ -2593,7 +2585,8 @@ pub struct ScorchDecalVfx {
 // Retail 0x100a8970 / 0x100cc246. A full ribbon has 33 shared cross-sections.
 const SKID_SEGMENTS: usize = 32;
 const SKID_LIFETIME: f32 = 10.0;
-const SKID_FADE: f32 = 2.0;
+/// 0x100a8c7d: from the contact to the left.
+const SKID_WIDTH: f32 = 0.2;
 
 #[derive(Component)]
 struct SkidRibbon {
@@ -2605,7 +2598,6 @@ struct SkidSample {
     center: Vec3,
     surface: u8,
     half_width: Vec3,
-    distance: f32,
 }
 
 impl SkidSample {
@@ -2631,10 +2623,9 @@ impl SkidSample {
         let lateral = v.velocity.cross(ground.normal).normalize_or(v.right());
         Some(Self {
             // Above the crossings, which are lifted 5 cm, and below oil and fire.
-            center: probe.with_y(ground.height + 0.07),
+            center: probe.with_y(ground.height + 0.07) - lateral * (SKID_WIDTH * 0.5),
             surface: ground.surface_index,
-            half_width: lateral * 0.2,
-            distance: 0.0,
+            half_width: lateral * (SKID_WIDTH * 0.5),
         })
     }
 }
@@ -2670,7 +2661,6 @@ impl SkidStrip {
                     return false;
                 }
                 if self.samples.len() == SKID_SEGMENTS + 1 {
-                    // Preserve the exact seam (including texture phase) across strips.
                     self.samples.clear();
                     self.samples.push(last);
                     self.mesh = None;
@@ -2679,7 +2669,6 @@ impl SkidStrip {
                 if sample.half_width.dot(last.half_width) < 0.0 {
                     sample.half_width = -sample.half_width;
                 }
-                sample.distance = last.distance + step;
             }
         }
         if self.samples.is_empty() {
@@ -2698,7 +2687,8 @@ impl SkidStrip {
             let center = sample.center;
             positions.push((center - sample.half_width).to_array());
             positions.push((center + sample.half_width).to_array());
-            let v = sample.distance / 1.45;
+            // 0x100a8fc6: the whole picture between two samples.
+            let v = i as f32;
             uvs.extend([[0.0, v], [1.0, v]]);
             if i > 0 {
                 let a = (2 * i - 2) as u16;
@@ -2769,27 +2759,15 @@ impl ActiveSim {
     }
 }
 
-fn skid_opacity(age: f32) -> f32 {
-    let t = ((SKID_LIFETIME - age) / SKID_FADE).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn fade_skid_ribbons(
+/// 0x100a8856: they do not fade.
+fn end_skid_ribbons(
     mut commands: Commands,
     time: Res<Time>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    ribbons: Query<(Entity, &SkidRibbon, &Mesh3d)>,
+    ribbons: Query<(Entity, &SkidRibbon)>,
 ) {
-    for (entity, ribbon, handle) in &ribbons {
-        let age = time.elapsed_secs() - ribbon.born;
-        if age >= SKID_LIFETIME {
+    for (entity, ribbon) in &ribbons {
+        if time.elapsed_secs() - ribbon.born >= SKID_LIFETIME {
             commands.entity(entity).despawn();
-        } else if age > SKID_LIFETIME - SKID_FADE
-            && let Some(mut mesh) = meshes.get_mut(&handle.0)
-            && let Some(VertexAttributeValues::Float32x4(colors)) =
-                mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
-        {
-            colors.fill([1.0, 1.0, 1.0, skid_opacity(age)]);
         }
     }
 }
@@ -2833,8 +2811,9 @@ pub struct ExplosionFlash {
     pub max_age: f32,
 }
 
+/// Where a shot went off. The picture stands a little nearer to the eye, or a wall would cut it.
 #[derive(Component)]
-pub struct AnimatedXplna;
+pub struct AnimatedXplna(Option<Vec3>);
 
 /// Retail DLL `0x10068594..0x10068636` / `0x101915ea` (R8): 16 radial explosion parents
 /// (speed 8 m/s, 0.5 s lifetime, decel `-v0 / T`, spawning `pfx_oilfire.tga` every 0.1 s).
@@ -6149,17 +6128,18 @@ pub fn step_simulation_system(
                     // Wave 43A (A2): retail 8-frame xplna01..08.tga animated explosion billboard
                     commands.spawn((
                         ParticleVfx {
-                            velocity: Vec3::new(0.0, 1.2, 0.0),
+                            // 0x101918b5: fifteen metres wide at the impact, for its eight pictures.
+                            velocity: Vec3::ZERO,
                             age: 0.0,
-                            max_age: 0.56,
-                            start_scale: 1.6,
-                            end_scale: (*radius * 1.15).clamp(3.2, 9.5),
+                            max_age: 8.0 / 12.0,
+                            start_scale: 15.0,
+                            end_scale: 15.0,
                             gravity: 0.0,
                         },
-                        AnimatedXplna,
+                        AnimatedXplna(Some(*position)),
                         Mesh3d(vfx_assets.billboard_mesh.clone()),
                         MeshMaterial3d(vfx_assets.xplna_mats[0].clone()),
-                        Transform::from_translation(*position + Vec3::Y * 1.6),
+                        Transform::from_translation(*position),
                         ChildOf(sim_res.arena_root),
                     ));
                     // Retail-orphan wfx_burn.tga ground scorch decal (enabled in Lost Features mod)
@@ -6227,7 +6207,7 @@ pub fn step_simulation_system(
                                 end_scale: 9.0,
                                 gravity: 0.0,
                             },
-                            AnimatedXplna,
+                            AnimatedXplna(None),
                             Mesh3d(vfx_assets.billboard_mesh.clone()),
                             MeshMaterial3d(vfx_assets.xplna_mats[0].clone()),
                             Transform::from_translation(*position + Vec3::Y * 2.2),
@@ -6520,7 +6500,8 @@ pub fn step_simulation_system(
                                     gravity: 19.6,
                                 },
                                 SpinningParticle {
-                                    rate: 11.0 + s1 * 6.5,
+                                    // 0x101901c4
+                                    rate: (1.0 + s1.abs()).copysign(s1),
                                     phase: s2 * std::f32::consts::TAU,
                                 },
                                 Mesh3d(vfx_assets.billboard_mesh.clone()),
@@ -6615,31 +6596,7 @@ pub fn step_simulation_system(
                             }
                         }
                         WeaponClass::SpecialExtinguisher => {
-                            // W1: emit retail pfx_firx.tga extinguisher mist cloud around vehicle
-                            for k in 0..10 {
-                                let a = (k as f32) * std::f32::consts::TAU / 10.0;
-                                let ring = 1.1 + ((k % 2) as f32) * 0.65;
-                                commands.spawn((
-                                    ParticleVfx {
-                                        velocity: Vec3::new(
-                                            a.cos() * 2.6,
-                                            1.4 + (k % 3) as f32 * 0.5,
-                                            a.sin() * 2.6,
-                                        ),
-                                        age: 0.0,
-                                        max_age: 1.15,
-                                        start_scale: 1.0,
-                                        end_scale: 3.1,
-                                        gravity: -0.4,
-                                    },
-                                    Mesh3d(vfx_assets.billboard_mesh.clone()),
-                                    MeshMaterial3d(vfx_assets.firx_mat.clone()),
-                                    Transform::from_translation(
-                                        *position + Vec3::new(a.cos() * ring, 0.9, a.sin() * ring),
-                                    ),
-                                    ChildOf(sim_res.arena_root),
-                                ));
-                            }
+                            puffs::fire_x(&mut commands, *vehicle_id);
                         }
                         _ => {}
                     }
@@ -7216,6 +7173,7 @@ pub fn step_simulation_system(
                     let rate = i82_audio::event_speed(ev, &wav, now_secs);
                     if dist_scale > 0.0
                         && !is_looping_weapon_wav(&wav)
+                        && bank.in_earshot(ev_pos, listener_pos)
                         && bank.allow_copy(&wav, ev_pos, now_secs, min_int, rate)
                     {
                         let vol_mix = bank.volume_scale(&wav);
@@ -8583,13 +8541,13 @@ pub fn sync_sim_visuals_system(
                     let radial = (v.rotation.conjugate() * (cpos - v.position))
                         .normalize_or(Vec3::new(a.cos(), 0.6, a.sin()));
                     // Retail 0x1006923b..0x10069453: 10s lifetime, full parent velocity,
-                    // ~5 m/s radial direction + upward scatter up to 15 m/s + spin up to 2π rad/s.
+                    // ~5 m/s radial direction + up to 7.5 m/s upwards + spin up to 2π rad/s.
                     commands.entity(cent).insert(FlyingDebris {
                         velocity: v.velocity
                             + radial * 5.0
                             + Vec3::new(
                                 scatter(0) * 4.0,
-                                scatter(8).abs() * 15.0,
+                                scatter(8).abs() * 7.5,
                                 scatter(16) * 4.0,
                             ),
                         angular_velocity: Vec3::new(
@@ -10751,17 +10709,16 @@ pub fn sync_bunker_visuals_system(
                         .sample_ground(hulk_tf.translation)
                         .height;
                     for (idx, (chunk_ent, chunk_pos)) in chunks.into_iter().enumerate() {
-                        let h = ((bv.prop_id.wrapping_mul(37) ^ (idx as u32).wrapping_mul(19))
-                            & 0xff) as f32
-                            / 255.0;
+                        let mut rng = bv.prop_id.wrapping_mul(37) ^ (idx as u32).wrapping_mul(7919);
+                        let mut draw = || puffs::unit(&mut rng);
                         let radial = (chunk_pos - hulk_tf.translation).normalize_or(Vec3::Y);
+                        // 0x10052f24: outwards, to any side and up, each by a draw of its own.
+                        let (way, side) = (draw() * std::f32::consts::TAU, 2.0 + 2.0 * draw());
+                        let scatter = Vec3::new(way.sin() * side, draw() * 8.0, way.cos() * side);
+                        let spin = Vec3::new(draw(), draw(), draw()) * 2.0 - 1.0;
                         commands.entity(chunk_ent).insert(FlyingDebris {
-                            velocity: radial * (6.0 + h * 8.0) + Vec3::Y * (7.5 + h * 7.0),
-                            angular_velocity: Vec3::new(
-                                (h - 0.5) * 14.0,
-                                (0.5 - h) * 12.0,
-                                (h - 0.5) * 14.0,
-                            ),
+                            velocity: radial * 5.0 + scatter,
+                            angular_velocity: spin * std::f32::consts::TAU,
                             age: 0.0,
                             // 0x10052e1d
                             max_age: 10.0,
@@ -12224,6 +12181,9 @@ pub fn step_vfx_and_extras_system(
         }
         p.velocity.y -= p.gravity * dt;
         tf.translation += p.velocity * dt;
+        if let Some(&AnimatedXplna(Some(at))) = is_xplna {
+            tf.translation = at + (cam_pos - at).clamp_length_max(1.5);
+        }
         tf.rotation = if let Some(sp) = spin {
             cam_rot * Quat::from_rotation_z(sp.phase + p.age * sp.rate)
         } else {
@@ -13097,6 +13057,28 @@ fn glass_casts_no_shadow_system(
                 .entity(entity)
                 .try_insert(bevy::light::NotShadowCaster);
         }
+    }
+}
+
+/// The sound engine reads the camera's far distance (0x101eee89), which shrinks underground.
+pub fn sync_hearing_limit(
+    bank: Option<ResMut<I82AudioBank>>,
+    reach: Option<Res<i82_render::ArenaFogReach>>,
+    cfg: Option<Res<i82_render::I82RenderConfig>>,
+    sim: Option<Res<ActiveSim>>,
+) {
+    let (Some(mut bank), Some(reach), Some(cfg), Some(sim)) = (bank, reach, cfg, sim) else {
+        return;
+    };
+    let (_, _, surface) = i82_render::effective_fog_range(&reach.world, &cfg);
+    let below = reach.world.underground_clipping_plane;
+    let limit = if below > 0.0 {
+        surface + (below.min(surface) - surface) * sim.underground_blend
+    } else {
+        surface
+    };
+    if bank.hearing_limit != limit {
+        bank.hearing_limit = limit;
     }
 }
 
@@ -14627,7 +14609,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
         .add_systems(
             Update,
             (
-                fade_skid_ribbons.after(step_simulation_system),
+                end_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
                 puffs::shot_puffs_system.after(sync_sim_visuals_system),
                 wrecks::left_wrecks_system.after(sync_sim_visuals_system),
@@ -14688,7 +14670,11 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                     .chain()
                     .after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
-                sync_sky_to_camera.after(camera_controller_system),
+                (
+                    sync_sky_to_camera.after(camera_controller_system),
+                    sync_hearing_limit,
+                )
+                    .chain(),
                 process_pending_reload.run_if(preload::ready),
                 (sync_enhanced_camera_fx_system, sync_night_exposure_system).chain(),
                 glass_casts_no_shadow_system,
@@ -18350,7 +18336,7 @@ mod wasm_entry {
             Update,
             (
                 sync_wasm_shell_flags_system,
-                fade_skid_ribbons.after(step_simulation_system),
+                end_skid_ribbons.after(step_simulation_system),
                 sync_no2_flames_system.after(step_simulation_system),
                 puffs::shot_puffs_system.after(sync_sim_visuals_system),
                 wrecks::left_wrecks_system.after(sync_sim_visuals_system),
@@ -18411,7 +18397,11 @@ mod wasm_entry {
                     .chain()
                     .after(step_simulation_system),
                 camera_controller_system.after(step_simulation_system),
-                sync_sky_to_camera.after(camera_controller_system),
+                (
+                    sync_sky_to_camera.after(camera_controller_system),
+                    sync_hearing_limit,
+                )
+                    .chain(),
                 process_pending_reload,
                 (sync_enhanced_camera_fx_system, sync_night_exposure_system).chain(),
                 glass_casts_no_shadow_system,
@@ -18864,7 +18854,6 @@ mod tests {
             center: Vec3::new(0.8, 0.05, z),
             surface: 1,
             half_width: Vec3::NEG_X * 0.2,
-            distance: 0.0,
         }
     }
 
@@ -18893,7 +18882,6 @@ mod tests {
             _ => panic!("expected 3D skid vertices"),
         };
         assert_eq!(positions(&full)[64..], positions(&next)[..2]);
-        assert_eq!(strip.samples[0].distance, 32.0);
     }
 
     #[test]
@@ -18942,11 +18930,10 @@ mod tests {
             0.2
         ));
         assert_eq!(strip.samples.len(), 1);
-        assert_eq!(strip.samples[0].distance, 0.0);
     }
 
     #[test]
-    fn skid_ribbon_fades_then_despawns_at_ten_seconds() {
+    fn skid_ribbon_goes_at_ten_seconds() {
         let mut strip = SkidStrip::default();
         strip.push(skid_sample(0.0), 0.0);
         strip.push(skid_sample(1.0), 0.1);
@@ -18955,27 +18942,17 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(meshes)
             .insert_resource(Time::<()>::default())
-            .add_systems(Update, fade_skid_ribbons);
+            .add_systems(Update, end_skid_ribbons);
         let entity = app
             .world_mut()
             .spawn((SkidRibbon { born: 0.0 }, Mesh3d(handle.clone())))
             .id();
-        for (seconds, alpha) in [(8, 1.0), (9, 0.5), (10, 0.0)] {
+        for (seconds, there) in [(9, true), (10, false)] {
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_to(std::time::Duration::from_secs(seconds));
             app.update();
-            if seconds == 10 {
-                assert!(app.world().get::<SkidRibbon>(entity).is_none());
-            } else {
-                let mesh = app.world().resource::<Assets<Mesh>>().get(&handle).unwrap();
-                let Some(VertexAttributeValues::Float32x4(colors)) =
-                    mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-                else {
-                    panic!("missing skid opacity");
-                };
-                assert!(colors.iter().all(|color| color[3] == alpha));
-            }
+            assert_eq!(app.world().get::<SkidRibbon>(entity).is_some(), there);
         }
         assert!(!strip.push(skid_sample(2.0), 10.0));
         assert_eq!(strip.samples.len(), 1);

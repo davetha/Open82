@@ -657,6 +657,8 @@ pub struct SimSession {
     pub weapons_grouped: bool,
     pub target_lock: TargetLockState,
     lock_seeker: Option<WeaponClass>,
+    /// The order in which the target keys go through the drivers (0x102e1708).
+    target_order: Vec<u32>,
     target_idle: f32,
     /// Camera host should return to chase after a failed Target View search.
     pub target_view_expired: bool,
@@ -1538,6 +1540,7 @@ impl SimSession {
             selected_special: 0,
             weapons_grouped: true,
             lock_seeker: None,
+            target_order: Vec::new(),
             target_idle: 0.,
             target_view_expired: false,
             target_lock: TargetLockState::default(),
@@ -7810,12 +7813,18 @@ impl SimSession {
         Some(body)
     }
 
-    fn next_target(&self, friendly_only: Option<bool>) -> Option<u32> {
+    /// The next target, and whether it was picked because it is the nearest.
+    fn next_target(&self, friendly_only: Option<bool>) -> Option<(u32, bool)> {
         // 0x100b6f30: every search goes through manned guns too.
-        let targets = self
+        let mut targets: Vec<&VehicleState> = self
             .vehicles
             .iter()
-            .chain((self.mission_runtime.iter()).flat_map(MissionRuntime::targetable_bunkers));
+            .chain((self.mission_runtime.iter()).flat_map(MissionRuntime::targetable_bunkers))
+            .collect();
+        // Newcomers stay at the end.
+        targets.sort_by_key(|v| {
+            (self.target_order.iter().position(|&id| id == v.id)).unwrap_or(usize::MAX)
+        });
         let team = self.player_team();
         // Solo FFA uses team zero for all drivers, including opponents.
         let free_for_all = self.match_team_count <= 1
@@ -7824,7 +7833,7 @@ impl SimSession {
         let friendly = |v: &VehicleState| !free_for_all && (v.team == 0 || v.team == team);
         let matches = |v: &VehicleState| friendly_only.is_none_or(|side| friendly(v) == side);
         let current = self.target_lock.targeted_vehicle_id;
-        let same_side = targets.clone().any(|v| Some(v.id) == current && matches(v));
+        let same_side = targets.iter().any(|v| Some(v.id) == current && matches(v));
         let position = self.player_position();
         let mut past_current = false;
         let mut first = None;
@@ -7843,8 +7852,7 @@ impl SimSession {
             if same_side && v.target_age <= 3. {
                 first.get_or_insert(v.id);
                 if past_current {
-                    nearest = Some(v.id);
-                    break;
+                    return Some((v.id, false));
                 }
                 continue;
             }
@@ -7854,11 +7862,31 @@ impl SimSession {
                 best = distance;
             }
         }
-        nearest.or(first)
+        nearest.map(|id| (id, true)).or(first.map(|id| (id, false)))
+    }
+
+    /// 0x100b5e36: the nearest one found goes to the end, or to the front if there was no target.
+    fn move_in_target_order(&mut self, id: u32) {
+        let guns = (self.mission_runtime.iter()).flat_map(MissionRuntime::targetable_bunkers);
+        let all: Vec<u32> = self.vehicles.iter().chain(guns).map(|v| v.id).collect();
+        self.target_order.retain(|k| *k != id && all.contains(k));
+        for k in all {
+            if k != id && !self.target_order.contains(&k) {
+                self.target_order.push(k);
+            }
+        }
+        if self.target_lock.targeted_vehicle_id.is_some() {
+            self.target_order.push(id);
+        } else {
+            self.target_order.insert(0, id);
+        }
     }
 
     fn cycle_target(&mut self, friendly_only: Option<bool>) -> bool {
-        if let Some(id) = self.next_target(friendly_only) {
+        if let Some((id, nearest)) = self.next_target(friendly_only) {
+            if nearest {
+                self.move_in_target_order(id);
+            }
             if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
                 v.target_age = 0.;
             }

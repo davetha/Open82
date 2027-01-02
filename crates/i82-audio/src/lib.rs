@@ -53,6 +53,8 @@ pub struct I82AudioBank {
     pub last_played_time: HashMap<String, f32>,
     seconds: HashMap<String, f32>,
     copies: HashMap<String, Vec<PlayingCopy>>,
+    /// 0x101eee89: a sound only starts within the map's view distance, in metres.
+    pub hearing_limit: f32,
     /// Retail per-WAV volume overrides (`0.0..=1.0`) parsed from `master.vol`
     /// and the active level's `<level>.vol` (`Sound_Data { SoundName / SoundVolume }`).
     pub sound_volumes: HashMap<String, f32>,
@@ -99,6 +101,7 @@ impl I82AudioBank {
             last_played_time: HashMap::new(),
             seconds: HashMap::new(),
             copies: HashMap::new(),
+            hearing_limit: f32::INFINITY,
             sound_volumes: HashMap::new(),
         }
     }
@@ -170,6 +173,11 @@ impl I82AudioBank {
         }
         self.last_played_time.insert(key, now_secs);
         true
+    }
+
+    /// Whether a sound at `source` may start at all. Sounds without a place always may.
+    pub fn in_earshot(&self, source: Option<Vec3>, listener: Vec3) -> bool {
+        source.is_none_or(|s| s.distance_squared(listener) < self.hearing_limit.powi(2))
     }
 
     /// At most two copies of a file play at once (0x101eefae). `min_interval` holds back repeats
@@ -2111,7 +2119,10 @@ pub fn play_sim_events_audio_for(
                 let (gain, pan) =
                     event_stereo_mix_for(ev, &wav, source, listener_pos, listener_right);
                 // Guns that loop are held by the caller for as long as they fire.
-                if gain == 0.0 || is_looping_weapon_wav(&wav) {
+                if gain == 0.0
+                    || is_looping_weapon_wav(&wav)
+                    || !bank.in_earshot(source, listener_pos)
+                {
                     continue;
                 }
                 let Some(handle) = bank.load_or_get(&wav, vfs, audio_assets) else {
@@ -3653,5 +3664,17 @@ mod tests {
             world.query::<&NativeWorldLoopMarker>().iter(&world).count(),
             0
         );
+    }
+
+    #[test]
+    fn sounds_start_only_within_the_view_distance() {
+        let mut bank = I82AudioBank::new();
+        let far = Some(Vec3::new(0.0, 0.0, 180.0));
+        assert!(bank.in_earshot(far, Vec3::ZERO));
+        bank.hearing_limit = 175.0;
+        assert!(!bank.in_earshot(far, Vec3::ZERO));
+        assert!(!bank.in_earshot(Some(Vec3::X * 175.0), Vec3::ZERO));
+        assert!(bank.in_earshot(Some(Vec3::Y * 174.9), Vec3::ZERO));
+        assert!(bank.in_earshot(None, Vec3::ZERO));
     }
 }

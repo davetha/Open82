@@ -482,7 +482,7 @@ mod native {
                     )
                         .after(sync_breakable_props_system),
                     step_vfx_and_extras_system.after(sync_sim_visuals_system),
-                    sync_sky_to_camera,
+                    (sync_sky_to_camera, i82_client::sync_hearing_limit).chain(),
                     sync_dynamic_lights_system.after(sync_sim_visuals_system),
                     i82_client::sync_vehicle_lights_system.after(sync_sim_visuals_system),
                 ),

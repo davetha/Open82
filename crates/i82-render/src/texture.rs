@@ -222,8 +222,7 @@ impl TextureCache {
         if width == 0 || height == 0 {
             return None;
         }
-        let mut texels = rgba8.as_chunks::<4>().0.iter();
-        if role == TextureRole::Prop && has_alpha && texels.all(|p| (25..232).contains(&p[3])) {
+        if role == TextureRole::Prop && has_alpha && is_see_through(&rgba8) {
             self.see_through.insert(key.clone());
         }
         // Retail NR3: shipped `i82.cfg` enables `MIPMapping` + `TriLinearFiltering 1` on world
@@ -1181,6 +1180,17 @@ fn surface_normals(
 /// - alpha = 0 (tires, rubber trim, grilles, vents) -> matte (`roughness ~0.90`, `metallic ~0.04`)
 /// - alpha = 128..190 (painted steel panels) -> glossy automotive sheen
 /// - alpha >= 200 (chrome bumpers, mirrors, glass specular) -> crisp metallic reflection
+/// Glass and water (no holes, much of it half clear) or a soft glow (hardly any solid part).
+/// Fences, trees and signs are neither: they stay cut out, so that they hide what is behind.
+fn is_see_through(rgba: &[u8]) -> bool {
+    let texels = rgba.as_chunks::<4>().0;
+    let holes = texels.iter().filter(|p| p[3] < 25).count();
+    let solid = texels.iter().filter(|p| p[3] >= 232).count();
+    let half = texels.len() - holes - solid;
+    let percent = |n: usize| n * 100 / texels.len().max(1);
+    (holes == 0 && percent(half) >= 35) || (percent(solid) < 5 && percent(half) >= 25)
+}
+
 pub fn synthesize_vehicle_shine_metallic_roughness_map(
     width: u32,
     height: u32,
@@ -1422,6 +1432,21 @@ mod tests {
     use super::*;
     use i82_vfs::LocalDirProvider;
     use std::path::Path;
+
+    #[test]
+    fn glass_and_glows_are_see_through_but_fences_are_not() {
+        let sheet = |holes: usize, half: usize, solid: usize| {
+            let alphas = [(holes, 0u8), (half, 120), (solid, 255)];
+            let texels = alphas.iter().flat_map(|&(n, a)| vec![[9, 9, 9, a]; n]);
+            is_see_through(&texels.flatten().collect::<Vec<u8>>())
+        };
+        assert!(sheet(0, 100, 0), "water");
+        assert!(sheet(0, 45, 55), "a shop window with letters");
+        assert!(sheet(20, 77, 3), "a spinning rotor");
+        assert!(!sheet(26, 66, 8), "a chain-link fence");
+        assert!(!sheet(44, 29, 27), "a pine");
+        assert!(!sheet(0, 5, 95), "a plain wall");
+    }
 
     #[test]
     fn metallic_roughness_map_separates_chrome_paint_and_matte_rubber() {

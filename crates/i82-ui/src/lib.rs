@@ -5463,8 +5463,10 @@ fn update_driving_hud_images_and_radar(
             HudImageRole::LockPiece(idx) => {
                 let lock = &snap.lock_state;
                 let progress = if lock.locked { 1.0 } else { lock.lock_progress };
+                // 0x101542d4: at a finished lock the shield takes their place.
                 if let Some(h) = &art.lock_graf
                     && progress > 0.0
+                    && !(lock.locked && lock.shielded)
                 {
                     set_image_handle(&mut img_node, h);
                     set_display(&mut node, Display::Flex);
@@ -5473,7 +5475,7 @@ fn update_driving_hud_images_and_radar(
                     set_top(&mut node, quantise_pct(at.y));
                     set_image_color(
                         &mut img_node,
-                        if progress >= 1.0 && !lock.shielded {
+                        if progress >= 1.0 {
                             Color::srgb(0.0, 1.0, 0.0)
                         } else {
                             Color::srgb(1.0, 1.0, 0.0)

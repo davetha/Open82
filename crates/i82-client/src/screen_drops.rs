@@ -17,7 +17,7 @@ pub struct ScreenDrop {
 }
 
 fn alpha(age: f32, life: f32) -> f32 {
-    ((life - age) / (life * 0.75)).clamp(0.0, 1.0)
+    ((life - age) / (life * 0.25)).clamp(0.0, 1.0)
 }
 
 pub fn screen_drops_system(
@@ -56,11 +56,12 @@ pub fn screen_drops_system(
     let Some(texture) = vfx.and_then(|v| v.screen_drop_tex.clone()) else {
         return;
     };
+    let mut rng = time.elapsed().subsec_nanos();
     for at in fresh.into_iter().take(MAX_DROPS.saturating_sub(live)) {
         commands.spawn((
             ScreenDrop {
                 age: 0.0,
-                life: 1.5 + (at.x * 97.0).fract(),
+                life: 1.5 + crate::puffs::unit(&mut rng),
             },
             ImageNode::new(texture.clone()),
             Node {
@@ -83,10 +84,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drops_hold_for_a_quarter_of_their_life_then_fade() {
+    fn drops_fade_over_the_last_quarter_of_their_life() {
         assert_eq!(alpha(0.0, 2.0), 1.0);
-        assert_eq!(alpha(0.5, 2.0), 1.0);
-        assert!(alpha(1.25, 2.0) < 0.6);
+        assert_eq!(alpha(1.25, 2.0), 1.0);
+        assert_eq!(alpha(1.75, 2.0), 0.5);
         assert_eq!(alpha(2.0, 2.0), 0.0);
     }
 }

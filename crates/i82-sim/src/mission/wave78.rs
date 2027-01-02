@@ -12435,3 +12435,27 @@ fn wave140_fleet() {
     );
     println!("MISSION w140 fleet {variants} {weights} {armor} {totals:x?}");
 }
+
+#[test]
+fn wave359_the_nearest_target_goes_to_the_end_of_the_list() {
+    let mut sim = wave107_session();
+    sim.vehicles = wave103_roster();
+    // Me, enemy 2, friend 3, enemy 4: both enemies were seen a moment ago.
+    sim.vehicles[1].position.z += 20.;
+    sim.vehicles[2].position.z += 10.;
+    sim.vehicles[3].position.z += 60.;
+    for v in &mut sim.vehicles {
+        v.target_age = 0.;
+    }
+    sim.target_lock.targeted_vehicle_id = Some(3);
+    let press = |sim: &mut crate::SimSession, friendly| {
+        sim.cycle_target(Some(friendly));
+        sim.target_lock.targeted_vehicle_id
+    };
+    let first = press(&mut sim, false).unwrap();
+    assert_eq!(sim.target_order.last(), Some(&first));
+    let second = press(&mut sim, false).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(sim.target_order.last(), Some(&first));
+    assert_eq!(press(&mut sim, false), Some(first));
+}

@@ -82,6 +82,22 @@ fn with_retail_ambient(source: &str) -> Option<String> {
     (source.matches(AMBIENT_DIFFUSE).count() == 1).then(|| source.replace(AMBIENT_DIFFUSE, &whole))
 }
 
+const METAL_DIFFUSE: &str = "    let diffuse_color = calculate_diffuse_color(
+        output_color.rgb,
+        metallic,";
+
+/// Bevy darkens what shines like metal. The original only adds the mirrored sky (0x10131e00).
+fn with_retail_paint(source: &str) -> Option<String> {
+    let full = format!(
+        "    let retail = view_bindings::lights.directional_lights[0].shadow_depth_bias < {:.1};
+    let diffuse_color = calculate_diffuse_color(
+        output_color.rgb,
+        select(metallic, 0.0, retail),",
+        RETAIL_SUN_MARK * 0.5
+    );
+    (source.matches(METAL_DIFFUSE).count() == 1).then(|| source.replace(METAL_DIFFUSE, &full))
+}
+
 fn with_flat_fog(source: &str) -> Option<String> {
     let flat = "let distance = select(
         length(view_to_world),
@@ -180,7 +196,7 @@ fn patch_bevy_shaders(
             } else if s.path.ends_with("pbr_ambient.wesl") {
                 Some(with_retail_ambient(source))
             } else if s.path.ends_with("pbr_functions.wesl") {
-                Some(with_flat_fog(source))
+                Some(with_flat_fog(source).and_then(|s| with_retail_paint(&s)))
             } else if s.path.ends_with("render/fog.wesl") {
                 Some(with_screen_fog(source))
             } else if s.path.ends_with("pbr_fragment.wesl") {
@@ -237,6 +253,8 @@ mod tests {
         assert!(sun.contains("facing * facing") && sun.contains("< -991.0"));
         let ambient = with_retail_ambient(AMBIENT_DIFFUSE).unwrap();
         assert!(ambient.contains("diffuse_color, retail)") && ambient.contains("< -991.0"));
+        let paint = with_retail_paint(METAL_DIFFUSE).unwrap();
+        assert!(paint.contains("select(metallic, 0.0, retail)") && paint.contains("< -991.0"));
         assert!(with_flat_fog(&format!("{FOG_DISTANCE}{FOG_DISTANCE}")).is_none());
         let fog = with_screen_fog(&format!("a {FOG_RAMP} b")).unwrap();
         assert!(fog.contains(FOG_RAMP) && fog.contains("mix(seen, fog, fog_color.a)"));

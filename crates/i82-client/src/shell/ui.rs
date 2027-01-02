@@ -5431,7 +5431,8 @@ fn render_repaint_screen(
         ))
         .id();
     // A car without paints has nothing to start from.
-    if !entries.is_empty() {
+    let unpainted = entries.is_empty();
+    if !unpainted {
         spawn_small_btn(
             commands,
             keys,
@@ -5579,6 +5580,11 @@ fn render_repaint_screen(
         ))
         .id();
     for (i, line) in PAINT_HELP.into_iter().enumerate() {
+        let line = if unpainted && i == 1 {
+            "1. The disc holds no paint for this vehicle: start with an empty picture."
+        } else {
+            line
+        };
         commands.spawn((
             ChildOf(help),
             Text::new(line),
@@ -5600,7 +5606,7 @@ const PAINT_HELP: [&str; 5] = [
 ];
 
 /// Menu pictures on the disc that no screen of the game shows.
-pub const LOST_ART: [(&str, &str); 35] = [
+pub const LOST_ART: [(&str, &str); 38] = [
     ("svcpcr01.rim", "A garage snapshot of a dark car"),
     ("wonplten.rim", "Plate for WON.net, the online service"),
     ("wonpltde.rim", "The same plate in German"),
@@ -5639,6 +5645,9 @@ pub const LOST_ART: [(&str, &str); 35] = [
     ("s_st0608.bmp", "Way to the Bad Lands"),
     ("s_st0106.bmp", "Las Vegas Railway"),
     ("s_sewsn7.bmp", "Way to Tamville, in the sewers"),
+    ("cifiarel.bmp", "An early paint for the Fiarello"),
+    ("sky.bmp", "An early sky"),
+    ("horizon.tga", "An early horizon"),
 ];
 
 fn render_lost_art(
@@ -9330,6 +9339,9 @@ fn spawn_text_field(
             BorderColor::all(if focused { C_AMBER } else { C_CRT_BORDER }),
             Node {
                 flex_grow: 1.0,
+                // A long name without spaces must not push its neighbours out of the row.
+                min_width: Val::Px(0.0),
+                overflow: Overflow::clip(),
                 padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
                 border: UiRect::all(Val::Px(1.0)),
                 justify_content: JustifyContent::SpaceBetween,
