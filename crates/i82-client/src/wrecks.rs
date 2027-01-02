@@ -17,6 +17,63 @@ pub struct LeftWreck {
     seed: u32,
 }
 
+/// The burnt body of a car whose driver is still dead. It jumps up, turns a little and comes to
+/// rest with its own zero height on the ground (`0x10068690`, `0x1006cd00`).
+pub struct Wreck {
+    pub died: f32,
+    now: f32,
+    height: f32,
+    climb: f32,
+    spin: Vec3,
+    turn: Quat,
+    /// The turn of the car itself when it blew up; later pushes still turn the wreck.
+    car_turn: Quat,
+}
+
+impl Wreck {
+    pub fn new(died: f32, v: &i82_sim::vehicle::VehicleState) -> Self {
+        let seed = v.id.wrapping_mul(31) ^ (died * 80.0) as u32;
+        let rand =
+            |shift: u32| ((seed.wrapping_mul(2_654_435_761) >> shift) & 0xff) as f32 / 127.5 - 1.0;
+        Self {
+            died,
+            now: died,
+            height: v.position.y,
+            climb: v.velocity.y + 5.0,
+            spin: Vec3::new(rand(0), rand(8), rand(16)) * 0.628_319,
+            turn: v.rotation,
+            car_turn: v.rotation,
+        }
+    }
+
+    pub fn place(&mut self, now: f32, at: Vec3, car: Quat, floor: f32) -> Transform {
+        let dt = (now - self.now).clamp(0.0, 0.1);
+        self.now = now;
+        if self.spin != Vec3::ZERO {
+            self.height += (self.climb - 9.8 * dt) * dt;
+            self.climb -= 19.6 * dt;
+            self.turn = (Quat::from_scaled_axis(self.spin * dt) * self.turn).normalize();
+            if self.height <= floor {
+                self.climb *= -0.5;
+                if self.climb < 5.0 {
+                    self.spin = Vec3::ZERO;
+                }
+            }
+        }
+        if self.spin == Vec3::ZERO || self.height < floor {
+            self.height = floor;
+        }
+        let yaw = (car * self.car_turn.inverse()).to_euler(EulerRot::YXZ).0;
+        Transform::from_translation(at.with_y(self.height))
+            .with_rotation(Quat::from_rotation_y(yaw) * self.turn)
+    }
+}
+
+/// A wreck nobody saw blow up just lies on the ground.
+pub fn lying(at: Vec3, turn: Quat, floor: f32) -> Transform {
+    Transform::from_translation(at.with_y(at.y.max(floor))).with_rotation(turn)
+}
+
 /// Cuts the old model loose from its car, which is alive again somewhere else.
 pub fn leave_wreck(commands: &mut Commands, wreck: Entity, vehicle: u32, dead_for: f32) {
     if dead_for >= WRECK_SECONDS {
@@ -149,5 +206,35 @@ pub fn left_wrecks_system(
                 .wrapping_add(1_013_904_223);
             wreck_fire(&mut commands, &sim.session, tf, eye, wreck.seed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave333_a_wreck_jumps_and_rests_on_the_ground() {
+        let mut wreck = Wreck {
+            died: 0.0,
+            now: 0.0,
+            height: 3.0,
+            climb: 5.0,
+            spin: Vec3::new(0.1, 0.5, -0.2),
+            turn: Quat::IDENTITY,
+            car_turn: Quat::IDENTITY,
+        };
+        let mut top = 0.0f32;
+        for i in 1..240 {
+            let sunk = Vec3::new(0.0, 2.3, 0.0);
+            let tf = wreck.place(i as f32 / 60.0, sunk, Quat::IDENTITY, 3.0);
+            assert!(tf.translation.y >= 3.0);
+            top = top.max(tf.translation.y);
+        }
+        assert!((top - 3.64).abs() < 0.05, "{top}");
+        let tf = wreck.place(4.1, Vec3::ZERO, Quat::from_rotation_y(0.7), 3.0);
+        assert_eq!(tf.translation.y, 3.0);
+        let lean = (tf.rotation * Vec3::Y).angle_between(Vec3::Y);
+        assert!(lean > 0.05 && lean < 0.3, "{lean}");
     }
 }

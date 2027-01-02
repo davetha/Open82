@@ -1170,6 +1170,12 @@ impl WeaponCatalog {
         let mut side_counts = [0; 2];
 
         for item in &vdf.weapons {
+            // 0x1005c05d: a car has no mount of this name, so the gun in t01manta.vdf stays off.
+            if item.mount.eq_ignore_ascii_case("Turret")
+                && vdf.object_kind != i82_formats::ascii::VehicleObjectKind::Bunker
+            {
+                continue;
+            }
             let slot = self
                 .get(&item.name)
                 .map(|wdf| WeaponSlot::from_wdf(wdf, &item.mount))
@@ -1643,6 +1649,8 @@ pub enum SimEvent {
     },
     PedestrianRammed {
         position: Vec3,
+        #[serde(default)]
+        damage: f32,
     },
     VehiclePushed {
         position: Vec3,

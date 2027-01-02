@@ -2423,11 +2423,11 @@ pub struct PedRig {
     code_time: f32,
 }
 
-/// The cut swing goes to the left, as if at a driver through the door. Turning the body right
-/// while it lasts brings the fist to the front.
+/// The cut swing goes half to the left. Turning the body right while it lasts brings the fist to
+/// the front.
 fn punch_turn(time: f32) -> f32 {
     let t = (time / 0.25).min((1.533 - time) / 0.35).clamp(0., 1.);
-    -std::f32::consts::FRAC_PI_2 * t * t * (3. - 2. * t)
+    -0.9 * t * t * (3. - 2. * t)
 }
 
 // i82sim 0x100990e0 dispatches through the table at 0x1026eec8.
@@ -2941,12 +2941,12 @@ const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
     ("a_mlstrt", 18.0, 9.0, 5.4),
     ("a_49tnst", -179.0, -50.0, 0.1),
     ("ref-road", 86.0, 0.0, 5.4),
-    ("a_49swl1", 41.0, -58.0, 10.0),
+    ("a_49swl1", 41.0, -58.0, 12.9),
     ("sdcfrb00", 43.0, -34.0, 5.8),
     ("sdcfrr00", 43.0, -42.0, 7.1),
     ("a_strtn1", -25.0, -79.0, 22.9),
     ("a_trlog1", -5.0, 62.0, 5.4),
-    ("a_pinet1", 45.0, -50.0, 8.1),
+    ("lost_pin", 45.0, -50.0, 8.1),
     ("a_pcypt1", 7.0, -26.0, 6.9),
     ("lvasgn05", 56.0, 23.0, 5.4),
     ("a_wsign1", 39.0, 64.0, 5.4),
@@ -2989,15 +2989,15 @@ const LOST_MUSEUM_LAYOUT: &[(&str, f32, f32, f32)] = &[
     ("sd0656ex", 5.0, -304.0, 5.3),
     ("sd06515w", 30.0, -304.0, 5.3),
     ("sd23bbd7", 44.0, -306.0, 5.3),
-    ("mlssgn14", -24.0, -318.0, 5.3),
-    ("mlssgn20", -4.0, -318.0, 5.3),
+    ("mlssgn14", -24.0, -318.0, 1.5),
+    ("mlssgn20", -4.0, -318.0, 1.5),
     // Made to hang from a ceiling. It reaches 24 m down, to just above the signs before it.
     ("sd23bbd0", 0.0, -330.0, 41.3),
     ("a_pinet2", 42.0, -255.0, 5.3),
     ("lost_101", -2.0, -194.0, 5.3),
     ("lost_280", 12.0, -194.0, 5.3),
     ("lost_inn", 36.0, -198.0, 5.3),
-    ("lost_bkk", 36.0, -182.0, 5.3),
+    ("lost_bkk", 27.0, -182.0, 5.85),
     ("lost_hos", 5.0, -194.0, 5.3),
 ];
 
@@ -3046,6 +3046,19 @@ fn swap_sbx_pictures(model: &[u8], swaps: &[(&str, &str)]) -> Vec<u8> {
             }
         };
         rest = &rest[taken..];
+    }
+    out
+}
+
+/// A TGA of the picture that is clear where the picture is black.
+fn cut_black_out(image: &i82_formats::image_fmt::DecodedImage) -> Vec<u8> {
+    let [w, h] = [image.width, image.height].map(|n| (n as u16).to_le_bytes());
+    let mut out = vec![
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, w[0], w[1], h[0], h[1], 32, 0x28,
+    ];
+    for px in image.rgba8.chunks_exact(4) {
+        let seen = px[..3].iter().any(|&c| c > 12);
+        out.extend([px[2], px[1], px[0], if seen { 255 } else { 0 }]);
     }
     out
 }
@@ -3129,6 +3142,21 @@ pub fn synthesize_m07a_overlay_from_m07(
             Err(e) => warn!("Lost Features: no {retail}.sbx, {new} stays away: {e}"),
         }
     }
+    // Its picture has a black sheet around the tree and nothing that cuts it out.
+    match (
+        base.read_bytes("a_pinet1.sbx"),
+        base.read_bytes("atwdpnt1.bmp"),
+    ) {
+        (Ok(model), Ok(tree)) => match i82_formats::image_fmt::decode_bmp(&tree) {
+            Ok(tree) => {
+                let swaps = [("atwdpnt1.bmp", "lost_pin.tga")];
+                overlay.insert("lost_pin.sbx", swap_sbx_pictures(&model, &swaps));
+                overlay.insert("lost_pin.tga", cut_black_out(&tree));
+            }
+            Err(e) => warn!("Lost Features: atwdpnt1.bmp: {e}"),
+        },
+        _ => warn!("Lost Features: the lost pine stays away"),
+    }
     let spawn_x = 1126.72f32;
     let spawn_z = 959.77f32;
     for (idx, &(stem, lane, ahead, py)) in LOST_MUSEUM_LAYOUT.iter().enumerate() {
@@ -3137,9 +3165,14 @@ pub fn synthesize_m07a_overlay_from_m07(
         }
         let px = spawn_x + lane;
         let pz = spawn_z + ahead;
-        let up = if stem == "sd23bbd0" { -1.0 } else { 1.0 };
+        // One hung from a ceiling; the others would show the avenue their backs.
+        let (x, y, z) = match stem {
+            "sd23bbd0" => (-1.0, -1.0, 1.0),
+            "lost_inn" | "lost_bkk" => (-1.0, 1.0, -1.0),
+            _ => (1.0, 1.0, 1.0),
+        };
         patched.push_str(&format!(
-            "\r\nObject_Header {{\r\n\tTransform {{\r\n\t\t{up:.6}; 0.000000; 0.000000;\r\n\t\t0.000000; {up:.6}; 0.000000;\r\n\t\t0.000000; 0.000000; 1.000000;\r\n\t\t{px:.4}; {py:.4}; {pz:.4};\r\n\t}}\r\n\tFile: lost_orph{idx}.stf\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_{stem}\r\n\tTeam: 0\r\n}}\r\n"
+            "\r\nObject_Header {{\r\n\tTransform {{\r\n\t\t{x:.6}; 0.000000; 0.000000;\r\n\t\t0.000000; {y:.6}; 0.000000;\r\n\t\t0.000000; 0.000000; {z:.6};\r\n\t\t{px:.4}; {py:.4}; {pz:.4};\r\n\t}}\r\n\tFile: lost_orph{idx}.stf\r\n\tDriver: None\r\n\tDriver_ID: None\r\n\tName: LostVault_{stem}\r\n\tTeam: 0\r\n}}\r\n"
         ));
     }
     overlay.insert("m07a.msa", patched.into_bytes());
@@ -5537,7 +5570,7 @@ pub fn step_simulation_system(
                             rumble_weak = rumble_weak.max(mag * 0.8);
                             rumble_ms = rumble_ms.max(140);
                         }
-                        SimEvent::PedestrianRammed { position }
+                        SimEvent::PedestrianRammed { position, .. }
                             if p_vid.is_none() && position.distance(player_pos) < 4.0 =>
                         {
                             rumble_strong = 1.0;
@@ -6235,14 +6268,20 @@ pub fn step_simulation_system(
                                 let mut shots = sim_res.session.projectiles.iter();
                                 shots.any(|p| p.id == id && p.max_speed > 200.0)
                             });
-                            let size = match class {
-                                WeaponClass::Cannon => 0.30,
-                                _ if fast => 0.20,
-                                _ => 0.15,
+                            // How far the `_POE` node lies behind the muzzle, longer guns outside.
+                            let (size, back) = match class {
+                                WeaponClass::Cannon => (0.30, 1.9),
+                                _ if fast => (0.20, 0.95),
+                                _ => (0.15, 1.45),
                             };
+                            let gun_rot = shot.map_or(shooter_rot, |d| {
+                                let d = shooter_rot.inverse() * d;
+                                shooter_rot * Quat::from_rotation_y(d.x.atan2(d.z))
+                            });
+                            let port = *position - gun_rot * Vec3::new(0.0, -0.1, back);
                             commands.spawn((
                                 ParticleVfx {
-                                    velocity: shooter_rot * local_eject,
+                                    velocity: gun_rot * local_eject,
                                     age: 0.0,
                                     max_age: 2.0,
                                     start_scale: size,
@@ -6255,7 +6294,7 @@ pub fn step_simulation_system(
                                 },
                                 Mesh3d(vfx_assets.billboard_mesh.clone()),
                                 MeshMaterial3d(vfx_assets.brass_mat.clone()),
-                                Transform::from_translation(*position),
+                                Transform::from_translation(port),
                                 ChildOf(sim_res.arena_root),
                             ));
                         }
@@ -8131,7 +8170,7 @@ pub fn sync_sim_visuals_system(
         ResMut<Assets<Mesh>>,
         ResMut<Assets<StandardMaterial>>,
         ResMut<Assets<Image>>,
-        Local<HashMap<u32, f32>>,
+        Local<HashMap<u32, wrecks::Wreck>>,
         Local<HashMap<u32, f32>>,
     ),
 ) {
@@ -8163,8 +8202,15 @@ pub fn sync_sim_visuals_system(
             });
             let (interp_pos, interp_rot) =
                 sim_res.interpolated_vehicle_pose(v.id, v.position, v.rotation);
-            tf.translation = interp_pos;
-            tf.rotation = interp_rot;
+            *tf = if v.destroyed && (interp_rot * Vec3::Y).y > 0.3 {
+                let floor = sim.world.sample_ground(interp_pos + Vec3::Y).height;
+                match died_at.get_mut(&v.id) {
+                    Some(wreck) => wreck.place(sim.sim_time, interp_pos, interp_rot, floor),
+                    None => wrecks::lying(interp_pos, interp_rot, floor),
+                }
+            } else {
+                Transform::from_translation(interp_pos).with_rotation(interp_rot)
+            };
             veh_entity_map.insert(
                 entity,
                 (v.wheel_spin, v.steer_angle, v.wheel_travel, v.wheel_blown),
@@ -8215,10 +8261,10 @@ pub fn sync_sim_visuals_system(
             if !v.destroyed
                 && let Some(died) = died_at.remove(&v.id)
             {
-                wrecks::leave_wreck(&mut commands, entity, v.id, sim.sim_time - died);
+                wrecks::leave_wreck(&mut commands, entity, v.id, sim.sim_time - died.died);
             } else {
                 if just_exploded {
-                    died_at.insert(v.id, sim.sim_time);
+                    died_at.insert(v.id, wrecks::Wreck::new(sim.sim_time, v));
                     let car = Transform::from_translation(v.position).with_rotation(v.rotation);
                     let floor = sim.world.sample_ground(v.position).height;
                     for (we, parent, wheel, wtf) in &wheel_q {
@@ -9045,13 +9091,13 @@ pub fn sync_cockpit_lamps_system(
 
         if !rdr_panel_q.is_empty() {
             let fade = i82_ui::radar_fade(&snap);
+            let frames = i82_ui::radar_frames(&snap);
             let blink = ((t * 4.0) as u32).is_multiple_of(2);
             let blips: Vec<(f32, f32, [u8; 3], Option<[u8; 3]>)> = (snap.radar_blips.iter())
                 .filter(|b| b.on_scope && fade > 0.02)
                 .map(|b| {
                     let flag = (b.flagged && blink).then(|| b.cargo.unwrap_or(b.kind).rgb());
-                    let frame =
-                        (flag.or(b.targeted.then_some([255, 255, 0]))).filter(|_| fade > 0.9);
+                    let frame = (flag.or(b.targeted.then_some([255, 255, 0]))).filter(|_| frames);
                     (b.rel_x, b.rel_z, b.kind.rgb(), frame)
                 })
                 .collect();
@@ -12068,7 +12114,8 @@ pub fn step_vfx_and_extras_system(
                 entry.1 += since;
                 if entry.0 <= 20.0 && entry.1 >= 0.3 {
                     entry.1 -= 0.3;
-                    let at = Transform::from_translation(v.position).with_rotation(v.rotation);
+                    let floor = sim.world.sample_ground(v.position + Vec3::Y).height;
+                    let at = wrecks::lying(v.position, v.rotation, floor);
                     let seed = v.id.wrapping_mul(7919) ^ burst.wrapping_mul(131);
                     wrecks::wreck_fire(&mut commands, sim, &at, cam_pos, seed);
                 }
@@ -13045,6 +13092,13 @@ pub fn process_pending_reload(
                     .session
                     .set_player_vehicle(vdf, vfs.provider.as_ref());
                 new_sim.persisted_vehicle_vdf = Some(vdf.clone());
+            }
+            // The museum's halls are laid out around its start.
+            if !next_level.to_ascii_lowercase().starts_with("m07a") {
+                use std::hash::BuildHasher;
+                let now = bevy::platform::time::Instant::now();
+                let seed = bevy::platform::hash::FixedHasher.hash_one(now);
+                new_sim.session.shuffle_starts(seed as u32);
             }
             if let Some(moment) = moment
                 && preserved_peer_id.is_none()

@@ -1803,6 +1803,32 @@ impl SimSession {
         self.ai_skill = skill;
     }
 
+    /// 0x100312d0: a game against the computer starts everyone on any free marker, like a new car
+    /// later on. Races keep their grid and missions their places.
+    pub fn shuffle_starts(&mut self, seed: u32) {
+        if self.mission_runtime.is_some()
+            || self.local_peer_id.is_some()
+            || self.mode_runtime.mode == GameMode::Race
+        {
+            return;
+        }
+        self.spawn_rng = seed;
+        let sides = self.mode_runtime.mode == GameMode::CaptureTheTrout;
+        let parked = self.vehicles.iter().filter(|v| !v.occupied);
+        let mut taken: Vec<_> = parked.map(|v| (v.id, v.position)).collect();
+        for car in self.vehicles.iter_mut().filter(|v| v.occupied) {
+            let team = if sides { car.team } else { 0 };
+            let mut request = RegenRequest::default();
+            request.advance(0., &self.world, Some(team), &taken, &mut self.spawn_rng);
+            if let Some(i) = request.spawn {
+                let marker = &self.world.spawn_points[i];
+                let floor = self.world.sample_ground(marker.position).height;
+                car.reset_at(marker.position.with_y(floor + 0.04), marker.rotation);
+            }
+            taken.push((car.id, car.position));
+        }
+    }
+
     pub fn set_solo_bot_count(&mut self, desired_bots: usize, vfs: &dyn VfsProvider) {
         self.configure_solo_bots(desired_bots, None, vfs);
     }
@@ -5501,12 +5527,18 @@ impl SimSession {
                 });
                 let holds_potato = (self.mode_runtime.potato.as_ref())
                     .is_some_and(|p| p.carrier_vehicle_id == Some(veh.id));
-                // mbrawl.slc PC 3413, 3472: beyond 150 m a driver only drives there.
+                // mbrawl.slc PC 3413, 3472: beyond 150 m a driver only drives there. Once the
+                // fight is on, the distance is looked at again every 5 s (PC 3523).
+                let fights_on = |foe: u32| {
+                    let clock = self.sim_time + veh.id as f32 * 0.7;
+                    veh.bot_tactic.is_some_and(|t| t.target == foe) && clock.rem_euclid(5.) >= dt
+                };
                 let far = arena_goal.is_some_and(|g| g.1)
                     && !holds_potato
                     && self.mode_runtime.mode != GameMode::CaptureTheTrout
-                    && bot_targets[vi]
-                        .is_some_and(|foe| foe.position.distance(veh.position) > 150.);
+                    && bot_targets[vi].is_some_and(|foe| {
+                        foe.position.distance(veh.position) > 150. && !fights_on(foe.id)
+                    });
                 let attack = match (order, &self.mission_runtime) {
                     _ if far => None,
                     (Some((ActorOrder::Attack(_), route)), Some(rt)) => {
@@ -6645,7 +6677,7 @@ impl SimSession {
                             position: ped_pos,
                         }
                     } else {
-                        self.world.pedestrian_impact(ped_pos)
+                        self.world.pedestrian_impact(ped_pos, damage)
                     });
                     if damage > 0. {
                         run_over_by = Some(v.id);
@@ -9476,6 +9508,38 @@ mod tests {
 
     #[test]
     #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    #[cfg_attr(no_game_data, ignore = "needs the game files")]
+    fn wave333_a_game_against_the_computer_starts_anywhere() {
+        let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
+        let vfs = i82_vfs::LocalDirProvider::open(&game_dir).unwrap();
+        let text = vfs.read_bytes("m10.msa").unwrap();
+        let msa = i82_formats::ascii::parse_msa(&decode_i82_text(&text)).unwrap();
+        let mrm = vfs.read_bytes(&msa.terrain_file).unwrap();
+        let terrain = i82_formats::mrm::MrmTerrain::parse(&mrm).unwrap();
+        let mut first = std::collections::HashSet::new();
+        for seed in 1..9 {
+            let mut sim = SimSession::from_arena("m10.msa", &msa, terrain.clone(), &vfs, None);
+            sim.set_game_mode(GameMode::KillFest);
+            sim.shuffle_starts(seed * 7919);
+            let cars: Vec<_> = sim.vehicles.iter().filter(|v| v.occupied).collect();
+            assert!(cars.len() > 1);
+            for (i, a) in cars.iter().enumerate() {
+                let marker = |s: &world::SpawnPoint| {
+                    s.team == 0 && s.position.with_y(0.).distance(a.position.with_y(0.)) < 0.1
+                };
+                assert!(sim.world.spawn_points.iter().any(marker));
+                assert!(
+                    cars[..i]
+                        .iter()
+                        .all(|b| a.position.distance(b.position) >= 4.)
+                );
+            }
+            first.insert(cars[0].position.x.to_bits());
+        }
+        assert!(first.len() > 2);
+    }
+
+    #[test]
     fn audit_all_15_mp_arenas_spawn_and_simulate_cleanly() {
         let game_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.game-data/i82");
         if !game_dir.is_dir() {

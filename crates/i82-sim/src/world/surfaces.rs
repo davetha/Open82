@@ -151,13 +151,13 @@ impl SimWorld {
         if wet { "tsnoimpa.wav" } else { "tconimpa.wav" }.into()
     }
 
-    pub(crate) fn pedestrian_impact(&self, position: Vec3) -> crate::SimEvent {
+    pub(crate) fn pedestrian_impact(&self, position: Vec3, damage: f32) -> crate::SimEvent {
         match self.entity_audio.collision.get("pedestrian") {
             Some(wav) if wav != "phitvehi.wav" => crate::SimEvent::GateSound {
                 sound: wav.clone(),
                 position,
             },
-            _ => crate::SimEvent::PedestrianRammed { position },
+            _ => crate::SimEvent::PedestrianRammed { position, damage },
         }
     }
 }
@@ -199,7 +199,9 @@ fn wave119_surface_tables() {
         w.bullet_impact(1, p).unwrap(),
         SimEvent::BulletRicochet { .. }
     ));
-    assert!(matches!(w.pedestrian_impact(p),SimEvent::GateSound{sound,..} if sound=="test.wav"));
+    assert!(
+        matches!(w.pedestrian_impact(p, 0.),SimEvent::GateSound{sound,..} if sound=="test.wav")
+    );
     assert_eq!(w.entity_audio.collision["metal"], "rockhit.wav");
     println!(
         "MISSION w119 surfaces {:08x} {:?} {}",

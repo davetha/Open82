@@ -5726,7 +5726,7 @@ fn update_driving_hud_images_and_radar(
         let flag = (blip.flagged && blink).then(|| blip_color(blip.cargo.unwrap_or(blip.kind)).0);
         let frame = flag
             .or(blip.targeted.then_some(Color::srgb(1.0, 1.0, 0.0)))
-            .filter(|_| fade > 0.9);
+            .filter(|_| radar_frames(snap));
         let sz_px = if frame.is_some() { 8.0 } else { 4.0 };
         set_width(&mut node, Val::Px(sz_px));
         set_height(&mut node, Val::Px(sz_px));
@@ -5772,6 +5772,11 @@ pub fn radar_fade(snap: &HudSnapshot) -> f32 {
     } else {
         dying
     }
+}
+
+/// 0x1014ea1b: the frames are there at once and go as soon as the power does.
+pub fn radar_frames(snap: &HudSnapshot) -> bool {
+    snap.engine_running || radar_fade(snap) > 0.9
 }
 
 fn blip_color(kind: RadarBlipKind) -> BackgroundColor {

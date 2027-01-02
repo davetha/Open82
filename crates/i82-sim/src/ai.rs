@@ -1335,7 +1335,7 @@ enum MeshDrive {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttackTactic {
-    target: u32,
+    pub(crate) target: u32,
     profile: usize,
     pub(crate) until: f32,
     escape_from: Option<Vec3>,

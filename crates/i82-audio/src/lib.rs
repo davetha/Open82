@@ -926,9 +926,10 @@ pub fn event_audio_cue_with_pos_opts_for(
             0.22,
             Some(*position),
         )),
-        SimEvent::PedestrianRammed { position, .. } => Some((
+        // 0x101d0698: louder with the damage, like any knock.
+        SimEvent::PedestrianRammed { position, damage } => Some((
             ped_hit_by_vehicle_wav().to_string(),
-            RETAIL_DEFAULT_VOL,
+            impact_volume(*damage),
             0.25,
             Some(*position),
         )),
@@ -1773,7 +1774,9 @@ pub fn random_speed(now_secs: f32) -> f32 {
 /// The speed of an event's sound. Breaking things name their own sound files.
 pub fn event_speed(event: &SimEvent, wav: &str, now_secs: f32) -> f32 {
     match event {
-        SimEvent::PropBroken { .. } | SimEvent::Impact { .. } => random_speed(now_secs),
+        SimEvent::PropBroken { .. }
+        | SimEvent::Impact { .. }
+        | SimEvent::PedestrianRammed { .. } => random_speed(now_secs),
         _ => one_shot_speed(wav, now_secs),
     }
 }
