@@ -1690,17 +1690,13 @@ struct TimerBadgePanel;
 struct RpmCaptionContainer;
 
 /// Retail `i82sim.dll` (`0x10154088` & `0x10154105`, `ds:0x10231990 = 0.05` rad):
-/// - On foot: show reticle in First-Person and Chase third-person aiming.
+/// - On foot: only in First-Person (`0x10011c20` turns it off for Chase).
 /// - In a vehicle: show `reticle.tga` ONLY in First-Person (`Interior` / `Hood`) when looking
 ///   straight ahead (`|look_yaw_offset| < 0.05` rad). Looking left/right/back or using Chase
 ///   camera hides `reticle.tga` (Chase still draws the 4-corner `t_rect3.tga` target bracket).
 pub fn should_show_reticle(cam_mode: CameraMode, look_yaw_offset: f32, snap: &HudSnapshot) -> bool {
     if snap.control_mode == ControlMode::OnFoot {
-        return !snap.destroyed
-            && matches!(
-                cam_mode,
-                CameraMode::Interior | CameraMode::Hood | CameraMode::Chase
-            );
+        return !snap.destroyed && matches!(cam_mode, CameraMode::Interior | CameraMode::Hood);
     }
     matches!(cam_mode, CameraMode::Interior | CameraMode::Hood) && look_yaw_offset.abs() < 0.05
 }
@@ -5948,7 +5944,7 @@ mod tests {
     }
 
     #[test]
-    fn chase_camera_suppresses_reticle_unless_on_foot_turreted_or_locking() {
+    fn chase_camera_suppresses_reticle() {
         let mut snap = test_hud_snapshot();
         snap.weapons.push(i82_sim::weapons::WeaponSlot {
             barrel: None,
@@ -6027,12 +6023,13 @@ mod tests {
         snap.lock_state.lock_progress = 0.25;
         assert!(!should_show_reticle(CameraMode::Chase, 0.0, &snap));
 
-        // Chase + OnFoot -> shown
+        // On foot: through the eyes only.
         snap.lock_state.lock_progress = 0.0;
         snap.control_mode = ControlMode::OnFoot;
-        assert!(should_show_reticle(CameraMode::Chase, 0.0, &snap));
-        snap.destroyed = true;
         assert!(!should_show_reticle(CameraMode::Chase, 0.0, &snap));
+        assert!(should_show_reticle(CameraMode::Interior, 0.0, &snap));
+        snap.destroyed = true;
+        assert!(!should_show_reticle(CameraMode::Interior, 0.0, &snap));
     }
 
     #[test]

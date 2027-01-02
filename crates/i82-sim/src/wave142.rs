@@ -688,3 +688,34 @@ fn a_kept_game_goes_on_exactly_like_the_first() {
         assert_eq!(places(&mut sim), places(&mut kept), "{level}");
     }
 }
+
+/// Somebody on a cliff starts slowly and gets faster and faster (0x100970d9).
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn a_slide_down_a_cliff_starts_slowly() {
+    let Some(sim) = load_test_session_mode("t12", GameMode::KillFest, true) else {
+        return;
+    };
+    let mut longest = 0;
+    for i in 0..400 {
+        let mut ped = sim.pedestrian.clone();
+        ped.position = Vec3::new(1634.0 + (i % 20) as f32, 0.0, 1500.0 + (i / 20) as f32 * 3.0);
+        ped.position.y = sim.world.sample_ground(ped.position.with_y(500.0)).height;
+        ped.velocity = Vec3::ZERO;
+        ped.grounded = true;
+        let mut before = 0.0;
+        for tick in 0..160 {
+            ped.step(Default::default(), &sim.world, FIXED_DT);
+            let speed = ped.velocity.with_y(0.0).length();
+            if speed < before || !ped.grounded {
+                break;
+            }
+            assert!(speed - before <= 9.8 * FIXED_DT + 0.001 || tick == 0 && speed < 0.2);
+            if speed > 0.0 {
+                longest = longest.max(tick);
+            }
+            before = speed;
+        }
+    }
+    assert!(longest > 40, "nobody slid: {longest}");
+}

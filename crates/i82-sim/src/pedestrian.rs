@@ -1364,7 +1364,7 @@ impl PedestrianState {
         let fwd = Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos());
         // With +Z forward and +Y up, screen right is -X at yaw zero.
         let right = fwd.cross(Vec3::Y);
-        let slide = self.slope_slide(world);
+        let slide = self.slope_slide(world, dt);
         self.choose_gait(&input, slide, dt);
         if let Some(slide) = slide {
             self.velocity = slide.with_y(self.velocity.y);
@@ -1428,9 +1428,9 @@ impl PedestrianState {
         self.walk_strides(world, dt);
     }
 
-    /// 0x10096d85 and 0x1009705e: ground steeper than 45 degrees carries a walker downhill, at
-    /// 9.8 m/s times what the normal lacks of upright. The foot of a gully lets go again.
-    fn slope_slide(&self, world: &SimWorld) -> Option<Vec3> {
+    /// 0x10096d85 and 0x1009705e: ground steeper than 45 degrees carries a walker downhill, faster
+    /// by 9.8 m/s2 times what the normal lacks of upright. The foot of a gully lets go again.
+    fn slope_slide(&self, world: &SimWorld, dt: f32) -> Option<Vec3> {
         if !self.grounded || self.script_controlled || !self.detour.is_empty() {
             return None;
         }
@@ -1441,8 +1441,10 @@ impl PedestrianState {
         let downhill = ground.normal.with_y(0.).try_normalize()?;
         let ahead = self.position + downhill * 0.3;
         let below = world.sample_ground_below(ahead, self.position.y + STEP_HEIGHT);
-        (below.height < self.position.y - 0.15)
-            .then(|| downhill * ((1. - ground.normal.y) * PED_GRAVITY))
+        let up = ground.normal.y.max(0.1);
+        let along = self.velocity.with_y(0.).dot(downhill).max(0.) / up;
+        let speed = (along + (1. - ground.normal.y) * PED_GRAVITY * dt).min(40.);
+        (below.height < self.position.y - 0.15).then(|| downhill * (speed * up))
     }
 
     fn walk_strides(&mut self, world: &SimWorld, dt: f32) {

@@ -13387,10 +13387,20 @@ fn sync_enhanced_camera_fx_system(
                     denoise: true,
                 });
             }
-            if let Some(ibl) = sky_ibl.as_deref()
-                && (existing_ibl.is_none() || ibl_changed)
-            {
-                commands.entity(cam_ent).insert(ibl.env_map.clone());
+            if let Some(ibl) = sky_ibl.as_deref() {
+                // No sky light gets down into the mines and hangars.
+                let buried = (underground.as_deref())
+                    .map_or(0.0, |u| u.altitude_blend(cam_gtf.translation().y));
+                let intensity = ibl.env_map.intensity * (1.0 - 0.9 * buried);
+                if ibl_changed
+                    || existing_ibl
+                        .is_none_or(|now| (now.intensity - intensity).abs() > 0.01 * intensity)
+                {
+                    commands.entity(cam_ent).insert(EnvironmentMapLight {
+                        intensity,
+                        ..ibl.env_map.clone()
+                    });
+                }
             }
         } else {
             if existing_bloom.is_some() {

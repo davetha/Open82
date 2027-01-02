@@ -464,6 +464,10 @@ pub(crate) fn arena_environment(
     let light = &msa.world.lighting;
     let sun = Vec3::from_array(light.dir).normalize_or(Vec3::Y);
     let sun_color = linear_rgb(light.color_rgb);
+    const LUMA: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+    let hue = sun_color / sun_color.max_element().max(1e-3);
+    // Pure blue counts for little brightness, and those nights would go black.
+    let hue = hue * (0.3 / hue.dot(LUMA).max(1e-3)).clamp(1.0, 2.0);
     let [r, g, b, _] = msa.world.fog.color_rgba;
     let fog = linear_rgb([r, g, b]);
     let fog_color = horizon.as_ref().and_then(|image| {
@@ -495,7 +499,8 @@ pub(crate) fn arena_environment(
             let refl_rgb = sample_retail_reflection_map(refl, refl_is_polar, dir);
             rgb = rgb.lerp(refl_rgb, 0.25);
         }
-        rgb
+        // The map's own light colour carries its mood: orange evenings, blue nights.
+        rgb.lerp(hue * rgb.dot(LUMA), 0.6)
     };
     let intensity = 1800.0 * (light.ambient + light.diffuse).clamp(0.1, 1.0);
     let spec_size = if high_res_specular { 256 } else { 32 };
