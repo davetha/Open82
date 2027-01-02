@@ -42,7 +42,7 @@ pub use crate::modes::SalvageHud;
 use crate::modes::{AiSkill, GameMode, ModeRuntime, ScoreRow};
 pub use crate::pedestrian::PedAnimState;
 use crate::pedestrian::{ControlMode, PedestrianInput, PedestrianState, RemotePedestrian};
-pub use crate::roster::CustomBotConfig;
+pub use crate::roster::{CustomBotConfig, custom_teams};
 #[cfg(test)]
 use crate::vehicle::step_vehicle;
 pub use crate::vehicle::{ChassisLocomotion, PaintDentHit};
@@ -1919,19 +1919,22 @@ impl SimSession {
     /// Up to seven bots are used. Aggression above row 4 selects Very Hard.
     /// An empty lineup disables bots. Trips and network sessions ignore it.
     pub fn set_custom_ai_roster(&mut self, bots: &[CustomBotConfig], vfs: &dyn VfsProvider) {
-        if self.mission_runtime.is_some() {
+        if self.mission_runtime.is_some()
+            || self.local_peer_id.is_some()
+            || !self.remote_vehicle_ids.is_empty()
+        {
             return;
         }
-        let mut drivers: Vec<_> = bots
-            .iter()
-            .take(BOT_PRESETS.len())
-            .map(roster::Driver::from)
-            .collect();
-        if self.mode_runtime.mode == GameMode::CaptureTheTrout {
-            // Only Blue and Red have a base to bring a trout to.
-            for driver in drivers.iter_mut().filter(|d| d.team > 2) {
-                driver.team -= 2;
-            }
+        let bots = &bots[..bots.len().min(BOT_PRESETS.len())];
+        let teams = custom_teams(self.mode_runtime.mode, bots);
+        let last = teams.iter().max().map_or(0, |&t| t as u8);
+        if last > 0 && self.mode_runtime.mode.has_team_choice() {
+            // Puts the player on Blue as well.
+            self.set_team_count(last.max(self.match_team_count).max(2));
+        }
+        let mut drivers: Vec<_> = bots.iter().map(roster::Driver::from).collect();
+        for (driver, team) in drivers.iter_mut().zip(teams) {
+            driver.team = team;
         }
         self.configure_solo_bots(drivers.len(), Some(&drivers), vfs);
     }

@@ -2664,6 +2664,7 @@ fn render_instant_action_screen(
         chrome,
     );
     if shell.ia_use_custom_roster {
+        let teams = shell.custom_bot_teams();
         for (idx, bot) in shell
             .ia_custom_roster
             .iter()
@@ -2676,7 +2677,10 @@ fn render_instant_action_screen(
                     Node {
                         width: Val::Percent(100.0),
                         flex_direction: FlexDirection::Row,
+                        // On an upright phone the car and team go below the name.
+                        flex_wrap: FlexWrap::Wrap,
                         column_gap: Val::Px(4.0),
+                        row_gap: Val::Px(3.0),
                         align_items: AlignItems::Center,
                         ..default()
                     },
@@ -2709,13 +2713,16 @@ fn render_instant_action_screen(
                 C_MINT,
                 chrome,
             );
+            // Hot Potato has no teams.
+            let team = match teams.get(idx) {
+                _ if shell.last_custom_bot_team() == 0 => continue,
+                Some(&team) if team > 0 => format!("T{team}"),
+                _ => "T-".into(),
+            };
             spawn_small_btn(
                 commands,
                 row,
-                &format!(
-                    "T{}",
-                    (bot.team.max(1) - 1) % shell.last_custom_bot_team() + 1
-                ),
+                &team,
                 ShellAction::CycleCustomBotTeam(idx),
                 C_AMBER,
                 chrome,

@@ -1,6 +1,8 @@
 use super::{wave64::parked_session, wave66::deck, wave68::crest};
+use crate::modes::GameMode;
 use crate::{
-    CustomBotConfig, FIXED_DT, PlayerCommand, VehicleInput, step_vehicle, tests::remote_vdf_fixture,
+    CustomBotConfig, FIXED_DT, PlayerCommand, VehicleInput, custom_teams, step_vehicle,
+    tests::remote_vdf_fixture,
 };
 use glam::{Quat, Vec3};
 
@@ -26,6 +28,11 @@ fn wave147_roster() {
     assert_eq!(sim.vehicles.len(), 6);
     sim.step(FIXED_DT, &PlayerCommand::default());
     let mut profiles = Vec::new();
+    // Four sides are in use, so the player is Blue and the driver without a side is Red.
+    assert_eq!(sim.mode_runtime.team_count, 4);
+    assert_eq!(sim.vehicles[0].team, 1);
+    assert_eq!(sim.mode_runtime.scores[0].team, 1);
+    bots[0].team = 2;
     for (i, bot) in bots.iter().enumerate() {
         let car = &sim.vehicles[i + 1];
         let row = &sim.mode_runtime.scores[i + 1];
@@ -83,6 +90,26 @@ fn wave147_roster() {
     sim.set_custom_ai_roster(&bots, &vfs);
     assert_eq!(sim.vehicles.len(), 1);
     println!("MISSION w147 roster {profiles:?} {id}");
+}
+
+#[test]
+fn wave355_custom_drivers_take_sides() {
+    let bot = |team| CustomBotConfig {
+        name: "Ana".into(),
+        vdf_file: "litstock.vdf".into(),
+        team,
+        aggression: 0,
+    };
+    let bots = [bot(0), bot(0), bot(3)];
+    assert_eq!(custom_teams(GameMode::KillFest, &bots), [2, 1, 3]);
+    assert_eq!(custom_teams(GameMode::KillFest, &bots[..2]), [0, 0]);
+    assert_eq!(custom_teams(GameMode::HotPotato, &bots), [0, 0, 0]);
+    assert_eq!(custom_teams(GameMode::CaptureTheTrout, &bots), [2, 1, 1]);
+
+    let (mut sim, vfs, _) = remote_vdf_fixture();
+    sim.set_custom_ai_roster(&bots[..2], &vfs);
+    assert_eq!(sim.mode_runtime.team_count, 0);
+    assert!(sim.vehicles.iter().all(|v| v.team == 0));
 }
 
 #[test]

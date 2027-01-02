@@ -1887,12 +1887,9 @@ fn shell_button_system(
             }
             ShellAction::CycleCustomBotTeam(idx) => {
                 let last = shell.last_custom_bot_team();
+                let shown = shell.custom_bot_teams().get(idx).copied().unwrap_or(0);
                 if let Some(bot) = shell.ia_custom_roster.get_mut(idx) {
-                    bot.team = if bot.team >= last {
-                        1
-                    } else {
-                        bot.team.max(1) + 1
-                    };
+                    bot.team = if shown >= last { 1 } else { shown + 1 };
                     shell.dirty = true;
                 }
             }
@@ -5287,7 +5284,6 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
             let (mut stats, sort_primary, sort_secondary) = match mr.mode {
                 GameMode::CaptureTheTrout => (
                     vec![
-                        ("TEAM", team_color_name(s.team).to_string()),
                         ("CATCHES", s.catches.to_string()),
                         ("SAVES", s.saves.to_string()),
                         ("NET", format!("{net_saves:+}")),
@@ -5343,19 +5339,27 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
             } else if mr.mode != GameMode::Race {
                 stats.extend(fights);
             }
+            let team = mr.team_total(s.team).map(|points| (s.team, points));
+            // 0x10098ca2 (shell): in every game with teams.
+            if team.is_some() {
+                stats.insert(0, ("TEAM", team_color_name(s.team).to_string()));
+            }
             ArenaResultRow {
                 player_name: s.player_name.clone(),
                 vehicle_name: s.vehicle_name.clone(),
                 stats,
                 sort_primary,
                 sort_secondary,
-                team: mr.team_total(s.team).map(|points| (s.team, points)),
+                team,
             }
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.sort_primary
-            .cmp(&a.sort_primary)
+        // The winning team stands on top.
+        let side = |r: &ArenaResultRow| r.team.map_or((0, 0), |(team, points)| (-points, team));
+        side(a)
+            .cmp(&side(b))
+            .then_with(|| b.sort_primary.cmp(&a.sort_primary))
             .then_with(|| b.sort_secondary.cmp(&a.sort_secondary))
             // Everybody numbers the cars differently, so only the name gives one order for all.
             .then_with(|| a.player_name.cmp(&b.player_name))

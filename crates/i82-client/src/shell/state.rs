@@ -64,7 +64,8 @@ pub struct ArenaResultRow {
 
 impl ArenaResultRow {
     pub fn ties_with(&self, other: &Self) -> bool {
-        (self.sort_primary, self.sort_secondary) == (other.sort_primary, other.sort_secondary)
+        let key = |r: &Self| (r.team.map(|t| t.1), r.sort_primary, r.sort_secondary);
+        key(self) == key(other)
     }
 
     /// How a team game went between these two; None for two of the same team.
@@ -893,8 +894,16 @@ impl ShellState {
     pub fn last_custom_bot_team(&self) -> i32 {
         match ALL_GAME_MODES[self.ia_mode_idx % ALL_GAME_MODES.len()] {
             GameMode::CaptureTheTrout => 2,
+            GameMode::HotPotato => 0,
             _ => 4,
         }
+    }
+
+    /// The sides the custom drivers will play on, 0 without teams.
+    pub fn custom_bot_teams(&self) -> Vec<i32> {
+        let mode = ALL_GAME_MODES[self.ia_mode_idx % ALL_GAME_MODES.len()];
+        let taking_part = self.ia_custom_roster.len().min(self.ia_bots);
+        i82_sim::custom_teams(mode, &self.ia_custom_roster[..taking_part])
     }
 
     pub fn ia_lost_weather(&self) -> WeatherKind {
@@ -1316,13 +1325,17 @@ where
 pub fn full_roster(mut roster: Vec<CustomBotConfig>) -> Vec<CustomBotConfig> {
     let all = [
         ("Skeeter", "vanstock.vdf", 2),
-        ("Groove", "fiasport.vdf", 3),
+        ("Groove", "fiastock.vdf", 3),
         ("Creeper", "shvstock.vdf", 4),
         ("Boogie", "camstock.vdf", 2),
         ("Shades", "panstock.vdf", 3),
         ("Hustler", "delstock.vdf", 1),
         ("Stardust", "cusstock.vdf", 2),
     ];
+    // Saved by version 352; the game has no such car.
+    for bot in roster.iter_mut().filter(|b| b.vdf_file == "fiasport.vdf") {
+        bot.vdf_file = "fiastock.vdf".into();
+    }
     for (name, vdf, aggression) in all.into_iter().skip(roster.len()) {
         roster.push(CustomBotConfig {
             name: name.into(),

@@ -4607,10 +4607,11 @@ fn chase_camera_pose_from_sim(sim_res: &ActiveSim, clear: &mut f32) -> (Vec3, Ve
         let (raw_pos, target) = match mode {
             CameraMode::Hood => {
                 let ahead = Quat::from_rotation_y(sim_res.cockpit_look) * Vec3::Z * 30.0;
-                (
-                    pos + rot * hood_mount(&v.spec),
-                    pos + rot * (hood_mount(&v.spec) + ahead),
-                )
+                let mut eye = hood_mount(&v.spec);
+                // Aside and behind are the cab and the roof, so look over them and their guns.
+                let turned = (sim_res.cockpit_look.abs() / 0.8).min(1.0);
+                eye.y += (v.spec.bbox_max.y + 0.8 - eye.y).max(0.0) * turned;
+                (pos + rot * eye, pos + rot * (eye + ahead))
             }
             CameraMode::Interior => {
                 let look_dir = v.spec.cockpit_look - v.spec.cockpit_eye;

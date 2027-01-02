@@ -1,5 +1,6 @@
 //! Shell AI records. The legacy field names in i82-formats predate the
 //! shell disassembly. See 0x1006d0f0, 0x1008fb17 and 0x10021a43.
+use crate::modes::GameMode;
 use crate::{BOT_PRESETS, decode_i82_text, parse_vdf};
 use i82_formats::ascii::parse_carlist;
 use i82_vfs::VfsProvider;
@@ -34,6 +35,21 @@ impl From<&CustomBotConfig> for Driver {
             active: true,
         }
     }
+}
+
+/// The side each driver of a custom lineup plays on, 0 in a game without teams. Once one of
+/// them has a side, the rest take Red and Blue in turn, as the drivers of the game do.
+pub fn custom_teams(mode: GameMode, bots: &[CustomBotConfig]) -> Vec<i32> {
+    let trout = mode == GameMode::CaptureTheTrout;
+    let sides = trout || (mode.has_team_choice() && bots.iter().any(|b| b.team > 0));
+    let side = |(i, bot): (usize, &CustomBotConfig)| match bot.team.clamp(0, 4) {
+        _ if !sides => 0,
+        0 => 2 - (i % 2) as i32,
+        // Only Blue and Red have a base to bring a trout to.
+        team if trout && team > 2 => team - 2,
+        team => team,
+    };
+    bots.iter().enumerate().map(side).collect()
 }
 
 pub(super) fn load(level: &str, vfs: &dyn VfsProvider) -> Vec<Driver> {
