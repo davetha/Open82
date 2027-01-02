@@ -1581,7 +1581,7 @@ mod tests {
                 .any(|a| a.name.eq_ignore_ascii_case("skye"));
             assert!(
                 has_skye_actor,
-                "Wave 72B: named t04.msa prop Skye must carry MissionActorVisual for hide/show sync"
+                "Wave 72B: named t04.msa prop Skye must carry MissionActorVisual"
             );
         }
     }

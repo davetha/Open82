@@ -212,17 +212,16 @@ use i82_render::texture::TextureCache;
 use i82_render::{
     AmbientPropAnimNode, AnimatedWater, ArenaRoot, ArenaSkyEnvironmentMap, BreakablePropVisual,
     BunkerTurret, BunkerVisual, FirstPersonPedArm, GateAnimNode, GatePropVisual, HandgunSide,
-    I82RenderConfig, LampKind, LoadedArenaSummary, MissionActorVisual, PlanarWaterMaterial,
-    PlanarWaterPlugin, PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode,
-    SbxUvAnim, SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens,
-    TrafficLightVisual, VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector,
-    VehicleLamp, VehicleMortar, VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig,
-    VehicleRobotFoot, VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel,
-    VehicleWeaponTurret, VehicleWheel, WaterBlocks, WaterReflectionCamera, WaterReflectionTarget,
-    build_opaque_paint_image_from_rgba, compute_reflected_camera_transform,
-    create_water_reflection_target, decode_raw_rgba_for_paint, main_camera_render_layers,
-    raycast_bdy_paint_uv, spawn_water_reflection_camera, stamp_paint_damage_rgba,
-    water_surface_render_layers,
+    I82RenderConfig, LampKind, LoadedArenaSummary, PlanarWaterMaterial, PlanarWaterPlugin,
+    PlanarWaterUniform, RetailReflectionEnvironmentMap, SbxAnimatedNode, SbxUvAnim,
+    SkyFollowCamera, StreetLampGlow, SwitchAnimNode, TrafficLightLens, TrafficLightVisual,
+    VehicleCockpitVpit, VehicleExteriorBody, VehicleHeadlightProjector, VehicleLamp, VehicleMortar,
+    VehiclePaintMesh, VehiclePaintSurface, VehiclePovHandgunRig, VehicleRobotFoot,
+    VehicleRobotLimb, VehicleRotorBlade, VehicleSteeringWheel, VehicleWeaponTurret, VehicleWheel,
+    WaterBlocks, WaterReflectionCamera, WaterReflectionTarget, build_opaque_paint_image_from_rgba,
+    compute_reflected_camera_transform, create_water_reflection_target, decode_raw_rgba_for_paint,
+    main_camera_render_layers, raycast_bdy_paint_uv, spawn_water_reflection_camera,
+    stamp_paint_damage_rgba, water_surface_render_layers,
 };
 use i82_sim::modes::GameMode;
 use i82_sim::pedestrian::{ControlMode, HANDGUN_INTERVAL, ROLL_DURATION};
@@ -546,9 +545,39 @@ impl StreamMpCoalescer {
     }
 }
 
+/// What was already in ruins when this session began, in a saved game or a running match. It is
+/// drawn that way, without blowing up again.
+#[derive(Default)]
+pub struct OldRuins {
+    pub props: std::collections::HashSet<u32>,
+    cars: std::collections::HashSet<u32>,
+    until: f32,
+}
+
+impl OldRuins {
+    pub fn of(session: &SimSession) -> Self {
+        let broken = session.world.breakables.iter().filter(|p| p.broken);
+        let wrecks = session.vehicles.iter().filter(|v| v.destroyed);
+        Self {
+            props: broken.map(|p| p.prop_id).collect(),
+            cars: wrecks.map(|v| v.id).collect(),
+            until: session.sim_time + 1.0,
+        }
+    }
+
+    fn holds_car(&self, id: u32, now: f32) -> bool {
+        now < self.until && self.cars.contains(&id)
+    }
+}
+
+/// The marks on each car since its last new paint, with that paint's number.
+pub type PaintHits = HashMap<u32, (u32, Vec<i82_sim::vehicle::PaintDentHit>)>;
+
 #[derive(Resource)]
 pub struct ActiveSim {
     pub session: SimSession,
+    pub old_ruins: OldRuins,
+    pub paint_hits: PaintHits,
     /// Set by a load until the shell has given the room's rules to this session.
     pub fresh: bool,
     /// Enter was pressed on the finished match: show the results now.
@@ -2752,6 +2781,8 @@ pub struct FlyingDebris {
 }
 
 #[derive(Component)]
+// Without it the engine may measure from the mirror's camera, and no building casts a shadow.
+#[require(bevy::camera::ShadowLodOrigin)]
 pub struct FlyCamera {
     pub yaw: f32,
     pub pitch: f32,
@@ -3625,6 +3656,8 @@ pub fn spawn_playable_arena(
             chase_distance_chosen: false,
             on_roof_for: 0.0,
             scores_at_end: false,
+            old_ruins: OldRuins::default(),
+            paint_hits: PaintHits::default(),
             match_end_yaw: 0.0,
             handgun: default(),
             gamepad_input: None,
@@ -4624,9 +4657,33 @@ pub fn step_simulation_system(
             let bank_sfx_vol = audio_bank.as_deref().map_or(0.65, |b| b.sfx_volume);
             let speech_vol = audio_bank.as_deref().map_or(0.65, |b| b.speech_volume);
             let muted = audio_bank.as_deref().is_some_and(|b| b.muted);
+            let (track, paused) = music_with_menu(shell_state.as_deref(), (None, true));
+            let track = track.unwrap_or(0);
             wasm_entry::set_audio_state_json(format!(
-                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":0,\"musicPaused\":true,\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"speechVol\":{speech_vol:.3},\"muted\":{muted},\"voices\":[]}}"
+                "{{\"engineWav\":\"\",\"enginePitch\":1.0,\"engineVol\":0.0,\"skidWav\":\"\",\"skidVol\":0.0,\"roadWav\":\"\",\"roadVol\":0.0,\"roadPitch\":1.0,\"ambientWav\":\"\",\"ambientVol\":0.0,\"stickyWav\":\"\",\"stickyVol\":0.0,\"sirenWav\":\"siren.wav\",\"sirenVol\":0.0,\"fireLoopWav\":\"vfirblaz.wav\",\"fireLoopVol\":0.0,\"weaponLoopWav\":\"\",\"weaponLoopVol\":0.0,\"musicTrack\":{track},\"musicPaused\":{paused},\"musicVol\":{bank_music_vol:.3},\"sfxVol\":{bank_sfx_vol:.3},\"speechVol\":{speech_vol:.3},\"muted\":{muted},\"voices\":[]}}"
             ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(bank), Some(assets)) = (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
+        {
+            let (track, paused) = music_with_menu(shell_state.as_deref(), (None, true));
+            bank.music_paused = paused;
+            if track.is_some() {
+                ensure_level_music(
+                    &mut commands,
+                    bank,
+                    vfs.provider.as_ref(),
+                    assets,
+                    track,
+                    &mut music_sinks,
+                );
+            } else {
+                for (_, sink) in music_sinks.iter_mut() {
+                    if let Some(sink) = sink {
+                        sink.pause();
+                    }
+                }
+            }
         }
         return;
     };
@@ -4675,13 +4732,16 @@ pub fn step_simulation_system(
                 (audio_bank.as_deref_mut(), audio_assets.as_deref_mut())
             {
                 bank.loops_silenced();
-                let (effective_music_track, mission_music_paused) = resolve_mission_music_state(
-                    sim_res.session.world.music_track,
-                    sim_res
-                        .session
-                        .mission_runtime
-                        .as_ref()
-                        .map(|rt| &rt.presentation),
+                let (effective_music_track, mission_music_paused) = music_with_menu(
+                    shell_state.as_deref(),
+                    resolve_mission_music_state(
+                        sim_res.session.world.music_track,
+                        sim_res
+                            .session
+                            .mission_runtime
+                            .as_ref()
+                            .map(|rt| &rt.presentation),
+                    ),
                 );
                 bank.music_paused = mission_music_paused;
                 ensure_level_music(
@@ -4696,13 +4756,16 @@ pub fn step_simulation_system(
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let (music_track_opt, mission_music_paused) = resolve_mission_music_state(
-                sim_res.session.world.music_track,
-                sim_res
-                    .session
-                    .mission_runtime
-                    .as_ref()
-                    .map(|rt| &rt.presentation),
+            let (music_track_opt, mission_music_paused) = music_with_menu(
+                shell_state.as_deref(),
+                resolve_mission_music_state(
+                    sim_res.session.world.music_track,
+                    sim_res
+                        .session
+                        .mission_runtime
+                        .as_ref()
+                        .map(|rt| &rt.presentation),
+                ),
             );
             let music_track_val = music_track_opt.unwrap_or(0);
             let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
@@ -4883,7 +4946,6 @@ pub fn step_simulation_system(
 
     let in_freecam = sim_res.cam_mode == CameraMode::FreeCam;
     let mut cmd = PlayerCommand::default();
-    let mut cycled_wpn = false;
     let player_inactive_or_pending = match sim_res.session.player_control {
         ControlMode::OnFoot => sim_res.session.pedestrian.health <= 0.0,
         ControlMode::InVehicle(_) => sim_res
@@ -5013,7 +5075,6 @@ pub fn step_simulation_system(
                     || act("start_engine")
                     || (pad_gas && stalled);
                 cmd.cycle_weapon = keys.just_pressed(kb.cycle_weapon) || act("cycle_weapon");
-                cycled_wpn = cmd.cycle_weapon;
                 cmd.cycle_special = keys.just_pressed(kb.cycle_special) || act("cycle_special");
                 cmd.toggle_group_weapons =
                     keys.just_pressed(kb.group_weapons) || act("group_weapons");
@@ -5197,6 +5258,14 @@ pub fn step_simulation_system(
             let sim_mut = &mut *sim_res;
             for v in &sim_mut.session.vehicles {
                 for &hit in &v.paint_dents {
+                    let (paint, hits) = sim_mut.paint_hits.entry(v.id).or_default();
+                    if *paint != v.paint_generation {
+                        *paint = v.paint_generation;
+                        hits.clear();
+                    }
+                    if hits.len() < 400 {
+                        hits.push(hit);
+                    }
                     if sim_mut.pending_paint_dents.len() < 64 {
                         sim_mut.pending_paint_dents.push((v.id, hit));
                     }
@@ -6674,13 +6743,16 @@ pub fn step_simulation_system(
             .as_deref()
             .map_or(1.0, |b| b.volume_scale(ambient_wav));
         let ambient_vol_mixed = (ambient_vol * amb_mix).clamp(0.0, 1.0);
-        let (music_track_opt, mission_music_paused) = resolve_mission_music_state(
-            sim_res.session.world.music_track,
-            sim_res
-                .session
-                .mission_runtime
-                .as_ref()
-                .map(|rt| &rt.presentation),
+        let (music_track_opt, mission_music_paused) = music_with_menu(
+            shell_state.as_deref(),
+            resolve_mission_music_state(
+                sim_res.session.world.music_track,
+                sim_res
+                    .session
+                    .mission_runtime
+                    .as_ref()
+                    .map(|rt| &rt.presentation),
+            ),
         );
         let music_track_val = music_track_opt.unwrap_or(0);
         let bank_music_vol = audio_bank.as_deref().map_or(0.30, |b| b.music_volume);
@@ -6733,9 +6805,6 @@ pub fn step_simulation_system(
             }
             if let Some(wav) = ignition_transition_wav.as_deref() {
                 queue_wasm_one_shot(bank, wav, 0.56, now_secs, 0.30);
-            }
-            if cycled_wpn {
-                queue_wasm_one_shot(bank, "wpselect.wav", 0.40, now_secs, 0.12);
             }
             if prev_mode != sim_res.session.player_control && !was_dead {
                 // Retail DLL 0x10056d48/0x10069c1d (CAR +75c = pintocar.wav on exit) &
@@ -6977,13 +7046,16 @@ pub fn step_simulation_system(
         {
             let _ = &mut world_loop_sinks;
         }
-        let (effective_music_track, mission_music_paused) = resolve_mission_music_state(
-            sim_res.session.world.music_track,
-            sim_res
-                .session
-                .mission_runtime
-                .as_ref()
-                .map(|rt| &rt.presentation),
+        let (effective_music_track, mission_music_paused) = music_with_menu(
+            shell_state.as_deref(),
+            resolve_mission_music_state(
+                sim_res.session.world.music_track,
+                sim_res
+                    .session
+                    .mission_runtime
+                    .as_ref()
+                    .map(|rt| &rt.presentation),
+            ),
         );
         bank.music_paused = mission_music_paused;
         ensure_level_music(
@@ -7039,18 +7111,6 @@ pub fn step_simulation_system(
                 0.76,
                 now_secs,
                 0.30,
-            );
-        }
-        if cycled_wpn {
-            play_one_shot(
-                &mut commands,
-                bank,
-                vfs.provider.as_ref(),
-                assets,
-                "wpselect.wav",
-                0.55,
-                now_secs,
-                0.12,
             );
         }
         if prev_mode != sim_res.session.player_control && !was_dead {
@@ -7798,7 +7858,7 @@ fn show_trout_bases_system(
 pub fn sync_sim_visuals_system(
     mut commands: Commands,
     time: Res<Time>,
-    active_sim: Option<Res<ActiveSim>>,
+    active_sim: Option<ResMut<ActiveSim>>,
     vfs: Res<ActiveVfs>,
     vfx: Option<Res<VfxAssets>>,
     mut veh_q: Query<
@@ -7904,16 +7964,17 @@ pub fn sync_sim_visuals_system(
             Without<HotPotatoVisual>,
         ),
     >,
-    (render_cfg, mut vfx_cache, mut meshes, mut materials, mut images, mut died_at): (
+    (render_cfg, mut vfx_cache, mut meshes, mut materials, mut images, mut died_at, mut invisible): (
         Option<Res<I82RenderConfig>>,
         Option<ResMut<i82_render::model::SbxVfxPrototypeCache>>,
         ResMut<Assets<Mesh>>,
         ResMut<Assets<StandardMaterial>>,
         ResMut<Assets<Image>>,
         Local<HashMap<u32, f32>>,
+        Local<HashMap<u32, f32>>,
     ),
 ) {
-    let Some(sim_res) = active_sim else {
+    let Some(mut sim_res) = active_sim else {
         return;
     };
     let sim = &sim_res.session;
@@ -7965,7 +8026,9 @@ pub fn sync_sim_visuals_system(
                 || vis.weapon_sig != wsig
                 || needs_player_cockpit
             {
-                let just_exploded = !vis.rendered_destroyed && v.destroyed;
+                let just_exploded = !vis.rendered_destroyed
+                    && v.destroyed
+                    && !sim_res.old_ruins.holds_car(v.id, sim.sim_time);
                 respawn_mesh.push((entity, vi, just_exploded));
             }
         } else {
@@ -7973,6 +8036,7 @@ pub fn sync_sim_visuals_system(
         }
     }
 
+    let mut no_model: Vec<usize> = Vec::new();
     let missing_vids: Vec<usize> = sim
         .vehicles
         .iter()
@@ -8066,7 +8130,7 @@ pub fn sync_sim_visuals_system(
             let wlist = visible_weapons(sim, vi);
             let is_player_veh =
                 matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id);
-            let _ = spawn_sim_vehicle_mesh(
+            let model = spawn_sim_vehicle_mesh(
                 &mut commands,
                 sim_res.arena_root,
                 v.id,
@@ -8085,13 +8149,16 @@ pub fn sync_sim_visuals_system(
                 &mut materials,
                 &mut images,
             );
+            if model.is_none() {
+                no_model.push(vi);
+            }
         }
         for vi in missing_vids {
             let v = &sim.vehicles[vi];
             let wlist = visible_weapons(sim, vi);
             let is_player_veh =
                 matches!(sim.player_control, ControlMode::InVehicle(pid) if pid == v.id);
-            let _ = spawn_sim_vehicle_mesh(
+            let model = spawn_sim_vehicle_mesh(
                 &mut commands,
                 sim_res.arena_root,
                 v.id,
@@ -8110,6 +8177,23 @@ pub fn sync_sim_visuals_system(
                 &mut materials,
                 &mut images,
             );
+            if model.is_none() {
+                no_model.push(vi);
+            }
+        }
+    }
+    // In the browser a file may still be on its way, so wait before complaining, and do it once.
+    let now = sim.sim_time;
+    let mut complaints = Vec::new();
+    invisible
+        .retain(|id, since| now >= *since && no_model.iter().any(|&vi| sim.vehicles[vi].id == *id));
+    for &vi in &no_model {
+        let v = &sim.vehicles[vi];
+        let since = invisible.entry(v.id).or_insert(now);
+        if since.is_finite() && now - *since > 10. {
+            *since = f32::NEG_INFINITY;
+            error!("No model for {}: {}", v.spec.name, v.spec.vdf_file);
+            complaints.push(format!("{}: its model could not be loaded.", v.spec.name));
         }
     }
 
@@ -8349,6 +8433,9 @@ pub fn sync_sim_visuals_system(
             let s = (0.35 + t * exp.max_radius).max(0.2);
             tf.scale = Vec3::splat(s);
         }
+    }
+    for line in complaints {
+        sim_res.session.push_alert_feed(line);
     }
 }
 
@@ -9706,11 +9793,11 @@ fn sim_light_sources(
                 range: 12.0,
             });
         }
-        if v.braking {
+        if v.brake_lamps_lit() {
             out.push(DynamicLightSource {
-                position: v.position - v.forward() * 2.8 + Vec3::Y * 0.7,
+                position: v.position - v.forward() * 3.5 + Vec3::Y * 0.7,
                 color: Vec3::new(1.0, 0.05, 0.02),
-                intensity: 70_000.0,
+                intensity: 30_000.0,
                 range: 7.0,
             });
         }
@@ -10133,7 +10220,6 @@ pub fn resolve_mission_actor_animation_clip(
 pub fn sync_mission_actors_system(
     time: Res<Time>,
     active_sim: Option<Res<ActiveSim>>,
-    mut actors_q: Query<(&MissionActorVisual, &mut Visibility)>,
     vehicles_q: Query<(Entity, &SimVehicleVisual)>,
     mut anim_q: Query<
         (&SbxAnimatedNode, &mut Transform),
@@ -10151,16 +10237,6 @@ pub fn sync_mission_actors_system(
     let Some(rt) = sim_res.session.mission_runtime.as_ref() else {
         return;
     };
-    for (actor, mut vis) in &mut actors_q {
-        let desired = if rt.is_hidden(&actor.name) {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        if *vis != desired {
-            *vis = desired;
-        }
-    }
     if rt.presentation.animations.is_empty() {
         return;
     }
@@ -10389,6 +10465,30 @@ pub fn sync_breakable_props_system(
         else {
             continue;
         };
+        if sim_res.old_ruins.props.contains(&bp.prop_id) {
+            commands.entity(entity).despawn();
+            if !bp.is_window
+                && let Ok(bytes) = resolve_sbx_bytes(&bp.geom_file, vfs.provider.as_ref())
+                && let Ok(model) = SbxModel::parse(&bytes)
+                && model.find_node("H_DEAD").is_some()
+                && let Err(e) = spawn_sbx_model(
+                    &mut commands,
+                    Some(sim_res.arena_root),
+                    bp.initial_transform,
+                    &model,
+                    ModelLod::Dead,
+                    None,
+                    vfs.provider.as_ref(),
+                    &mut textures,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                )
+            {
+                warn!("ruin of {}: {e}", bp.geom_file);
+            }
+            continue;
+        }
 
         let floor_y = sim_res.session.world.sample_ground(prop.center).height;
         let base_vel = debris_launch_velocity(prop.impact_velocity);
@@ -11032,8 +11132,8 @@ pub fn sync_lens_flare_overlay_system(
     // Retail DLL 0x1008cae1..0x1008cb12: intensity ramps down smoothly away from screen center.
     let edge_dist = ((sx - 0.5).hypot(sy - 0.5) / 0.72).clamp(0.0, 1.0);
     let edge_fade = (1.0 - edge_dist * 0.65).clamp(0.0, 1.0);
-    let daylight = if sun_light.illuminance <= 4000.0 {
-        ((sun_light.illuminance - 900.0) / 1800.0).clamp(0.0, 1.0)
+    let daylight = if sun_light.illuminance <= 7000.0 {
+        ((sun_light.illuminance - 1350.0) / 2700.0).clamp(0.0, 1.0)
     } else {
         ((sun_light.illuminance - 3500.0) / 14000.0).clamp(0.0, 1.0)
     };
@@ -11299,7 +11399,7 @@ pub fn sync_vehicle_paint_damage_system(
     else {
         return;
     };
-    let pending = std::mem::take(&mut sim_res.pending_paint_dents);
+    let mut pending = std::mem::take(&mut sim_res.pending_paint_dents);
     let mut live_entities: HashMap<u32, (Entity, Option<&VehiclePaintSurface>)> = HashMap::new();
     for (ent, vis, surf) in &veh_q {
         live_entities.insert(vis.vehicle_id, (ent, surf));
@@ -11315,6 +11415,15 @@ pub fn sync_vehicle_paint_damage_system(
     for v in &sim_res.session.vehicles {
         if let Some(&(ent, _)) = live_entities.get(&v.id) {
             paint_damage.reset_if_generation_changed(ent, v.paint_generation, aniso, &mut images);
+            // A model built anew, by a load or for another gun, gets its old marks back.
+            if !v.destroyed
+                && !paint_damage.canvases.contains_key(&ent)
+                && let Some((paint, hits)) = sim_res.paint_hits.get(&v.id)
+                && *paint == v.paint_generation
+            {
+                pending.retain(|(id, _)| *id != v.id);
+                pending.extend(hits.iter().map(|hit| (v.id, *hit)));
+            }
         }
     }
 
@@ -12053,6 +12162,17 @@ pub fn resolve_camera_fov_rad_for_aspect(
     RETAIL_VERTICAL_FOV
 }
 
+/// The track picked in the menu's soundtrack list plays there instead of the level's own music.
+pub fn music_with_menu(
+    shell: Option<&crate::shell::state::ShellState>,
+    level: (Option<u32>, bool),
+) -> (Option<u32>, bool) {
+    match shell.filter(|s| s.open).and_then(|s| s.soundtrack) {
+        Some(track) => (Some(track), false),
+        None => level,
+    }
+}
+
 pub fn resolve_mission_music_state(
     world_music_track: Option<u32>,
     presentation: Option<&i82_sim::mission::MissionPresentation>,
@@ -12225,11 +12345,37 @@ pub fn camera_controller_system(
     }
 }
 
+/// How much roof is over the camera, 0 to 1, fading as it drives in and out.
+#[derive(Resource, Default)]
+pub struct RoofFade(f32);
+
+/// Window glass throws no black shadow.
+fn glass_casts_no_shadow_system(
+    mut commands: Commands,
+    materials: Res<Assets<StandardMaterial>>,
+    added: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>),
+        (
+            Added<MeshMaterial3d<StandardMaterial>>,
+            Without<bevy::light::NotShadowCaster>,
+        ),
+    >,
+) {
+    for (entity, material) in &added {
+        if (materials.get(&material.0)).is_some_and(|m| m.alpha_mode == AlphaMode::Blend) {
+            commands
+                .entity(entity)
+                .try_insert(bevy::light::NotShadowCaster);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_sky_to_camera(
     _time: Res<Time>,
     ug_cfg: Option<Res<UndergroundLightingConfig>>,
     haze: Option<Res<AerialHaze>>,
+    roof: Option<Res<RoofFade>>,
     mut active_sim: Option<ResMut<ActiveSim>>,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
     mut sun_q: Query<&mut DirectionalLight>,
@@ -12335,12 +12481,14 @@ pub fn sync_sky_to_camera(
         } else {
             0.0
         };
+        let roof = roof.map_or(0.0, |r| r.0);
         if let Some(cfg) = ug_cfg.as_deref()
             && cfg.enabled
         {
             // R8: altitude-band blend of ambient, sun, and fog range (not just ambient+fog color)
             let t = cfg.altitude_blend(p.y);
             sim_res.underground_blend = t;
+            let (surface_sun, surface_ambient) = cfg.surface_light(roof);
 
             let lerp_color = |a: Color, b: Color, f: f32| -> Color {
                 let ca = a.to_srgba();
@@ -12354,14 +12502,13 @@ pub fn sync_sky_to_camera(
             };
             if let Some(amb) = ambient.as_deref_mut() {
                 amb.color = lerp_color(cfg.surface_ambient_color, cfg.underground_ambient_color, t);
-                let base_amb = cfg.surface_ambient_brightness
-                    + (cfg.underground_ambient_brightness - cfg.surface_ambient_brightness) * t;
+                let base_amb =
+                    surface_ambient + (cfg.underground_ambient_brightness - surface_ambient) * t;
                 amb.brightness = base_amb + lightning_boost * 850.0 * (1.0 - t);
             }
             if let Ok(mut sun) = sun_q.single_mut() {
                 sun.color = lerp_color(cfg.surface_sun_color, cfg.underground_sun_color, t);
-                let base_sun = cfg.surface_sun_illuminance
-                    + (cfg.underground_sun_illuminance - cfg.surface_sun_illuminance) * t;
+                let base_sun = surface_sun + (cfg.underground_sun_illuminance - surface_sun) * t;
                 sun.illuminance = base_sun + lightning_boost * 18_000.0 * (1.0 - t);
             }
             if let Some(mut fog) = fog_opt {
@@ -12390,6 +12537,19 @@ pub fn sync_sky_to_camera(
             }
             if let Ok(mut sun) = sun_q.single_mut() {
                 sun.illuminance = cfg.surface_sun_illuminance;
+            }
+        } else if let Some(cfg) = ug_cfg.as_deref().filter(|c| c.balance != (1.0, 1.0)) {
+            let (surface_sun, surface_ambient) = cfg.surface_light(roof);
+            if let Some(amb) = ambient.as_deref_mut()
+                && amb.brightness != surface_ambient
+            {
+                amb.brightness = surface_ambient;
+            }
+            // The fill light from the other side casts no shadow and stays as it is.
+            for mut sun in &mut sun_q {
+                if sun.shadow_maps_enabled && sun.illuminance != surface_sun {
+                    sun.illuminance = surface_sun;
+                }
             }
         }
     }
@@ -13364,7 +13524,7 @@ fn sync_enhanced_camera_fx_system(
     mut commands: Commands,
     time: Res<Time>,
     sim: Option<Res<ActiveSim>>,
-    mut roofed: Local<f32>,
+    mut roofed: ResMut<RoofFade>,
     render_cfg: Res<I82RenderConfig>,
     sky_ibl: Option<Res<ArenaSkyEnvironmentMap>>,
     retail_refl: Option<Res<RetailReflectionEnvironmentMap>>,
@@ -13435,8 +13595,8 @@ fn sync_enhanced_camera_fx_system(
                     roof_over(&sim.session.world, cam_gtf.translation())
                 });
                 let fade = 1.0 - (-time.delta_secs() / 0.35).exp();
-                *roofed += (roof - *roofed) * if ibl_changed { 1.0 } else { fade };
-                let intensity = ibl.env_map.intensity * (1.0 - 0.9 * buried.max(0.8 * *roofed));
+                roofed.0 += (roof - roofed.0) * if ibl_changed { 1.0 } else { fade };
+                let intensity = ibl.env_map.intensity * (1.0 - 0.9 * buried.max(0.8 * roofed.0));
                 if ibl_changed
                     || existing_ibl
                         .is_none_or(|now| (now.intensity - intensity).abs() > 0.01 * intensity)
@@ -13723,9 +13883,11 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
                 sync_sky_to_camera.after(camera_controller_system),
                 process_pending_reload.run_if(preload::ready),
                 (sync_enhanced_camera_fx_system, sync_night_exposure_system).chain(),
+                glass_casts_no_shadow_system,
             ),
         )
         .init_resource::<VehiclePaintDamageState>()
+        .init_resource::<RoofFade>()
         .init_resource::<RetailHudOverlayTimers>()
         .add_systems(
             Update,
@@ -17442,9 +17604,11 @@ mod wasm_entry {
                 sync_sky_to_camera.after(camera_controller_system),
                 process_pending_reload,
                 (sync_enhanced_camera_fx_system, sync_night_exposure_system).chain(),
+                glass_casts_no_shadow_system,
             ),
         )
         .init_resource::<VehiclePaintDamageState>()
+        .init_resource::<RoofFade>()
         .init_resource::<RetailHudOverlayTimers>()
         .add_systems(
             Update,

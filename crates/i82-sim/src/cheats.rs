@@ -138,6 +138,10 @@ impl SimSession {
                     {
                         slot.ammo = slot.max_ammo;
                         slot.recharge_accum = 0.;
+                        // 0x101b24bc: only the uplink's refill clears its timer.
+                        if slot.class == crate::WeaponClass::OrbitalUplink {
+                            slot.cooldown = 0.;
+                        }
                     }
                     "Weapons and specials refilled".into()
                 } else {

@@ -789,3 +789,99 @@ fn trout_bases_only_stand_in_capture_the_trout() {
         assert_eq!(standing(&sim), 0, "{level}");
     }
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave321_released_pedals_brake_and_light_the_lamps() {
+    use crate::vehicle::{VehicleInput, step_vehicle};
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let forward = sim.vehicles[0].forward();
+    let mut roll = |speed: f32, input: VehicleInput, steps: u32| {
+        let mut car = sim.vehicles[0].clone();
+        car.engine_running = true;
+        car.velocity = forward * speed;
+        let mut lamps = Vec::new();
+        for _ in 0..steps {
+            step_vehicle(&mut car, input, &sim.world, FIXED_DT);
+            lamps.push(car.brake_lamps_lit());
+        }
+        (car.velocity.dot(forward), lamps)
+    };
+    let none = VehicleInput::default();
+    let (slow, lamps) = roll(2., none, 80);
+    assert!(slow.abs() < 0.5, "{slow}");
+    assert!(!lamps[0] && lamps[1], "the lamps wait for the second step");
+    // Above the band a released pedal only coasts, and a slight one does not drive.
+    let (coast, lamps) = roll(10., none, 40);
+    assert!(coast > 9. && !lamps.contains(&true), "{coast}");
+    let gas = |throttle| VehicleInput { throttle, ..none };
+    assert_eq!(roll(10., gas(0.4), 40).0, coast);
+    assert!(roll(10., gas(0.5), 40).0 > coast);
+    // Reversing with the pedal down is driving, not braking.
+    let back = VehicleInput { brake: 1., ..none };
+    assert!(!roll(-6., back, 10).1.contains(&true));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave321_weapon_icons_keys_and_refills() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let weapon = |id: &str| WeaponSlot::from_wdf(sim.catalog.get(id).unwrap(), "Front1");
+    let mut fast = weapon("gmlight1");
+    fast.cooldown = 0.5 / fast.fire_rate;
+    assert_eq!(fast.icon_charge(), 1., "a fast gun shows no reload");
+    let mut slow = weapon("ghakarpo");
+    slow.cooldown = 0.5 / slow.fire_rate;
+    assert!((slow.icon_charge() - 0.5).abs() < 1e-4);
+    slow.ammo = 0;
+    assert_eq!(slow.icon_charge(), 0.);
+
+    let mut uplink = weapon("guplink");
+    uplink.cooldown = 4.;
+    // One weapon: the key has nowhere to go and says so. Two: it changes in silence.
+    sim.vehicles[0].engine_running = true;
+    let refused = |sim: &mut SimSession, weapons: Vec<WeaponSlot>| {
+        sim.vehicle_weapons[0] = weapons;
+        sim.selected_weapon = 0;
+        sim.weapons_grouped = false;
+        sim.events.clear();
+        let cmd = PlayerCommand {
+            cycle_weapon: true,
+            ..Default::default()
+        };
+        sim.step(FIXED_DT, &cmd);
+        let no = |e: &SimEvent| matches!(e, SimEvent::TargetKey { found: false });
+        (sim.selected_weapon, sim.events.iter().any(no))
+    };
+    assert_eq!(refused(&mut sim, vec![fast.clone()]), (0, true));
+    assert_eq!(refused(&mut sim, vec![fast, uplink]), (1, false));
+    sim.apply_cheat_code("CARESS");
+    assert_eq!(sim.vehicle_weapons[0][1].cooldown, 0.);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave321_own_empty_car_can_be_shot_on_foot() {
+    let Some(mut sim) = load_test_session_mode("m10", GameMode::KillFest, false) else {
+        return;
+    };
+    let id = sim.vehicles[0].id;
+    sim.exit_to_pedestrian(false);
+    let car = sim.vehicles[0].position;
+    let from = car + Vec3::new(8., 0.8, 0.);
+    let whole = sim.vehicles[0].armor + sim.vehicles[0].internal;
+    for n in 0..10 {
+        let aim = (car + Vec3::Y * 0.7 - from).normalize();
+        sim.projectiles
+            .push(Projectile::handgun(9000 + n, id, from, aim));
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    for _ in 0..40 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+    }
+    assert!(sim.vehicles[0].armor + sim.vehicles[0].internal < whole);
+}

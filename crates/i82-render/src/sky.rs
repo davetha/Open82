@@ -31,6 +31,8 @@ pub struct UndergroundLightingConfig {
     pub surface_sun_color: Color,
     pub surface_sun_illuminance: f32,
     pub surface_fog_color: Color,
+    /// `shadow_balance` as used for the surface light; taken back under a roof.
+    pub balance: (f32, f32),
     /// The level was lit for the film curve. A preset picked later waits for the next load.
     pub filmed: bool,
     pub surface_fog_range: (f32, f32),
@@ -43,6 +45,16 @@ pub struct UndergroundLightingConfig {
 }
 
 impl UndergroundLightingConfig {
+    /// Sun and ambient light on the surface with this much roof (0 to 1) over the camera. Thin
+    /// walls and roofs let a strong sun through.
+    pub fn surface_light(&self, roof: f32) -> (f32, f32) {
+        let fade = |gain: f32| 1.0 + (1.0 / gain - 1.0) * roof;
+        (
+            self.surface_sun_illuminance * fade(self.balance.0),
+            self.surface_ambient_brightness * fade(self.balance.1),
+        )
+    }
+
     pub fn from_msa(msa: &MsaLevel) -> Self {
         Self::from_msa_with_config(msa, &I82RenderConfig::default())
     }
@@ -127,6 +139,7 @@ impl UndergroundLightingConfig {
 
         Self {
             enabled,
+            balance: (1.0, 1.0),
             ceiling_y,
             floor_y,
             surface_ambient_color,
@@ -504,18 +517,26 @@ pub(crate) fn arena_environment(
     };
     let intensity = 1800.0 * (light.ambient + light.diffuse).clamp(0.1, 1.0);
     let spec_size = if high_res_specular { 256 } else { 32 };
+    // Ray tracing shades for itself.
+    let diffuse_gain = if high_res_specular {
+        1.0
+    } else {
+        shadow_balance(msa).1
+    };
     (
-        environment_from(radiance, images, spec_size, intensity),
+        environment_from(radiance, images, spec_size, intensity, diffuse_gain),
         fog_color,
     )
 }
 
-/// Diffuse and roughness-filtered specular cubemaps of any sky.
+/// Diffuse and roughness-filtered specular cubemaps of any sky. `diffuse_gain` dims the light it
+/// sheds but not its reflections.
 pub(crate) fn environment_from(
     radiance: impl Fn(Vec3) -> Vec3,
     images: &mut Assets<Image>,
     spec_size: u32,
     intensity: f32,
+    diffuse_gain: f32,
 ) -> EnvironmentMapLight {
     // Integrate a cosine-weighted hemisphere over equal-solid-angle samples.
     // Convolving in world space avoids seams along cube face boundaries.
@@ -538,7 +559,7 @@ pub(crate) fn environment_from(
         }
         sum / total
     };
-    let diffuse_map = images.add(cube_level(16, diffuse));
+    let diffuse_map = images.add(cube_level(16, |d| diffuse(d) * diffuse_gain));
     let spec_mips: u32 = spec_size.trailing_zeros();
     let mut specular = cube_level(spec_size, &radiance);
     // Pack each complete six-face level before the next. Increasing roughness
@@ -705,6 +726,18 @@ pub(crate) fn spawn_haze_shell(
 /// by day, at dusk and at night.
 const ENHANCED_LIGHT: (f32, f32) = (0.25, 0.7);
 
+/// The same brightness with more of it from the sun, or its shadows are too faint to see and
+/// everything seems to float: `(sun, ambient)`. Maps that author little sun keep their ambient.
+/// A moon and a storm cast no hard shadows.
+fn shadow_balance(msa: &MsaLevel) -> (f32, f32) {
+    if crate::night::is_night(&msa.world) || msa.world.weather == WeatherKind::Thunderstorm {
+        return (1.0, 1.0);
+    }
+    let light = &msa.world.lighting;
+    let share = light.diffuse / (light.ambient + light.diffuse).max(0.01);
+    (1.5, 1.0 - 0.6 * share.clamp(0.0, 1.0))
+}
+
 /// Least moonlight under the realistic sky, enough to show a road without neon.
 const NIGHT_LUX: f32 = 3_600.0;
 
@@ -751,7 +784,13 @@ pub(crate) fn spawn_sky_with_fog(
         sun.shadow_depth_bias = 0.025;
         sun.shadow_normal_bias = 1.6;
         let (sun_scale, ambient_scale) = ENHANCED_LIGHT;
-        sun.illuminance *= 1.18 * sun_scale;
+        // The physically based skies bring their own balance.
+        let (sun_gain, ambient_gain) = match real_sky {
+            None => shadow_balance(msa),
+            Some(_) => (1.0, 1.0),
+        };
+        lighting.balance = (sun_gain, ambient_gain);
+        sun.illuminance *= 1.18 * sun_scale * sun_gain;
         lighting.surface_sun_illuminance = sun.illuminance;
         // WebGL2 supports one directional light and one cascade. The client's
         // tunnel and lightning transitions also require a single mutable sun.
@@ -774,7 +813,8 @@ pub(crate) fn spawn_sky_with_fog(
         lighting.surface_ambient_brightness = (lighting.surface_ambient_brightness
             * if directional_fill { 1.16 } else { 1.38 })
         .clamp(320.0, 1300.0)
-            * ambient_scale;
+            * ambient_scale
+            * ambient_gain;
         if let Some(sky) = real_sky.filter(|s| s.mood.is_day()) {
             // The reflection cubemap already carries the whole sky as ambient light.
             let peak = sky.sun.max_element().max(1e-3);
@@ -811,7 +851,7 @@ pub(crate) fn spawn_sky_with_fog(
             commands.spawn((
                 DirectionalLight {
                     color: Color::srgb(0.67, 0.81, 1.0),
-                    illuminance: lighting.surface_sun_illuminance * 0.18,
+                    illuminance: lighting.surface_sun_illuminance * 0.18 / sun_gain,
                     shadow_maps_enabled: false,
                     ..default()
                 },

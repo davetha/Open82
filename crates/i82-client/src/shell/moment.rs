@@ -5,13 +5,14 @@ use std::sync::Arc;
 use i82_sim::{CameraMode, SimSession};
 
 use super::state::{LaunchSpec, ShellState};
-use crate::ActiveSim;
+use crate::{ActiveSim, OldRuins, PaintHits};
 
 #[derive(Clone)]
 pub struct Moment {
     level: String,
     session: Arc<SimSession>,
     cam_mode: CameraMode,
+    paint_hits: PaintHits,
 }
 
 impl std::fmt::Debug for Moment {
@@ -33,6 +34,8 @@ impl Moment {
         sim.session.bail_out_dive = fresh.bail_out_dive;
         sim.session.events.clear();
         sim.cam_mode = self.cam_mode;
+        sim.paint_hits = self.paint_hits.clone();
+        sim.old_ruins = OldRuins::of(&sim.session);
         sim.snapshot_previous_poses();
     }
 
@@ -83,6 +86,7 @@ impl ShellState {
             level: self.active_level.clone(),
             session: Arc::new(sim.session.clone()),
             cam_mode: sim.cam_mode,
+            paint_hits: sim.paint_hits.clone(),
         });
         "Saved here. It is kept until you start another game or leave Open82.".into()
     }

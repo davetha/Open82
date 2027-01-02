@@ -495,23 +495,24 @@ impl SpecialBanks {
         self.selected
     }
 
-    pub(crate) fn try_use(&mut self, slot: &mut WeaponSlot, now: f64) -> bool {
+    /// `None` while locked out, else whether there was a charge left to use.
+    pub(crate) fn try_use(&mut self, slot: &mut WeaponSlot, now: f64) -> Option<bool> {
         if let Some(bank) = slot.class.stock_bank() {
             // 0x101c4ff6 compares in double precision, then +0x4c
             // receives the rounded float BEFORE even a failed debit.
             if now < self.ready_at(bank) {
-                return false;
+                return None;
             }
             self.last_use[bank] = now as f32;
         } else if !slot.class.is_special() || slot.cooldown > 0. {
-            return false;
+            return None;
         }
         slot.cooldown = WeaponSlot::SPECIAL_LOCKOUT;
         let Some(charge) = slot.ammo.checked_sub(1) else {
-            return false;
+            return Some(false);
         };
         slot.ammo = charge;
-        true
+        Some(true)
     }
 }
 
@@ -556,7 +557,30 @@ impl WeaponSlot {
 
     fn loaded(&self) -> bool {
         self.max_ammo > 0
-            && (self.ammo > 0 || (self.class == WeaponClass::Flame && self.recharge_accum > 0.))
+            && (self.ammo > 0
+                // These tanks answer with their exact charge (0x101b3db0).
+                || (matches!(
+                    self.class,
+                    WeaponClass::Flame | WeaponClass::DropperOil | WeaponClass::DropperFire
+                ) && self.recharge_accum > 0.))
+    }
+
+    /// Lit share of the weapon's icon: one minus the reload each class reports at vtable +0xa4.
+    pub fn icon_charge(&self) -> f32 {
+        if self.ammo == 0 && self.max_ammo > 0 && !(self.continuous() && self.recharge_accum > 0.) {
+            return 0.;
+        }
+        let interval = self.fire_rate.recip();
+        if self.class == WeaponClass::OrbitalUplink || (self.discrete_reload() && interval > 0.5) {
+            (1. - self.cooldown / interval).clamp(0., 1.)
+        } else {
+            1.
+        }
+    }
+
+    /// Tanks drain and specials lock out without showing it (0x101ab460, 0x10156ad2).
+    fn discrete_reload(&self) -> bool {
+        !self.continuous() && !self.class.is_special()
     }
 
     fn rear_mount(&self) -> bool {
@@ -1872,6 +1896,11 @@ impl Emitters {
             // 0x101bb827 tests the charge before draining. Even the last
             // fraction of a unit can start a new stream.
             if slot.ammo == 0 && slot.recharge_accum <= 0. {
+                if shooter.is_player && shooter.seeker_powered() {
+                    events.push(SimEvent::WeaponEmptyClick {
+                        vehicle_id: shooter.id,
+                    });
+                }
                 return false;
             }
             slot.cooldown = self.dt;
@@ -1883,8 +1912,10 @@ impl Emitters {
         } else if slot.continuous() {
             // 0x101ab934..0x101ab989 requests the local empty cue before
             // draining. The final half-unit is silent even though it cannot fire.
-            if slot.class == WeaponClass::Flame
-                && slot.ammo == 0
+            if matches!(
+                slot.class,
+                WeaponClass::Flame | WeaponClass::DropperOil | WeaponClass::DropperFire
+            ) && slot.ammo == 0
                 && slot.recharge_accum <= 0.
                 && shooter.is_player
                 && shooter.seeker_powered()
@@ -2871,7 +2902,17 @@ pub(crate) fn step_with_decoys(
                     start -= delta * (f32::from_bits(0x3f7f_fffe) / delta.length()) * 1.7;
                 }
             }
-            let hit = trace_weapon(world, vehicles, proj.owner_vehicle_id, start, end).map(|h| {
+            let own = proj.owner_vehicle_id;
+            // 0x1019f570 knows no exception for the shooter's own empty car. The 1.7 m behind
+            // the muzzle must not count, or nobody could shoot with their back to it.
+            let walked_away = proj.from_handgun
+                && vehicles.iter().any(|v| {
+                    v.id == own
+                        && !v.occupied
+                        && v.hull_intersection(start, proj.position - start).is_none()
+                });
+            let skip = if walked_away { u32::MAX } else { own };
+            let hit = trace_weapon(world, vehicles, skip, start, end).map(|h| {
                 prop = h.prop.zip(h.normal);
                 if proj.class == WeaponClass::Slug {
                     slug_normal = Some(h.contact_normal(world, vehicles));

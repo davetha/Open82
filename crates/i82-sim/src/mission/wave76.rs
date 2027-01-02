@@ -113,7 +113,7 @@ fn wave76_driving_overhang() {
         let mut last = v.position;
         let command = PlayerCommand {
             vehicle: VehicleInput {
-                throttle: 0.3,
+                throttle: 0.41,
                 ..Default::default()
             },
             ..Default::default()

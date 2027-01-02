@@ -1232,6 +1232,10 @@ pub fn retail_hud_ui_scale(width: f32, height: f32) -> f32 {
     sx.min(sy).clamp(least, 3.0)
 }
 
+/// Four icons in a corner: in a row, or two by two where that would cover the car.
+#[derive(Component)]
+struct CornerIcons;
+
 /// A rev or speed gauge and its place from the left on a wide screen, in per cent.
 #[derive(Component)]
 struct GaugeBox(f32);
@@ -1242,14 +1246,15 @@ const GAUGE_BOTTOM: f32 = 6.04;
 fn gauge_place(wide_left: f32, upright: bool) -> (f32, f32) {
     match (upright, wide_left < 50.0) {
         (false, _) => (wide_left, GAUGE_BOTTOM),
-        (true, true) => (1.2, 13.5),
-        (true, false) => (67.7, 13.5),
+        (true, true) => (1.2, 19.5),
+        (true, false) => (67.7, 19.5),
     }
 }
 
 fn sync_compact_hud_scale_system(
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut gauges: Query<(&GaugeBox, &mut Node)>,
+    mut corners: Query<&mut Node, (With<CornerIcons>, Without<GaugeBox>)>,
     scale_override: Option<Res<UiScaleOverride>>,
     ui_scale: Option<ResMut<UiScale>>,
 ) {
@@ -1259,6 +1264,16 @@ fn sync_compact_hud_scale_system(
     let Ok(win) = windows.single() else {
         return;
     };
+    let width = if win.height() > win.width() {
+        Val::Px(96.0)
+    } else {
+        Val::Auto
+    };
+    for mut node in &mut corners {
+        if node.width != width {
+            node.width = width;
+        }
+    }
     for (gauge, mut node) in &mut gauges {
         let (left, bottom) = gauge_place(gauge.0, win.height() > win.width());
         set_left(&mut node, Val::Percent(left));
@@ -3093,6 +3108,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
 
     let internal_row = commands
         .spawn((
+            CornerIcons,
             ChildOf(root),
             HudCockpitDuplicate,
             HudVehicleOnly,
@@ -3101,6 +3117,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 left: Val::Percent(1.2),
                 bottom: Val::Percent(8.1),
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: Val::Px(6.0),
                 column_gap: Val::Px(6.0),
                 ..default()
             },
@@ -3301,6 +3319,7 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
 
     let threat_row = commands
         .spawn((
+            CornerIcons,
             ChildOf(root),
             HudCockpitDuplicate,
             HudVehicleOnly,
@@ -3309,6 +3328,8 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 right: Val::Percent(1.1),
                 bottom: Val::Percent(8.1),
                 flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: Val::Px(6.0),
                 column_gap: Val::Px(6.0),
                 ..default()
             },
@@ -4477,10 +4498,14 @@ fn update_driving_hud_panels_and_bars(
         );
     }
 
-    // H8 (DLL PHYSICS_RE.md §11.2): active weapon lamp blinks at 0.10s period with 1 - exp(-10t) fade
-    // using the retail 32x32 `wpselect.tga` radial glow sprite (DLL 0x102757c4).
-    let blink_phase = time.elapsed_secs().rem_euclid(0.10);
-    let active_blink = 0.68 + 0.32 * (1.0 - (-10.0 * blink_phase).exp());
+    // 0x1015669f..0x101568b7: the lamp (`wpselect.tga`) has its colour while the weapon can fire
+    // and the power is on, and is grey otherwise.
+    let lamp_power = cam_fade.panel_alpha();
+    let lamp = |ready: bool, lit: Color| {
+        let grey = Color::srgba_u8(0x80, 0x80, 0x80, 0x80).to_srgba();
+        let fade = if ready { lamp_power } else { 0. };
+        Color::from(grey.mix(&lit.to_srgba(), fade))
+    };
     let linked_mask = i82_sim::weapons::linked_weapon_mask(
         &snap.weapons,
         snap.selected_weapon,
@@ -4492,7 +4517,8 @@ fn update_driving_hud_panels_and_bars(
                 || (dot.0 < 8 && (linked_mask & (1u8 << dot.0)) != 0));
         // Retail NH12: draw `wpselect.tga` lamp ONLY on selected or grouped weapons (no idle dot).
         let tint = if active {
-            Color::srgba(0., 1., 1., active_blink)
+            let ready = (snap.weapon_states.get(dot.0)).is_some_and(|s| s.charge_frac >= 1.);
+            lamp(ready, Color::srgb(0., 1., 1.))
         } else {
             Color::NONE
         };
@@ -4521,7 +4547,8 @@ fn update_driving_hud_panels_and_bars(
     for (dot, mut img, mut bg) in &mut spec_dot_q {
         let active = dot.0 == snap.selected_special;
         let tint = if active {
-            Color::srgb_u8(0xff, 0xff, 0x60)
+            let ready = (snap.special_states.get(dot.0)).is_some_and(|s| s.usable);
+            lamp(ready, Color::srgb_u8(0xff, 0xff, 0x60))
         } else {
             Color::NONE
         };

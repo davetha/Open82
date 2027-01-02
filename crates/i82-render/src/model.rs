@@ -2895,7 +2895,8 @@ pub fn spawn_sbx_model_opts(
             } else {
                 0.0
             },
-            clearcoat: if enhanced && is_gloss_surface && !is_self_lit {
+            // Only the hub of a wheel is shiny, and its sheet holds the tyre too.
+            clearcoat: if enhanced && is_gloss_surface && !is_self_lit && !is_wheel_lod {
                 0.85
             } else if enhanced && is_glass_mat {
                 0.90

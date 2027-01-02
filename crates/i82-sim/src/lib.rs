@@ -2539,6 +2539,7 @@ impl SimSession {
                 0.0
             };
             v.braking = (flags & 1) != 0;
+            v.brake_steps = if v.braking { 2 } else { 0 };
             v.headlights_on = (flags & 2) != 0;
             // N1 (DLL 0x101cd6ee): rising edge of remote N2O sets full 5.0s boost timer
             v.no2_timer = if !v.destroyed && (flags & 4) != 0 {
@@ -4579,8 +4580,20 @@ impl SimSession {
         let car = &mut self.vehicles[vi];
         let class = slot.class;
         let now = f64::from(self.sim_time) + self.special_time_residual;
-        if !car.is_active() || !car.special_banks.try_use(slot, now) {
+        if !car.is_active() {
             return;
+        }
+        match car.special_banks.try_use(slot, now) {
+            Some(true) => {}
+            Some(false) => {
+                // 0x101c50a5
+                if car.is_player && car.engine_powered() {
+                    let vehicle_id = car.id;
+                    self.events.push(SimEvent::WeaponEmptyClick { vehicle_id });
+                }
+                return;
+            }
+            None => return,
         }
         let sound = slot.firing_sound.clone();
         let position = car.position;
@@ -4934,7 +4947,7 @@ impl SimSession {
                 .as_ref()
                 .and_then(|rt| rt.actor_name(target))
                 .and_then(mission_target),
-            Some((ActorOrder::Sit | ActorOrder::Follow(_), _)) => None,
+            Some((ActorOrder::Sit | ActorOrder::Hide | ActorOrder::Follow(_), _)) => None,
             // Only script commands start a driver (0x100249e0). Without an order it just sits.
             None if solo_ai && self.mission_runtime.is_some() => None,
             _ => ai::combat_target(v, foes, &self.mode_runtime),
@@ -5055,6 +5068,7 @@ impl SimSession {
                 cmd.toggle_group_weapons,
                 dt,
             );
+            let mut refused = cmd.cycle_weapon && selection.selected == self.selected_weapon;
             self.selected_weapon = selection.selected;
             self.weapons_grouped = selection.linked;
             if cmd.toggle_group_weapons {
@@ -5064,12 +5078,18 @@ impl SimSession {
                     "Weapons UNGROUPED".to_string()
                 });
             }
-            self.selected_special = self.vehicles[pidx].special_banks.select(
+            let special = self.vehicles[pidx].special_banks.select(
                 &self.vehicle_specials[pidx],
                 self.selected_special,
                 cmd.cycle_special,
                 dt,
             );
+            refused |= cmd.cycle_special && special == self.selected_special;
+            self.selected_special = special;
+            // 0x101cb640: a change is silent, and a key that changes nothing is refused aloud.
+            if refused && self.vehicles[pidx].engine_powered() {
+                self.events.push(SimEvent::TargetKey { found: false });
+            }
         }
 
         self.update_target_lock(dt);
@@ -5281,6 +5301,7 @@ impl SimSession {
         let mut bot_inputs = vec![VehicleInput::default(); self.vehicles.len()];
         for (vi, veh) in self.vehicles.iter_mut().enumerate() {
             if Some(veh.id) == p_vid {
+                veh.on_route = false;
                 bot_inputs[vi] = cmd.vehicle;
                 if !any_keypress
                     && let Some((point, speed, roads)) =
@@ -5297,6 +5318,7 @@ impl SimSession {
                     );
                     input.steer_is_analog = true;
                     ai::pace_route(veh, &mut input, speed);
+                    veh.on_route = true;
                     bot_inputs[vi] = input;
                 }
             } else if !freeze && drives_bot(veh.id) && veh.occupied && veh.is_active() {
@@ -5402,7 +5424,12 @@ impl SimSession {
                 };
                 let idle = order.is_none() && solo_ai && self.mission_runtime.is_some();
                 // 0x10023700 holds the brake for sitting, hiding and guarding alike.
-                if idle || matches!(order, Some((ActorOrder::Sit | ActorOrder::Guard(_), _))) {
+                if idle
+                    || matches!(
+                        order,
+                        Some((ActorOrder::Sit | ActorOrder::Hide | ActorOrder::Guard(_), _))
+                    )
+                {
                     bot_inputs[vi] = VehicleInput {
                         brake: 1.0,
                         handbrake: true,
@@ -7325,18 +7352,9 @@ impl SimSession {
             })
             .unwrap_or((0.0, 0.0, 2.5, self.target_lock.shielded));
         let slot_state = |w: &weapons::WeaponSlot| -> HudWeaponState {
-            let usable = w.ammo > 0 || w.max_ammo == 0;
-            let charge_frac = if !usable {
-                0.0
-            } else if w.cooldown <= 0.01 {
-                1.0
-            } else {
-                let interval = (1.0 / w.fire_rate.max(0.25)).max(w.cooldown);
-                (1.0 - w.cooldown / interval).clamp(0.0, 1.0)
-            };
             HudWeaponState {
-                charge_frac,
-                usable,
+                charge_frac: w.icon_charge(),
+                usable: w.icon_charge() > 0. || w.ammo > 0 || w.max_ammo == 0,
             }
         };
 
@@ -7707,14 +7725,17 @@ impl SimSession {
         });
         for v in &mut self.vehicles {
             rt.sync_invincibility(v);
-            v.mission_hidden = !v.is_player
-                && (rt.is_hidden(&v.driver_name)
-                    || v.mission_car
-                        .as_deref()
-                        .is_some_and(|name| rt.is_hidden(name))
-                    || v.mission_driver
-                        .as_deref()
-                        .is_some_and(|id| rt.is_hidden(id)));
+            // 0x10023760 and 0x10024a66: hiding stops the engine, the next order starts it.
+            if !v.is_player && v.occupied && !v.destroyed {
+                match rt.vehicle_order(v) {
+                    Some((mission::ActorOrder::Hide, _)) => {
+                        v.hiding = true;
+                        v.engine_running = false;
+                    }
+                    Some(_) if std::mem::take(&mut v.hiding) => v.start_engine(),
+                    _ => {}
+                }
+            }
         }
         self.sync_driver_teams();
         self.mode_runtime.sync_ambient_rows(&self.vehicles);
@@ -9894,6 +9915,8 @@ mod tests {
         car.spec = VehiclePhysicsSpec::fallback_muscle();
         car.reset_at(start, Quat::IDENTITY);
         car.engine_running = true;
+        // Free rolling, without the brake of a released pedal.
+        car.on_route = true;
         let idle = VehicleInput::default();
         let toggle = VehicleInput {
             toggle_engine: true,

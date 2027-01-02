@@ -598,7 +598,7 @@ impl ArenaSky {
             lum(soil),
             lum(floor)
         );
-        crate::sky::environment_from(radiance, images, 128, intensity)
+        crate::sky::environment_from(radiance, images, 128, intensity, 1.0)
     }
 
     pub fn material(&self, images: &mut Assets<Image>) -> SkyMaterial {

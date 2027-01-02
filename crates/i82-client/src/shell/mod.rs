@@ -2294,6 +2294,8 @@ fn shell_button_system(
             ShellAction::IaLoadGame(i) => {
                 if let Some(said) = shell.load_game_setup(i, &catalog) {
                     shell.status_message = Some(said);
+                    // What was loaded shows at the top.
+                    shell.scroll_resets += 1;
                 }
                 shell.dirty = true;
             }
@@ -3096,6 +3098,24 @@ fn shell_button_system(
                     (shell.lost_audio_page as i32 + d).rem_euclid(pages) as usize;
                 shell.dirty = true;
             }
+            ShellAction::SoundtrackOpen => {
+                shell.options_tab = ui::SOUNDTRACK_TAB;
+                shell.screen = ShellScreen::Options;
+                shell.dirty = true;
+            }
+            ShellAction::SoundtrackPlay(track) => {
+                let file = format!("track{track:02}.ogg");
+                shell.soundtrack = if shell.soundtrack == Some(track) {
+                    None
+                } else if cfg!(target_arch = "wasm32") || vfs.provider.exists(&file) {
+                    Some(track)
+                } else {
+                    shell.status_message =
+                        Some(format!("{file} is not in the game folder (MUSIC)"));
+                    None
+                };
+                shell.dirty = true;
+            }
             ShellAction::OptionsSetTab(t) => {
                 shell.options_tab = t;
                 shell.rebinding_pad = None;
@@ -3761,6 +3781,7 @@ fn shell_net_and_art_poll_system(
         }
         for prop_id in net.pending_broken_props.drain(..) {
             sim.session.apply_remote_prop_broken(prop_id, Vec3::ZERO);
+            sim.old_ruins.props.insert(prop_id);
         }
         for (owner, kind, pos, radius, damage, life) in net.pending_hazards.drain(..) {
             sim.session
@@ -3878,13 +3899,21 @@ fn shell_net_and_art_poll_system(
     // P3-1: Automatically expire status toast banners after 4.5 seconds so stale notices
     // never linger permanently across menus (re-arms whenever status_message changes).
     if let Some(sh) = shell.as_deref_mut() {
+        if sh.open
+            && sh.screen == ShellScreen::Main
+            && let Some(note) = state::UNREADABLE
+                .lock()
+                .expect("unreadable settings")
+                .take()
+        {
+            sh.status_message = Some(note);
+            sh.dirty = true;
+        }
         if sh.status_message != sh.last_status_message {
             sh.last_status_message = sh.status_message.clone();
-            sh.status_message_ttl = if sh.status_message.is_some() {
-                4.5
-            } else {
-                0.0
-            };
+            // Long enough to read: about 15 characters a second.
+            sh.status_message_ttl = (sh.status_message.as_ref())
+                .map_or(0., |said| (said.chars().count() as f32 / 15.).max(4.5));
         } else if sh.status_message.is_some() {
             sh.status_message_ttl -= time.delta_secs();
             if sh.status_message_ttl <= 0.0 {
@@ -5001,12 +5030,12 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
         .scores
         .iter()
         .filter(|s| {
-            // Exclude unmanned/parked arena cars from final standings (matches retail result.ldl)
+            // Parked arena cars do not count (result.ldl). Somebody on foot does.
             session
                 .vehicles
                 .iter()
                 .find(|v| v.id == s.vehicle_id)
-                .is_none_or(|v| v.occupied)
+                .is_none_or(|v| v.occupied || v.is_player || !v.ambient)
         })
         .map(|s| {
             let (net_kills, net_saves) = mr.net_kills_and_saves(s);

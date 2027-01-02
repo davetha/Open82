@@ -154,7 +154,7 @@ impl TextureCache {
             }
         };
 
-        let (width, height, rgba8, has_alpha) = match role {
+        let (width, height, mut rgba8, has_alpha) = match role {
             TextureRole::VehiclePaint => {
                 // Retail DLL 0x10131e00 (R3): vehicle paint TGAs store the per-texel env-map
                 // reflection/glossiness mask in the alpha channel (0 = matte rubber/trim,
@@ -211,6 +211,9 @@ impl TextureCache {
         // surfaces so distant building windows and terrain tiles never shimmer.
         let mipmapped = !matches!(role, TextureRole::Sky | TextureRole::HorizonPanorama);
         let edges = TextureEdges::for_texture(&key, role, mipmapped);
+        if has_alpha && self.texture_upscale_2x {
+            pad_transparent_edges(width as usize, &mut rgba8);
+        }
         let (width, height, mut rgba8) = if self.texture_upscale_2x && width.max(height) <= 256 {
             let world = matches!(
                 role,
@@ -992,7 +995,11 @@ fn world_pass(
                         let value = center + ((along_u + along_v + 128) >> 8) + sharp;
                         pixel[ch] = (value + value * noise / 25600).clamp(0, 255) as u8;
                     }
-                    pixel[3] = c[3];
+                    // Holes get round edges, or a chain-link fence becomes a basket of bars.
+                    let alpha = i32::from(c[3]);
+                    let along_u = (i32::from(adjacent[dx][3]) - alpha) * 64;
+                    let along_v = (i32::from(adjacent[dy + 2][3]) - alpha) * 64;
+                    pixel[3] = (alpha + ((along_u + along_v + 128) >> 8)) as u8;
                 }
             }
         }
@@ -1515,7 +1522,8 @@ mod tests {
         let src = [0, 120, 0, 255, 255, 0, 0, 0];
         let (_, _, rgba) = upscale_world(2, 1, &src, edges, TextureRole::Prop, true, false);
         for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
-            assert_eq!(p[3], if i % 8 < 4 { 255 } else { 0 });
+            // The cut keeps its place, at the alpha of 0.45 the materials use.
+            assert_eq!(p[3] > 115, i % 8 < 4);
             if p[3] == 255 {
                 assert_eq!(p[0], 0);
             }

@@ -3590,7 +3590,7 @@ fn wave103_transmission() {
         car.skidding = skid;
         car.velocity = Vec3::Z * speed;
         let input = VehicleInput {
-            throttle: 1.,
+            throttle: if speed < 0. { 0. } else { 1. },
             brake: if speed < 0. { 1. } else { 0. },
             ..Default::default()
         };
@@ -11147,6 +11147,7 @@ fn wave136_melee_replacement() {
             sim.vehicles[0]
                 .special_banks
                 .try_use(&mut sim.vehicle_specials[0][0], now)
+                .is_some_and(|used| used)
         );
         for w in sim.vehicle_weapons[0]
             .iter_mut()
@@ -11239,8 +11240,8 @@ fn wave136_manual_inventory() {
     let slot = &mut sim.vehicle_specials[0][0];
     assert_eq!((slot.ammo, slot.cooldown), (5, 1.5));
     let banks = &mut sim.vehicles[0].special_banks;
-    assert!(!banks.try_use(slot, 1.5_f64.next_down()));
-    assert!(banks.try_use(slot, 1.5));
+    assert_eq!(banks.try_use(slot, 1.5_f64.next_down()), None);
+    assert_eq!(banks.try_use(slot, 1.5), Some(true));
     println!("MISSION w136 stamps {} {}", slot.ammo, slot.cooldown);
 }
 

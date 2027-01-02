@@ -1154,7 +1154,7 @@ pub struct VehicleState {
     pub(crate) damage_scale: f32,
     // A placed chassis without a driver has no permanent participant slot.
     #[serde(default)]
-    pub(crate) ambient: bool,
+    pub ambient: bool,
     pub occupied: bool,
     pub is_player: bool,
     pub spec: VehiclePhysicsSpec,
@@ -1240,6 +1240,15 @@ pub struct VehicleState {
     pub(crate) bot_weapon_bursts: Vec<f32>,
     pub overturned: bool,
     pub braking: bool,
+    /// Steps in a row the service brake has been on, see [`Self::brake_lamps_lit`].
+    #[serde(skip)]
+    pub(crate) brake_steps: u8,
+    /// A scene is driving the player's car, so the pedals are not the player's.
+    #[serde(skip)]
+    pub(crate) on_route: bool,
+    /// The script's `hide` has switched this driver's engine off.
+    #[serde(default)]
+    pub(crate) hiding: bool,
     pub gear: i8,
     // CAR +0x52c is the controller direction, independent of the gearbox.
     #[serde(default)]
@@ -1460,11 +1469,12 @@ impl VehicleState {
         self.headlights_on && self.engine_powered() && !self.destroyed
     }
 
-    /// 0x1005f610. A driver with a dead engine holds the brake fully on (0x1005f963).
+    /// 0x1005f610: lit from the second step of the service brake, not by the handbrake or by
+    /// reversing. A driver with a dead engine holds the brake fully on (0x1005f963).
     pub fn brake_lamps_lit(&self) -> bool {
         !self.destroyed
             && self.occupied
-            && (self.braking || (self.is_player && !self.engine_powered()))
+            && (self.brake_steps > 1 || (self.is_player && !self.engine_powered()))
     }
 
     // A replacement driver inherits the chassis, not the previous driver's
@@ -1723,6 +1733,9 @@ impl VehicleState {
             bot_weapon_bursts: Vec::new(),
             overturned: (rotation * Vec3::Y).y <= 0.,
             braking: false,
+            brake_steps: 0,
+            on_route: false,
+            hiding: false,
             // 0x1007c3bf initializes the gearbox to neutral.
             gear: 0,
             reverse_direction: false,
@@ -1948,7 +1961,7 @@ impl VehicleState {
 
     /// What the other players see and hear of this car, as sent online.
     pub fn wire_flags(&self) -> u8 {
-        u8::from(self.braking)
+        u8::from(self.brake_steps > 1)
             | u8::from(self.headlights_on) << 1
             | u8::from(self.no2_timer > 0.) << 2
             | u8::from(self.siren_active()) << 3
@@ -2003,7 +2016,7 @@ impl VehicleState {
         (*state >> 16) & 3
     }
 
-    fn start_engine(&mut self) {
+    pub(crate) fn start_engine(&mut self) {
         let roll = Self::draw_quadrant(&mut self.starter_rng);
         self.engine_running = roll < 4 - InternalDamage::tier(self.internal_damage.engine) as u32;
         self.ignition_delay = if self.engine_running { 1. } else { 3. };
@@ -2806,6 +2819,7 @@ fn step_special_chassis(
     v.wheel_skidding = [false; 4];
     v.wheel_travel = [0.0; 4];
     v.braking = !anchored && (pedal < 0.0 || (!flying && input.handbrake));
+    v.brake_steps = if v.braking { 2 } else { 0 };
     v.in_water = false;
     if anchored {
         v.velocity = Vec3::ZERO;
@@ -3329,10 +3343,10 @@ fn integrate_vehicle(
     };
     let reverse_engaged =
         v_fwd < -changeover || (v_fwd <= changeover && can_drive && request_reverse);
-    // Mode 1 feeds the front service brakes independently of rear lock.
+    // Mode 1 (0x1005fe4e) feeds the front service brakes, with or without the handbrake.
     // A centered pedal holds the current direction, with full braking up
     // to 1 m/s and a linear release by 4 m/s (0x100ff864..0x100ff8c0).
-    let (eff_throttle, eff_brake) = if v.is_player && input.handbrake && can_drive {
+    let (eff_throttle, eff_brake) = if v.is_player && !v.on_route && can_drive {
         let signed = if v_fwd.abs() <= changeover && pedal.abs() <= 0.4 {
             ((v_fwd.abs() - 4.) / 3.).max(-1.)
         } else if reverse_engaged {
@@ -3355,8 +3369,17 @@ fn integrate_vehicle(
         // directly, bypassing the player controller's pedal thresholds.
         eff_brake
     };
+    v.brake_steps = if service_brake > 0. {
+        v.brake_steps.saturating_add(1)
+    } else {
+        0
+    };
+    // The automatic brake is not the driver's: letting go still counts as coasting below.
+    let by_itself = v.is_player && !v.on_route && can_drive && pedal.abs() <= 0.4;
     v.braking = !v.destroyed
-        && (service_brake > 0. || input.handbrake || (reverse_engaged && brake_in > 0.05));
+        && ((service_brake > 0. && !by_itself)
+            || input.handbrake
+            || (reverse_engaged && brake_in > 0.05));
 
     if service_brake > 0. && prev_speed > 0.2 {
         ev.brake_noise = [0, 40, 60, 80, 100][InternalDamage::tier(v.internal_damage.brakes)];
@@ -6320,6 +6343,8 @@ mod tests {
             p.with_y(deck.height),
             rot,
         );
+        // Free rolling, without the brake of a released pedal.
+        car.on_route = true;
         let lateral = rot * Vec3::X;
         car.velocity = lateral * 22.;
         // These adjacent strips share a level edge. Evaluate both planes

@@ -246,6 +246,27 @@ fn wave247_slot_buttons_warn_before_losing_progress() {
     assert!(shell.trip_slot_warning(TripSlotUse::New, 0).is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn wave321_the_picked_track_plays_only_in_the_menu() {
+    let mut shell = ShellState::new(
+        true,
+        "m10".into(),
+        GameMode::KillFest,
+        None,
+        KeyBindings::default(),
+    );
+    let level = (Some(5), true);
+    assert_eq!(crate::music_with_menu(Some(&shell), level), level);
+    shell.soundtrack = Some(7);
+    assert_eq!(
+        crate::music_with_menu(Some(&shell), level),
+        (Some(7), false)
+    );
+    shell.open = false;
+    assert_eq!(crate::music_with_menu(Some(&shell), level), level);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownId {
     IaArena,
@@ -766,6 +787,8 @@ pub struct ShellState {
     /// The job that waits for a controller button.
     pub rebinding_pad: Option<u8>,
     pub options_tab: u8,
+    /// Music track (2 to 11) playing in the menu from the soundtrack list.
+    pub soundtrack: Option<u32>,
     pub lost_features: bool,
     pub lost_audio_page: usize,
     pub mp_room_page: usize,
@@ -781,6 +804,8 @@ pub struct ShellState {
     /// The game saved in the middle.
     pub moment: Option<super::moment::Moment>,
     pub saved_games: Vec<super::saved_games::SavedGame>,
+    /// Counts up whenever the open screen should scroll back to its top.
+    pub scroll_resets: u32,
     /// The name typed for the next one.
     pub saved_game_name: String,
     pub standings: Vec<super::standings::Standing>,
@@ -937,6 +962,7 @@ impl ShellState {
             pad_map: PadMap::default(),
             rebinding_pad: None,
             options_tab: 0,
+            soundtrack: None,
             lost_features: false,
             lost_audio_page: 0,
             mp_room_page: 0,
@@ -948,6 +974,7 @@ impl ShellState {
             saved_custom_vdf: None,
             moment: None,
             saved_games: Vec::new(),
+            scroll_resets: 0,
             saved_game_name: String::new(),
             own_cars: Vec::new(),
             standings: Vec::new(),
@@ -1537,6 +1564,9 @@ impl Default for ShellPersistedSettings {
 #[cfg(target_arch = "wasm32")]
 static LAST_STORED: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
 
+/// What to tell the player after the settings file could not be read.
+pub static UNREADABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 impl ShellPersistedSettings {
     #[cfg(target_arch = "wasm32")]
     const STORAGE_KEY: &'static str = "open82_settings_v1";
@@ -1575,9 +1605,16 @@ impl ShellPersistedSettings {
             .map(|h| h.join(".config").join("open82").join("settings.json"))
     }
 
+    /// Keeps a copy of a file that cannot be read, once however often it is read.
     #[cfg(not(target_arch = "wasm32"))]
     fn backup_corrupt_file(path: &std::path::Path, bytes: &[u8]) {
         use std::io::Write;
+        let say = |kept: &std::path::Path| {
+            *UNREADABLE.lock().expect("unreadable settings") = Some(format!(
+                "Your settings could not be read, so these are the defaults. The old file was kept as {}.",
+                kept.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        };
         for attempt in 0u32..10_000 {
             let mut candidate = path.as_os_str().to_os_string();
             if attempt == 0 {
@@ -1602,10 +1639,16 @@ impl ShellPersistedSettings {
                             "Preserved unreadable settings copy at {}",
                             candidate.display()
                         );
+                        say(&candidate);
                     }
                     return;
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::fs::read(&candidate).is_ok_and(|old| old == bytes) {
+                        say(&candidate);
+                        return;
+                    }
+                }
                 Err(err) => {
                     error!(
                         "Failed to create corrupt settings backup {}: {err}",
@@ -1689,6 +1732,11 @@ impl ShellPersistedSettings {
                             "Failed to preserve corrupt settings in {corrupt_key}: {backup_err:?}"
                         );
                     }
+                    *UNREADABLE.lock().expect("unreadable settings") = Some(
+                        "Your settings could not be read, so these are the defaults. \
+                         The browser still keeps the old ones."
+                            .into(),
+                    );
                     None
                 }
             }
@@ -1929,6 +1977,12 @@ mod tests {
         assert!(ShellPersistedSettings::load(Some(&dir)).is_none());
         let corrupt_0 = dir.join("open82_settings.json.corrupt");
         assert_eq!(std::fs::read(&corrupt_0).unwrap(), damaged_a);
+
+        // The same damaged file read twice is kept once.
+        assert!(ShellPersistedSettings::load(Some(&dir)).is_none());
+        assert!(!dir.join("open82_settings.json.corrupt.1").exists());
+        let said = UNREADABLE.lock().unwrap().clone().unwrap();
+        assert!(said.ends_with("open82_settings.json.corrupt."), "{said}");
 
         // Second corrupt load must not overwrite `.corrupt`; it creates `.corrupt.1`.
         let damaged_b = b"not valid json at all";

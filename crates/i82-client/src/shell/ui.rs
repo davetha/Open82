@@ -297,6 +297,10 @@ pub enum ShellAction {
     LostLaunchOrphanVault,
     LostPlayAudioClip(String),
     LostAudioPage(i32),
+    /// Opens the soundtrack list.
+    SoundtrackOpen,
+    /// Plays this track in the menu, or stops it if it is playing.
+    SoundtrackPlay(u32),
     CreditsPage(i32),
     OptionsSetTab(u8),
     OptionsCyclePreset,
@@ -391,6 +395,7 @@ pub struct ShellScrollHandle;
 pub struct ShellScroll {
     screen: Option<ShellScreen>,
     y: f32,
+    resets: u32,
     /// A finger that went down on a menu that can scroll; it presses on release, unless it moved.
     finger: Option<u64>,
     /// The mouse holds the scroll bar.
@@ -455,8 +460,9 @@ pub fn shell_scroll_system(
     scroll.dragging = held
         && (scroll.dragging
             || mouse.just_pressed(MouseButton::Left) && on_track.is_some_and(|(hit, _)| hit));
-    if scroll.screen != Some(shell.screen) {
+    if scroll.screen != Some(shell.screen) || scroll.resets != shell.scroll_resets {
         scroll.screen = Some(shell.screen);
+        scroll.resets = shell.scroll_resets;
         scroll.y = 0.;
     }
     for (node, mut position) in &mut body {
@@ -5731,6 +5737,9 @@ fn render_lost_features_screen(
     );
 }
 
+/// The Options tab that lists the music tracks.
+pub const SOUNDTRACK_TAB: u8 = 4;
+
 #[allow(clippy::too_many_arguments)]
 fn render_options_screen(
     commands: &mut Commands,
@@ -5761,6 +5770,7 @@ fn render_options_screen(
         (1, "Audio & HUD"),
         (2, "Keys"),
         (3, "Controller"),
+        (SOUNDTRACK_TAB, "Soundtrack"),
     ] {
         spawn_small_btn(
             commands,
@@ -5903,6 +5913,56 @@ fn render_options_screen(
                         on_off((rbits & bit) != 0)
                     },
                     ShellAction::OptionsToggleRealism(bit),
+                    chrome,
+                );
+            }
+        }
+        SOUNDTRACK_TAB => {
+            let muted = audio_bank.is_some_and(|b| b.muted || b.music_volume < 0.005);
+            commands.spawn((
+                ChildOf(body),
+                Text::new(if muted {
+                    "The music is muted or at 0%. Turn it up under Audio & HUD."
+                } else {
+                    "Plays while you are in the menus. In the game you hear the level's own music."
+                }),
+                TextFont {
+                    font_size: FontSize::Px(11.5),
+                    ..default()
+                },
+                TextColor(if muted { C_AMBER } else { C_DIM }),
+            ));
+            let mus_pct = (audio_bank.map_or(0.30, |b| b.music_volume) * 100.0).round() as u32;
+            spawn_cycle_row(
+                commands,
+                body,
+                "MUSIC VOLUME",
+                &format!("{mus_pct}%"),
+                ShellAction::OptionsCycleMusicVol(-10),
+                ShellAction::OptionsCycleMusicVol(10),
+                chrome,
+            );
+            let grid = commands
+                .spawn((
+                    ChildOf(body),
+                    Node {
+                        width: Val::Percent(100.0),
+                        display: Display::Grid,
+                        grid_template_columns: vec![GridTrack::flex(1.0), GridTrack::flex(1.0)],
+                        row_gap: Val::Px(6.0),
+                        column_gap: Val::Px(8.0),
+                        ..default()
+                    },
+                ))
+                .id();
+            for track in 2..=11 {
+                let playing = shell.soundtrack == Some(track);
+                spawn_push_btn(
+                    commands,
+                    grid,
+                    &format!("Track {track:02}"),
+                    if playing { "STOP" } else { "PLAY" },
+                    ShellAction::SoundtrackPlay(track),
                     chrome,
                 );
             }
@@ -6333,6 +6393,14 @@ fn render_open82_extras_screen(
         "Vehicle Paint Shop",
         "LIVERIES",
         ShellAction::Nav(ShellScreen::Repaint),
+        chrome,
+    );
+    spawn_push_btn(
+        commands,
+        grid,
+        "Soundtrack",
+        "LISTEN",
+        ShellAction::SoundtrackOpen,
         chrome,
     );
     spawn_push_btn(
@@ -7048,8 +7116,8 @@ fn render_mobile_garage(
     if shell.trip_garage.is_none() {
         let own = shell.chosen_own_car(&car).is_some();
         for (label, action, color) in [
-            ("< Car", ShellAction::GarageCycleVariant(-1), C_PHOSPHOR),
-            ("Car >", ShellAction::GarageCycleVariant(1), C_PHOSPHOR),
+            ("< Variant", ShellAction::GarageCycleVariant(-1), C_PHOSPHOR),
+            ("Variant >", ShellAction::GarageCycleVariant(1), C_PHOSPHOR),
             ("Keep Car", ShellAction::GarageKeepOwn, C_MINT),
             ("Delete", ShellAction::GarageDeleteOwn, C_RED),
         ] {

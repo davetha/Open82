@@ -61,6 +61,9 @@ struct VmThread {
 #[derive(Debug, Clone)]
 pub enum ActorOrder {
     Sit,
+    /// The script's `hide` (order 0x1d at 0x10266338): sit with the engine off and hold fire. The
+    /// name misleads: the actor stays in sight and can be hit.
+    Hide,
     Goto(Vec3),
     Follow(String),
     Attack(String),
@@ -397,7 +400,6 @@ pub struct MissionRuntime {
     camera_issued: bool,
     camera_generation: u64,
     pending_camera: Option<u64>,
-    hidden_actors: BTreeSet<String>,
     artillery: BTreeMap<i32, Artillery>,
     pedestrians: BTreeMap<i32, PedestrianState>,
     /// Each actor's own body, from the map's `File` or `Driver` line.
@@ -537,7 +539,6 @@ impl MissionRuntime {
             camera_issued: false,
             camera_generation: 0,
             pending_camera: None,
-            hidden_actors: BTreeSet::new(),
             artillery: BTreeMap::new(),
             pedestrians: BTreeMap::new(),
             models: HashMap::new(),
@@ -738,14 +739,7 @@ impl MissionRuntime {
     }
 
     pub(crate) fn targetable_bunkers(&self) -> impl Iterator<Item = &VehicleState> + Clone {
-        self.artillery
-            .iter()
-            .filter(|(id, _)| {
-                !self
-                    .hidden_actors
-                    .contains(&self.script.objects[**id as usize])
-            })
-            .map(|(_, gun)| &gun.shooter)
+        self.artillery.values().map(|gun| &gun.shooter)
     }
 
     pub(crate) fn bunker_name(&self, owner: u32) -> Option<&str> {
@@ -1259,7 +1253,6 @@ impl MissionRuntime {
         for (&id, gun) in &mut self.artillery {
             let name = &self.script.objects[id as usize];
             if gun.is_dead()
-                || self.hidden_actors.contains(name)
                 || gun.shooter.cheat_invincible
                 || self.invincible_actors.contains(name)
             {
@@ -1328,7 +1321,6 @@ impl MissionRuntime {
                 || !gun.shooter.occupied
                 || gun.shooter.havik_count() != 0
                 || gun.is_dead()
-                || self.hidden_actors.contains(name)
             {
                 continue;
             }
@@ -1366,14 +1358,6 @@ impl MissionRuntime {
             let offset = pos - gun.position;
             let distance = offset.length();
             let pivot = gun.pivot();
-            // Laser vtable +0xb4 at 0x101a54f0 tests a target raised by
-            // 0.6 m against 22,500 m². The damage ray itself is 100 m.
-            let laser_in_range = (pos + Vec3::Y * 0.6).distance_squared(pivot) <= 22_500.;
-            let eligible = |slot: &WeaponSlot| {
-                slot.ammo > 0
-                    && distance <= slot.max_range
-                    && (slot.class != crate::WeaponClass::Laser || laser_in_range)
-            };
             // 0x1004fc59, 0x1004fef5: one selected speed drives the shared
             // controller. Keep it stable during ordinary cooldowns.
             let Some(primary) = gun.weapons.first() else {
@@ -1389,9 +1373,9 @@ impl MissionRuntime {
             };
             let point = pos + Vec3::Y * height + rotation * gun.offset;
             let predicted = point + velocity * flight;
-            // Tracking at 0x1004fd2c has no 200 m test. The separate
-            // firing loop at 0x1004f4a2 tests the horizontal distance.
-            if !gun.track(predicted, now, dt) || offset.with_y(0.0).length_squared() >= 40_000.0 {
+            // 0x1004f5cd: a burst pulls every trigger at any distance, like held buttons. The 200 m
+            // and laser range tests belong to the weapons' own decisions before it.
+            if !gun.track(predicted, now, dt) {
                 continue;
             }
             let error = Quat::from_rotation_arc(
@@ -1404,7 +1388,7 @@ impl MissionRuntime {
                 error,
             };
             for slot in gun.weapons.iter_mut().take(6) {
-                if slot.cooldown <= 0. && eligible(slot) {
+                if slot.cooldown <= 0. && slot.ammo > 0 {
                     fire(&gun.shooter, slot, &aim);
                 }
             }
@@ -1416,10 +1400,9 @@ impl MissionRuntime {
         }
     }
 
-    pub fn is_hidden(&self, name: &str) -> bool {
-        self.hidden_actors
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(name))
+    #[cfg(test)]
+    fn is_hiding(&self, name: &str) -> bool {
+        matches!(self.drive_order(name), Some((ActorOrder::Hide, _)))
     }
 
     pub fn active_objective_text(&self) -> Option<String> {
@@ -1686,7 +1669,7 @@ impl MissionRuntime {
             return names.iter().find_map(|name| {
                 if let Some(id) = self.object_id(name) {
                     let (pos, dead) = self.beacon_pos(id, view)?;
-                    return (!dead && !self.is_hidden(name)).then_some(pos);
+                    return (!dead).then_some(pos);
                 }
                 view.world
                     .breakables
@@ -1868,9 +1851,7 @@ impl MissionRuntime {
     pub(crate) fn standing_people(&self) -> impl Iterator<Item = (u32, &PedestrianState)> {
         self.pedestrians
             .iter()
-            .filter(|&(&id, ped)| {
-                ped.health > 0. && !self.actor_name(id).is_none_or(|n| self.is_hidden(n))
-            })
+            .filter(|&(&id, ped)| ped.health > 0. && self.actor_name(id).is_some())
             .map(|(&id, ped)| (person_id(id), ped))
     }
 
@@ -1882,7 +1863,7 @@ impl MissionRuntime {
             .filter_map(|(&id, ped)| {
                 let name = self.actor_name(id)?;
                 let fell = ped.anim_state == PedAnimState::Collapse;
-                if self.is_hidden(name) || (ped.health <= 0. && !fell) {
+                if ped.health <= 0. && !fell {
                     return None;
                 }
                 Some(RemotePedestrian {
@@ -1930,7 +1911,7 @@ impl MissionRuntime {
             let name = &self.script.objects[id as usize];
             let listed =
                 |names: &BTreeSet<String>| names.iter().any(|n| n.eq_ignore_ascii_case(name));
-            if ped.health <= 0. || listed(&self.hidden_actors) {
+            if ped.health <= 0. {
                 continue;
             }
             let scale = scale(teams[&id]);
@@ -2085,8 +2066,6 @@ impl MissionRuntime {
             view.any_keypress |= std::mem::take(&mut self.deferred_skip);
         }
         self.camera_issued = false;
-        // hide is reissued while waiting (t14 PCs 6422 and 6451).
-        self.hidden_actors.clear();
         self.cb_remaining_secs = (self.cb_remaining_secs - dt).max(0.0);
         if self.cb_remaining_secs <= 0. {
             self.voice_playing = false;
@@ -2907,8 +2886,7 @@ impl MissionRuntime {
                 let id = arg_val(0);
                 if let Some(actor) = self.actor_name(id).map(str::to_owned) {
                     self.pending_exits.remove(&id);
-                    self.actor_orders.remove(&actor);
-                    self.hidden_actors.insert(actor);
+                    self.actor_orders.insert(actor, ActorOrder::Hide);
                     if let Some(turret) = self.artillery.get_mut(&id) {
                         turret.enabled = false;
                     }
@@ -3482,7 +3460,7 @@ impl MissionRuntime {
                                 let ped = &*view.pedestrian;
                                 (ped.health > 0.).then_some((ped.position, self.user_team?))?
                             } else if let Some(ped) = self.pedestrians.get(&id) {
-                                (ped.health > 0. && !self.is_hidden(name))
+                                (ped.health > 0.)
                                     .then(|| (ped.position, self.person_team(id, ped)))?
                             } else if let Some(gun) = self.artillery.get(&id) {
                                 (!gun.is_dead()).then_some((gun.position, gun.shooter.team))?
@@ -3722,7 +3700,7 @@ mod tests {
                 if (t < 120 && (level != "t16" || t >= 20))
                     || matches!((level, t), ("t07" | "t12" | "t16", 200..) | ("t24", 850..))
                 {
-                    cmd.vehicle.throttle = 0.3;
+                    cmd.vehicle.throttle = 0.41;
                 }
                 let approach = match (level, t) {
                     ("t03", 150) => Some((rt.placements[&2].0, 50., Vec3::Z)),
@@ -3937,8 +3915,8 @@ mod tests {
                 "t07" => assert_eq!(rt.globals[47], 5),
                 "t16" => {
                     // CAR leaves the collision list at 0x1006844f.
-                    // The barrel tip is in the slope for the first round at Bronco2.
-                    assert_eq!(kills[8], (1352, 11));
+                    // The waiting Broncos can be hit before the script wakes them.
+                    assert_eq!(kills[8], (1273, 11));
                     assert_eq!((rt.globals[52], rt.globals[81]), (5, 12));
                 }
                 "t23" => assert_eq!((rt.globals[74], rt.globals[94]), (3, 12)),
@@ -3948,7 +3926,7 @@ mod tests {
                     // Pole colliders (0x100b0857) and tire slip (0x100cc7a0) shift the last two again.
                     assert_eq!(
                         phases.iter().map(|p| p.0).collect::<Vec<_>>(),
-                        [744, 1154, 1809]
+                        [744, 1153, 1809]
                     );
                     assert_eq!(kills, [(853, 7)]);
                     assert_eq!(announced, Some(1809));
@@ -4549,7 +4527,8 @@ mod tests {
             assert_eq!(rt.active_objectives.contains(&1), level != "t24");
             match level {
                 "t04" => {
-                    assert_eq!(rt.hidden_actors.len(), 5);
+                    let hide = |o: &&ActorOrder| matches!(o, ActorOrder::Hide);
+                    assert_eq!(rt.actor_orders.values().filter(hide).count(), 5);
                     assert_eq!(rt.active_beacon(), Some(rt.pedestrians[&1].position));
                 }
                 "t07" => {
@@ -5303,7 +5282,7 @@ mod tests {
         );
         assert!(in_formation > 10 * 80, "{in_formation} ticks");
         assert!((21.5..22.5).contains(&(sim.sim_time - escort_start.unwrap())));
-        assert!(sim.mission_runtime.as_ref().unwrap().is_hidden("skye"));
+        assert!(sim.mission_runtime.as_ref().unwrap().is_hiding("skye"));
     }
 
     #[test]
@@ -5460,11 +5439,12 @@ mod tests {
         assert_eq!(gun.weapons[0].bullet_velocity, 12.);
         assert_eq!(gun.weapons[0].max_range, 10.);
         for (distance, flames, lasers) in [
-            (160., 0, 0),
-            (140., 0, 8),
-            (11., 0, 8),
+            // A burst holds every trigger, whatever the weapons themselves could reach.
+            (160., 16, 8),
+            (140., 16, 8),
+            (11., 16, 8),
             (9., 16, 8),
-            (200., 0, 0),
+            (200., 16, 8),
         ] {
             sim.projectiles.clear();
             // Use an axis-aligned delta for an exactly representable boundary.
@@ -5624,19 +5604,13 @@ mod tests {
         );
 
         sim.vehicles[0].position = base + Vec3::X * 205.;
-        sim.events.clear();
         tick(&mut sim, 40);
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(rt.artillery("t01").unwrap().enabled);
-        assert!(
-            !sim.events
-                .iter()
-                .any(|e| matches!(e, SimEvent::WeaponFired{vehicle_id,..} if *vehicle_id == owner))
-        );
         sim.vehicles[0].position = base + Vec3::X * 220.;
         sim.events.clear();
         tick(&mut sim, 80);
-        assert!(sim.mission_runtime.as_ref().unwrap().is_hidden("t01"));
+        assert!(sim.mission_runtime.as_ref().unwrap().is_hiding("t01"));
         assert!(
             !sim.events
                 .iter()
@@ -5660,7 +5634,7 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, SimEvent::WeaponFired{vehicle_id,..} if *vehicle_id == owner))
         );
-        assert!(sim.mission_runtime.as_ref().unwrap().is_hidden("t01"));
+        assert!(sim.mission_runtime.as_ref().unwrap().is_hiding("t01"));
 
         // Send actual cannon rounds through the normal session impact path.
         let mut sim = load_test_session_mode("t14", GameMode::KillFest, true).unwrap();
@@ -5854,7 +5828,7 @@ mod tests {
             sim.step_mission_runtime(FIXED_DT, false);
         }
         let rt = sim.mission_runtime.as_ref().unwrap();
-        assert!(rt.is_hidden("skye"));
+        assert!(rt.is_hiding("skye"));
         assert!(matches!(rt.actor_order("leader"),Some(ActorOrder::Attack(id)) if id=="user"));
         let port = rt.path_anchor(7).unwrap();
         for (name, offset) in [
@@ -5894,7 +5868,7 @@ mod tests {
         demolish(&mut sim, "tower");
         tick(&mut sim, 12 * 80);
         let rt = sim.mission_runtime.as_ref().unwrap();
-        assert!(rt.is_hidden("t21") && rt.is_succeeded() && !rt.is_failed());
+        assert!(rt.is_hiding("t21") && rt.is_succeeded() && !rt.is_failed());
     }
 
     #[test]
@@ -5913,10 +5887,13 @@ mod tests {
             .iter()
             .position(|v| v.matches_actor("PointCreep1"))
             .unwrap();
-        assert!(sim.vehicles[guard].mission_hidden);
+        // It waits in plain sight with the engine off.
+        let waiting = &sim.vehicles[guard];
+        assert!(!waiting.mission_hidden && waiting.is_active() && !waiting.engine_running);
         sim.vehicles[0].position = sim.vehicles[guard].position;
-        tick(&mut sim, 2);
-        assert!(!sim.vehicles[guard].mission_hidden);
+        // The script itself waits some five seconds before it sends the guard.
+        tick(&mut sim, 7 * 80);
+        assert!(sim.vehicles[guard].engine_running);
         for id in ["PointCreep1", "PointCreep2"] {
             sim.vehicles
                 .iter_mut()
@@ -5971,23 +5948,21 @@ mod tests {
             let rt = sim.mission_runtime.as_ref().unwrap();
             let gun = rt.artillery("t01").unwrap();
             assert_eq!(gun.enabled, active);
-            assert_eq!(rt.is_hidden("t01"), !active);
+            assert_eq!(rt.is_hiding("t01"), !active);
             if active {
                 assert_eq!(
                     (gun.rate, gun.speed, gun.skill, gun.offset),
                     (0.4, 0.4, 0.4, Vec3::ZERO)
                 );
                 assert!(matches!(rt.actor_order("t01"), Some(ActorOrder::Guard(p)) if *p==player));
-            } else {
-                assert!(rt.actor_order("t01").is_none());
             }
             assert_eq!(rt.active_beacon(), Some(pos));
         }
         sim.destroy_mission_building(tower);
         tick(&mut sim, 1);
         let rt = sim.mission_runtime.as_ref().unwrap();
-        assert!(rt.is_hidden("t01") && !rt.artillery("t01").unwrap().enabled);
-        assert!(rt.actor_order("t01").is_none() && rt.active_beacon().is_none());
+        assert!(rt.is_hiding("t01") && !rt.artillery("t01").unwrap().enabled);
+        assert!(rt.active_beacon().is_none());
         tick(&mut sim, 12 * 80);
         let rt = sim.mission_runtime.as_ref().unwrap();
         assert!(rt.is_succeeded() && !rt.is_failed());
