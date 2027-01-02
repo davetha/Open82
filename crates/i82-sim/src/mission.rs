@@ -1175,7 +1175,7 @@ impl MissionRuntime {
         if !Self::drivable(car)
             || !car.carjack_allowed
             || ped.position.distance_squared(car.position) >= 20.25
-            || !ped.scripted_entry(car, view.world)
+            || !ped.scripted_entry(car)
         {
             return false;
         }

@@ -6153,7 +6153,7 @@ fn render_options_screen(
                 .id();
             for (job, label) in JOBS {
                 let val = if shell.rebinding_pad == Some(job) {
-                    "PRESS BUTTON..."
+                    "PRESS..."
                 } else {
                     button_name(shell.pad_map.button(job))
                 };
@@ -6590,18 +6590,8 @@ fn render_mobile_shell(
         for (label, action) in moment_keys(shell, net) {
             spawn_mobile_chip_btn(commands, hdr, label, action, C_MINT, chrome);
         }
-        spawn_mobile_chip_btn(
-            commands,
-            hdr,
-            if shell.game_over() {
-                "RESULTS"
-            } else {
-                "RESUME"
-            },
-            ShellAction::ResumeOrQuickDrive,
-            C_RETAIL_GREEN,
-            chrome,
-        );
+    } else if cfg!(not(target_arch = "wasm32")) {
+        spawn_mobile_chip_btn(commands, hdr, "EXIT", ShellAction::QuitApp, C_RED, chrome);
     }
 
     let body = commands

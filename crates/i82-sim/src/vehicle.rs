@@ -149,6 +149,10 @@ pub struct VehiclePhysicsSpec {
     pub bbox_min: Vec3,
     #[serde(default)]
     pub bbox_bottom_offset: f32,
+    /// What the original cuts off a robot's top. Ours only ignores it against scenery, so that
+    /// shots still meet the cockpit (0x10058c34).
+    #[serde(default)]
+    pub top_cut: f32,
     pub bbox_max: Vec3,
     pub bbox_center: Vec3,
     pub half_width: f32,
@@ -402,7 +406,7 @@ impl VehiclePhysicsSpec {
         let min = self.bbox_min.with_y(0.5 + self.bbox_bottom_offset);
         (
             min + Vec3::new(0.06, 0., 0.16),
-            self.bbox_max - Vec3::new(0.06, 0., 0.08),
+            self.bbox_max - Vec3::new(0.06, self.top_cut, 0.08),
         )
     }
 
@@ -600,6 +604,11 @@ impl VehiclePhysicsSpec {
             }
         }
 
+        let top_cut = (cdf.chassis.bbox_offsets.as_ref())
+            .filter(|_| robot)
+            .and_then(|off| off.top)
+            .unwrap_or(0.0);
+
         // Missing tiers retain the constructor values (0x10056906..0x100569e6).
         let cg_offset = pick_tier(&cdf.chassis.cg_offset, vdf.suspension, 0.);
         let mut cg_local =
@@ -747,6 +756,7 @@ impl VehiclePhysicsSpec {
             wheel_radius,
             bbox_min,
             bbox_bottom_offset,
+            top_cut,
             bbox_max,
             bbox_center: (bbox_min + bbox_max) * 0.5,
             half_width: he.x,
@@ -867,6 +877,7 @@ impl VehiclePhysicsSpec {
             wheel_radius: 0.43,
             bbox_min: Vec3::new(-1.12, 0.25, -2.65),
             bbox_bottom_offset: 0.,
+            top_cut: 0.,
             bbox_max: Vec3::new(1.12, 1.56, 2.65),
             bbox_center: Vec3::new(0.0, 0.905, 0.0),
             half_width: he.x,
@@ -2073,6 +2084,14 @@ impl VehicleState {
         self.ignition_delay = if self.engine_running { 1. } else { 3. };
     }
 
+    /// Every order to a computer driver tries the starter again (0x10024a94).
+    pub(crate) fn retry_engine(&mut self) {
+        let sits = !self.is_player && self.occupied && !self.destroyed && !self.hiding;
+        if sits && !self.engine_running && self.ignition_delay == 0. && self.havik_count() == 0 {
+            self.start_engine();
+        }
+    }
+
     /// Time remaining before the drivetrain can process another update.
     pub fn ignition_delay(&self) -> f32 {
         self.ignition_delay
@@ -2575,13 +2594,13 @@ impl VehicleState {
                 self.position,
                 self.rotation,
                 self.spec.bbox_min,
-                self.spec.bbox_max,
+                self.spec.bbox_max - Vec3::Y * self.spec.top_cut,
                 None,
             );
             // A loaded chassis can sink into the deck during a hard
             // landing. If the surface reaches the lower half of the hull
             // it is not a shallow contact on the underside of a ceiling.
-            if drop * up_y < self.spec.half_height {
+            if drop * up_y < self.spec.half_height - self.spec.top_cut * 0.5 {
                 self.lower_roof(drop);
             }
         }
@@ -2718,6 +2737,7 @@ fn resolve_pill_world_collision(
         solid_box: underside,
         hull_top: Some(hi.y),
     };
+    let half_height = spec.half_height - spec.top_cut * 0.5;
     let nose_tail = (spec.half_length - radius).max(0.5);
     // max_by keeps the last equal maximum. On a flush side scrape prefer
     // the midpoint, or equal penetration along an entire wall creates an
@@ -2734,7 +2754,7 @@ fn resolve_pill_world_collision(
         .iter()
         .filter_map(|&fraction| {
             let sample = center + fwd * (fraction * nose_tail);
-            let (hit, prop) = world.wall_hit(sample, radius, spec.half_height, clearance)?;
+            let (hit, prop) = world.wall_hit(sample, radius, half_height, clearance)?;
             // A low slab between this end and the middle of the car is already under the
             // hull (the car came down on it). Obeying it pins the car there for good.
             if fraction * hit.normal.dot(fwd) > 0.8 * fraction.abs()

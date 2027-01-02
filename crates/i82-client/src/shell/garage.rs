@@ -1325,13 +1325,6 @@ pub fn room_rule_violations(
     max_weight_class: &str,
     restrict_flags: &[String],
 ) -> Vec<String> {
-    let mut errs = Vec::new();
-    if max_value > 0 && totals.cost > max_value {
-        errs.push(format!(
-            "Over room budget (${} > ${max_value})",
-            totals.cost
-        ));
-    }
     let mw = max_weight_class.trim().to_ascii_lowercase();
     if !mw.is_empty() && mw != "any" {
         let rank = |k: &str| match k {
@@ -1343,16 +1336,38 @@ pub fn room_rule_violations(
             _ => 5,
         };
         if rank(&car.grid_key.to_ascii_lowercase()) > rank(&mw) {
-            errs.push(format!("Class {} exceeds room limit ({mw})", car.class));
+            // No other part would help this car (shell 0x1002991a).
+            return vec![format!("Class {} exceeds room limit ({mw})", car.class)];
         }
+    }
+    let mut errs = Vec::new();
+    if max_value > 0 && totals.cost > max_value {
+        errs.push(format!(
+            "Over room budget (${} > ${max_value})",
+            totals.cost
+        ));
     }
     for pl in placements {
         if let Some(wp) = find_weapon(weapons, &pl.part_id)
             && part_banned_by_room(wp, restrict_flags)
         {
-            errs.push(format!("Banned in room: {}", wp.name));
-            break;
+            let space = pl.space_name.to_ascii_lowercase();
+            let place = match space.as_str() {
+                "roofspace" => " on the roof",
+                "frontspace" => " on the hood",
+                s if s.starts_with("rear") => " at the rear",
+                _ => "",
+            };
+            let line = format!("{}{place} is banned here", wp.name);
+            if !errs.contains(&line) {
+                errs.push(line);
+            }
         }
+    }
+    // 0x10029880: three in full, then only that there are more.
+    if errs.len() > 3 {
+        errs.truncate(3);
+        errs.push("and more".into());
     }
     errs
 }
@@ -2147,5 +2162,36 @@ mod tests {
             &mk_w("gmlight1", "Light Machine Gun"),
             &["no_slug".into()]
         ));
+
+        // Wave 328: every forbidden part is named with its place, three at most.
+        let guns = [
+            mk_w("grlirmis", "AIM-NEIN"),
+            mk_w("glaser", "Laser"),
+            mk_w("gflthro", "Fire-Fry"),
+            mk_w("gmlight1", "Light MG"),
+        ];
+        let places = ["RoofSpace", "FrontSpace", "RearSpace1", "FrontSpace"];
+        let at = |(gun, place): (&WeaponCatalogEntry, &str)| PlacedPart {
+            space_name: place.into(),
+            part_id: gun.id.clone(),
+            x: 0,
+            y: 0,
+        };
+        let placed: Vec<_> = guns.iter().zip(places).map(at).collect();
+        let bans = ["no_missiles", "no_lasers", "no_liquid_throwers", "no_slug"].map(String::from);
+        let found = |placed: &[PlacedPart], class: &str| {
+            room_rule_violations(&car, &totals, placed, &guns, 0, class, &bans)
+        };
+        assert_eq!(
+            found(&placed, "any"),
+            [
+                "AIM-NEIN on the roof is banned here",
+                "Laser on the hood is banned here",
+                "Fire-Fry at the rear is banned here",
+                "and more"
+            ]
+        );
+        assert_eq!(found(&placed[..1], "any").len(), 1);
+        assert_eq!(found(&placed, "light").len(), 1);
     }
 }

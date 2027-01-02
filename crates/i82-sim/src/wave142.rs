@@ -1190,3 +1190,83 @@ fn wave325_a_mall_window_breaks_with_its_own_sound() {
     assert!(windows.len() >= 32);
     assert!(windows.iter().all(|p| p.sound != "bcactusx.wav"));
 }
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave328_a_driver_on_foot_outlives_his_wreck() {
+    let Some(mut sim) = play("m10", GameMode::KillFest, 1) else {
+        return;
+    };
+    let cars = sim.vehicles.iter_mut();
+    let car = cars
+        .into_iter()
+        .find(|v| !v.is_player && v.occupied)
+        .unwrap();
+    let id = car.id;
+    let bot = crate::bots_on_foot::BotOnFoot::leave(car, &sim.world, false).unwrap();
+    car.destroyed = true;
+    sim.bots_on_foot.push(bot);
+    // Nobody lends him another car.
+    for v in &mut sim.vehicles {
+        v.velocity = Vec3::ZERO;
+    }
+    for tick in 0..60 * 80 {
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let car = sim.vehicles.iter().find(|v| v.id == id).unwrap();
+        if car.occupied {
+            assert!(tick > 31 * 80 && !car.destroyed && !car.mission_hidden);
+            return;
+        }
+        for b in &mut sim.bots_on_foot {
+            // Out of everybody's reach until the wreck is gone, and then dead.
+            b.ped.position = Vec3::new(5., 900., 5.);
+            b.ped.health = if tick < 31 * 80 { 100. } else { 0. };
+        }
+    }
+    panic!("the driver never came back");
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave328_a_driver_tries_a_dead_starter_again() {
+    let Some(mut sim) = play("m10", GameMode::KillFest, 1) else {
+        return;
+    };
+    let at = (sim.vehicles.iter())
+        .position(|v| !v.is_player && v.occupied)
+        .unwrap();
+    sim.vehicles[at].engine_running = false;
+    sim.step(FIXED_DT, &PlayerCommand::default());
+    assert!(sim.vehicles[at].engine_running);
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave328_the_hotel_front_lets_a_car_out_but_not_in() {
+    // 0x101e876d: the glass front of the Desert Sands at z 2374 only stops who comes from outside.
+    for (z, yaw) in [(2390., std::f32::consts::PI), (2358., 0.)] {
+        let Some(mut sim) = play("m05", GameMode::KillFest, 1) else {
+            return;
+        };
+        for v in &mut sim.vehicles[1..] {
+            (v.mission_hidden, v.occupied) = (true, false);
+        }
+        let at = Vec3::new(2526., sim.vehicles[0].position.y, z);
+        let ground = sim.world.sample_ground(at).height;
+        let car = &mut sim.vehicles[0];
+        car.reset_at(at.with_y(ground + 0.1), Quat::from_rotation_y(yaw));
+        car.velocity = car.forward() * 12.;
+        let gas = PlayerCommand {
+            vehicle: crate::vehicle::VehicleInput {
+                throttle: 0.6,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for _ in 0..3 * 80 {
+            sim.step(FIXED_DT, &gas);
+        }
+        let end = sim.vehicles[0].position;
+        assert!(end.z > if yaw == 0. { 2385. } else { 2374. }, "{z}: {end}");
+    }
+}

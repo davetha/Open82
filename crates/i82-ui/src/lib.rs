@@ -843,7 +843,8 @@ fn wrap_retail_font(text: &str, max_w: f32, metrics: &BitmapFontMetrics) -> Vec<
 }
 
 const SCORE_TICKER_ROWS: usize = 6;
-const SCORE_TICKER_SCALE: f32 = 0.82;
+/// Whole pixels: any smaller and the letters lose their shadow.
+const SCORE_TICKER_SCALE: f32 = 1.0;
 
 /// Breaks the "Current scores" line between two drivers. What does not fit in the rows is left out with "...".
 fn score_ticker_rows(text: &str, max_w: f32, metrics: &BitmapFontMetrics) -> Vec<String> {

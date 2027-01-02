@@ -2781,8 +2781,8 @@ fn shell_button_system(
                         &net.room_max_weight_class,
                         &net.room_restrict_flags,
                     );
-                    if let Some(first_err) = errs.first() {
-                        shell.status_message = Some(format!("ROOM RULE: {first_err}"));
+                    if !errs.is_empty() {
+                        shell.status_message = Some(format!("ROOM RULE: {}", errs.join(" | ")));
                         shell.dirty = true;
                         continue;
                     }

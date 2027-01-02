@@ -828,14 +828,12 @@ impl PedestrianState {
 
     // 0x1009dd40 checks speed and horizontal range before either
     // interaction. The script flag bypasses door distance and facing
-    // within 5.5 m, after enterVehicle's tighter 4.5 m gate.
-    pub(crate) fn scripted_entry(&self, car: &VehicleState, world: &SimWorld) -> bool {
+    // within 5.5 m, after enterVehicle's tighter 4.5 m gate. Walls do
+    // not matter.
+    pub(crate) fn scripted_entry(&self, car: &VehicleState) -> bool {
         self.health > 0.
             && (car.position - self.position).with_y(0.).length_squared() < 30.25
             && car.velocity.length_squared() <= 25.
-            && self
-                .approach_door(car, world)
-                .is_some_and(|door| Self::passage_clear(self.position, door, world))
     }
 
     // 0x1009dfab / 0x1009e140 test H_PED before its mirror. Each

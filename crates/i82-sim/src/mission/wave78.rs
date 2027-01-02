@@ -4188,7 +4188,7 @@ fn wave105_pedestrian() {
     assert!(ped.entry_door(car, &sim.world).is_some());
     ped.yaw = 0.;
     assert!(ped.entry_door(car, &sim.world).is_none());
-    assert!(ped.scripted_entry(car, &sim.world));
+    assert!(ped.scripted_entry(car));
     for side in [-1., 1.] {
         car.rotation = Quat::from_xyzw(0., 0., 1., 0.);
         ped.position = car.position + Vec3::X * side;
@@ -6097,7 +6097,7 @@ fn wave110_pedestrian() {
     for (speed, enter) in [(5., true), (5.001, false)] {
         car.velocity = Vec3::Y * speed;
         assert_eq!(ped.entry_door(car, &sim.world).is_some(), enter);
-        assert_eq!(ped.scripted_entry(car, &sim.world), enter);
+        assert_eq!(ped.scripted_entry(car), enter);
         println!("MISSION w110 board {speed} {enter}");
     }
     car.velocity = Vec3::ZERO;

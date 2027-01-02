@@ -89,7 +89,7 @@ impl SimSession {
             if let Some(vi) = car {
                 // Somebody who just landed beside a car gets up first.
                 let stands = bots[i].ped.grounded && bots[i].ped.roll_timer <= 0.;
-                if stands && bots[i].ped.scripted_entry(&self.vehicles[vi], &self.world) {
+                if stands && bots[i].ped.scripted_entry(&self.vehicles[vi]) {
                     if self.vehicles[vi].up().y < 0. {
                         bots[i].ped.push_car(&mut self.vehicles[vi]);
                     } else {

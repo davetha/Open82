@@ -5969,7 +5969,12 @@ impl SimSession {
                 continue;
             }
             veh.damage_scale = scale(veh.team);
-            if veh.mission_hidden && veh.regen.is_none() {
+            // His wreck is long gone, but its driver was still about. Now he needs a new car.
+            let bereft = self.mission_runtime.is_none()
+                && veh.mission_hidden
+                && veh.driver_lost
+                && !walking.contains(&veh.id);
+            if veh.mission_hidden && veh.regen.is_none() && !bereft {
                 veh.reset_wakes();
                 continue;
             }
@@ -5988,7 +5993,7 @@ impl SimSession {
             }
             // The local Melee manager retires abandoned wrecks. Keep the
             // roster slot for score identity and a later PEDO replacement.
-            if self.mission_runtime.is_none() && veh.destroyed && !veh.occupied {
+            if self.mission_runtime.is_none() && veh.destroyed && !veh.occupied && !bereft {
                 let carrying = self
                     .mode_runtime
                     .potato
@@ -6617,6 +6622,13 @@ impl SimSession {
             }
         }
         self.hurt_mission_people(0, &blasts, true);
+        if self.mission_runtime.is_none() && (solo_ai || host_ai) {
+            for v in &mut self.vehicles {
+                if drives_bot(v.id) && !self.remote_vehicle_ids.contains(&v.id) {
+                    v.retry_engine();
+                }
+            }
+        }
         self.step_bots_on_foot(&blasts, dt);
         let before_vm = self.events.len();
         // 0x100d91a4 precedes the status list at 0x100d963f. A lethal
@@ -7990,8 +8002,11 @@ impl SimSession {
                         v.hiding = true;
                         v.engine_running = false;
                     }
-                    Some(_) if std::mem::take(&mut v.hiding) => v.start_engine(),
-                    _ => {}
+                    Some(_) => {
+                        v.hiding = false;
+                        v.retry_engine();
+                    }
+                    None => {}
                 }
             }
         }

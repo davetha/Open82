@@ -281,8 +281,8 @@ fn wave65_pedestrian_corner_detour_and_entry_limits() {
     sim.step(FIXED_DT, &interact);
     assert_eq!(sim.player_vehicle_index(), Some(0));
 
-    // The script's outer 4.5 m gate must not bypass a blocked door or
-    // remove the actor while the same enterVehicle call is retried.
+    // A car that still rolls must not remove the actor while the same enterVehicle
+    // call is retried. Walls at the doors do not matter to a script (0x1009de92).
     let mut sim = parked_session();
     let rt = sim.mission_runtime.as_mut().unwrap();
     let driver = rt.script.objects.len() as i32;
@@ -297,9 +297,7 @@ fn wave65_pedestrian_corner_detour_and_entry_limits() {
             .push(wall(car.position + offset, 0.05, 2.));
     }
     for attempt in 0..4 {
-        if attempt == 3 {
-            sim.world.box_colliders.clear();
-        }
+        sim.vehicles[0].velocity = Vec3::Z * if attempt == 3 { 5. } else { 5.01 };
         let mut view = MissionWorldView {
             vehicles: &mut sim.vehicles,
             world: &sim.world,

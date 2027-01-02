@@ -3160,8 +3160,6 @@ impl SimWorld {
             {
                 continue;
             }
-            // Best push from the faces the sample is behind.
-            let mut behind: Option<(Vec3, Vec3)> = None;
             let banks = clearance.hull_top.map_or(&[][..], |_| &mc.bank_tris[..]);
             for tri in mc.wall_tris.iter().chain(banks) {
                 if tri.max_y <= min_y
@@ -3173,20 +3171,20 @@ impl SimWorld {
                 {
                     continue;
                 }
-                let mut backface = false;
                 if clearance.hull_top.is_some() {
                     let outward = if tri.faces_up || tri.normal.y == 0. {
                         tri.normal
                     } else {
                         -tri.normal
                     };
-                    if (wall_center - tri.a).with_y(0.).dot(outward) < 0. {
-                        // A car already straddling a low slab dips below its edge as it
-                        // pitches. The edge must not then push it further in and trap it.
-                        if tri.max_y < min_y + 0.15 {
-                            continue;
-                        }
-                        backface = true;
+                    // 0x101e876d: a face stops what comes at its front. Who is behind it gets out.
+                    // A bank leans, so its front is also what lies above it.
+                    let mut from = wall_center - tri.a;
+                    if !tri.faces_up {
+                        from.y = 0.;
+                    }
+                    if from.dot(outward) < 0. {
+                        continue;
                     }
                 }
                 let closest = closest_point_on_triangle(wall_center, tri.a, tri.b, tri.c);
@@ -3205,11 +3203,7 @@ impl SimWorld {
                         && mc.floor_tris.iter().any(|ft| {
                             tri_height_at_xz(ft, closest.x, closest.z).is_some_and(|h| {
                                 // A level deck this far up is a low building, not a ramp.
-                                let reach = if ft.normal.y > 0.995 && !backface {
-                                    0.9
-                                } else {
-                                    1.50
-                                };
+                                let reach = if ft.normal.y > 0.995 { 0.9 } else { 1.50 };
                                 h <= pos.y + reach
                                     && h >= closest.y - 0.25
                                     && ft.max_y >= tri.max_y - 0.25
@@ -3226,26 +3220,12 @@ impl SimWorld {
                         (hn, radius * 0.5)
                     };
                     let push = n * pen;
-                    if backface {
-                        if behind.is_none_or(|(b, _)| push.length_squared() > b.length_squared()) {
-                            behind = Some((push, n));
-                        }
-                    } else if push.length_squared() > best_push.length_squared() {
+                    if push.length_squared() > best_push.length_squared() {
                         best_push = push;
                         best_normal = n;
                         owner = mc.prop_id;
                     }
                 }
-            }
-            // Inside a low solid (the car came down on top of it) the faces all push inward,
-            // which held the car there for good.
-            if let Some((push, n)) = behind
-                && !mc.encloses(wall_center.with_y(min_y))
-                && push.length_squared() > best_push.length_squared()
-            {
-                best_push = push;
-                best_normal = n;
-                owner = mc.prop_id;
             }
         }
 

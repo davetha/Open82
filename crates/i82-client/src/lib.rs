@@ -18577,6 +18577,8 @@ mod tests {
                 v.position = start;
                 v.rotation = Quat::from_rotation_y(dir.x.atan2(dir.z));
                 v.velocity = dir * speed;
+                // A skirt brushed for less than a tenth of a second is no collapse.
+                let mut near = Vec::new();
                 for tick in 0..150 {
                     let _ = sim.step(FIXED_DT, &PlayerCommand::default());
                     let v = &sim.vehicles[pidx];
@@ -18589,11 +18591,16 @@ mod tests {
                         .camera_ray_fraction(pivot, pivot + arm.normalize_or_zero() * 6.5)
                         .is_none();
                     if arm.length() < 1.4 && clear {
-                        bad.push(format!(
+                        near.push(format!(
                             "{name} speed {speed} side {side} tick {tick}: {:.2} m at {:?}",
                             arm.length(),
                             v.position
                         ));
+                    } else {
+                        near.clear();
+                    }
+                    if near.len() >= 8 {
+                        bad.append(&mut near);
                     }
                 }
             }
