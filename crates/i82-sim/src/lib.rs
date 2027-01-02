@@ -317,7 +317,8 @@ pub struct HudSnapshot {
     pub objective_rgb: [u8; 3],
     pub carrying_trout: bool,
     pub has_hot_potato: bool,
-    pub potato_timer: Option<f32>,
+    /// What is left of the fuse and what it started at, for whoever holds the potato.
+    pub potato_timer: Option<(f32, f32)>,
     pub scores: Vec<ScoreRow>,
     /// What the match is played to, 0 for no limit.
     #[serde(default)]
@@ -2997,6 +2998,12 @@ impl SimSession {
         if let Some(debt) = mode.penalties.remove(&old) {
             mode.penalties.insert(new, debt);
         }
+        if let Some(race) = &mut mode.race {
+            race.completed_lap_secs.remove(&new);
+            if let Some(secs) = race.completed_lap_secs.remove(&old) {
+                race.completed_lap_secs.insert(new, secs);
+            }
+        }
     }
 
     /// A row the host still lists for a player who left, maybe before we joined.
@@ -3873,8 +3880,10 @@ impl SimSession {
         self.mode_runtime.match_over && self.mission_runtime.is_none()
     }
 
+    // 0x100d87f3 also spares the walker from the verdict on.
     fn user_invincible(&self) -> bool {
         (self.local_peer_id.is_none() && self.cheat_god_mode)
+            || self.match_finished()
             || self
                 .mission_runtime
                 .as_ref()
@@ -3896,6 +3905,7 @@ impl SimSession {
             self.pedestrian.position
         } else {
             car.destroy();
+            car.potato_blast = true;
             car.position
         };
         if on_foot {
@@ -6652,17 +6662,23 @@ impl SimSession {
         // then scores and blasts like any other death (0x100680b1, 0x10068489).
         for i in 0..self.vehicles.len() {
             let car = &mut self.vehicles[i];
-            let Some(attacker) = car.crash_death.take() else {
+            let potato = std::mem::take(&mut car.potato_blast);
+            let crash = car.crash_death.take();
+            if !potato && crash.is_none() {
                 continue;
-            };
+            }
+            let attacker = crash.flatten();
             let position = car.position;
-            self.events.push(SimEvent::VehicleDestroyed {
-                target_id: car.id,
-                attacker_id: attacker,
-                position,
-                message: format!("{} crashed and burned!", car.driver_name),
-                on_foot: false,
-            });
+            // The potato's victim was scored when the fuse ran out.
+            if !potato {
+                self.events.push(SimEvent::VehicleDestroyed {
+                    target_id: car.id,
+                    attacker_id: attacker,
+                    position,
+                    message: format!("{} crashed and burned!", car.driver_name),
+                    on_foot: false,
+                });
+            }
             if !self.vehicles[i].spec.is_bunker() {
                 let start = self.events.len();
                 weapons::death_blast(
@@ -7925,8 +7941,8 @@ impl SimSession {
             .mode_runtime
             .potato
             .as_ref()
-            .filter(|p| p.carrier_vehicle_id.is_some() && !self.mode_runtime.match_over)
-            .map(|p| p.timer);
+            .filter(|_| has_hot_potato && !self.mode_runtime.match_over)
+            .map(|p| (p.timer, p.max_timer));
 
         let (target_name, target_distance) = self
             .target_lock
@@ -8546,33 +8562,10 @@ impl SimSession {
                 MissionAction::DestroyBuilding { prop_id } => {
                     self.destroy_mission_building(prop_id)
                 }
-                MissionAction::TeleportActor {
-                    name,
-                    position,
-                    yaw,
-                    speed,
-                } => {
-                    let g = self.world.sample_ground(position);
-                    let pos = Vec3::new(position.x, position.y.max(g.height + 0.15), position.z);
+                // The cars moved when the script said so.
+                MissionAction::TeleportActor { name, .. } => {
                     if name.eq_ignore_ascii_case("user") {
                         self.clear_shots();
-                    }
-                    for v in &mut self.vehicles {
-                        if v.matches_actor(&name) {
-                            v.position = pos;
-                            v.rotation = Quat::from_rotation_y(yaw);
-                            v.yaw = yaw;
-                            v.pitch = 0.0;
-                            v.roll = 0.0;
-                            v.velocity = v.forward() * speed;
-                            v.angular_velocity = Vec3::ZERO;
-                            v.bot_path.clear();
-                            v.bot_path_timer = 0.;
-                            v.bot_reverse_timer = 0.;
-                            v.bot_stuck_timer = 0.;
-                            v.air_peak_y = pos.y;
-                            v.reset_wakes();
-                        }
                     }
                 }
                 MissionAction::SetActorHp { name, hp_frac } => {

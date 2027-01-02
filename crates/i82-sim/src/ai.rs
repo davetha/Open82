@@ -2396,7 +2396,12 @@ impl SimSession {
                     | WeaponClass::KarpoonHavik
                     | WeaponClass::KarpoonMagma
             );
-            if !gun && !usable(slot) {
+            // 0x101a54f0: a live burst holds the laser's trigger even when it is empty, and only
+            // letting go recharges it.
+            let held = slot.class == WeaponClass::Laser
+                && slot.cooldown <= 0.
+                && bot.bot_weapon_bursts[index] > 0.;
+            if !gun && !held && !usable(slot) {
                 continue;
             }
             let dropper = matches!(
@@ -2478,9 +2483,7 @@ impl SimSession {
                     };
                     // 0x10026878 and 0x101c345c..0x101c34c7. Only the
                     // USER team checks a raised ray to the current target.
-                    if self
-                        .player_vehicle_index()
-                        .is_some_and(|i| self.vehicles[i].team == bot.team)
+                    if self.player_team() == bot.team
                         && let Some((_, hit)) = crate::weapons::weapon_ray(
                             &self.world,
                             &self.vehicles,

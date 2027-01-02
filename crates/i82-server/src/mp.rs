@@ -388,6 +388,11 @@ pub struct ModeScoreEntry {
     pub next_checkpoint: usize,
     #[serde(default)]
     pub last_lap_secs: f32,
+    /// All finished laps together, and the host's clock at the start of the running one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race_secs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lap_start: Option<f32>,
     /// Missing from older hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_in_game: Option<f32>,
@@ -3670,6 +3675,8 @@ mod tests {
             laps: 3,
             next_checkpoint: 4,
             last_lap_secs: 41.25,
+            race_secs: Some(130.5),
+            lap_start: Some(140.25),
             time_in_game: Some(75.5),
             cash: 18500,
             wins: 2,

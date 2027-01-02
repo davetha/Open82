@@ -8324,6 +8324,16 @@ fn wave122_laser_and_flame() {
     shoot(&mut sim, aim - Vec3::Z * 20.);
     assert_eq!(sim.projectiles.len(), 2);
     assert_eq!(sim.effects_rng, 1);
+    // An empty laser stays held, dark and uncharged until the burst is over.
+    let slot = &mut sim.vehicle_weapons[0][0];
+    (slot.ammo, slot.recharge_accum) = (0, 0.);
+    for _ in 0..12 {
+        shoot(&mut sim, aim + Vec3::Z * 100.);
+        sim.vehicle_weapons[0][0].finish_trigger(FIXED_DT);
+        let slot = &sim.vehicle_weapons[0][0];
+        assert!(slot.ammo == 0 && slot.recharge_accum <= 0.);
+        assert_eq!(sim.projectiles.len(), 2);
+    }
     let mut sim = wave107_session();
     sim.vehicle_weapons[0] = vec![weapon108("Flame_Thrower", 12, 1000., 1200., "Front1")];
     let car = &sim.vehicles[0];

@@ -1579,6 +1579,7 @@ impl ModeRuntime {
                         foot_expiry = Some(id);
                     } else if let Some(v) = vehicles.iter_mut().find(|v| v.id == id) {
                         v.destroy();
+                        v.potato_blast = !self.remote_cars.contains(&id);
                     }
                 }
             }

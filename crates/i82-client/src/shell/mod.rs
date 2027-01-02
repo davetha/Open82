@@ -5012,6 +5012,15 @@ fn apply_mode_sync(session: &mut i82_sim::SimSession, v: &serde_json::Value) {
             let rows = &mut session.mode_runtime.scores;
             if let Some(row) = rows.iter_mut().find(|r| r.vehicle_id == id) {
                 row.last_lap_secs = lap as f32;
+                if let Some(start) = s.get("lap_start").and_then(|x| x.as_f64()) {
+                    row.lap_start_time = start as f32;
+                }
+            }
+            if let (Some(race), Some(secs)) = (
+                &mut session.mode_runtime.race,
+                s.get("race_secs").and_then(|x| x.as_f64()),
+            ) {
+                race.completed_lap_secs.insert(id, secs as f32);
             }
         }
         // A late joiner has not seen the others' whole time.
@@ -5388,6 +5397,18 @@ mod tests {
         assert_eq!(guest.mode_runtime.status_banner, "Someone won");
         apply_mode_sync(&mut guest, &sync(true, true, Some(0.)));
         assert!(guest.mode_runtime.match_exit_due());
+
+        // Somebody who joins late still learns how long the finished laps took.
+        for sim in [&mut host, &mut guest] {
+            sim.set_game_mode(i82_sim::modes::GameMode::Race);
+        }
+        let own = host.vehicles[0].id;
+        let race = host.mode_runtime.race.as_mut().unwrap();
+        race.completed_lap_secs.insert(own, 130.);
+        let packet = crate::build_mode_sync_packet_json(&host);
+        apply_mode_sync(&mut guest, &serde_json::from_str(&packet).unwrap());
+        let race = guest.mode_runtime.race.as_ref().unwrap();
+        assert_eq!(race.completed_lap_secs.get(&100), Some(&130.));
     }
 
     #[test]

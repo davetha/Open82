@@ -1589,6 +1589,7 @@ enum HudTextRole {
     FeedTop,
     ModeSub,
     TimerBadge,
+    PotatoFuse,
     RpmCaption,
     GearGlyph,
     SpeedCaption,
@@ -1756,6 +1757,7 @@ enum HudBitmapBanner {
     FeedTop,
     ModeSub,
     TimerBadge,
+    PotatoFuse,
     PromptBanner,
     ScoreTicker(usize),
     SalvageLabel,
@@ -1916,17 +1918,17 @@ fn hud_blend(color: Color, (alpha, light): (f32, f32), fade: f32) -> Color {
     Color::linear_rgba(c.red * light, c.green * light, c.blue * light, alpha * fade)
 }
 
-/// Exact retail DLL `0x100888ab` Hot Potato countdown color:
-/// green >= 20s, yellow 10..20s, flashing red < 10s.
-pub fn hot_potato_timer_color(secs: f32, time_secs: f32) -> Color {
-    if secs >= 20.0 {
-        Color::srgb(0.22, 1.0, 0.28)
-    } else if secs >= 10.0 {
-        Color::srgb(1.0, 0.92, 0.16)
-    } else if ((time_secs * 5.0) as u32).is_multiple_of(2) {
-        Color::srgb(1.0, 0.14, 0.12)
+/// The potato's number (0x100888ab): green above half of the fuse, yellow above a quarter, then
+/// red. In the last ten seconds red comes and goes twice a second.
+pub fn hot_potato_timer_color(secs: f32, full: f32) -> Color {
+    if secs > full * 0.5 {
+        Color::srgb(0.0, 1.0, 0.0)
+    } else if secs > full * 0.25 {
+        Color::srgb(1.0, 1.0, 0.0)
+    } else if secs > 10.0 || (secs * 2.0) as i32 % 2 == 1 {
+        Color::srgb(1.0, 0.0, 0.0)
     } else {
-        Color::srgb(0.50, 0.08, 0.08)
+        Color::NONE
     }
 }
 
@@ -2437,6 +2439,26 @@ pub fn spawn_driving_hud(commands: &mut Commands) -> Entity {
                 },
             ),
         ],
+    ));
+
+    commands.spawn((
+        ChildOf(top_center),
+        HudBitmapBanner::PotatoFuse,
+        ImageNode::default(),
+        Node {
+            display: Display::None,
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ChildOf(top_center),
+        HudTextRole::PotatoFuse,
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(26.0),
+            ..default()
+        },
+        TextColor(Color::NONE),
     ));
 
     let top_right = commands
@@ -3783,6 +3805,7 @@ fn sync_retail_bitmap_hud_system(
     let mut feed_top_val: Option<(String, Color)> = None;
     let mut mode_sub_val: Option<(String, Color)> = None;
     let mut timer_badge_val: Option<(String, Color)> = None;
+    let mut potato_val: Option<(String, Color)> = None;
     let mut prompt_banner_val: Option<(String, Color)> = None;
     let mut scoreboard_lines: Vec<String> = Vec::new();
     let fallback_display = if font_ready {
@@ -3802,6 +3825,10 @@ fn sync_retail_bitmap_hud_system(
             }
             HudTextRole::TimerBadge => {
                 timer_badge_val = Some((text.0.clone(), color.0));
+                set_display(&mut node, fallback_display);
+            }
+            HudTextRole::PotatoFuse => {
+                potato_val = Some((text.0.clone(), color.0));
                 set_display(&mut node, fallback_display);
             }
             HudTextRole::PromptBanner => {
@@ -3876,6 +3903,11 @@ fn sync_retail_bitmap_hud_system(
                     .map(|v| v.1)
                     .unwrap_or(Color::srgb(1.0, 0.90, 0.36)),
                 0.80_f32,
+            ),
+            HudBitmapBanner::PotatoFuse => (
+                potato_val.as_ref().map_or("", |v| v.0.as_str()),
+                potato_val.as_ref().map_or(Color::NONE, |v| v.1),
+                2.0,
             ),
             HudBitmapBanner::PromptBanner => (
                 prompt_banner_val
@@ -4370,8 +4402,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_driving_hud_panels_and_bars(
-    (time, state, art, hud_opts, target_overlay, cam_fade, mut reload_peaks): (
-        Res<Time>,
+    (state, art, hud_opts, target_overlay, cam_fade, mut reload_peaks): (
         Option<Res<HudState>>,
         Res<HudArtwork>,
         Res<HudDisplayOptions>,
@@ -4551,7 +4582,6 @@ fn update_driving_hud_panels_and_bars(
         None
     } else {
         extract_timer_badge(&snap.mode_banner)
-            .or_else(|| snap.potato_timer.map(|t| format!("{t:.1}s")))
     };
     let show_crank_status = hud_opts.show_helper_banners
         && snap.ignition_delay > 0.0
@@ -4785,9 +4815,7 @@ fn update_driving_hud_panels_and_bars(
                     String::new()
                 };
                 if hud_opts.show_helper_banners {
-                    if let Some(t) = snap.potato_timer
-                        && snap.has_hot_potato
-                    {
+                    if let Some((t, _)) = snap.potato_timer {
                         if !line.is_empty() {
                             line.push_str(" | ");
                         }
@@ -4813,15 +4841,13 @@ fn update_driving_hud_panels_and_bars(
                     .map(|t| format!("TIME {t}"))
                     .unwrap_or_default();
                 set_text(&mut text, &badge);
-                let color = if let Some(secs) = timer_badge_text
-                    .as_deref()
-                    .and_then(|t| t.strip_suffix('s'))
-                    .and_then(|n| n.parse::<f32>().ok())
-                {
-                    hot_potato_timer_color(secs, time.elapsed_secs())
-                } else {
-                    Color::srgb(1.0, 0.90, 0.28)
-                };
+            }
+            HudTextRole::PotatoFuse => {
+                let (number, color) = snap.potato_timer.map_or_else(
+                    || (String::new(), Color::NONE),
+                    |(t, full)| (format!("{t:.0}"), hot_potato_timer_color(t, full)),
+                );
+                set_text(&mut text, &number);
                 text_color.set_if_neq(TextColor(color));
             }
             HudTextRole::RpmCaption => {
@@ -7636,7 +7662,7 @@ mod tests {
         {
             let mut hs = app.world_mut().resource_mut::<HudState>();
             hs.snapshot.has_hot_potato = true;
-            hs.snapshot.potato_timer = Some(24.5);
+            hs.snapshot.potato_timer = Some((24.5, 60.0));
         }
         app.update();
         assert_eq!(read_hud(&mut app).1, "");
@@ -7651,6 +7677,24 @@ mod tests {
         assert!(mode_on.contains("RAM SOMEONE!"));
         assert_eq!(reticle_on, "LOCKED");
         assert_eq!(gear_on, Display::Flex);
+    }
+
+    /// 0x100888f4, with a fuse of a minute and one of 25 seconds.
+    #[test]
+    fn wave344_the_fuse_colour_follows_the_room_setting() {
+        let green = Color::srgb(0.0, 1.0, 0.0);
+        let yellow = Color::srgb(1.0, 1.0, 0.0);
+        let red = Color::srgb(1.0, 0.0, 0.0);
+        for (secs, full, want) in [
+            (30.1, 60.0, green),
+            (30.0, 60.0, yellow),
+            (15.0, 60.0, red),
+            (9.75, 60.0, red),
+            (9.25, 60.0, Color::NONE),
+            (9.0, 25.0, yellow),
+        ] {
+            assert_eq!(hot_potato_timer_color(secs, full), want, "{secs} of {full}");
+        }
     }
 
     #[test]

@@ -843,3 +843,107 @@ fn wave340_a_bunker_laser_fires_by_itself() {
     }
     assert!(laser > 40 && other == 0, "{laser} {other}");
 }
+
+/// 0x10068469: the potato's victim blows up like any other car, after the win is counted.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave344_a_potato_blast_hits_the_neighbours_once() {
+    for remote in [false, true] {
+        let mut sim = load(GameMode::HotPotato);
+        sim.vehicles[0].engine_running = false;
+        for (i, car) in sim.vehicles.iter_mut().enumerate().skip(1) {
+            car.position += Vec3::X * 200. * i as f32;
+        }
+        let mut holder = sim.vehicles[1].id;
+        if remote {
+            sim.set_local_peer_id(Some(1));
+            sim.mp_is_host = true;
+            join(&mut sim, 9, "Skeeter");
+            holder = 9;
+        }
+        sim.step(FIXED_DT, &PlayerCommand::default());
+        let near = sim.vehicles[0].position + Vec3::X * 4.5;
+        let car = sim.vehicles.iter_mut().find(|v| v.id == holder).unwrap();
+        car.position = near;
+        let potato = sim.mode_runtime.potato.as_mut().unwrap();
+        (potato.carrier_vehicle_id, potato.timer) = (Some(holder), 0.001);
+        let mut hits = vec![];
+        for _ in 0..40 {
+            hits.extend(
+                sim.step(FIXED_DT, &PlayerCommand::default())
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        SimEvent::VehicleHit {
+                            target_id: 1,
+                            damage,
+                            ..
+                        } if damage > 500. => Some(damage),
+                        _ => None,
+                    }),
+            );
+        }
+        let me = (sim.mode_runtime.scores.iter())
+            .find(|r| r.vehicle_id == 1)
+            .unwrap();
+        assert_eq!(me.wins, 1, "{remote}");
+        // A remote holder's own game sends us the blast.
+        assert_eq!(hits.len(), usize::from(!remote), "{hits:?}");
+        assert!(hits.iter().all(|d| (1400. ..1800.).contains(d)), "{hits:?}");
+    }
+}
+
+/// 0x10060b3d: a scripted car stands on its tyres and drives along the slope.
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave344_a_teleport_seats_the_car_on_the_slope() {
+    let mut sim = crate::tests::load_test_session_mode("t01", GameMode::KillFest, true).unwrap();
+    let at = sim.vehicles[0].position;
+    let (at, n) = (0..4000)
+        .map(|i| at + Vec3::new((i % 64) as f32 * 8. - 256., 0., (i / 64) as f32 * 8. - 256.))
+        .map(|p| {
+            let g = sim.world.sample_ground(p + Vec3::Y * 50.);
+            (p.with_y(g.height + 2.), g.normal)
+        })
+        .find(|(_, n)| (0.9..0.97).contains(&n.y) && n.z.abs() > 0.2)
+        .unwrap();
+    let car = &mut sim.vehicles[0];
+    (car.armor, car.gear) = (77., 2);
+    car.teleport(&sim.world, at, 0., 9.);
+    assert!((car.velocity.length() - 9.).abs() < 1e-3);
+    assert!(car.velocity.dot(n).abs() < 1e-3 && car.velocity.y.abs() > 1.);
+    assert!(car.forward().dot(car.velocity) > 8.99);
+    assert!((car.position.y - at.y + 2.).abs() < 1.5);
+    assert_eq!((car.armor, car.gear), (77., 2));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave344_a_returning_racer_keeps_the_lap_times() {
+    let mut sim = load(GameMode::Race);
+    sim.set_local_peer_id(Some(7));
+    join(&mut sim, 9, "Skeeter");
+    let rows = &mut sim.mode_runtime.scores;
+    rows.iter_mut().find(|r| r.vehicle_id == 9).unwrap().laps = 1;
+    let race = sim.mode_runtime.race.as_mut().unwrap();
+    race.completed_lap_secs.insert(9, 60.);
+    sim.remove_remote_vehicle(9);
+    sim.resume_player(9, 15);
+    let race = sim.mode_runtime.race.as_ref().unwrap();
+    assert_eq!(race.completed_lap_secs.get(&15), Some(&60.));
+    assert!(!race.completed_lap_secs.contains_key(&9));
+}
+
+#[test]
+#[cfg_attr(no_game_data, ignore = "needs the game files")]
+fn wave344_only_the_holder_sees_the_fuse_and_the_verdict_spares_a_walker() {
+    let mut sim = load(GameMode::HotPotato);
+    let other = sim.vehicles[1].id;
+    for (holder, seen) in [(1, true), (other, false)] {
+        sim.mode_runtime.potato.as_mut().unwrap().carrier_vehicle_id = Some(holder);
+        assert_eq!(sim.hud_snapshot().potato_timer.is_some(), seen);
+    }
+    sim.player_control = ControlMode::OnFoot;
+    assert!(!sim.user_invincible());
+    sim.mode_runtime.match_over = true;
+    assert!(sim.user_invincible());
+}

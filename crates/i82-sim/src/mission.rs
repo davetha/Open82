@@ -3007,6 +3007,10 @@ impl MissionRuntime {
                         ped.yaw = yaw;
                         ped.velocity = Vec3::new(yaw.sin(), 0., yaw.cos()) * speed;
                     } else {
+                        // Later commands in the same pass already see the new place.
+                        for v in view.vehicles.iter_mut().filter(|v| v.matches_actor(&actor)) {
+                            v.teleport(view.world, position, yaw, speed);
+                        }
                         actions.push(MissionAction::TeleportActor {
                             name: actor,
                             position,
@@ -3464,7 +3468,13 @@ impl MissionRuntime {
             }
             "isOpen" => {
                 let gname = self.actor_name(arg_val(0)).unwrap_or("");
-                self.threads[tidx].cond = view.world.is_open(gname);
+                // 0x10087770 flips the flag at once, so a toggle earlier in this pass counts.
+                let flips = actions.iter().filter(|a| {
+                    matches!(a, MissionAction::TriggerGate { name }
+                        if name.eq_ignore_ascii_case(gname))
+                });
+                self.threads[tidx].cond = view.world.has_gate(gname)
+                    && view.world.is_open(gname) != (flips.count() % 2 == 1);
             }
             "triggerGate" => {
                 if let Some(gname) = self.actor_name(arg_val(0)) {
@@ -3949,7 +3959,12 @@ mod tests {
                     cmd.toggle_exit_enter = matches!(t, 150 | 210 | 310 | 2750 | 3000);
                     let exit = rt.path_anchor(15).unwrap();
                     match t {
-                        150 => sim.vehicles[0].velocity = Vec3::ZERO,
+                        // The road drops away here: put the car down before getting out.
+                        150 => {
+                            let car = &mut sim.vehicles[0];
+                            car.velocity = Vec3::ZERO;
+                            car.position.y = sim.world.sample_ground(car.position).height;
+                        }
                         210 | 310 | 2750 => {
                             assert_eq!(sim.player_control, ControlMode::OnFoot);
                             let name = match t {
@@ -4058,7 +4073,7 @@ mod tests {
                 "t16" => {
                     // CAR leaves the collision list at 0x1006844f.
                     // The waiting Broncos can be hit before the script wakes them.
-                    assert_eq!(kills[8], (1273, 11));
+                    assert_eq!(kills[8], (1271, 11));
                     assert_eq!((rt.globals[52], rt.globals[81]), (5, 12));
                 }
                 "t23" => assert_eq!((rt.globals[74], rt.globals[94]), (3, 12)),
@@ -5989,7 +6004,9 @@ mod tests {
         ] {
             let i = actor(&sim, name);
             let v = &sim.vehicles[i];
-            assert!((v.velocity + Vec3::X * 20.).length() < 0.001);
+            // Along the road, which is not quite level.
+            assert!((v.velocity.length() - 20.).abs() < 0.001);
+            assert!(v.velocity.x < -19.5 && v.velocity.z.abs() < 0.001);
             assert!(
                 (v.position.x - port.x - offset).abs() < 0.01
                     && (v.position.z - port.z).abs() < 0.01,

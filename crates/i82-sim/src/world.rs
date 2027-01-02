@@ -3690,6 +3690,15 @@ impl SimWorld {
         }
     }
 
+    /// Anything `trigger_gate` can flip.
+    pub(crate) fn has_gate(&self, name: &str) -> bool {
+        !name.is_empty()
+            && (self.gates.iter().map(|g| &g.name))
+                .chain(self.static_gates.iter().map(|(n, _)| n))
+                .chain(self.switches.iter().map(|s| &s.name))
+                .any(|n| n.eq_ignore_ascii_case(name))
+    }
+
     pub(crate) fn is_open(&self, name: &str) -> bool {
         !name.is_empty()
             && (self

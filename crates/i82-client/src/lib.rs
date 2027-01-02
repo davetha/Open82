@@ -100,6 +100,8 @@ pub(crate) fn build_mode_sync_packet_json(session: &SimSession) -> String {
                 "laps": s.laps,
                 "next_checkpoint": s.next_checkpoint,
                 "last_lap_secs": s.last_lap_secs,
+                "race_secs": mr.race.as_ref().and_then(|r| r.completed_lap_secs.get(&s.vehicle_id)),
+                "lap_start": s.lap_start_time,
                 "cash": s.cash,
                 "wins": s.wins,
                 "losses": s.losses,

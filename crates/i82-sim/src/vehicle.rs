@@ -1362,6 +1362,9 @@ pub struct VehicleState {
     /// Killed by a contact this step. Holds the other car, or nobody for a wall or a fall.
     #[serde(skip)]
     pub(crate) crash_death: Option<Option<u32>>,
+    /// Blown up by the potato, which has already been scored: only the car's own blast is due.
+    #[serde(skip)]
+    pub(crate) potato_blast: bool,
     /// An arena bot was shot or ejected out of this car and needs a new one.
     #[serde(skip)]
     pub(crate) driver_lost: bool,
@@ -1835,6 +1838,7 @@ impl VehicleState {
             net_push: Vec3::ZERO,
             remote_regen: false,
             crash_death: None,
+            potato_blast: false,
             driver_lost: false,
             horn_time: 0.,
             engine_failed: false,
@@ -2486,18 +2490,17 @@ impl VehicleState {
         false
     }
 
-    // 0x10034f0b passes zero forward speed. 0x10060b3d starts a metre
-    // above support and aligns the spawn heading with the ground normal.
-    pub(crate) fn regenerate(&mut self, world: &SimWorld, spawn: &crate::world::SpawnPoint) {
-        let ground = world.sample_ground(spawn.position);
-        let mut forward = spawn.rotation * Vec3::Z;
+    // 0x10060b3d starts a metre above support and aligns the heading with the ground normal.
+    fn seat(&self, world: &SimWorld, at: Vec3, heading: Quat) -> (Vec3, Quat) {
+        let ground = world.sample_ground(at);
+        let mut forward = heading * Vec3::Z;
         if ground.normal.y > 1e-5 {
             forward.y = -ground.normal.dot(forward.with_y(0.)) / ground.normal.y;
         }
         let forward = forward.normalize_or(Vec3::Z);
         let right = ground.normal.cross(forward).normalize_or(Vec3::X);
         let rot = Quat::from_mat3(&Mat3::from_cols(right, forward.cross(right), forward));
-        let mut pos = spawn.position.with_y(ground.height + 1.);
+        let mut pos = at.with_y(ground.height + 1.);
         // 0x10060ddb..0x10060f25 subtracts the smallest of four
         // (uncompressed tire base +0x21c) - (support height +0x174).
         let up = rot * Vec3::Y;
@@ -2510,6 +2513,35 @@ impl VehicleState {
             clearance = clearance.min(base.y - support.height);
         }
         pos.y -= clearance;
+        (pos, rot)
+    }
+
+    /// A script's teleport (0x10010830): the pose and speed change, the car's state does not.
+    pub(crate) fn teleport(&mut self, world: &SimWorld, at: Vec3, yaw: f32, speed: f32) {
+        let heading = Quat::from_rotation_y(yaw);
+        let (pos, rot) = if self.spec.locomotion == ChassisLocomotion::HoverAircraft {
+            let floor = world.sample_ground(at).height + 0.15;
+            (at.with_y(at.y.max(floor)), heading)
+        } else {
+            self.seat(world, at, heading)
+        };
+        (self.yaw, self.pitch, self.roll) = vehicle_angles(rot);
+        self.position = pos;
+        self.rotation = rot;
+        self.velocity = rot * Vec3::Z * speed;
+        self.angular_velocity = Vec3::ZERO;
+        self.prev_wheel_comp = self.spec.rest_droops();
+        self.bot_path.clear();
+        self.bot_path_timer = 0.;
+        self.bot_reverse_timer = 0.;
+        self.bot_stuck_timer = 0.;
+        self.air_peak_y = pos.y;
+        self.reset_wakes();
+    }
+
+    // 0x10034f0b passes zero forward speed.
+    pub(crate) fn regenerate(&mut self, world: &SimWorld, spawn: &crate::world::SpawnPoint) {
+        let (pos, rot) = self.seat(world, spawn.position, spawn.rotation);
         self.reset_at(pos, rot);
         // 0x10034ff7 rebinds the surviving PEDO to an empty replacement
         // before state 20. The new engine starts from neutral (+0x48 = 1).
