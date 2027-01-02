@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 const ANSWER_SECONDS: f32 = 4.0;
 /// How long old news of the walker may still come in after the swap.
 const STALE_SECONDS: f32 = 2.0;
-/// How long a promised car waits for the room's word.
-const PROMISE_SECONDS: f32 = 3.0;
+/// The room always answers, so this only ends a promise whose answer was lost with the line.
+const PROMISE_SECONDS: f32 = 15.0;
 
 /// What only the machine that drives a car knows about it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -23,6 +23,9 @@ pub struct CarLoad {
     pub guns: Vec<(u32, f32, f32)>,
     pub specials: Vec<(u32, f32, f32)>,
     pub damage: InternalDamage,
+    /// Seconds of nitrous left.
+    #[serde(default)]
+    pub boost: f32,
 }
 
 impl CarLoad {
@@ -30,6 +33,7 @@ impl CarLoad {
         let banks = [&self.guns, &self.specials];
         let d = self.damage;
         banks.iter().all(|b| b.len() <= 32)
+            && (0. ..=60.).contains(&self.boost)
             && (banks.iter().flat_map(|b| b.iter()))
                 .all(|(_, charge, wait)| charge.is_finite() && wait.is_finite())
             && [d.engine, d.transmission, d.suspension, d.brakes]
@@ -49,7 +53,7 @@ pub(crate) struct Promise {
 }
 
 impl SimSession {
-    fn car_index(&self, id: u32) -> Option<usize> {
+    pub(crate) fn car_index(&self, id: u32) -> Option<usize> {
         self.vehicles.iter().position(|v| v.id == id)
     }
 
@@ -76,6 +80,7 @@ impl SimSession {
             guns: bank(self.vehicle_weapons.get(i)?),
             specials: bank(self.vehicle_specials.get(i)?),
             damage: self.vehicles[i].internal_damage,
+            boost: self.vehicles[i].no2_timer.clamp(0., 60.),
         })
     }
 
@@ -96,7 +101,20 @@ impl SimSession {
                 }
             }
         }
-        self.vehicles[i].internal_damage = load.damage;
+        let now = f64::from(self.sim_time) + self.special_time_residual;
+        let car = &mut self.vehicles[i];
+        car.special_banks.adopt(&self.vehicle_specials[i], now);
+        car.internal_damage = load.damage;
+        car.no2_timer = load.boost;
+    }
+
+    /// A promised car keeps its shots, which the new driver has been told of already.
+    pub(crate) fn hold_promised_cars(&mut self) {
+        let now = self.sim_time;
+        self.promised_cars.retain(|p| now < p.until);
+        for car in &mut self.vehicles {
+            car.promised = self.promised_cars.iter().any(|p| p.car == car.id);
+        }
     }
 
     /// Somebody else's walker wants the car `car`, which this machine drives. Says whether they
@@ -231,7 +249,11 @@ impl SimSession {
         }
         if self.remote_vehicle_ids.contains(&by) {
             self.boarding_peers
-                .insert(by, self.sim_time + STALE_SECONDS);
+                .insert(by, (self.sim_time + STALE_SECONDS, true));
+        }
+        if evicted && self.remote_vehicle_ids.contains(&car) && car < crate::FIRST_BOT_ID {
+            self.boarding_peers
+                .insert(car, (self.sim_time + STALE_SECONDS, false));
         }
         self.target_lock = Default::default();
         true
@@ -266,12 +288,13 @@ impl SimSession {
         self.push_helper(format!("Entered {}", self.vehicles[index].spec.name));
     }
 
-    /// News a player sent before hearing that they got the car still shows their old one.
+    /// News a player sent before hearing that they got the car still shows their old one, and
+    /// news of the driver who lost it still shows them at the wheel.
     pub fn is_stale_state(&mut self, peer: u32, on_foot: bool) -> bool {
-        let Some(&until) = self.boarding_peers.get(&peer) else {
+        let Some(&(until, walked)) = self.boarding_peers.get(&peer) else {
             return false;
         };
-        let stale = on_foot && self.sim_time < until;
+        let stale = on_foot == walked && self.sim_time < until;
         if !stale {
             self.boarding_peers.remove(&peer);
         }
@@ -353,6 +376,19 @@ mod tests {
         // Nothing moves before the room knows, and nobody else gets it meanwhile.
         assert_ne!(ben.player_control, ControlMode::OnFoot);
         assert!(!ben.answer_car_request(ANN, id, None));
+        // Ben's guns are counted already, and a slow answer does not lose the car.
+        let shots = ben.car_load(id).unwrap();
+        let fire = PlayerCommand {
+            fire_hardpoints: 0x3f,
+            use_special_slot: Some(0),
+            ..Default::default()
+        };
+        for _ in 0..4 * 80 {
+            ben.step(FIXED_DT, &fire);
+        }
+        assert_eq!(ben.car_load(id).unwrap().guns, shots.guns);
+        assert!(!ben.answer_car_request(ANN, id, None));
+        let left_behind = ben.vehicles.iter().find(|v| v.id == ANN).unwrap().position;
         ben.car_answered(ANN, id, true, None);
         assert_eq!(ben.vehicles[0].internal_damage.brakes, 0.5);
 
@@ -366,6 +402,10 @@ mod tests {
         assert!(ben.is_stale_state(ANN, true));
         assert!(!ben.is_stale_state(ANN, false));
         assert!(!ben.is_stale_state(ANN, true));
+        // To a third player Ben's last news from the wheel is old as well.
+        ben.boarding_peers.insert(77, (ben.sim_time + 2., false));
+        assert!(ben.is_stale_state(77, false));
+        assert!(!ben.is_stale_state(77, true));
         // The car is gone, so a second request finds the bus 40 m off.
         assert!(!ben.answer_car_request(ANN, id, None));
     }
@@ -396,6 +436,8 @@ mod tests {
         gun.turreted = true;
         (gun.yaw_rate, gun.pitch_rate) = (2., 2.);
         ann.vehicle_weapons[1].push(gun);
+        // The first news puts it in place, later ones turn it.
+        ann.set_remote_turrets(BEN, Some(vec![[0., 0.]]));
         ann.set_remote_turrets(BEN, Some(vec![[3., 0.5]]));
         for _ in 0..40 {
             ann.step(FIXED_DT, &PlayerCommand::default());

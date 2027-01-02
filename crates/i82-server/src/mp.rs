@@ -1018,6 +1018,8 @@ struct RoomState {
     broken_props: HashSet<u32>,
     /// Damage so far to scenery that still stands.
     hurt_props: HashMap<u32, f32>,
+    /// Until then news of broken scenery is still about the match before.
+    fresh_scenery: Option<Instant>,
     /// Who has asked for which car and has no answer yet.
     car_wanted: HashMap<u32, u32>,
     active_hazards: Vec<StoredHazard>,
@@ -1209,6 +1211,9 @@ fn merged_flags(host: &[String], rules: MapWeaponRestrictions) -> Vec<String> {
     flags
 }
 
+/// How long a message from before a restart can still be on its way.
+const OLD_NEWS: Duration = Duration::from_secs(1);
+
 impl RoomState {
     /// Passes a walker's question to the car's owner, and the owner's answer to everybody.
     fn take_car(
@@ -1240,22 +1245,36 @@ impl RoomState {
             }
             return;
         };
-        if self.combat_source(sender, bot) == Some(car_id)
-            && self.car_wanted.get(&by) == Some(&car_id)
-            && let Ok(j) = serde_json::to_string(&ServerPacket::CarTaken {
-                peer_id: by,
-                car_id,
-                granted,
-                load,
-            })
-        {
-            self.car_wanted.remove(&by);
-            let _ = self.tx.send(RoomMessage::to_room(j));
+        // The owner keeps the car ready until it hears, so a refused answer goes back to it.
+        if self.combat_source(sender, bot) != Some(car_id) {
+            return;
         }
+        let valid = self.car_wanted.get(&by) == Some(&car_id);
+        if let Ok(j) = serde_json::to_string(&ServerPacket::CarTaken {
+            peer_id: by,
+            car_id,
+            granted: granted && valid,
+            load: load.filter(|_| valid),
+        }) {
+            let _ = self.tx.send(if valid {
+                self.car_wanted.remove(&by);
+                RoomMessage::to_room(j)
+            } else {
+                RoomMessage::to_peers(j, vec![sender])
+            });
+        }
+    }
+
+    fn is_old_news(&self) -> bool {
+        self.fresh_scenery
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// Adds up what several players do to one thing, for the others and for late joiners.
     fn hurt(&mut self, sender: u32, mut props: Vec<(u32, f32)>) {
+        if self.is_old_news() {
+            return;
+        }
         props.truncate(MAX_HURTS);
         props.retain(|(id, hurt)| {
             (0.0..=1e6).contains(hurt)
@@ -1904,6 +1923,7 @@ impl MpHub {
                     departed: Vec::new(),
                     broken_props: HashSet::new(),
                     hurt_props: HashMap::new(),
+                    fresh_scenery: None,
                     car_wanted: HashMap::new(),
                     active_hazards: Vec::new(),
                     latest_mode_sync: None,
@@ -2143,6 +2163,7 @@ impl MpHub {
                 departed: Vec::new(),
                 broken_props: HashSet::new(),
                 hurt_props: HashMap::new(),
+                fresh_scenery: None,
                 car_wanted: HashMap::new(),
                 active_hazards: Vec::new(),
                 latest_mode_sync: None,
@@ -2496,6 +2517,7 @@ impl MpHub {
                                         departed: Vec::new(),
                                         broken_props: HashSet::new(),
                                         hurt_props: HashMap::new(),
+                                        fresh_scenery: None,
                                         car_wanted: HashMap::new(),
                                         active_hazards: Vec::new(),
                                         latest_mode_sync: None,
@@ -2957,7 +2979,8 @@ impl MpHub {
                                     // Only a prop newly added to a set under the cap is relayed: a
                                     // full set takes no more ids and a repeat is not announced twice.
                                     r.hurt_props.remove(&prop_id);
-                                    if r.broken_props.len() < MAX_BROKEN_PROPS
+                                    if !r.is_old_news()
+                                        && r.broken_props.len() < MAX_BROKEN_PROPS
                                         && r.broken_props.insert(prop_id)
                                         && let Ok(j) = serde_json::to_string(&ServerPacket::PropBroken {
                                             peer_id,
@@ -3207,6 +3230,7 @@ impl MpHub {
                                         } else {
                                             r.broken_props.clear();
                                             r.hurt_props.clear();
+                                            r.fresh_scenery = Some(Instant::now() + OLD_NEWS);
                                             r.active_hazards.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
@@ -3335,6 +3359,7 @@ impl MpHub {
                                         } else {
                                             r.broken_props.clear();
                                             r.hurt_props.clear();
+                                            r.fresh_scenery = Some(Instant::now() + OLD_NEWS);
                                             r.active_hazards.clear();
                                             r.bot_poses.clear();
                                             r.latest_mode_sync = None;
@@ -4185,6 +4210,7 @@ mod tests {
             departed: Vec::new(),
             broken_props: HashSet::new(),
             hurt_props: HashMap::new(),
+            fresh_scenery: None,
             car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4497,6 +4523,7 @@ Vehicle_Data {
             departed: Vec::new(),
             broken_props: HashSet::new(),
             hurt_props: HashMap::new(),
+            fresh_scenery: None,
             car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,
@@ -4709,6 +4736,7 @@ Vehicle_Data {
             departed: Vec::new(),
             broken_props: HashSet::new(),
             hurt_props: HashMap::new(),
+            fresh_scenery: None,
             car_wanted: HashMap::new(),
             active_hazards: Vec::new(),
             latest_mode_sync: None,

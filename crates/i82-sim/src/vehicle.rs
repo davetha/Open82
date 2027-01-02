@@ -1300,6 +1300,9 @@ pub struct VehicleState {
     pub engine_running: bool,
     pub headlights_on: bool,
     pub no2_timer: f32,
+    /// Given away to a walker, who waits for the room's word.
+    #[serde(skip)]
+    pub(crate) promised: bool,
     #[serde(default)]
     pub(crate) special_banks: crate::weapons::SpecialBanks,
     #[serde(default)]
@@ -1825,6 +1828,7 @@ impl VehicleState {
             engine_running: occupied,
             headlights_on: false,
             no2_timer: 0.0,
+            promised: false,
             special_banks: Default::default(),
             weapon_selection: Default::default(),
             target_age: 3.,

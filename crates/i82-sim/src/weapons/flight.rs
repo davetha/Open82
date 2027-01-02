@@ -240,7 +240,20 @@ impl FlightState {
             return desired;
         }
         let axis = if f64::from(dot) > -0.99 {
-            dir.cross(desired).normalize_or_zero()
+            let across = dir.cross(desired).normalize_or_zero();
+            if let Motion::Missile { right, .. } = &mut self.motion {
+                // 0x101ade79, 0x101ae0fb: the side comes from the last turn's axis, so a missile
+                // that flew straight first turns away from a target on its left for one step.
+                let turn = if desired.dot(*right) > 0. {
+                    turn
+                } else {
+                    -turn
+                };
+                let next = rotate(dir, across, turn);
+                *right = across.cross(next).normalize_or(*right);
+                return next;
+            }
+            across
         } else {
             // 0x101ade7f..0x101adfd9 uses the local up axis, choosing
             // the sign from the target's projection on local right.
@@ -363,6 +376,25 @@ mod tests {
                     "tick {tick} of {ticks}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wave348_a_missile_first_turns_away_from_a_target_on_its_left() {
+        for (side, first) in [(0.6, 0.124_675), (-0.6, 0.124_675)] {
+            let mut flight = FlightState {
+                motion: Motion::Missile {
+                    right: Vec3::X,
+                    launch_time: None,
+                    speed: 100.,
+                },
+                ..Default::default()
+            };
+            let aim = Some(Vec3::new(side, 0., 0.8) * 1000.);
+            let dir = flight.steer(Vec3::Z, 100., Vec3::ZERO, aim, 1. / 80.);
+            assert!((dir.x - first).abs() < 1e-5, "{side}: {dir}");
+            let next = flight.steer(dir, 100., Vec3::ZERO, aim, 1. / 80.);
+            assert!((next.x - dir.x) * side > 0., "{side}: {next}");
         }
     }
 

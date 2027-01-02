@@ -595,8 +595,9 @@ pub fn shared_sheet(pictures: &[Option<&Image>; KINDS]) -> Option<(Image, PuffRe
 
 /// Smaller copies of the sheet. More would mix neighbouring pictures.
 const SHEET_MIPS: u32 = 3;
-/// Share of a picture left out at each edge, so its neighbour does not show.
-const SHEET_EDGE: f32 = 1.0 / 64.0;
+/// Share of a picture left out at each edge: half a texel of the smallest copy, where its
+/// neighbour would show.
+const SHEET_EDGE: f32 = 1.0 / 32.0;
 
 fn texel(data: &[u8], w: usize, h: usize, u: f32, v: f32) -> [u8; 4] {
     let at = |x: f32, y: f32| {

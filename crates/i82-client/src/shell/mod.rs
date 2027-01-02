@@ -3995,6 +3995,8 @@ fn shell_net_and_art_poll_system(
     if net.ws_connected
         && net.in_match
         && net.hurt_accum >= 0.2
+        && pending.next_level.is_none()
+        && shell.as_ref().is_none_or(|sh| sh.loading_level.is_none())
         && let Some(sim) = active_sim.as_deref_mut()
         && !sim.session.world.prop_hurts.is_empty()
     {
@@ -4608,6 +4610,8 @@ fn handle_ws_packet(
                     sim.session
                         .set_remote_vehicle_visuals(pid, steer, flags, wb, panim);
                     sim.session.set_remote_rpm(pid, json_f32(p, "rpm"));
+                    // Before the one yaw that stands for all guns.
+                    sim.session.set_remote_turrets(pid, json_turrets(p));
                     sim.session.apply_remote_peer_extended_state(
                         pid,
                         p.get("health").and_then(|x| x.as_f64()).map(|x| x as f32),
@@ -4627,7 +4631,6 @@ fn handle_ws_packet(
                             .and_then(|x| x.as_u64())
                             .map(|x| x as u8),
                     );
-                    sim.session.set_remote_turrets(pid, json_turrets(p));
                     sim.session.set_remote_seeking(pid, json_seeking(p));
                     sim.session.set_remote_magnet(pid, json_f32(p, "magnet"));
                     sim.session.set_remote_darts(pid, json_darts(p));

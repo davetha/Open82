@@ -17,6 +17,8 @@ pub(crate) struct BotOnFoot {
     pub(crate) ped: PedestrianState,
     /// Where they last got somewhere, and how long ago.
     pub(crate) rest: (Vec3, f32),
+    /// The car they run to, and for how long already.
+    goal: Option<(u32, f32)>,
 }
 
 /// Somebody who fell into a canyon finds no car and no way out. After this long without a step
@@ -34,6 +36,7 @@ impl BotOnFoot {
             id: car.id,
             ped,
             rest,
+            goal: None,
         })
     }
 
@@ -106,7 +109,16 @@ impl SimSession {
                 bot.ped.collapse();
                 continue;
             }
-            let car = self.nearest_usable_car(bots[i].id, bots[i].ped.position);
+            // PC 3257-3279: they stay with one car for five seconds, whatever comes nearer.
+            let (id, from) = (bots[i].id, bots[i].ped.position);
+            let kept = bots[i].goal.filter(|&(_, age)| age <= 5.).and_then(|goal| {
+                let vi = self.vehicles.iter().position(|v| v.id == goal.0)?;
+                self.usable_on_foot(id, &self.vehicles[vi])
+                    .then_some((vi, goal.1))
+            });
+            let chosen = kept.or_else(|| Some((self.nearest_usable_car(id, from)?, 0.)));
+            bots[i].goal = chosen.map(|(vi, age)| (self.vehicles[vi].id, age + dt));
+            let car = chosen.map(|c| c.0);
             if let Some(vi) = car {
                 // Somebody who just landed beside a car gets up first.
                 let stands = bots[i].ped.grounded && bots[i].ped.roll_timer <= 0.;
@@ -168,19 +180,20 @@ impl SimSession {
         self.bots_on_foot = bots;
     }
 
+    fn usable_on_foot(&self, id: u32, v: &VehicleState) -> bool {
+        MissionRuntime::usable(v)
+            && (v.occupied || !v.driver_lost || v.id == id)
+            && !v.mission_hidden
+            && v.regen.is_none()
+            // A player on foot wants to come back to the car they parked.
+            && !self.remote_vehicle_ids.contains(&v.id)
+    }
+
     fn nearest_usable_car(&self, id: u32, from: Vec3) -> Option<usize> {
         self.vehicles
             .iter()
             .enumerate()
-            .filter(|(_, v)| {
-                MissionRuntime::usable(v)
-                    && (v.occupied || !v.driver_lost || v.id == id)
-                    && !v.mission_hidden
-                    && v.regen.is_none()
-                    // A player on foot wants to come back to the car they parked.
-                    && !self.remote_vehicle_ids.contains(&v.id)
-                    && v.velocity.length() <= 2.
-            })
+            .filter(|(_, v)| self.usable_on_foot(id, v))
             .map(|(i, v)| (i, v.position.distance(from)))
             .filter(|&(_, d)| d < CAR_RANGE)
             .min_by(|a, b| a.1.total_cmp(&b.1))

@@ -585,7 +585,7 @@ pub struct SimSession {
     /// Yaw and pitch of every turret of the other players' cars and bots, as they sent them.
     remote_turrets: std::collections::HashMap<u32, Vec<[f32; 2]>>,
     /// Players who have just been given a car, and until when old news of them may arrive.
-    boarding_peers: std::collections::HashMap<u32, f32>,
+    boarding_peers: std::collections::HashMap<u32, (f32, bool)>,
     remote_ped_targets: std::collections::HashMap<u32, RemotePedTarget>,
     /// With the seconds since its owner last said so.
     remote_seeking: std::collections::HashMap<u32, (Seeking, f32)>,
@@ -3224,6 +3224,15 @@ impl SimSession {
             return;
         };
         if angles.iter().flatten().all(|a| a.is_finite()) && self.remote_vehicle_ids.contains(&id) {
+            if !self.remote_turrets.contains_key(&id)
+                && let Some(i) = self.car_index(id)
+            {
+                // The first news puts each gun where it is, later ones turn it there.
+                let guns = self.vehicle_weapons[i].iter_mut().filter(|w| w.turreted);
+                for (gun, &[yaw, pitch]) in guns.zip(&angles) {
+                    (gun.turret_yaw, gun.turret_pitch) = (yaw, pitch);
+                }
+            }
             self.remote_turrets.insert(id, angles);
         }
     }
@@ -4989,7 +4998,7 @@ impl SimSession {
         let car = &mut self.vehicles[vi];
         let class = slot.class;
         let now = f64::from(self.sim_time) + self.special_time_residual;
-        if !car.is_active() {
+        if !car.is_active() || car.promised {
             return;
         }
         match car.special_banks.try_use(slot, now) {
@@ -5592,6 +5601,7 @@ impl SimSession {
 
         self.update_target_lock(dt);
 
+        self.hold_promised_cars();
         // Who gets the kill: nobody for a script or a fall, the driver for a thrown walker.
         let mut fatal_landing = std::mem::take(&mut self.script_death).then_some(None);
         if let Some(pidx) = self.player_vehicle_index() {

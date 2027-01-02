@@ -475,6 +475,16 @@ impl SpecialBanks {
         }
     }
 
+    /// Stamps the banks by what another machine says is left of each lockout.
+    pub(crate) fn adopt(&mut self, slots: &[WeaponSlot], now: f64) {
+        for slot in slots {
+            if let Some(bank) = slot.class.stock_bank() {
+                let used = now + f64::from(slot.cooldown - WeaponSlot::SPECIAL_LOCKOUT);
+                self.last_use[bank] = used as f32;
+            }
+        }
+    }
+
     // 0x101cb7d0 remembers the first depleted alternative, but only
     // manual selection may use it when every other bank is depleted.
     fn cycle(&mut self, slots: &[WeaponSlot], manual: bool) {
@@ -1907,6 +1917,9 @@ impl Emitters {
         hazards: &mut Vec<Hazard>,
         events: &mut Vec<SimEvent>,
     ) -> bool {
+        if shooter.promised {
+            return false;
+        }
         let orbital_point = target
             .filter(|t| t.is_active())
             .map(|t| t.position + t.velocity * 2.);
@@ -2458,6 +2471,32 @@ impl RayHit {
         self.normal
             .unwrap_or_else(|| world.sample_ground(self.point).normal)
     }
+}
+
+/// 0x101ae810: a guided missile bursts once it comes inside the sphere around its target, unless
+/// it meets a wall or the sphere of another car before.
+fn meets_target(
+    world: &SimWorld,
+    vehicles: &[VehicleState],
+    owner: u32,
+    target: u32,
+    (from, to): (Vec3, Vec3),
+) -> Option<usize> {
+    let delta = to - from;
+    let first = vehicles
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.id != owner && v.is_active())
+        .filter_map(|(i, v)| {
+            let middle = v.position + v.rotation * v.spec.bbox_center;
+            let along = (middle - from).dot(delta) / delta.length_squared().max(1e-12);
+            let t = along.clamp(0., 1.);
+            let near = (from + delta * t).distance_squared(middle) < v.spec.view_radius.powi(2);
+            near.then_some((t, i))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let wall = world.weapon_contact_face(from, to, owner);
+    (vehicles[first.1].id == target && wall.is_none_or(|(t, ..)| t > first.0)).then_some(first.1)
 }
 
 fn trace_weapon(
@@ -3114,17 +3153,12 @@ pub(crate) fn step_with_decoys(
             } else {
                 hit
             };
+            let guided = (proj.target_vehicle_id)
+                .filter(|_| proj.class.requires_lock())
+                .and_then(|id| meets_target(world, vehicles, own, id, (start, end)));
             // 0x101ae8dd..0x101ae962 substitutes the new point for a
             // mode-1 hit whose root is the tracked vehicle.
-            match hit {
-                Some((_, Some(i)))
-                    if proj.class.requires_lock()
-                        && proj.target_vehicle_id == Some(vehicles[i].id) =>
-                {
-                    Some((end, Some(i)))
-                }
-                _ => hit,
-            }
+            guided.map_or(hit, |i| Some((end, Some(i))))
         } else {
             None
         };
