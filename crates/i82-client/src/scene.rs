@@ -126,7 +126,8 @@ pub fn mission_voice_system(
             .for_each(|(entity, _)| commands.entity(entity).despawn());
         return;
     };
-    let paused = shell.is_some_and(|s| s.open) && sim.session.local_peer_id.is_none();
+    let paused =
+        (shell.is_some_and(|s| s.open) || sim.frozen) && sim.session.local_peer_id.is_none();
     for (_, sink) in &speaking {
         match sink {
             Some(sink) if paused && !sink.is_paused() => sink.pause(),

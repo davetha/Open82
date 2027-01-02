@@ -1093,6 +1093,11 @@ impl KeyBindings {
         )
     }
 
+    /// Whether any action is on this key.
+    pub fn uses(&self, code: KeyCode) -> bool {
+        keycode_to_name(code).is_some_and(|name| self.to_json().contains(&format!(": \"{name}\"")))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_file(path: &std::path::Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
@@ -3994,18 +3999,21 @@ pub fn clamp_camera_against_world(
         }
         let sub_delta = best - pivot;
         const STEPS: usize = 16;
-        let mut last_clear = pivot + sub_delta * 0.25;
+        // A wall already touched beside the car does not hide it: only one the arm runs into
+        // shortens it, or the camera jumps onto the roof for a picture.
+        let mut last_clear = None;
         for i in 4..=STEPS {
             let t = i as f32 / STEPS as f32;
             let sample = pivot + sub_delta * t;
             if world
                 .resolve_horizontal_collision(sample, 0.45, 0.85)
-                .is_some()
+                .is_none()
             {
-                best = last_clear;
+                last_clear = Some(sample);
+            } else if let Some(clear) = last_clear {
+                best = clear;
                 break;
             }
-            last_clear = sample;
         }
     }
     let ground = world.sample_ground(best).height;
@@ -4963,7 +4971,9 @@ pub fn step_simulation_system(
                 }
                 // 0x100986e2, 0x1009882c
                 const TURN: f32 = 4.0;
-                let mouse_look = mouse_buttons.pressed(MouseButton::Right);
+                // Unless the key page gave the right button something else to do.
+                let mouse_look =
+                    mouse_buttons.pressed(MouseButton::Right) && !kb.uses(KeyCode::F21);
                 let left = keys.pressed(kb.steer_left);
                 let right = keys.pressed(kb.steer_right);
                 if keys.pressed(KeyCode::ArrowLeft)
@@ -13504,6 +13514,7 @@ pub fn run_interactive_app(vfs: ActiveVfs, launch: ClientLaunchConfig) {
             (
                 gamepad::read_gamepads.before(step_simulation_system),
                 mouse_keys::mouse_steering_system.before(step_simulation_system),
+                shell::pause_key_system.after(step_simulation_system),
                 preload::preload_models_system.before(process_pending_reload),
             ),
         );
@@ -18028,6 +18039,17 @@ mod tests {
             clamped.z > 96.6,
             "chase camera must pull strictly in front of the obstructing wall at z=96.6, got {clamped:?}"
         );
+
+        // A wall the car scrapes along leaves the camera where it was.
+        world.box_colliders[0] = SolidBoxCollider {
+            center: Vec3::new(101.0, 3.0, 100.0),
+            half_extents: Vec3::new(0.7, 3.0, 40.0),
+            rotation: Quat::IDENTITY,
+            inv_rotation: Quat::IDENTITY,
+            bounding_radius_xz: 40.1,
+        };
+        let beside = clamp_camera_against_world(&world, pivot, desired);
+        assert!(beside.distance(desired) < 0.01, "pulled in to {beside:?}");
 
         // If local game data is available, verify a02's spawn camera clears the awning behind spawn.
         let game_dir =

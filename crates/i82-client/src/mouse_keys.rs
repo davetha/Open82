@@ -91,8 +91,11 @@ pub fn mouse_steering_system(
         return;
     };
     let (window, mut cursor) = window.into_inner();
-    let driving = sim.session.player_control != i82_sim::pedestrian::ControlMode::OnFoot;
-    let steers = shell.mouse_steering && !shell.open && window.focused && driving;
+    let driving = sim.session.player_control != i82_sim::pedestrian::ControlMode::OnFoot
+        && !sim.session.awaiting_respawn()
+        && !sim.session.mode_runtime.match_over;
+    let busy = shell.open || shell.ingame_chat_open || sim.show_wireframe_map || sim.frozen;
+    let steers = shell.mouse_steering && !busy && window.focused && driving;
     let grab = if steers {
         bevy::window::CursorGrabMode::Locked
     } else {

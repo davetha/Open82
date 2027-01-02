@@ -1118,6 +1118,53 @@ fn play_shell_sfx(
     }
 }
 
+/// The pause key's sounds (`0x100d7f01`, refused online `0x100d7ebe`), and the clock of all smoke,
+/// rain and flying pieces: it stands still with the game, but runs for a menu opened over it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pause_key_system(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut clock: ResMut<Time<Virtual>>,
+    shell: Option<Res<ShellState>>,
+    sim: Option<Res<ActiveSim>>,
+    mut bank: Option<ResMut<I82AudioBank>>,
+    mut assets: Option<ResMut<Assets<AudioSource>>>,
+    vfs: Res<ActiveVfs>,
+    mut was_frozen: Local<bool>,
+) {
+    let menu = shell.as_deref().is_some_and(|s| s.open);
+    let typing = menu || shell.as_deref().is_some_and(|s| s.ingame_chat_open);
+    let frozen = sim.as_deref().is_some_and(|s| s.frozen);
+    let hold = frozen && !menu;
+    if clock.is_paused() != hold {
+        if hold {
+            clock.pause();
+        } else {
+            clock.unpause();
+        }
+    }
+    let refused = !typing
+        && sim.as_deref().is_some_and(|s| {
+            s.session.local_peer_id.is_some() && keys.just_pressed(s.keybindings.pause)
+        });
+    if std::mem::replace(&mut *was_frozen, frozen) != frozen || refused {
+        play_shell_sfx(
+            &mut commands,
+            bank.as_deref_mut(),
+            assets.as_deref_mut(),
+            vfs.provider.as_ref(),
+            // A little later than the sound of the key that stopped the clock.
+            clock.elapsed_secs() + if frozen { 0.0 } else { 0.05 },
+            if refused {
+                "notfit.wav"
+            } else {
+                "bswitchn.wav"
+            },
+            0.65,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn shell_button_system(
     mut commands: Commands,
@@ -4894,6 +4941,7 @@ fn build_arena_result_rows(session: &i82_sim::SimSession) -> Vec<ArenaResultRow>
                 ),
                 GameMode::HotPotato => (
                     vec![
+                        score(),
                         ("CARRIES", s.carries.to_string()),
                         ("WINS", s.wins.to_string()),
                         ("LOSSES", s.losses.to_string()),
