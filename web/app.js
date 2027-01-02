@@ -1,5 +1,5 @@
 // Bumping this makes browsers that cached an older build fetch the new one.
-import init, * as wasm from "./pkg/i82_client.js?v=305";
+import init, * as wasm from "./pkg/i82_client.js?v=306";
 
 const canvas = document.getElementById("i82-canvas");
 const splash = document.getElementById("boot-splash");
@@ -853,6 +853,8 @@ window.addEventListener("drop", async (e) => {
 });
 
 const touch = { steer: 0, gas: 0, brake: 0, handbrake: false, fire: false, spec: false, active: false };
+// A tap can be over before the next 60 ms sample; it is remembered until it was sent once.
+const tapped = { fire: false, spec: false };
 const gpPrevButtons = new Map();
 let gpWasDriving = false;
 
@@ -934,6 +936,7 @@ function pollPhysicalGamepad(menuOpen) {
 function releaseTouch() {
   if (!isTouchDevice || !touch.active) return;
   Object.assign(touch, { gas: 0, brake: 0, steer: 0, handbrake: false, fire: false, spec: false, active: false });
+  tapped.fire = tapped.spec = false;
   for (const el of mobileOverlay.querySelectorAll(".is-active")) el.classList.remove("is-active");
   const knob = document.getElementById("mc-steer-knob");
   if (knob) knob.style.transform = "translateX(-50%)";
@@ -1061,8 +1064,12 @@ function bindMobileControls() {
   bindHold("mc-gas", (v) => (touch.gas = v ? 1 : 0));
   bindHold("mc-brake", (v) => (touch.brake = v ? 1 : 0));
   bindHold("mc-drift", (v) => (touch.handbrake = v));
-  bindHold("mc-fire", (v) => (touch.fire = v));
-  bindHold("mc-spec", (v) => (touch.spec = v));
+  for (const job of ["fire", "spec"]) {
+    bindHold(`mc-${job}`, (v) => {
+      touch[job] = v;
+      if (v) tapped[job] = true;
+    });
+  }
 
   const bindTap = (id, action) => {
     const el = document.getElementById(id);
@@ -1082,6 +1089,15 @@ function bindMobileControls() {
   bindTap("mc-nextspec", "cycle_special");
   bindTap("mc-roll-l", "roll_left");
   bindTap("mc-roll-r", "roll_right");
+  bindTap("mc-map", "map");
+  bindTap("mc-lights", "headlights");
+  bindTap("mc-group", "group_weapons");
+  bindTap("mc-friend", "target_friendly");
+  bindTap("mc-poetry", "poetry");
+  document.getElementById("mc-more")?.addEventListener("click", (e) => {
+    const more = mobileOverlay.classList.toggle("show-more");
+    e.currentTarget.textContent = more ? "LESS" : "MORE";
+  });
   document.getElementById("mc-chat")?.addEventListener("click", () => wasm.open_ingame_chat?.());
   bindTouchKeyboard();
 
@@ -1199,10 +1215,11 @@ function startHostBridgeLoop() {
           touch.brake,
           touch.steer,
           touch.handbrake,
-          touch.fire,
-          touch.spec,
+          touch.fire || tapped.fire,
+          touch.spec || tapped.spec,
           true,
         );
+        tapped.fire = tapped.spec = false;
       }
     } catch {}
   }, 60);
@@ -1483,7 +1500,7 @@ async function main() {
     // Yield one animation frame so the GPU probe + wasm_init breadcrumb paints before WASM compiles.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const wasmExports = await init({
-      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=305", import.meta.url)),
+      module_or_path: fetchEngine(new URL("./pkg/i82_client_bg.wasm?v=306", import.meta.url)),
     });
     window.__open82WasmExports = wasmExports;
     dbgLog("wasm_ready");

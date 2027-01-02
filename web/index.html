@@ -130,6 +130,8 @@
     #mobile-controls .car-only, #mobile-controls.on-foot .foot-only { display: flex; }
     #mobile-controls .foot-only, #mobile-controls.on-foot .car-only { display: none; }
     #mobile-controls:not(.is-online) #mc-chat { display: none; }
+    #mobile-controls:not(.show-more) .more-only,
+    #mobile-controls.show-more #mc-top-actions .mc-btn:not(.more-only):not(#mc-more) { display: none; }
     #mc-keyboard {
       position: fixed;
       left: 50%;
@@ -242,6 +244,12 @@
       <button id="mc-score" class="mc-btn" type="button">SCORE</button>
       <button id="mc-respawn" class="mc-btn" type="button">RESPAWN</button>
       <button id="mc-chat" class="mc-btn" type="button">CHAT</button>
+      <button id="mc-map" class="mc-btn more-only" type="button">MAP</button>
+      <button id="mc-lights" class="mc-btn more-only" type="button">LIGHTS</button>
+      <button id="mc-group" class="mc-btn more-only car-only" type="button">GROUP WEP</button>
+      <button id="mc-friend" class="mc-btn more-only car-only" type="button">FRIEND</button>
+      <button id="mc-poetry" class="mc-btn more-only" type="button">POETRY</button>
+      <button id="mc-more" class="mc-btn" type="button">MORE</button>
     </div>
     <button id="mc-drift" class="mc-btn" type="button">DRIFT</button>
     <div id="mc-steer-track">
@@ -259,6 +267,6 @@
   <input id="mc-text" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Game text entry">
   <input id="file-picker-dir" type="file" webkitdirectory multiple hidden>
   <input id="file-picker-msa" type="file" accept=".msa,.MSA" hidden>
-  <script type="module" src="./app.js?v=305"></script>
+  <script type="module" src="./app.js?v=306"></script>
 </body>
 </html>
